@@ -304,6 +304,23 @@ impl Observations {
         self.lives.values().filter(|life| life.death_tick.is_none()).map(|life| life.id)
     }
 
+    // A restore backfills one admission per resident. Each later retirement
+    // leaves both its admission and final manifest in this segment's archive.
+    pub fn archive_manifests(&self, start: u64) -> Result<u64> {
+        let mut count = 0;
+        for life in self.lives.values() {
+            count += match life.death_tick {
+                None => 1,
+                Some(tick) if tick < life.birth_tick || tick > self.tick => {
+                    return Err("invalid retirement tick".into())
+                }
+                Some(tick) if tick > start => 2,
+                Some(_) => 0,
+            };
+        }
+        Ok(count)
+    }
+
     pub fn is_candidate(&self, id: OrganismId) -> bool {
         self.lives.get(&id.raw()).is_some_and(|l| l.candidate(self.tick))
     }
@@ -402,7 +419,7 @@ impl Observations {
         }
         let expected = self.lives.values().filter(|l| l.death_tick.is_none_or(|t| t > start_tick)).count();
         check(
-            expected == admissions.len() && library.manifest_count()? == (expected + deaths) as u64,
+            expected == admissions.len() && library.manifest_count()? == self.archive_manifests(start_tick)?,
             "incomplete lineage manifest set",
         )?;
         Ok(json!({"admissions": admissions, "verified_deaths": deaths, "start_tick": start_tick}))

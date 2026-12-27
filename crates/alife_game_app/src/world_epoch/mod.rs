@@ -237,6 +237,10 @@ fn execute(
 ) -> Result<()> {
     let work = output.join("work");
     let fresh = reclaim_work.then(|| scratch::Fresh::before_launch(&work));
+    let parent_receipt = match &start {
+        Start::New(_) => None,
+        Start::Resume(path) => Some(hash(&path.join("receipt.json"))?),
+    };
     let (mut runtime, mut observations) = match &start {
         Start::New(seed) => create(*seed, &work)?,
         Start::Resume(path) => snapshot::resume(path, &work, until, protocol)?,
@@ -246,12 +250,15 @@ fn execute(
     let resumed_at = matches!(start, Start::Resume(_)).then_some(observations.tick);
     let source = match &start {
         Start::New(_) => None,
-        Start::Resume(path) => Some(json!({"snapshot": std::path::absolute(path)?,
-            "receipt_blake3": hash(&path.join("receipt.json"))?})),
+        Start::Resume(path) => {
+            check(Some(hash(&path.join("receipt.json"))?) == parent_receipt, "continuation changed during restore")?;
+            Some(json!({"snapshot": std::path::absolute(path)?, "receipt_blake3": parent_receipt}))
+        }
     };
     let policy = BrainActivityPolicyV1::production_v2();
     let mut run = json!({
-        "schema": protocol.schema(), "protocol": protocol, "hold_completed": protocol != Protocol::Ordinary,
+        "schema": protocol.schema(), "snapshot_schema": snapshot::SCHEMA,
+        "protocol": protocol, "hold_completed": protocol != Protocol::Ordinary,
         "seed": observations.seed, "start_tick": observations.tick,
         "until_tick": until, "snapshot_every": interval, "continuation_of": source,
         "source_revision": option_env!("QUALIA_EPOCH_REVISION"), "executable_blake3": hash(&std::env::current_exe()?)?,
@@ -268,9 +275,17 @@ fn execute(
     if reclaim_work {
         run["reclaim_work"] = true.into();
     }
+    // Pin the settings actually used for advance(), before any file can be
+    // replaced. A copied run label alone must never change the observed arm.
+    let segment = snapshot::Segment {
+        protocol,
+        start_tick: observations.tick,
+        parent_receipt,
+        run_blake3: blake3::hash(&serde_json::to_vec_pretty(&run)?).to_string(),
+    };
     write_json(&output.join("run.json"), &run)?;
     let mut publish = |runtime: &mut GpuLiveBrainRuntime, observations: &Observations| -> Result<()> {
-        let assets = snapshot::capture(output, runtime, observations)?;
+        let assets = snapshot::capture(output, runtime, observations, &segment)?;
         if let Some(scratch) = &mut scratch {
             scratch::after_publication(scratch, runtime, observations.tick, &assets);
         }
@@ -281,7 +296,7 @@ fn execute(
             publish(&mut runtime, &observations)?;
         }
         while observations.tick < until && !observations.extinct() {
-            advance(&mut runtime, &mut observations, protocol)?;
+            advance(&mut runtime, &mut observations, segment.protocol)?;
             let tick = observations.tick;
             if tick % interval == 0 || tick == until || observations.extinct() {
                 publish(&mut runtime, &observations)?;

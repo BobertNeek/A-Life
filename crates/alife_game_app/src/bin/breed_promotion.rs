@@ -69,10 +69,51 @@ fn run_identity(run: &Value, tick: u64) -> Check<Value> {
         _ => return Err("Missing World Epoch start or continuation record".into()),
     };
     Ok(json!({
-        "schema":run["schema"], "declared_protocol":protocol, "start_tick":start,
+        "schema":run["schema"], "declared_protocol":protocol, "hold_completed": protocol != "ordinary", "start_tick":start,
         "resumed":parent.is_some(), "continuation_receipt_blake3":parent,
         "source_revision":run["source_revision"], "executable_blake3":run["executable_blake3"],
         "hardware":run["hardware"], "uninterrupted_history_verified":false,
+    }))
+}
+
+// Inspection also works without the optional native World Epoch verifier.
+// Check the publication metadata here too, and never upgrade legacy declarations.
+fn publication(run: &Value, identity: &Value, receipt: &Value, observations: &Value) -> Check<Value> {
+    let evidence = match (receipt["schema"].as_str(), run.get("snapshot_schema"), observations.get("execution")) {
+        (Some("qualia.world_epoch.snapshot.v1"), None, None) => "legacy-declaration",
+        (Some("qualia.world_epoch.snapshot.v2"), Some(schema), Some(execution))
+            if schema == &receipt["schema"]
+                && run.get("protocol").is_some()
+                && run.get("hold_completed").is_some()
+                && execution
+                    == &json!({
+                        "protocol":identity["declared_protocol"], "hold_completed":identity["hold_completed"],
+                        "start_tick":identity["start_tick"], "continuation_receipt_blake3":identity["continuation_receipt_blake3"],
+                        "run_blake3":receipt["run_blake3"], "save_blake3":receipt["save_blake3"],
+                    }) =>
+        {
+            "bound-segment"
+        }
+        _ => return Err("Incomplete or mismatched World Epoch execution binding".into()),
+    };
+    let start = identity["start_tick"].as_u64().ok_or("Missing run start")?;
+    let tick = observations["tick"].as_u64().ok_or("Missing snapshot tick")?;
+    let (mut living, mut retired) = (0_u64, 0_u64);
+    for life in observations["lives"].as_object().ok_or("Missing observed lives")?.values() {
+        match life.get("death_tick") {
+            Some(Value::Null) => living += 1,
+            Some(death) if death.as_u64().is_some_and(|t| t <= tick) => {
+                retired += u64::from(death.as_u64().is_some_and(|t| t > start));
+            }
+            _ => return Err("Missing or invalid death tick".into()),
+        }
+    }
+    if receipt["exact_residents"] != living || receipt["archive_manifests_this_run"] != living + 2 * retired {
+        return Err("World Epoch archive inventory mismatch".into());
+    }
+    Ok(json!({
+        "snapshot_schema":receipt["schema"], "protocol_evidence":evidence, "execution":observations["execution"],
+        "archive_manifests_this_run":receipt["archive_manifests_this_run"], "deaths_this_run":retired,
     }))
 }
 
@@ -143,8 +184,8 @@ fn inspect_epoch(root: &Path) -> Check<Value> {
     let mut report = inspect_breeding_save(&save, &root.join("assets"))?;
     let identity = run_identity(&run, report["tick"].as_u64().ok_or("Missing snapshot tick")?)?;
     let save_digest = report["save_blake3"].as_str().ok_or("Missing save digest")?.to_owned();
-    if receipt["schema"] != "qualia.world_epoch.snapshot.v1"
-        || !receipt["snapshot_reopened"].as_bool().unwrap_or(false)
+    let publication = publication(&run, &identity, &receipt, &lives)?;
+    if !receipt["snapshot_reopened"].as_bool().unwrap_or(false)
         || receipt["save_blake3"] != save_digest
         || receipt["run_blake3"] != run_digest
         || receipt["candidates_blake3"] != roster_digest
@@ -153,6 +194,7 @@ fn inspect_epoch(root: &Path) -> Check<Value> {
         || receipt["summary"]["tick"] != report["tick"]
         || lives["seed"] != report["world_seed"]
         || lives["tick"] != report["tick"]
+        || report["residents"].as_array().is_none_or(|rows| receipt["exact_residents"] != rows.len())
         || report["test_fixture"] != false
         || report["journal_entries_after_base"] != 0
         || run["seed"] != report["world_seed"]
@@ -280,7 +322,7 @@ fn inspect_epoch(root: &Path) -> Check<Value> {
         return Err("World Epoch reviewed IDs differ from the roster".into());
     }
     report["world_epoch"] = json!({
-        "run":identity, "native_snapshot_verified":cfg!(feature = "world-epoch"),
+        "run":identity, "publication":publication, "native_snapshot_verified":cfg!(feature = "world-epoch"),
         "opening_save_blake3":opening.as_ref().map(|s| &s["save_blake3"]),
         "reviewed_ids": reviewed, "receipt_blake3": receipt_digest, "run_blake3": run_digest,
         "save_blake3": save_digest, "candidates_blake3": roster_digest, "observations_blake3": observations,
@@ -388,6 +430,43 @@ mod tests {
         run["start_tick"] = json!(1);
         run["continuation_of"] = Value::Null;
         assert!(run_identity(&run, 20).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_inventory_counts_only_this_segments_retirements() -> Check<()> {
+        let mut lives = json!({});
+        for id in 1..=48 {
+            lives[id.to_string()] = json!({"death_tick":(id <= 24).then_some(id)});
+        }
+        let observed = json!({"tick":72000,"lives":lives});
+        let mut receipt = json!({"schema":"qualia.world_epoch.snapshot.v1",
+            "exact_residents":24,"archive_manifests_this_run":72});
+        let run = json!({});
+        let initial = json!({"start_tick":0});
+        assert_eq!(publication(&run, &initial, &receipt, &observed)?["protocol_evidence"], "legacy-declaration");
+        receipt["archive_manifests_this_run"] = json!(24);
+        assert!(publication(&run, &initial, &receipt, &observed).is_err());
+        assert_eq!(publication(&run, &json!({"start_tick":24}), &receipt, &observed)?["deaths_this_run"], 0);
+        assert!(publication(&run, &json!({"start_tick":23}), &receipt, &observed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_rejects_relabelled_or_partial_bound_observations() -> Check<()> {
+        let run =
+            json!({"snapshot_schema":"qualia.world_epoch.snapshot.v2", "protocol":"ordinary","hold_completed":false});
+        let identity = json!({"start_tick":0,"declared_protocol":"ordinary","hold_completed":false,
+            "continuation_receipt_blake3":null});
+        let receipt = json!({"schema":run["snapshot_schema"], "run_blake3":"run", "save_blake3":"save",
+            "archive_manifests_this_run":0,"exact_residents":0});
+        let mut observations = json!({"lives":{},"tick":0});
+        assert!(publication(&run, &identity, &receipt, &observations).is_err());
+        observations["execution"] = json!({"protocol":"ordinary","hold_completed":false,"start_tick":0,
+            "continuation_receipt_blake3":null,"run_blake3":"run","save_blake3":"save"});
+        assert_eq!(publication(&run, &identity, &receipt, &observations)?["protocol_evidence"], "bound-segment");
+        observations["execution"]["protocol"] = json!("matched-control");
+        assert!(publication(&run, &identity, &receipt, &observations).is_err());
         Ok(())
     }
 

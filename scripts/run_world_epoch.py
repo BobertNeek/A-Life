@@ -11,6 +11,8 @@ import subprocess
 import sys
 
 SLEEP_ARMS = ("matched-control", "rest-onset-v1")
+LEGACY = "qualia.world_epoch.snapshot.v1"
+BOUND = "qualia.world_epoch.snapshot.v2"
 
 
 def read(path: Path) -> dict:
@@ -59,6 +61,62 @@ def verify_protocol(run: dict, expected: str) -> None:
         raise ValueError("wrong sleep protocol or checkpoint policy")
 
 
+def snapshot_run(snapshot: Path) -> dict:
+    local, shared = snapshot / "run.json", snapshot.parent / "run.json"
+    if not local.exists():
+        return read(shared)
+    raw = local.read_bytes()
+    if shared.exists() and shared.read_bytes() != raw:
+        raise ValueError("snapshot and parent run records disagree")
+    return json.loads(raw)
+
+
+def verify_publication(run: dict, receipt: dict, observations: dict) -> dict:
+    """Check segment identity and inventory. Native reopen verifies the actual file digests."""
+    def valid_digest(value):
+        return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdefABCDEF" for c in value)
+
+    protocol = run.get("protocol", "ordinary")
+    verify_protocol(run, protocol)
+    start, tick, parent = run["start_tick"], observations["tick"], run["continuation_of"]
+    if not (type(start) is int and type(tick) is int and 0 <= start <= tick <= run["until_tick"]
+            and run["seed"] == observations["seed"] == receipt["summary"]["seed"] and receipt["summary"]["tick"] == tick):
+        raise ValueError("wrong observation boundary")
+    if parent is None:
+        if start:
+            raise ValueError("missing continuation")
+        previous = None
+    else:
+        if not (isinstance(parent, dict) and isinstance(parent.get("snapshot"), str) and parent["snapshot"]
+                and valid_digest(parent.get("receipt_blake3"))):
+            raise ValueError("invalid continuation")
+        previous = parent["receipt_blake3"]
+    if receipt["schema"] == LEGACY and "snapshot_schema" not in run and "execution" not in observations:
+        evidence = "legacy-declaration"
+    elif (receipt["schema"] == run.get("snapshot_schema") == BOUND
+          and "protocol" in run and "hold_completed" in run
+          and valid_digest(receipt.get("run_blake3")) and valid_digest(receipt.get("save_blake3"))):
+        expected = dict(protocol=run["protocol"], hold_completed=run["hold_completed"], start_tick=start,
+                        continuation_receipt_blake3=previous, run_blake3=receipt["run_blake3"],
+                        save_blake3=receipt["save_blake3"])
+        if json.dumps(observations.get("execution"), sort_keys=True) != json.dumps(expected, sort_keys=True):
+            raise ValueError("snapshot execution binding mismatch")
+        evidence = "bound-segment"
+    else:
+        raise ValueError("incomplete snapshot execution binding")
+    deaths = [life["death_tick"] for life in observations["lives"].values()]
+    if any(t is not None and (type(t) is not int or not 0 <= t <= tick) for t in deaths):
+        raise ValueError("invalid retirement tick")
+    living = deaths.count(None)
+    retired = sum(t is not None and t > start for t in deaths)
+    manifests = receipt["archive_manifests_this_run"]
+    if not (type(manifests) is int and manifests == living + 2 * retired
+            and type(receipt["exact_residents"]) is int and receipt["exact_residents"] == living):
+        raise ValueError("archive inventory mismatch")
+    return dict(snapshot_schema=receipt["schema"], protocol_evidence=evidence, execution=observations.get("execution"),
+                archive_manifests_this_run=manifests, deaths_this_run=retired)
+
+
 def reopen(binary: Path, checkpoint: Path, env: dict, flags: int) -> None:
     """Verify the copied assets, committed save and journal using the production loader."""
     raw = subprocess.check_output([binary, "verify", checkpoint], env=env, creationflags=flags)
@@ -72,9 +130,12 @@ def verify(directory: Path, seed: int, until: int, protocol: str = "ordinary") -
     outcome = read(directory / "result.json")
     tick = outcome["tick"]
     checkpoint = directory / f"{tick:08d}"
+    if snapshot_run(checkpoint) != run:
+        raise ValueError("run record changed during verification")
     receipt = read(checkpoint / "receipt.json")
     candidates = read(checkpoint / "candidates.json")
     observations = read(checkpoint / "observations.json")
+    publication = verify_publication(run, receipt, observations)
     archive = read(directory / "archive.json")
     if not (run["seed"] == outcome["seed"] == observations["seed"] == candidates["seed"] == seed
             and run["until_tick"] == until and run["start_tick"] < tick <= until
@@ -89,19 +150,19 @@ def verify(directory: Path, seed: int, until: int, protocol: str = "ordinary") -
         raise ValueError("wrong session, horizon or snapshot")
     lives = list(observations["lives"].values())
     living = {row["id"] for row in lives if row["death_tick"] is None}
-    deaths_here = sum(row["death_tick"] is not None and row["death_tick"] > run["start_tick"] for row in lives)
+    deaths_here = publication["deaths_this_run"]
     ids = [row["organism_id"] for row in candidates["living_adults"]]
     if not (len(living) == outcome["alive"] == receipt["exact_residents"]
             and len(lives) == 4 + outcome["hatches"] == len(living) + outcome["deaths"]
             and outcome["eggs_laid"] == outcome["eggs"] + outcome["hatches"] + outcome["unhatched_losses"]
             and deaths_here == archive["verified_deaths"]
             and len(archive["admissions"]) == len(living) + deaths_here
-            and receipt["archive_manifests_this_run"] == len(living) + 2 * deaths_here
             and sorted(ids) == sorted(outcome["candidates"]) and living.issuperset(ids)
             and not candidates["promotion_performed"] and candidates["review_only"]
             and (checkpoint / "save.json").is_file() and (checkpoint / "assets").is_dir()):
         raise ValueError("population, candidate, archive or egg accounting mismatch")
     return {"status": "extinct" if outcome["extinct"] else "observed", "outcome": outcome,
+            "protocol_evidence": publication["protocol_evidence"],
             "snapshot": str(checkpoint), "archive": str(directory / run["archive"])}
 
 

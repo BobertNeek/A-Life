@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import check_breed_promotion as gate
+import run_world_epoch as epoch_runner
 
 
 def selection():
@@ -58,51 +59,88 @@ def arm():
 class BreedGateTests(unittest.TestCase):
     @patch("check_breed_promotion.subprocess.check_output")
     def test_epoch_member_needs_both_nomination_and_sealed_learning(self, run):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        snapshot = Path(tmp.name) / "epoch"
+        snapshot.mkdir()
         evidence = dict(birth_anchor=None, birth_bank_observed=False, lifetime_changed_from_birth=None,
                         birth=dict(tick=55, manifest="birth"), admission=dict(manifest="birth", on_resume=False),
                         fast_only=False, gpu_cycles_completed=1)
         actor = dict(organism_id=7, eligible=True, learning_evidence=evidence, birth_tick=55,
                      gpu_cycles_completed=1, gpu_last_trigger="FatigueThreshold")
-        epoch = dict(reviewed_ids=[7], native_snapshot_verified=True, run=dict(declared_protocol="ordinary", resumed=False))
-        inspected = dict(world_epoch=epoch, residents=[actor], test_fixture=False)
-        run.return_value = json.dumps(inspected)
-        self.assertEqual(gate.reviewed_member("exe", "epoch", 7)["world_epoch"]["selected_evidence"], evidence)
+        epoch = dict(reviewed_ids=[7], native_snapshot_verified=True, run_blake3="a"*64, save_blake3="b"*64,
+                     run=dict(declared_protocol="ordinary", resumed=False, start_tick=0))
+        inspected = dict(world_epoch=epoch, residents=[actor], test_fixture=False, save_blake3=epoch["save_blake3"])
+
+        def publish(legacy=False):
+            start = epoch["run"]["start_tick"]
+            parent = dict(snapshot="never-opened", receipt_blake3="c"*64) if epoch["run"]["resumed"] else None
+            record = dict(schema="qualia.world_epoch.run.v1", start_tick=start, continuation_of=parent,
+                          until_tick=120, seed=5)
+            observed = dict(lives={"7": dict(death_tick=None)}, tick=120, seed=5)
+            receipt = dict(schema=epoch_runner.LEGACY if legacy else epoch_runner.BOUND,
+                           summary=dict(seed=5, tick=120), exact_residents=1, archive_manifests_this_run=1,
+                           run_blake3=epoch["run_blake3"], save_blake3=epoch["save_blake3"])
+            if not legacy:
+                record.update(snapshot_schema=epoch_runner.BOUND, protocol="ordinary", hold_completed=False)
+                observed["execution"] = dict(protocol="ordinary", hold_completed=False, start_tick=start,
+                                             continuation_receipt_blake3=parent and parent["receipt_blake3"],
+                                             run_blake3=epoch["run_blake3"], save_blake3=epoch["save_blake3"])
+            for name, data in (("run", record), ("observations", observed), ("receipt", receipt)):
+                (snapshot / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
+            epoch["publication"] = dict(snapshot_schema=receipt["schema"], execution=observed.get("execution"),
+                                        protocol_evidence="legacy-declaration" if legacy else "bound-segment",
+                                        archive_manifests_this_run=1, deaths_this_run=0)
+
+        def review(organism=7, **kwargs):
+            run.return_value = json.dumps(inspected)
+            return gate.reviewed_member("exe", snapshot, organism, **kwargs)
+
+        publish(legacy=True)
+        self.assertEqual(gate.source_kind(review()), "legacy-epoch")
+        publish()
+        self.assertEqual(review()["world_epoch"]["selected_evidence"], evidence)
         self.assertEqual(gate.source_kind(inspected), "epoch-publication")
+        for trigger in ("FatigueThreshold", "SeizureHyperactivity", "CatatoniaEnergyHypoplasia"):
+            with self.subTest(trigger=trigger), patch.dict(actor, gpu_last_trigger=trigger):
+                review()
         with self.assertRaises(ValueError):
-            gate.reviewed_member("exe", "epoch", 7, recovery=True)
+            review(recovery=True)
         with self.assertRaises(ValueError):
-            gate.reviewed_member("exe", "epoch", 8)
+            review(8)
         for obj, key, bad in [(epoch, "native_snapshot_verified", False), (inspected, "test_fixture", True),
                               (epoch["run"], "declared_protocol", "matched-control"),
                               (epoch["run"], "declared_protocol", "rest-onset-v1"),
+                              (epoch["publication"], "protocol_evidence", "legacy-declaration"),
+                              (epoch["publication"], "archive_manifests_this_run", 2),
+                              (epoch, "run_blake3", "changed"),
                               (evidence["birth"], "tick", 1), (evidence["admission"], "manifest", "other"),
                               (evidence, "birth_bank_observed", True), (evidence, "lifetime_changed_from_birth", False),
-                              *((actor, "gpu_last_trigger", t) for t in (None, "RestOnsetV1", "ForcedRequest", "RecoveryProtocol"))]:
+                              *((actor, "gpu_last_trigger", t) for t in (None, "RestOnsetV1", "ForcedRequest",
+                                 "RecoveryProtocol", "ExtremeFatigue", "UnsafeActiveState", "unknown"))]:
             with self.subTest(key=key, bad=bad), patch.dict(obj, {key: bad}), self.assertRaises(ValueError):
-                run.return_value = json.dumps(inspected)
-                gate.reviewed_member("exe", "epoch", 7)
+                review()
         evidence.update(birth_anchor="opening", birth_bank_observed=True, lifetime_changed_from_birth=False)
-        run.return_value = json.dumps(inspected)
         with self.assertRaises(ValueError):
-            gate.reviewed_member("exe", "epoch", 7)
+            review()
         evidence.update(lifetime_changed_from_birth=True)
-        run.return_value = json.dumps(inspected)
-        gate.reviewed_member("exe", "epoch", 7)
+        review()
         epoch["run"].update(resumed=True, start_tick=100)
         evidence.update(birth_anchor=None, birth_bank_observed=False, lifetime_changed_from_birth=None,
                         admission=dict(manifest="readmission", on_resume=True))
-        run.return_value = json.dumps(inspected)
-        self.assertEqual(gate.source_kind(gate.reviewed_member("exe", "epoch", 7)), "epoch-continuation")
+        publish()
+        self.assertEqual(gate.source_kind(review()), "epoch-continuation")
         evidence.update(fast_only=True, gpu_cycles_completed=0)
-        actor["eligible"] = False
-        run.return_value = json.dumps(inspected)
-        self.assertEqual(gate.reviewed_member("exe", "epoch", 7, recovery=True)["residents"], [actor])
+        actor.update(eligible=False, gpu_cycles_completed=0, gpu_last_trigger=None)
+        self.assertEqual(review(recovery=True)["residents"], [actor])
         with self.assertRaises(ValueError):
-            gate.reviewed_member("exe", "epoch", 7)
+            review()
 
     def test_source_and_cold_identity_are_independent_of_the_receipt(self):
         source, manifest, receipt = native_export()
-        gate.validate_selection(receipt, source, manifest, 29, 81)
+        for trigger in ("RestOnsetV1", "ExtremeFatigue", "UnsafeActiveState"):
+            with patch.dict(source["residents"][0], gpu_last_trigger=trigger):
+                gate.validate_selection(dict(receipt, gpu_last_trigger=trigger), source, manifest, 29, 81)
         for key in ("source_seed", "source_tick", "source_anchor", "source_save_blake3", "source_kind",
                     "source_authority_generation", "source_weight_generation", "journal_blake3", "gpu_last_trigger",
                     "journal_entries_after_base", "uninterrupted_history_verified", "world_epoch", "origin"):

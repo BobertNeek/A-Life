@@ -40,6 +40,60 @@ class EpochTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "receipt changed"):
                 epoch.reopen("world_epoch", self.root, {}, 0)
 
+    def test_run_record_supports_both_layouts_and_rejects_disagreement(self):
+        snapshot = self.root / "detached"
+        snapshot.mkdir()
+        epoch.write(snapshot / "run.json", {"seed": 41})
+        self.assertEqual(epoch.snapshot_run(snapshot), {"seed": 41})
+        epoch.write(self.root / "run.json", {"seed": 42})
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            epoch.snapshot_run(snapshot)
+        (snapshot / "run.json").unlink()
+        self.assertEqual(epoch.snapshot_run(snapshot), {"seed": 42})
+
+    def test_same_seed_run_swaps_and_incomplete_bindings_are_rejected(self):
+        run = dict(schema="qualia.world_epoch.run.v2", seed=41, until_tick=100, start_tick=30,
+                   continuation_of=dict(snapshot="unavailable", receipt_blake3="c"*64),
+                   protocol="matched-control", hold_completed=True, snapshot_schema=epoch.BOUND)
+        receipt = dict(schema=epoch.BOUND, run_blake3="a"*64, save_blake3="b"*64, summary=dict(seed=41, tick=50),
+                       exact_residents=1, archive_manifests_this_run=3)
+        execution = dict(protocol="matched-control", hold_completed=True, start_tick=30,
+                         continuation_receipt_blake3="c"*64, run_blake3="a"*64, save_blake3="b"*64)
+        observed = dict(seed=41, tick=50, execution=execution,
+                        lives={str(i): {"death_tick": t} for i, t in enumerate([10, 30, 31, None])})
+        self.assertEqual(epoch.verify_publication(run, receipt, observed)["deaths_this_run"], 1)
+        ordinary = dict(run, protocol="ordinary", hold_completed=False, schema="qualia.world_epoch.run.v1")
+        with self.assertRaises(ValueError):
+            epoch.verify_publication(ordinary, dict(receipt, run_blake3="d"*64), observed)
+        for change in (dict(protocol="rest-onset-v1"), dict(hold_completed=1), dict(start_tick=29),
+                       dict(continuation_receipt_blake3="f"*64), dict(run_blake3="e"*64), dict(save_blake3="e"*64)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                epoch.verify_publication(run, receipt, dict(observed, execution={**execution, **change}))
+        for doc, key in ((run, "snapshot_schema"), (observed, "execution"), (execution, "continuation_receipt_blake3")):
+            with self.subTest(key=key), patch.dict(doc), self.assertRaises(ValueError):
+                del doc[key]
+                epoch.verify_publication(run, receipt, observed)
+        receipt.update(schema=epoch.LEGACY)
+        with self.assertRaises(ValueError):
+            epoch.verify_publication(run, receipt, observed)
+        del run["snapshot_schema"]
+        with self.assertRaises(ValueError):
+            epoch.verify_publication(run, receipt, dict(observed, execution=None))
+        del observed["execution"]
+        self.assertEqual(epoch.verify_publication(run, receipt, observed)["protocol_evidence"], "legacy-declaration")
+
+    def test_legacy_inventory_at_opening_extinction_and_terminal_boundary(self):
+        run = dict(schema="qualia.world_epoch.run.v1", seed=21419, until_tick=72000, start_tick=0, continuation_of=None)
+        for tick, living, deaths in ((0, 4, 0), (8, 0, 4), (72000, 24, 24)):
+            lives = {str(i): {"death_tick": None if i < living else tick} for i in range(living + deaths)}
+            observations = dict(seed=21419, tick=tick, lives=lives)
+            receipt = dict(schema=epoch.LEGACY, summary=dict(seed=21419, tick=tick), exact_residents=living,
+                           archive_manifests_this_run=living + 2 * deaths)
+            self.assertEqual(epoch.verify_publication(run, receipt, observations)["deaths_this_run"], deaths)
+            receipt["archive_manifests_this_run"] = living if deaths else 0
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                epoch.verify_publication(run, receipt, observations)
+
     def test_recovery_cannot_change_the_sleep_arm_at_tick_zero(self):
         binary = self.root / "world_epoch"
         binary.write_bytes(b"test only")
@@ -97,6 +151,7 @@ class EpochTests(unittest.TestCase):
         (checkpoint / "assets").mkdir(parents=True)
         (checkpoint / "save.json").touch()
         run = dict(schema="qualia.world_epoch.run.v1", seed=41, start_tick=12000, until_tick=18000, selection="CertifiedStandard2048",
+                   continuation_of=dict(snapshot="unavailable", receipt_blake3="c"*64),
                    activity_policy="production_v2", authority="Gameplay", organ_aging=True,
                    spontaneous_mutations=True, teacher=False, player_input=False, promotion=False,
                    benchmark_score=None, archive="work/.active.lineage", hatch_limit=24, island="nursery-grove-v5")
@@ -107,7 +162,7 @@ class EpochTests(unittest.TestCase):
         epoch.write(root / "run.json", run)
         epoch.write(root / "result.json", result)
         epoch.write(root / "archive.json", dict(verified_deaths=1, admissions={str(i): "" for i in range(2, 6)}))
-        epoch.write(checkpoint / "receipt.json", dict(summary=result, snapshot_reopened=True,
+        epoch.write(checkpoint / "receipt.json", dict(schema=epoch.LEGACY, summary=result, snapshot_reopened=True,
                                                        exact_residents=3, archive_manifests_this_run=5))
         epoch.write(checkpoint / "observations.json", dict(seed=41, tick=18000, lives=lives))
         epoch.write(checkpoint / "candidates.json", dict(seed=41, tick=18000, living_adults=[{"organism_id": 2}],

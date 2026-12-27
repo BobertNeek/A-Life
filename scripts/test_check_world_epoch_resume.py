@@ -47,6 +47,31 @@ class ResumeTests(unittest.TestCase):
         self.assertFalse(result["identical_save_bytes"])
         self.assertEqual(result["next_gpu_ns"], [{1: 100}, {1: 125}])
 
+    def test_only_verified_execution_tags_may_differ_between_segments(self):
+        self.snapshot(self.right, 125)
+        for folder, start in ((self.left, 0), (self.right, 4)):
+            parent = dict(snapshot="unavailable", receipt_blake3="e"*64) if start else None
+            run = dict(schema="qualia.world_epoch.run.v1", snapshot_schema=runner.BOUND, protocol="ordinary",
+                       hold_completed=False, continuation_of=parent, start_tick=start, seed=11, until_tick=5)
+            receipt = runner.read(folder / "receipt.json")
+            receipt.update(schema=runner.BOUND, summary=dict(alive=1, tick=5, seed=11),
+                           run_blake3=str(start)*64, save_blake3="a"*64,
+                           observations_blake3=str(start), exact_residents=1, archive_manifests_this_run=1)
+            stable = dict(seed=11, tick=5, lives={"1": dict(death_tick=None, bites=4)})
+            stable["execution"] = dict(protocol="ordinary", hold_completed=False, start_tick=start,
+                                       continuation_receipt_blake3=parent and parent["receipt_blake3"],
+                                       run_blake3=receipt["run_blake3"], save_blake3=receipt["save_blake3"])
+            for name, data in (("run", run), ("observations", stable), ("receipt", receipt)):
+                (folder / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
+        self.assertTrue(compare(self.left, self.right)["matches"])
+        stable["lives"]["1"]["bites"] += 1
+        (self.right / "observations.json").write_text(json.dumps(stable), encoding="utf-8")
+        self.assertFalse(compare(self.left, self.right)["matches"])
+        stable["execution"]["start_tick"] = 0
+        (self.right / "observations.json").write_text(json.dumps(stable), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "binding"):
+            compare(self.left, self.right)
+
     def test_all_processes_and_checks_keep_the_chosen_protocol(self):
         root = self.left.parent.parent
         binary = root / "world_epoch"

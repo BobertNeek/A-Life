@@ -109,6 +109,23 @@ untrusted source. The `verify` command repeats these checks and reconstructs the
 world and inventory without starting a GPU session. Resume runs the same checks
 before copying a single asset.
 
+New publications use `qualia.world_epoch.snapshot.v2` for both the receipt
+schema and `run.json`'s `snapshot_schema`. The run schema still distinguishes
+ordinary and experimental protocols. The observer pins the run it launches.
+Each `observations.json` carries an `execution` record with the protocol used
+to advance the world, the completed-work hold policy, start tick, prior receipt
+digest if resumed, and digests of the run and exact save. Replacing a run file
+and its receipt digest alone fails verification. Incomplete bindings fail too.
+The reader never follows a prior snapshot path from a run record.
+
+Earlier v1 snapshots, including the 72,000-tick worlds from `57723db8`, retain
+their declared protocols. Their `legacy-declaration` status permits private
+comparisons. A new segment binds its own execution even when it resumes a
+legacy source. Neither format establishes an uninterrupted history across runs.
+The archive inventory for a snapshot counts one manifest per living resident
+and two per death strictly after this segment's start, including the admission
+that preceded each retirement. Earlier deaths stay in the life observations.
+
 A new process can resume the verified snapshot in a separate writable directory.
 It restores the gameplay GPU, checks tick, population, biological state, passive
 statistics, and egg identities against the observations, then advances normally.
@@ -270,9 +287,10 @@ python -B scripts/check_world_epoch_resume.py --binary $exe --seed 240910 --boun
 ```
 
 This command plays through tick 3,001 and starts two more processes from the
-same tick 3,000 snapshot. It verifies the files with the production loader,
-compares the world, each brain, the active assets and the full observations,
-and checks each candidate's admission in its own archive. It compares the
+same tick 3,000 snapshot. It verifies the files with the production loader and
+checks each run's execution record separately. It compares the world, each
+brain, the active assets and all observations. Each candidate's admission is
+checked against its own archive. The script compares the
 schedule actually used at tick 3,001. The GPU duration measured during that
 tick is recorded separately for the following sample. It affects the sample's
 digest. The [production policy](../../crates/alife_core/src/activity.rs) ignores

@@ -3,7 +3,9 @@
 use std::{collections::BTreeSet, fs, io::Write, path::Path};
 
 use alife_archive::LineageLibraryConfig;
-use alife_core::{ArchiveLearnedCapturePolicy, BrainActivityPolicyV1, BrainScaleTier, PolicyBackend};
+use alife_core::{
+    sleep::SleepTrigger, ArchiveLearnedCapturePolicy, BrainActivityPolicyV1, BrainScaleTier, PolicyBackend,
+};
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuRuntimeProfile};
 use alife_world::PortableSaveFile;
 use serde_json::{json, Value};
@@ -11,7 +13,88 @@ use serde_json::{json, Value};
 use super::{check, drain, hash, observation::Observations, validate_founders, write_json, Protocol, Result};
 use crate::{AppShellLaunchConfig, GpuDurableSaveManifest, GpuLiveBrainRuntime};
 
-const SCHEMA: &str = "qualia.world_epoch.snapshot.v1";
+const LEGACY: &str = "qualia.world_epoch.snapshot.v1";
+pub(super) const SCHEMA: &str = "qualia.world_epoch.snapshot.v2";
+
+pub(super) struct Segment {
+    pub protocol: Protocol,
+    pub start_tick: u64,
+    pub parent_receipt: Option<String>,
+    pub run_blake3: String,
+}
+
+#[derive(serde::Serialize)]
+struct Publication<'a> {
+    #[serde(flatten)]
+    observations: &'a Observations,
+    execution: Value,
+}
+
+impl Segment {
+    fn execution(&self, save_blake3: &str) -> Value {
+        json!({
+            "protocol": self.protocol, "hold_completed": self.protocol != Protocol::Ordinary,
+            "start_tick": self.start_tick, "continuation_receipt_blake3": self.parent_receipt,
+            "run_blake3": self.run_blake3, "save_blake3": save_blake3,
+        })
+    }
+
+    fn verify(run: &Value, receipt: &Value, observations: &Value) -> Result<Self> {
+        let protocol = Protocol::from_run(run)?;
+        let tick = observations["tick"].as_u64().ok_or("missing observation tick")?;
+        let start_tick = run["start_tick"].as_u64().ok_or("missing segment start")?;
+        check(
+            start_tick <= tick && run["until_tick"].as_u64().is_some_and(|end| tick <= end),
+            "snapshot outside recorded segment",
+        )?;
+        let parent_receipt = match run.get("continuation_of") {
+            Some(Value::Null) if start_tick == 0 => None,
+            Some(parent) if parent["snapshot"].as_str().is_some_and(|path| !path.is_empty()) => {
+                let digest = parent["receipt_blake3"].as_str().ok_or("missing continuation receipt")?;
+                blake3::Hash::from_hex(digest)?;
+                Some(digest.to_owned())
+            }
+            _ => return Err("invalid segment start or continuation".into()),
+        };
+        let segment = Self {
+            protocol,
+            start_tick,
+            parent_receipt,
+            run_blake3: receipt["run_blake3"].as_str().ok_or("missing run digest")?.to_owned(),
+        };
+        let tag = observations.get("execution");
+        if receipt["schema"] == LEGACY {
+            check(
+                run.get("snapshot_schema").is_none() && tag.is_none(),
+                "partial execution binding in legacy snapshot",
+            )?;
+        } else {
+            let save = receipt["save_blake3"].as_str().ok_or("missing save digest")?;
+            check(
+                receipt["schema"] == SCHEMA
+                    && run["snapshot_schema"] == SCHEMA
+                    && run.get("protocol").is_some()
+                    && run.get("hold_completed").is_some()
+                    && tag == Some(&segment.execution(save)),
+                "snapshot execution binding mismatch",
+            )?;
+        }
+        Ok(segment)
+    }
+}
+
+fn matches_trigger(protocol: Protocol, trigger: Option<SleepTrigger>, completed: u32) -> bool {
+    match trigger {
+        None => completed == 0,
+        Some(
+            SleepTrigger::FatigueThreshold
+            | SleepTrigger::SeizureHyperactivity
+            | SleepTrigger::CatatoniaEnergyHypoplasia,
+        ) => true,
+        Some(SleepTrigger::RestOnsetV1) => protocol == Protocol::RestOnsetV1,
+        _ => false,
+    }
+}
 
 fn copy_assets(save: &PortableSaveFile, from: &Path, to: &Path) -> Result<()> {
     // The manifest validator rejects traversal and checks digests before any copy.
@@ -32,7 +115,7 @@ fn copy_assets(save: &PortableSaveFile, from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn match_population(save: &PortableSaveFile, observations: &Observations) -> Result<()> {
+fn match_population(save: &PortableSaveFile, observations: &Observations, protocol: Protocol) -> Result<()> {
     let cfg = &save.config;
     check(
         save.world.tick.raw() == observations.tick
@@ -53,6 +136,10 @@ fn match_population(save: &PortableSaveFile, observations: &Observations) -> Res
         let brain = creature.gpu_brain.as_ref().ok_or("resident without a GPU checkpoint")?;
         observations.match_sleep(creature.organism_id, brain.sleep)?;
         check(
+            matches_trigger(protocol, brain.sleep.last_trigger, brain.sleep.cycles_completed),
+            "resident sleep trigger differs from the executed protocol",
+        )?;
+        check(
             brain.organism_id == creature.organism_id
                 && brain.checkpoint_tick == save.world.tick
                 && brain.exact_cognitive_state.is_some()
@@ -70,6 +157,7 @@ pub(super) fn capture(
     output: &Path,
     runtime: &mut GpuLiveBrainRuntime,
     observations: &Observations,
+    segment: &Segment,
 ) -> Result<alife_world::AssetManifest> {
     drain(runtime)?;
     let tick = observations.tick;
@@ -77,7 +165,7 @@ pub(super) fn capture(
     let complete = output.join(format!("{tick:08}"));
     fs::create_dir(&partial)?;
     let exact = runtime.capture_portable_checkpoint()?;
-    match_population(&exact, observations)?;
+    match_population(&exact, observations, segment.protocol)?;
     observations.match_world(runtime.world())?;
     let assets = partial.join("assets");
     copy_assets(&exact, &output.join("work"), &assets)?;
@@ -104,8 +192,13 @@ pub(super) fn capture(
             "birth_manifest_in_this_run": runtime.archive_birth_manifest(id).ok_or("missing birth receipt")?.to_string(),
         }));
     }
-    write_json(&partial.join("observations.json"), observations)?;
     let run_bytes = fs::read(output.join("run.json"))?;
+    check(blake3::hash(&run_bytes).to_string() == segment.run_blake3, "run record changed during execution")?;
+    let save_blake3 = hash(&path)?;
+    write_json(
+        &partial.join("observations.json"),
+        &Publication { observations, execution: segment.execution(&save_blake3) },
+    )?;
     let mut run_copy = fs::File::create_new(partial.join("run.json"))?;
     run_copy.write_all(&run_bytes)?;
     run_copy.sync_all()?;
@@ -117,13 +210,15 @@ pub(super) fn capture(
             "review_only": true, "promotion_performed": false, "living_adults": candidates,
         }),
     )?;
+    let manifests = runtime.lineage_archive_manifest_count()?.ok_or("missing lineage archive")?;
+    check(manifests == observations.archive_manifests(segment.start_tick)?, "archive inventory mismatch")?;
     let receipt = json!({
         "schema": SCHEMA, "summary": summary, "snapshot_reopened": true,
-        "archive_manifests_this_run": runtime.lineage_archive_manifest_count()?.ok_or("missing lineage archive")?,
+        "archive_manifests_this_run": manifests,
         "exact_residents": exact.creatures.len(), "asset_entries": exact.assets.entries.len(),
-        "save_blake3": hash(&path)?, "observations_blake3": hash(&partial.join("observations.json"))?,
+        "save_blake3": save_blake3, "observations_blake3": hash(&partial.join("observations.json"))?,
         "candidates_blake3": hash(&partial.join("candidates.json"))?,
-        "run_blake3": blake3::hash(&run_bytes).to_hex().to_string(),
+        "run_blake3": segment.run_blake3,
     });
     write_json(&partial.join("receipt.json"), &receipt)?;
     fs::rename(partial, complete)?;
@@ -133,23 +228,37 @@ pub(super) fn capture(
 
 fn read_snapshot(source: &Path, expected: Option<Protocol>) -> Result<(Observations, PortableSaveFile, Value)> {
     let receipt: Value = serde_json::from_slice(&fs::read(source.join("receipt.json"))?)?;
-    check(receipt["schema"] == SCHEMA && receipt["snapshot_reopened"] == true, "not a published World Epoch snapshot")?;
-    for file in ["save", "observations", "candidates"] {
+    check(
+        (receipt["schema"] == SCHEMA || receipt["schema"] == LEGACY) && receipt["snapshot_reopened"] == true,
+        "not a published World Epoch snapshot",
+    )?;
+    for file in ["save", "candidates"] {
         check(
             receipt[format!("{file}_blake3")] == hash(&source.join(format!("{file}.json")))?,
             "snapshot digest mismatch",
         )?;
     }
-    let mut run_path = source.join("run.json");
-    if !run_path.try_exists()? {
-        // The first runner wrote one shared run record in the seed directory.
-        run_path = source.parent().ok_or("missing source directory")?.join("run.json");
-    }
-    check(receipt["run_blake3"] == hash(&run_path)?, "run record digest mismatch")?;
-    let run: Value = serde_json::from_slice(&fs::read(run_path)?)?;
-    let recorded = Protocol::from_run(&run)?;
-    check(expected.is_none_or(|protocol| protocol == recorded), "cannot change protocol on resume")?;
-    let observations: Observations = serde_json::from_slice(&fs::read(source.join("observations.json"))?)?;
+    let data = fs::read(source.join("observations.json"))?;
+    check(receipt["observations_blake3"] == blake3::hash(&data).to_string(), "snapshot digest mismatch")?;
+    let local = source.join("run.json");
+    let shared = source.parent().ok_or("missing source directory")?.join("run.json");
+    let bytes = if local.try_exists()? {
+        let bytes = fs::read(local)?;
+        check(!shared.try_exists()? || fs::read(shared)? == bytes, "snapshot and parent run records disagree")?;
+        bytes
+    } else {
+        fs::read(shared)?
+    };
+    check(receipt["run_blake3"] == blake3::hash(&bytes).to_string(), "run record digest mismatch")?;
+    let run: Value = serde_json::from_slice(&bytes)?;
+    let segment = Segment::verify(&run, &receipt, &serde_json::from_slice(&data)?)?;
+    check(expected.is_none_or(|protocol| protocol == segment.protocol), "cannot change protocol on resume")?;
+    // Keep the original typed observation decoder for both generations.
+    let observations: Observations = serde_json::from_slice(&data)?;
+    check(
+        receipt["archive_manifests_this_run"] == observations.archive_manifests(segment.start_tick)?,
+        "archive inventory mismatch",
+    )?;
     check(
         run["seed"] == observations.seed
             && run["selection"] == "CertifiedStandard2048"
@@ -171,7 +280,7 @@ fn read_snapshot(source: &Path, expected: Option<Protocol>) -> Result<(Observati
     let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(source.join("save.json"), &assets)?;
     check(manifest.load_sleep_transaction_journal(&loaded)?.entries.is_empty(), "snapshot has a later sleep journal")?;
     let save = &loaded.save;
-    match_population(save, &observations)?;
+    match_population(save, &observations, segment.protocol)?;
     let world = save.restore_headless_world()?;
     super::validate_ecology(&world)?;
     if observations.tick == 0 {
@@ -198,6 +307,9 @@ pub fn verify_snapshot(source: &Path) -> Result<Value> {
 mod restart;
 #[cfg(test)]
 mod voluntary_speech;
+
+#[cfg(test)]
+mod evidence_tests;
 
 fn restore_runtime(save: &PortableSaveFile, assets: &Path, work: &Path) -> Result<GpuLiveBrainRuntime> {
     copy_assets(save, assets, work)?;

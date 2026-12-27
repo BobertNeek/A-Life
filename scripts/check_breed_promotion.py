@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 
 import n2048_rooms as rooms
 import n2048_scoring as survival
+from run_world_epoch import snapshot_run, verify_publication
 
 SCRIPTS = Path(__file__).resolve().parent
 PARENT = "17ecdfcb365ebe75505839e132d3645245eecaf9c89ca34e731c4edc82b8c965"
@@ -23,6 +24,7 @@ DESIGNS = "9c0f3da62ce637a95e4130d7d25ef36450946c6981696fb00cbb61b2c9bf76c2"
 CARD = "2852ecb5412e344dd614063535e67c6fbac4e5f68c6e389c1db25c40611b565e"
 DEV = (11, 29)
 ROUNDS = 3
+ORDINARY_TRIGGERS = ("FatigueThreshold", "SeizureHyperactivity", "CatatoniaEnergyHypoplasia")
 HOLDS = [
     "Independent blind comparison required by the locked v2 promotion policy",
     "Long Gardens requires a supported native breed stage with continuous lifetime evidence",
@@ -71,8 +73,19 @@ def member(report, organism_id):
 
 
 def reviewed_member(exe, snapshot, organism_id, *, recovery=False):
+    snapshot = Path(snapshot)
     candidate = json.loads(subprocess.check_output([exe, "inspect-epoch", snapshot]))
     epoch = candidate["world_epoch"]
+    run = snapshot_run(snapshot)
+    receipt = read(snapshot / "receipt.json")
+    publication = verify_publication(run, receipt, read(snapshot / "observations.json"))
+    require(same_json(epoch["publication"], publication)
+            and receipt["run_blake3"] == epoch["run_blake3"]
+            and receipt["save_blake3"] == epoch["save_blake3"] == candidate["save_blake3"]
+            and run.get("protocol", "ordinary") == epoch["run"]["declared_protocol"]
+            and run["start_tick"] == epoch["run"]["start_tick"]
+            and epoch["run"]["resumed"] is (run["continuation_of"] is not None),
+            "World Epoch inspection differs from the supplied publication")
     require(organism_id in epoch["reviewed_ids"], "ID absent from the World Epoch shortlist")
     row = member(candidate, organism_id)
     evidence = row["learning_evidence"]
@@ -84,8 +97,9 @@ def reviewed_member(exe, snapshot, organism_id, *, recovery=False):
                 "Build breed_promotion with world-epoch to verify the colony publication")
         require(epoch["run"]["declared_protocol"] == "ordinary" and candidate["test_fixture"] is False,
                 "Experimental snapshots are outside the ordinary protocol. Use --save for private evidence.")
-        require(all(r["gpu_last_trigger"] not in ("RestOnsetV1", "ForcedRequest", "RecoveryProtocol")
-                    and (not r["gpu_cycles_completed"] or r["gpu_last_trigger"]) for r in candidate["residents"]),
+        require(all(r["gpu_last_trigger"] in ORDINARY_TRIGGERS
+                    or (r["gpu_last_trigger"] is None and r["gpu_cycles_completed"] == 0)
+                    for r in candidate["residents"]),
                 "Ambiguous or non-ordinary sleep history. Use --save for private evidence.")
         # An observed unchanged bank is evidence against selection. Missing
         # birth weights are common for hatchlings and remain unknown.
@@ -177,7 +191,13 @@ def source_kind(receipt):
         return "test-fixture"
     if "world_epoch" not in receipt:
         return "standalone-save"
-    return "epoch-continuation" if receipt["world_epoch"]["run"]["resumed"] else "epoch-publication"
+    epoch = receipt["world_epoch"]
+    if epoch["run"]["resumed"]:
+        return "epoch-continuation"
+    if epoch["publication"]["protocol_evidence"] == "legacy-declaration":
+        return "legacy-epoch"
+    require(epoch["publication"]["protocol_evidence"] == "bound-segment", "Unknown epoch provenance")
+    return "epoch-publication"
 
 
 def select(args):

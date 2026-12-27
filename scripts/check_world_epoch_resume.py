@@ -16,7 +16,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from run_world_epoch import SLEEP_ARMS, digest, read, reopen, verify, write
+from run_world_epoch import BOUND, SLEEP_ARMS, digest, read, reopen, verify, verify_publication, write
 
 
 def comparable_save(snapshot: Path) -> tuple[dict, dict]:
@@ -56,6 +56,17 @@ def comparable_candidates(snapshot: Path) -> dict:
     return candidates
 
 
+def comparable_observations(snapshot: Path, receipt: dict) -> str:
+    # Native reopen checked the whole file. An uninterrupted segment and a
+    # restore intentionally differ in their execution metadata alone.
+    if receipt.get("schema") != BOUND:
+        return receipt["observations_blake3"]
+    observed = read(snapshot / "observations.json")
+    verify_publication(read(snapshot / "run.json"), receipt, observed)
+    del observed["execution"]
+    return json.dumps(observed, sort_keys=True, allow_nan=False)
+
+
 def compare(before: Path, after: Path) -> dict:
     a, source_samples = comparable_save(before)
     b, resumed_samples = comparable_save(after)
@@ -68,7 +79,9 @@ def compare(before: Path, after: Path) -> dict:
         if fields:
             neural[identity] = fields
     left, right = [read(p / "receipt.json") for p in (before, after)]
-    receipts = [k for k in ("summary", "observations_blake3") if left[k] != right[k]]
+    receipts = [] if left["summary"] == right["summary"] else ["summary"]
+    if comparable_observations(before, left) != comparable_observations(after, right):
+        receipts.append("observations")
     if comparable_candidates(before) != comparable_candidates(after):
         receipts.append("candidates")
     return {"matches": not (diff or receipts), "changed_save_fields": diff,
