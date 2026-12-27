@@ -270,6 +270,11 @@ impl Fvr05ProductionUxSettings {
         let read = || -> Result<Self, GameAppShellError> {
             let mut settings = Self::from_json_file(path)?;
             settings.refresh_runtime_context(&fallback);
+            // Headless is a command for this session. Replaying it from a
+            // profile on startup or Load would silently close the window.
+            if settings.playback_mode() == ProductionRunMode::HeadlessMaxSpeed {
+                settings.run_mode = Some(fallback.playback_mode());
+            }
             for (id, bindings) in &fallback.speech_word_bindings_by_save {
                 settings.speech_word_bindings_by_save.entry(id.clone()).or_insert_with(|| bindings.clone());
             }
@@ -1575,6 +1580,29 @@ mod tests {
                 mode
             );
         }
+    }
+
+    #[test]
+    fn persisted_headless_mode_cannot_start_a_hidden_session() {
+        let (fixture, mut launch) = fvr05_test_launch();
+        launch.ui_settings_path = Some(fixture.0.join("profile.json"));
+        let path = launch.interface_settings_path();
+        assert!(!default_player_settings_path_for_launch(&launch).exists());
+        let mut current = Fvr05ProductionUxSettings::default_for_launch(
+            &launch,
+            &fvr05_test_diagnostics(&launch),
+            &fvr05_test_save_metadata(),
+        );
+        let mut persisted = current.clone();
+        persisted.run_mode = Some(ProductionRunMode::HeadlessMaxSpeed);
+        persisted.to_json_file(&path).unwrap();
+        for mode in [ProductionRunMode::OneX, ProductionRunMode::TwoX, ProductionRunMode::HeadlessMaxSpeed] {
+            current.run_mode = Some(mode);
+            let (loaded, warning) = Fvr05ProductionUxSettings::load_or_recover(&path, current.clone());
+            assert!(warning.is_none());
+            assert_eq!(loaded.playback_mode(), mode);
+        }
+        assert_eq!(Fvr05ProductionUxSettings::from_json_file(path).unwrap(), persisted);
     }
 
     #[test]

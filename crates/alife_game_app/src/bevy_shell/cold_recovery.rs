@@ -27,15 +27,6 @@ fn interactive(launch: &ProductionVoxelLaunchConfig) -> bool {
         && std::env::var("ALIFE_BACKGROUND_RENDER").as_deref() != Ok("1")
 }
 
-// Match preflight precedence. A persisted headless mode can drive startup
-// when neither an explicit speed nor a player-settings file supersedes it.
-fn saved_headless(launch: &ProductionVoxelLaunchConfig) -> bool {
-    launch.run_mode.is_none()
-        && !crate::default_player_settings_path_for_launch(launch).exists()
-        && crate::Fvr05ProductionUxSettings::from_json_file(launch.interface_settings_path())
-            .is_ok_and(|settings| settings.playback_mode() == ProductionRunMode::HeadlessMaxSpeed)
-}
-
 // Read the authority and its referenced assets and journal without opening a
 // lineage library, constructing a GPU runtime, migrating or publishing anything.
 fn inspect(launch: &ProductionVoxelLaunchConfig, path: &Path) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
@@ -188,7 +179,7 @@ pub fn run_production_voxel_player_window(
         ProductionWorldSource::LoadExisting => unavailable("The launcher Island is missing."),
         ProductionWorldSource::NewGame { .. } => return Err(unavailable("Use New Game separately from Play")),
     };
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() || saved_headless(&launch) {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(failure);
     }
     let Some(choice) = choose(&launch, failure, io::stdin().lock(), io::stdout().lock())? else {
@@ -209,6 +200,9 @@ fn prepare_choice(
     {
         return Err(unavailable("Recovery requires the selected World in a graphical session"));
     }
+    // Confirmation authorizes loading this World. Keep the worker paused
+    // through startup and the initial menu dismissal until the player resumes.
+    summary.ui_settings.paused = true;
     summary.ui_settings.selected_stable_id = None;
     summary.ui_settings.follow_selection = false;
     // A managed slot is itself the durable target. Never copy a template or

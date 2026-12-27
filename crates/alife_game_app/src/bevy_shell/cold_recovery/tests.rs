@@ -148,7 +148,11 @@ fn a_link_to_another_save_is_never_a_recovery_destination() {
 #[test]
 #[ignore = "Requires Vulkan and production assets. Isolated silent windowless app."]
 fn cold_load_then_confirm_another_world_with_a_malformed_profile() {
-    use crate::bevy_shell::{build_production_voxel_frontend_app_shell_inner, ProductionGpuBrainRuntimeResource};
+    use crate::bevy_shell::{
+        build_production_voxel_frontend_app_shell_inner, live_tick_worker::LiveTickWorker,
+        ProductionGpuBrainRuntimeResource, ProductionGpuBrainTickScheduleResource,
+        PRODUCTION_GPU_STARTUP_RENDER_FRAMES,
+    };
     use crate::Fvr05ProductionUxStateResource;
     use bevy::input::keyboard::{Key, KeyboardInput, NativeKey};
     use bevy::input::ButtonState;
@@ -184,9 +188,8 @@ fn cold_load_then_confirm_another_world_with_a_malformed_profile() {
     let reference = "assets/tiny_generated_weights_ref.json";
     fs::copy(launch.app_launch.asset_root.join(reference), assets.join(reference)).unwrap();
     launch.app_launch.asset_root = assets.clone();
-    launch.app_launch.start_paused = true;
+    launch.app_launch.start_paused = false;
     launch.require_gpu = true;
-    launch.dry_run = true;
     launch.ui_settings_path = Some(root.path().join("profile.json"));
     launch.world_source = ProductionWorldSource::NewGame { seed: 261227 };
     let (_, original, runtime) = prepare_production_runtime(&launch).unwrap();
@@ -195,21 +198,41 @@ fn cold_load_then_confirm_another_world_with_a_malformed_profile() {
     let (_, loaded) = GpuDurableSaveManifest::open_loaded(&launcher, &assets).unwrap();
     let first = slot(root.path(), 2);
     GpuDurableSaveManifest::publish_snapshot(&first, &assets, &loaded.save).unwrap();
-    fs::write(&launcher, b"{broken").unwrap();
-    let profile = launch.interface_settings_path();
-    fs::write(&profile, b"{bad preferences").unwrap();
     launch.world_source = ProductionWorldSource::LoadExisting;
     launch.resume_island(261227).unwrap();
+    let profile = launch.interface_settings_path();
+    let mut saved = original.ui_settings;
+    saved.paused = false;
+    saved.run_mode = Some(ProductionRunMode::HeadlessMaxSpeed);
+    saved.to_json_file(&profile).unwrap();
+    assert!(!crate::default_player_settings_path_for_launch(&launch).exists());
+    let summary = crate::run_production_voxel_frontend_preflight(&launch).unwrap();
+    assert_eq!(summary.ui_settings.playback_mode(), ProductionRunMode::OneX);
+    fs::write(&launcher, b"{broken").unwrap();
+    fs::write(&profile, b"{bad preferences").unwrap();
     let failure = prepare_production_runtime(&launch).err().unwrap();
     assert!(launcher_save_failed(&launch, &failure));
     let choice = choose(&launch, failure, &b"2\nyes\n"[..], io::sink()).unwrap().unwrap();
     let (summary, runtime, save) = prepare_choice(&mut launch, &choice).unwrap();
     assert!(summary.ui_settings_load_error.is_some());
+    assert!(!summary.dry_run && summary.ui_settings.paused);
     assert_eq!(summary.save_path, first);
     assert_eq!(runtime.world().tick(), loaded.save.world.tick);
+    // Suppress window/audio plugins only. The admitted summary still installs
+    // the desktop tick worker and the real menu close system.
+    launch.dry_run = true;
     let (mut app, _) = build_production_voxel_frontend_app_shell_inner(&launch, summary, runtime, Some(save)).unwrap();
-    app.init_resource::<bevy::ecs::message::Messages<bevy::a11y::ActionRequest>>();
-    app.update();
+    app.add_message::<bevy::window::WindowCloseRequested>()
+        .init_resource::<bevy::ecs::message::Messages<bevy::a11y::ActionRequest>>();
+    assert!(app.world().get_non_send::<LiveTickWorker>().is_some());
+    for _ in 0..PRODUCTION_GPU_STARTUP_RENDER_FRAMES + 2 {
+        app.update();
+        assert!(app.world().resource::<ProductionGpuBrainTickScheduleResource>().is_paused());
+    }
+    assert_eq!(
+        app.world().non_send::<ProductionGpuBrainRuntimeResource>().runtime.world().tick(),
+        loaded.save.world.tick
+    );
     assert!(!menu::is_open(app.world().resource::<menu::MenuState>()));
     assert_eq!(app.world().resource::<Fvr05ProductionUxStateResource>().source_save_path, first);
 
