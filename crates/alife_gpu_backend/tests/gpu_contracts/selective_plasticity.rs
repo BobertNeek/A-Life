@@ -1,7 +1,7 @@
 //! Matched native GPU controls. The R86 trace is also run without the research feature.
 use alife_core::{
-    BodyEventDelta, BrainCapacityClass, BrainPhenotype, CanonicalDigestBuilder, CreatureGenome, OrganismId,
-    PhenotypeCompiler, PhenotypeCompilerInputs, SensorProfile, Tick,
+    dendritic::InheritedNeuralWiring, BodyEventDelta, BrainCapacityClass, BrainPhenotype, CanonicalDigestBuilder,
+    CreatureGenome, CreaturePhenotype, OrganismId, PhenotypeCompiler, PhenotypeCompilerInputs, SensorProfile, Tick,
 };
 use alife_gpu_backend::GpuClosedLoopBackend;
 
@@ -11,22 +11,31 @@ use crate::{sealed_reward_for_development, sleep::stage_sleep, support};
 #[path = "selective_growth.rs"]
 mod growth;
 
-fn r86() -> (PhenotypeCompilerInputs, BrainPhenotype, alife_core::CreaturePhenotype) {
+#[cfg(feature = "n4096-selective-plasticity")]
+#[path = "selective_natural.rs"]
+mod natural;
+
+fn r86_germline() -> (PhenotypeCompilerInputs, InheritedNeuralWiring, CreaturePhenotype) {
     let base: PhenotypeCompilerInputs =
         serde_json::from_slice(include_bytes!("../../../../assets/founders/standard-n2048-r86/compiler-inputs.json"))
             .unwrap();
     let mut donor: CreatureGenome =
         serde_json::from_slice(include_bytes!("../../../../assets/founders/standard-n2048-r86/donor-genome.json"))
             .unwrap();
-    let wiring: alife_core::dendritic::InheritedNeuralWiring =
+    let wiring: InheritedNeuralWiring =
         serde_json::from_slice(include_bytes!("../../../../assets/founders/standard-n2048-r86/inherited-wiring.json"))
             .unwrap();
     assert_eq!(donor.express().unwrap().brain_genome, *base.genome());
     assert_eq!(wiring.dendritic_branches.branches().len(), 512);
     assert_eq!(wiring.vnext_sparse_edges.len(), 18);
     donor.brain.construction.n2048_germline_branches = Some(512);
-    donor.brain.construction.inherited_wiring = Some(wiring.into());
+    donor.brain.construction.inherited_wiring = Some(wiring.clone().into());
     let physiology = donor.bind_newborn_foundation().unwrap().express().unwrap();
+    (base, wiring, physiology)
+}
+
+fn r86() -> (PhenotypeCompilerInputs, BrainPhenotype, CreaturePhenotype) {
+    let (base, _, physiology) = r86_germline();
     let capacity = BrainCapacityClass::n2048();
     let inputs = PhenotypeCompilerInputs::try_new_with_n2048_candidate(
         physiology.brain_genome.clone(),

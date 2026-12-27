@@ -72,13 +72,13 @@ sleep without inventing replay history.
 
 ## R86 audit and controls
 
-The starting revision is `ec60b8cff2a1a8336a1b6e999ff1738f03b60703`.
+The original recruitment audit started at `ec60b8cff2a1a8336a1b6e999ff1738f03b60703`.
 The bundled compiler inputs produced 32,768 inherited rows. None used
 disabled receptor index zero. All 32,768 expansion rows began with zero
-alpha and receptor index zero. The exhaustive recruitment test found
-23,040 eligible recurrent peers and checked their endpoints, rates and
-identities against the original. The other 9,728 rows comprise decoder
-rows and inhibitory seeds. No rows are recruited implicitly.
+alpha and receptor index zero. The recruitment test covered 23,040
+non-inhibitory recurrent peers and checked their endpoints and receptor
+identities against the original. It excluded 8,192 decoder rows and 1,536
+lateral inhibition rows. No rows are recruited implicitly.
 
 | Target lobe | Original neurons | Inbound rows | Recruitable peers |
 | --- | ---: | ---: | ---: |
@@ -99,7 +99,7 @@ candidate logits, motor selections, waking receipts and weights, sleep
 promotion and replay, both active banks and a post-sleep checkpoint.
 The checkpoint is restored into a fresh GPU session.
 
-For the N4096 comparisons a validated checkpoint supplies matched eligibility
+For the controlled N4096 comparisons a validated checkpoint supplies matched eligibility
 traces of 0.625 after one sealed outcome. A second real measured outcome
 provides credit. The experiment varies receptor activation, the mask and
 developmental state while keeping the task fixed. These controls test the
@@ -111,3 +111,39 @@ cargo test --locked -j 2 -p alife_core --features n4096-selective-plasticity --l
 cargo test --locked -j 2 -p alife_gpu_backend --features gpu-tests --test gpu_contracts selective_plasticity -- --nocapture --test-threads=1
 cargo test --locked -j 2 -p alife_gpu_backend --features gpu-tests,n4096-selective-plasticity --test gpu_contracts selective_plasticity -- --nocapture --test-threads=1
 ```
+
+## Can a recruited peer generate its own eligibility?
+
+At `310088e5`, the [growth compiler](../../../crates/alife_core/src/phenotype/migration.rs)
+sets all 2,048 added neurons' update gains (`leak`) to zero. Recruitment
+changes only alpha and the receptor index. The [recurrent kernel](../../../crates/alife_gpu_backend/shaders/closed_loop_recurrent.wgsl)
+therefore retains each neuron's zero initial activation on every microstep,
+even with a chemical threshold shift. Both endpoints of every recruited
+peer are in this half. Their [eligibility increment](../../../crates/alife_gpu_backend/shaders/closed_loop_eligibility.wgsl)
+is the product of the source and target activations. From a clean start
+the predicted support is **0 of 23,040**. This is a code-level prediction.
+
+Run the [unseeded hardware comparison](../../../crates/alife_gpu_backend/tests/gpu_contracts/selective_natural.rs)
+separately to measure that prediction.
+
+```powershell
+cargo test --locked -j 2 -p alife_gpu_backend --features gpu-tests,n4096-selective-plasticity --test gpu_contracts -- selective_plasticity::natural::r86_natural_reserve_eligibility_and_restore --exact --nocapture --test-threads=1
+```
+
+Both arms start from the certified compiler inputs and separately transported
+wiring. They see the same four terrain actions and three observations with
+an audible cue, silence, then the cue again. Decisions precede successive
+metabolic boundaries at ticks 1001, 1007 and 1013. The unchanged migration
+exposes its staged traces before discarding each decision. The recruited
+copy protects all 32,768 inherited rows and seals its GPU-selected commands
+against the body's measured one-tick changes. No world action is executed.
+There are no injected body events, chemical overrides or seeded traces.
+
+The test reports active neurons, scheduled peers, coactivity, eligibility,
+credit lanes and actual fast-weight changes. It checks inherited traces as
+a positive control, verifies protected banks after each commit, and compares
+the entire restored checkpoint and live topology after rebuilding the plan.
+This probes passive physiology and neural support only. A subsequent test
+of useful learning needs a separate research migration with nonzero update
+gain and a grounded input path into the reserve. It should demonstrate
+coactivity before testing any action-dependent benefit.
