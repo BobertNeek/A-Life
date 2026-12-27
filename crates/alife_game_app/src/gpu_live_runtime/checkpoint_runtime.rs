@@ -93,9 +93,54 @@ impl GpuLiveBrainRuntime {
             .collect()
     }
 
+    /// A paused drain returns the durability lease even if no gameplay tick
+    /// has consumed the Completed permit yet. Reopen its journal writer only
+    /// for gameplay, retaining the original capture and rollback evidence.
+    fn resume_paused_completed_sleep(
+        &mut self,
+        permit: DurableCompletedCheckpointPermitV1,
+    ) -> Result<(), GameAppShellError> {
+        permit.validate_restored_provenance()?;
+        let durability = self.checkpoint_durability.as_ref().ok_or(ScaffoldContractError::MissingPhaseData)?;
+        if durability.published.digest != permit.published().digest
+            || !durability.published.same_exact_save(permit.published())
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+        }
+        // Coalescing compares the original transaction's base. A capture
+        // replaced that base, whereas a restored recommit started from it.
+        let expected_base_digest = match &permit {
+            DurableCompletedCheckpointPermitV1::Captured(success) => success.expected_base_digest.clone(),
+            DurableCompletedCheckpointPermitV1::Restored(restored) => restored.published.digest.as_str().to_string(),
+        };
+        self.exact_checkpoint_coordinator.resume_completed_sleep_permit(
+            permit.transaction_id(),
+            permit.checkpoint_tick(),
+            expected_base_digest,
+        )?;
+        self.exact_checkpoint_transaction_started_at = self.performance_measurement_enabled.then(Instant::now);
+        self.performance_metrics.exact_checkpoint_transactions_started =
+            self.performance_metrics.exact_checkpoint_transactions_started.saturating_add(1);
+        let durability = self.checkpoint_durability.take().expect("validated durability lease");
+        let worker = spawn_exact_population_checkpoint_recommit_worker(durability);
+        self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::AwaitingJournal { permit, worker };
+        Ok(())
+    }
+
     pub(super) fn preflight_sleep_journal_tick(
         &mut self,
     ) -> Result<Option<GpuLiveNoProgressReason>, GameAppShellError> {
+        if self.paused_completed_sleep_permit.is_some() && !self.persistence_idle_for_shutdown() {
+            // Play can be pressed before the paused writer has returned its lease.
+            return Ok(Some(GpuLiveNoProgressReason::CheckpointPublicationPending));
+        }
+        if let Some(permit) = self.paused_completed_sleep_permit.take() {
+            if let Err(error) = self.resume_paused_completed_sleep(*permit) {
+                self.exact_checkpoint_coordinator.fail_stop();
+                self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::Failed;
+                return Err(error);
+            }
+        }
         let pop = self.prospective_live_organism_ids().len();
         let reserve = validate_sleep_journal_population(pop, self.backend.runtime_profile().max_hot_brains)?;
         let cap = self.prospective_sleep_journal_capacity(pop)?;
@@ -624,6 +669,9 @@ impl GpuLiveBrainRuntime {
             let handles: Vec<_> = self.handles.values().copied().collect();
             self.post_irreversible_gpu_commit_fail_stop_armed = true;
             let ticket = self.backend.submit_exact_population_capture(tick, transaction_id, &handles)?;
+            // A fresh save, even at the same paused tick, supersedes the old
+            // permit. Its own validated Completed boundary can be parked again.
+            self.paused_completed_sleep_permit = None;
             let captured_edges: Vec<_> = host
                 .brains
                 .iter()
@@ -925,6 +973,20 @@ impl GpuLiveBrainRuntime {
                 return Err(e);
             }
         };
-        self.dispatch_finalize_exact_worker(tx, worker, worker_promotions, authorities, !promotions.is_empty())
+        self.dispatch_finalize_exact_worker(tx, worker, worker_promotions, authorities, !promotions.is_empty())?;
+        // A retired sleeper in an older capture cannot consume a permit.
+        // Never reopen a writer for an empty promotion batch in that case.
+        if promotions.is_empty()
+            && permit.published().save.creatures.iter().any(|creature| {
+                let Some(brain) = &creature.gpu_brain else { return false };
+                let raw = creature.organism_id.raw();
+                matches!(brain.sleep.consolidation, ConsolidationState::Completed { .. })
+                    && self.handles.contains_key(&raw)
+                    && self.residents.get(&raw).is_some_and(|resident| resident.sleep_scheduler.state() == brain.sleep)
+            })
+        {
+            self.paused_completed_sleep_permit = Some(Box::new(permit));
+        }
+        Ok(())
     }
 }

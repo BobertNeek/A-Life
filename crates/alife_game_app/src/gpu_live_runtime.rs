@@ -3924,6 +3924,7 @@ pub struct GpuLiveBrainRuntime {
     manual_checkpoint_status: GpuManualCheckpointStatus,
     exact_checkpoint_coordinator: ExactPopulationCheckpointCoordinatorV1,
     exact_checkpoint_work: ExactPopulationCheckpointRuntimeWorkV1,
+    paused_completed_sleep_permit: Option<Box<DurableCompletedCheckpointPermitV1>>,
     lineage_library: Option<LineageLibrary>,
     lineage_run_id: Option<String>,
     #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
@@ -5007,8 +5008,8 @@ impl GpuLiveBrainRuntime {
         if requires_checkpoint_reconciliation {
             runtime.persist_sleep_checkpoint_boundary()?;
         }
-        // A restored Completed permit must reach the first ordinary tick.
-        // A shutdown drain would finalize it without committing sleep.
+        // Only an ordinary tick may commit sleep. A menu drain can release
+        // the writer and keep the validated permit until that tick.
         Ok(runtime)
     }
 
@@ -6095,6 +6096,7 @@ impl GpuLiveBrainRuntime {
             manual_checkpoint_status: GpuManualCheckpointStatus::Idle,
             exact_checkpoint_coordinator: ExactPopulationCheckpointCoordinatorV1::default(),
             exact_checkpoint_work: ExactPopulationCheckpointRuntimeWorkV1::Idle,
+            paused_completed_sleep_permit: None,
             lineage_library,
             lineage_run_id,
             retained_curated_founder_operation: None,

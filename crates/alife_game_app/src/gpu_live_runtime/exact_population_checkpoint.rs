@@ -157,6 +157,28 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         Ok(D::Started { transaction_id })
     }
 
+    /// Resume only the journal half of the last installed permit. Its GPU
+    /// generation was already consumed by capture or restore admission.
+    pub(super) fn resume_completed_sleep_permit(
+        &mut self,
+        transaction_id: u64,
+        checkpoint_tick: Tick,
+        expected_base_digest: String,
+    ) -> Result<(), ScaffoldContractError> {
+        if self.stage != ExactPopulationCheckpointStageV1::Idle
+            || self.active.is_some()
+            || self.pending_manual.is_some()
+            || self.checkpoint_needed_after_current
+            || transaction_id.checked_add(1) != Some(self.next_transaction_id)
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
+        self.active =
+            Some(ExactPopulationCheckpointIdentityV1::try_new(transaction_id, checkpoint_tick, expected_base_digest)?);
+        self.stage = ExactPopulationCheckpointStageV1::DurablePermitInstalled;
+        Ok(())
+    }
+
     pub(super) fn admit_durable_recommit(
         &mut self,
         checkpoint_tick: Tick,
@@ -356,5 +378,30 @@ mod tests {
             D::Busy
         );
         assert_eq!(format!("{c:?}"), snap);
+    }
+
+    #[test]
+    fn paused_completed_sleep_resumes_only_the_latest_idle_generation() {
+        let mut c = ExactPopulationCheckpointCoordinatorV1::default();
+        let tick = Tick::new(12);
+        let finish = |c: &mut ExactPopulationCheckpointCoordinatorV1| {
+            c.transition(S::DeferredJournalPublishing).unwrap();
+            c.transition(S::Complete).unwrap();
+            assert!(!c.finish().unwrap());
+        };
+        let first = c.admit_durable_recommit(tick, "first".into()).unwrap();
+        assert!(c.resume_completed_sleep_permit(first, tick, "first".into()).is_err());
+        finish(&mut c);
+        let second = c.admit_durable_recommit(tick, "second".into()).unwrap();
+        finish(&mut c);
+        assert!(c.resume_completed_sleep_permit(first, tick, "first".into()).is_err());
+        assert!(c.resume_completed_sleep_permit(second, tick, String::new()).is_err());
+        assert_eq!(c.stage(), S::Idle);
+        c.resume_completed_sleep_permit(second, tick, "second".into()).unwrap();
+        assert_eq!(c.stage(), S::DurablePermitInstalled);
+        assert_eq!(c.active_identity().unwrap().transaction_id, second);
+        assert_eq!(c.take_pending_manual_after_durable_permit().unwrap(), None);
+        finish(&mut c);
+        assert_eq!(c.request_exact(tick, "next".into()).unwrap(), D::Started { transaction_id: second + 1 });
     }
 }
