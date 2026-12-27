@@ -79,7 +79,7 @@ impl GpuLiveBrainRuntime {
                             let worker = spawn_exact_population_checkpoint_worker(
                                 transaction_id,
                                 expected_base_digest.clone(),
-                                host,
+                                *host,
                                 capture,
                                 context,
                                 durability,

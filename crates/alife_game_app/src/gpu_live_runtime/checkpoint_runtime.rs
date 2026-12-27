@@ -636,7 +636,7 @@ impl GpuLiveBrainRuntime {
             self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::Capture {
                 transaction_id,
                 expected_base_digest,
-                host,
+                host: Box::new(host),
                 context,
                 ticket,
             };

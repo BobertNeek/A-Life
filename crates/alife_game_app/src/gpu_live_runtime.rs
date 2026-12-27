@@ -1560,7 +1560,7 @@ enum ExactPopulationCheckpointRuntimeWorkV1 {
     Capture {
         transaction_id: u64,
         expected_base_digest: String,
-        host: ExactPopulationHostSnapshotV1,
+        host: Box<ExactPopulationHostSnapshotV1>,
         context: GpuExactCheckpointTransactionContextV1,
         ticket: GpuExactPopulationCaptureTicketV1,
     },
