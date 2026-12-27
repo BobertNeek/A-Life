@@ -4883,11 +4883,21 @@ impl GpuLiveBrainRuntime {
         launch: &AppShellLaunchConfig,
         config: &RuntimeConfig,
     ) -> Result<Self, GameAppShellError> {
+        Self::from_validated_launch_config_at(backend, launch, config, None)
+    }
+
+    pub(crate) fn from_validated_launch_config_at(
+        backend: GpuClosedLoopBackend,
+        launch: &AppShellLaunchConfig,
+        config: &RuntimeConfig,
+        expected: Option<&crate::GpuSaveManifestDigest>,
+    ) -> Result<Self, GameAppShellError> {
         config.validate()?;
         let manifest = AssetManifest::from_json_file(&launch.asset_manifest_path)?;
         manifest.validate_with_root(&launch.asset_root)?;
         let (durable_manifest, loaded_save) =
             GpuDurableSaveManifest::open_loaded(&launch.save_path, &launch.asset_root)?;
+        Self::verify_load_generation(&loaded_save, expected)?;
         let save = loaded_save.save.clone();
         save.validate_with_asset_root(&launch.asset_root)?;
         if launch.brain_policy != alife_core::PolicyBackend::NeuralClosedLoopGpu
@@ -5129,8 +5139,32 @@ impl GpuLiveBrainRuntime {
         backend: GpuClosedLoopBackend,
         durable_manifest: GpuDurableSaveManifest,
     ) -> Result<(), GameAppShellError> {
+        self.replace_from_durable_save_at(backend, durable_manifest, None)
+    }
+
+    pub(crate) fn verify_load_generation(
+        loaded: &GpuLoadedSaveManifest,
+        expected: Option<&crate::GpuSaveManifestDigest>,
+    ) -> Result<(), GameAppShellError> {
+        // The full digest also binds the journal authority. Tick, seed and
+        // save-content digest alone cannot identify a paused edit or journal change.
+        if expected.is_some_and(|digest| *digest != loaded.digest) {
+            return Err(GameAppShellError::InvalidProductionFrontend {
+                message: "The saved world changed during load. Select it again.".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace_from_durable_save_at(
+        &mut self,
+        backend: GpuClosedLoopBackend,
+        durable_manifest: GpuDurableSaveManifest,
+        expected: Option<&crate::GpuSaveManifestDigest>,
+    ) -> Result<(), GameAppShellError> {
         self.flush_sleep_journal_publication_blocking()?;
         let loaded_save = durable_manifest.load()?;
+        Self::verify_load_generation(&loaded_save, expected)?;
         let deterministic_seed = self.deterministic_seed;
         let brain_class = self.brain_class;
         let homeostatic_parameters = self.homeostatic_parameters;

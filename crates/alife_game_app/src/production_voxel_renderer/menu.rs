@@ -227,6 +227,13 @@ impl QuitPersistence {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct SelectedSave {
+    pub(super) path: PathBuf,
+    #[cfg(feature = "gpu-runtime")]
+    pub(super) digest: crate::GpuSaveManifestDigest,
+}
+
 #[derive(Default, Resource)]
 pub(crate) struct MenuState {
     screen: Screen,
@@ -254,7 +261,7 @@ pub(crate) struct MenuState {
     garden_action: Option<Action>,
     sanctuary_rows: Vec<(Action, &'static str)>,
     sanctuary_busy: bool,
-    pub(super) slot_to_load: Option<PathBuf>,
+    pub(super) slot_to_load: Option<SelectedSave>,
     #[cfg(feature = "gpu-runtime")]
     quit: Option<QuitCheckpoint>,
     #[cfg(feature = "gpu-runtime")]

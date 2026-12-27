@@ -1688,11 +1688,19 @@ fn apply_production_runtime_load(world: &mut World) {
                 message: "FVR05 UX resource missing during runtime load".into(),
             })?
             .clone();
-        let slot_path = world.get_resource::<menu::MenuState>().and_then(|m| m.slot_to_load.clone());
-        let save_path = slot_path.clone().unwrap_or_else(|| PathBuf::from(&current_ux.settings.runtime_save_path));
+        let selection = world.get_resource::<menu::MenuState>().and_then(|m| m.slot_to_load.clone());
+        let save_path = selection
+            .as_ref()
+            .map_or_else(|| PathBuf::from(&current_ux.settings.runtime_save_path), |target| target.path.clone());
+        let explicit_slot = selection.is_some();
         let (worker_path, asset_root) = (save_path.clone(), current_ux.asset_root.clone());
         let (durable, loaded) = crate::bevy_shell::run_authoritative_command(world, move |_| {
-            crate::GpuDurableSaveManifest::open_loaded(worker_path, asset_root).map_err(Into::into)
+            let (durable, loaded) = crate::GpuDurableSaveManifest::open_loaded(worker_path, asset_root)?;
+            crate::GpuLiveBrainRuntime::verify_load_generation(
+                &loaded,
+                selection.as_ref().map(|target| &target.digest),
+            )?;
+            Ok((durable, loaded))
         })?;
         // Both quick loads and slot loads can follow a birth or a retirement.
         // The checkpoint owns the roster. The graphics profile still bounds it.
@@ -1759,7 +1767,7 @@ fn apply_production_runtime_load(world: &mut World) {
             RuntimePlaybackState::Running
         };
         let mode = candidate_settings.playback_mode();
-        let cross_world = slot_path.is_some() && save_path != Path::new(&current_ux.settings.runtime_save_path);
+        let cross_world = explicit_slot && save_path != Path::new(&current_ux.settings.runtime_save_path);
         let cross_world_launch = if cross_world {
             let launch = crate::AppShellLaunchConfig {
                 fixture_root: current_ux.asset_root.clone(),
@@ -1778,17 +1786,25 @@ fn apply_production_runtime_load(world: &mut World) {
         } else {
             None
         };
+        // Reject a replacement made while the scene was being prepared, including
+        // for a quick load that did not originate from a shelf selection.
+        let generation = loaded.digest.clone();
         let (telemetry, lineage_root) = crate::bevy_shell::run_authoritative_command(world, move |runtime| {
             let staging = runtime.new_staging_like_live()?;
             if let Some((launch, archive, config)) = cross_world_launch {
-                let mut cand = crate::GpuLiveBrainRuntime::from_validated_launch_config(staging, &launch, &config)?;
+                let mut cand = crate::GpuLiveBrainRuntime::from_validated_launch_config_at(
+                    staging,
+                    &launch,
+                    &config,
+                    Some(&generation),
+                )?;
                 cand.attach_lineage_archive(
                     alife_archive::LineageLibraryConfig::profile_default(&archive),
                     alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
                 )?;
                 *runtime = cand;
             } else {
-                runtime.replace_from_durable_save(staging, durable)?;
+                runtime.replace_from_durable_save_at(staging, durable, Some(&generation))?;
             }
             let root = runtime.player_lineage_archive().map(|(library, _)| library.root().to_owned());
             Ok((runtime.authority_telemetry(), root))
@@ -1832,7 +1848,7 @@ fn apply_production_runtime_load(world: &mut World) {
                 bucket.max_creatures = population.max(1);
                 bucket.brain_class = loaded_class;
             }
-            if slot_path.is_some() {
+            if explicit_slot {
                 ux.settings.runtime_save_path = save_path.to_string_lossy().into_owned();
                 ux.settings.source_save_path = ux.settings.runtime_save_path.clone();
                 ux.persist_ui_settings();

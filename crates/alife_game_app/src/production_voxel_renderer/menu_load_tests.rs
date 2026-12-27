@@ -34,7 +34,7 @@ fn ready_input(world: &mut World) {
     handle_input_with_availability(world, LoadAvailability::Ready);
 }
 
-fn input_app() -> App {
+pub(super) fn input_app() -> App {
     let mut app = App::new();
     app.insert_resource(ux())
         .init_resource::<MenuState>()
