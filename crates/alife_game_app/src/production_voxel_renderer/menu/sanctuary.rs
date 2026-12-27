@@ -219,13 +219,43 @@ fn catalog(root: &Path, current: &Path, assets: &Path, screen: Screen, previous:
     result
 }
 
+#[cfg(feature = "gpu-runtime")]
+fn verified_manifest(path: &Path, assets: &Path) -> Result<crate::GpuLoadedSaveManifest, crate::GpuRuntimeError> {
+    let (manifest, loaded) = crate::GpuDurableSaveManifest::open_loaded(path, assets)?;
+    // Generation pointers validate their journal on open. Direct saves
+    // still need their separate journal checked before offering a card.
+    manifest.published_journal_len(&loaded)?;
+    Ok(loaded)
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(super) enum OpeningSave {
+    Verified,
+    Damaged,
+    Unreadable(std::io::Error),
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn recheck_opening(ux: &Fvr05ProductionUxStateResource) -> Task<OpeningSave> {
+    let path = PathBuf::from(&ux.settings.runtime_save_path);
+    let assets = ux.asset_root.clone();
+    IoTaskPool::get().spawn(async move {
+        use crate::GpuRuntimeError::{Io, Persistence};
+        use alife_world::persistence::PersistenceError;
+        match verified_manifest(&path, &assets) {
+            Ok(_) => OpeningSave::Verified,
+            Err(Io(e) | Persistence(PersistenceError::Io(e))) if e.kind() != std::io::ErrorKind::NotFound => {
+                OpeningSave::Unreadable(e)
+            }
+            Err(_) => OpeningSave::Damaged,
+        }
+    })
+}
+
 fn verified_save(path: &Path, managed: bool, assets: &Path) -> Result<(SelectedSave, PortableSaveFile), String> {
     #[cfg(feature = "gpu-runtime")]
     let (digest, save) = {
-        let (manifest, loaded) = crate::GpuDurableSaveManifest::open_loaded(path, assets).map_err(|e| e.to_string())?;
-        // Generation pointers validate their journal on open. Direct saves
-        // still need their separate journal checked before offering a card.
-        manifest.published_journal_len(&loaded).map_err(|e| e.to_string())?;
+        let loaded = verified_manifest(path, assets).map_err(|e| e.to_string())?;
         (loaded.digest.clone(), loaded.into_save())
     };
     #[cfg(not(feature = "gpu-runtime"))]
@@ -406,12 +436,13 @@ pub(super) fn prepare(world: &mut World) {
         let scan = shelf.scan.as_mut().and_then(|t| block_on(poll_once(t)));
         let scanned = scan.is_some();
         if let Some(catalog) = scan {
-            // Once the shelf has seen damage to the active save, do not
-            // silently abandon the live copy. Leave the exact CAS checks
-            // and the explicit quit failure choices in charge.
+            // A sharing violation can hide a healthy save. Main only checks
+            // the newest slot, so Back alone cannot clear this uncertainty.
             #[cfg(feature = "gpu-runtime")]
             if catalog.active_unavailable {
-                world.resource_mut::<MenuState>().opening_world = None;
+                if let Some(opening) = &mut world.resource_mut::<MenuState>().opening_world {
+                    opening.recheck_save = true;
+                }
             }
             if screen == Screen::Main {
                 world.resource_mut::<MenuState>().offered_save = catalog.newest.clone();

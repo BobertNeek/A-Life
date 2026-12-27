@@ -199,9 +199,9 @@ struct InputOutcome {
 }
 
 #[cfg(feature = "gpu-runtime")]
-#[derive(Debug)]
 enum QuitRequest {
     DrainOpening,
+    VerifyOpening(bevy::tasks::Task<sanctuary::OpeningSave>),
     Checkpoint { destination: PathBuf, tick: alife_core::Tick },
 }
 
@@ -235,6 +235,7 @@ impl QuitPersistence {
 #[cfg(feature = "gpu-runtime")]
 struct OpeningWorld {
     destination: String,
+    recheck_save: bool,
     mode: crate::ProductionRunMode,
     signature: alife_world::HeadlessWorldSignatureDigest,
     with_launch_limit: Option<alife_world::HeadlessWorldSignatureDigest>,
@@ -266,6 +267,7 @@ impl OpeningWorld {
             });
         Some(Self {
             destination: world.get_resource::<Fvr05ProductionUxStateResource>()?.settings.runtime_save_path.clone(),
+            recheck_save: false,
             mode: world.get_resource::<ProductionGpuBrainTickScheduleResource>()?.run_mode(),
             signature: live.canonical_signature_digest().ok()?,
             with_launch_limit,
@@ -1308,7 +1310,7 @@ pub(crate) fn handle_input(world: &mut World) {
     // Stay cancels the exit above, even on the frame the writer returns.
     // Recheck the original baseline now, before UX can submit a new save.
     #[cfg(feature = "gpu-runtime")]
-    if matches!(world.resource::<MenuState>().quit, Some(QuitRequest::DrainOpening)) {
+    if matches!(world.resource::<MenuState>().quit, Some(QuitRequest::DrainOpening | QuitRequest::VerifyOpening(_))) {
         match availability {
             LoadAvailability::Busy => return,
             LoadAvailability::Unavailable => {
@@ -1318,6 +1320,25 @@ pub(crate) fn handle_input(world: &mut World) {
             LoadAvailability::Ready => {}
         }
         let mut menu = world.resource_mut::<MenuState>();
+        if let Some(QuitRequest::VerifyOpening(task)) = &mut menu.quit {
+            use bevy::tasks::{block_on, poll_once};
+            use sanctuary::OpeningSave;
+            match block_on(poll_once(task)) {
+                None => return,
+                Some(OpeningSave::Unreadable(error)) => {
+                    // Keep the baseline for Retry. A lock alone must never cause a write.
+                    report_quit_failure(world, format!("Could not verify the current Island: {error}"));
+                    return;
+                }
+                // A missing or invalid save still needs the live owner's guarded repair path.
+                Some(OpeningSave::Damaged) => menu.opening_world = None,
+                Some(OpeningSave::Verified) => {
+                    if let Some(opening) = &mut menu.opening_world {
+                        opening.recheck_save = false;
+                    }
+                }
+            }
+        }
         menu.quit = None;
         menu.back();
         menu.pending = Some(Action::Quit);
@@ -1325,7 +1346,9 @@ pub(crate) fn handle_input(world: &mut World) {
     #[cfg(feature = "gpu-runtime")]
     if matches!(world.resource::<MenuState>().pending, Some(Action::Save | Action::Quit)) {
         let mut menu = world.resource_mut::<MenuState>();
-        let cold_quit = menu.pending == Some(Action::Quit) && menu.screen == Screen::Main && !menu.busy();
+        let cold_quit = menu.pending == Some(Action::Quit)
+            && matches!(menu.screen, Screen::Main | Screen::QuitFailed)
+            && !menu.busy();
         if cold_quit && availability == LoadAvailability::Busy && menu.opening_world.is_some() {
             // Paused persistence already drives this writer. A manual request
             // would retire its journal and give the launcher a new timestamp.
@@ -1334,7 +1357,18 @@ pub(crate) fn handle_input(world: &mut World) {
             return;
         }
         let opening = menu.opening_world.take();
-        if cold_quit && availability == LoadAvailability::Ready && opening.is_some_and(|w| w.unchanged(world)) {
+        if let Some(opening) =
+            opening.filter(|w| cold_quit && availability == LoadAvailability::Ready && w.unchanged(world))
+        {
+            if opening.recheck_save {
+                let task = sanctuary::recheck_opening(world.resource());
+                let mut menu = world.resource_mut::<MenuState>();
+                // Keep the original signature through Stay, Retry or an edit during the read.
+                menu.opening_world = Some(opening);
+                menu.quit = Some(QuitRequest::VerifyOpening(task));
+                menu.show_quit_screen(Screen::QuitSaving);
+                return;
+            }
             // A launcher restore is not a player save. Republishing it here
             // would replace the player's most recent Continue choice.
             world.resource_mut::<MenuState>().pending = None;

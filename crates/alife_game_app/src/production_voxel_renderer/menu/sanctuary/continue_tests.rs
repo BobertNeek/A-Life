@@ -621,6 +621,50 @@ fn cold_quit_waits_for_restored_sleep_and_preserves_the_journal_unless_edited() 
     assert_eq!(saved.save.world.objects.iter().find(|o| o.id == entity).unwrap().label, "Hazel");
 }
 
+#[cfg(all(windows, feature = "production-voxel-frontend"))]
+#[test]
+#[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
+fn cold_quit_rechecks_a_locked_launcher_after_back_and_leaves_another_writer_alone() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    for locked_on_quit in [false, true] {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let (mut app, launch, current, other) = live_menu(scratch.path());
+        let newer = fs::read(&other).unwrap();
+        let guard = fs::OpenOptions::new().read(true).share_mode(0).open(&current).unwrap();
+        click(&mut app, Action::Worlds);
+        assert_recovery_menu(&mut app, "Current Island");
+        if locked_on_quit {
+            click(&mut app, Action::Back);
+            click(&mut app, Action::Quit);
+            wait_for_menu(&mut app, |app| app.world().resource::<MenuState>().screen == Screen::QuitFailed);
+            assert_eq!(load_availability(app.world()), LoadAvailability::Ready);
+            drop(guard);
+            // Another session published at the same tick before the player retried.
+            let assets = &launch.app_launch.asset_root;
+            let (_, before) = GpuDurableSaveManifest::open_loaded(&current, assets).unwrap();
+            let replacement = GpuDurableSaveManifest::publish_snapshot(&current, assets, &before.save).unwrap();
+            assert_ne!(replacement.digest, before.digest);
+            app.update();
+        } else {
+            drop(guard);
+            click(&mut app, Action::Back);
+            assert_eq!(app.world().resource::<Shelf>().catalog.slots[0].target.path, other);
+        }
+        let pointer = fs::read(&current).unwrap();
+        let stamp = fs::metadata(&current).unwrap().modified().unwrap();
+        click(&mut app, Action::Quit);
+        wait_for_menu(&mut app, |app| app.should_exit().is_some());
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+        let runtime = &app.world().non_send::<ProductionGpuBrainRuntimeResource>().runtime;
+        assert_eq!(runtime.manual_checkpoint_status(), &GpuManualCheckpointStatus::Idle);
+        drop(app);
+        assert_eq!(fs::read(&current).unwrap(), pointer);
+        assert_eq!(fs::metadata(&current).unwrap().modified().unwrap(), stamp);
+        assert_eq!(fs::read(&other).unwrap(), newer);
+    }
+}
+
 #[cfg(feature = "production-voxel-frontend")]
 #[test]
 #[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
