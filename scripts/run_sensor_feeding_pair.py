@@ -3,6 +3,8 @@
 Plan and audit are read-only. Run trains and evaluates. Screen verifies an
 already frozen study and runs only its evaluator, in a separate new directory.
 Resume extends only a verified detached screen after a documented guard stop.
+Transfer-plan and transfer-train select the fixed cue-free temperature study.
+The latter stops after freezing all four arms for a detached screen.
 """
 
 import argparse
@@ -24,6 +26,7 @@ from n2048_scoring import DEV_SEEDS, EAT_INTERACTION_PROTOCOL, SCREEN_TICKS, gra
 from run_mixed_care_serial import validate_feeding_food, validate_receipt
 from sensor_feeding_replay import inspect_cycle, require
 from sensor_screen_recovery import ScreenRecovery, check_archive, plain_path, read_journal
+import sensor_transfer as transfer
 
 
 PROFILES = {
@@ -122,7 +125,7 @@ def check_founders(founders):
             "unmatched founder bits or identical sensor assets")
 
 
-def audit_cycle(directory, previous, proof, row, profile, native):
+def audit_cycle(directory, previous, proof, row, profile, native, *, probes=None):
     r = read_json(directory / "cycle.json")
     prior = previous or proof
     old = read_json(prior / ("cycle.json" if previous else "cpu-cycle.json"))
@@ -157,6 +160,17 @@ def audit_cycle(directory, previous, proof, row, profile, native):
         require(r[updates] > 0 and r[step] == old[step] + r[updates], f"{head} optimizer discontinuity")
     scene = read_json(directory / "scenario.json")
     require(scene.pop("sensor_profile") == profile, "wrong scene profile")
+    probe = transfer.Probe() if "arm" in row or probes is not None else None
+    replay = inspect_cycle(directory, r, profile, native, observe=probe)
+    if "arm" in row:
+        need = scene["food_need_initialization"]
+        require(need["condition"] == "newborn_v1" and need["before"] == need["prepared"]
+                and not r["teacher_cue_frames"] and not scene["teacher_cue_tokens"]
+                and r["held_food_setup"] is None and r["reachable_food_setup"] is None,
+                "cue-free transfer requires an ordinary unassisted newborn")
+        replay["trained"]["probe"] = probe.report(r, replay)
+    elif probes is not None:
+        probes[f"{directory.parent.name}-{row['policy']:02d}"] = probe.report(r, replay)
     return dict(**row, profile=profile, scene=scene, initial_sha256=initial, trained_sha256=trained,
                 cycle_sha256=sha256(directory / "cycle.json"), actor_checkpoint_sha256=sha256(directory / "actor-checkpoint.json"),
                 critic_checkpoint_sha256=sha256(directory / "value-checkpoint.json"),
@@ -164,7 +178,7 @@ def audit_cycle(directory, previous, proof, row, profile, native):
                 actor_step=r["actor_optimizer_step"], critic_step=r["value_optimizer_step"],
                 actor_updates=r["actor_optimizer_updates"], critic_updates=r["value_optimizer_updates"],
                 cue_frames=r["teacher_cue_frames"], setup_credited_train_meals=r["trained_held_food_consumption_events"],
-                replay=inspect_cycle(directory, r, profile, native))
+                replay=replay)
 
 
 def audit_checkpoint(directory, lane, trial, row, checkpoint, frontier, inspection, exported):
@@ -397,8 +411,8 @@ def freeze(trial, lane, directory, row, plan):
     return audit_checkpoint(directory, lane, plan, row, checkpoint, read_json(frontier), read_json(inspected), exported)
 
 
-def training_evidence(trial, plan):
-    """Execute or replay the entire planned journal, through all four handoffs."""
+def training_evidence(trial, plan, *, probes=None):
+    """Execute or replay the planned journal through every frozen handoff."""
     trial.record(trial.root / "plan.json", plan)
     proofs, previous, founders, snapshots = {}, {}, {}, {}
     for lane, (profile, cli, _) in PROFILES.items():
@@ -422,7 +436,8 @@ def training_evidence(trial, plan):
             stdout = trial.call(tag + "-train", "train_n2048_care", *cmd)
             require(read_json(stdout) == read_json(directory / "cycle.json"), "trainer stdout differs from cycle")
             native = trial.call(tag + "-replay", "train_n2048_care", "--inspect-cycle", directory)
-            summary = audit_cycle(directory, previous.get(lane), proofs[lane], row, profile, read_json(native))
+            summary = audit_cycle(directory, previous.get(lane), proofs[lane], row, profile, read_json(native),
+                                  probes=probes)
             require(summary["replay"]["source_revision"] == trial.revision, "training source revision changed")
             trial.record(trial.root / lane / f"{i:02d}-evidence.json", summary)
             pair[lane] = summary
@@ -433,6 +448,22 @@ def training_evidence(trial, plan):
         training.append({**row, "trained": {lane: result["replay"]["trained"] for lane, result in pair.items()}})
     trial.record(trial.root / "frozen.json", snapshots)
     return training, snapshots
+
+
+def transfer_evidence(trial):
+    plan = transfer.protocol(PROFILES, DEV_SEEDS, SCREEN_TICKS)
+    require(trial.revision == plan["revision"] and trial.pins == plan["executables"],
+            "transfer requires the pinned native revision and binaries")
+    trial.record(trial.root / "plan.json", plan)
+    training, snapshots = [], {}
+    for name, arm in plan["arms"].items():
+        rows, checkpoints = training_evidence(transfer.Arm(trial, name), arm)
+        training.extend(rows)
+        snapshots.update({f"{name}-{tag}": cp for tag, cp in checkpoints.items()})
+    transfer.check_pair(trial.root, plan)
+    trial.record(trial.root / "frozen.json", snapshots)
+    trial.check_logs()
+    return plan, training, snapshots
 
 
 def verify_unscreened(trial, snapshots):
@@ -475,6 +506,10 @@ def public_screens(trial, plan, training, snapshots, *, archive=None, recovery=N
             require(sha256(path) == checkpoint["sha256"], "checkpoint changed before screen")
             stdout = trial.call(label, EVALUATOR, *island_arguments(path, seed, output))
             report = read_journal(output) if recovery else read_json(output)
+            if plan.get("kind") == transfer.KIND:
+                germline = report["germline_v11"]
+                require(germline["restored"] is False and germline["source"] == "canonical_default",
+                        "unexpected inherited wiring in fresh study")
             require(sha256(stdout) == sha256(output) and report["checkpoint_path"] == str(path),
                     "Island report differs from the executed screen")
             hardware = {k: v for k, v in report["hardware"].items() if k != "generation"}
@@ -488,6 +523,8 @@ def public_screens(trial, plan, training, snapshots, *, archive=None, recovery=N
     trial.check_logs(recovery.old_logs if recovery else ())
     summary = dict(training=training, public_screens=results, hardware=adapter,
                    scope="Public feeding diagnostics only. No promotion or qualification.")
+    if plan.get("kind") == transfer.KIND:
+        summary["explore_minus_control"] = transfer.differences(results, plan, PROFILES)
     if recovery:
         recovery.finish(trial, summary)
     trial.record(trial.root / "results.json", summary)
@@ -497,8 +534,9 @@ def experiment(trial, plan):
     public_screens(trial, plan, *training_evidence(trial, plan))
 
 
-def from_frozen(archive, output, source=None, *, resume=False, interruption=None):
+def from_frozen(archive, output, source=None, *, resume=False, interruption=None, probe=False):
     require(not resume or (output and source and interruption), "missing screen recovery inputs")
+    require(not probe or not (output or source or interruption), "probe only reads a frozen training archive")
     check_archive(archive)
     recovery = None
     if output:
@@ -507,9 +545,19 @@ def from_frozen(archive, output, source=None, *, resume=False, interruption=None
             require(resume or not os.path.lexists(output), "screen requires a new destination")
             separate(source, archive, output)
     frozen = Trial(archive, None)
-    plan = design(read_json(archive / "plan.json")["founder"])
-    training, snapshots = training_evidence(frozen, plan)
+    saved = read_journal(archive / "plan.json")
+    probes = {} if probe else None
+    if saved.get("kind") == transfer.KIND:
+        require(not probe, "transfer already records probes in each training evidence file")
+        plan, training, snapshots = transfer_evidence(frozen)
+    else:
+        plan = design(saved["founder"])
+        training, snapshots = (training_evidence(frozen, plan, probes=probes) if probe
+                               else training_evidence(frozen, plan))
     verify_unscreened(frozen, snapshots)
+    if probe:
+        print(json.dumps(probes, indent=2, allow_nan=False))
+        return
     if output is None:
         print(f"Verified {len(training) * len(PROFILES)} training cycles and {len(snapshots)} frozen checkpoints "
               f"at {frozen.revision}. No screens executed.")
@@ -525,16 +573,37 @@ def from_frozen(archive, output, source=None, *, resume=False, interruption=None
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("plan", "run", "screen", "resume", "audit"))
+    parser.add_argument("mode", choices=("plan", "run", "screen", "resume", "audit", "transfer-plan", "transfer-train"))
     parser.add_argument("--first-seed", type=int)
     parser.add_argument("--source", type=Path, help="matching Git checkout, required clean for screen or resume")
     parser.add_argument("--bin-dir", type=Path, help="four owned native .exe files, copied before running")
     parser.add_argument("--frozen", type=Path, help="read-only training archive for screen, resume or audit")
     parser.add_argument("--output", type=Path, help="new for run or screen, existing for resume or audit")
     parser.add_argument("--interruption", type=Path, help="guard .run.json for resume or read-only prefix audit")
+    parser.add_argument("--probe", action="store_true", help="print transfer diagnostics for the original frozen pair")
     args = parser.parse_args(argv)
-    if args.mode != "plan" and sys.version_info < (3, 14):
+    if args.probe and not (args.mode == "audit" and args.frozen and not args.output):
+        parser.error("--probe requires audit --frozen without --output")
+    if args.mode not in ("plan", "transfer-plan") and sys.version_info < (3, 14):
         parser.error("use Python 3.14 or newer for the standard-library Zstandard reader")
+    if args.mode in ("transfer-plan", "transfer-train"):
+        if args.first_seed is not None or args.frozen or args.interruption:
+            parser.error("transfer fixes all seeds and starts fresh")
+        if args.mode == "transfer-plan":
+            if args.output or args.bin_dir or args.source:
+                parser.error("transfer-plan takes no inputs")
+            print(json.dumps(transfer.protocol(PROFILES, DEV_SEEDS, SCREEN_TICKS), indent=2))
+            return
+        if not (args.output and args.bin_dir and args.source):
+            parser.error("transfer-train requires --output, --bin-dir and --source")
+        source, binaries = plain_path(args.source), plain_path(args.bin_dir)
+        plain_path(args.output.parent)
+        output = args.output.absolute()
+        separate(output, source, binaries.parent)
+        require(not os.path.lexists(output) and training_revision(source, clean=True) == transfer.REVISION,
+                "transfer requires a new output and clean pinned training source")
+        transfer_evidence(Trial(output, binaries, source))
+        return
     if (args.mode == "run") != bool(args.bin_dir):
         parser.error("only run takes --bin-dir and it is required")
     if args.source and args.mode not in ("run", "screen", "resume"):
@@ -554,7 +623,7 @@ def main(argv=None):
             plain_path(args.output.parent)
         output = args.output and (args.output.absolute() if args.mode == "screen" else plain_path(args.output))
         return from_frozen(plain_path(args.frozen), output, args.source and plain_path(args.source),
-                           resume=args.mode == "resume", interruption=args.interruption)
+                           resume=args.mode == "resume", interruption=args.interruption, probe=args.probe)
     if args.mode != "plan" and not args.output:
         parser.error("run or ordinary audit requires --output")
     seed = args.first_seed if args.first_seed is not None else 862701

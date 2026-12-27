@@ -60,6 +60,10 @@ def replay_revision(raw, policy):
 
 
 def decode(raw):
+    return decode_with_logits(raw)[:-1]
+
+
+def decode_with_logits(raw):
     """Only read GpuTrainingRolloutReceipt and the adjacent replay_patch_json.
 
     Locate the receipt by its complete frame identity. Require a unique match,
@@ -140,7 +144,7 @@ def decode(raw):
     scores = {i: (logits[i] - best) / temperature for i in ranked}
     normalizer = math.log(sum(math.exp(v) for v in scores.values()))
     require(abs(scores[rep] - normalizer - factors[0]) < 1e-4, "representative likelihood mismatch")
-    return patch, temperature, ranked, {i: math.exp(v - normalizer) for i, v in scores.items()}, motors[2]
+    return patch, temperature, ranked, {i: math.exp(v - normalizer) for i, v in scores.items()}, motors[2], logits
 
 
 def xyz(position):
@@ -189,7 +193,7 @@ def check_native(native, trace, count):
             "independent and native Eat evidence disagree")
 
 
-def inspect_cycle(directory, receipt, profile, native=None):
+def inspect_cycle(directory, receipt, profile, native=None, *, observe=None):
     scene = read_json(directory / "scenario.json")
     manifest = read_json(directory / "replay-manifest.json")
     require(scene["sensor_profile"] == profile and scene["world_seed"] == receipt["seed"]
@@ -223,7 +227,7 @@ def inspect_cycle(directory, receipt, profile, native=None):
         source = replay_revision(raw, receipt["policy_version"])
         require(revision is None or revision == source, "mixed training revisions within cycle")
         revision = source
-        patch, temp, ranked, probabilities, manipulation = decode(raw)
+        patch, temp, ranked, probabilities, manipulation, logits = decode_with_logits(raw)
         header, pre, decision = patch["header"], patch["pre_action"], patch["decision"]
         base = pre["perception"]["base"]
         require(header["phase"] == "Sealed" and header["world_tick"] == ref["tick"] == base["tick"]
@@ -257,6 +261,8 @@ def inspect_cycle(directory, receipt, profile, native=None):
         # The engine resolves locomotion before manipulation. A carried
         # object can move with the hands, so never infer that distance.
         after_move = math.dist(end, target) if loose and target else None
+        if trained and observe is not None:
+            observe(patch, food, index, distance, after_move, ranked, probabilities, logits, manipulation)
         rank = ranked.index(index) + 1 if index in ranked else None
         # A fixed-frame distribution check only. No commands are generated.
         softened = [p ** (temp / 2.5) for p in probabilities.values()]
