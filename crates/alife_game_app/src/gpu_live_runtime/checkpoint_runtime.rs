@@ -779,12 +779,12 @@ impl GpuLiveBrainRuntime {
         permit: &DurableCompletedCheckpointPermitV1,
     ) -> Result<ExactCheckpointJournalWritesV1, GameAppShellError> {
         let mut captured_targets = BTreeMap::new();
-        let mut follow_up = false;
+        let mut latest_transition = permit.checkpoint_tick();
         for entry in &self.pending_exact_sleep_journal_entries {
             if entry.transition_tick <= permit.checkpoint_tick() {
                 captured_targets.insert(entry.organism_id.raw(), entry.target);
             } else {
-                follow_up = true;
+                latest_transition = latest_transition.max(entry.transition_tick);
             }
         }
         for (raw, expected) in captured_targets {
@@ -801,10 +801,14 @@ impl GpuLiveBrainRuntime {
                 return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
             }
         }
-        if follow_up {
-            let _ = self
-                .exact_checkpoint_coordinator
-                .request_exact(self.world.tick(), permit.published().digest.as_str().to_string())?;
+        if latest_transition > permit.checkpoint_tick() {
+            // A restored Completed promotion runs before the world advances.
+            // Its peer's new submission belongs to the next tick, so it must
+            // not coalesce with the restored permit we are about to release.
+            let _ = self.exact_checkpoint_coordinator.request_exact(
+                self.world.tick().max(latest_transition),
+                permit.published().digest.as_str().to_string(),
+            )?;
         }
         self.pending_exact_sleep_journal_entries.clear();
         Ok((Vec::new(), Vec::new()))

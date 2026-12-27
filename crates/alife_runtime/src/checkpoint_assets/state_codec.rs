@@ -1780,7 +1780,10 @@ impl GpuCheckpointAssetStore {
             }
             None => None,
         };
-        if let ConsolidationState::Completed { request, staged } = state.sleep.consolidation {
+        if let ConsolidationState::Submitted { request, job_id } = state.sleep.consolidation {
+            fail_if!(replay.is_none(), ScaffoldContractError::ConsolidationGenerationMismatch);
+            backend.restore_submitted_sleep_job(handle, &request, job_id)?;
+        } else if let ConsolidationState::Completed { request, staged } = state.sleep.consolidation {
             let err = || ScaffoldContractError::ConsolidationGenerationMismatch;
             let replay = replay.as_ref().ok_or_else(err)?;
             let lifetime: PortableDualWeightBankV1 =

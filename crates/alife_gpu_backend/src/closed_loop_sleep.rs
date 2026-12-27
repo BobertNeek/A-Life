@@ -331,7 +331,20 @@ impl GpuClosedLoopBackend {
         replay: &BoundedReplayBatch,
     ) -> Result<GpuSleepJobId, ScaffoldContractError> {
         self.require_production()?;
-        self.submit_sleep_consolidation_inner(handle, request, replay, None)
+        if self.restored_sleep_submissions.values().any(|(owner, _)| *owner == handle) {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
+        self.submit_sleep_consolidation_inner(handle, request, replay)
+    }
+
+    pub fn is_restored_sleep_submission(
+        &self,
+        handle: GpuBrainHandle,
+        request: &GpuConsolidationRequest,
+        job_id: GpuSleepJobId,
+    ) -> bool {
+        self.restored_sleep_submissions.get(&job_id.raw()) == Some(&(handle, *request))
+            && !self.sleep_jobs.contains_key(&job_id.raw())
     }
 
     pub fn recover_submitted_sleep_consolidation(
@@ -342,16 +355,12 @@ impl GpuClosedLoopBackend {
         lost_process_job_id: GpuSleepJobId,
     ) -> Result<GpuSleepJobId, ScaffoldContractError> {
         self.require_production()?;
-        if self.sleep_jobs.contains_key(&lost_process_job_id.raw())
-            || self.committed_sleep.contains_key(&sleep_commit_key(handle, request.cycle_id))
-        {
+        if !self.is_restored_sleep_submission(handle, request, lost_process_job_id) {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
-        if self.next_sleep_job_id == lost_process_job_id.raw() {
-            self.next_sleep_job_id =
-                self.next_sleep_job_id.checked_add(1).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-        }
-        self.submit_sleep_consolidation_inner(handle, request, replay, Some(lost_process_job_id))
+        let fresh = self.submit_sleep_consolidation_inner(handle, request, replay)?;
+        self.restored_sleep_submissions.remove(&lost_process_job_id.raw());
+        Ok(fresh)
     }
 
     pub fn poll_sleep_consolidation(
@@ -362,6 +371,10 @@ impl GpuClosedLoopBackend {
         self.require_production()?;
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
+        self.class_buckets
+            .get(&handle.class_id().raw())
+            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
+            .resident(handle)?;
         let job = self.sleep_jobs.get(&job_id.raw()).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
         if job.handle != handle || job.receipt.staged.job_id != job_id {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
@@ -629,14 +642,12 @@ impl GpuClosedLoopBackend {
         handle: GpuBrainHandle,
         request: &GpuConsolidationRequest,
         replay: &BoundedReplayBatch,
-        recovery_job: Option<GpuSleepJobId>,
     ) -> Result<GpuSleepJobId, ScaffoldContractError> {
         self.ensure_ready()?;
         self.validate_handle_backend(handle)?;
-        if self
-            .sleep_jobs
-            .values()
-            .any(|job| job.handle == handle && job.request.request_digest == request.request_digest)
+        if self.sleep_jobs.contains_key(&self.next_sleep_job_id)
+            || self.restored_sleep_submissions.contains_key(&self.next_sleep_job_id)
+            || self.sleep_jobs.values().any(|job| job.handle == handle)
             || self.committed_sleep.contains_key(&sleep_commit_key(handle, request.cycle_id))
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
@@ -647,7 +658,7 @@ impl GpuClosedLoopBackend {
         }
         let exact_request =
             self.prepare_sleep_consolidation(handle, ConsolidationIntent { cycle_id: request.cycle_id }, replay)?;
-        if exact_request != *request || recovery_job.is_some_and(|lost| lost.raw() == 0) {
+        if exact_request != *request {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
         let snapshot = self.sleep_slot_snapshot(handle)?;

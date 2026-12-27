@@ -14,6 +14,7 @@ use alife_game_app::{
 use alife_world::{AssetManifest, RuntimeConfig};
 
 mod paused_restore;
+mod submitted_restore;
 
 fn isolated_root() -> PathBuf {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();

@@ -2752,6 +2752,7 @@ pub struct GpuClosedLoopBackend {
     pub(crate) next_exact_population_capture_generation: u64,
     last_apply_fast_plasticity_failure: Option<GpuRuntimeApplyFastPlasticityFailureReceipt>,
     pub(crate) next_sleep_job_id: u64,
+    pub(crate) restored_sleep_submissions: BTreeMap<u64, (GpuBrainHandle, alife_core::GpuConsolidationRequest)>,
     pub(crate) sleep_jobs: BTreeMap<u64, crate::GpuSleepJobState>,
     pub(crate) committed_sleep: BTreeMap<(u16, u32, u32, u64), crate::GpuSleepConsolidationReceipt>,
     #[cfg(feature = "training-rollout")]
@@ -2947,6 +2948,7 @@ impl GpuClosedLoopBackend {
             next_exact_population_capture_generation: 1,
             last_apply_fast_plasticity_failure: None,
             next_sleep_job_id: plan.next_sleep_job_id,
+            restored_sleep_submissions: BTreeMap::new(),
             sleep_jobs: BTreeMap::new(),
             committed_sleep: BTreeMap::new(),
             #[cfg(feature = "training-rollout")]
@@ -5120,6 +5122,7 @@ impl GpuClosedLoopBackend {
                 bucket.free_slots.push(handle.slot);
             }
         }
+        self.restored_sleep_submissions.retain(|_, (owner, _)| *owner != handle);
         if unregister_organism {
             self.organisms.remove(&handle.organism_id.0);
         }

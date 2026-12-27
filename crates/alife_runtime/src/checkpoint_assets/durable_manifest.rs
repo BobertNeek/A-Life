@@ -1,7 +1,7 @@
 //! Atomic portable-save publication for durable GPU checkpoint transactions.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
     sync::{
@@ -247,6 +247,10 @@ impl GpuSleepTransactionJournalEntryV2 {
             }
             (ConsolidationState::Prepared { request: s }, ConsolidationState::Submitted { request: t, .. }) => s == t,
             (
+                ConsolidationState::Submitted { request: s, job_id: lost },
+                ConsolidationState::Submitted { request: t, job_id: recovered },
+            ) => s == t && lost != recovered && sleep_identity_unchanged_except_consolidation(self.source, self.target),
+            (
                 ConsolidationState::Completed { request, staged },
                 ConsolidationState::Committed { cycle_id, output_generation, output_digest },
             ) => {
@@ -440,6 +444,17 @@ fn validate_journal_against_exact_base(
     {
         return Ok(SleepJournalAnchorDisposition::Superseded);
     }
+    // A job number names one submission across the whole population. Check
+    // the exact base as well, including sleepers with no journal entry.
+    let mut job_ids = BTreeSet::new();
+    for sleep in exact_base_sleep_states.values() {
+        let id = match sleep.consolidation {
+            ConsolidationState::Submitted { job_id, .. } => job_id,
+            ConsolidationState::Completed { staged, .. } => staged.job_id,
+            _ => continue,
+        };
+        bail_if!(!job_ids.insert(id.raw()), ScaffoldContractError::ConsolidationGenerationMismatch);
+    }
     let mut last_org = None;
     for entry in &journal.entries {
         bail_if!(
@@ -447,6 +462,9 @@ fn validate_journal_against_exact_base(
             ScaffoldContractError::ConsolidationGenerationMismatch
         );
         let org = entry.organism_id.raw();
+        if let ConsolidationState::Submitted { job_id, .. } = entry.target.consolidation {
+            bail_if!(!job_ids.insert(job_id.raw()), ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
         if last_org != Some(org) {
             last_org = Some(org);
             bail_if!(

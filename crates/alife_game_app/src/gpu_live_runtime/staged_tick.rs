@@ -386,6 +386,7 @@ impl GpuLiveBrainRuntime {
                     (ConsolidationState::None, ConsolidationState::Pending { .. })
                     | (ConsolidationState::Pending { .. }, ConsolidationState::Prepared { .. })
                     | (ConsolidationState::Prepared { .. }, ConsolidationState::Submitted { .. })
+                    | (ConsolidationState::Submitted { .. }, ConsolidationState::Submitted { .. })
                     | (ConsolidationState::Committed { .. }, ConsolidationState::Committed { .. })
                     | (ConsolidationState::Committed { .. }, ConsolidationState::None) => {
                         let entering_pending = matches!(

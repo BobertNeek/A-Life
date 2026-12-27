@@ -2124,6 +2124,49 @@ impl GpuClosedLoopBackend {
         GpuCompletedSleepStagingParts::recapture(parts, job.restored_staging_digest)
     }
 
+    // Reserve every saved job before Play can submit work for any resident.
+    // A Submitted job has no portable output, but its old ID must stay clear
+    // until that particular resident has recovered it.
+    fn next_sleep_job_id_after_restore(
+        &self,
+        handle: GpuBrainHandle,
+        request: &GpuConsolidationRequest,
+        job_id: crate::GpuSleepJobId,
+    ) -> Result<u64, ScaffoldContractError> {
+        if self.sleep_jobs.contains_key(&job_id.raw())
+            || self.restored_sleep_submissions.contains_key(&job_id.raw())
+            || self.sleep_jobs.values().any(|job| job.handle == handle)
+            || self.restored_sleep_submissions.values().any(|(owner, _)| *owner == handle)
+            || self.committed_sleep.contains_key(&sleep_commit_key(handle, request.cycle_id))
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
+        let next = job_id.raw().checked_add(1).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+        Ok(self.next_sleep_job_id.max(next))
+    }
+
+    /// Bind a lost submission to its new residence without running replay
+    /// during restore. The ordinary GPU submission revalidates both inputs.
+    pub fn restore_submitted_sleep_job(
+        &mut self,
+        handle: GpuBrainHandle,
+        request: &GpuConsolidationRequest,
+        job_id: crate::GpuSleepJobId,
+    ) -> Result<(), ScaffoldContractError> {
+        self.require_production()?;
+        self.ensure_ready()?;
+        request.validate_contract()?;
+        let snapshot = self.sleep_slot_snapshot(handle)?;
+        if request.phenotype_hash != handle.phenotype_hash()
+            || request.input_generation != snapshot.active_weight_generation
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
+        self.next_sleep_job_id = self.next_sleep_job_id_after_restore(handle, request, job_id)?;
+        self.restored_sleep_submissions.insert(job_id.raw(), (handle, *request));
+        Ok(())
+    }
+
     pub fn restore_completed_sleep_staging(
         &mut self,
         handle: GpuBrainHandle,
@@ -2137,11 +2180,7 @@ impl GpuClosedLoopBackend {
         self.validate_handle_backend(handle)?;
         request.validate_contract()?;
         parts.validate()?;
-        if self.sleep_jobs.contains_key(&staged.job_id.raw())
-            || self.committed_sleep.contains_key(&sleep_commit_key(handle, request.cycle_id))
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
+        let next_sleep_job_id = self.next_sleep_job_id_after_restore(handle, request, staged.job_id)?;
         let snapshot = self.sleep_slot_snapshot(handle)?;
         // A restored staging receipt predates this residence's transient
         // framework binding. Only locally staged selective work can commit.
@@ -2271,9 +2310,7 @@ impl GpuClosedLoopBackend {
             self.mark_device_lost();
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }
-        self.next_sleep_job_id = self
-            .next_sleep_job_id
-            .max(staged.job_id.raw().checked_add(1).ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?);
+        self.next_sleep_job_id = next_sleep_job_id;
         self.sleep_jobs.insert(
             staged.job_id.raw(),
             GpuSleepJobState {

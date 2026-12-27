@@ -2626,23 +2626,19 @@ impl GpuSleepConsolidationDriver for AuthoritativeGpuSleepDriver<'_> {
                 ConsolidationDriverEvent::Submitted { request, job_id }
             }
             (ConsolidationState::Submitted { request, job_id }, None) => {
-                match self.backend.poll_sleep_consolidation(self.handle, job_id) {
-                    Ok(Some(staged)) => ConsolidationDriverEvent::Completed { request, staged: staged.staged },
-                    Ok(None) => return Ok(None),
-                    Err(ScaffoldContractError::ConsolidationGenerationMismatch) => {
-                        let replay = self.backend.build_sleep_replay_batch(self.handle)?;
-                        if replay.canonical_digest != request.replay_digest {
-                            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-                        }
-                        let recovered_job_id = self.backend.recover_submitted_sleep_consolidation(
-                            self.handle,
-                            &request,
-                            &replay,
-                            job_id,
-                        )?;
-                        ConsolidationDriverEvent::RecoveredSubmitted { request, lost_job_id: job_id, recovered_job_id }
+                if self.backend.is_restored_sleep_submission(self.handle, &request, job_id) {
+                    let replay = self.backend.build_sleep_replay_batch(self.handle)?;
+                    if replay.canonical_digest != request.replay_digest {
+                        return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
                     }
-                    Err(error) => return Err(error),
+                    let recovered_job_id =
+                        self.backend.recover_submitted_sleep_consolidation(self.handle, &request, &replay, job_id)?;
+                    ConsolidationDriverEvent::RecoveredSubmitted { request, lost_job_id: job_id, recovered_job_id }
+                } else {
+                    let Some(staged) = self.backend.poll_sleep_consolidation(self.handle, job_id)? else {
+                        return Ok(None);
+                    };
+                    ConsolidationDriverEvent::Completed { request, staged: staged.staged }
                 }
             }
             (ConsolidationState::Completed { request, staged }, None) => {
