@@ -7,7 +7,7 @@ mod quarantine;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::Read,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -37,6 +37,7 @@ impl Stamp {
 
     fn verify(&self, file: &mut File) -> Result<()> {
         check(self.id == files::id(file)? && self.bytes == file.metadata()?.len(), "scratch file replaced")?;
+        file.rewind()?;
         let mut hash = blake3::Hasher::new();
         std::io::copy(file, &mut hash)?;
         check(hash.finalize() == self.hash, "scratch contents changed")
@@ -109,7 +110,30 @@ struct Header {
 }
 
 type Paths = BTreeSet<PathBuf>;
-type Writes = Arc<Mutex<BTreeMap<PathBuf, Stamp>>>;
+
+#[derive(Default)]
+struct Receipts {
+    writes: BTreeMap<PathBuf, Stamp>,
+    #[cfg(target_os = "linux")]
+    pins: BTreeMap<PathBuf, File>,
+}
+
+impl Receipts {
+    fn record(&mut self, target: PathBuf, file: &File, data: &[u8]) {
+        self.writes.remove(&target);
+        #[cfg(target_os = "linux")]
+        self.pins.remove(&target);
+        let Ok(stamp) = Stamp::written(file, data) else { return };
+        #[cfg(target_os = "linux")]
+        if target.starts_with(GPU) || target.to_str().is_some_and(|name| name.starts_with(".active.json.save-g")) {
+            // A numeric inode alone can be recycled. No pin means no receipt:
+            // unowned banks stay put and an unaccounted save stops the pass.
+            let Some(pin) = files::pin_writer(file, self.pins.len(), target.starts_with(GPU)) else { return };
+            self.pins.insert(target.clone(), pin);
+        }
+        self.writes.insert(target, stamp);
+    }
+}
 
 pub(super) struct Fresh {
     path: PathBuf,
@@ -158,15 +182,17 @@ impl Fresh {
         let mut hash = blake3::Hasher::new();
         let bytes = std::io::copy(&mut head, &mut hash)?;
         let stamp = Stamp { id: files::id(&head)?, bytes, hash: hash.finalize() };
-        let writes = Arc::new(Mutex::new(BTreeMap::from([(PathBuf::from(HEAD), stamp)])));
+        let mut initial_receipts = Receipts::default();
+        initial_receipts.writes.insert(HEAD.into(), stamp);
+        let writes = Arc::new(Mutex::new(initial_receipts));
         let receipts = writes.clone();
         let subscription = write_receipts::subscribe(root.clone(), move |path, file, data| {
             if std::process::id() != owner {
                 return;
             }
             if let Some(target) = destination(path) {
-                if let (Ok(stamp), Ok(mut map)) = (Stamp::written(file, data), receipts.lock()) {
-                    map.insert(target, stamp);
+                if let Ok(mut receipts) = receipts.lock() {
+                    receipts.record(target, file, data);
                 }
             }
         })
@@ -205,7 +231,7 @@ pub(super) struct Scratch {
     owner: u32,
     publisher: File,
     initial: Paths,
-    writes: Writes,
+    writes: Arc<Mutex<Receipts>>,
     _subscription: Arc<Subscription>,
     previous: BTreeSet<files::Id>,
     #[cfg(target_os = "linux")]
@@ -236,7 +262,12 @@ impl Scratch {
             return Ok(());
         };
         unbudgeted(root)?;
-        let mut writes = self.writes.lock().map_err(|_| "lost write receipts")?;
+        let mut receipts = self.writes.lock().map_err(|_| "lost write receipts")?;
+        let Receipts {
+            writes,
+            #[cfg(target_os = "linux")]
+            pins,
+        } = &mut *receipts;
         check(names(root)?.difference(&self.initial).all(|p| writes.contains_key(p)), "unknown work artifact")?;
 
         // A journal-only publication can reuse an older save. Keep the actual
@@ -303,11 +334,14 @@ impl Scratch {
             let dir = if relative.starts_with(GPU) { &self.gpu } else { &self.work };
             #[cfg(target_os = "linux")]
             {
+                let pin = pins.get(&relative).ok_or("missing scratch writer handle")?;
+                check(files::id(pin)? == stamp.id, "scratch writer handle changed")?;
                 let private = match &mut self.quarantine {
                     Some(existing) => existing,
                     slot => slot.insert(quarantine::Quarantine::create(&self.gpu, &root.join(GPU))?),
                 };
-                private.retire(&file, dir, &path)?;
+                private.retire(&mut file, stamp, dir, &path)?;
+                pins.remove(&relative);
             }
             #[cfg(not(target_os = "linux"))]
             files::unlink(&file, dir, &path)?;

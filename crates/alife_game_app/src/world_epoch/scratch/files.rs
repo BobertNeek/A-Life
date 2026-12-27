@@ -10,6 +10,29 @@ use super::{check, Result};
 pub(super) type Id = (u64, u64);
 pub(super) const PUBLISH_LOCK: &str = ".gpu-checkpoint-publish.lock";
 
+// Reserve room for control files even when a capture writes thousands of
+// banks. Also leave ample headroom for the runner under a low process limit.
+#[cfg(target_os = "linux")]
+pub(super) fn pin_writer(file: &File, held: usize, bank: bool) -> Option<File> {
+    let limit = if bank { 128 } else { 160 };
+    if held >= limit {
+        return None;
+    }
+    let limits = fs::read_to_string("/proc/self/limits").ok()?;
+    let soft = limits
+        .lines()
+        .find_map(|s| s.strip_prefix("Max open files"))?
+        .split_whitespace()
+        .next()?
+        .parse::<usize>()
+        .ok()?;
+    let open = fs::read_dir("/proc/self/fd").ok()?.try_fold(0usize, |n, fd| fd.ok().map(|_| n + 1))?;
+    if soft.saturating_sub(open) <= 128 {
+        return None;
+    }
+    file.try_clone().ok()
+}
+
 #[cfg(target_os = "linux")]
 pub(super) const NO_FOLLOW: i32 =
     if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0x8000 } else { 0x20000 };

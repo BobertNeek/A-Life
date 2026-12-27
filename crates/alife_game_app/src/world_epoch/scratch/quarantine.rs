@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{check, files, Result};
+use super::{check, files, Result, Stamp};
 
 const O_PATH: c_int = 0o10000000;
 const O_CLOEXEC: c_int = 0x80000;
@@ -86,9 +86,12 @@ impl Quarantine {
         )
     }
 
-    pub(super) fn retire(&self, verified: &File, parent: &File, path: &Path) -> Result<()> {
+    pub(super) fn retire(&self, verified: &mut File, stamp: &Stamp, parent: &File, path: &Path) -> Result<()> {
         self.isolate(parent, path, |isolated| {
-            check(files::id(isolated)? == files::id(verified)?, "artifact replaced during isolation")
+            check(files::id(isolated)? == stamp.id, "artifact replaced during isolation")?;
+            // A writer with an existing handle could have changed this same
+            // inode between the first digest and the move into quarantine.
+            stamp.verify(verified)
         })
     }
 
@@ -137,13 +140,37 @@ mod tests {
         let path = root.join("asset");
         let moved = root.join("moved");
         fs::write(&path, b"original")?;
-        let original = files::open(&path, true)?;
+        let mut original = files::open(&path, true)?;
+        let stamp = Stamp::written(&original, b"original")?;
+        stamp.verify(&mut original)?;
         fs::rename(&path, &moved)?;
         fs::write(&path, b"replacement")?;
-        let error = private.retire(&original, &parent, &path).unwrap_err();
+        let error = private.retire(&mut original, &stamp, &parent, &path).unwrap_err();
         assert!(error.to_string().contains("restored"));
         assert_eq!(fs::read(&path)?, b"replacement");
         assert_eq!(fs::read(moved)?, b"original");
+        assert!(fs::read_dir(&private.path)?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn changed_bytes_on_the_same_inode_are_restored() -> Result<()> {
+        use std::io::Write;
+        let temp = TemporaryDirectory::new()?;
+        let root = temp.path();
+        let parent = files::directory(root)?;
+        let private = Quarantine::create(&parent, root)?;
+        let path = root.join("asset");
+        fs::write(&path, b"original")?;
+        let mut writer = File::options().write(true).open(&path)?;
+        let mut original = files::open(&path, true)?;
+        let stamp = Stamp::written(&original, b"original")?;
+        stamp.verify(&mut original)?;
+        writer.write_all(b"changed!")?;
+        assert_eq!(files::id(&writer)?, stamp.id);
+        let error = private.retire(&mut original, &stamp, &parent, &path).unwrap_err();
+        assert!(error.to_string().contains("scratch contents changed"));
+        assert_eq!(fs::read(path)?, b"changed!");
         assert!(fs::read_dir(&private.path)?.next().is_none());
         Ok(())
     }
@@ -181,11 +208,16 @@ mod tests {
         let occupied = private.path.join("asset");
         fs::write(&occupied, b"occupied")?;
         fs::write(&path, b"original")?;
-        let original = files::open(&path, true)?;
-        assert!(private.retire(&original, &parent, &path).is_err());
+        let mut original = files::open(&path, true)?;
+        let stamp = Stamp::written(&original, b"original")?;
+        assert!(private.retire(&mut original, &stamp, &parent, &path).is_err());
         assert_eq!(fs::read(&occupied)?, b"occupied");
         fs::set_permissions(&private.path, fs::Permissions::from_mode(0o755))?;
-        assert!(private.retire(&original, &parent, &path).unwrap_err().to_string().contains("quarantine changed"));
+        assert!(private
+            .retire(&mut original, &stamp, &parent, &path)
+            .unwrap_err()
+            .to_string()
+            .contains("quarantine changed"));
         assert_eq!(fs::read(path)?, b"original");
         Ok(())
     }

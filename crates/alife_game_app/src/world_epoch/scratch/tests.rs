@@ -322,3 +322,47 @@ fn refuses_directory_substitution() -> Result<()> {
     assert_eq!(fs::read(scratch.root.join(old.relative_path))?, b"old");
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unlinked_receipt_stays_pinned_and_identical_recreation_survives() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let _serial = SERIAL.lock().unwrap();
+    let (_temp, mut scratch) = fixture()?;
+    let relative = PathBuf::from(asset(&scratch.root, "recycled")?.relative_path);
+    let path = scratch.root.join(&relative);
+    fs::remove_file(&path)?;
+    fs::write(&path, b"recycled")?;
+    {
+        let receipts = scratch.writes.lock().unwrap();
+        let old = receipts.pins[&relative].metadata()?;
+        assert_eq!(old.nlink(), 0);
+        assert_ne!(old.ino(), fs::metadata(&path)?.ino());
+    }
+    assert!(scratch.reclaim(true, &AssetManifest::empty(), &mut Report::default()).is_err());
+    assert_eq!(fs::read(path)?, b"recycled");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn excess_writes_are_not_reclaimable_without_handles() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap();
+    let (_temp, mut scratch) = fixture()?;
+    for n in 0..140 {
+        asset(&scratch.root, &format!("bank-{n}"))?;
+    }
+    let last = asset(&scratch.root, "unowned")?;
+    let count = {
+        let receipts = scratch.writes.lock().unwrap();
+        assert!(!receipts.writes.contains_key(Path::new(&last.relative_path)));
+        assert!(receipts.pins.len() <= 128);
+        receipts.pins.len()
+    };
+    let mut report = Report::default();
+    scratch.reclaim(true, &AssetManifest::empty(), &mut report)?;
+    assert_eq!(report.files_removed, count as u64);
+    assert!(scratch.writes.lock().unwrap().pins.is_empty());
+    assert_eq!(fs::read(scratch.root.join(last.relative_path))?, b"unowned");
+    Ok(())
+}
