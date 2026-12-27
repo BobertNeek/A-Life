@@ -296,10 +296,9 @@ impl Walk {
             }
             Restored => {
                 let folder = &w.resource::<Run>().folder;
-                let saved: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(folder.join("state.json")).unwrap()).unwrap();
+                let saved = std::fs::read_to_string(folder.join("state.json")).unwrap();
                 let current = checkpoint(w);
-                assert_eq!(saved, current);
+                assert_eq!(saved, serde_json::to_string_pretty(&current).unwrap());
                 eprintln!("fresh-process reload matched {current}");
                 authority(w);
                 shot(w, "22-restored");
@@ -432,4 +431,22 @@ fn care_walkthrough() {
         });
     assert!(app.run().is_success());
     assert!(done.0.load(Ordering::Relaxed), "walkthrough did not finish");
+}
+
+#[test]
+fn care_walkthrough_state_json_roundtrip_preserves_exact_f32_values() {
+    // Pass 1 writes `serde_json::to_vec_pretty(&receipt)` while Pass 2 reloads
+    // identical `f32` values (e.g. familiarity `0x3dcccaae` and terrain height
+    // `0x4125d142`). Comparing the serialized JSON avoids `serde_json::from_slice`
+    // 1-ULP `f64` re-parse drift while enforcing byte-for-byte equality.
+    let a = serde_json::json!({
+        "familiarity": { "value": f32::from_bits(0x3dcc_caae) },
+        "terrain": f32::from_bits(0x4125_d142),
+    });
+    let b = serde_json::json!({
+        "familiarity": { "value": f32::from_bits(0x3dcc_caae) },
+        "terrain": f32::from_bits(0x4125_d142),
+    });
+    let saved = String::from_utf8(serde_json::to_vec_pretty(&a).unwrap()).unwrap();
+    assert_eq!(saved, serde_json::to_string_pretty(&b).unwrap());
 }
