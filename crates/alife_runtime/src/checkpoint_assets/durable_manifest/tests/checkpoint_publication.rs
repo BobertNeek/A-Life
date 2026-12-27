@@ -49,15 +49,23 @@ fn restored_retirement_requires_the_selected_generation_and_a_nonempty_verified_
     let pending = Some((1, empty.journal_digest));
     let edit = current_authority_save("checkpoint-retirement-edit");
     for replacement in [&first.save, &edit] {
-        assert!(matches!(
-            durable.compare_and_swap_checkpoint_with_restore(&first.digest, replacement, pending),
-            Err(GameAppShellError::GpuCheckpointManifestConflict { .. })
-        ));
+        // Even a writer that started with an empty journal must reject a
+        // newer authority over the same exact bytes.
+        for tail in [None, pending] {
+            assert!(matches!(
+                durable.compare_and_swap_checkpoint_with_restore(&first.digest, replacement, tail),
+                Err(GameAppShellError::GpuCheckpointManifestConflict { .. })
+            ));
+        }
         for missing in [pending, Some((0, empty.journal_digest))] {
             assert!(durable.compare_and_swap_checkpoint_with_restore(&newer.digest, replacement, missing).is_err());
         }
     }
     assert_eq!(fs::read(durable.save_path()).unwrap(), prior);
+    let (outcome, live) =
+        durable.compare_and_swap_checkpoint_with_restore(&newer.digest, &newer.save, None).unwrap().unwrap();
+    assert!(matches!(outcome, GpuSaveManifestCasOutcome::AlreadyApplied { .. }));
+    assert_eq!(live, newer);
     // Ordinary idempotent retries still return the actual head, without
     // rewriting it or acquiring authority over a rollback journal.
     let (outcome, retry) = durable.compare_and_swap_loaded_for_checkpoint(&first.digest, &newer.save).unwrap().unwrap();
@@ -205,9 +213,14 @@ fn checkpoint_deferral_checks_legacy_journal_and_cannot_mask_a_blocked_copy() {
     let edit = current_authority_save("legacy-edit");
     let held = hold(&root.join(PUBLISH_LOCK), 0);
     assert!(legacy.compare_and_swap_loaded_for_checkpoint(&loaded.digest, &edit).unwrap().is_none());
+    assert!(legacy.compare_and_swap_checkpoint_with_restore(&loaded.digest, &edit, None).unwrap().is_none());
     fs::write(legacy.sleep_journal_path().unwrap(), b"damaged").unwrap();
     assert!(legacy.compare_and_swap_loaded_for_checkpoint(&loaded.digest, &edit).is_err());
+    assert!(legacy.compare_and_swap_checkpoint_with_restore(&loaded.digest, &edit, None).is_err());
     drop(held);
+    for replacement in [&loaded.save, &edit] {
+        assert!(legacy.compare_and_swap_checkpoint_with_restore(&loaded.digest, replacement, None).is_err());
+    }
     let blocked = hold(&dest, 0);
     assert!(live.complete_manual_save_for_checkpoint(&dest, &published).is_err());
     drop(blocked);

@@ -94,6 +94,13 @@ enum PublicationLock {
     Contended(std::io::Error),
 }
 
+#[derive(Clone, Copy)]
+enum CheckpointCas {
+    Idempotent,
+    Live,
+    RetireRestored { count: usize, digest: [u64; 4] },
+}
+
 fn lock_cas(path: &Path) -> Result<PublicationGuard, GameAppShellError> {
     match acquire_publication_lock(path)? {
         PublicationLock::Held(guard) => Ok(guard),
@@ -1541,28 +1548,43 @@ impl GpuDurableSaveManifest {
     ) -> Result<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest), GameAppShellError> {
         let encoded = self.encode_replacement(replacement)?;
         let guard = lock_cas(&self.save_path)?;
-        self.compare_and_swap_under_lock(&guard, expected, replacement, encoded, None)
+        self.compare_and_swap_under_lock(&guard, expected, replacement, encoded, CheckpointCas::Idempotent)
     }
 
-    /// The checkpoint worker may defer a capture only when opening the stable
-    /// Windows lock failed with sharing contention and its entire base is still
-    /// valid. None grants no permit. A retry must acquire the lock and CAS again.
+    /// Idempotent CAS with verified Windows lock contention reported as None.
+    /// Live writers use `compare_and_swap_checkpoint_with_restore` to require
+    /// the original generation even if the replacement is already present.
     pub fn compare_and_swap_loaded_for_checkpoint(
         &self,
         expected: &GpuSaveManifestDigest,
         replacement: &PortableSaveFile,
     ) -> Result<Option<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest)>, GameAppShellError> {
-        self.compare_and_swap_checkpoint_with_restore(expected, replacement, None)
+        self.checkpoint_cas(expected, replacement, CheckpointCas::Idempotent)
     }
 
-    /// A restored checkpoint can still own a discarded sleep journal. Its
+    /// A live writer must still own the full generation, even on a no-op.
+    /// A restored checkpoint can also own a discarded sleep journal. Its
     /// verified (entry count, digest) authorizes retirement only on that exact
     /// generation, including when the new save content is byte-identical.
+    /// None grants no permit. A retry must acquire the lock and CAS again.
     pub fn compare_and_swap_checkpoint_with_restore(
         &self,
         expected: &GpuSaveManifestDigest,
         replacement: &PortableSaveFile,
         restored_journal: Option<(usize, [u64; 4])>,
+    ) -> Result<Option<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest)>, GameAppShellError> {
+        let mode = match restored_journal {
+            Some((count, digest)) => CheckpointCas::RetireRestored { count, digest },
+            None => CheckpointCas::Live,
+        };
+        self.checkpoint_cas(expected, replacement, mode)
+    }
+
+    fn checkpoint_cas(
+        &self,
+        expected: &GpuSaveManifestDigest,
+        replacement: &PortableSaveFile,
+        mode: CheckpointCas,
     ) -> Result<Option<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest)>, GameAppShellError> {
         let encoded = self.encode_replacement(replacement)?;
         let guard = match acquire_publication_lock(&self.save_path)? {
@@ -1570,13 +1592,7 @@ impl GpuDurableSaveManifest {
             PublicationLock::Contended(_) => {
                 let prior = self.load()?;
                 expected.verify_current(&prior.digest)?;
-                // Also verify a legacy direct save's unbound journal. A v1
-                // authority already checked the journal during load.
-                if let Some(identity) = restored_journal {
-                    self.verify_restored_journal(&prior, identity)?;
-                } else {
-                    self.published_journal_len(&prior)?;
-                }
+                self.verify_checkpoint_journal(&prior, mode)?;
                 // No lock was acquired. A writer may have replaced the head
                 // during cold verification, even with the same save content.
                 let (head, _) = self.load_current_manifest_identity()?;
@@ -1584,20 +1600,29 @@ impl GpuDurableSaveManifest {
                 return Ok(None);
             }
         };
-        self.compare_and_swap_under_lock(&guard, expected, replacement, encoded, restored_journal).map(Some)
+        self.compare_and_swap_under_lock(&guard, expected, replacement, encoded, mode).map(Some)
     }
 
-    fn verify_restored_journal(
+    fn verify_checkpoint_journal(
         &self,
         current: &GpuLoadedSaveManifest,
-        (count, digest): (usize, [u64; 4]),
+        mode: CheckpointCas,
     ) -> Result<(), GameAppShellError> {
-        // Legacy direct saves have no journal identity in their CAS token.
-        let journal = self.load_sleep_transaction_journal(current)?;
-        bail_if!(
-            count == 0 || journal.entries.len() != count || journal.journal_digest != digest,
-            ScaffoldContractError::ConsolidationGenerationMismatch
-        );
+        if let CheckpointCas::RetireRestored { count, digest } = mode {
+            let journal = self.load_sleep_transaction_journal(current)?;
+            bail_if!(
+                count == 0 || journal.entries.len() != count || journal.journal_digest != digest,
+                ScaffoldContractError::ConsolidationGenerationMismatch
+            );
+        } else if current.authority_generation().is_none() {
+            // A direct save's token does not cover its sidecar. A live writer
+            // needs a pinned restore identity to accept any nonempty journal.
+            let count = self.published_journal_len(current)?;
+            bail_if!(
+                matches!(mode, CheckpointCas::Live) && count != 0,
+                ScaffoldContractError::ConsolidationGenerationMismatch
+            );
+        }
         Ok(())
     }
 
@@ -1612,21 +1637,24 @@ impl GpuDurableSaveManifest {
         expected: &GpuSaveManifestDigest,
         replacement: &PortableSaveFile,
         encoded: EncodedArtifact,
-        restored_journal: Option<(usize, [u64; 4])>,
+        mode: CheckpointCas,
     ) -> Result<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest), GameAppShellError> {
         let current = self.load()?;
         let identical = current.digest.save_content == encoded.digest;
-        // Content equality is enough for an ordinary idempotent retry. A
-        // pending retirement must never adopt or edit another writer's head.
-        if identical && restored_journal.is_none() {
+        // Only an ordinary retry may observe another writer's matching
+        // content. The live runtime would also adopt its journal authority.
+        let live_writer = !matches!(mode, CheckpointCas::Idempotent);
+        if live_writer || !identical {
+            expected.verify_current(&current.digest)?;
+        }
+        if live_writer {
+            self.verify_checkpoint_journal(&current, mode)?;
+        }
+        if identical && !matches!(mode, CheckpointCas::RetireRestored { .. }) {
             return Ok((
                 GpuSaveManifestCasOutcome::AlreadyApplied { replacement_digest: current.digest.clone() },
                 current,
             ));
-        }
-        expected.verify_current(&current.digest)?;
-        if let Some(identity) = restored_journal {
-            self.verify_restored_journal(&current, identity)?;
         }
         let published = if identical {
             // The exact save is unchanged, but the verified tail is not a

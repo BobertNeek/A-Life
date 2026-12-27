@@ -209,6 +209,7 @@ fn manual_refusal_preserves_parked_sleep_and_the_restored_nonempty_journal() {
     assert_eq!(journal.entries.len(), 1);
     assert_eq!(journal.entries[0].source, completed);
     check_legacy_retirement(&session, &base, &journal);
+    check_legacy_rename_retry(&session, &runtime, &base, &journal);
     let mut restored = session.load(&runtime, &base);
     drop(runtime);
     drain(&mut restored);
@@ -243,6 +244,59 @@ fn manual_refusal_preserves_parked_sleep_and_the_restored_nonempty_journal() {
     assert_eq!(warning.raw_os_error(), Some(32));
     drop(lock);
     assert_eq!(session.save(&mut unchanged), retired);
+    check_stale_completed_writer(&session, unchanged, &retired);
+}
+
+fn check_stale_completed_writer(
+    session: &Session,
+    mut unchanged: GpuLiveBrainRuntime,
+    retired: &GpuLoadedSaveManifest,
+) {
+    // A second session commits the sleep edge while the first stays paused
+    // at the identical Completed bytes with no pending rollback tail.
+    let mut peer = session.load(&unchanged, retired);
+    drain(&mut peer);
+    peer.tick().unwrap();
+    drain(&mut peer);
+    let (manifest, advanced) = session.head();
+    assert_eq!(advanced.digest.as_str(), retired.digest.as_str());
+    assert_ne!(advanced.digest, retired.digest);
+    let peer_tail = manifest.load_sleep_transaction_journal(&advanced).unwrap();
+    assert_eq!(peer_tail.entries.len(), 1);
+    unchanged.request_manual_checkpoint(session.launch.save_path.clone()).unwrap();
+    assert!(unchanged.finish_checkpoint_publication(Duration::from_secs(90)).is_err());
+    assert!(unchanged.persistence_failed_for_shutdown());
+    assert!(matches!(unchanged.manual_checkpoint_status(), GpuManualCheckpointStatus::Failed { .. }));
+    assert!(unchanged.request_manual_checkpoint(session.launch.save_path.clone()).is_err());
+    assert_eq!(manifest.load().unwrap(), advanced);
+    assert_eq!(manifest.load_sleep_transaction_journal(&advanced).unwrap(), peer_tail);
+}
+
+fn check_legacy_rename_retry(
+    session: &Session,
+    live: &GpuLiveBrainRuntime,
+    base: &GpuLoadedSaveManifest,
+    journal: &GpuSleepTransactionJournalV2,
+) {
+    let root = session.root.join("legacy-retry");
+    fs::create_dir(&root).unwrap();
+    let mut launch = session.launch.clone();
+    launch.save_path = root.join("legacy.json");
+    fs::write(&launch.save_path, serde_json::to_vec(&base.save).unwrap()).unwrap();
+    fs::write(root.join(".legacy.json.sleep-journal-v2.json"), serde_json::to_vec(journal).unwrap()).unwrap();
+    let legacy = Session { root, launch };
+    let (manifest, selected) = legacy.head();
+    assert_eq!(selected.authority_generation(), None);
+    assert_eq!(manifest.load_sleep_transaction_journal(&selected).unwrap(), *journal);
+    let mut restored = legacy.load(live, &selected);
+    drain(&mut restored);
+    let entity = restored.world.organism_registry().get(OrganismId(1)).unwrap().world_entity_id();
+    restored.rename_player_creature(entity, "Maple").unwrap();
+    legacy.blocked_save(&mut restored, |_| {});
+    let saved = legacy.save(&mut restored);
+    assert_eq!(saved.authority_generation(), Some(1));
+    assert_eq!(saved.save.restore_headless_world().unwrap().entity(entity).unwrap().label, "Maple");
+    assert!(manifest.load_sleep_transaction_journal(&saved).unwrap().entries.is_empty());
 }
 
 fn check_legacy_retirement(session: &Session, base: &GpuLoadedSaveManifest, journal: &GpuSleepTransactionJournalV2) {
@@ -271,8 +325,13 @@ fn check_legacy_retirement(session: &Session, base: &GpuLoadedSaveManifest, jour
     fs::write(&sidecar, serde_json::to_vec(&other).unwrap()).unwrap();
     let mut edited = loaded.save.clone();
     edited.save_id = "legacy-edit".into();
-    for candidate in [&loaded.save, &edited] {
-        assert!(legacy.compare_and_swap_checkpoint_with_restore(&loaded.digest, candidate, identity).is_err());
+    for blocked in [false, true] {
+        let _held = blocked.then(|| session.lock());
+        for candidate in [&loaded.save, &edited] {
+            for pin in [None, identity] {
+                assert!(legacy.compare_and_swap_checkpoint_with_restore(&loaded.digest, candidate, pin).is_err());
+            }
+        }
     }
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(legacy.load_sleep_transaction_journal(&loaded).unwrap(), other);

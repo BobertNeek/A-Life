@@ -2497,25 +2497,25 @@ impl GpuLiveCheckpointDurability {
     fn publish(&mut self, replacement: PortableSaveFile) -> Result<Option<DurableGpuCheckpointRef>, GameAppShellError> {
         let restored_journal =
             self.pending_restore.rolled_back_journal.map(|digest| (self.sleep_journal_entry_count, digest));
+        if self.published.authority_generation().is_none()
+            && self.sleep_journal_entry_count != 0
+            && restored_journal.is_none()
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+        }
         let Some((_, published)) = self.durable_manifest.compare_and_swap_checkpoint_with_restore(
             &self.published.digest,
             &replacement,
             restored_journal,
         )?
         else {
-            // Only the lock operation can return None. Reconcile the physical
-            // generation (including a restored journal) on the worker. A legacy
-            // sidecar has no generation binding, so only an empty one is safe.
+            // Only the lock operation can return None. Check the full base
+            // again and re-read the pinned tail, including legacy sidecars.
             let current = self.durable_manifest.load()?;
-            let journal = self.durable_manifest.load_sleep_transaction_journal(&current)?;
-            if current.digest != self.published.digest
-                || !current.same_exact_save(&self.published)
-                || journal.entries.len() != self.durable_manifest.published_journal_len(&self.published)?
-                || (current.authority_generation().is_none()
-                    && (self.sleep_journal_entry_count != 0 || !journal.entries.is_empty()))
-            {
+            if current.digest != self.published.digest || !current.same_exact_save(&self.published) {
                 return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
             }
+            self.verified_sleep_journal()?;
             return Ok(None);
         };
         if published.save != replacement {
@@ -2524,6 +2524,11 @@ impl GpuLiveCheckpointDurability {
             });
         }
         let count = self.durable_manifest.published_journal_len(&published)?;
+        // A legacy no-op stays unbound. Reject any nonempty sidecar that
+        // appeared after CAS released the lock.
+        if published.authority_generation().is_none() && count != 0 {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+        }
         self.published = published;
         self.sleep_journal_entry_count = count;
         self.pending_restore = Default::default();
