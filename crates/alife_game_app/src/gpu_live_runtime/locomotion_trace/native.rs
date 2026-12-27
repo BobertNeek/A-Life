@@ -88,17 +88,63 @@ fn ranking(diag: &GpuSelectorDiagnosticReceipt, frame: &PerceptionFrame, moves: 
            "pre_penalty_gap":gap, "admitted":rows.len(), "scores":candidates})
 }
 
+#[cfg(all(feature = "terrain-blockage-recall", not(feature = "bevy-app")))]
+fn terrain_request(frame: &PerceptionFrame, probe: &Value) -> Option<alife_gpu_backend::GpuSelectorMemoryRequest> {
+    let candidate_index = u16::try_from(probe.get("candidate_index")?.as_u64()?).ok()?;
+    let candidate = frame.candidates().get(usize::from(candidate_index))?;
+    if candidate.candidate_index != candidate_index || candidate.action_id != Id::STEP_FORWARD {
+        return None;
+    }
+    let request = alife_gpu_backend::GpuSelectorMemoryRequest {
+        frame_digest: frame.frame_digest(),
+        candidate_index,
+        weighted_family_before: serde_json::from_value(probe.get("weighted_family_before")?.clone()).ok()?,
+        weighted_family_after: serde_json::from_value(probe.get("weighted_family_after")?.clone()).ok()?,
+    };
+    let eligible = probe.get("eligible")?.as_bool()?;
+    let changed = probe.get("input_changed")?.as_bool()?;
+    if changed != (request.weighted_family_before != request.weighted_family_after) || (changed && !eligible) {
+        return None;
+    }
+    Some(request)
+}
+
 pub(super) fn infer(
     runtime: &mut GpuLiveBrainRuntime,
     batch: &[InferenceRow],
     memory_batch: &GpuClosedLoopMemoryBatchInput<'_>,
     detailed: bool,
 ) -> Result<Vec<GpuClosedLoopTick>, GameAppShellError> {
+    #[cfg(all(feature = "terrain-blockage-recall", not(feature = "bevy-app")))]
+    let mut terrain =
+        batch.iter().map(|(row, _)| (row.memory_recall.terrain_recall_probe(), Value::Null)).collect::<Vec<_>>();
     let ticks =
         if detailed {
             // One sparse detail request enables all admitted logits. If it will
             // not fit, discard this process, never subdivide or retry a live tick.
-            runtime.backend.tick_memory_batch_with_selector_diagnostics(memory_batch, &[0]).map_err(|e| {
+            #[cfg(all(feature = "terrain-blockage-recall", not(feature = "bevy-app")))]
+            let result = {
+                let requests =
+                    batch.iter().zip(&terrain).map(|((row, _), (host, _))| terrain_request(&row.frame, host)).collect();
+                runtime.backend.tick_memory_batch_with_selector_memory_probe(memory_batch, &[0], requests).map(
+                    |(ticks, probes)| {
+                        for ((host, gpu), probe) in terrain.iter_mut().zip(probes) {
+                            if let Some(probe) = probe {
+                                *gpu = json!(probe);
+                                // A valid readback on a control frame is useful for
+                                // replay parity, but is not a treatment exposure.
+                                (*gpu)["exposed"] = json!(probe
+                                    .after_matches_gpu
+                                    .then(|| host["eligible"] == true && host["input_changed"] == true));
+                            }
+                        }
+                        ticks
+                    },
+                )
+            };
+            #[cfg(any(not(feature = "terrain-blockage-recall"), feature = "bevy-app"))]
+            let result = runtime.backend.tick_memory_batch_with_selector_diagnostics(memory_batch, &[0]);
+            result.map_err(|e| {
                 let capacity = GpuRuntimeSelectorDiagnosticFailureClass::CapacityExceeded;
                 let unavailable = match &e {
                     GpuRuntimeSelectorDiagnosticError::Enable(GpuRuntimeSelectorDiagnosticEnableFailure::Receipt(
@@ -120,6 +166,8 @@ pub(super) fn infer(
             })?
         };
     assert_eq!(batch.len(), ticks.len());
+    #[cfg(all(feature = "terrain-blockage-recall", not(feature = "bevy-app")))]
+    let mut terrain = terrain.into_iter();
     for ((prepared, _), tick) in batch.iter().zip(&ticks) {
         let frame = &prepared.frame;
         let id = frame.organism_id().raw();
@@ -139,7 +187,7 @@ pub(super) fn infer(
         // Neither that array nor the selector's generic blockage support says
         // whether a terrain memory changed the learned inputs.
         #[cfg(all(feature = "terrain-blockage-recall", not(feature = "bevy-app")))]
-        let terrain_recall_probe = recall.terrain_recall_probe();
+        let (terrain_recall_probe, terrain_gpu_probe) = terrain.next().expect("one observation per inference row");
         #[cfg(any(not(feature = "terrain-blockage-recall"), feature = "bevy-app"))]
         let terrain_recall_probe = Value::Null;
         let forward = frame.candidates().iter().find(|c| c.action_id == Id::STEP_FORWARD).map(|c| {
@@ -167,6 +215,12 @@ pub(super) fn infer(
             "all":diag.map(|d| ranking(d, frame, false, Some(global))),
             "moves":diag.map(|d| ranking(d, frame, true, slot)),
         });
+        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "bevy-app")))]
+        let row = {
+            let mut row = row;
+            row["terrain_gpu_probe"] = terrain_gpu_probe;
+            row
+        };
         CAPTURE.with_borrow_mut(|c| assert!(c.as_mut().unwrap().rows.insert(id, row).is_none()));
     }
     Ok(ticks)

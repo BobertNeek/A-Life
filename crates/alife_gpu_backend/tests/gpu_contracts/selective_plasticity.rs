@@ -104,6 +104,77 @@ fn terrain_frame(id: OrganismId, time: u64) -> alife_core::PerceptionFrame {
 }
 
 #[test]
+fn selector_memory_probe_binds_nonzero_joint_candidates_to_their_own_r86_rows() {
+    use alife_gpu_backend::{GpuClosedLoopMemoryBatchInput, GpuClosedLoopMemoryTickInput, GpuSelectorMemoryRequest};
+
+    let (_, brain, body) = r86();
+    let mut backend = GpuClosedLoopBackend::new_test_session().unwrap();
+    let rows = [86, 87, 88].map(|id| {
+        let handle = backend.insert_brain(OrganismId(id), brain.clone()).unwrap();
+        let (frame, recall) = support::empty_recall(&terrain_frame(OrganismId(id), 2));
+        let upload = backend.prepare_memory_context_upload(handle, &frame, &recall).unwrap();
+        let upload = support::bind_chemistry_receptor_effects(upload, &brain, &body, frame.tick()).unwrap();
+        (handle, frame, upload)
+    });
+    let pressures = rows.iter().map(|(handle, frame, _)| (*handle, frame)).collect::<Vec<_>>();
+    crate::install_full_recorded_pressures(&mut backend, &pressures, Tick::new(2), 1);
+    let batch = GpuClosedLoopMemoryBatchInput::try_new(
+        rows.iter()
+            .map(|(handle, frame, upload)| GpuClosedLoopMemoryTickInput::try_new(*handle, frame, upload).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    // A nonzero reference exercises the cold R86 weights. It exists only
+    // in the passive projection, never in the empty recall sent to WGSL.
+    let baseline = [0.125, 0.0, 0.375, -0.5];
+    let request = |row: usize, candidate_index| {
+        Some(GpuSelectorMemoryRequest {
+            frame_digest: rows[row].1.frame_digest(),
+            candidate_index,
+            weighted_family_before: baseline,
+            weighted_family_after: [0.0; 4],
+        })
+    };
+    // Row 1 deliberately presents row 0's digest. Preserve the whole batch.
+    let requests = vec![request(0, 1), request(0, 2), request(2, 3)];
+    let (ticks, observations) = backend.tick_memory_batch_with_selector_memory_probe(&batch, &[0], requests).unwrap();
+    assert_eq!(backend.runtime_counters_for_test(), (1, 3, 3));
+    assert!(observations[1].is_none());
+    let layout = alife_gpu_backend::GpuPhenotypeUpload::try_from(&brain).unwrap();
+    for (row, candidate) in [(0, 1_u16), (2, 3_u16)] {
+        let probe = observations[row].as_ref().unwrap();
+        let tick = &ticks[row];
+        let action = &rows[row].1.candidates()[usize::from(candidate)];
+        assert_eq!(probe.candidate_index, candidate);
+        assert_eq!(probe.action_id, action.action_id.raw());
+        assert_eq!(probe.family, u32::from(action.family.raw()));
+        assert_eq!(probe.gpu_weighted_family, [0.0; 4]);
+        let estimate = probe.projected_memory.as_ref().unwrap();
+        let mut expected = 0.0;
+        for meta in &layout.decoder_eligibility_metadata {
+            if meta.decoder_head == alife_core::DecoderHeadKind::MemoryContext.raw()
+                && meta.family == probe.family
+                && (32..36).contains(&meta.input_lane)
+            {
+                expected +=
+                    baseline[(meta.input_lane - 32) as usize] * layout.genetic_weights[meta.global_synapse_id as usize];
+            }
+        }
+        assert_eq!(estimate.raw_before, expected);
+        assert_eq!(estimate.raw_after, 0.0);
+        assert_eq!(estimate.clamped_delta, -expected.clamp(-estimate.max_gain, estimate.max_gain));
+        let joint = tick.pending_eligibility.identity().joint_selection().unwrap();
+        let slot = joint.candidate_slots().iter().position(|&value| value == candidate + 1);
+        assert_eq!(probe.selected_slots.as_deref(), Some(slot.as_slice()));
+        assert_eq!(probe.selected_for_eligibility, slot.is_some());
+        assert_eq!(probe.family_eligibility.staged_nonzero, [0; 4]);
+    }
+    for tick in ticks {
+        backend.discard_pending_eligibility(tick.handle, tick.pending_eligibility.identity()).unwrap();
+    }
+}
+
+#[test]
 fn r86_waking_and_sleep_trace() {
     let (inputs, brain, physiology) = r86();
     let mut backend = GpuClosedLoopBackend::new_test_session().unwrap();

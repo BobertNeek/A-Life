@@ -12,6 +12,12 @@ pub use hot_weight_workbench::*;
 mod live_policy;
 mod selector_exploration;
 #[cfg(feature = "gpu-tests")]
+mod selector_memory;
+#[cfg(feature = "gpu-tests")]
+pub use selector_memory::{
+    GpuSelectorFamilyEligibility, GpuSelectorMemoryProbe, GpuSelectorMemoryProjection, GpuSelectorMemoryRequest,
+};
+#[cfg(feature = "gpu-tests")]
 mod software_training_test;
 mod tick;
 #[cfg(feature = "training-rollout")]
@@ -1916,6 +1922,8 @@ struct PreparedClassDispatch {
 
 #[derive(Default)]
 struct SelectorDiagnosticErrorCapture {
+    #[cfg(feature = "gpu-tests")]
+    memory: Option<selector_memory::MemoryCapture>,
     enable_error: Option<GpuRuntimeSelectorDiagnosticEnableFailure>,
     later_stage_receipt: Option<GpuRuntimeSelectorDiagnosticFailureReceipt>,
     decode_mapped_records_receipt: Option<GpuRuntimeSelectorDiagnosticDecodeMappedRecordsFailureReceipt>,
@@ -4693,6 +4701,19 @@ impl GpuClosedLoopBackend {
         batch: &GpuClosedLoopMemoryBatchInput<'_>,
         requested_candidate_indices: &[u16],
     ) -> Result<Vec<GpuClosedLoopTick>, GpuRuntimeSelectorDiagnosticError> {
+        self.tick_with_selector_capture(
+            batch,
+            requested_candidate_indices,
+            &mut SelectorDiagnosticErrorCapture::default(),
+        )
+    }
+
+    fn tick_with_selector_capture(
+        &mut self,
+        batch: &GpuClosedLoopMemoryBatchInput<'_>,
+        requested_candidate_indices: &[u16],
+        capture: &mut SelectorDiagnosticErrorCapture,
+    ) -> Result<Vec<GpuClosedLoopTick>, GpuRuntimeSelectorDiagnosticError> {
         self.require_production().map_err(GpuRuntimeSelectorDiagnosticError::Preflight)?;
         let inputs = batch
             .members
@@ -4703,16 +4724,15 @@ impl GpuClosedLoopBackend {
                 memory_upload: Some(member.memory_upload),
             })
             .collect::<Vec<_>>();
-        let mut capture = SelectorDiagnosticErrorCapture::default();
         match self.tick_inputs_with_selector_diagnostic_capture(
             &inputs,
             Some(requested_candidate_indices),
-            Some(&mut capture),
+            Some(capture),
             #[cfg(feature = "training-rollout")]
             None,
         ) {
             Ok(ticks) => Ok(ticks),
-            Err(error) => match capture.enable_error {
+            Err(error) => match capture.enable_error.take() {
                 Some(enable_error) => Err(GpuRuntimeSelectorDiagnosticError::Enable(enable_error)),
                 None if let Some(receipt) = capture.later_stage_receipt.take() => {
                     Err(GpuRuntimeSelectorDiagnosticError::LaterStage(receipt))

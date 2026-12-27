@@ -437,7 +437,18 @@ impl GpuClosedLoopBackend {
             0,
             GPU_TIMESTAMP_READBACK_BYTES,
         );
+        // Passive lab copies follow the last compute pass and its timestamps.
+        #[cfg(feature = "gpu-tests")]
+        let mut memory = selector_diagnostic_error_capture.as_deref_mut().and_then(|c| c.memory.as_mut());
+        #[cfg(feature = "gpu-tests")]
+        if let Some(probe) = memory.as_deref_mut() {
+            probe.record(self, &mut encoder, batch, &dispatches);
+        }
         let command_buffer = encoder.finish();
+        #[cfg(feature = "gpu-tests")]
+        if let Some(probe) = memory {
+            probe.register(&command_buffer);
+        }
         for index in 0..dispatches.len() {
             if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
                 capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::RegisterCompactMapping);

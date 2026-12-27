@@ -552,6 +552,84 @@ fn sealed_drives_reach_the_gpu_selector_and_eligibility_only_when_enabled() {
     eprintln!("puberty boundary measured L8 {}, retained L8 0, current juvenile L8 {}", onset[8], young[8]);
 }
 
+// Instrument control only. Replay a measured, nonempty ordinary recall on
+// independent fresh sessions. No weight edits and no second pass on a live tick.
+#[test]
+fn selector_memory_probe_matches_recall_and_preserves_the_native_tick() {
+    use alife_gpu_backend::GpuSelectorMemoryRequest;
+
+    let (brain, inputs) = scaffold(&BrainCapacityClass::n2048());
+    let body = support::test_physiology(SEED, &brain).unwrap();
+    let before = chemistry(&body, 1000, true);
+    let first = draft(&before, 1);
+    let mut memory = new_memory(&first);
+    let (frame, recall) = memory.recall_frame(&first).unwrap().finalize(first).unwrap();
+    let mut gpu = GpuClosedLoopBackend::new_test_session().unwrap();
+    let handle = gpu.insert_brain(OWNER, brain.clone()).unwrap();
+    let tick = dispatch(&mut gpu, handle, &brain, &body, &before, &frame, &recall);
+    let patch = seal(handle, &inputs, &body, before, &frame, &recall, &tick);
+    gpu.discard_pending_eligibility(handle, tick.pending_eligibility.identity()).unwrap();
+    drop(gpu);
+    memory.observe_sealed_patch(&patch).unwrap();
+
+    let probe = chemistry(&body, 1400, true);
+    let query = draft(&probe, 1);
+    let (frame, recall) = memory.recall_frame(&query).unwrap().finalize(query).unwrap();
+    let row = frame.context().values();
+    let after = std::array::from_fn(|i| row[8 + i] * row[13]);
+    assert!(after.iter().any(|&x| x != 0.0));
+    let request = GpuSelectorMemoryRequest {
+        frame_digest: frame.frame_digest(),
+        candidate_index: 0,
+        weighted_family_before: [0.0; 4],
+        weighted_family_after: after,
+    };
+    let run = |request: Option<GpuSelectorMemoryRequest>| {
+        let mut gpu = GpuClosedLoopBackend::new_test_session().unwrap();
+        let handle = gpu.insert_brain(OWNER, brain.clone()).unwrap();
+        crate::install_full_recorded_pressures(&mut gpu, &[(handle, &frame)], frame.tick(), 1);
+        let upload = bound_upload(&mut gpu, handle, &brain, &body, &probe, &frame, &recall);
+        let input = GpuClosedLoopMemoryTickInput::try_new(handle, &frame, &upload).unwrap();
+        let batch = GpuClosedLoopMemoryBatchInput::try_new(vec![input]).unwrap();
+        let (mut ticks, evidence) = if request.is_some() {
+            let (ticks, mut probes) =
+                gpu.tick_memory_batch_with_selector_memory_probe(&batch, &[0], vec![request]).unwrap();
+            (ticks, probes.remove(0))
+        } else {
+            (gpu.tick_memory_batch_with_selector_diagnostics(&batch, &[0]).unwrap(), None)
+        };
+        assert_eq!(gpu.runtime_counters_for_test(), (1, 1, 1));
+        let tick = ticks.remove(0);
+        let pending = gpu.snapshot_brain(handle, frame.tick()).unwrap();
+        gpu.discard_pending_eligibility(handle, tick.pending_eligibility.identity()).unwrap();
+        (tick, pending, evidence)
+    };
+    let (control, reference, _) = run(None);
+    let (tick, pending, observed) = run(Some(request));
+    assert_eq!(tick.selection, control.selection);
+    assert_eq!(tick.factorized_motor_candidates, control.factorized_motor_candidates);
+    assert_eq!(tick.selector_diagnostic, control.selector_diagnostic);
+    assert_eq!(pending.canonical_digest(), reference.canonical_digest());
+    let observed = observed.unwrap();
+    assert_eq!(observed.gpu_weighted_family, after);
+    assert!(observed.after_matches_gpu && observed.selected_for_eligibility);
+    assert_eq!(observed.selected_family_candidates, [0]);
+    let traces = observed.family_eligibility;
+    assert_eq!(traces.active_nonzero, [0; 4]);
+    assert_eq!(traces.staged_different, traces.staged_nonzero);
+    assert_eq!(traces.staged_nonzero, std::array::from_fn(|i| if after[i] != 0.0 { traces.rows[i] } else { 0 }));
+    let layout = GpuPhenotypeUpload::try_from(&brain).unwrap();
+    assert_eq!(staged_inputs(pending, &layout, &frame, 0), [0.0; N]);
+    // This cold fixture has neither a cognitive projection nor learned weights.
+    let estimate = observed.projected_memory.unwrap();
+    let selector = &tick.selector_diagnostic.as_ref().unwrap().candidates[0];
+    close(estimate.clamped_after, selector.memory_context_delta.unwrap());
+    let (_, unchanged, mismatch) = run(Some(GpuSelectorMemoryRequest { weighted_family_after: [0.0; 4], ..request }));
+    assert_eq!(unchanged.canonical_digest(), reference.canonical_digest());
+    let mismatch = mismatch.unwrap();
+    assert!(!mismatch.after_matches_gpu && mismatch.projected_memory.is_none());
+}
+
 #[test]
 fn ordinary_tiers_keep_their_twelve_memory_inputs_and_v2_checkpoints() {
     let mut gpu = backend();
