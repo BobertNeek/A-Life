@@ -6,6 +6,28 @@ fn state() -> ProductionConversationLineageUiState {
 }
 
 #[test]
+fn submit_release_and_new_shortcut_can_share_a_frame() {
+    let mut keys = ButtonInput::default();
+    let mut buttons = ButtonInput::default();
+    keys.press(KeyCode::Enter);
+    assert!(capture_held_input(true, false, &keys, &buttons));
+    keys.clear();
+    assert!(capture_held_input(false, true, &keys, &buttons));
+    keys.release(KeyCode::Enter);
+    keys.press(KeyCode::Space);
+    assert!(!capture_held_input(false, true, &keys, &buttons));
+    assert!(capture_held_input(true, true, &keys, &buttons));
+    keys.reset_all();
+    buttons.press(MouseButton::Left);
+    assert!(capture_held_input(true, false, &keys, &buttons));
+    buttons.clear();
+    assert!(capture_held_input(false, true, &keys, &buttons));
+    buttons.release(MouseButton::Left);
+    buttons.press(MouseButton::Right);
+    assert!(!capture_held_input(false, true, &keys, &buttons));
+}
+
+#[test]
 fn composer_pictograms_controls_and_inline_or_worker_completions() {
     // Inline completion clears and closes its submitted draft without touching bindings/status.
     let mut s = state();

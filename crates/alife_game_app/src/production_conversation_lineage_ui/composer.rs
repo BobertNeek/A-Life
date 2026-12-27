@@ -314,13 +314,24 @@ pub(crate) fn spawn(world: &mut World) {
     world.insert_resource(Icons(icons));
 }
 
+// Once the composer closes, only inputs carried across the close still belong to it.
+// A fresh shortcut can arrive in the same frame as the release of the submit key.
+fn capture_held_input(
+    open: bool,
+    gated: bool,
+    keys: &ButtonInput<KeyCode>,
+    buttons: &ButtonInput<MouseButton>,
+) -> bool {
+    (open || gated)
+        && (keys.get_pressed().any(|&k| open || !keys.just_pressed(k))
+            || buttons.get_pressed().any(|&b| open || !buttons.just_pressed(b)))
+}
+
 pub(super) fn collect_input(world: &mut World) {
     naming::collect_input(world);
     let Some(state) = world.get_resource::<ProductionConversationLineageUiState>() else { return };
     let (open, gated) = (state.input_open, state.input_capture_held);
-    let held = world.resource::<ButtonInput<MouseButton>>().get_pressed().next().is_some()
-        || world.resource::<ButtonInput<KeyCode>>().get_pressed().next().is_some();
-    let next_capture = (open || gated) && held;
+    let next_capture = capture_held_input(open, gated, world.resource(), world.resource());
     if next_capture != gated {
         world.resource_mut::<ProductionConversationLineageUiState>().input_capture_held = next_capture;
     }

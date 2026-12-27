@@ -317,6 +317,7 @@ fn satchel_owns_escape_between_ticks_even_when_the_cursor_is_over_the_world() {
     app.update();
     assert!(!app.world().resource::<State>().drawer.open);
     assert!(!menu::is_open(app.world().resource::<menu::MenuState>()));
+    assert!(!app.world().resource::<State>().captured);
     key(&mut app, KeyCode::Escape);
     assert!(try_hud_input_between_ticks(app.world_mut()), "closed satchel still took Escape");
 }

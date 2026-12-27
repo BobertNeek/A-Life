@@ -327,7 +327,8 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
     if shortcut || drop_on_bag {
         action = Some(Button::Bag);
     }
-    if open && keys.is_some_and(|k| k.just_pressed(KeyCode::Escape)) {
+    let escape = open && keys.is_some_and(|k| k.just_pressed(KeyCode::Escape));
+    if escape {
         world.resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::Escape);
         action = Some(Button::Close);
     }
@@ -364,7 +365,8 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
             _ => 0,
         };
     }
-    Event { captured: over || action.is_some(), acted: action.is_some() }
+    // Escape is consumed above. Only a pointer over the UI should still own the cursor.
+    Event { captured: over || (action.is_some() && !escape), acted: action.is_some() }
 }
 
 pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {

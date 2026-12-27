@@ -61,7 +61,7 @@ fn send_input(
         for (button, state) in [(last.0, ButtonState::Released), (controls.button, ButtonState::Pressed)] {
             if let Some(button) = button {
                 let msg = MouseButtonInput { button, state, window };
-                events.write(WindowEvent::MouseButtonInput(msg.clone()));
+                events.write(WindowEvent::MouseButtonInput(msg));
                 mouse.write(msg);
             }
         }
@@ -208,7 +208,7 @@ fn walk(w: &mut World, mut s: Local<Walk>) {
     let now = w.resource::<Time<Real>>().elapsed_secs_f64();
     let tick = scene(w).tick().raw();
     let elapsed = now - s.since;
-    if s.frames % 60 == 0 {
+    if s.frames.is_multiple_of(60) {
         let ux = w.resource::<Fvr05ProductionUxStateResource>();
         eprintln!(
             "{:?} tick={tick} paused={} hand={:?} hover={:?} action={} error={:?}",
@@ -278,7 +278,7 @@ impl Walk {
                         let folder = &w.resource::<Run>().folder;
                         assert_eq!(destination, &folder.join(format!("phase3-new-game-{SEED}.json")));
                         let file = PortableSaveFile::from_json_file(destination).unwrap();
-                        file.validate_with_asset_root(&folder.join("world-assets")).unwrap();
+                        file.validate_with_asset_root(folder.join("world-assets")).unwrap();
                         assert_eq!(file.creatures.len(), 5);
                         assert!(file
                             .creatures
