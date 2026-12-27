@@ -4,18 +4,48 @@ use alife_core::{
     channel_command_for_action, ActionCandidate, MotorChannel, MotorCommandBundle, PhysicalContactKind, WorldEntityId,
 };
 use alife_world::{HeadlessActionIds, HeadlessMotorChannelReceipt, HeadlessMotorTransactionError, HeadlessWorld};
+use serde_json::{json, Value};
 
 use super::{bite, LiveBrainTickSummary, Runtime, LEARNER};
 
-pub(super) fn available_food_ids(
+#[derive(Default)]
+pub(super) struct FoodAvailability {
+    stationary: Vec<u64>,
+    available: Vec<u64>,
+}
+
+impl FoodAvailability {
+    pub(super) fn measure(
+        before: &HeadlessWorld,
+        offered: [WorldEntityId; 2],
+        candidates: &[ActionCandidate],
+        bundle: &MotorCommandBundle,
+        actual: &[HeadlessMotorChannelReceipt],
+    ) -> Self {
+        // The stationary check runs EAT alone, without the learner's step
+        // or turn. Both checks start from the same pre-action world.
+        let still = MotorCommandBundle::new(LEARNER, bundle.sequence_id, bundle.tick, Vec::new()).unwrap();
+        Self {
+            stationary: executable_targets(before, offered, candidates, &still, &[]),
+            available: executable_targets(before, offered, candidates, bundle, actual),
+        }
+    }
+
+    pub(super) fn record(self, step: &mut Value) {
+        step["stationary_food_ids"] = json!(self.stationary);
+        step["available_food_ids"] = json!(self.available);
+    }
+}
+
+pub(super) fn food_availability(
     before: &HeadlessWorld,
     rt: &Runtime,
     row: &LiveBrainTickSummary,
     offered: [WorldEntityId; 2],
-) -> Vec<u64> {
+) -> FoodAvailability {
     assert_eq!(before.tick(), row.world_tick_before);
     if !row.patch_sealed {
-        return Vec::new();
+        return FoodAvailability::default();
     }
     let patch = rt.latest_sealed_patch_for(LEARNER).unwrap();
     let bundle = patch.selected_bundle().unwrap();
@@ -23,7 +53,7 @@ pub(super) fn available_food_ids(
     assert_eq!(bundle.channels, actual.requested_channels);
     assert_eq!(bundle.tick, before.tick());
     assert_eq!(bundle.organism_id, LEARNER);
-    let available = executable_targets(
+    let ids = FoodAvailability::measure(
         before,
         offered,
         patch.pre_action().perception().candidates(),
@@ -35,11 +65,11 @@ pub(super) fn available_food_ids(
     for command in &bundle.channels {
         if command.primitive == HeadlessActionIds::EAT {
             if let Some(id) = command.target.and_then(|t| t.entity).filter(|id| offered.contains(id)) {
-                assert_eq!(available.contains(&id.raw()), bite(row) == Some(id));
+                assert_eq!(ids.available.contains(&id.raw()), bite(row) == Some(id));
             }
         }
     }
-    available
+    ids
 }
 
 fn before_manipulation(channel: MotorChannel) -> bool {

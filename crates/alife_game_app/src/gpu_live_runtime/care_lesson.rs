@@ -447,7 +447,7 @@ fn probe(rt: &mut Runtime, i: usize, safe_red: bool) -> Value {
             contrast = first_ingest_contrast(rt, ids, &fast, &lifetime);
         }
         let mut observation = describe(rt, &row, &offered);
-        observation["available_food_ids"] = json!(opportunity::available_food_ids(&before, rt, &row, ids));
+        opportunity::food_availability(&before, rt, &row, ids).record(&mut observation);
         assert_eq!(observation["heard"], json!([]), "external cue in independent probe");
         steps.push(observation);
         if let Some(target) = bite(&row) {

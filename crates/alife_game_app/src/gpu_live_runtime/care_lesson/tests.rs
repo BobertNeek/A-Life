@@ -195,22 +195,63 @@ fn contact_alone_cannot_bypass_a_blocked_grip_and_a_legal_swap_stays_on_the_copy
     assert_eq!(w.entity(ball).unwrap().carried_by, Some(LEARNER));
 }
 
-#[test]
-fn opportunity_includes_actual_motion_before_the_reach_check() {
-    let mut w = world();
-    let id = offer(&mut w, Vec3f::new(1.251, 0.0, 0.0), FoodVariety::Sunberry, true, 0.0);
-    let ids = [id, WorldEntityId(99)];
-    let candidates = meals(&w);
-    assert!(candidates.iter().any(|c| c.target.entity == Some(id)));
-    assert!(opportunity::executable_targets(&w, ids, &candidates, &stationary(), &[]).is_empty());
+fn approach_availability(w: &HeadlessWorld, ids: [WorldEntityId; 2]) -> Value {
+    let candidates = meals(w);
+    assert!(ids.iter().all(|id| candidates.iter().any(|c| c.target.entity == Some(*id))));
+    let digest = w.canonical_signature_digest().unwrap();
     let mut moving = stationary();
-    let approach = HeadlessWorldCommand::approach(LEARNER, id).unwrap();
+    let approach = HeadlessWorldCommand::approach(LEARNER, ids[0]).unwrap();
     moving.channels.push(channel_command_for_action(MotorChannel::Locomotion, &approach).unwrap());
     let actor = w.entity_id("learner").unwrap();
     let actual = w.clone().apply_registered_motor_bundle(&moving, actor).unwrap();
-    assert_eq!(opportunity::executable_targets(&w, ids, &candidates, &moving, &actual.channel_receipts), [id.raw()]);
+    let mut step = json!({"tick": w.tick().raw(), "consumed": null});
+    opportunity::FoodAvailability::measure(w, ids, &candidates, &moving, &actual.channel_receipts).record(&mut step);
+    assert_eq!(w.canonical_signature_digest().unwrap(), digest);
     assert_eq!(w.entity(actor).unwrap().position, Vec3f::ZERO);
-    assert!(!w.entity(id).unwrap().consumed);
+    assert!(ids.iter().all(|&id| !w.entity(id).unwrap().consumed));
+    step
+}
+
+#[test]
+fn opportunity_includes_actual_motion_before_the_reach_check() {
+    let mut w = world();
+    let far = offer(&mut w, Vec3f::new(1.251, 0.0, 0.0), FoodVariety::Sunberry, true, 0.0);
+    let near = offer(&mut w, Vec3f::new(0.0, 0.0, 0.6), FoodVariety::Sunberry, false, 0.0);
+    // The approach brings a second target into reach.
+    assert_eq!(
+        approach_availability(&w, [far, near]),
+        json!({
+            "tick": 0, "consumed": null, "stationary_food_ids": [near.raw()], "available_food_ids": [far.raw(), near.raw()]
+        })
+    );
+}
+
+#[test]
+fn moving_out_of_reach_preserves_the_initial_two_food_opportunity() {
+    let mut w = world();
+    let front = offer(&mut w, Vec3f::new(1.1, 0.0, 0.0), FoodVariety::Sunberry, true, 0.0);
+    // At the lateral reach limit, a forward step takes this fruit out of reach.
+    let side = offer(&mut w, Vec3f::new(0.0, 0.0, 1.25), FoodVariety::Sunberry, false, 0.0);
+    let step = approach_availability(&w, [front, side]);
+    assert_eq!(step["stationary_food_ids"], json!([front.raw(), side.raw()]));
+    assert_eq!(step["available_food_ids"], json!([front.raw()]));
+}
+
+#[test]
+fn probe_steps_always_have_both_id_arrays_in_offer_order() {
+    let mut unsealed = json!({"seq": null});
+    opportunity::FoodAvailability::default().record(&mut unsealed);
+    assert_eq!(unsealed, json!({"seq": null, "stationary_food_ids": [], "available_food_ids": []}));
+
+    let base = world();
+    for context in 0..8 {
+        let mut w = base.clone();
+        let ids = ProbeLayout::new(context).place(&mut w);
+        let mut step = json!({});
+        opportunity::FoodAvailability::measure(&w, ids, &meals(&w), &stationary(), &[]).record(&mut step);
+        let expected = ids.map(|id| id.raw());
+        assert_eq!(step, json!({"stationary_food_ids": expected, "available_food_ids": expected}));
+    }
 }
 
 #[test]
