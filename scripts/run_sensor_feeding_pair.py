@@ -1,7 +1,7 @@
-"""Matched fresh V1/V3 feeding experiment. Only 'run' starts native programs.
+"""Matched fresh V1/V3 feeding experiment.
 
-Plan and audit are read-only. Both snapshots are frozen before any public
-assessment. A failed or partial output is retained and never resumed in place.
+Plan and audit are read-only. Run trains and evaluates. Screen verifies an
+already frozen study and runs only its evaluator, in a separate new directory.
 """
 
 import argparse
@@ -28,7 +28,9 @@ PROFILES = {
     "v1": ("GroundedTerrainVisionV1", "grounded-terrain-vision-v1", 3),
     "v3": ("GroundedTerrainMotionV3", "grounded-terrain-motion-v3", 5),
 }
-PROGRAMS = ("train_cpu_care", "train_n2048_care", "export_native_training_handoff", "generational_survivor_eval")
+EVALUATOR = "generational_survivor_eval"
+PROGRAMS = ("train_cpu_care", "train_n2048_care", "export_native_training_handoff", EVALUATOR)
+OVERLAP_ERROR = 'Error: Custom { kind: InvalidInput, error: "training output must not overlap any read-only native source directory" }'
 PREVIOUS_TRAINING = {862601, 862602, 862603, 862604, 862605, 862611}
 ENV = dict(ALIFE_SLM_PRIOR="off", ALIFE_SLM_PRIOR_BACKEND="off", ALIFE_NO_AUDIO="1",
            ALIFE_AUDIO="off", RUST_MIN_STACK="33554432", TEMP=r"E:\Dev\tmp", TMP=r"E:\Dev\tmp")
@@ -95,8 +97,11 @@ def weights(directory, receipt):
     return f32(actor["weights"]), f32(value["parameters"][:width])
 
 
-def founder(directory, seed, profile):
+def founder(directory, seed, profile, stdout):
     r = read_json(directory / "cpu-cycle.json")
+    require(stdout["mode"] == "construction_only_zero_updates_v1" and stdout["founder_seed"] == seed
+            and stdout["source_sha256"]["cpu-cycle.json"] == sha256(directory / "cpu-cycle.json"),
+            "founder command does not match its receipt")
     require(r["mode"] == "native_cpu_untrained_founder" and r["complete"] and r["fixture"]
             and r["seed"] == r["founder_seed_base"] == seed and r["sensor_profile"] == profile
             and not r["training_enabled"] and not r["teacher_present"] and not r["semantic_prior_enabled"]
@@ -211,6 +216,11 @@ def audit_checkpoint(directory, lane, trial, row, checkpoint, frontier, inspecti
                 == sha256(source_file(directory / "world-assets", name)),
                 "private asset mismatch")
     export = read_json(exported / "actor-export.json")
+    exclusions = trial["exclusions"]
+    require(inspection["seeds"] == dict(exclusions, excluded_range_count=len(exclusions["excluded_ranges"]))
+            and all(receipt["seed"] == row["seed"] and receipt["founder_seed_base"] == trial["founder"]
+                    and receipt["policy_version"] == row["policy"] and not receipt["neural_execution"]
+                    for receipt in (frontier, inspection, export)), "handoff seed, policy or exclusion mismatch")
     require(not inspection["external_dependencies"] and inspection["policy_version"] == row["policy"]
             and inspection["asset_sha256"] == frontier["asset_sha256"] == export["asset_sha256"]
             == sha256(exported / "actor.alife-foundation") == sha256(directory / "trained.alife-foundation")
@@ -240,7 +250,16 @@ def screen(report, checkpoint, seed):
                 scores={k: float(v) for k, v in grades.items()})
 
 
-def training_revision(source):
+def separate(output, *inputs):
+    """Match the native guard in both directions, including junctions and symlinks."""
+    output = output.resolve()
+    for path in inputs:
+        path = path.resolve()
+        require(not output.is_relative_to(path) and not path.is_relative_to(output),
+                f"output {output} overlaps input {path}")
+
+
+def training_revision(source, *, clean=False):
     """Use the trainer's working directory for the same Git lookup that it makes."""
     result = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=source, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
@@ -249,32 +268,47 @@ def training_revision(source):
     require(result.returncode == 0 and len(revision) in (40, 64)
             and all(c in "0123456789abcdef" for c in revision),
             "native training needs a Git checkout matching the binaries. Supply --source before running")
+    if clean:
+        status = subprocess.run(["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"],
+                                cwd=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        require(status.returncode == 0 and not status.stdout, "screen requires a clean training checkout")
     return revision
 
 
 class Trial:
     """During audit replay the command journal without executing anything."""
 
-    def __init__(self, root, binaries, source=None):
+    def __init__(self, root, binaries, source=None, *, frozen=None):
         self.root = root
         self.live = binaries is not None
         self.source = source
+        self.files = {}
+        self.commands = set()
+        programs = (EVALUATOR,) if frozen else PROGRAMS
         if self.live:
             require(os.name == "nt" and (root.drive.upper() == "D:" or root.is_relative_to(Path(r"E:\Dev"))),
                     "choose a new lab directory on D: or E:\\Dev")
-            sources = [binaries / f"{name}.exe" for name in PROGRAMS]
+            separate(root, binaries, source or Path.cwd())
+            sources = [binaries / f"{name}.exe" for name in programs]
             require(all(p.is_file() for p in sources), "missing native care, handoff or evaluator binaries")
-            self.revision = training_revision(self.source)
+            self.revision = training_revision(self.source, clean=frozen is not None)
+            if frozen:
+                require(self.revision == frozen.revision, "source does not match the frozen training revision")
             root.mkdir()
             (root / "bin").mkdir()
             (root / "logs").mkdir()
-            for source in sources:
-                shutil.copyfile(source, root / "bin" / source.name)
+            for binary in sources:
+                shutil.copyfile(binary, root / "bin" / binary.name)
         else:
             self.revision = read_json(root / "training-source.json")["revision"]
         self.record(root / "training-source.json", dict(revision=self.revision))
-        self.pins = {name: sha256(root / "bin" / f"{name}.exe") for name in PROGRAMS}
+        self.pins = {name: sha256(root / "bin" / f"{name}.exe") for name in programs}
         self.record(root / "executables.json", self.pins)
+        if frozen:
+            require(self.revision == frozen.revision and self.pins[EVALUATOR] == frozen.pins[EVALUATOR],
+                    "screen source or evaluator differs from training")
+            self.record(root / "screen-inputs.json", dict(archive=str(frozen.root), files=frozen.files))
 
     def record(self, path, data):
         if self.live:
@@ -284,8 +318,11 @@ class Trial:
                 stream.write("\n")
         else:
             require(read_json(path) == data, f"archived evidence changed at {path}")
+        self.files[path.relative_to(self.root).as_posix()] = sha256(path)
 
-    def call(self, label, program, *arguments):
+    def call(self, label, program, *arguments, overlap_rejection=False):
+        require(label not in self.commands and program in self.pins, "unexpected or duplicate command")
+        require(not overlap_rejection or (not self.live and program == EVALUATOR), "cannot launch a rejected command")
         base = self.root / "logs" / label
         exe = self.root / "bin" / f"{program}.exe"
         command = [str(exe), *map(str, arguments)]
@@ -298,11 +335,22 @@ class Trial:
                                         env={**os.environ, **ENV}, creationflags=subprocess.CREATE_NO_WINDOW)
             self.record(base.with_suffix(".json"), dict(command=command, sha256=self.pins[program], env=ENV,
                         seconds=time.monotonic() - started, exit=result.returncode, stdout=sha256(out), stderr=sha256(err)))
-        log = read_json(base.with_suffix(".json"))
+        record = base.with_suffix(".json")
+        log = read_json(record)
         require(log["command"] == command and log["env"] == ENV and log["sha256"] == self.pins[program]
-                and log["exit"] == 0 and log["stdout"] == sha256(out) and log["stderr"] == sha256(err),
+                and log["exit"] == (1 if overlap_rejection else 0)
+                and log["stdout"] == sha256(out) and log["stderr"] == sha256(err),
                 f"failed or changed command, see {err}")
+        if overlap_rejection:
+            require(not out.stat().st_size and err.read_text("utf-8").strip() == OVERLAP_ERROR,
+                    "previous evaluation was not rejected before execution")
+        self.files[record.relative_to(self.root).as_posix()] = sha256(record)
+        self.commands.add(label)
         return out
+
+    def check_logs(self):
+        expected = {f"{label}.{suffix}" for label in self.commands for suffix in ("json", "out", "err")}
+        require({p.name for p in (self.root / "logs").iterdir()} == expected, "unexpected or missing command logs")
 
 
 def freeze(trial, lane, directory, row, plan):
@@ -314,15 +362,18 @@ def freeze(trial, lane, directory, row, plan):
     trial.record(seeds, plan["exclusions"])
     handoff = "export_native_training_handoff"
     frontier = trial.call(tag + "-frontier", handoff, "--inspect-native-frontier", directory, "--expected-policy", row["policy"])
-    trial.call(tag + "-import", handoff, "--import-current", directory, seeds, checkpoint)
+    imported = trial.call(tag + "-import", handoff, "--import-current", directory, seeds, checkpoint)
     pin = sha256(checkpoint)
     inspected = trial.call(tag + "-inspect", handoff, "--inspect-current", checkpoint)
-    trial.call(tag + "-export", handoff, "--export-current-actor", checkpoint, exported)
+    export_log = trial.call(tag + "-export", handoff, "--export-current-actor", checkpoint, exported)
+    require(read_json(imported) == read_json(inspected) and read_json(export_log) == read_json(exported / "actor-export.json"),
+            "handoff command does not match the checkpoint or actor export")
     require(pin == sha256(checkpoint), "inspection modified Current")
     return audit_checkpoint(directory, lane, plan, row, checkpoint, read_json(frontier), read_json(inspected), exported)
 
 
-def experiment(trial, plan):
+def training_evidence(trial, plan):
+    """Execute or replay the entire planned journal, through all four handoffs."""
     trial.record(trial.root / "plan.json", plan)
     proofs, previous, founders, snapshots = {}, {}, {}, {}
     for lane, (profile, cli, _) in PROFILES.items():
@@ -330,9 +381,9 @@ def experiment(trial, plan):
         if trial.live:
             proof.parent.mkdir()
         proofs[lane] = proof
-        trial.call(lane + "-founder", "train_cpu_care", "--initialize-founder", "--output", proof,
-                   "--seed", plan["founder"], "--sensor-profile", cli)
-        founders[lane] = founder(proof, plan["founder"], profile)
+        stdout = trial.call(lane + "-founder", "train_cpu_care", "--initialize-founder", "--output", proof,
+                            "--seed", plan["founder"], "--sensor-profile", cli)
+        founders[lane] = founder(proof, plan["founder"], profile, read_json(stdout))
     check_founders(founders)
     trial.record(trial.root / "founders.json", founders)
     training = []
@@ -343,7 +394,8 @@ def experiment(trial, plan):
             tag = f"{lane}-{i:02d}"
             directory = trial.root / lane / f"{i:02d}-{row['seed']}-{row['lesson']}"
             cmd = arguments(row, lane, previous.get(lane), directory)
-            trial.call(tag + "-train", "train_n2048_care", *cmd)
+            stdout = trial.call(tag + "-train", "train_n2048_care", *cmd)
+            require(read_json(stdout) == read_json(directory / "cycle.json"), "trainer stdout differs from cycle")
             native = trial.call(tag + "-replay", "train_n2048_care", "--inspect-cycle", directory)
             summary = audit_cycle(directory, previous.get(lane), proofs[lane], row, profile, read_json(native))
             require(summary["replay"]["source_revision"] == trial.revision, "training source revision changed")
@@ -355,45 +407,106 @@ def experiment(trial, plan):
         require(pair["v1"]["scene"] == pair["v3"]["scene"], "unmatched initial scene")
         training.append({**row, "trained": {lane: result["replay"]["trained"] for lane, result in pair.items()}})
     trial.record(trial.root / "frozen.json", snapshots)
+    return training, snapshots
+
+
+def verify_unscreened(trial, snapshots):
+    """Allow only a completed training journal or the original pre-dispatch path rejection."""
+    require(not trial.live and not (trial.root / "results.json").exists() and not (trial.root / "island").exists(),
+            "expected a training-only archive")
+    for checkpoint in snapshots.values():
+        require(not any(Path(checkpoint["path"]).parent.glob("island-*.json")), "prior Island output in archive")
+    tag = next(iter(snapshots))
+    label = f"{tag}-island-{DEV_SEEDS[0]}"
+    if (trial.root / "logs" / f"{label}.json").exists():
+        path = Path(snapshots[tag]["path"])
+        rejected = path.parent / f"island-{DEV_SEEDS[0]}.json"
+        trial.call(label, EVALUATOR, *island_arguments(path, DEV_SEEDS[0], rejected), overlap_rejection=True)
+    trial.check_logs()
+
+
+def public_screens(trial, plan, training, snapshots, *, archive=None):
+    reports = trial.root / "island"
+    inputs = [Path(cp["path"]).resolve().parent for cp in snapshots.values()]
+    inputs.extend(trial.root / name for name in ("bin", *PROFILES))
+    if archive:
+        inputs.append(archive)
+    separate(reports, *inputs)
+    require(not trial.live or not reports.exists(), "Island reports require a fresh directory")
     results, adapter = {}, None
     for tag, checkpoint in snapshots.items():
         path = Path(checkpoint["path"])
         require(sha256(path) == checkpoint["sha256"], "checkpoint changed before screen")
         results[tag] = []
         for seed in plan["public_seeds"]:
-            output = path.parent / f"island-{seed}.json"
-            trial.call(f"{tag}-island-{seed}", "generational_survivor_eval", *island_arguments(path, seed, output))
+            label = f"{tag}-island-{seed}"
+            output = reports / f"{label}.json"
+            separate(output, *inputs)
+            stdout = trial.call(label, EVALUATOR, *island_arguments(path, seed, output))
             report = read_json(output)
+            require(read_json(stdout) == report and Path(report["checkpoint_path"]) == path,
+                    "Island report differs from the executed screen")
             hardware = {k: v for k, v in report["hardware"].items() if k != "generation"}
             if adapter is None:
                 adapter = hardware
             require(hardware and hardware == adapter, "different Island adapters")
             results[tag].append(dict(report_sha256=sha256(output), **screen(report, checkpoint, seed)))
             require(sha256(path) == checkpoint["sha256"], "screen changed Current")
+    trial.check_logs()
     trial.record(trial.root / "results.json", dict(training=training, public_screens=results,
                   hardware=adapter, scope="Public feeding diagnostics only. No promotion or qualification."))
 
 
-def main():
+def experiment(trial, plan):
+    public_screens(trial, plan, *training_evidence(trial, plan))
+
+
+def from_frozen(archive, output, source=None):
+    if output:
+        separate(output, archive)
+        if source:
+            require(not output.exists(), "screen requires a new destination")
+            separate(source, archive, output)
+    frozen = Trial(archive, None)
+    plan = design(read_json(archive / "plan.json")["founder"])
+    training, snapshots = training_evidence(frozen, plan)
+    verify_unscreened(frozen, snapshots)
+    if output is None:
+        print(f"Verified {len(training) * len(PROFILES)} training cycles and {len(snapshots)} frozen checkpoints "
+              f"at {frozen.revision}. No screens executed.")
+        return
+    trial = Trial(output, archive / "bin" if source else None, source, frozen=frozen)
+    public_screens(trial, plan, training, snapshots, archive=archive)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("plan", "run", "audit"))
+    parser.add_argument("mode", choices=("plan", "run", "screen", "audit"))
     parser.add_argument("--first-seed", type=int)
-    parser.add_argument("--source", type=Path, help="Git checkout matching the native tools, defaults to the current directory")
+    parser.add_argument("--source", type=Path, help="matching Git checkout, required clean for screen, defaults to cwd for run")
     parser.add_argument("--bin-dir", type=Path, help="four owned native .exe files, copied before running")
-    parser.add_argument("--output", type=Path, help="must be new for run, existing for read-only audit")
-    args = parser.parse_args()
+    parser.add_argument("--frozen", type=Path, help="read-only training archive for screen or audit")
+    parser.add_argument("--output", type=Path, help="new for run or screen, existing for read-only audit")
+    args = parser.parse_args(argv)
     if args.mode != "plan" and sys.version_info < (3, 14):
         parser.error("use Python 3.14 or newer for the standard-library Zstandard reader")
-    if args.mode != "plan" and not args.output:
-        parser.error("run and audit require --output")
     if (args.mode == "run") != bool(args.bin_dir):
-        parser.error("--bin-dir is required for run and forbidden for plan and audit")
-    if args.source is not None and args.mode != "run":
-        parser.error("--source is only valid for run")
+        parser.error("only run takes --bin-dir and it is required")
+    if args.source and args.mode not in ("run", "screen"):
+        parser.error("--source is only valid for run or screen")
+    if args.mode in ("audit", "screen") and args.first_seed is not None:
+        parser.error("archived training fixes all seeds")
+    if args.mode == "screen" and not (args.frozen and args.output and args.source):
+        parser.error("screen requires --frozen, --output and --source")
+    if args.frozen:
+        if args.mode not in ("screen", "audit"):
+            parser.error("--frozen is only valid for screen or audit")
+        return from_frozen(args.frozen.resolve(strict=True), args.output and args.output.resolve(),
+                           args.source and args.source.resolve(strict=True))
+    if args.mode != "plan" and not args.output:
+        parser.error("run or ordinary audit requires --output")
     seed = args.first_seed if args.first_seed is not None else 862701
     if args.mode == "audit":
-        if args.first_seed is not None:
-            parser.error("audit obtains its first seed from the recorded plan")
         seed = read_json(args.output / "plan.json")["founder"]
     plan = design(seed)
     if args.mode == "plan":

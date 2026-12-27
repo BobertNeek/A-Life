@@ -81,27 +81,33 @@ Every Eat attempt was in a trained row. Even the closest pass missed the world's
 
 On the two 2,400-tick public Island screens, each profile logged 19,200 hungry ticks with a food route, zero failed Eat attempts, zero pickups and zero meals on an RTX 3050 with Vulkan. The route counter includes clear paths up to 5 m. It cannot establish bite distance. The training data show both a physical shortfall and low action rank. They leave actual selection at close range unresolved.
 
-## Next matched feeding experiment
+## Matched feeding experiment
 
-[Run the pair](../../scripts/run_sensor_feeding_pair.py) with Python 3.14 on Windows. The schedule is fixed before either founder trains. Use the archived final tools for direct comparability, or supply one directory of four matching native binaries from a combined build. The runner copies and hashes them, disables audio and the semantic prior, and refuses an existing output directory. Only `run` launches executables. The native trainer gets the revision from Git in its working directory. Pass the checkout used for those executables with `--source` if it differs from the current directory. An exported archive alone cannot supply the revision. The audit verifies the revision and policy against every sealed replay row.
+The [Windows runner](../../scripts/run_sensor_feeding_pair.py) requires Python 3.14. For a new study, `run --source CHECKOUT --bin-dir BINARIES --first-seed FIRST --output NEW_DIRECTORY` copies and hashes the four matching executables, disables audio and the semantic prior, trains both lanes and freezes the checkpoints before assessment. The trainer uses its Git working directory to stamp every replay row. Use the checkout corresponding to the binaries. Choose an unused 12-seed training block and a fresh destination. Keep interrupted studies intact.
+
+### Assess the frozen 862741 study
+
+The `63a782e6` runner completed all 24 native cycles and four handoffs with binaries from `d77e87ef`. The first Island call failed before evaluation because the report path was inside its input checkpoint directory. The native output guard protects the whole checkpoint parent. All reports now go under `island/` outside the training lanes. The original failure log stays in the training archive.
+
+Run the repaired script from this checkout. Supply the clean original native checkout at `d77e87ef4e8b7c18a74a517a26fb050c117da58c` as `--source`. The first audit checks the training archive alone. The `screen` command repeats that verification before copying only the pinned evaluator into a separate new directory. The last audit reads both directories and executes no native tools.
 
 ```powershell
 $env:TEMP = $env:TMP = 'E:\Dev\tmp'
 $runs = 'D:\Qualia-Local-Lab-20261128\runs'
-$archive = Join-Path $runs 'sensor-vnext-20261226'
-$out = Join-Path $runs 'sensor-feeding-20261227-862701'
+$frozen = Join-Path $runs 'sensor-feeding-20261227-862741'
+$out = Join-Path $runs 'sensor-feeding-island-20261227-862741'
 $training = 'E:\Dev\tmp\qualia-sensor-feeding-d77e87ef-20261227'
-# For the archived tools, use the original implementation commit in a local clone.
-git clone --local --no-checkout . $training
-git -C $training checkout --detach d77e87ef4e8b7c18a74a517a26fb050c117da58c
 py -3.14 -B -m unittest discover -s scripts -p test_sensor_feeding_pair.py -q
-py -3.14 -B scripts/sensor_feeding_replay.py "$archive\native-vision-01\cycles" "$archive\native-motion-01\cycles"
-py -3.14 -B scripts/run_sensor_feeding_pair.py plan
-py -3.14 -B scripts/run_sensor_feeding_pair.py run --bin-dir "$archive\bin-final" --source $training --output $out
-py -3.14 -B scripts/run_sensor_feeding_pair.py audit --output $out
+py -3.14 -B scripts/run_sensor_feeding_pair.py audit --frozen $frozen
+py -3.14 -B scripts/run_sensor_feeding_pair.py screen --frozen $frozen --source $training --output $out
+py -3.14 -B scripts/run_sensor_feeding_pair.py audit --frozen $frozen --output $out
 ```
 
-Both lanes construct new procedural founders with seed 862701. CPU construction only proves the initial weights. Training starts independently on the native GPU. The lanes share a matched sequence of 12 distinct training seeds through 862712. Both public seeds and the full training range are excluded from future training in each experiment checkpoint. Historical freshness remains unknown. Preserve partial outputs after interruption. Choose a new output and an unused block with `--first-seed` for a new experiment.
+The detached path accepts a fully frozen training journal with no screens or the exact first pre-dispatch rejection above. It cannot change seeds, substitute binaries, retry training or resume a partial screen directory. `screen-inputs.json` binds the assessment to the rechecked training files and command logs. For an ordinary completed study use `audit --output DIRECTORY`.
+
+### Fixed schedule and interpretation
+
+Both lanes constructed new procedural founders with seed 862741. CPU construction only proves the initial weights. Training starts independently on the native GPU. The lanes share a matched sequence of 12 distinct training seeds through 862752. Both public seeds and the full training range are excluded from future training in each experiment checkpoint. Historical freshness remains unknown.
 
 | Block | Trained decisions per lane | Question |
 | --- | ---: | --- |
