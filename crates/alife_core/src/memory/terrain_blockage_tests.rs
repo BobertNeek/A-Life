@@ -329,12 +329,12 @@ fn project(
         .filter(|&i| a.family_value[i] * a.family_confidence.raw() != b.family_value[i] * b.family_confidence.raw())
         .map(|i| 32 + i)
         .collect();
+    assert!(changed.is_empty() || ENABLED, "disabled recall modified a family input");
     if changed.is_empty() {
         assert_eq!(ordinary_frame, frame);
         assert_eq!(ordinary.candidate_keys(), recall.candidate_keys());
         assert_eq!(a, b);
     } else {
-        assert!(ENABLED);
         assert!(extra_work > 0);
         assert_eq!(ordinary_frame.base_digest(), frame.base_digest());
         assert_ne!(ordinary_frame.frame_digest(), frame.frame_digest());
