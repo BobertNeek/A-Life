@@ -570,7 +570,13 @@ pub struct ProductionFrontendProfileBudget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProductionWorldSource {
     LoadExisting,
-    NewGame { seed: u64 },
+    /// Reopen a canonical Island in its own save directory, including its learned state.
+    Resume {
+        seed: u64,
+    },
+    NewGame {
+        seed: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -639,7 +645,9 @@ impl ProductionVoxelLaunchConfig {
 
     pub fn effective_population(&self) -> u16 {
         self.population.unwrap_or_else(|| match self.world_source {
-            ProductionWorldSource::LoadExisting => self.profile_id.budget().default_population,
+            ProductionWorldSource::LoadExisting | ProductionWorldSource::Resume { .. } => {
+                self.profile_id.budget().default_population
+            }
             ProductionWorldSource::NewGame { .. } => self.new_game_founder.default_population(),
         })
     }
@@ -652,15 +660,29 @@ impl ProductionVoxelLaunchConfig {
             .unwrap_or_else(|| fvr08_launch_artifact_dir(self, FVR05_PRODUCTION_UX_SETTINGS_DIR))
     }
 
+    fn island_path(&self, seed: u64) -> Result<PathBuf, GameAppShellError> {
+        if seed == 0 {
+            return Err(invalid("Island seed must be nonzero"));
+        }
+        Ok(self.world_data_directory().join(format!("phase3-new-game-{seed}.json")))
+    }
+
+    /// Select an exact save without replacing the scenario's config or GPU asset root.
+    pub fn resume_island(&mut self, seed: u64) -> Result<(), GameAppShellError> {
+        if self.world_source != ProductionWorldSource::LoadExisting || self.population.is_some() {
+            return Err(invalid("resume requires an existing Island with its saved population"));
+        }
+        self.app_launch.save_path = self.island_path(seed)?;
+        self.world_source = ProductionWorldSource::Resume { seed };
+        Ok(())
+    }
+
     #[cfg(feature = "gpu-runtime")]
     pub(crate) fn canonical_new_game_save_path(&self) -> Result<PathBuf, GameAppShellError> {
         let ProductionWorldSource::NewGame { seed } = self.world_source else {
             return Err(invalid("canonical New Game save path requires the NewGame world source"));
         };
-        if seed == 0 {
-            return Err(invalid("canonical New Game seed must be nonzero"));
-        }
-        Ok(self.world_data_directory().join(format!("phase3-new-game-{seed}.json")))
+        self.island_path(seed)
     }
 
     pub fn effective_graphics_backend(&self) -> Result<String, GameAppShellError> {
@@ -900,7 +922,7 @@ fn fvr06_gpu_runtime_save_state(
 pub fn run_production_voxel_frontend_dry_run(
     launch: &ProductionVoxelLaunchConfig,
 ) -> Result<ProductionVoxelLaunchSummary, GameAppShellError> {
-    if matches!(launch.world_source, ProductionWorldSource::LoadExisting) {
+    if !matches!(launch.world_source, ProductionWorldSource::NewGame { .. }) {
         return validate_production_voxel_save(launch);
     }
     #[cfg(feature = "gpu-runtime")]
@@ -1025,7 +1047,7 @@ fn preflight_at(
     if launch.record_performance && launch.run_mode == Some(crate::ProductionRunMode::HeadlessMaxSpeed) {
         return Err(invalid("graphical performance recording cannot run in headless mode"));
     }
-    if matches!(launch.world_source, ProductionWorldSource::LoadExisting) {
+    if !matches!(launch.world_source, ProductionWorldSource::NewGame { .. }) {
         if launch.disable_age_death.is_some() {
             return Err(invalid("age-death overrides require New Game; loading preserves the saved world rule"));
         }
@@ -1035,6 +1057,15 @@ fn preflight_at(
     }
     let budget = launch.profile_id.budget();
     let save = PortableSaveFile::from_json_file(save_path)?;
+    if let ProductionWorldSource::Resume { seed } = launch.world_source {
+        if save_path != launch.island_path(seed)?
+            || save.deterministic_seed != seed
+            || save.save_id != format!("phase3-new-game-{seed}")
+            || save.creatures.iter().any(|c| c.gpu_brain.as_ref().is_none_or(|b| b.exact_cognitive_state.is_none()))
+        {
+            return Err(invalid("Island resume requires the matching exact GPU checkpoint"));
+        }
+    }
     let population = launch_population(launch, &save)?;
     if population == 0 && matches!(launch.world_source, ProductionWorldSource::NewGame { .. }) {
         return Err(invalid("production population must be nonzero"));
@@ -1068,7 +1099,7 @@ fn preflight_at(
     trace.transition(ProductionAppState::LoadAssets)?;
 
     let (config, production_save, gpu_runtime_state) = match launch.world_source {
-        ProductionWorldSource::LoadExisting => {
+        ProductionWorldSource::LoadExisting | ProductionWorldSource::Resume { .. } => {
             let ps = production_voxel_save_with_population(save, asset_root, launch.profile_id, population)?;
             let cfg = ps.config.clone();
             let gs = fvr06_gpu_runtime_save_state(launch, &runtime, &cfg, &ps)?;
@@ -1311,7 +1342,7 @@ pub(crate) fn production_voxel_save_with_population(
 }
 
 fn launch_population(launch: &ProductionVoxelLaunchConfig, save: &PortableSaveFile) -> Result<u16, GameAppShellError> {
-    if matches!(launch.world_source, ProductionWorldSource::LoadExisting) && launch.population.is_none() {
+    if !matches!(launch.world_source, ProductionWorldSource::NewGame { .. }) && launch.population.is_none() {
         u16::try_from(saved_residents(save)).map_err(|_| invalid("saved population exceeds all production profiles"))
     } else {
         Ok(launch.effective_population())

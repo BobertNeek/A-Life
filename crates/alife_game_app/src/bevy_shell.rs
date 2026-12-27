@@ -586,6 +586,11 @@ fn prepare_production_gpu_runtime_launch(
     summary: &ProductionVoxelLaunchSummary,
     source: PortableSaveFile,
 ) -> Result<(AppShellLaunchConfig, alife_world::RuntimeConfig), GameAppShellError> {
+    if matches!(launch.world_source, crate::ProductionWorldSource::Resume { .. }) {
+        // The selected Island is already the validated live save. A failed
+        // reopen must never substitute or publish a cached demo checkpoint.
+        return Ok((launch.app_launch.clone(), source.config));
+    }
     let runtime_save_path = PathBuf::from(&summary.ui_settings.runtime_save_path);
     let legacy_path = runtime_save_path
         .parent()

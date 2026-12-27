@@ -152,12 +152,28 @@ jobs:
           $files = powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_production_voxel.ps1 -DryRun
           if ($LASTEXITCODE -ne 0) { throw 'Package preflight failed' }
           foreach ($file in @(
+            'Play Qualia.cmd',
+            'README_PACKAGE.md',
             'crates/alife_game_app/assets/landscape/island-v2/first-light.png',
+            'crates/alife_game_app/assets/landscape/island-v2/props/studio.glb',
+            'crates/alife_game_app/assets/landscape/island-v2/props/egg_incubator_cradle.glb',
             'crates/alife_game_app/assets/creatures/hearthling/hearthling.glb',
             'crates/alife_game_app/assets/shaders/hearthling_fur.wesl',
+            'crates/alife_game_app/assets/shaders/living_clay.wesl',
+            'crates/bevy_ferracotta/src/editor/fonts/FiraSans-License.txt',
+            'crates/ferracotta/assets/creatures/Nova.png',
             'crates/alife_gpu_backend/shaders/closed_loop_abi.wgsl'
           )) {
             if ($files -cnotcontains "Would copy file: $file") { throw "Package omits $file" }
+          }
+          $runner = 'scripts/run_windows_production_voxel_package.ps1'
+          $new = powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -DryRun -NewGame -Seed 240824 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $new -notmatch '--new-game --seed 240824' -or $new -match '--population|--founder') {
+            throw "Unexpected default Island command $new"
+          }
+          $resume = powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -DryRun -ResumeSeed 240824 -RunMode headless-max -UiSettings 'test space/ux.json' | Out-String
+          if ($LASTEXITCODE -ne 0 -or $resume -notmatch '--resume-seed 240824' -or $resume -notmatch '--run-mode headless-max' -or $resume -match '--new-game|--population|--founder') {
+            throw "Unexpected resume command $resume"
           }
       - name: Decode and reject zstd KTX2 through the production Bevy image path
         run: cargo test --locked -p alife_game_app --features production-voxel-frontend --test bevy_texture_decode

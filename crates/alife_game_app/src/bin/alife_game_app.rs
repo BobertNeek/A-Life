@@ -133,6 +133,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
             return Err(format!("{VALIDATE_PRODUCTION_ASSETS_COMMAND} does not accept options\n{}", help()));
         }
         println!("{}", production_asset_validation_receipt()?);
+        #[cfg(feature = "production-voxel-frontend")]
+        if alife_game_app::ca12_workspace_root().join("package_metadata.json").is_file() {
+            println!("{}", packaged_asset_receipt()?);
+        }
         return Ok(());
     }
     if command != PRODUCTION_VOXEL_COMMAND {
@@ -149,11 +153,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
         run_graphical(&launch)?
     };
     println!(
-        "A-Life production voxel profile={} population={} backend={} adapter={} gpu_prereq_ready={} signature={}",
+        "A-Life production voxel profile={} population={} backend={} adapter={} api={} gpu_prereq_ready={} signature={}",
         summary.profile_id.label(),
         summary.effective_population,
         summary.diagnostics.selected_backend,
         summary.diagnostics.adapter_name.as_deref().unwrap_or("unavailable"),
+        summary.diagnostics.backend_api.as_deref().unwrap_or("unavailable"),
         summary.diagnostics.authoritative,
         summary.signature_line(),
     );
@@ -179,6 +184,22 @@ fn production_asset_validation_receipt() -> Result<String, String> {
     ))
 }
 
+#[cfg(feature = "production-voxel-frontend")]
+fn packaged_asset_receipt() -> Result<String, String> {
+    use bevy_ferracotta::CreatureBlueprintComponent;
+
+    let bundle = alife_game_app::validate_app_bundle_manifest(alife_game_app::default_app_bundle_manifest_path())
+        .map_err(|error| error.to_string())?;
+    let card = alife_game_app::ca12_workspace_root().join("crates/ferracotta/assets/creatures/Nova.png");
+    let mut skin = CreatureBlueprintComponent::from_file(&card)?.blueprint;
+    skin.validate().map_err(|error| error.to_string())?;
+    if skin.variants.is_none() {
+        skin.auto_generate_variants();
+        skin.validate().map_err(|error| error.to_string())?;
+    }
+    Ok(format!("Packaged runtime shaders={} editable_skin={}", bundle.discovered_shader_assets, skin.name))
+}
+
 fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> {
     let mut manifest = default_environment_manifest_path();
     let mut scenario = None::<String>;
@@ -195,6 +216,7 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
     let mut developer_overlay = false;
     let mut ui_settings_path = None;
     let mut new_game = false;
+    let mut resume_seed = None;
     let mut disable_age_death = None;
     let mut founder = None;
     let mut seed = None;
@@ -226,6 +248,17 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
             "--new-game" => {
                 new_game = true;
                 index += 1;
+            }
+            "--resume-seed" => {
+                if resume_seed.is_some() {
+                    return Err("provide only one --resume-seed".to_string());
+                }
+                resume_seed = Some(
+                    value(args, index, "--resume-seed")?
+                        .parse::<u64>()
+                        .map_err(|_| "--resume-seed must be an unsigned integer".to_string())?,
+                );
+                index += 2;
             }
             "--disable-age-death" | "--enable-age-death" => {
                 let disabled = args[index] == "--disable-age-death";
@@ -329,6 +362,9 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
     launch.require_gpu = require_gpu;
     launch.developer_overlay = developer_overlay;
     launch.ui_settings_path = ui_settings_path;
+    if let Some(seed) = resume_seed {
+        launch.resume_island(seed).map_err(|error| error.to_string())?;
+    }
     Ok(launch)
 }
 
@@ -538,7 +574,7 @@ fn run_graphical(_: &ProductionVoxelLaunchConfig) -> Result<alife_game_app::Prod
 
 fn help() -> String {
     format!(
-        "{PRODUCTION_VOXEL_COMMAND} [--manifest PATH] [--scenario ID] [--new-game --seed N [--founder certified-standard2048|certified-hearthkin|certified-bramblekin|builtin-standard2048|builtin-nano512|scaled-choice-nociceptive-v1|n2048:<path>|n2048-experimental:<path>] [--disable-age-death|--enable-age-death]] [--profile PROFILE] [--population N] [--resolution WIDTHxHEIGHT] [--brain-policy gpu-required] [--graphics-backend auto|vulkan|dx12|existing] [--require-gpu] [--ui-settings PATH] [--developer-overlay] [--run-mode 1x|max|headless-max] [--record-performance] [--smoke-seconds N] [--dry-run]\n{VALIDATE_PRODUCTION_ASSETS_COMMAND}\n{GPU_CLOSED_LOOP_ACCEPTANCE_COMMAND} --class n512|n1024|n2048 --ticks N --seed N --sensor-profile privileged-affordance-v1 --output PATH\n{GPU_CLOSED_LOOP_SOAK_COMMAND} --class n512|n1024|n2048 --ticks 10240 --seed N --sensor-profile privileged-affordance-v1|grounded-object-slots-v1 --output PATH\n{GPU_EVIDENCE_VALIDATE_COMMAND} --slice a|d --input PATH\nNew Game enables gradual organ aging. Use --disable-age-death when starting an age-protected world. Loading preserves its saved setting.\nprofiles: MinimumSettings30x30, MinSpecComfort1080p, Balanced1080p, HighSpecScaleUp, ResearchScale"
+        "{PRODUCTION_VOXEL_COMMAND} [--manifest PATH] [--scenario ID] [--resume-seed N | --new-game --seed N [--founder certified-standard2048|certified-hearthkin|certified-bramblekin|builtin-standard2048|builtin-nano512|scaled-choice-nociceptive-v1|n2048:<path>|n2048-experimental:<path>] [--disable-age-death|--enable-age-death]] [--profile PROFILE] [--population N] [--resolution WIDTHxHEIGHT] [--brain-policy gpu-required] [--graphics-backend auto|vulkan|dx12|existing] [--require-gpu] [--ui-settings PATH] [--developer-overlay] [--run-mode 1x|max|headless-max] [--record-performance] [--smoke-seconds N] [--dry-run]\n{VALIDATE_PRODUCTION_ASSETS_COMMAND}\n{GPU_CLOSED_LOOP_ACCEPTANCE_COMMAND} --class n512|n1024|n2048 --ticks N --seed N --sensor-profile privileged-affordance-v1 --output PATH\n{GPU_CLOSED_LOOP_SOAK_COMMAND} --class n512|n1024|n2048 --ticks 10240 --seed N --sensor-profile privileged-affordance-v1|grounded-object-slots-v1 --output PATH\n{GPU_EVIDENCE_VALIDATE_COMMAND} --slice a|d --input PATH\nNew Game enables gradual organ aging. Use --disable-age-death when starting an age-protected world. Loading preserves its saved setting.\nprofiles: MinimumSettings30x30, MinSpecComfort1080p, Balanced1080p, HighSpecScaleUp, ResearchScale"
     )
 }
 
@@ -608,10 +644,40 @@ mod tests {
     }
 
     #[test]
+    fn resume_selects_a_canonical_island_and_keeps_the_scenario_assets() {
+        let base = parse_launch(&[]).unwrap();
+        let launch = parse_launch(
+            &["--resume-seed", "240824", "--ui-settings", "spaces here/settings.json"].map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(launch.world_source, alife_game_app::ProductionWorldSource::Resume { seed: 240824 });
+        assert_eq!(launch.app_launch.save_path, PathBuf::from("spaces here/phase3-new-game-240824.json"));
+        assert_eq!(launch.app_launch.asset_root, base.app_launch.asset_root);
+        assert!(launch.population.is_none());
+        assert!(launch.use_saved_profile_preference);
+        for invalid in [
+            "--resume-seed 0",
+            "--resume-seed bad",
+            "--resume-seed 12 --resume-seed 34",
+            "--resume-seed 12 --new-game --seed 12",
+            "--resume-seed 12 --population 4",
+            "--resume-seed 12 --founder certified-hearthkin",
+        ] {
+            assert!(parse_launch(&invalid.split_whitespace().map(str::to_string).collect::<Vec<_>>()).is_err());
+        }
+    }
+
+    #[test]
     fn production_asset_validation_command_remains_available() {
         let receipt = production_asset_validation_receipt().unwrap();
         assert!(receipt.starts_with("FVR07 production assets"));
         assert!(receipt.contains("assets="));
         assert!(help().contains(VALIDATE_PRODUCTION_ASSETS_COMMAND));
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
+    #[test]
+    fn packaged_card_and_bundle_are_readable_with_the_game_loaders() {
+        assert!(packaged_asset_receipt().unwrap().contains("editable_skin=Nova"));
     }
 }

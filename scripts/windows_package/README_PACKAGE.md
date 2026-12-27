@@ -1,0 +1,93 @@
+# Qualia for Windows
+
+Private, unsigned test build. Keep it local.
+
+## Play
+
+Extract the entire ZIP into a new, writable folder. Spaces in the path are fine.
+Double-click **Play Qualia.cmd**. Keep its console open until the game exits.
+The first launch creates an Island with two Hearthkin and two Bramblekin.
+They share the embedded R86 Standard2048 brain and have different inherited
+chemistry. On later launches the same shortcut opens the most recently saved
+launcher Island. A failed restore stops with an error.
+
+Use 64-bit Windows with a hardware GPU and a working Vulkan driver. Windows
+also needs the x64 Microsoft Visual C++ v14 Redistributable. If Windows
+reports a missing `VCRUNTIME140.dll`, install or repair that runtime from
+Microsoft. The ZIP does not include it. Startup may take a while as shaders
+compile. The game runs without Rust, Git, Python, Blender or a separate
+Ferracotta install.
+
+Press **Esc** for Save, Load, Settings and Quit. Use **Load** for worlds in the
+in-game save slots. Save before quitting and wait for the game to finish.
+Press **F9** to place a Studio and a Kiln. Open the Studio and select **Create
+ball**, then choose the ball in the Kiln, **Load ball** and **Fire**.
+
+## Choose a world
+
+Open PowerShell in the extracted folder. Start a separate Island with a fresh
+seed, leaving the other saves intact.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_windows_production_voxel_package.ps1 -NewGame
+```
+
+For a repeatable choice, use an unused seed and reopen it later with
+`-ResumeSeed`. Reusing the same seed with `-NewGame` will fail to protect the save.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_windows_production_voxel_package.ps1 -NewGame -Seed 240824
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_windows_production_voxel_package.ps1 -ResumeSeed 240824
+```
+
+`-Play` does the same thing as the shortcut. With no world option the script
+loads the bundled demo. `-NewGame -Founder certified-hearthkin -Population 2`
+or `-NewGame -Founder certified-bramblekin -Population 2` starts a single clan.
+Use `-Profile MinimumSettings30x30` to try the lowest graphics profile.
+Omit the override to use the saved graphics preference.
+
+## Skins
+
+Kilnkin is built in. To try the included editable Nova card on a new Island,
+run these commands from the extracted folder. You can substitute a Ferracotta
+JSON blueprint, an editable PNG card or a folder of 1 to 32 designs.
+
+```powershell
+$env:ALIFE_FERRACOTTA_SKIN = (Resolve-Path -LiteralPath '.\crates\ferracotta\assets\creatures\Nova.png').Path
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_windows_production_voxel_package.ps1 -NewGame
+Remove-Item Env:ALIFE_FERRACOTTA_SKIN
+```
+
+Established families keep their forms. A screenshot is not an editable card.
+Keep your own designs outside the package folder.
+
+## Back up and recover
+
+Close the game and copy the entire played folder together. Extract each new
+build into a different folder. Keep these files and directories together.
+
+- `target/artifacts/fvr05` holds launcher Islands named `phase3-new-game-<seed>.json`,
+  their matching hidden lineage folders, in-game `world-slots` and interface settings.
+- `crates/alife_world/tests/fixtures/production_voxel/gpu-brain` holds learned
+  state referenced by those worlds. A world JSON alone is incomplete.
+- `config/player_settings.json` stores display, audio and gameplay preferences.
+  An explicit `-UiSettings` moves the world and settings directories next to
+  the chosen interface file. GPU assets stay in the package.
+- The shared lineage library can also use `%LOCALAPPDATA%\A-Life\lineage-library`.
+
+If a launch fails, keep the error in the console and look for
+`diagnostics/fvr08_acceptance/crash_summary.md`. Restore a complete backup
+before retrying a damaged save. Keep the neural backend used to create it.
+DirectX 12 neural compute requires DXC, which is not bundled.
+
+Run a GPU and content check without opening a window or publishing a new save.
+`-DryRun` by itself only prints the command.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run_windows_production_voxel_package.ps1 -NewGame -Preflight -RequireGpu
+```
+
+See `package_metadata.json` for build identity, embedded assets and notice
+paths. `WINDOWS_DEPENDENCIES.txt` lists the Windows dependencies and their
+declared licenses. The Ferracotta and Fira Sans license texts accompany the
+package. No project license has been selected for A-Life.

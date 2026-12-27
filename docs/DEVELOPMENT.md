@@ -35,6 +35,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_prod
 - `-PreviewCommand`: prints the Cargo invocation without running it.
 - Default profile: `MinSpecComfort1080p`; graphics floor: `MinimumSettings30x30` (GPU cognition still required). Use `-BuildProfile dev` for unoptimized iteration.
 
+### Private Windows package
+
+The package builder writes an extracted tree and a ZIP under
+`target/artifacts/fvr08_windows_production`. Extract the ZIP into a **new**
+writable folder. [Play Qualia.cmd](../scripts/windows_package/Play%20Qualia.cmd)
+starts two rival pairs the first time and resumes the newest launcher Island
+on later runs. The [packaged guide](../scripts/windows_package/README_PACKAGE.md)
+covers saved worlds, skins and backup. Use `-Preflight` on the packaged runner
+to verify file checksums and execute the GPU checks without playing.
+
+From the checkout used for the build, Python 3.11+ can check the ZIP, embedded
+R86 inputs, fonts, Kilnkin, model dependencies, notices and shaders. It checks
+the bundled WGSL against the executable to catch a stale build. The second
+command also extracts into a new folder, gives the game a disposable Windows
+profile and checks that a second process continues the exact saved tick on
+Vulkan. `--render` adds a silent hidden window with a timed rendering receipt.
+
+```powershell
+$zip = 'target/artifacts/fvr08_windows_production/alife-production-voxel-windows.zip'
+python -B scripts/windows_package/verify.py $zip
+python -B scripts/windows_package/smoke.py $zip "target/artifacts/windows-package-check-$([guid]::NewGuid())" --render
+```
+
 ## Graphics and neural backends
 
 Windows uses Vulkan by default. Pass `-GraphicsBackend dx12` to render through DirectX 12. This option controls Bevy graphics independently of neural compute.
