@@ -394,3 +394,126 @@ fn starter_island_selects_clear_nursery_soil_outside_shaper_zone() {
     let bed = world.ecology().orchard_beds.iter().copied().find(|b| b.tile == tile).unwrap();
     assert!(!bed.watered && bed.last_fruit.is_none());
 }
+
+#[test]
+fn pickup_aim_cancels_active_hand_focus_framing_and_keeps_fruit_stable() {
+    use std::time::Duration;
+
+    let bed = VoxelTileCoord::new(98, 182);
+    let fruit = Vec3::new(98.5, 9.95, 183.5);
+    let focus = HandFocus::bed(bed);
+
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .add_message::<bevy::input::mouse::MouseWheel>()
+        .insert_resource(Fvr03ProductionVoxelSelectionResource {
+            selected: Some(orchard::selected_soil(bed)),
+            hovered: None,
+        })
+        .insert_resource(Fvr04ProductionCreatureFollowResource { enabled: false, target_stable_id: None })
+        .insert_resource(Fvr03ProductionVoxelSceneResource {
+            schema: FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA,
+            schema_version: FVR03_PRODUCTION_VOXEL_RENDERER_SCHEMA_VERSION,
+            snapshot_schema: "CPU orchard framing fixture".into(),
+            profile_id: ProductionFrontendProfileId::Balanced1080p,
+            population: 1,
+            renderer_profile: String::new(),
+            backend_id: FVR10_RENDERER_BACKEND_ID,
+            uses_internal_voxel_terrain_mesh: false,
+            visible_chunk_count: 0,
+            resident_chunk_count: 0,
+            tile_mesh_count: 0,
+            creature_render_count: 0,
+            creature_material_bucket_count: 0,
+            creature_lod: Fvr04CreatureLod::CompactVoxel,
+            creature_root_count: 0,
+            creature_part_entity_count: 0,
+            creature_join_cover_count: 0,
+            creature_part_family_count: 0,
+            creature_mixed_assembly_count: 0,
+            creature_shared_mesh_handle_count: 0,
+            selection_ref_count: 0,
+            dirty_chunk_count: 0,
+            estimated_resident_bytes: 0,
+            draw_radius_chunks: 0,
+            target_fps: 30,
+            performance_artifact_path: None,
+            material_counts: BTreeMap::new(),
+            average_resource_bias: 0.,
+            average_hazard_pressure: 0.,
+            production_dressing_count: 0,
+            production_vfx_marker_count: 0,
+            production_gpu_vfx_emitter_count: 0,
+            production_vfx_budget_state: "CPU fixture",
+            production_visuals_display_only: true,
+            production_vfx_uses_hanabi_gpu_particles: false,
+            mesh_stats: Fvr09TerrainMeshStats {
+                mode: Fvr09MesherMode::LayeredGridQuads,
+                visible_voxels: 0,
+                naive_visible_faces: 0,
+                emitted_quads: 0,
+                face_reduction_ratio: 0.,
+                remesh_time_micros: 0,
+                dirty_chunks: 0,
+                cached_chunks: 0,
+                skipped_chunks: 0,
+                remesh_budget_chunks_per_frame: 0,
+                material_palette_version: "fixture",
+                vertex_color_face_variation: false,
+                top_side_color_separation: false,
+                variation_bucket_count: 0,
+                cache_key: String::new(),
+            },
+            visible_tiles: BTreeSet::new(),
+            visible_chunks: BTreeSet::new(),
+            tile_summaries_by_tile: BTreeMap::new(),
+            creature_refs_by_tile: BTreeMap::new(),
+            selection_positions_by_raw_id: BTreeMap::new(),
+        })
+        .insert_resource(creature_grounding::RenderedTerrainSurface::from_meshes([], 9.95))
+        .insert_resource(State { framing: Some((focus, 0.72)), ..default() })
+        .add_systems(Update, orchard::fx::frame_hand_focus);
+
+    let offset = Vec3::new(0.4, 3., 3.8);
+    let staged = Transform::from_translation(fruit + offset).looking_at(fruit, Vec3::Y);
+    let cam = app
+        .world_mut()
+        .spawn((
+            Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit },
+            staged,
+            Projection::Perspective(PerspectiveProjection { fov: WORKSHOP_FOV, near: 0.08, far: 2600., ..default() }),
+        ))
+        .id();
+
+    let step_frame = |app: &mut App| {
+        app.world_mut().resource_mut::<Time>().advance_by(Duration::from_millis(50));
+        app.update();
+    };
+
+    // Without cancelling dock.framing, an unfinished orchard focus glide pulls
+    // the camera far away from the picked fruit while the bed stays selected.
+    step_frame(&mut app);
+    step_frame(&mut app);
+    let drifted = app.world().get::<Transform>(cam).unwrap().translation;
+    assert!(drifted.distance(staged.translation) > 5.0, "expected active framing to pull camera away, got {drifted:?}");
+
+    // Re-arm an in-flight hand_focus/framing and confirm aim() cancels both so
+    // the camera remains fixed across PickUp frames 0..3 and Store frame 0.
+    {
+        let mut dock = app.world_mut().resource_mut::<State>();
+        dock.hand_focus = Some(focus);
+        dock.framing = Some((focus, 0.72));
+    }
+    aim(app.world_mut(), fruit, offset);
+    {
+        let dock = app.world().resource::<State>();
+        assert!(dock.hand_focus.is_none() && dock.framing.is_none());
+    }
+    for _ in 0..4 {
+        step_frame(&mut app);
+        let pose = *app.world().get::<Transform>(cam).unwrap();
+        assert_eq!(pose, staged);
+    }
+}

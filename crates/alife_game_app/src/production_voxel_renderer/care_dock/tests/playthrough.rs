@@ -28,6 +28,16 @@ fn folder() -> PathBuf {
 
 fn aim(world: &mut World, at: Vec3, offset: Vec3) {
     world.resource_mut::<Fvr04ProductionCreatureFollowResource>().enabled = false;
+    // Match production CameraTravel::cancel so an in-flight orchard HandFocus or
+    // map glide cannot pull the staged camera away before pointer projection.
+    #[cfg(feature = "gpu-runtime")]
+    if let Some(mut dock) = world.get_resource_mut::<State>() {
+        dock.hand_focus = None;
+        dock.framing = None;
+    }
+    if let Some(mut glide) = world.get_resource_mut::<menu::island_map::Glide>() {
+        glide.cancel();
+    }
     let (mut tf, mut projection, mut view) =
         world.query::<(&mut Transform, &mut Projection, &mut Fvr03ProductionVoxelCamera)>().single_mut(world).unwrap();
     *tf = Transform::from_translation(at + offset).looking_at(at, Vec3::Y);
