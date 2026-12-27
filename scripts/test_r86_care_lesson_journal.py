@@ -1,7 +1,7 @@
 """Synthetic R86 journal tests. No binary, GPU, player files or live saves are used."""
 import contextlib
 import io
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import stat
 import tempfile
 import time
@@ -285,6 +285,92 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(before, care.inventory(self.out))
         self.assertEqual(times, {k: (self.out / k).stat().st_mtime_ns for k in before})
 
+    def test_finished_copy_is_audit_only_and_keeps_archived_launch_paths(self):
+        self.interrupt = 2
+        with self.assertRaises(KeyboardInterrupt):
+            care.main(self.args)
+        care.main(self.retry)
+        copy = self.out.rename(self.base / "audit copy")
+        audit = ["--out", str(copy), "--audit-only"]
+        before = care.inventory(copy)
+        self.refused(self.retry + ["--out", str(copy)])
+        with (
+            patch.object(care, "write", side_effect=AssertionError("wrote during audit")),
+            patch.object(care, "launch", side_effect=AssertionError("launched during audit")),
+        ):
+            care.main(audit)
+        self.assertEqual(before, care.inventory(copy))
+        # Crossing hosts must not normalize the driver before verifying its hash.
+        driver = self.base / "different-line-endings.py"
+        source = Path(care.__file__).read_bytes()
+        driver.write_bytes(source.replace(b"\r\n", b"\n") if b"\r\n" in source else source.replace(b"\n", b"\r\n"))
+        with patch.object(care, "__file__", str(driver)):
+            self.refused(audit)
+        binary = copy / "care-lesson.exe"
+        binary.write_bytes(b"changed executable")
+        self.refused(audit)
+        binary.write_bytes(self.exe.read_bytes())
+
+        # An archived process ran in the original arm, never in its later archive.
+        archive = care.archive_path(care.arm_dir(copy, self.plan[0]), 1)
+        receipt = archive / "resume-launch.json"
+        data = care.read(receipt)
+        data["env"]["QUALIA_LESSON_DIR"] = str(archive)
+        receipt.write_bytes(care.encoded(data))
+        journal = care.read(copy / "journal.json")["state"]
+        journal["interrupted"][0]["sha256"] = care.fingerprint(care.inventory(archive))
+        care.checkpoint(copy, journal)
+        self.refused(audit)
+
+    def test_foreign_copy_checks_both_launch_paths_against_each_scheduled_arm(self):
+        care.main(self.args)
+        # Model a foreign host's sealed synthetic output, including a suffixless Linux executable.
+        origin = (PurePosixPath("/content/lab runs/lesson") if isinstance(self.out, PureWindowsPath)
+                  else PureWindowsPath(r"D:\lab runs\lesson"))
+        protocol = care.read(self.out / "protocol.json")
+        protocol["output"] = str(origin)
+        if isinstance(origin, PurePosixPath):
+            protocol["suffix"] = ""
+            (self.out / "care-lesson.exe").rename(self.out / "care-lesson")
+        (self.out / "protocol.json").write_bytes(care.encoded(protocol))
+        journal = care.read(self.out / "journal.json")["state"]
+        journal["protocol_sha256"] = care.digest(self.out / "protocol.json")
+        for i, spec in enumerate(self.plan):
+            for phase in ("post", "resume"):
+                path = self.arm(i) / f"{phase}-launch.json"
+                receipt = care.read(path)
+                receipt["env"]["QUALIA_LESSON_DIR"] = str(origin / str(spec["seed"]) / spec["arm"])
+                path.write_bytes(care.encoded(receipt))
+            journal["completed"][i] = care.arm_fingerprint(journal, care.inventory(self.arm(i)))
+        care.checkpoint(self.out, journal)
+        before = care.inventory(self.out)
+        care.main(self.audit)
+        self.refused(self.retry)
+        self.assertEqual(before, care.inventory(self.out))
+
+        for phase, wrong in (
+            ("post", self.arm(1)),
+            ("post", origin / str(self.plan[5]["seed"]) / self.plan[1]["arm"]),
+            ("resume", origin / str(self.plan[1]["seed"]) / self.plan[0]["arm"]),
+        ):
+            path = self.arm(1) / f"{phase}-launch.json"
+            original = path.read_bytes()
+            receipt = care.read(path)
+            receipt["env"]["QUALIA_LESSON_DIR"] = str(wrong)
+            path.write_bytes(care.encoded(receipt))
+            journal["completed"][1] = care.arm_fingerprint(journal, care.inventory(self.arm(1)))
+            care.checkpoint(self.out, journal)
+            self.refused(self.audit)
+            path.write_bytes(original)
+
+    def test_recorded_output_is_canonical_absolute_and_never_a_filesystem_handle(self):
+        self.assertIs(type(care.recorded_output("/content/lesson")), PurePosixPath)
+        self.assertIs(type(care.recorded_output(r"E:\lab\lesson")), PureWindowsPath)
+        for bad in (None, "", "/", "relative", "/x/../y", "/x/./y", "/x//y", "/x\0y", "D:run", r"\root",
+                    "D:\\", r"D:\x\..\y", "D:/lab/run", r"\\?\D:\lab", r"\\.\device\run"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                care.recorded_output(bad)
+
     def test_verified_prefix_and_explicit_interruption_keep_original_attempt(self):
         self.interrupt = 6
         with self.assertRaises(KeyboardInterrupt):
@@ -544,6 +630,7 @@ class JournalTests(unittest.TestCase):
         moved = self.base / "copy"
         self.out.rename(moved)
         self.refused(self.retry + ["--out", str(moved)])
+        self.refused(["--out", str(moved), "--audit-only"])
         moved.rename(self.out)
         (self.out / "journal.json").unlink()
         self.refused(self.retry)

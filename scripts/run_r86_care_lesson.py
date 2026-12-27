@@ -9,7 +9,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
@@ -65,6 +65,15 @@ def output_path(path):
         if os.path.lexists(parent):
             checked_path(parent, directory=True)
     return path.resolve()
+
+
+def recorded_output(value):
+    """Parse a copied run's original directory as data only, never as a local path."""
+    check(isinstance(value, str) and "\0" not in value, "invalid recorded output")
+    root = PurePosixPath(value) if value.startswith("/") else PureWindowsPath(value)
+    check(root.is_absolute() and root.name and ".." not in root.parts and str(root) == value
+          and not value.startswith(("//", "\\\\?\\", "\\\\.\\")), "invalid recorded output")
+    return root
 
 
 def inventory(root):
@@ -524,15 +533,15 @@ def replay_coverage(training, quiet, replay, capacity):
                 care=coverage([s for s in teaching if s["applied_care"] is not None]))
 
 
-def check_environment(root, phase):
+def check_environment(root, phase, launch_root=None):
     launch = read(checked_path(root / f"{phase}-launch.json"))
-    check(launch == dict(env=lesson_environment(root, phase)), f"wrong {phase} environment in {root}")
+    check(launch == dict(env=lesson_environment(launch_root or root, phase)), f"wrong {phase} environment in {root}")
 
 
-def hardware_identity(root):
+def hardware_identity(root, launch_root=None):
     devices = []
     for phase, name in (("post", "gpu"), ("resume", "resume-gpu")):
-        check_environment(root, phase)
+        check_environment(root, phase, launch_root)
         device = read(root / f"{name}.json")
         # Generation identifies the current process's receipt, not the adapter.
         check(object_id(device["generation"]) and type(device["schema_version"]) is int and device["schema_version"] == 1
@@ -613,8 +622,8 @@ def check_reversal(a, b):
           "color reversal changed object identity, side or physical layout")
 
 
-def describe(root, spec):
-    hardware = hardware_identity(root)
+def describe(root, spec, launch_root=None):
+    hardware = hardware_identity(root, launch_root)
     training = read(root / "training.json")
     receipts = describe_training(root, spec, training)
     start = read(root / "start.json")
@@ -901,7 +910,7 @@ def check_binary(exe, protocol):
 
 
 def arm_dir(out, spec):
-    # Only called on entries from the regenerated schedule, never a recorded path.
+    # Always derive the seed and arm from the regenerated schedule.
     return out / str(spec["seed"]) / spec["arm"]
 
 
@@ -1025,9 +1034,9 @@ def check_start(root, spec, starts):
     check(start == starts.setdefault(spec["seed"], start), f"unmatched starting individual in {root}")
 
 
-def replay_arm(root, spec, starts, files, recovering=None):
+def replay_arm(root, spec, starts, files, recovering=None, *, launch_root=None):
     check_start(root, spec, starts)
-    summary = describe(root, spec)
+    summary = describe(root, spec, launch_root)
     summary["save_sha256"] = files["awake.json"]
     check(len(summary["outcomes"]) == spec["probes"], f"missing probes in {root}")
     if "observations.json" in files:
@@ -1043,7 +1052,7 @@ def archive_path(root, number):
     return root.with_name(f"{root.name}.interrupted-{number:04d}")
 
 
-def verify_layout(out, exe, plan, journal, starts):
+def verify_layout(out, exe, plan, journal, starts, launch_out):
     """Only a complete prefix, its recorded archives and one active attempt can exist."""
     count = len(journal["completed"])
     active = journal["active"]
@@ -1083,6 +1092,8 @@ def verify_layout(out, exe, plan, journal, starts):
         check(fingerprint(files) == entry["sha256"], f"interrupted evidence changed in {archived}")
         check(entry["phase"] in ("post", "resume") and phase_result(archived, entry["phase"])[0] == "unfinished",
               f"archived a completed or invalid attempt in {archived}")
+        if f"{entry['phase']}-launch.json" in files:
+            check_environment(archived, entry["phase"], arm_dir(launch_out, spec))
         if entry["phase"] == "resume":
             check(files.keys() <= RESTART_FILES and entry["post"], f"invalid restart archive in {archived}")
         elif "start.json" in files:
@@ -1271,7 +1282,11 @@ def run(out, args):
         journal, predecessor = load_journal(out)
         check(hashlib.sha256(raw_protocol).hexdigest() == journal["protocol_sha256"], "changed experiment protocol")
         protocol = json.loads(raw_protocol)
-        check(protocol["version"] == 1 and protocol["output"] == str(out), "wrong experiment directory or version")
+        check(protocol["version"] == 1, "wrong experiment version")
+        launch_out = out
+        if protocol["output"] != str(out):
+            check(args.audit_only and journal["finished"], "wrong experiment directory")
+            launch_out = recorded_output(protocol["output"])
         params = protocol["parameters"]
         check(len(protocol["plan"]) == 2 * params["pairs"] * len(ARMS), "incorrect protocol length")
         plan = schedule(params)
@@ -1285,7 +1300,7 @@ def run(out, args):
             check(source.is_file() and source != exe and digest(source) == protocol["executable_sha256"],
                   "supply the original matching executable")
         starts, summaries = {}, []
-        verify_layout(out, exe, plan, journal, starts)
+        verify_layout(out, exe, plan, journal, starts, launch_out)
         for spec, seal in zip(plan, journal["completed"]):
             root = arm_dir(out, spec)
             files = inventory(root)
@@ -1294,7 +1309,7 @@ def run(out, args):
             if predecessor and len(summaries) == len(predecessor["completed"]):
                 check(predecessor["active"]["post"].items() <= files.items(), f"pending commit replaced post in {root}")
             check("observations.json" in files, f"missing observations in {root}")
-            summaries.append(replay_arm(root, spec, starts, files))
+            summaries.append(replay_arm(root, spec, starts, files, launch_root=arm_dir(launch_out, spec)))
 
         if args.audit_only:
             check(journal["finished"], f"incomplete experiment: verified {len(summaries)} of {len(plan)} arms")
@@ -1356,7 +1371,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, epilog=(
         "Start in a new private directory. Resume with the original arguments and unchanged driver and binary. "
         "Only journaled runs can be reopened. Keep unrelated logs outside the experiment. "
-        "For a read-only replay of a finished run supply only --audit-only --out DIR."))
+        "For a read-only replay of a finished run or its exact copy supply only --audit-only --out DIR."))
     parser.add_argument("--out", required=True, type=Path, help="private experiment directory")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--audit-only", "--audit", action="store_true",
