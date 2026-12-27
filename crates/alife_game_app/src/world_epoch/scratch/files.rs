@@ -11,7 +11,8 @@ pub(super) type Id = (u64, u64);
 pub(super) const PUBLISH_LOCK: &str = ".gpu-checkpoint-publish.lock";
 
 #[cfg(target_os = "linux")]
-const NO_FOLLOW: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0x8000 } else { 0x20000 };
+pub(super) const NO_FOLLOW: i32 =
+    if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0x8000 } else { 0x20000 };
 
 fn direct_options() -> fs::OpenOptions {
     let mut options = File::options();
@@ -110,6 +111,7 @@ pub(super) fn id(file: &File) -> Result<Id> {
     use std::os::unix::fs::MetadataExt;
     let m = file.metadata()?;
     check(m.is_dir() || m.nlink() == 1, "linked artifact")?;
+    check(m.ino() != 0, "no stable file identity")?;
     Ok((m.dev(), m.ino()))
 }
 
@@ -162,23 +164,7 @@ pub(super) fn unlink(file: &File, _: &File, _: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-pub(super) fn unlink(file: &File, parent: &File, path: &Path) -> Result<()> {
-    use std::{ffi::CString, os::unix::io::AsRawFd};
-    unsafe extern "C" {
-        fn unlinkat(fd: std::ffi::c_int, path: *const std::ffi::c_char, flags: std::ffi::c_int) -> std::ffi::c_int;
-    }
-    let name = CString::new(path.file_name().ok_or("missing leaf")?.as_encoded_bytes())?;
-    check(id(&open(path, false)?)? == id(file)?, "artifact changed before unlink")?;
-    // SAFETY: a single NUL-terminated leaf relative to our pinned directory.
-    // unlinkat with zero flags cannot traverse a final symlink or remove a directory.
-    if unsafe { unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(super) fn unlink(_: &File, _: &File, _: &Path) -> Result<()> {
     Err("unsupported platform".into())
 }

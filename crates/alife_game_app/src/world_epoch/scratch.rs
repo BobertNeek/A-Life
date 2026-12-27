@@ -1,6 +1,8 @@
 //! Private World Epoch scratch only. No ownership is inferred from a directory
 //! listing, a manifest, or a previous run. The in-memory receipts die with us.
 mod files;
+#[cfg(target_os = "linux")]
+mod quarantine;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -179,6 +181,8 @@ impl Fresh {
             publisher,
             _subscription: subscription,
             previous: BTreeSet::new(),
+            #[cfg(target_os = "linux")]
+            quarantine: None,
         })
     }
 }
@@ -204,6 +208,8 @@ pub(super) struct Scratch {
     writes: Writes,
     _subscription: Arc<Subscription>,
     previous: BTreeSet<files::Id>,
+    #[cfg(target_os = "linux")]
+    quarantine: Option<quarantine::Quarantine>,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -295,6 +301,15 @@ impl Scratch {
             let stamp = &writes[&relative];
             stamp.verify(&mut file)?;
             let dir = if relative.starts_with(GPU) { &self.gpu } else { &self.work };
+            #[cfg(target_os = "linux")]
+            {
+                let private = match &mut self.quarantine {
+                    Some(existing) => existing,
+                    slot => slot.insert(quarantine::Quarantine::create(&self.gpu, &root.join(GPU))?),
+                };
+                private.retire(&file, dir, &path)?;
+            }
+            #[cfg(not(target_os = "linux"))]
             files::unlink(&file, dir, &path)?;
             report.files_removed += 1;
             report.bytes_removed += stamp.bytes;
