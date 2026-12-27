@@ -386,7 +386,13 @@ impl GpuSleepTransactionJournalV2 {
             let key = (entry.organism_id.raw(), entry.transition_tick.raw(), entry.transition_ordinal);
             let ok = match prev {
                 Some((pk, pe)) if pk < key && pk.0 == key.0 => {
-                    pe.target == entry.source
+                    // The lost GPU job must have come from the exact checkpoint.
+                    // Once this resident has advanced, any submission in this
+                    // journal belongs to the current process and cannot be remapped.
+                    !matches!(
+                        (entry.source.consolidation, entry.target.consolidation),
+                        (ConsolidationState::Submitted { .. }, ConsolidationState::Submitted { .. })
+                    ) && pe.target == entry.source
                         && if pk.1 == key.1 {
                             pk.2.checked_add(1) == Some(key.2)
                                 && matches!(
@@ -1637,6 +1643,54 @@ mod tests {
         ];
         assert!(GpuSleepTransactionJournalV2::try_new("fnv1a64:0123456789abcdef".to_string(), Tick::new(1), entries)
             .is_err());
+    }
+
+    #[test]
+    fn lost_submission_recovery_must_start_at_the_exact_checkpoint() {
+        use alife_core::{
+            ConsolidationJobId, GpuConsolidationRequest, PhenotypeHash, GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION,
+        };
+        let mut request = GpuConsolidationRequest {
+            schema_version: GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION,
+            request_flags: 0,
+            cycle_id: 1,
+            phenotype_hash: PhenotypeHash([1; 4]),
+            input_generation: 1,
+            expected_output_generation: 2,
+            input_digest: [2; 4],
+            replay_digest: [3; 4],
+            max_replay_events: 1,
+            max_replay_eligibility_samples: 1,
+            request_digest: [0; 4],
+        };
+        request.request_digest = request.recompute_request_digest().unwrap();
+        let submitted = |id| SleepState {
+            consolidation: ConsolidationState::Submitted {
+                request,
+                job_id: ConsolidationJobId::try_from_raw(id).unwrap(),
+            },
+            ..committed_sleep(SleepPhase::Consolidating, 1)
+        };
+        let edge = |org, tick, source, id| {
+            GpuSleepTransactionJournalEntryV2::try_new(OrganismId(org), Tick::new(tick), source, submitted(id)).unwrap()
+        };
+        let digest = "fnv1a64:0123456789abcdef";
+        let journal = |entries| GpuSleepTransactionJournalV2::try_new(digest.to_owned(), Tick::new(1), entries);
+        let states = BTreeMap::from([(1, submitted(11)), (2, submitted(12))]);
+        let first = edge(1, 2, submitted(11), 13);
+        let second = edge(2, 2, submitted(12), 14);
+        let valid = journal(vec![first.clone(), second]).unwrap();
+        assert_eq!(
+            validate_journal_against_exact_base(&valid, digest, Tick::new(1), &states).unwrap(),
+            SleepJournalAnchorDisposition::Current
+        );
+        let collision = journal(vec![edge(1, 2, submitted(11), 12)]).unwrap();
+        assert!(validate_journal_against_exact_base(&collision, digest, Tick::new(1), &states).is_err());
+        let wrong_source = journal(vec![edge(1, 2, submitted(9), 13)]).unwrap();
+        assert!(validate_journal_against_exact_base(&wrong_source, digest, Tick::new(1), &states).is_err());
+        assert!(journal(vec![first, edge(1, 3, submitted(13), 14)]).is_err());
+        let prepared = SleepState { consolidation: ConsolidationState::Prepared { request }, ..submitted(11) };
+        assert!(journal(vec![edge(1, 2, prepared, 13), edge(1, 3, submitted(13), 14)]).is_err());
     }
 
     #[test]
