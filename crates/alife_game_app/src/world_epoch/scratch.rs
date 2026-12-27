@@ -112,10 +112,22 @@ type Writes = Arc<Mutex<BTreeMap<PathBuf, Stamp>>>;
 pub(super) struct Fresh {
     path: PathBuf,
     parent: File,
+    owner: u32,
 }
 
 impl Fresh {
     pub(super) fn before_launch(work: &Path) -> Result<Self> {
+        // Linux open flags are architecture-specific. Only use known ABIs.
+        check(
+            cfg!(any(
+                windows,
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+                )
+            )),
+            "unsupported scratch platform",
+        )?;
         check(!work.components().any(|c| c == std::path::Component::ParentDir), "parent traversal")?;
         let absolute = std::path::absolute(work)?;
         let parent = files::directory(absolute.parent().ok_or("missing run directory")?)?;
@@ -123,22 +135,23 @@ impl Fresh {
             matches!(fs::symlink_metadata(&absolute), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
             "work already exists",
         )?;
-        Ok(Self { path: absolute, parent })
+        Ok(Self { path: absolute, parent, owner: std::process::id() })
     }
 
     // Both launch paths exclusively create work. Subscribe only after launch,
     // so initial assets, copied resume inputs and lineage are never candidates.
     pub(super) fn start(self) -> Result<Scratch> {
+        let owner = self.owner;
+        check(owner == std::process::id(), "scratch launch changed process")?;
         let work = files::directory(&self.path)?;
         let root = self.path.canonicalize()?;
         let parent = files::directory(root.parent().ok_or("missing run directory")?)?;
         check(files::id(&parent)? == files::id(&self.parent)?, "run directory changed during launch")?;
-        check(alife_storage::budget_for(&root)?.is_none(), "work is budgeted elsewhere")?;
+        unbudgeted(&root)?;
         let gpu = files::directory(&root.join(GPU))?;
-        let mut initial = names(&root)?;
-        // A publisher can install its permanent coordination file lazily.
-        // Never open it or treat it as a generation, even when newly present.
-        initial.insert(".gpu-checkpoint-publish.lock".into());
+        let publisher = files::publisher(&root)?;
+        let _guard = files::try_publication(&root, &publisher)?.ok_or("publisher busy at launch")?;
+        let initial = names(&root)?;
         let mut head = files::open(&root.join(HEAD), false)?;
         let mut hash = blake3::Hasher::new();
         let bytes = std::io::copy(&mut head, &mut hash)?;
@@ -146,6 +159,9 @@ impl Fresh {
         let writes = Arc::new(Mutex::new(BTreeMap::from([(PathBuf::from(HEAD), stamp)])));
         let receipts = writes.clone();
         let subscription = write_receipts::subscribe(root.clone(), move |path, file, data| {
+            if std::process::id() != owner {
+                return;
+            }
             if let Some(target) = destination(path) {
                 if let (Ok(stamp), Ok(mut map)) = (Stamp::written(file, data), receipts.lock()) {
                     map.insert(target, stamp);
@@ -153,8 +169,25 @@ impl Fresh {
             }
         })
         .ok_or("write receipts unavailable")?;
-        Ok(Scratch { root, work, gpu, initial, writes, _subscription: subscription, previous: Paths::new() })
+        Ok(Scratch {
+            root,
+            work,
+            gpu,
+            initial,
+            writes,
+            owner,
+            publisher,
+            _subscription: subscription,
+            previous: BTreeSet::new(),
+        })
     }
+}
+
+fn unbudgeted(root: &Path) -> Result<()> {
+    check(
+        alife_storage::budget_for(root)?.is_none() && alife_storage::budget_for(root.join(GPU))?.is_none(),
+        "work is budgeted elsewhere",
+    )
 }
 
 fn names(root: &Path) -> Result<Paths> {
@@ -165,10 +198,12 @@ pub(super) struct Scratch {
     root: PathBuf,
     work: File,
     gpu: File,
+    owner: u32,
+    publisher: File,
     initial: Paths,
     writes: Writes,
     _subscription: Arc<Subscription>,
-    previous: Paths,
+    previous: BTreeSet<files::Id>,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -181,12 +216,20 @@ struct Report {
 impl Scratch {
     fn reclaim(&mut self, idle: bool, exact: &AssetManifest, report: &mut Report) -> Result<()> {
         check(idle, "persistence busy or failed")?;
+        check(self.owner == std::process::id(), "scratch owner changed process")?;
         let root = &self.root;
         check(
             files::id(&self.work)? == files::id(&files::directory(root)?)?
                 && files::id(&self.gpu)? == files::id(&files::directory(&root.join(GPU))?)?,
             "scratch directory changed",
         )?;
+        // Publishers can report writes under this lock. Take it first and
+        // keep it across inspection, verification and the last retirement.
+        let Some(_guard) = files::try_publication(root, &self.publisher)? else {
+            report.skipped = Some("checkpoint publisher busy".into());
+            return Ok(());
+        };
+        unbudgeted(root)?;
         let mut writes = self.writes.lock().map_err(|_| "lost write receipts")?;
         check(names(root)?.difference(&self.initial).all(|p| writes.contains_key(p)), "unknown work artifact")?;
 
@@ -200,21 +243,19 @@ impl Scratch {
             check(writes.get(Path::new(HEAD)) == Some(&Stamp::written(&head, &bytes)?), "working head changed")?;
             serde_json::from_slice(&bytes)?
         };
-        let mut keep = Paths::from([PathBuf::from(HEAD)]);
+        // File identities cover equivalent Windows path spellings.
+        let mut keep = BTreeSet::from([files::id(&head)?]);
         for artifact in [&pointer.save, &pointer.journal] {
             let name = &artifact.file_name;
             check(
                 name.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) && digest_name(name).is_some(),
                 "unsafe authority artifact",
             )?;
-            files::open(&root.join(name), false)?;
-            keep.insert(name.into());
+            keep.insert(files::id(&files::open(&root.join(name), false)?)?);
         }
         for entry in assets.entries.iter().chain(&exact.entries) {
             check(entry.relative_path.strip_prefix("gpu-brain/").is_some_and(gpu_name), "unfamiliar asset root")?;
-            if keep.insert(PathBuf::from(&entry.relative_path)) {
-                files::open(&root.join(&entry.relative_path), false)?;
-            }
+            keep.insert(files::id(&files::open(&root.join(&entry.relative_path), false)?)?);
         }
         let (durable, loaded) = GpuDurableSaveManifest::open_loaded(&path, root)?;
         check(
@@ -223,11 +264,24 @@ impl Scratch {
         )?;
         durable.load_sleep_transaction_journal(&loaded)?;
 
-        // Retain the last verified milestone's working head as well. Retire
-        // superseded control files first. Any uncertainty stops the pass before
-        // it can discard assets of an unaccounted save.
-        let mut stale: Vec<_> =
-            writes.keys().filter(|p| !keep.contains(*p) && !self.previous.contains(*p)).cloned().collect();
+        // A future save or journal can still reference a candidate.
+        check(
+            writes.keys().filter_map(|p| p.to_str().and_then(generation)).all(|g| g <= pointer.generation),
+            "uncommitted authority artifact",
+        )?;
+        // Keep the previous milestone too. Retire superseded saves before
+        // their assets so an unaccounted save stops the pass.
+        // A loaded reader holds its decoded save but may still need its own
+        // journal after a journal-only publication. Never retire journals.
+        let mut stale: Vec<_> = writes
+            .iter()
+            .filter(|(path, stamp)| {
+                !keep.contains(&stamp.id)
+                    && !self.previous.contains(&stamp.id)
+                    && !path.to_str().is_some_and(|name| name.starts_with(".active.json.sleep-journal-v2-g"))
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
         check(
             stale
                 .iter()
@@ -264,8 +318,10 @@ pub(super) fn after_publication(
             *state = Err(error);
         }
     }
-    report.skipped = state.as_ref().err().map(ToString::to_string);
-    println!("{}", json!({"reclaim_work":report, "milestone_tick":tick}));
+    if let Err(error) = state {
+        report.skipped = Some(error.to_string());
+    }
+    super::progress(json!({"reclaim_work":report, "milestone_tick":tick}));
 }
 
 #[cfg(test)]

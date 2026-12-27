@@ -8,6 +8,53 @@ use std::{
 use super::{check, Result};
 
 pub(super) type Id = (u64, u64);
+pub(super) const PUBLISH_LOCK: &str = ".gpu-checkpoint-publish.lock";
+
+#[cfg(target_os = "linux")]
+const NO_FOLLOW: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0x8000 } else { 0x20000 };
+
+fn direct_options() -> fs::OpenOptions {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(NO_FOLLOW | 0x800); // O_NONBLOCK also avoids waiting on a substituted FIFO.
+    }
+    options
+}
+
+// The publisher creates this permanent sibling. Neither create nor truncate it
+// here. Keep the original handle so a replacement cannot inherit its identity.
+pub(super) fn publisher(root: &Path) -> Result<File> {
+    let path = root.join(PUBLISH_LOCK);
+    let valid = |m: &Metadata| m.is_file() && direct(m) && m.len() == 0;
+    check(valid(&fs::symlink_metadata(&path)?), "invalid publication lock")?;
+    let mut options = direct_options();
+    options.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let file = options.open(&path)?;
+    check(valid(&file.metadata()?), "invalid publication lock handle")?;
+    id(&file)?;
+    Ok(file)
+}
+
+pub(super) fn try_publication(root: &Path, original: &File) -> Result<Option<File>> {
+    let file = publisher(root)?;
+    check(id(&file)? == id(original)?, "publication lock changed")?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    check(id(&publisher(root)?)? == id(original)?, "publication lock replaced")?;
+    Ok(Some(file))
+}
 
 fn direct(meta: &Metadata) -> bool {
     #[cfg(windows)]
@@ -27,16 +74,17 @@ pub(super) fn directory(path: &Path) -> Result<File> {
         let meta = fs::symlink_metadata(parent)?;
         check(meta.is_dir() && direct(&meta), "indirect scratch directory")?;
     }
-    let mut options = File::options();
-    options.read(true);
+    let options = direct_options();
     #[cfg(windows)]
-    {
+    let options = {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::*;
+        let mut options = options;
         options
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-    }
+        options
+    };
     let file = options.open(path)?;
     check(file.metadata()?.is_dir() && direct(&file.metadata()?), "invalid scratch directory")?;
     Ok(file)
@@ -73,17 +121,18 @@ pub(super) fn id(_: &File) -> Result<Id> {
 pub(super) fn open(path: &Path, deleting: bool) -> Result<File> {
     let meta = fs::symlink_metadata(path)?;
     check(meta.is_file() && direct(&meta), "indirect or special artifact")?;
-    let mut options = File::options();
-    options.read(true);
+    let options = direct_options();
     #[cfg(windows)]
-    {
+    let options = {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::*;
+        let mut options = options;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).share_mode(FILE_SHARE_READ);
         if deleting {
             options.access_mode(FILE_GENERIC_READ | DELETE);
         }
-    }
+        options
+    };
     #[cfg(not(windows))]
     let _ = deleting;
     let file = options.open(path)?;

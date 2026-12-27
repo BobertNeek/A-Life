@@ -86,6 +86,12 @@ fn hash(path: &Path) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+// Logs are advisory. A closed observer pipe cannot undo a publication or
+// prevent the remaining evidence files from being written.
+fn progress(value: serde_json::Value) {
+    let _ = writeln!(std::io::stdout().lock(), "{value}");
+}
+
 fn validate_founders(world: &HeadlessWorld) -> Result<()> {
     let certified = certified_n2048_germline()?.compiler_inputs.n2048_candidate_asset().ok_or("missing R86 asset")?;
     check(
@@ -175,13 +181,10 @@ fn wait_for_publication(last_log: &mut Instant, runtime: &GpuLiveBrainRuntime) -
         return Err(runtime.persistence_shutdown_diagnostics().into());
     }
     if last_log.elapsed() >= Duration::from_secs(60) {
-        println!(
-            "{}",
-            json!({
-                "publication_hold_tick": runtime.world().tick().raw(),
-                "persistence": runtime.persistence_shutdown_diagnostics(),
-            })
-        );
+        progress(json!({
+            "publication_hold_tick": runtime.world().tick().raw(),
+            "persistence": runtime.persistence_shutdown_diagnostics(),
+        }));
         *last_log = Instant::now();
     }
     std::thread::sleep(Duration::from_millis(2));
@@ -283,7 +286,7 @@ fn execute(
             if tick % interval == 0 || tick == until || observations.extinct() {
                 publish(&mut runtime, &observations)?;
             } else if tick % 300 == 0 {
-                println!("{}", observations.summary(runtime.world()));
+                progress(observations.summary(runtime.world()));
             }
         }
         drain(&mut runtime)

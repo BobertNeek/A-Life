@@ -127,7 +127,7 @@ pub(super) fn capture(
     });
     write_json(&partial.join("receipt.json"), &receipt)?;
     fs::rename(partial, complete)?;
-    println!("{}", json!({"snapshot": tick, "summary": summary}));
+    super::progress(json!({"snapshot": tick, "summary": summary}));
     Ok(exact.assets)
 }
 

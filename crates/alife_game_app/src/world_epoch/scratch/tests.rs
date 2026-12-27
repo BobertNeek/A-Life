@@ -9,7 +9,7 @@ use alife_world::{
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn fixture() -> Result<(TemporaryDirectory, Scratch)> {
+fn launch() -> Result<(TemporaryDirectory, Fresh)> {
     let temp = TemporaryDirectory::new()?;
     let work = temp.path().join("work");
     let fresh = Fresh::before_launch(&work)?;
@@ -27,6 +27,15 @@ fn fixture() -> Result<(TemporaryDirectory, Scratch)> {
         Vec::new(),
     )?;
     GpuDurableSaveManifest::publish_snapshot(work.join(HEAD), &work, &save)?;
+    // Also exercise the reclaimer against pre-lock versions of the fixture publisher.
+    if !work.join(files::PUBLISH_LOCK).exists() {
+        File::create_new(work.join(files::PUBLISH_LOCK))?;
+    }
+    Ok((temp, fresh))
+}
+
+fn fixture() -> Result<(TemporaryDirectory, Scratch)> {
+    let (temp, fresh) = launch()?;
     Ok((temp, fresh.start()?))
 }
 
@@ -58,11 +67,8 @@ fn keeps_real_journal_reused_save_and_both_asset_sets_across_publications() -> R
     let _guard = SERIAL.lock().unwrap();
     let (temp, mut scratch) = fixture()?;
     let root = &scratch.root.clone();
-    let lock = root.join(".gpu-checkpoint-publish.lock");
-    if !lock.exists() {
-        File::create_new(&lock)?;
-    }
-    assert!(destination(Path::new(".gpu-checkpoint-publish.lock")).is_none());
+    let lock = root.join(files::PUBLISH_LOCK);
+    assert!(destination(Path::new(files::PUBLISH_LOCK)).is_none());
     let path = root.join(HEAD);
     let (durable, initial) = GpuDurableSaveManifest::open_loaded(&path, root)?;
     let mut replacement = initial.save.clone();
@@ -89,6 +95,8 @@ fn keeps_real_journal_reused_save_and_both_asset_sets_across_publications() -> R
     assert!(!root.join(stale.relative_path).exists());
     assert_eq!(durable.load()?, before);
     durable.load_sleep_transaction_journal(&before)?;
+    durable.load_sleep_transaction_journal(&loaded)?;
+    loaded.save.validate_with_asset_root(root)?;
     exact.validate_with_root(root)?;
     assert_eq!(fs::read(foreign)?, b"foreign");
     assert_eq!(fs::read(published.join("separate-copy"))?, b"old");
@@ -99,9 +107,134 @@ fn keeps_real_journal_reused_save_and_both_asset_sets_across_publications() -> R
     assert!(root.join(&active.relative_path).exists());
     scratch.reclaim(true, &AssetManifest::empty(), &mut report)?;
     assert_eq!(durable.load()?, next);
+    durable.load_sleep_transaction_journal(&loaded)?;
+    durable.load_sleep_transaction_journal(&before)?;
     assert_eq!(fs::metadata(lock)?.len(), 0);
     assert!(!root.join(&active.relative_path).exists());
     assert!(!root.join(&portable.relative_path).exists());
+    Ok(())
+}
+
+#[test]
+fn a_busy_publisher_keeps_every_file_until_a_later_idle_pass() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap();
+    let (_temp, mut scratch) = fixture()?;
+    let root = scratch.root.clone();
+    let obsolete = root.join(asset(&root, "obsolete")?.relative_path);
+    let path = root.join(files::PUBLISH_LOCK);
+    let publisher = File::options().read(true).write(true).open(&path)?;
+    let identity = files::id(&publisher)?;
+    publisher.lock()?;
+    let mut report = Report::default();
+    scratch.reclaim(true, &AssetManifest::empty(), &mut report)?;
+    assert_eq!(report.skipped.as_deref(), Some("checkpoint publisher busy"));
+    assert_eq!(report.files_removed, 0);
+    assert_eq!(fs::read(&obsolete)?, b"obsolete");
+    drop(publisher);
+    scratch.reclaim(true, &AssetManifest::empty(), &mut Report::default())?;
+    assert!(!obsolete.try_exists()?);
+    assert_eq!(files::id(&files::publisher(&root)?)?, identity);
+    assert_eq!(fs::metadata(path)?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn missing_populated_and_linked_locks_are_never_created_or_repaired() -> Result<()> {
+    let temp = TemporaryDirectory::new()?;
+    let root = temp.path();
+    let path = root.join(files::PUBLISH_LOCK);
+    assert!(files::publisher(root).is_err());
+    assert!(!path.try_exists()?);
+    fs::write(&path, b"unexpected")?;
+    assert!(files::publisher(root).is_err());
+    assert_eq!(fs::read(&path)?, b"unexpected");
+    let other = root.join("other");
+    fs::create_dir(&other)?;
+    let shared = root.join("shared");
+    File::create_new(&shared)?;
+    fs::hard_link(&shared, other.join(files::PUBLISH_LOCK))?;
+    assert!(files::publisher(&other).is_err());
+    Ok(())
+}
+
+#[test]
+fn refuses_registered_budgets_and_foreign_processes() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap();
+    {
+        let (_temp, fresh) = launch()?;
+        let _budget = alife_storage::OutputBudget::register(&fresh.path, u64::MAX)?;
+        assert!(fresh.start().is_err());
+    }
+    let (_temp, mut scratch) = fixture()?;
+    let obsolete = scratch.root.join(asset(&scratch.root, "obsolete")?.relative_path);
+    for path in [scratch.root.clone(), scratch.root.join(GPU)] {
+        let _budget = alife_storage::OutputBudget::register(path, u64::MAX)?;
+        assert!(scratch.reclaim(true, &AssetManifest::empty(), &mut Report::default()).is_err());
+        assert_eq!(fs::read(&obsolete)?, b"obsolete");
+    }
+    scratch.owner = 0;
+    assert!(scratch.reclaim(true, &AssetManifest::empty(), &mut Report::default()).is_err());
+    assert_eq!(fs::read(&obsolete)?, b"obsolete");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn exact_keeps_a_receipted_asset_through_a_case_alias() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap();
+    let (_temp, mut scratch) = fixture()?;
+    let mut entry = asset(&scratch.root, "alias")?;
+    let original = scratch.root.join(&entry.relative_path);
+    let suffix = entry.digest.0.strip_prefix("fnv1a64:").unwrap();
+    entry.relative_path = format!("{GPU}/alias-{}.json", suffix.to_ascii_uppercase());
+    let alias = scratch.root.join(&entry.relative_path);
+    assert_ne!(alias, original);
+    let mut exact = AssetManifest::empty();
+    exact.entries.push(entry);
+    let result = scratch.reclaim(true, &exact, &mut Report::default());
+    if alias.try_exists()? {
+        result?;
+    } else {
+        // Windows can also opt into case sensitivity per directory.
+        assert!(result.is_err());
+    }
+    assert_eq!(fs::read(original)?, b"alias");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a production Vulkan GPU and the locking checkpoint publisher"]
+fn seeded_and_resumed_runs_reclaim_and_reopen() -> Result<()> {
+    use super::super::{run_with_options, verify_snapshot, Protocol, Start};
+    let _serial = SERIAL.lock().unwrap();
+    let temp = TemporaryDirectory::new()?;
+    let seeded = temp.path().join("seeded");
+    let resumed = temp.path().join("resumed");
+    run_with_options(Start::New(21419), &seeded, 4, 1, Protocol::Ordinary, true)?;
+    let cut = seeded.join("00000004");
+    let receipt = verify_snapshot(&cut)?;
+    run_with_options(Start::Resume(cut.clone()), &resumed, 8, 1, Protocol::Ordinary, true)?;
+    assert_eq!(verify_snapshot(&cut)?, receipt);
+    for (run, first) in [(&seeded, 1), (&resumed, 5)] {
+        let work = run.join("work");
+        let (durable, loaded) = GpuDurableSaveManifest::open_loaded(work.join(HEAD), &work)?;
+        durable.load_sleep_transaction_journal(&loaded)?;
+        for tick in first..=first + 3 {
+            verify_snapshot(&run.join(format!("{tick:08}")))?;
+        }
+        // The first post-launch exact snapshot has changing banks. At least
+        // one must have left work while its independent copy still validates.
+        let banks = run.join(format!("{first:08}")).join("assets").join(GPU);
+        let mut retired = false;
+        for entry in fs::read_dir(banks)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() && !work.join(GPU).join(entry.file_name()).try_exists()? {
+                retired = true;
+            }
+        }
+        assert!(retired, "no obsolete asset reclaimed in {}", run.display());
+    }
+    verify_snapshot(&seeded.join("00000000"))?;
     Ok(())
 }
 
