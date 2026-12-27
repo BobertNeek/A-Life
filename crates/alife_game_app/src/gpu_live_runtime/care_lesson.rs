@@ -1,5 +1,9 @@
 //! Opt-in, physical GPU, within-life care experiment. The teacher sees executed bites.
 //! Only the world can present objects, spatial speech, and player interactions.
+mod offers;
+mod opportunity;
+mod tests;
+
 use std::{
     fs,
     path::Path,
@@ -8,12 +12,12 @@ use std::{
 
 use alife_core::{
     BrainScaleTier, ConsolidationState, LanguageTokenId, OrganismId, PhysicalContactKind, SensorProfile, SleepPhase,
-    UtteranceSourceKind, Vec3f, WorldEntityId,
+    Tick, UtteranceSourceKind, Vec3f, WorldEntityId,
 };
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuDecoderEligibilityMetadata, GpuPhenotypeUpload, GpuRuntimeProfile};
 use alife_world::{
-    AssetManifest, FoodConsequence, FoodVariety, HeadlessActionIds, PlayerCareKind, PlayerInteractionQueueOutcomeV1,
-    PlayerInteractionV1,
+    AssetManifest, FoodConsequence, FoodVariety, HeadlessActionIds, HeadlessWorld, PlayerCareKind,
+    PlayerInteractionQueueOutcomeV1, PlayerInteractionV1,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,6 +27,7 @@ use crate::{
     create_canonical_new_game_runtime_with_founder, CanonicalNewGameLaunchRequest, GpuDurableSaveManifest,
     LiveBrainCausalStage, LiveBrainTickSummary, NewGameFounderSelection,
 };
+use offers::{offer, set_contents, OfferedPhysical, ProbeLayout};
 
 const LEARNER: OrganismId = OrganismId(1);
 
@@ -131,23 +136,14 @@ fn state(rt: &mut Runtime) -> Value {
     snapshot
 }
 
-fn position(rt: &Runtime, angle: f32, distance: f32) -> Vec3f {
-    let id = rt.world.organism_registry().get(LEARNER).unwrap().world_entity_id();
-    let body = rt.world.entity(id).unwrap();
+fn position(world: &HeadlessWorld, angle: f32, distance: f32) -> Vec3f {
+    let id = world.organism_registry().get(LEARNER).unwrap().world_entity_id();
+    let body = world.entity(id).unwrap();
     let yaw = body.body_yaw + angle;
     let x = body.position.x + distance * yaw.cos();
     let z = body.position.z + distance * yaw.sin();
-    let y = rt.world.terrain().unwrap().surface().height(x, z).unwrap();
+    let y = world.terrain().unwrap().surface().height(x, z).unwrap();
     Vec3f::new(x, y, z)
-}
-
-fn offer(rt: &mut Runtime, variety: FoodVariety, red: bool, angle: f32, distance: f32, shade: f32) -> WorldEntityId {
-    let pos = position(rt, angle, distance);
-    let id = rt.world.spawn_player_food(pos, variety).unwrap();
-    let mut physical = rt.world.entity(id).unwrap().grounded_physical;
-    physical.color = if red { [0.92 - shade, 0.15 + shade, 0.12] } else { [0.12, 0.15 + shade, 0.92 - shade] };
-    rt.world.set_grounded_physical_properties(id, physical).unwrap();
-    id
 }
 
 fn remove(rt: &mut Runtime, id: WorldEntityId) {
@@ -167,8 +163,21 @@ fn bite(row: &LiveBrainTickSummary) -> Option<WorldEntityId> {
     eaten.physical.target_entity
 }
 
-fn describe(rt: &Runtime, row: &LiveBrainTickSummary) -> Value {
-    let body = rt.world.organism_registry().get(LEARNER).unwrap().biochemistry();
+// Count emitted calls once, even if a call is still audible on the next
+// tick. A requested vocal channel can be rejected or on cooldown.
+fn creature_utterances(world: &HeadlessWorld, tick: Tick) -> usize {
+    world
+        .audible_utterances()
+        .iter()
+        .filter(|u| {
+            u.source_kind == UtteranceSourceKind::Creature && u.speaker_id == Some(LEARNER) && u.emitted_tick == tick
+        })
+        .count()
+}
+
+fn describe(rt: &Runtime, row: &LiveBrainTickSummary, offered: &[OfferedPhysical]) -> Value {
+    let learner = rt.world.organism_registry().get(LEARNER).unwrap();
+    let body = learner.biochemistry();
     let sleep = rt.sleep_state_for_test(LEARNER).unwrap();
     let actions: Vec<_> = row
         .motor_execution
@@ -176,7 +185,14 @@ fn describe(rt: &Runtime, row: &LiveBrainTickSummary) -> Value {
         .flat_map(|m| &m.channel_receipts)
         .map(|r| json!([r.command.primitive.raw(), r.physical.target_entity.map(|t| t.raw()), r.physical.contact]))
         .collect();
-    let patch = rt.last_sealed_patches().first().filter(|_| row.patch_sealed);
+    let patch = row.patch_sealed.then(|| {
+        let patch = rt.latest_sealed_patch_for(LEARNER).unwrap();
+        assert_eq!(Some(patch.header().sequence_id.raw()), row.patch_sequence_id);
+        assert_eq!(patch.header().world_tick, row.world_tick_before);
+        assert_eq!(patch.outcome().outcome_tick, row.world_tick_after);
+        patch
+    });
+    let applied_care = rt.world.last_player_care(LEARNER).filter(|r| r.applied_tick == row.world_tick_after);
     let heard: Vec<_> = patch
         .into_iter()
         .flat_map(|p| p.pre_action().sensory().language_context.heard_tokens.iter().flatten())
@@ -187,7 +203,12 @@ fn describe(rt: &Runtime, row: &LiveBrainTickSummary) -> Value {
         .into_iter()
         .flat_map(|p| p.pre_action().perception().candidates())
         .filter(|c| c.action_id == HeadlessActionIds::EAT)
-        .map(|c| json!({"target":c.target.entity, "index":c.candidate_index, "features":c.features.0}))
+        .map(|c| {
+            if let Some(item) = offered.iter().find(|item| Some(item.id) == c.target.entity) {
+                item.verify_features(c, learner.embodiment());
+            }
+            json!({"target":c.target.entity, "index":c.candidate_index, "features":c.features.0})
+        })
         .collect();
     let consumed = bite(row);
     // Bind the executed channel back to the matching sealed biological transaction.
@@ -204,10 +225,16 @@ fn describe(rt: &Runtime, row: &LiveBrainTickSummary) -> Value {
         assert_eq!(meal.primitive, HeadlessActionIds::EAT);
         assert_eq!(meal.command_target, Some(id));
         assert!(meal.succeeded);
+        if let Some(item) = offered.iter().find(|item| item.id == id) {
+            assert_eq!(meal.body_inputs.nutrition, item.nutrition);
+            assert_eq!(meal.body_inputs.damage, item.hazard_pain);
+        }
         json!({"nutrition": meal.body_inputs.nutrition, "damage": meal.body_inputs.damage})
     });
     json!({
         "tick": row.world_tick_before.raw(), "seq": row.patch_sequence_id, "channels": actions,
+        "frame_digest": patch.map(|p| p.pre_action().perception().frame_digest()),
+        "creature_utterances": creature_utterances(&rt.world, row.world_tick_before), "applied_care": applied_care,
         "heard": heard, "eat_candidates": meals, "hunger": body.homeostasis.drives.hunger,
         "health": body.body.health, "fear": body.homeostasis.drives.fear, "pain": body.homeostasis.drives.pain,
         "fatigue": body.homeostasis.drives.fatigue, "pressure": body.homeostasis.hormones.sleep_pressure,
@@ -287,13 +314,16 @@ fn teach(rt: &mut Runtime, spec: &Spec) -> Vec<Value> {
     let mut log = Vec::new();
     for i in 0..spec.trials {
         let (red, angle) = lesson_offer(i, spec.start_red);
-        let id = offer(rt, FoodVariety::Sunberry, red, angle, 0.48, 0.0);
+        let pos = position(&rt.world, angle, 0.48);
+        let id = offer(&mut rt.world, pos, FoodVariety::Sunberry, red, 0.0);
         // Matched tasting portions. A regular meal would satisfy hunger before
         // the learner could sample the second color.
-        rt.world
-            .editor_set_food_consequences(&[FoodConsequence { object: id, nutrition: 0.002, ingestion_pain: 0.0 }])
-            .unwrap();
-        let source = position(rt, 0.0, 0.5);
+        let offered = set_contents(
+            rt,
+            FoodVariety::Sunberry,
+            [FoodConsequence { object: id, nutrition: 0.002, ingestion_pain: 0.0 }],
+        );
+        let source = position(&rt.world, 0.0, 0.5);
         let prompt = spec.spoken.then(|| {
             rt.emit_player_tokens(
                 Some(LEARNER),
@@ -307,7 +337,7 @@ fn teach(rt: &mut Runtime, spec: &Spec) -> Vec<Value> {
         let mut feedback = None;
         for j in 0..spec.interval {
             let row = step(rt);
-            let mut observation = describe(rt, &row);
+            let mut observation = describe(rt, &row, &offered);
             if let Some(upload) = &diagnostic {
                 observation["decoder"] = json!(trace_learner(rt, upload));
             }
@@ -319,7 +349,7 @@ fn teach(rt: &mut Runtime, spec: &Spec) -> Vec<Value> {
                     .after_bite(red, i)
                     .filter(|kind| j + 1 < spec.interval && (!spec.praise_only || *kind == PlayerInteractionV1::Praise))
                 {
-                    let origin = position(rt, 0.0, 0.5);
+                    let origin = position(&rt.world, 0.0, 0.5);
                     let queued = rt.provide_player_interaction_v1(LEARNER, origin, kind).unwrap();
                     assert_eq!(queued, PlayerInteractionQueueOutcomeV1::Queued);
                     feedback = Some((kind, rt.world.tick().raw() + 1));
@@ -336,7 +366,8 @@ fn teach(rt: &mut Runtime, spec: &Spec) -> Vec<Value> {
             }));
             receipt
         });
-        log.push(json!({"trial":i,"id":id.raw(),"red":red,"prompt":prompt,"taken":taken,"care":care,"steps":steps}));
+        log.push(json!({"trial":i,"id":id.raw(),"red":red,"prompt":prompt,"taken":taken,"care":care,"steps":steps,
+            "offered_physical": offered[0]}));
         remove(rt, id);
     }
     log
@@ -388,40 +419,20 @@ fn first_ingest_contrast(
 fn probe(rt: &mut Runtime, i: usize, safe_red: bool) -> Value {
     // Crossing food varieties changes the shape and chemical signals together.
     // Within each layout, those features and the distance are matched.
-    let variety = if i < 4 { FoodVariety::Sunberry } else { FoodVariety::SunFig };
-    let red_positive = [true, false, false, true][i % 4];
-    let bearing = [0.64, 0.64, 0.78, 0.78][i % 4];
-    let distance = [0.57, 0.57, 0.68, 0.68][i % 4];
-    let mut ids = [WorldEntityId(0); 2];
-    for n in 0..2 {
-        let red = (n == 0) == ((i / 2 + i / 4).is_multiple_of(2));
-        let angle = if red == red_positive { bearing } else { -bearing };
-        ids[usize::from(!red)] = offer(rt, variety, red, angle, distance, if i % 4 < 2 { 0.08 } else { 0.14 });
-    }
+    let layout = ProbeLayout::new(i);
+    let ids = layout.place(&mut rt.world);
     let safe = ids[usize::from(!safe_red)];
-    let bitter = ids[usize::from(safe_red)];
-    // Audit perception on disposable world copies. The learner must see exactly
-    // the same two items before and after we assign their nutritional contents.
-    let perception = |rt: &Runtime| {
-        rt.world
-            .clone()
-            .perception_frame_draft(
-                LEARNER,
-                rt.world.tick(),
-                rt.sensor_profile,
-                rt.residents[&LEARNER.raw()].homeostasis,
-            )
-            .unwrap()
-            .base_digest()
-    };
-    let cues = perception(rt);
-    rt.world
-        .editor_set_food_consequences(&[
-            FoodConsequence { object: safe, nutrition: 0.7, ingestion_pain: 0.0 },
-            FoodConsequence { object: bitter, nutrition: 0.15, ingestion_pain: 0.08 },
-        ])
-        .unwrap();
-    assert_eq!(cues, perception(rt), "food contents leaked into pre-bite perception");
+    let offered = set_contents(
+        rt,
+        layout.variety,
+        ids.map(|object| {
+            if object == safe {
+                FoodConsequence { object, nutrition: 0.7, ingestion_pain: 0.0 }
+            } else {
+                FoodConsequence { object, nutrition: 0.15, ingestion_pain: 0.08 }
+            }
+        }),
+    );
     let fast = rt.active_fast_weights_for_test(LEARNER).unwrap();
     let lifetime = rt.active_lifetime_weights_for_test(LEARNER).unwrap();
     let mut contrast = None;
@@ -429,12 +440,14 @@ fn probe(rt: &mut Runtime, i: usize, safe_red: bool) -> Value {
     let mut steps = Vec::new();
     let last_care = rt.world.last_player_care(LEARNER);
     for tick in 0..8 {
+        let before = rt.world.clone();
         let row = step(rt);
         assert_eq!(rt.world.last_player_care(LEARNER), last_care);
         if tick == 0 && row.patch_sealed {
             contrast = first_ingest_contrast(rt, ids, &fast, &lifetime);
         }
-        let observation = describe(rt, &row);
+        let mut observation = describe(rt, &row, &offered);
+        observation["available_food_ids"] = json!(opportunity::available_food_ids(&before, rt, &row, ids));
         assert_eq!(observation["heard"], json!([]), "external cue in independent probe");
         steps.push(observation);
         if let Some(target) = bite(&row) {
@@ -449,7 +462,8 @@ fn probe(rt: &mut Runtime, i: usize, safe_red: bool) -> Value {
         }
     }
     json!({
-        "context": i, "variety": variety, "red_positive": red_positive, "distance": distance, "angle": bearing, "ids": ids,
+        "context": i, "variety": layout.variety, "red_positive": layout.red_positive,
+        "distance": layout.distance, "angle": layout.bearing, "ids": ids, "offered_physical": offered,
         "safe": safe, "choice": choice, "steps": steps, "ingest_red_minus_blue": contrast,
     })
 }
@@ -538,10 +552,12 @@ fn run_care_lesson() {
         telemetry.adapter, telemetry.phenotype_hash_prefix, telemetry.capacity_class, telemetry.authoritative
     );
     assert!(telemetry.authoritative);
+    let last_care = rt.world.last_player_care(LEARNER);
     let quiet: Vec<_> = (0..24)
         .map(|_| {
             let row = step(&mut rt);
-            let observation = describe(&rt, &row);
+            assert_eq!(rt.world.last_player_care(LEARNER), last_care);
+            let observation = describe(&rt, &row, &[]);
             assert_eq!(observation["heard"], json!([]));
             observation
         })
@@ -632,7 +648,7 @@ fn new_life(root: &Path, seed: u64) -> Runtime {
     // The three grounded action slots include balls, tokens and toys. Clear
     // loose objects once, preserving the terrain, landmarks and free movement.
     use alife_world::WorldObjectKind::{ActivityToy, Ball, Food, Token};
-    let origin = position(&rt, 0.0, 0.0);
+    let origin = position(&rt.world, 0.0, 0.0);
     let mut moved = Vec::new();
     for item in rt.world.object_snapshots() {
         if !matches!(item.kind, Food | Ball | ActivityToy | Token) || item.consumed || item.carried_by.is_some() {
@@ -642,7 +658,7 @@ fn new_life(root: &Path, seed: u64) -> Runtime {
         let dz = item.position.z - origin.z;
         if dx.hypot(dz) < 12.0 {
             let slot = moved.len();
-            let next = position(&rt, 2.5 + slot as f32 * 2.399_963, 16.0 + (slot % 5) as f32);
+            let next = position(&rt.world, 2.5 + slot as f32 * 2.399_963, 16.0 + (slot % 5) as f32);
             rt.world.editor_move_object(item.id, next).unwrap();
             moved.push((item.id, item.kind, item.position, next));
         }
