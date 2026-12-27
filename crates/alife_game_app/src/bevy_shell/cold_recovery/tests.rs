@@ -252,6 +252,18 @@ fn cold_load_then_confirm_another_world_with_a_malformed_profile() {
         .rename_player_creature(id, "Linden")
         .unwrap();
     press(&mut app, KeyCode::Escape);
+    // The first Main scan verifies the newest save on a background task.
+    // Wait for the same enabled button a player sees before sending Enter.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut buttons = app.world_mut().query::<&bevy::a11y::AccessibilityNode>();
+    while !buttons
+        .iter(app.world())
+        .any(|node| node.label() == Some("Continue") && !node.is_hidden() && !node.is_disabled())
+    {
+        assert!(Instant::now() < deadline, "Continue did not become available");
+        app.update();
+        std::thread::sleep(Duration::from_millis(1));
+    }
     press(&mut app, KeyCode::ArrowDown); // Continue
     press(&mut app, KeyCode::Enter);
     let deadline = Instant::now() + Duration::from_secs(60);
