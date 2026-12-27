@@ -275,9 +275,7 @@ impl Fvr05ProductionUxSettings {
             if settings.playback_mode() == ProductionRunMode::HeadlessMaxSpeed {
                 settings.run_mode = Some(fallback.playback_mode());
             }
-            for (id, bindings) in &fallback.speech_word_bindings_by_save {
-                settings.speech_word_bindings_by_save.entry(id.clone()).or_insert_with(|| bindings.clone());
-            }
+            settings.merge_speech_bindings(&fallback)?;
             settings.validate()?;
             Ok(settings)
         };
@@ -292,31 +290,88 @@ impl Fvr05ProductionUxSettings {
         self.validate()?;
         Ok(serde_json::to_string_pretty(self)?)
     }
-    pub fn to_json_file(&self, path: impl AsRef<Path>) -> Result<(), GameAppShellError> {
-        let path = path.as_ref();
-        let json = self.to_json_string_pretty()?;
-        // Save, Quit and learned speech can all write this profile after recovery.
-        // Keep the original bytes before replacing a damaged file, even for non-UTF8 input.
-        match fs::read(path) {
-            Ok(bytes) if std::str::from_utf8(&bytes).ok().and_then(|s| Self::from_json_str(s).ok()).is_none() => {
-                use std::io::Write;
-                let backup = path.with_added_extension(format!("invalid-{}", blake3::hash(&bytes)));
-                match fs::File::create_new(&backup) {
-                    Ok(mut file) => {
-                        file.write_all(&bytes)?;
-                        file.sync_all()?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && fs::read(&backup)? == bytes => {}
-                    Err(e) => return Err(e.into()),
+
+    // A temporarily unreadable profile can contain words for the current World
+    // as well as others. Never pick a winner for conflicting words or token IDs.
+    fn merge_speech_bindings(&mut self, other: &Self) -> Result<(), GameAppShellError> {
+        let mut merged = self.speech_word_bindings_by_save.clone();
+        for (id, words) in &other.speech_word_bindings_by_save {
+            let target = merged.entry(id.clone()).or_default();
+            for word in words {
+                if !target.contains(word) {
+                    target.push(word.clone());
                 }
             }
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
+            crate::speech_presentation::validate_persisted_novel_bindings(target).map_err(invalid)?;
         }
-        crate::player_settings::write_settings_atomic(path, &json)
+        self.speech_word_bindings_by_save = merged;
+        Ok(())
+    }
+
+    fn prior_profile(path: &Path, before_write: bool) -> Result<Option<Self>, GameAppShellError> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let prior = std::str::from_utf8(&bytes).ok().and_then(|s| Self::from_json_str(s).ok());
+        if prior.is_none() && before_write {
+            preserve_invalid_profile(path, &bytes)?;
+        }
+        Ok(prior)
+    }
+
+    #[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
+    pub(crate) fn recover_speech_bindings(&mut self, path: &Path) -> Result<(), GameAppShellError> {
+        if let Some(prior) = Self::prior_profile(path, false)? {
+            self.merge_speech_bindings(&prior)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_profile(&mut self, path: &Path, recovering: bool) -> Result<(), GameAppShellError> {
+        self.validate()?;
+        let prior = Self::prior_profile(path, true)?;
+        if let Some(prior) = prior.filter(|_| recovering) {
+            self.merge_speech_bindings(&prior)?;
+        }
+        crate::player_settings::write_settings_atomic(path, &serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn to_json_file(&self, path: impl AsRef<Path>) -> Result<(), GameAppShellError> {
+        self.clone().write_profile(path.as_ref(), false)
     }
     pub fn overlay_labels(&self) -> Vec<&'static str> {
         self.enabled_overlays.iter().map(|o| o.label()).collect()
+    }
+}
+
+// Preserve even non-UTF8 input. An occupied or partial backup from an earlier
+// attempt is evidence of its own and must not block the next checkpoint.
+fn preserve_invalid_profile(path: &Path, bytes: &[u8]) -> Result<(), GameAppShellError> {
+    use std::io::Write;
+    let base = path.with_added_extension(format!("invalid-{}", blake3::hash(bytes)));
+    let mut backup = base.clone();
+    let mut suffix = 0u64;
+    loop {
+        match fs::File::create_new(&backup) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                return Ok(());
+            }
+            Err(e) => {
+                let existing = fs::symlink_metadata(&backup);
+                if existing.is_err() && e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(e.into());
+                }
+                if existing.is_ok_and(|m| m.is_file()) && fs::read(&backup).is_ok_and(|prior| prior == bytes) {
+                    return Ok(());
+                }
+                suffix += 1;
+                backup = base.with_added_extension(suffix.to_string());
+            }
+        }
     }
 }
 
@@ -1644,15 +1699,58 @@ mod tests {
         assert_eq!(refreshed, current);
         assert!(warning.is_none());
 
-        // A conflicting evidence file cannot be overwritten or authorize
-        // replacing a damaged profile that has not been backed up.
+        // A conflicting evidence file survives, and the next checkpoint
+        // can still back up the damaged profile. Reuse an exact backup.
         let broken = b"bad profile";
         let backup = path.with_added_extension(format!("invalid-{}", blake3::hash(broken)));
-        fs::write(&path, broken).unwrap();
         fs::write(&backup, b"keep").unwrap();
-        assert!(current.to_json_file(&path).is_err());
-        assert_eq!(fs::read(path).unwrap(), broken);
-        assert_eq!(fs::read(backup).unwrap(), b"keep");
+        for _ in 0..2 {
+            fs::write(&path, broken).unwrap();
+            current.to_json_file(&path).unwrap();
+            assert_eq!(fs::read(&backup).unwrap(), b"keep");
+            assert_eq!(fs::read(backup.with_added_extension("1")).unwrap(), broken);
+            assert!(!backup.with_added_extension("2").exists());
+            assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), current);
+        }
+    }
+
+    #[test]
+    fn profile_recovery_merges_only_compatible_words_and_keeps_live_paths() {
+        let (fixture, launch) = fvr05_test_launch();
+        let path = fixture.0.join("profile.json");
+        let mut current = Fvr05ProductionUxSettings::default_for_launch(
+            &launch,
+            &fvr05_test_diagnostics(&launch),
+            &fvr05_test_save_metadata(),
+        );
+        let word = |s: &str, id| {
+            alife_core::SurfaceTokenBinding::try_new(s, alife_core::LanguageTokenId::new(id).unwrap()).unwrap()
+        };
+        let mut disk = current.clone();
+        disk.runtime_save_path = "stale.json".into();
+        disk.speech_word_bindings_by_save.insert("a".into(), vec![word("glimmer", 140)]);
+        disk.speech_word_bindings_by_save.insert("b".into(), vec![word("saffy", 140)]);
+        disk.to_json_file(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        for conflict in [word("glimmer", 141), word("saffy", 140)] {
+            current.speech_word_bindings_by_save.insert("a".into(), vec![conflict]);
+            let before = current.clone();
+            assert!(current.write_profile(&path, true).is_err());
+            assert_eq!(current, before);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            let (loaded, notice) = Fvr05ProductionUxSettings::load_or_recover(&path, current.clone());
+            assert!(notice.is_some());
+            assert_eq!(loaded, before);
+        }
+        current.speech_word_bindings_by_save.insert("a".into(), vec![word("glimmer", 140), word("saffy", 141)]);
+        let (loaded, notice) = Fvr05ProductionUxSettings::load_or_recover(&path, current.clone());
+        assert!(notice.is_none());
+        current.write_profile(&path, true).unwrap();
+        assert_eq!(current, loaded);
+        assert_eq!(current.speech_word_bindings_by_save["a"], [word("glimmer", 140), word("saffy", 141)]);
+        assert_eq!(current.speech_word_bindings_by_save["b"], [word("saffy", 140)]);
+        assert_ne!(current.runtime_save_path, disk.runtime_save_path);
+        assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), current);
     }
 
     #[test]

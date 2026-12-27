@@ -678,6 +678,16 @@ impl ProductionConversationLineageUiState {
         self.bindings = trusted_bindings_for_save(save_id, saved_bindings_by_save);
         self.presentation.reset_for_reload(already_on_bus);
     }
+
+    // A Save can recover words after the conversation was initialized. Keep
+    // this World's dictionary current without resetting speech or replaying it.
+    fn sync_profile_bindings(&mut self, saved: &std::collections::BTreeMap<String, Vec<SurfaceTokenBinding>>) {
+        let Some(id) = self.active_save_id.as_deref() else { return };
+        if saved.get(id).is_some_and(|words| !self.bindings.ends_with(words)) {
+            self.bindings = trusted_bindings_for_save(id, saved);
+        }
+    }
+
     pub const fn blocks_world_shortcuts(&self) -> bool {
         self.captures_menu_input() || self.name_pointer_capture
     }
@@ -1599,7 +1609,7 @@ fn send_player_speech(
     runtime: &mut GpuLiveBrainRuntime,
     worker: &mut ProductionSpeechTranslationWorker,
     state: &mut ProductionConversationLineageUiState,
-    ux: Option<&mut Fvr05ProductionUxStateResource>,
+    mut ux: Option<&mut Fvr05ProductionUxStateResource>,
     now_secs: f32,
 ) -> Result<(), GameAppShellError> {
     let raw_text = state.input.trim().to_string();
@@ -1622,6 +1632,10 @@ fn send_player_speech(
             return Ok(());
         }
     };
+    if let Some(ux) = ux.as_deref_mut() {
+        ux.recover_speech_bindings()?;
+        state.sync_profile_bindings(&ux.settings.speech_word_bindings_by_save);
+    }
     let reserved_mask = runtime.reserved_learned_alias_token_mask();
     let req = SpeechTranslationRequest::try_new(
         UtteranceId::new(1)?,
@@ -1713,6 +1727,9 @@ fn complete_player_speech(
     warning: Option<String>,
     now_secs: f32,
 ) -> Result<(), GameAppShellError> {
+    if let Some(ux) = ux.as_deref() {
+        state.sync_profile_bindings(&ux.settings.speech_word_bindings_by_save);
+    }
     let reserved_mask = rt.reserved_learned_alias_token_mask();
     let audible = emit_bound_player_speech(&mut state.bindings, &mut receipt, addressee, reserved_mask, |tokens| {
         rt.emit_player_tokens(addressee, pos, tokens)
@@ -1835,6 +1852,9 @@ fn refresh_creature_speech_receipt(
     });
     if !has_unseen_creature {
         return;
+    }
+    if let Some(ux) = ux.as_deref() {
+        state.sync_profile_bindings(&ux.settings.speech_word_bindings_by_save);
     }
     let selected = selection.as_deref().zip(creatures.as_deref()).and_then(|(sel, cr)| selected_organism(sel, cr));
     let state = &mut *state;
@@ -2700,6 +2720,21 @@ mod tests {
         VoxelChunkCoord, VoxelTileCoord, WorldTerrain,
     };
     use std::{fs, time::SystemTime};
+
+    #[test]
+    fn profile_recovery_refreshes_only_the_active_conversation() {
+        let mut state = ProductionConversationLineageUiState::default();
+        state.reset_after_runtime_load("a", &Default::default(), &[], None);
+        state.input = "draft".into();
+        let token = alife_core::LanguageTokenId::new(140).unwrap();
+        let learned = SurfaceTokenBinding::try_new("glimmer", token).unwrap();
+        let other = SurfaceTokenBinding::try_new("saffy", token).unwrap();
+        let saved = std::collections::BTreeMap::from([("a".into(), vec![learned.clone()]), ("b".into(), vec![other])]);
+        state.sync_profile_bindings(&saved);
+        state.sync_profile_bindings(&saved);
+        assert_eq!(extract_persisted_novel_bindings(&state.bindings), [learned]);
+        assert_eq!(state.input, "draft");
+    }
 
     fn temp_root(label: &str) -> PathBuf {
         let n = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();

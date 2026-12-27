@@ -1403,6 +1403,7 @@ pub struct Fvr05ProductionUxStateResource {
     pub gpu_runtime_state: GpuRuntimeSaveState,
     pub last_action: String,
     pub last_error: Option<String>,
+    profile_recovery_pending: bool,
     pending_food_move: Option<WorldEntityId>,
     #[cfg(feature = "gpu-runtime")]
     last_manual_checkpoint_status: Option<crate::GpuManualCheckpointStatus>,
@@ -1445,6 +1446,7 @@ impl Fvr05ProductionUxStateResource {
             gpu_runtime_state: summary.gpu_runtime_state.clone(),
             last_action,
             last_error: None,
+            profile_recovery_pending: summary.ui_settings_load_error.is_some(),
             pending_food_move: None,
             #[cfg(feature = "gpu-runtime")]
             last_manual_checkpoint_status: None,
@@ -1545,8 +1547,14 @@ impl Fvr05ProductionUxStateResource {
         }
     }
 
+    fn write_profile(&mut self) -> Result<(), GameAppShellError> {
+        self.settings.write_profile(&self.ui_settings_path, self.profile_recovery_pending)?;
+        self.profile_recovery_pending = false;
+        Ok(())
+    }
+
     fn persist_ui_settings(&mut self) {
-        match self.settings.to_json_file(&self.ui_settings_path) {
+        match self.write_profile() {
             Ok(()) => {
                 self.last_error = None;
                 self.last_action = format!("Saved UX settings: {}", self.ui_settings_path.display());
@@ -1556,6 +1564,15 @@ impl Fvr05ProductionUxStateResource {
                 self.last_action = "UX settings save failed".into();
             }
         }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    pub(crate) fn recover_speech_bindings(&mut self) -> Result<(), GameAppShellError> {
+        // Check before allocating a new alias, even if no Save has happened yet.
+        if self.profile_recovery_pending {
+            self.settings.recover_speech_bindings(&self.ui_settings_path)?;
+        }
+        Ok(())
     }
 
     #[cfg(feature = "gpu-runtime")]
@@ -1573,7 +1590,9 @@ impl Fvr05ProductionUxStateResource {
             true
         };
         if changed && !self.ui_settings_path.as_os_str().is_empty() {
-            let _ = self.settings.to_json_file(&self.ui_settings_path);
+            if let Err(error) = self.write_profile() {
+                self.last_error = Some(error.to_string());
+            }
         }
     }
 }
@@ -1824,6 +1843,7 @@ fn apply_production_runtime_load(world: &mut World) {
         {
             let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
             ux.settings = candidate_settings;
+            ux.profile_recovery_pending = settings_notice.is_some();
             if menu_open {
                 ux.settings.paused = true;
             }
@@ -5691,6 +5711,55 @@ mod tests {
     use super::*;
     use alife_core::{BiochemistryState, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity};
     use alife_world::{HeadlessScenarioBuilder, WorldOrganismRecord};
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_recovery_retries_a_locked_profile_on_save() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = alife_storage::TemporaryDirectory::new().unwrap();
+        let path = root.path().join("profile.json");
+        let mut ux = care_dock::tests::ux();
+        ux.ui_settings_path = path.clone();
+        ux.settings.source_save_path = "source.json".into();
+        ux.settings.runtime_save_path = "runtime.json".into();
+        ux.settings.created_world_save_path = "created.json".into();
+        ux.settings.asset_manifest_path = "assets.json".into();
+        ux.settings.validation_receipt = "ok".into();
+        let learned =
+            alife_core::SurfaceTokenBinding::try_new("glimmer", alife_core::LanguageTokenId::new(140).unwrap())
+                .unwrap();
+        let mut disk = ux.settings.clone();
+        disk.speech_word_bindings_by_save.insert("world".into(), vec![learned.clone()]);
+        disk.to_json_file(&path).unwrap();
+
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let (fallback, notice) = Fvr05ProductionUxSettings::load_or_recover(&path, ux.settings);
+        ux.settings = fallback;
+        ux.profile_recovery_pending = notice.is_some();
+        assert!(ux.settings.speech_word_bindings_by_save.is_empty());
+        ux.persist_ui_settings();
+        assert!(ux.last_error.is_some() && ux.profile_recovery_pending);
+        drop(lock);
+        #[cfg(feature = "gpu-runtime")]
+        let mut speech = ux.clone();
+        ux.settings.paused = true;
+        ux.persist_ui_settings();
+        assert!(ux.last_error.is_none() && !ux.profile_recovery_pending);
+        assert_eq!(ux.settings.speech_word_bindings_by_save["world"], [learned.clone()]);
+        assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), ux.settings);
+
+        #[cfg(feature = "gpu-runtime")]
+        {
+            // A novel word can also be the first write after the lock clears.
+            speech.recover_speech_bindings().unwrap();
+            assert_eq!(speech.settings.speech_word_bindings_by_save["world"], [learned.clone()]);
+            let new = alife_core::SurfaceTokenBinding::try_new("saffy", alife_core::LanguageTokenId::new(141).unwrap())
+                .unwrap();
+            speech.persist_speech_word_bindings("world", &[learned.clone(), new.clone()]);
+            let written = Fvr05ProductionUxSettings::from_json_file(&path).unwrap();
+            assert_eq!(written.speech_word_bindings_by_save["world"], [learned, new]);
+        }
+    }
 
     #[test]
     fn portrait_camera_clears_posts_and_frames_every_age() {
