@@ -255,6 +255,75 @@ lab evidence is under `world-epoch-1-20261226/uninterrupted-72k`,
 `world-epoch-1-20261226/intermediate-authority` and
 `qualia-integration-20261226/independent-epoch-audit`.
 
+### Three ordinary colonies through tick 72,000
+
+On 27 December the same R86 executable from `57723db8` ran three fresh
+four-founder colonies on a Tesla T4. Each ran without a restart for 72,000
+ticks with ordinary mutation, the production activity policy and no external
+teacher or private language prior. The observer retained the final action of
+each retiring creature. Each Island reached 44 hatches and 24 deaths. All
+12 founders produced offspring. At the end, all 72 residents were adult
+descendants with ancestry from both starting families.
+
+| World seed | Highest generation | Offspring mutations | Bites | Energy gains | Hunger reductions | Residents that ate repeatedly | Native sleep cycles | Sealed decisions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 21419 | 4 | 645 | 909 | 898 | 836 | 22 of 24 | 15 | 1,582,142 |
+| 53047 | 5 | 610 | 1,114 | 1,107 | 1,038 | 23 of 24 | 17 | 1,543,303 |
+| 240910 | 4 | 592 | 987 | 985 | 894 | 23 of 24 | 15 | 1,577,343 |
+
+Bites, physiological changes, cycles and decisions include retired lives.
+Energy and hunger are the net changes on a bite tick. The same bite can
+appear in both columns. All 4,702,788 sealed decisions had corresponding
+learning receipts. The observers recorded zero post-seal failures and zero
+reproductive drive ticks before maturity or after retirement.
+
+**Who kept a change?** All three runs had zero complete neural sleep
+cycles at tick 18,000. By tick 72,000, 46 of 144 creatures had completed
+47 cycles. Eleven of the twelve adults observed with nonzero lifetime
+weights at a checkpoint had died by the end. Inspecting only the last
+generation misses those earlier changes.
+
+On seed 53047, resident 27 completed two natural cycles, most recently
+from fatigue. Its final active bank had 28,280 nonzero lifetime weights
+and two new synapses. It ate 14 times, last at tick 55,796. The other
+71 survivors had no nonzero lifetime weights. Fast changes and records
+available for recall are separate. These counts alone cannot show that
+a useful skill survived sleep or would benefit a newborn.
+
+**Four adults never attempted a meal.** All four had moved earlier.
+At the end, fourteen adults had gone 128 consecutive steps without moving
+despite trying. These four belonged to that group.
+
+| Seed | Resident | Age in ticks | Nearest food at tick 72,000 | Terrain ahead |
+| --- | ---: | ---: | ---: | --- |
+| 21419 | 30 | 29,301 | 19.0 m | Steep slope |
+| 21419 | 43 | 22,930 | 140.9 m | Water |
+| 53047 | 34 | 23,786 | 94.7 m | Steep slope |
+| 240910 | 48 | 21,018 | 101.5 m | Water |
+
+For these four adults, all 512 reconstructed steps failed the terrain
+check going forward. All 512 passed the terrain check in reverse. That
+check cannot establish that other objects would allow a backward step or
+that food was always out of reach earlier in life. Another adult, 32 on
+seed 21419, made 81 failed attempts to eat other creatures or an oak.
+A full Island can hide both movement and food recognition failures.
+
+All 39 checkpoints, taken every 6,000 ticks including the start, passed
+the native verifier. Independent checks covered 117 report digests, 1,171
+per-life observations across checkpoints, and the transport hashes of all
+1,477 files in the three portable endpoints. The endpoints also passed
+936 asset checks and 216 lineage manifest checks. The older v1 save format
+cannot independently prove the starting protocol. Treat the run records
+and any [founder comparison](../benchmarks/breed-promotion.md) made from
+them as private research. No founder was installed.
+
+The local evidence is in `qualia-integration-20261226` under
+`colab-57723db8/world-epoch-72k`, `ordinary-world-audit-57723db8` and
+`resident-audit-57723db8`. The summaries retain each life, including deaths
+and the exact last observed tick. Retained action windows cover only the
+end of the living creatures' histories.
+
+
 ### Speech in the older colony
 
 The saved Island allocates a new identifier when it emits speech. Seed
@@ -279,6 +348,23 @@ respective utterances. They cannot tell us where listeners were for every
 utterance or what the speakers said. The nine checkpoints were verified
 against their save, run and observation digests. See `speech-age-21419.json`
 and `speech-distances-21419.json` in `qualia-integration-20261226`.
+
+Across the three 72,000-tick runs, the utterance counters advanced by
+636, 497 and 310, respectively. None of the three observers recorded a
+heard token. The older action counter on
+`57723db8` includes failed attempts in its 43,823 primary vocal selections.
+
+A separate RTX 3050 replay on `694bb3a4` followed the older local Island
+from tick 48,000 to 48,512. Recording left the replay unchanged. Of 11,980
+sealed decisions, creature 20 won the vocal choice 512 times, with 496
+rejections and **16 spontaneous calls**. All 16 used the same two symbols,
+`gila gola`, with the roots `pain` and `cup`. At every delivery the nearest
+peer was 72.6–74.0 metres away. No peer was in range. A separate four-founder
+control registered a player token. This shows voluntary output and a working
+player input path. It leaves peer exchange and comprehension untested.
+See `qualia-integration-20261226/lesson-694bb3a4/older-3.verified.json` and
+the call records in `older-3.speech.json`.
+
 
 ## Check the first tick after loading
 
