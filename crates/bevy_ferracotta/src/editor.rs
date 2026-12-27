@@ -127,7 +127,7 @@ impl Plugin for FerracottaEditorPlugin {
                     (ui::input, ui::scroll).chain().run_if(review::closed),
                     samples::prepare.run_if(game::standalone),
                     library::browse.run_if(game::standalone),
-                    files::update.run_if(game::standalone),
+                    files::update.run_if(game::file_access),
                     (
                         handle_keyboard_shortcuts,
                         tools::advance,

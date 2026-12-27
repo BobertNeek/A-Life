@@ -61,10 +61,11 @@ pub(super) fn authored_stride(bp: &CreatureBlueprint) -> Option<f32> {
         }
     }
     let rest = rig.rest(model, nodes);
+    let fit = rig.walk_fit(model, nodes);
     let mut frames = Vec::with_capacity(SAMPLES);
     for i in 0..SAMPLES {
         let t = walk.duration() * i as f32 / SAMPLES as f32;
-        let pose = rig.palette(&rest, AnimationActivity::Moving, t, 0.);
+        let pose = rig.fitted_palette(&rest, AnimationActivity::Moving, t, 0., 0., fit);
         frames.push(
             supports
                 .iter()

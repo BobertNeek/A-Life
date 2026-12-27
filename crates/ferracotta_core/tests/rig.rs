@@ -55,6 +55,7 @@ fn front_and_back_paws_share_the_floor_as_a_bound_family_grows() {
             {"op":"walk","name":"Pace"}
         ]),
     );
+    let mut compensated = false;
     for (family, age) in [&bp, &keyed]
         .into_iter()
         .flat_map(|family| [CreatureFormId::Baby, CreatureFormId::Pregnant].map(|age| (family, age)))
@@ -68,6 +69,7 @@ fn front_and_back_paws_share_the_floor_as_a_bound_family_grows() {
         let mut ends: Vec<_> = feet.iter().map(|v| v.as_u64().unwrap() as usize).collect();
         ends.sort_by(|&a, &b| rest[a][2].total_cmp(&rest[b][2]));
         let mut paw_points = [vec![], vec![]];
+        let mut authored = [f32::INFINITY; 2];
         for ((&p, w), used) in s.vertices.iter().zip(rig.skin.iter()).zip(s.surface_vertices()) {
             if !used {
                 continue;
@@ -75,13 +77,46 @@ fn front_and_back_paws_share_the_floor_as_a_bound_family_grows() {
             let j = w.dominant().unwrap().0 as usize;
             if let Some(i) = ends.iter().position(|&v| v == j) {
                 paw_points[i / 2].push((s.fitted_position(p, sdf.nodes()), w));
+                authored[i / 2] = authored[i / 2].min(p[1]);
             }
         }
+        let stride = ends
+            .iter()
+            .map(|&j| {
+                let k = rig.bones[j].parent.unwrap() as usize;
+                let h = rig.bones[k].parent.unwrap() as usize;
+                let span = |a, b, c| math::distance(a, b) + math::distance(b, c);
+                span(rest[h], rest[k], rest[j])
+                    / span(rig.bones[h].position, rig.bones[k].position, rig.bones[j].position)
+            })
+            .fold(f32::INFINITY, f32::min);
         for step in 0..12 {
             let t = step as f32 * rig.walk_duration().unwrap() / 12.;
             let act = AnimationActivity::Moving;
-            let palette = rig.palette(&rest, act, t, 0.);
+            let palette = rig.fitted_palette(&rest, act, t, 0., 0., ground.walk_fit());
+            if step == 0 && rig.animations.iter().any(|clip| clip.walk) {
+                // The source has unequal front and rear leg lengths.
+                // Before the body tilts onto the floor, the neutral key
+                // preserves that difference at the scale of the stride.
+                let raw = rig.palette(&rest, act, t, 0.);
+                let expected = (authored[0] - authored[1]) * stride;
+                let spread = |transforms: &[rig::Transform]| {
+                    let heights = paw_points.each_ref().map(|patch| {
+                        patch
+                            .iter()
+                            .map(|&(p, w)| w.iter().map(|(j, k)| transforms[j as usize].point(p)[1] * k).sum::<f32>())
+                            .fold(f32::INFINITY, f32::min)
+                    });
+                    heights[0] - heights[1]
+                };
+                let (before, after) = (spread(&raw), spread(&palette));
+                assert!((after - expected).abs() < 0.0001, "{age:?} expected {expected}, measured {after}");
+                compensated |= (before - after).abs() > 0.001;
+            }
             let pose = ik::solve_with_skin(&body, act, t, 1., 0., 0., Some((&ground, &palette)));
+            let once = solve_creature_pose(&body, act, t, 1., 0.);
+            assert!((once.root_y_offset - pose.root_y_offset).abs() < 1e-5);
+            assert!(math::distance(once.root_rotation_xyz, pose.root_rotation_xyz) < 1e-5);
             let q = math::quat_from_euler_xyz(pose.root_rotation_xyz);
             let height = |points: &Vec<([f32; 3], &rig::Weights)>| {
                 points
@@ -98,6 +133,7 @@ fn front_and_back_paws_share_the_floor_as_a_bound_family_grows() {
             assert!((fore - hind).abs() < 0.0001, "{age:?} step {step}, front {fore} back {hind}");
         }
     }
+    assert!(compensated, "test must exercise unequal growth of the two pairs of paw pads");
     apply(&mut bp, json!([{"op":"remove","bone":"Boot"}]));
     bp.validate().unwrap();
     let document: Value = serde_json::from_str(&bp.to_json_pretty().unwrap()).unwrap();
@@ -503,6 +539,37 @@ fn soften_blends_joint_weights_only_on_the_requested_clay() {
 }
 
 #[test]
+fn fast_finish_and_weight_strokes_match_individual_dabs_and_roll_back_bad_samples() {
+    let mut slow = hand();
+    let mut fast = slow.clone();
+    let via = [1, 4, 2, 4, 1];
+    let finish = |vertex| Change::Finish {
+        vertex: Some(vertex),
+        mask: rig::Mask::Brush,
+        radius: Some(1.4),
+        rgb: Some([16, 201, 192]),
+        surface: Some(SurfaceTexture::Metal),
+        strength: 0.48,
+    };
+    for dab in [finish as fn(usize) -> Change, |vertex| Change::Weight {
+        vertex,
+        bone: "Thumb".to_string(),
+        value: 0.72,
+        radius: 1.4,
+    }] {
+        for v in via.into_iter().chain([6]) {
+            rig::apply(&mut slow, &dab(v)).unwrap();
+        }
+        rig::apply_stroke(&mut fast, &dab(6), &via).unwrap();
+        assert_eq!(fast, slow);
+        assert!(rig::apply_stroke(&mut fast, &dab(6), &[3, usize::MAX]).is_err());
+        assert_eq!(fast, slow);
+    }
+    assert!(rig::apply_stroke(&mut fast, &Change::Split { face: 0 }, &via).is_err());
+    assert_eq!(fast, slow);
+}
+
+#[test]
 fn mesh_tools_do_not_bleed_across_disconnected_surfaces() {
     let mut bp = hand();
     let first = bp.design.source.as_ref().unwrap().vertices.clone();
@@ -518,6 +585,13 @@ fn mesh_tools_do_not_bleed_across_disconnected_surfaces() {
     assert_eq!(src.vertices[7][0], first[7][0] + 0.1);
     assert!((src.vertices[first.len()][1] - (first[7][1] - 0.1)).abs() < 1e-6);
     assert_eq!(bp.design.rig.as_ref().unwrap().skin[first.len()].influence(3), 0.);
+    let area = rig::brush_selection(src, 7, 0.5).unwrap();
+    assert!(area.contains(&(7, 1.)));
+    assert!(area.iter().all(|&(i, _)| i < first.len()));
+    assert_eq!(rig::brush_selection(src, 7, 0.).unwrap(), [(7, 1.)]);
+    let mut invalid = (**src).clone();
+    invalid.triangles[0][2] = u32::MAX;
+    assert!(rig::brush_selection(&invalid, 7, 0.5).is_err());
     let (v, f) = (src.vertices.len(), src.triangles.len());
     apply(
         &mut bp,

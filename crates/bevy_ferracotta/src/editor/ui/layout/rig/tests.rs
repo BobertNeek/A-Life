@@ -197,6 +197,47 @@ fn mouse_grows_siblings_bends_by_wheel_and_ring_and_paints_without_changing_pigm
 }
 
 #[test]
+fn a_fast_paint_stroke_covers_the_middle_but_one_point_and_lifting_off_the_clay_do_not() {
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let step = mouse_driver(w, win, actor);
+    let click = |w: &mut World, action| {
+        let at = button(w, actor, action);
+        step(w, at, true);
+        step(w, at, false);
+    };
+    click(w, act(A::Toggle));
+    click(w, act(A::New(Primitive::Ball)));
+    click(w, act(A::Confirm));
+    click(w, act(A::Mode(M::Finish)));
+    let center = joint_pixel(w, actor, 0);
+    step(w, center, false);
+    let middle = w.resource::<StudioState>().tools.rig.vertex.unwrap();
+    let before = blueprint(w, actor).clone();
+    let count = w.resource::<StudioHistory>().undo_stack.len();
+    for (one, air) in [(false, false), (false, true), (true, false)] {
+        if one {
+            click(w, act(A::Point));
+        }
+        step(w, center - Vec2::X * 95., true);
+        if air {
+            step(w, center - Vec2::Y * 210., true);
+            assert!(w.resource::<StudioState>().tools.rig.vertex.is_none());
+        }
+        step(w, center + Vec2::X * 95., true);
+        step(w, center + Vec2::X * 95., false);
+        let surfaces = &blueprint(w, actor).design.rig.as_ref().unwrap().surfaces;
+        assert_eq!(surfaces[middle] == Some(SurfaceTexture::Metal), !one && !air);
+        if one {
+            assert_eq!(surfaces.iter().flatten().count(), 2);
+        }
+        assert_eq!(w.resource::<StudioHistory>().undo_stack.len(), count + 1);
+        click(w, Act::UndoEdit);
+        assert_eq!(*blueprint(w, actor), before);
+    }
+}
+
+#[test]
 fn cancelling_a_rebuild_or_changing_the_form_discards_the_result() {
     let (mut app, win, actor, _) = pointer_fixture();
     let w = app.world_mut();
@@ -212,6 +253,7 @@ fn cancelling_a_rebuild_or_changing_the_form_discards_the_result() {
     click(w, A::Toggle);
     click(w, A::New(Primitive::Ball));
     click(w, A::Confirm);
+    click(w, A::Mode(M::Mesh));
     click(w, A::Mode(M::Reduce));
     click(w, A::Fuse(false));
     let original = blueprint(w, actor).clone();
@@ -392,9 +434,27 @@ fn five_welded_fingers_can_be_picked_shaped_painted_keyed_and_reopened_by_mouse(
     click(w, Act::UndoEdit);
     assert_eq!(*blueprint(w, actor), weighted);
     click(w, act(A::WholePiece));
+    step(w, q, false);
+    assert!(w.resource::<StudioState>().tools.rig.brush_area().is_none());
     tap(w, q);
     assert_ne!(blueprint(w, actor).design.rig, weighted.design.rig);
     click(w, Act::UndoEdit);
+    assert_eq!(*blueprint(w, actor), weighted);
+    // A wide brush on the palm reaches the welded fingers. Preview it
+    // without clicking, then narrow the same stroke to just the fingertip.
+    tap(w, button(w, actor, act(A::Slide(F::Radius))) + Vec2::X * 86.);
+    step(w, palm, false);
+    let (points, joints) = w.resource::<StudioState>().tools.rig.brush_area().unwrap();
+    assert!(points > 1 && joints.len() > 1);
+    let hud = items(w, actor, Vec2::new(1280., 760.));
+    assert!(hud.iter().any(|cell| matches!(&cell.art, Some(Art::Prompt { body, .. })
+        if body.contains(&format!("{points} points · {} joints", joints.len())))));
+    click(w, act(A::Point));
+    assert!(w.resource::<StudioState>().tools.rig.brush_area().is_none());
+    step(w, q, false);
+    let (points, joints) = w.resource::<StudioState>().tools.rig.brush_area().unwrap();
+    assert_eq!(points, 1);
+    assert_eq!(joints, [6]);
     assert_eq!(*blueprint(w, actor), weighted);
     click(w, act(A::Mode(M::Mesh)));
     drag(w, q, q + Vec2::X * 10.);
@@ -509,6 +569,44 @@ fn controls_are_visible_and_clickable_on_both_rails() {
                 }
             }
             assert!(count >= 10);
+        }
+    }
+}
+
+#[test]
+fn game_card_buttons_stay_accessible_once_per_tab_and_outside_the_rig_controls() {
+    let (mut app, _, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let mut bp = w.get_mut::<CreatureBlueprintComponent>(actor).unwrap();
+    ferracotta_core::rig::apply(&mut bp.blueprint, &Change::New { shape: Primitive::Ball }).unwrap();
+    let mut menu =
+        game::Menu::new(StudioRules::default(), Vec::new(), Some(w.resource::<CreaturePartRegistry>())).unwrap();
+    menu.cards = true;
+    w.resource_mut::<StudioState>().tools.shelf.game = Some(Arc::new(menu));
+    for size in [Vec2::new(1280., 760.), Vec2::new(480., 320.), Vec2::new(1920., 1080.), Vec2::new(1024., 768.)] {
+        for (tab, rig) in [
+            (StudioTab::Sculpt, false),
+            (StudioTab::Sculpt, true),
+            (StudioTab::Paint, false),
+            (StudioTab::TestDrive, false),
+        ] {
+            let mut state = w.resource_mut::<StudioState>();
+            state.active_tab = tab;
+            state.tools.rig.open = rig;
+            let cells = items(w, actor, size);
+            for action in [file(FileAction::Open), file(FileAction::Card)] {
+                let mut matches = cells.iter().filter(|c| c.action.as_ref() == Some(&action));
+                let button = matches.next().expect("card action").rect;
+                assert!(matches.next().is_none(), "duplicate {action:?}");
+                assert!(button.min.cmpge(Vec2::ZERO).all() && button.max.cmple(size).all());
+                assert!(cells
+                    .iter()
+                    .filter(|c| c.action.is_some() && c.action.as_ref() != Some(&action))
+                    .all(|c| !c.rect.contains(button.center())));
+            }
+            if tab == StudioTab::Sculpt {
+                assert_eq!(cells.iter().filter(|c| c.action == Some(tool(Cmd::PromptAutoGen))).count(), 1);
+            }
         }
     }
 }

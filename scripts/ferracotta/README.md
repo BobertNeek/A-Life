@@ -71,7 +71,10 @@ Open **Build → Rig** on a copy of a creature. Start with **Ball** for a simple
 
 1. In **Joints**, choose **Grow clay** and **Weld**. Set **Thickness** and drag from the wrist past the edge of the palm. Drag from the new tip to add a knuckle. Start again at the wrist for the next finger.
 2. Choose **Pick joint** and point at the finger. The readout tells you which joint moves the most clay there. Click to select it, then choose **Focus** to work close up. **Frame** brings the whole model back.
-3. In **Pose**, drag the ring or scroll over the knuckle. Scroll away from a joint to zoom. If the next finger bends too, open **Weights**. Warm colors show where the selected joint pulls hardest. Brush at zero over the clay that should stay still and try the bend again. If the knuckle pinches, choose **Soften** and brush along the crease. Try the bend again. More passes spread the bend farther. **Whole piece** softens all the clay connected to the spot you click. Undo to compare.
+3. In **Pose**, drag the ring or scroll over the knuckle. Scroll away from a joint to zoom. If the next finger bends too, open **Weights**. Warm colors show where the selected joint pulls hardest. Hover before painting. An amber ring means the brush reaches points controlled by different joints. The panel shows how many points it touches and names the main joints. Reduce **Radius** until the brush stays on the finger you want to fix. Set **Weight** to zero and brush over the clay that should stay still.
+
+   If the knuckle pinches, choose **Soften** and brush along the crease. Try the bend again. More passes spread the bend farther. **Whole piece** softens all the clay connected to the spot you click. Undo to compare.
+
 4. Use **Mesh** to shape the tip and **Finish** to color it. A connected piece can be the entire welded hand. Choose a joint or use the brush to paint just one finger.
 5. In **Clips**, save the first key, choose **Extend by 1 s** and bend the finger in **Pose**. Save the second key. Click either key to check it. **Replace key** updates the pose at that time.
 

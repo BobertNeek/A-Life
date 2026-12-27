@@ -84,7 +84,8 @@ impl Skin {
         let rest: Vec<_> = self.rest.iter().map(|p| p.to_array()).collect();
         let grip = if driver.activity == AnimationActivity::Interacting { driver.grip.max(0.8) } else { driver.grip };
         playback.and_then(|p| rig.clip_palette(&rest, &p.name, p.seconds)).unwrap_or_else(|| {
-            rig.palette_with_eyelids(&rest, driver.activity, driver.time_sec, grip, f32::from(lid_step) * 0.1)
+            let fit = self.ground.as_ref().map(|surface| surface.walk_fit()).unwrap_or_default();
+            rig.fitted_palette(&rest, driver.activity, driver.time_sec, grip, f32::from(lid_step) * 0.1, fit)
         })
     }
     pub fn authored(&self, palette: &[ferracotta_core::rig::Transform], transforms: &mut Query<&mut Transform>) {

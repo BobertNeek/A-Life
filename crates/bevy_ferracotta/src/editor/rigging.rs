@@ -138,7 +138,7 @@ pub(super) fn help(w: &Workspace, bp: &CreatureBlueprint) -> String {
             Mode::Bones=>"Drag a joint to move its branch, or choose Pivot only.\nBranch adds a joint. Grow clay adds a joint and a sleeve.\nDrag from a parent twice to make two separate tips.\nReparent connects a joint to a different parent.",
             Mode::Pose=>"Choose X, Y or Z and scroll over a joint, or drag the ring.\nBend poses the joint. Set axes turns its frame on the resting model.\nRed, green and blue show X, Y and Z.\nUse Local to isolate a joint or Hide to see the result.",
         Mode::Weights if w.gesture == Gesture::Smooth=>"Brush across a stiff bend to share influence between neighbours.\nIncrease Passes for a softer transition.\nWhole piece softens one connected surface per click.\nUndo a stroke to compare.",
-        Mode::Weights=>"Choose a joint, then paint its influence on the surface.\nWarm areas follow it more than cool ones.\nSet Weight to zero to erase influence.\nSoften blends neighbouring weights.",
+        Mode::Weights=>"Choose a joint, then paint its influence on the surface.\nAn amber ring spans more than one joint. Check the names\nunder the brush settings and reduce Radius for a tighter stroke.\nSet Weight to zero to erase influence.",
             Mode::Mesh=>"Move and Smooth follow the connected surface.\nSplit adds a vertex. Extrude pulls or recesses a face.\nClick a shape to add clay. Reshape moves one connected piece.\nUse Rebuild to join pieces or reduce the triangle count.",
         }
     };
@@ -642,6 +642,17 @@ fn commit(
     edit: Change,
     first: bool,
 ) -> bool {
+    commit_path(tools, history, bp, edit, first, &[])
+}
+
+fn commit_path(
+    tools: &mut Tools,
+    history: &mut StudioHistory,
+    bp: &mut CreatureBlueprintComponent,
+    edit: Change,
+    first: bool,
+    via: &[usize],
+) -> bool {
     if let Change::Soften { radius: None, passes, .. } = &edit {
         // Keep individual brush strokes immediate. A whole model can
         // require millions of blends and should leave Cancel available.
@@ -652,7 +663,7 @@ fn commit(
         }
     }
     let before = bp.blueprint.clone();
-    if let Err(e) = rig::apply(&mut bp.blueprint, &edit) {
+    if let Err(e) = rig::apply_stroke(&mut bp.blueprint, &edit, via) {
         tools.notice = Some(e);
         return false;
     }

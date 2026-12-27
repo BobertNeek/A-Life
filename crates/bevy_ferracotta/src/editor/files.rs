@@ -200,10 +200,35 @@ enum Outcome {
 #[derive(Resource, Default)]
 pub(super) struct Io {
     task: Option<Task<Result<Outcome, String>>>,
+    before_open: Option<Box<StudioFormBank>>,
     review_parent: Option<usize>,
     saved: Option<[u8; 32]>,
     photo: Option<(PathBuf, u8)>,
     photo_deadline: Option<std::time::Instant>,
+}
+
+impl Io {
+    pub(super) fn busy(&self) -> bool {
+        self.task.is_some()
+    }
+}
+
+// Keep the embedded path separate from open_input, which also handles
+// external converters, shelf items and edit programs in the standalone app.
+async fn open_card(path: Option<PathBuf>) -> Result<Outcome, String> {
+    let path = match path {
+        Some(path) => path,
+        None => {
+            let dialog = rfd::AsyncFileDialog::new().add_filter("Ferracotta creature card", &["png"]);
+            let Some(file) = dialog.pick_file().await else { return Ok(Outcome::Cancelled) };
+            file.path().to_owned()
+        }
+    };
+    if ext(&path) != "png" {
+        return Err("Open an editable Ferracotta PNG card here".into());
+    }
+    let family = decode_card(&read_bytes(&path)?)?;
+    Ok(Outcome::Open(Box::new(family), None))
 }
 
 pub(super) use ferracotta_core::STARTERS;
@@ -424,6 +449,7 @@ pub(super) fn update(
     mut subject: Query<(&mut CreatureBlueprintComponent, &mut CreatureAnimationDriver), With<StudioCreatureRoot>>,
 ) {
     let Ok((mut bp, mut driver)) = subject.single_mut() else { return };
+    let embedded = state.tools.shelf.game.is_some();
     let style = *style;
     for event in drag.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
@@ -449,7 +475,7 @@ pub(super) fn update(
         return;
     }
     io.photo_deadline = None;
-    if review.active() && io.task.is_none() {
+    if !embedded && review.active() && io.task.is_none() {
         if let Some((draft, plan)) = review.take_request() {
             let parent = io.review_parent.take();
             let base = state.save_path.clone();
@@ -467,6 +493,7 @@ pub(super) fn update(
     if let Some(job) = io.task.as_mut() {
         let Some(result) = block_on(poll_once(job)) else { return };
         io.task = None;
+        let before_open = io.before_open.take();
         state.tools.loading_gallery = false;
         if review.active() {
             if let Err(error) = result {
@@ -559,14 +586,30 @@ pub(super) fn update(
                 state.tools.parent = None;
             }
             Ok(Outcome::Open(data, None)) => {
+                if let Some(previous) = before_open {
+                    let mut current = bank.clone();
+                    current.store_current(&bp.blueprint);
+                    if current != *previous {
+                        state.tools.notice =
+                            Some("Your draft changed while loading. Open the card again to replace it.".into());
+                        return;
+                    }
+                }
                 state.cancel_gesture();
                 history.sync(&bank);
                 history.push(bp.blueprint.clone());
+                let active = bank.active_form;
+                let rig_open = state.tools.rig.open;
+                state.tools.rig = default();
                 bank.load_from_blueprint(*data);
+                if embedded {
+                    bank.active_form = active;
+                }
                 // Reviewed imports are already archived in the Sculptiary.
                 io.saved = Some(bank.pack_for_save().digest());
                 history.sync(&bank);
-                bp.blueprint = bank.female.clone();
+                bp.blueprint = bank.get_form(bank.active_form);
+                state.tools.rig.open = rig_open && bp.blueprint.design.rig.is_some();
                 bp.mark_dirty();
                 *driver = CreatureAnimationDriver::default();
                 state.active_tab = StudioTab::Sculpt;
@@ -637,6 +680,18 @@ pub(super) fn update(
         };
         let mut snapshot = bank.clone();
         snapshot.store_current(&bp.blueprint);
+        if embedded {
+            match action {
+                FileAction::Open => {
+                    state.tools.notice = Some("Opening creature card…".into());
+                    io.before_open = Some(Box::new(snapshot));
+                    io.task = Some(IoTaskPool::get().spawn(open_card(path)));
+                    return;
+                }
+                FileAction::Card if path.is_none() => {}
+                _ => return,
+            }
+        }
         let parent = if matches!(
             action,
             FileAction::Choose(_) | FileAction::Example(_) | FileAction::Open | FileAction::Blend
@@ -656,6 +711,11 @@ pub(super) fn update(
         };
         if export {
             state.tools.notice = Some("Preparing the selected form and its skeleton…".into());
+        } else if action == FileAction::Stash {
+            state.tools.loading_gallery = true;
+            state.tools.notice = Some("Saving all five forms to the Sculptiary…".into());
+        } else if matches!(action, FileAction::Choose(i) if i >= STARTERS.len()) {
+            state.tools.notice = Some("Opening creature card…".into());
         }
         io.task = Some(IoTaskPool::get().spawn(request(
             action,
@@ -666,7 +726,7 @@ pub(super) fn update(
             style,
             samples.as_deref().cloned(),
         )));
-    } else if state.tools.gallery && state.tools.refresh_gallery {
+    } else if !embedded && state.tools.gallery && state.tools.refresh_gallery {
         state.tools.refresh_gallery = false;
         state.tools.loading_gallery = true;
         io.task = Some(IoTaskPool::get().spawn(async move {

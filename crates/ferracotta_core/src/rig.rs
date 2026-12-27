@@ -11,13 +11,13 @@ mod motion;
 mod poses;
 mod support;
 pub(crate) use edit::apply_to_validated;
-pub use edit::{apply, guide, piece_mask, Change, Mask, Primitive};
+pub use edit::{apply, apply_stroke, brush_selection, guide, piece_mask, Change, Mask, Primitive};
 pub(crate) use inherit::inherit;
 pub use inherit::{inheritance, Inheritance};
 pub use motion::Transform;
 pub(crate) use motion::{Clip, Track};
 pub use poses::{PoseClip, PoseKey};
-pub use support::GroundSurface;
+pub use support::{GroundSurface, WalkFit};
 
 type V = [f32; 3];
 type Q = [f32; 4];

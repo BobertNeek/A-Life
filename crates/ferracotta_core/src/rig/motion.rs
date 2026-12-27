@@ -81,7 +81,14 @@ impl Rig {
         self.animations.iter().find(|c| c.walk)
     }
 
-    pub(crate) fn locals(&self, rest: &[V], activity: AnimationActivity, time: f32, flex: f32) -> Vec<Transform> {
+    pub(crate) fn locals(
+        &self,
+        rest: &[V],
+        activity: AnimationActivity,
+        time: f32,
+        flex: f32,
+        fit: WalkFit,
+    ) -> Vec<Transform> {
         let mut result: Vec<_> = self
             .bones
             .iter()
@@ -96,7 +103,7 @@ impl Rig {
             for ((p, v), b) in result.iter_mut().zip(walk.sample(t)).zip(&self.bones) {
                 p.rotation = b.bend(v);
             }
-            self.fit_walk(rest, &mut result);
+            self.fit_walk(rest, &mut result, fit);
         } else if let Some(clip) = self.clips.iter().find(|c| {
             matches!((c.walk, activity), (true, AnimationActivity::Moving) | (false, AnimationActivity::Signaling))
         }) {
@@ -124,8 +131,8 @@ impl Rig {
         result
     }
 
-    /// Evaluate one skin palette. Bevy uses this directly, and the Studio
-    /// overlay uses it to draw handles in the animated position.
+    /// Evaluate a skeleton without a fitted skin. For a captured walk on a
+    /// changed body, use fitted_palette with the skin's cached WalkFit.
     pub fn palette(&self, rest: &[V], activity: AnimationActivity, time: f32, flex: f32) -> Vec<Transform> {
         self.palette_with_eyelids(rest, activity, time, flex, 0.)
     }
@@ -139,11 +146,24 @@ impl Rig {
         flex: f32,
         closure: f32,
     ) -> Vec<Transform> {
+        self.fitted_palette(rest, activity, time, flex, closure, WalkFit::default())
+    }
+    /// Evaluate the body, wrist and eyelids together, matching the thickness
+    /// of the fitted paw pads during an authored walk.
+    pub fn fitted_palette(
+        &self,
+        rest: &[V],
+        activity: AnimationActivity,
+        time: f32,
+        flex: f32,
+        closure: f32,
+        fit: WalkFit,
+    ) -> Vec<Transform> {
         if rest.len() != self.bones.len() || !time.is_finite() || !flex.is_finite() {
             return Vec::new();
         }
         let Ok(order) = self.order() else { return Vec::new() };
-        let mut out = self.locals(rest, activity, time, flex);
+        let mut out = self.locals(rest, activity, time, flex, fit);
         if closure.is_finite() && closure > 0. {
             if let Some(clip) = self.animations.iter().find(|c| c.eyelids) {
                 let angles = clip.eyelid_bends(closure.min(1.));
@@ -162,7 +182,7 @@ impl Rig {
         }
         let clip = self.animations.iter().find(|c| c.name == name)?;
         let order = self.order().ok()?;
-        let mut out = self.locals(rest, AnimationActivity::Idle, 0., 0.);
+        let mut out = self.locals(rest, AnimationActivity::Idle, 0., 0., WalkFit::default());
         for ((p, v), b) in out.iter_mut().zip(clip.sample(time)).zip(&self.bones) {
             p.rotation = b.bend(v);
         }

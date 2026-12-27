@@ -27,7 +27,13 @@ impl Pane<'_> {
             97.,
             [
                 (
-                    if w.coat { w.material.map_or("Base coat", |m| m.label()) } else { "Material" },
+                    match (w.coat, w.material) {
+                        (false, _) => "Material",
+                        (true, None) => "Base coat",
+                        (true, Some(SurfaceTexture::Terracotta)) => "Terracotta",
+                        (true, Some(SurfaceTexture::Metal)) => "Metal",
+                        (true, Some(material)) => material.label(),
+                    },
                     A::Coat,
                     "Toggle material changes",
                     w.coat,

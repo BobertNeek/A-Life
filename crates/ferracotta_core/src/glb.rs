@@ -564,7 +564,14 @@ fn assemble(bp: &CreatureBlueprint, capture: bool) -> Result<(Scene, Vec<Value>)
             }
         }
     }
-    let rig = Motion { spine: &spine, limbs: &limb_bones, jaws: &jaws, authored: &authored, rest: &rest };
+    let fit = bp
+        .design
+        .rig
+        .as_ref()
+        .zip(bp.design.source.as_ref())
+        .map(|(rig, src)| rig.walk_fit(src, sdf.nodes()))
+        .unwrap_or_default();
+    let rig = Motion { spine: &spine, limbs: &limb_bones, jaws: &jaws, authored: &authored, rest: &rest, fit };
     let mut clips = Vec::new();
     for (name, activity, speed, duration) in [
         ("Walk", AnimationActivity::Moving, 1., std::f32::consts::TAU / 7.2),
@@ -690,6 +697,7 @@ struct Motion<'a> {
     jaws: &'a [(usize, V)],
     authored: &'a [usize],
     rest: &'a [V],
+    fit: rig::WalkFit,
 }
 fn inverse([x, y, z, w]: [f32; 4]) -> [f32; 4] {
     [-x, -y, -z, w]
@@ -714,7 +722,7 @@ impl Motion<'_> {
             let pose = solve_creature_pose(bp, activity, time, speed, 0.);
             if let Some(rig) = &bp.design.rig {
                 let flex = if activity == AnimationActivity::Interacting { 1. - (time * 2. - 1.).abs() } else { 0. };
-                for (p, &id) in rig.locals(self.rest, activity, time, flex).iter().zip(self.authored) {
+                for (p, &id) in rig.locals(self.rest, activity, time, flex, self.fit).iter().zip(self.authored) {
                     if id == 0 && activity != AnimationActivity::Interacting {
                         let rotation = quat_from_euler_xyz(pose.root_rotation_xyz);
                         positions[id].push(add(quat_rotate(rotation, p.translation), [0., pose.root_y_offset, 0.]));

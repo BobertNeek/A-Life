@@ -8,6 +8,27 @@ pub(super) struct Geometry {
     posed: Option<(Arc<rig::Rig>, f32)>,
     points: Vec<Vec3>,
     boxes: Vec<(Vec3, Vec3)>,
+    coverage: Option<Coverage>,
+}
+
+// A circular cursor alone cannot show paint reaching across a welded finger web.
+// Count only connected points, using the same falloff as the next dab.
+struct Coverage {
+    vertex: usize,
+    radius: f32,
+    skin: Arc<Vec<rig::Weights>>,
+    points: usize,
+    joints: Vec<usize>,
+}
+
+impl Workspace {
+    pub(in crate::editor) fn brush_area(&self) -> Option<(usize, &[usize])> {
+        if self.mode != Mode::Weights || self.picking || self.softening_piece() {
+            return None;
+        }
+        let area = self.geometry.as_ref()?.coverage.as_ref()?;
+        (self.vertex? == area.vertex && self.brush() == area.radius).then_some((area.points, area.joints.as_slice()))
+    }
 }
 const CHUNK: usize = 64;
 impl Geometry {
@@ -33,7 +54,27 @@ impl Geometry {
                 })
             })
             .collect();
-        Self { source: src.clone(), nodes: nodes.to_vec(), posed, points, boxes }
+        Self { source: src.clone(), nodes: nodes.to_vec(), posed, points, boxes, coverage: None }
+    }
+    fn preview_brush(&mut self, rig: &rig::Rig, vertex: usize, radius: f32) {
+        if self
+            .coverage
+            .as_ref()
+            .is_some_and(|area| area.vertex == vertex && area.radius == radius && Arc::ptr_eq(&area.skin, &rig.skin))
+        {
+            return;
+        }
+        self.coverage = rig::brush_selection(&self.source, vertex, radius).ok().map(|picked| {
+            let mut reach = vec![0.; rig.bones.len()];
+            for &(i, falloff) in &picked {
+                if let Some((id, _)) = rig.skin[i].dominant() {
+                    reach[id as usize] += falloff;
+                }
+            }
+            let mut joints: Vec<_> = (0..reach.len()).filter(|&i| reach[i] > 0.).collect();
+            joints.sort_by(|&a, &b| reach[b].total_cmp(&reach[a]));
+            Coverage { vertex, radius, skin: rig.skin.clone(), points: picked.len(), joints }
+        });
     }
     // Retain original face numbers, including after a degenerate triangle.
     // A renderer may have discarded or rearranged those triangles.
@@ -207,7 +248,7 @@ enum Kind {
     Branch { parent: String, p: Vec3, dx: Vec3, dy: Vec3, end: Vec3, grow: bool },
     Sculpt { vertex: usize, dx: Vec3, dy: Vec3 },
     Bend { bone: String, center: Vec2, angle: f32, initial: [f32; 3] },
-    Brush { last: usize },
+    Brush { last: usize, at: Option<Vec2> },
 }
 const RING: f32 = 66.;
 fn name(bp: &CreatureBlueprint) -> String {
@@ -228,16 +269,16 @@ fn stroke(
     bp: &mut CreatureBlueprintComponent,
     v: usize,
     first: bool,
+    via: &[usize],
 ) -> bool {
     let w = &t.rig;
     let radius = w.brush();
-    if w.mode == Mode::Finish {
+    let edit = if w.mode == Mode::Finish {
         let Some(change) = w.finish(&bp.blueprint, Some(v)) else {
             return false;
         };
-        return commit(t, history, bp, change, first);
-    }
-    let edit = if w.mode == Mode::Weights {
+        change
+    } else if w.mode == Mode::Weights {
         let Some(b) = bp.blueprint.design.rig.as_ref().and_then(|r| r.bones.get(w.selected)) else {
             return false;
         };
@@ -245,7 +286,7 @@ fn stroke(
     } else {
         Change::Smooth { vertex: v, strength: w.strength, radius }
     };
-    commit(t, history, bp, edit, first)
+    commit_path(t, history, bp, edit, first, via)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -306,6 +347,12 @@ pub(in crate::editor) fn input(
         } else if let Some((face, v)) = frame.surface(src, rig, w, cursor) {
             w.face = Some(face);
             w.vertex = Some(v);
+            if w.mode == Mode::Weights && !w.softening_piece() {
+                let radius = w.brush();
+                if let Some(geo) = w.geometry.as_mut() {
+                    geo.preview_brush(rig, v, radius);
+                }
+            }
         }
     }
     if left.press && !t.over_ui {
@@ -382,7 +429,7 @@ pub(in crate::editor) fn input(
                 w.last = Some(vertex);
                 w.last_face = Some(face);
                 if w.softening_piece() {
-                    stroke(t, history, bp, vertex, true);
+                    stroke(t, history, bp, vertex, true, &[]);
                     return;
                 }
                 if w.mode == Mode::Mesh && w.gesture == Gesture::Reshape {
@@ -393,14 +440,15 @@ pub(in crate::editor) fn input(
                         w.shell = Some(vertex);
                     }
                     if w.flood && w.scope != Scope::Brush {
-                        stroke(t, history, bp, vertex, true);
+                        stroke(t, history, bp, vertex, true, &[]);
                         return;
                     }
                 }
                 if matches!(w.mode, Mode::Weights | Mode::Finish) || w.gesture == Gesture::Smooth {
                     let initial = bp.blueprint.clone();
-                    let moved = stroke(t, history, bp, vertex, true);
-                    t.rig.drag = Some(Drag { initial, start, moved, kind: Kind::Brush { last: vertex } });
+                    let moved = stroke(t, history, bp, vertex, true, &[]);
+                    t.rig.drag =
+                        Some(Drag { initial, start, moved, kind: Kind::Brush { last: vertex, at: Some(start) } });
                     return;
                 }
                 let p = Vec3::from_array(src.vertices[vertex]);
@@ -477,11 +525,39 @@ pub(in crate::editor) fn input(
                     (degrees[w.axis] + diff.sin().atan2(diff.cos()).to_degrees()).round().clamp(-180., 180.);
                 edit = Some(w.turn(bone.clone(), degrees));
             }
-            Kind::Brush { last } => {
+            Kind::Brush { last, at } => {
+                let from = std::mem::replace(at, w.vertex.map(|_| cursor));
                 if let Some(v) = w.vertex.filter(|&v| v != *last) {
+                    // Sample the visible clay between pointer updates, never a
+                    // straight line in 3D through the back of a curled finger.
+                    // One-point edits and smoothing keep their exact targets.
+                    let paint = w.mode == Mode::Finish || w.mode == Mode::Weights && w.gesture != Gesture::Smooth;
+                    let mut via = Vec::new();
+                    if let Some(from) = from.filter(|_| paint && w.brush() > 0.) {
+                        let p = Vec3::from_array(src.vertices[v]);
+                        if let Some((dx, dy)) = frame.drag(src, p, cursor) {
+                            let delta = cursor - from;
+                            let span = (dx * delta.x + dy * delta.y).length();
+                            let count = (span / (0.5 * w.brush())).ceil().clamp(1., 32.) as usize;
+                            for i in 1..count {
+                                let sample = from.lerp(cursor, i as f32 / count as f32);
+                                let Some((_, id)) = frame.surface(src, rig, w, sample) else {
+                                    via.clear();
+                                    break;
+                                };
+                                if id != via.last().copied().unwrap_or(*last) {
+                                    via.push(id);
+                                }
+                            }
+                            if via.last() == Some(&v) {
+                                via.pop();
+                            }
+                        }
+                    }
                     *last = v;
                     w.last = Some(v);
-                    drag.moved |= stroke(t, history, bp, v, !drag.moved);
+                    w.last_face = w.face;
+                    drag.moved |= stroke(t, history, bp, v, !drag.moved, &via);
                 }
             }
         }
@@ -701,7 +777,7 @@ pub(in crate::editor) fn draw(
                         g.linestrip(
                             (0..=60)
                                 .filter_map(|i| at(p + Vec2::from_angle(i as f32 * std::f32::consts::TAU / 60.) * r)),
-                            mint,
+                            if w.brush_area().is_some_and(|(_, joints)| joints.len() > 1) { amber } else { mint },
                         );
                     }
                 }

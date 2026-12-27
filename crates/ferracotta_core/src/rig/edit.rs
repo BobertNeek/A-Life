@@ -6,7 +6,7 @@ use std::sync::Arc;
 mod bridge;
 mod fuse;
 mod mesh;
-pub use mesh::piece_mask;
+pub use mesh::{piece_mask, selection as brush_selection};
 mod reduce;
 mod spatial;
 fn unit_scale() -> V {
@@ -222,9 +222,18 @@ pub fn guide() -> Value {
 
 /// Apply one undoable edit. Invalid inputs never partly change a working copy.
 pub fn apply(form: &mut CreatureBlueprint, change: &Change) -> Result<(), String> {
+    apply_stroke(form, change, &[])
+}
+
+/// Paint intermediate surface hits followed by the brush's final vertex.
+/// This is a batch of ordinary dabs with one copy, validation and undo boundary.
+pub fn apply_stroke(form: &mut CreatureBlueprint, change: &Change, via: &[usize]) -> Result<(), String> {
+    if !via.is_empty() && !matches!(change, Change::Weight { .. } | Change::Finish { vertex: Some(_), .. }) {
+        return Err("A brush path needs a weight or finish brush".into());
+    }
     form.validate().map_err(|e| e.to_string())?;
     let mut work = form.clone();
-    apply_to_validated(&mut work, change)?;
+    apply_path(&mut work, change, via)?;
     *form = work;
     Ok(())
 }
@@ -234,7 +243,11 @@ pub fn apply(form: &mut CreatureBlueprint, change: &Change) -> Result<(), String
 /// Those two edits check their name and range in place and leave geometry,
 /// skin, hierarchy, clips and the other forms unchanged.
 pub(crate) fn apply_to_validated(work: &mut CreatureBlueprint, change: &Change) -> Result<(), String> {
-    apply_inner(work, change)?;
+    apply_path(work, change, &[])
+}
+
+fn apply_path(work: &mut CreatureBlueprint, change: &Change, via: &[usize]) -> Result<(), String> {
+    apply_inner(work, change, via)?;
     if matches!(change, Change::Flex { .. } | Change::Orient { .. }) {
         return Ok(());
     }
@@ -247,7 +260,7 @@ pub(crate) fn apply_to_validated(work: &mut CreatureBlueprint, change: &Change) 
     Ok(())
 }
 
-fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String> {
+fn apply_inner(bp: &mut CreatureBlueprint, change: &Change, via: &[usize]) -> Result<(), String> {
     use Change::*;
     match *change {
         Bind { body_only } => return bind(bp, body_only),
@@ -291,6 +304,7 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String
                 *surface,
                 *rgb,
                 *strength,
+                via,
             )
         }
         Key { name, time } | DeleteKey { name, time } => {
@@ -464,10 +478,10 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change) -> Result<(), String
                 return Err("Add a child joint before reducing the root influence".into());
             }
             let skin = Arc::make_mut(&mut r.skin);
-            for (v, t) in mesh::selection(src, *vertex, *radius)? {
+            mesh::paint(&src.vertices, &src.triangles, *vertex, *radius, via, |v, t| {
                 let w = &mut skin[v];
                 w.paint(i, fallback, lerp(w.influence(i), *value, t));
-            }
+            })?;
             return Ok(());
         }
         Sculpt { vertex, delta, radius } => {

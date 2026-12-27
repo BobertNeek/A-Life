@@ -22,7 +22,13 @@ pub struct GroundSurface {
     order: Vec<u32>,
     blocks: Vec<Block>,
     paws: Option<[Vec<usize>; 2]>,
+    walk_fit: WalkFit,
 }
+
+/// Resting sole heights before and after the spine deforms a four-legged skin.
+/// A hand, imported clip or model without four distinct paws uses the default.
+#[derive(Clone, Copy, Default)]
+pub struct WalkFit(pub(super) Option<[[f32; 2]; 4]>);
 
 struct Height {
     axis: V,
@@ -103,7 +109,13 @@ impl GroundSurface {
             }
         }
         blocks.sort_by(|a, b| a.lo[1].total_cmp(&b.lo[1]));
-        Self { fitted, skin: rig.skin.clone(), joints: rig.bones.len(), order, blocks, paws: rig.paw_vertices(&used) }
+        let paws = rig.paw_vertices(&used);
+        let walk_fit = rig.soles(source, nodes, paws.as_ref(), |i| fitted[i][1]);
+        Self { fitted, skin: rig.skin.clone(), joints: rig.bones.len(), order, blocks, paws, walk_fit }
+    }
+
+    pub fn walk_fit(&self) -> WalkFit {
+        self.walk_fit
     }
 
     /// Lowest point of this posed skin projected along a unit up vector in
@@ -135,6 +147,35 @@ impl GroundSurface {
 }
 
 impl Rig {
+    /// Prepare once per fitted skin. A GroundSurface already caches this.
+    pub fn walk_fit(&self, source: &SourceMesh, nodes: &[SpineNode]) -> WalkFit {
+        if !self.procedural || self.feet.len() != 4 || self.walk_cycle().is_none() || nodes == source.rest {
+            return WalkFit::default();
+        }
+        let paws = self.paw_vertices(&source.surface_vertices());
+        self.soles(source, nodes, paws.as_ref(), |i| source.fitted_position(source.vertices[i], nodes)[1])
+    }
+
+    fn soles(
+        &self,
+        source: &SourceMesh,
+        nodes: &[SpineNode],
+        paws: Option<&[Vec<usize>; 2]>,
+        fitted_y: impl Fn(usize) -> f32,
+    ) -> WalkFit {
+        let Some(paws) = paws.filter(|_| nodes != source.rest && self.walk_cycle().is_some()) else {
+            return WalkFit::default();
+        };
+        let mut soles = [[f32::INFINITY; 2]; 4];
+        for &i in paws.iter().flatten() {
+            let Some((j, _)) = self.skin[i].dominant() else { continue };
+            let Some(k) = self.feet.iter().position(|&foot| foot == j) else { continue };
+            soles[k][0] = soles[k][0].min(source.vertices[i][1]);
+            soles[k][1] = soles[k][1].min(fitted_y(i));
+        }
+        WalkFit(soles.iter().flatten().all(|v| v.is_finite()).then_some(soles))
+    }
+
     // Use only captured legs, never an arbitrary low point such as a tail,
     // a hand, or a creator's custom joint with a similar name.
     fn paw_vertices(&self, used: &[bool]) -> Option<[Vec<usize>; 2]> {
@@ -200,7 +241,8 @@ impl Rig {
         } else if let Some((_, p)) = prepared {
             p
         } else {
-            sampled = self.palette(&self.rest(source, nodes), activity, time, 0.);
+            let fit = self.soles(source, nodes, Some(paws), |i| source.fitted_position(source.vertices[i], nodes)[1]);
+            sampled = self.fitted_palette(&self.rest(source, nodes), activity, time, 0., 0., fit);
             &sampled
         };
         let mut turn = *rotation;
@@ -269,7 +311,8 @@ impl Rig {
         );
         let rows = if moving {
             let grip = if activity == AnimationActivity::Interacting { 0.8 } else { 0. };
-            heights(up, &self.palette(&self.rest(source, nodes), activity, time, grip))
+            let fit = self.walk_fit(source, nodes);
+            heights(up, &self.fitted_palette(&self.rest(source, nodes), activity, time, grip, 0., fit))
         } else {
             vec![]
         };

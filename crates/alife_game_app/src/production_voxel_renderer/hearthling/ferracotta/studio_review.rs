@@ -119,9 +119,15 @@ fn render_studio_family_stride_and_clip() {
             RenderTier::Near,
         ));
     }
+    // Keep the floor, the raised tail and the larger pregnant form in shot.
+    // Only framing changes. Scale, light and the angle stay the same.
+    let points = &family.adult.design.source.as_ref().unwrap().vertices;
+    let low = points.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let high = points.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    let aim = Vec3::Y * ((high - low) * family.scale * 0.63).clamp(0.48, 0.91);
     world.spawn((
         Camera3d::default(),
-        Transform::from_xyz(0., 1.8, 5.6).looking_at(Vec3::Y * 0.57, Vec3::Y),
+        Transform::from_translation(aim + Vec3::new(0., 1.23, 5.6)).looking_at(aim, Vec3::Y),
         Projection::Orthographic(OrthographicProjection {
             scaling_mode: bevy::camera::ScalingMode::FixedVertical { viewport_height: 2.32 },
             ..OrthographicProjection::default_3d()

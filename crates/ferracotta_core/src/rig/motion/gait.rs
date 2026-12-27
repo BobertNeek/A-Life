@@ -9,7 +9,7 @@ fn relative([x, y, z, w]: Q, rotation: Q) -> Q {
 }
 
 impl Rig {
-    pub(super) fn fit_walk(&self, rest: &[V], pose: &mut [Transform]) {
+    pub(super) fn fit_walk(&self, rest: &[V], pose: &mut [Transform], fit: WalkFit) {
         if !self.procedural
             || self.feet.len() != 4
             || rest.iter().zip(&self.bones).all(|(&v, b)| distance(v, b.position) < 1e-5)
@@ -40,12 +40,16 @@ impl Rig {
         if legs.iter().any(|(body, ..)| used.contains(body)) {
             return;
         }
-        // Use one stride length for the whole animal. Let the longer legs
-        // fold to meet the shorter ones instead of dragging the toes.
-        let plane = legs
-            .iter()
-            .map(|&(_, _, _, tip)| rest[tip][1] - self.bones[tip].position[1] * stride)
-            .fold(f32::NEG_INFINITY, f32::max);
+        // The sole under an ankle can grow faster than the leg. Give all
+        // four pads the same stride and lift the body just enough for the
+        // shortest leg. Tilting the whole animal at each change of support
+        // would otherwise turn a longer stride into an earlier touchdown.
+        let offsets: [f32; 4] = std::array::from_fn(|i| {
+            let tip = legs[i].3;
+            let [original, fitted] = fit.0.map_or([self.bones[tip].position[1], rest[tip][1]], |soles| soles[i]);
+            fitted - original * stride
+        });
+        let plane = offsets.into_iter().fold(f32::NEG_INFINITY, f32::max);
         let Ok(order) = self.order() else { return };
         let original: Vec<_> = self.bones.iter().map(|b| b.position).collect();
         let mut keyed = pose.to_vec();
@@ -54,12 +58,12 @@ impl Rig {
         }
         let keyed = Self::globalize(&original, &self.bones, &order, keyed);
         let fitted = Self::globalize(rest, &self.bones, &order, pose.to_vec());
-        for (body, hip, knee, tip) in legs {
+        for ((body, hip, knee, tip), offset) in legs.into_iter().zip(offsets) {
             let at = |i: usize| fitted[i].point(rest[i]);
             let (a, b, c) = (at(hip), at(knee), at(tip));
             let authored = keyed[tip].point(original[tip]);
             let mut target = add(rest[tip], scale(sub(authored, original[tip]), stride));
-            target[1] = plane + stride * authored[1];
+            target[1] += plane - offset;
             let [_, mid, end] = solve_two_bone_ik(a, target, distance(a, b), distance(b, c), sub(b, a));
             let upper = quat_mul(quat_from_rotation_arc(sub(b, a), sub(mid, a)), fitted[hip].rotation);
             let lower = quat_mul(quat_from_rotation_arc(sub(c, b), sub(end, mid)), fitted[knee].rotation);

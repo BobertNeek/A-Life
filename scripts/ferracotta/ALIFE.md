@@ -20,7 +20,9 @@ Hover over icons to see the controls. The [Studio guide](README.md) covers editi
 
 ## Pass a Studio edit to offspring
 
-Edit a clay ball in the kiln and keep its family when you awaken it. The saved creature carries the edited appearance independently of its simulation genome. See [the mouse controls](README.md#grow-and-bend-a-finger) for painting, weights and posing.
+Open the **Studio** building to edit a clay ball. To bring in a standalone design, drop its original Ferracotta PNG onto the editor or use the folder at the top left. The editor keeps the current age selected. Use the adult icon to see a change made only to the adult. **Undo** restores the previous family. The upward arrow saves all five forms to a new card.
+
+The check mark applies the draft to the selected ball. With no ball selected, the Studio keeps a draft. **Create ball** makes a separate ball and keeps the original. The cross discards the draft. Load the ball into the **kiln** to fire it. The creature carries its edited appearance independently of its simulation genome. See [the mouse controls](README.md#grow-and-bend-a-finger) for painting, weights and posing.
 
 When two parents have the same mesh connections and matching joint names, parents and rest axes, their offspring can blend the shape, paint, bends and skin weights. Adding a finger or simplifying only one parent can break that match. The child then keeps one parent's mesh and skeleton together across all ages. Where joints still line up, their bends can blend. Paint can mix at unambiguous points that still line up on the same joint. Materials and clips stay with the chosen body. In Clips, **Use to walk** ties a loop to movement. **Use to blink** ties a separate open-to-closed pose to blinks and sleep. Qualia decides when to play other motions.
 

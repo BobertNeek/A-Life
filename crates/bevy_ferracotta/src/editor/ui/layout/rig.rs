@@ -366,6 +366,32 @@ impl Pane<'_> {
             .as_ref()
             .and_then(|r| r.skin.get(w.vertex.or(w.last)?))
             .map(|v| v.influence(w.selected as u16));
+        let hint = if let Some(((points, joints), rig)) = w.brush_area().zip(self.bp.design.rig.as_ref()) {
+            let count = if points == 1 { "1 point".to_owned() } else { format!("{points} points") };
+            let name = |i: usize| joint_label(&rig.bones[i].name, 17);
+            match joints {
+                [] => count,
+                [i] => format!("{count} · 1 joint\n{}", name(*i)),
+                [i, j, rest @ ..] => {
+                    let (a, b) = (name(*i), name(*j));
+                    let names = if rest.is_empty() {
+                        format!("{a}\n{b}")
+                    } else if a.chars().count() + b.chars().count() <= 18 {
+                        let extra = if rest.len() == 1 { name(rest[0]) } else { format!("+ {} more", rest.len()) };
+                        format!("{a}, {b}\n{extra}")
+                    } else {
+                        format!("{a}\n{}  +{}", shorten(&b, 13), rest.len())
+                    };
+                    format!("{count} · {} joints\n{names}", joints.len())
+                }
+            }
+        } else if soften && w.whole_piece {
+            "Click a piece to blend its weights. Separate pieces stay as they are.".into()
+        } else if soften {
+            "Brush over a stiff bend. More passes spread the bend across more clay.".into()
+        } else {
+            "Warm areas follow more. An amber ring spans several joints.".into()
+        };
         caption(
             self.l,
             self.x,
@@ -376,13 +402,7 @@ impl Pane<'_> {
                 || "Hover over clay".to_string(),
                 |v| format!("{}   {:.1}%", if w.vertex.is_some() { "Under brush" } else { "Selected" }, 100. * v),
             ),
-            if soften && w.whole_piece {
-                "Click a piece to blend its weights. Separate pieces stay as they are."
-            } else if soften {
-                "Brush over a stiff bend. More passes spread the bend across more clay."
-            } else {
-                "Warm areas follow more. Brush at 0% to release. Pick joint to inspect."
-            },
+            hint,
         );
     }
     fn mesh(&mut self) {
@@ -536,6 +556,20 @@ impl Pane<'_> {
         }
     }
 }
+pub(super) fn apply_to_ages(l: &mut Rail, x: f32) {
+    l.add(
+        x,
+        l.h - 79.,
+        220.,
+        51.,
+        Shape::Tile,
+        choice("dna", "Apply to all ages"),
+        tool(Cmd::PromptAutoGen),
+        "Regenerate all other life stages from the current one",
+        false,
+    );
+}
+
 pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
     let w = &state.tools.rig;
     let left = 16.;
@@ -553,17 +587,7 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
             );
         }
         if state.tools.shelf.game.as_ref().is_none_or(|m| m.rules.forms) {
-            l.add(
-                x,
-                l.h - 79.,
-                220.,
-                51.,
-                Shape::Tile,
-                choice("dna", "Apply to all ages"),
-                tool(Cmd::PromptAutoGen),
-                "Regenerate all other life stages from the current one",
-                false,
-            );
+            apply_to_ages(l, x);
         }
         l.panel(right, y, 264., 528.);
         for (i, (icon, title, m, tip)) in [

@@ -1,43 +1,70 @@
 use super::*;
 use std::f32::consts::{PI, TAU};
 
-/// Falloff is measured in rest space. Flood only connected triangles within
+/// Vertex indices and falloff for one brush dab, measured in rest space.
+/// Flood only connected triangles within
 /// the brush so nearby fingertips on a different surface stay untouched.
-pub(super) fn selection(s: &SourceMesh, vertex: usize, radius: f32) -> Result<Vec<(usize, f32)>, String> {
-    let &origin = s
-        .vertices
-        .get(vertex)
-        .ok_or_else(|| format!("Unknown vertex {vertex}. Expected a zero-based index below {}", s.vertices.len()))?;
+pub fn selection(s: &SourceMesh, vertex: usize, radius: f32) -> Result<Vec<(usize, f32)>, String> {
+    let mut picked = vec![];
+    paint(&s.vertices, &s.triangles, vertex, radius, &[], |j, t| picked.push((j, t)))?;
+    Ok(picked)
+}
+
+pub(super) fn paint(
+    points: &[V],
+    faces: &[[u32; 3]],
+    vertex: usize,
+    radius: f32,
+    via: &[usize],
+    mut hit: impl FnMut(usize, f32),
+) -> Result<(), String> {
+    let centers = via.iter().copied().chain(std::iter::once(vertex));
+    if let Some(i) = centers.clone().find(|&i| i >= points.len()) {
+        return Err(format!("Unknown vertex {i}. Expected a zero-based index below {}", points.len()));
+    }
     if !(0.0..=2.).contains(&radius) {
         return Err("Use a brush radius from 0 to 2 m".into());
     }
     if radius == 0. {
-        return Ok(vec![(vertex, 1.)]);
+        for i in centers {
+            hit(i, 1.);
+        }
+        return Ok(());
     }
-    let mut links = vec![Vec::new(); s.vertices.len()];
-    for &[a, b, c] in &s.triangles {
-        for (j, k) in [(a, b), (b, c), (c, a)] {
-            let (j, k) = (j as usize, k as usize);
-            if len_sq(sub(s.vertices[j], origin)) < radius * radius
-                && len_sq(sub(s.vertices[k], origin)) < radius * radius
-            {
-                links[j].push(k);
-                links[k].push(j);
+    // Build a flat list of incident corners once for the whole pointer event.
+    // Visit neighbours only inside each dab, even if two fingers almost touch.
+    let mut first = vec![usize::MAX; points.len()];
+    let mut next = Vec::with_capacity(faces.len() * 3);
+    for (corner, &v) in faces.iter().flatten().enumerate() {
+        let slot = first.get_mut(v as usize).ok_or_else(|| format!("Unknown triangle vertex {v}"))?;
+        next.push(std::mem::replace(slot, corner));
+    }
+    let mut seen = vec![0; points.len()];
+    let mut todo = Vec::new();
+    for (sample, seed) in centers.enumerate() {
+        let origin = points[seed];
+        todo.push(seed);
+        while let Some(j) = todo.pop() {
+            if seen[j] == sample + 1 {
+                continue;
+            }
+            seen[j] = sample + 1;
+            let d = len_sq(sub(points[j], origin));
+            if d >= radius * radius && j != seed {
+                continue;
+            }
+            let t = (1. - d.sqrt() / radius).clamp(0., 1.);
+            hit(j, t * t * (3. - 2. * t));
+            let mut corner = first[j];
+            while corner != usize::MAX {
+                let tri = faces[corner / 3];
+                todo.push(tri[(corner + 1) % 3] as usize);
+                todo.push(tri[(corner + 2) % 3] as usize);
+                corner = next[corner];
             }
         }
     }
-    let mut todo = vec![vertex];
-    let mut seen = vec![false; links.len()];
-    let mut picked = vec![];
-    while let Some(j) = todo.pop() {
-        if std::mem::replace(&mut seen[j], true) {
-            continue;
-        }
-        let t = (1. - distance(origin, s.vertices[j]) / radius).clamp(0., 1.);
-        picked.push((j, t * t * (3. - 2. * t)));
-        todo.extend_from_slice(&links[j]);
-    }
-    Ok(picked)
+    Ok(())
 }
 
 pub(super) fn auto_weight(src: &SourceMesh, r: &mut Rig, parent: u16, id: u16, radius: f32) {
@@ -403,6 +430,7 @@ pub(super) fn finish(
     surface: Option<SurfaceTexture>,
     rgb: Option<[u8; 3]>,
     strength: f32,
+    via: &[usize],
 ) -> Result<(), String> {
     if !(0.0..=1.).contains(&strength) {
         return Err("Use a strength between 0 and 1".into());
@@ -420,21 +448,14 @@ pub(super) fn finish(
         Mask::Shell(seed) => keep = shell(s, *seed)?,
         _ => {}
     }
-    let picked = if let Some(v) = vertex {
-        selection(s, v, radius.unwrap_or(0.))?
-    } else if radius.is_some() {
-        return Err("A radius needs a brush vertex".into());
-    } else {
-        (0..count).map(|i| (i, 1.)).collect()
-    };
     let materials = Arc::make_mut(&mut r.surfaces);
     if surface.is_some() {
         materials.resize(count, None);
     }
     let mut hit = false;
-    for (i, t) in picked {
+    let mut dab = |i: usize, t: f32| {
         if !keep[i] || t <= 0. {
-            continue;
+            return;
         }
         hit = true;
         if !materials.is_empty() && (surface.is_some() || rgb.is_none()) {
@@ -442,6 +463,15 @@ pub(super) fn finish(
         }
         if let Some(c) = rgb {
             s.colors[i] = std::array::from_fn(|k| lerp(s.colors[i][k] as f32, c[k] as f32, t * strength).round() as u8);
+        }
+    };
+    if let Some(v) = vertex {
+        paint(&s.vertices, &s.triangles, v, radius.unwrap_or(0.), via, dab)?;
+    } else if radius.is_some() {
+        return Err("A radius needs a brush vertex".into());
+    } else {
+        for i in 0..count {
+            dab(i, 1.);
         }
     }
     if !hit {

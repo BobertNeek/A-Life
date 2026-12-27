@@ -319,18 +319,19 @@ mod tests {
 
     #[test]
     fn tilted_hands_clear_a_slope_with_each_pad_and_the_cuff() {
-        check_slope(bind());
+        check_slope(bind(), |_, _, _, _, _| {});
     }
 
-    fn check_slope(mut hand: HandPlayer) {
+    fn check_slope(mut hand: HandPlayer, mut sample: impl FnMut(&HandPlayer, usize, f32, f32, [f32; 4])) {
         let ground = Vec3::new(3.2, 7., -2.7);
+        let grade = Vec3::new(0.65, 0., -0.25);
         for state in [0, 1, 4] {
             hand.drive(state, 0., 1., 1.31, &Wrist::default());
             for pitch in [0., 21., 47., 76., 90.] {
                 for yaw in [0., 1.3, 2.9, 4.6] {
                     let camera = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-f32::to_radians(pitch));
                     let mut pose = pose_transform(camera, ground, 30., state);
-                    let slope = |p: Vec3| ground.y + (p - ground).dot(Vec3::new(0.65, 0., -0.25));
+                    let slope = |p: Vec3| ground.y + (p - ground).dot(grade);
                     clear_ground(&mut pose, state, ground, Some(&hand), |p| Some(slope(p)));
                     let contact = pose.transform_point(POSE_CONTACTS[state]);
                     assert!(ground.xz().distance(contact.xz()) < 1e-4);
@@ -340,6 +341,11 @@ mod tests {
                         let point = pose.transform_point(p);
                         assert!(point.y > slope(point) + 0.06, "pitch {pitch} yaw {yaw} state {state}");
                     }
+                    // The dot product with a skinned point in hand space gives
+                    // its vertical clearance above this plane in world metres.
+                    let normal = Vec3::Y - grade;
+                    let plane = pose.to_matrix().transpose() * normal.extend(-normal.dot(ground));
+                    sample(&hand, state, pitch, yaw, plane.to_array());
                 }
             }
         }
@@ -375,6 +381,19 @@ mod tests {
         assert!(widths[1] > widths[0] + 0.24, "{widths:?}");
     }
 
+    fn solved_joints(player: &HandPlayer) -> serde_json::Map<String, serde_json::Value> {
+        let mut joints = serde_json::Map::new();
+        for (digit, name) in player.digits.iter().zip(DIGITS) {
+            let mut rotation = Quat::IDENTITY;
+            for (i, local) in digit.local.iter().enumerate() {
+                rotation *= *local;
+                let world = Mat4::from_rotation_translation(rotation, digit.joints[i]);
+                joints.insert(format!("{name}_{i}"), serde_json::json!(world.to_cols_array()));
+            }
+        }
+        joints
+    }
+
     #[test]
     #[ignore = "Use QUALIA_HAND_REVIEW_ROOT to check a separate hand against the production solver."]
     fn ferracotta_candidate_matches_the_authored_hand_contract() {
@@ -385,11 +404,23 @@ mod tests {
             || HandPlayer::bind(&glb, |_| Some(Entity::PLACEHOLDER)).expect("five named fingers and five poses");
         check_poses(candidate());
         check_pinch(candidate());
-        check_slope(candidate());
+        let capture = std::env::var_os("QUALIA_HAND_CONTACTS");
+        let mut slopes = [Vec::new(), Vec::new()];
+        for (hand, cases) in [bind(), candidate()].into_iter().zip(&mut slopes) {
+            check_slope(hand, |player, state, pitch, yaw, plane| {
+                if capture.is_some() {
+                    cases.push(serde_json::json!({
+                        "action": POSES[state], "pitch_degrees": pitch, "yaw_radians": yaw,
+                        "plane": plane, "joints": solved_joints(player)
+                    }));
+                }
+            });
+        }
         check_reach(candidate());
         // Catch a different joint frame even when two errors cancel out
         // at the tip. The two rigs must follow the same motion between keys.
         let (mut a, mut b) = (bind(), candidate());
+        let mut motion = [Vec::new(), Vec::new()];
         let mut largest = 0_f32;
         for (action, radius) in [(0, 0.), (1, 0.), (2, 0.), (3, 0.05), (3, 0.15), (3, 0.30), (4, 0.)] {
             for frame in 0..36 {
@@ -397,6 +428,13 @@ mod tests {
                 let wrist = Wrist::default();
                 a.drive(action, radius, 1. / 60., time, &wrist);
                 b.drive(action, radius, 1. / 60., time, &wrist);
+                if capture.is_some() {
+                    for (player, frames) in [&a, &b].into_iter().zip(&mut motion) {
+                        frames.push(serde_json::json!({
+                            "action": POSES[action], "frame": frame, "radius": radius, "joints": solved_joints(player)
+                        }));
+                    }
+                }
                 for (left, right) in a.digits.iter().zip(&b.digits) {
                     for (p, q) in left.joints.iter().zip(&right.joints) {
                         largest = largest.max(p.distance(*q));
@@ -408,8 +446,8 @@ mod tests {
         assert!(largest < 0.0001, "fingers deviate by {largest} m");
         // Capture the actual solved joint transforms for checking the skin against
         // sphere surfaces. The zero-width grasp and the wide carry share a rig.
-        if let Some(path) = std::env::var_os("QUALIA_HAND_CONTACTS") {
-            let samples = [("live", bind()), ("candidate", candidate())].map(|(label, mut player)| {
+        if let Some(path) = capture {
+            let samples = [("live", bind(), 0), ("candidate", candidate(), 1)].map(|(label, mut player, id)| {
                 let poses: Vec<_> = (0..=30)
                     .map(|i| i as f32 * 0.01)
                     // Check intermediate sizes as well as the regular contact samples.
@@ -418,20 +456,11 @@ mod tests {
                     .map(|radius| {
                         let action = if radius == 0. { 2 } else { 3 };
                         let pivot = player.drive(action, radius, 1., 0., &Wrist::default());
-                        let mut joints = serde_json::Map::new();
-                        for (digit, name) in player.digits.iter().zip(DIGITS) {
-                            let mut rotation = Quat::IDENTITY;
-                            for (i, local) in digit.local.iter().enumerate() {
-                                rotation *= *local;
-                                let world = Mat4::from_rotation_translation(rotation, digit.joints[i]);
-                                joints.insert(format!("{name}_{i}"), serde_json::json!(world.to_cols_array()));
-                            }
-                        }
                         let center = pivot - player.ball_lift(radius);
-                        serde_json::json!({"radius":radius, "center":center.to_array(), "joints":joints})
+                        serde_json::json!({"radius":radius, "center":center.to_array(), "joints":solved_joints(&player)})
                     })
                     .collect();
-                serde_json::json!({"hand":label, "poses":poses})
+                serde_json::json!({"hand":label, "poses":poses, "slopes":slopes[id], "motion":motion[id]})
             });
             let file = std::fs::File::create_new(path).expect("unused contact capture path");
             serde_json::to_writer(file, &samples).unwrap();
