@@ -4,7 +4,7 @@
 
 After a caretaker praises bites of one color, does the same R86 creature independently choose the more nourishing food? The useful outcome is an executed bite of the safe object. A changed weight, a spoken word, a selected command that failed, or a save that loads successfully cannot establish this behavior on its own.
 
-Look for more safe bites than in matched silent, cue-only and unpaired controls, and a shift toward the opposite color when the caretaker teaches the opposite rule. Inspect both color assignments, both presentation sides and both food varieties. Count unrelated meals and failures to bite. The first live choice and its identical restart repeat constitute a single observation. Additional layouts from the same save are repeated measurements on one learner.
+Look for more safe bites than in matched silent, cue-only and unpaired controls, and a shift toward the opposite color when the caretaker teaches the opposite rule. Inspect both safety assignments, both presentation sides and both food varieties. Count unrelated meals and failures to bite.
 
 ## Experiment
 
@@ -14,13 +14,41 @@ The [driver](../../scripts/run_r86_care_lesson.py) runs an ignored [physical GPU
 2. Move food, balls, tokens and activity toys within 12 metres of the nursery to a perimeter 16 to 20 metres away, once before teaching. Keep the terrain and landmarks intact. Leave the creature free to move. Offer one Sunberry tasting portion (0.002 nutrition, zero damage) at 0.48 metres every three ticks for 16 presentations. The caregiver alternates presentation sides and reverses the color order every four presentations. Except in the silent arm, the player says *eat food* through spatial hearing. Feedback is available only after the creature actually bites that trial's item and there is time for the next world tick. Keep missed exposures in the record.
 3. Use the ordinary player interaction queue and verify the applied receipt. The lesson praises the subsequently safe color. The reversed arm praises the other color. Unpaired care alternates two praise opportunities with two omissions regardless of color, crossing both feedback conditions with both colors and sides every eight presentations. Cue-only omits feedback. Silent omits both speech and feedback. The optional `--scold` variant gives a correction in place of each omission in the three feedback arms.
 4. Allow 24 independent ticks, then request one recovery sleep through the runtime. Record replay before the request and when the GPU admits the batch. Check its digest against the pending request and follow submission, commitment and waking. A structural insertion can change local synapse numbers. Verify the same events, samples and connection identities against the two live plans. Verify nonzero lifetime weights, a cleared replay journal and a sleep-work receipt. Publish a validated GPU save before any test food appears.
-5. In the live process, present both colors without speech or care. The pair occupies symmetric bearings and has a new shade, angle and distance. Half the eight layouts use SunFigs with different shape and chemistry. Reverse side and creation order across layouts. Assign the safe food 0.70 nutrition and no damage, the bitter food 0.15 nutrition and 0.08 damage. Check that these changes leave pre-action perception identical in disposable world copies.
+5. In the live process, present both colors without player prompts or care. The pair occupies symmetric bearings and has a new shade, angle and distance. Half the eight layouts use SunFigs with different shape and chemistry. Reverse side and creation order across layouts. Assign the safe food 0.70 nutrition and no damage, the bitter food 0.15 nutrition and 0.08 damage. Check that these changes leave pre-action perception identical in disposable world copies.
 6. Stop at the first physical consumption within eight ticks. Bind the executed channel and its target to the sealed food transaction, including nutrition and damage. Keep every scheduled trial in the denominator.
 7. Exit the first process. Restore the save into a fresh physical GPU runtime in the second process. Verify the world, learner, checkpoint, active banks and sleep state. Repeat the first probe exactly and compare its complete recorded trajectory. Restore the same pre-probe save for each further layout so no earlier test bite can train a later answer. Check the source manifest hash again.
 
 The harness authors food appearance and contents in the world. It never selects a creature action, feeds the answer to the brain, edits a weight or substitutes a speech response. The words are identical for both colors. This is a contingency-learning test, and cannot demonstrate comprehension of a color name.
 
-Use `--quiet-care` in a separate cohort to test ordinary feedback without repeated prompts. It silences only the three feedback arms. The silent arm then supplies the matching no-care condition, and cue-only measures the effect of speech alone. Report these cohorts separately. In both designs count the offered items that actually appeared as ingestion candidates, the bites and the care receipts separately. Unpaired opportunities need not yield equal doses if the learner stops tasting.
+Use `--quiet-care` in a separate cohort to test ordinary feedback without repeated prompts. It removes player prompts only from the three feedback arms. The matching no-care condition is cue-only in the spoken cohort and silent in the quiet cohort. Report the cohorts separately. Count emitted prompts, actually heard tokens and spontaneous creature calls separately. The learner remains free to vocalize throughout.
+
+### Counting learners and branches
+
+With `--pairs 8`, one full cohort has 16 learner seeds, five separate lives per seed and 80 lives in total. Each life supplies eight branches from one pre-probe state. In `comparisons.json`, `live_and_repeat` counts the live layout once after its exact fresh-process repeat. `restart_transfer` counts seven additional restores. `all_layouts` therefore has 128 observations per arm and 640 per cohort. The 80 repeats verify that a fresh process reproduces the live trajectories. They add no observations. Use the learner as the unit of comparison. No learner experiences eight successive test meals.
+
+The `reversed` arm teaches the opposite rule in a separate life from the same start. The safe test color stays fixed across that learner's five lives. A shift under reversed teaching cannot show that an individual unlearned a rule. Separately, `paired.color_reversals` compares four pairs of branches within each life (contexts 0/1, 2/3, 4/5, 6/7). Each pair swaps colors and their consequences between fixed objects while preserving identity, side, spawn order and initial pose. Choosing one color twice differs from returning to one side twice. A missing offered bite on either branch leaves the pair incomplete.
+
+### Opportunity at the opening and at the bite
+
+The [opportunity audit](../../crates/alife_game_app/src/gpu_live_runtime/care_lesson/opportunity.rs) tries each offered EAT candidate on its own copy of the pre-action world. The scorer checks both lists against the offered IDs and that tick's sealed EAT targets. Missing lists, duplicates, unsupported entries and offered bites outside the movement-conditioned list invalidate the receipt. A genuine empty list is valid. Neither counterfactual changes a live action.
+
+* `stationary_food_ids` tests execution without moving or turning on that tick. `both_at_start` requires both objects in the first stationary window. Seeing two candidates alone is insufficient.
+* `available_food_ids` retains the learner's actual locomotion and orientation before manipulation. Movement can add or remove options even on tick one. `both_at_bite` requires an offered meal and both options in this window on the bite tick.
+* `paired.legal_options` counts zero, one and two options at the stationary opening, after the first movement and at the terminal tick (first meal or tick eight). Its `offered_bites` subset excludes abstentions and unrelated meals. `transitions` runs from the stationary opening to the movement-conditioned terminal window.
+
+Read `paired.lesson_vs_control` first with every layout, including abstentions, unrelated meals and lives with no instruction received. Narrower counts require identical initial pose and offers, then two stationary opening options in both branches, then two options at both offered bites, then two first-tick choices. Each condition retains the previous ones. Later poses can differ. Even first-tick choices can depend on movement. The journal identifies interrupted arms, which cannot supply inferred choices.
+
+### Comparing actual exposure
+
+Each arm's `pre_sleep_dose` records offered tastes by trial, color, step tick, nutrition and damage, including late bites. It records each heard player token by trial, tick, ID and confidence, and each applied praise or scold by trial, color, kind and receipt tick. A step tick is the pre-action tick. Care applies at the end of the transaction following a timely bite. The receipt identifies delivered care. Matching leaves the learner's physiological response free to differ. Other meals through the 24 quiet ticks retain their tick, target, nutrition and damage. Prompt emission, candidate presence and scheduled praise opportunities alone earn no exposure credit.
+
+In `paired.by_learner`, `dose_vs_control` lists the exact differing ticks for each field. Look up the corresponding events in the two arms' `pre_sleep_dose` histories. A delayed bite appears at both the original and the later tick. Each control's `dose_screen` counts learners with each mismatch, so counts can overlap. The following subsets select whole learner pairs using only pre-sleep observations. Read `all` within each subset before any opportunity or choice restriction.
+
+* Both lives need tastes of both colors during their own offers. Feedback lives also need timely tastes of both colors and at least one positive and one negative opportunity, including withholding.
+* `inputs_matched` requires identical ordered taste, heard-token and other-meal histories. This comparison can show the intended absence of care in the matching no-care arm. It allows different feedback.
+* `dose_matched` also requires identical applied care histories. Equal praise counts on different trials or ticks fail. With meaningful exposure the reversed and no-care arms necessarily differ from the lesson. Even an unpaired match means the realized reinforcement histories coincided.
+
+Report learners with and without pairs, including zero matches. An empty subset gives no estimate. Training behavior affects exposure, so subset differences are descriptive and cannot establish that feedback caused a choice. A replay match establishes admission of a learning transaction. It cannot assign synaptic credit for an individual meal.
 
 ### What counts as sleep
 
@@ -42,7 +70,9 @@ python -B scripts/run_r86_care_lesson.py --exe <test-executable> --out <new-dire
 
 The driver makes its own binary copy, runs the named test alone, and disables audio and the local language prior. Use Python 3.11 or newer. Eight pairs cover both safety assignments in every first layout. Use `--trace` for additional readbacks of the ingest decoder during diagnostic runs. Those readbacks may change wall time.
 
-The run directory contains the schedule, binary and driver hashes, per-process logs and times, device receipts, training observations, replay, sleep progression, the pre-probe save, both state snapshots, action traces and paired counts. In the first-step readout, each vector lists the inherited, lifetime and alpha-scaled fast contributions to the red-minus-blue action-candidate difference. These values exclude other scoring pathways and arbitration. They have no role in selecting or classifying the bite.
+The run directory contains the schedule, binary and driver hashes, per-process logs and times, device receipts, training observations, replay, sleep progression, the pre-probe save, both state snapshots, action traces and paired counts.
+
+The optional first-step `ingest_red_minus_blue` readout needs a sealed first tick and both EAT candidates. A missing readout supplies no contrast. Its `rgb` and `other` vectors each give inherited, lifetime and alpha-scaled fast contributions to part of the red-minus-blue ingest decoder difference. They omit other pathways, including memory, drives, exploration and final arbitration. Their sign cannot establish the chosen food, a learned preference or the cause of a bite. They have no role in selecting or classifying the bite.
 
 ## Measured diagnostic limits
 

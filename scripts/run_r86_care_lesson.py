@@ -310,6 +310,7 @@ def check_position(item, pose, distance, angle):
 
 def check_steps(steps, first_tick, *, independent=False):
     """A physical joint channel, and never the representative action, identifies a meal."""
+    candidates = []
     for index, step in enumerate(steps):
         check(type(step["tick"]) is int and step["tick"] == first_tick + index, "noncontiguous care ticks")
         check("creature_utterances" in step and "applied_care" in step, "missing speech or physical care evidence")
@@ -318,17 +319,28 @@ def check_steps(steps, first_tick, *, independent=False):
         check(type(step["learning"]) is int and step["learning"] in (0, 1)
               and (object_id(step["seq"]) and digest_words(step["frame_digest"]) if step["learning"]
                    else step["seq"] is None and step["frame_digest"] is None), "invalid learning transaction identity")
+        check(isinstance(step["heard"], list) and (step["learning"] or not step["heard"]),
+              "invalid or unsealed heard tokens")
         if independent:
             check(step["heard"] == [] and step["applied_care"] is None, "teacher in independent interval")
+        entries = step.get("eat_candidates")
+        check(isinstance(entries, list) and (step["learning"] or not entries)
+              and all(isinstance(c, dict) and object_id(c.get("target")) for c in entries),
+              "invalid or unsealed Eat candidates")
+        targets = {c["target"] for c in entries}
+        check(len(targets) == len(entries), "duplicate Eat target")
+        candidates.append(targets)
         meal = step["consumed"]
         contacts = [c for c in step["channels"] if c[2] == "Consumed"]
         if meal is None:
             check(not contacts and step["food"] is None, "unreported consumption")
         else:
-            check(step["learning"] and object_id(meal) and contacts == [[210, meal, "Consumed"]],
+            check(step["learning"] and object_id(meal) and meal in targets
+                  and contacts == [[210, meal, "Consumed"]] and object_id(contacts[0][1]),
                   "wrong or unsealed physical Eat contact")
             check(step["food"] is not None and finite(step["food"]["nutrition"]) and finite(step["food"]["damage"]),
                   "missing sealed meal inputs")
+    return candidates
 
 
 def sleep_observations(root, training, quiet):
@@ -349,12 +361,22 @@ def sleep_observations(root, training, quiet):
     )
 
 
+DOSE_FIELDS = ("tastes", "heard", "care", "other_bites")
+
+
+def bite_dose(step, **source):
+    return dict(tick=step["tick"], nutrition=step["food"]["nutrition"], damage=step["food"]["damage"], **source)
+
+
 def describe_training(root, spec, training):
     check(len(training) == spec["trials"] and training, f"incomplete training in {root}")
     bites, timely, opportunities, feedback = Counter(), Counter(), Counter(), Counter()
+    # Retain physical event clocks. Aggregate counts alone lose late bites, partial
+    # hearing and the distinction between matched totals and matched contingencies.
+    dose = {key: [] for key in DOSE_FIELDS}
     cues, seen = set(), set()
     last_spawn = 0
-    heard_prompts = full_prompts = words = emitted = unrelated = positive_count = negative_count = 0
+    heard_prompts = full_prompts = words = emitted = positive_count = negative_count = 0
     care_arm = spec["arm"] not in ("silent", "cue")
     for index, row in enumerate(training):
         first_color = (index % 4 in (0, 3)) != (index // 4 % 2 == 1)
@@ -367,7 +389,7 @@ def describe_training(root, spec, training):
         last_spawn = row["offered_physical"]["spawn_sequence"]
         steps = row["steps"]
         check(len(steps) == spec["interval"], f"incomplete teaching interval in {root}")
-        check_steps(steps, training[0]["steps"][0]["tick"] + index * spec["interval"])
+        candidates = check_steps(steps, training[0]["steps"][0]["tick"] + index * spec["interval"])
         emitted += sum(step["creature_utterances"] for step in steps)
         cue = row["prompt"]
         heard = [word for step in steps for word in step["heard"]]
@@ -381,19 +403,24 @@ def describe_training(root, spec, training):
         if heard:
             tokens = [word["token_id"] for word in heard]
             check(cue is not None and tokens in ([8], [1], [8, 1])
-                  and all(word["source_kind"] == "Player" and word["utterance_id"] == cue["utterance_id"]
+                  and all(word["source_kind"] == "Player" and object_id(word["utterance_id"])
+                          and word["utterance_id"] == cue["utterance_id"]
+                          and object_id(word["token_id"]) and finite(word["confidence"])
                           and 0 < word["confidence"] <= 1 for word in heard), f"wrong heard utterance in {root}")
+            dose["heard"].extend(dict(trial=index, tick=step["tick"], token=word["token_id"],
+                                      confidence=word["confidence"]) for step in steps for word in step["heard"])
             heard_prompts += 1
             full_prompts += int(tokens == [8, 1])
             words += len(tokens)
 
-        if any(c["target"] == row["id"] for step in steps for c in step["eat_candidates"]):
+        if any(row["id"] in targets for targets in candidates):
             opportunities[hue] += 1
         taken = [i for i, step in enumerate(steps) if step["consumed"] == row["id"]]
         check(len(taken) <= 1 and row["taken"] is bool(taken), f"incorrect training bite count in {root}")
         for step in steps:
             if step["consumed"] is not None:
-                unrelated += int(step["consumed"] != row["id"])
+                if step["consumed"] != row["id"]:
+                    dose["other_bites"].append(bite_dose(step, target=step["consumed"]))
                 if step["consumed"] in seen:
                     check(close(step["food"]["nutrition"], 0.002) and close(step["food"]["damage"], 0),
                           f"wrong tasting portion in {root}")
@@ -401,6 +428,7 @@ def describe_training(root, spec, training):
         on_time = bool(taken and taken[0] + 1 < len(steps))
         if taken:
             bites[hue] += 1
+            dose["tastes"].append(bite_dose(steps[taken[0]], trial=index, color=hue))
         if on_time:
             timely[hue] += 1
             if care_arm:
@@ -415,17 +443,19 @@ def describe_training(root, spec, training):
         if due:
             transaction = steps[applied[0]]
             expected = "Praise" if positive else "Scold"
-            check(care == transaction["applied_care"] and care["applied_tick"] == transaction["tick"] + 1
+            check(care == transaction["applied_care"] and type(care["applied_tick"]) is int
+                  and care["applied_tick"] == transaction["tick"] + 1
                   and care["kinds"] == [expected], f"incorrect care receipt in {root}")
             feedback[f"{hue}_{expected}"] += 1
+            dose["care"].append(dict(trial=index, applied_tick=care["applied_tick"], kind=expected, color=hue))
 
-    # This is a descriptive exposure count. It never gates entry into the analysis.
+    # Exposure screens descriptive subsets only. Every completed life enters the full counts.
     both = len(bites) == 2
     contrast = len(timely) == 2 and positive_count > 0 and negative_count > 0
     return dict(
         bites=dict(bites), offers_in_candidates=dict(opportunities), doses=dict(feedback),
         cue_events=heard_prompts, prompts=len(cues), fully_heard_prompts=full_prompts, heard_words=words,
-        creature_utterances=emitted, unrelated_training_bites=unrelated,
+        creature_utterances=emitted, unrelated_training_bites=len(dose["other_bites"]), pre_sleep_dose=dose,
         missed_offers=spec["trials"] - bites.total(), offers_without_candidate=spec["trials"] - opportunities.total(),
         timely_bites=dict(timely), late_bites=bites.total() - timely.total(),
         tasted_both=both, meaningful_exposure=contrast if care_arm else both,
@@ -564,6 +594,15 @@ def arrangement(awake, offers, *, reversal):
     return hashlib.sha256(json.dumps(state, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def executable_ids(step, field, offered_candidates):
+    """Both native counterfactuals start with this tick's own sealed candidate frame."""
+    ids = step.get(field)
+    check(isinstance(ids, list) and all(object_id(i) for i in ids)
+          and len(set(ids)) == len(ids) and set(ids) <= offered_candidates,
+          f"invalid {field} for offered Eat candidates at tick {step['tick']}")
+    return sorted(ids)
+
+
 def describe_probe(spec, probe, awake):
     context = probe["context"]
     near, red_positive, sunberry = layout(context)
@@ -573,7 +612,8 @@ def describe_probe(spec, probe, awake):
           and close(probe["distance"], distance) and close(probe["angle"], angle), "wrong probe geometry")
     ids = probe["ids"]
     offers = probe["offered_physical"]
-    check(len(ids) == len(offers) == 2 and ids[0] != ids[1] and probe["safe"] == ids[int(spec["safe"] == "blue")],
+    check(len(ids) == len(offers) == 2 and ids[0] != ids[1] and object_id(probe["safe"])
+          and probe["safe"] == ids[int(spec["safe"] == "blue")],
           "wrong probe contingency")
     for index, (item, identity) in enumerate(zip(offers, ids)):
         nutrition, pain = (0.7, 0) if identity == probe["safe"] else (0.15, 0.08)
@@ -586,20 +626,18 @@ def describe_probe(spec, probe, awake):
     steps = probe["steps"]
     check(1 <= len(steps) <= 8 and all(s["consumed"] is None for s in steps[:-1])
           and (steps[-1]["consumed"] is not None or len(steps) == 8), "probe did not stop at first bite or tick eight")
-    check_steps(steps, awake["tick"], independent=True)
-    legal, candidates = [], []
-    for step in steps:
-        available = step.get("available_food_ids")
-        check(isinstance(available, list) and all(object_id(i) for i in available)
-              and len(set(available)) == len(available) and set(available) <= set(ids), "bad available food IDs")
-        offered_candidates = set(ids) & {c["target"] for c in step["eat_candidates"]}
-        candidates.append(len(offered_candidates))
-        legal.append(sorted(set(available) & offered_candidates))
+    candidates = check_steps(steps, awake["tick"], independent=True)
+    stationary, legal = [], []
+    for step, targets in zip(steps, candidates, strict=True):
+        offered = targets.intersection(ids)
+        stationary.append(executable_ids(step, "stationary_food_ids", offered))
+        legal.append(executable_ids(step, "available_food_ids", offered))
     meal = steps[-1]["consumed"]
     choice = dict(zip(ids, ("red", "blue"))).get(meal, "other" if meal is not None else None)
     check(choice == probe["choice"], "wrong probe choice")
     food = steps[-1]["food"]
     if meal in ids:
+        check(meal in legal[-1], "offered bite outside movement-conditioned Eat window")
         item = offers[ids.index(meal)]
         check(close(food["damage"], item["hazard_pain"]) and close(food["nutrition"], item["nutrition"]),
               "wrong physical bite consequence")
@@ -607,9 +645,9 @@ def describe_probe(spec, probe, awake):
         context=context, variety=variety, choice=choice, safe=meal == probe["safe"], ids=ids,
         safe_positive=(spec["safe"] == "red") == red_positive,
         safe_spawned_first=(spec["safe"] == "red") == red_first,
-        both_candidates_at_start=candidates[0] == 2, both_at_start=len(legal[0]) == 2,
-        both_at_bite=meal is not None and len(legal[-1]) == 2, legal_ids=legal,
-        bite_outside_available=meal in ids and meal not in legal[-1],
+        both_candidates_at_start=candidates[0].issuperset(ids), both_at_start=len(stationary[0]) == 2,
+        both_after_first_movement=len(legal[0]) == 2, both_at_bite=meal in ids and len(legal[-1]) == 2,
+        stationary_ids=stationary, legal_ids=legal,
         arrangement=arrangement(awake, offers, reversal=False), reversal=arrangement(awake, offers, reversal=True),
         ticks=len(steps), health=steps[-1]["health"], pain=steps[-1]["pain"], food=food,
         creature_utterances=sum(s["creature_utterances"] for s in steps),
@@ -633,6 +671,9 @@ def describe(root, spec, launch_root=None):
     quiet = read(root / "quiet.json")
     check(training[0]["steps"][0]["tick"] == start["tick"] and len(quiet) == 24, "wrong teaching or quiet duration")
     check_steps(quiet, training[-1]["steps"][-1]["tick"] + 1, independent=True)
+    receipts["pre_sleep_dose"]["other_bites"].extend(
+        bite_dose(s, target=s["consumed"]) for s in quiet if s["consumed"] is not None
+    )
     sleep = sleep_observations(root, training, quiet)
     check(quiet[-1]["tick"] + 1 == before["tick"] == sleep["request"]["tick"]
           and sleep["request"]["trigger"] == "RecoveryProtocol"
@@ -737,12 +778,45 @@ def count_learner_pairs(totals, pairs, *, reversal=False):
             bucket["learners_more" if delta > 0 else "learners_fewer" if delta < 0 else "learners_same"] += 1
 
 
+def dose_by_tick(events):
+    by_tick = {}
+    for event in events:
+        tick = event["tick"] if "tick" in event else event["applied_tick"]
+        by_tick.setdefault(tick, []).append(event)
+    return by_tick
+
+
+def compare_dose(lesson, control):
+    """Select whole lives from recorded pre-sleep exposure, before looking at any probe."""
+    mismatches = {}
+    for key in DOSE_FIELDS:
+        left = dose_by_tick(lesson["pre_sleep_dose"][key])
+        right = dose_by_tick(control["pre_sleep_dose"][key])
+        if left != right:
+            mismatches[key] = [t for t in sorted(left.keys() | right.keys()) if left.get(t) != right.get(t)]
+    insufficient = [row["arm"] for row in (lesson, control) if not row["meaningful_exposure"]]
+    return dict(insufficient_exposure=insufficient, mismatches=mismatches,
+                inputs_matched=not insufficient and all(key == "care" for key in mismatches),
+                dose_matched=not insufficient and not mismatches)
+
+
+def count_control_pairs(totals, pairs, dose):
+    count_learner_pairs(totals, pairs)
+    screen = totals.setdefault("dose_screen", Counter())
+    screen.update(learners=1, layout_pairs=len(pairs), insufficient_exposure=int(bool(dose["insufficient_exposure"])))
+    for key in DOSE_FIELDS:
+        screen[f"unequal_{key}"] += int(key in dose["mismatches"])
+    for subset in ("inputs_matched", "dose_matched"):
+        # An empty subset counts as a learner without pairs, never as a tie.
+        count_learner_pairs(totals.setdefault(subset, {}), pairs if dose[subset] else [])
+
+
 def paired_analysis(groups):
     """One matched record per learner. Probe branches and their contrasts are repeated measures."""
     exposure = {arm: Counter() for arm in ARMS}
     speech = {arm: Counter() for arm in ARMS}
-    availability = {arm: dict(initial={str(n): Counter(trials=0) for n in range(3)},
-                              terminal={str(n): Counter(trials=0) for n in range(3)},
+    stages = ("initial", "after_first_movement", "terminal", "offered_bites")
+    availability = {arm: dict({stage: {str(n): Counter(trials=0) for n in range(3)} for stage in stages},
                               transitions=Counter(), sole_terminal_option=Counter()) for arm in ARMS}
     reversals = {arm: {} for arm in ARMS}
     controls = {arm: {} for arm in ARMS[1:]}
@@ -750,7 +824,7 @@ def paired_analysis(groups):
     reference = next(iter(groups.values()))["lesson"]
     for seed, arms in groups.items():
         lesson = arms["lesson"]
-        results, contrasts = {}, {}
+        results, contrasts, doses = {}, {}, {}
         for arm in ARMS:
             row = arms[arm]
             check(row.get("hardware") and row["hardware"] == reference.get("hardware"), "unmatched GPU or driver")
@@ -761,10 +835,13 @@ def paired_analysis(groups):
             trials = row["outcomes"]
             check([o["context"] for o in trials] == [(row["first"] + i) % 8 for i in range(row["probes"])],
                   "incomplete or reordered learner layouts")
-            exposure[arm].update(lives=1, no_offered_bites=int(not row["bites"]),
+            exposure[arm].update(lives=1, training_trials=row["trials"], probe_trials=len(trials),
+                                 no_offered_bites=int(not row["bites"]),
                                  no_offered_candidates=int(not row["offers_in_candidates"]),
                                  tasted_both=int(row["tasted_both"]), meaningful=int(row["meaningful_exposure"]),
                                  received_care=int(bool(row["doses"])), no_retained_events=int(not row["retained_events"]),
+                                 no_two_stationary_tick=int(not any(len(ids) == 2 for o in trials
+                                                                    for ids in o["stationary_ids"])),
                                  no_two_option_tick=int(not any(len(ids) == 2 for o in trials for ids in o["legal_ids"])),
                                  no_offered_probe_bite=int(not any(o["choice"] in ("red", "blue") for o in trials)))
             speech[arm].update(prompts=row["prompts"], heard_prompts=row["cue_events"], heard_words=row["heard_words"],
@@ -777,30 +854,36 @@ def paired_analysis(groups):
             outcomes = []
             for obs in trials:
                 result = practical_result(obs)
+                stationary = [len(ids) for ids in obs["stationary_ids"]]
                 options = [len(ids) for ids in obs["legal_ids"]]
                 ledger = availability[arm]
-                for stage, n in (("initial", options[0]), ("terminal", options[-1])):
+                windows = [("initial", stationary[0]), ("after_first_movement", options[0]), ("terminal", options[-1])]
+                if obs["choice"] in ("red", "blue"):
+                    windows.append(("offered_bites", options[-1]))
+                for stage, n in windows:
                     bucket = ledger[stage][str(n)]
                     bucket["trials"] += 1
                     bucket[result] += 1
-                ledger["transitions"][f"{options[0]}->{options[-1]}"] += 1
+                ledger["transitions"][f"{stationary[0]}->{options[-1]}"] += 1
                 if options[-1] == 1:
                     safe_id = obs["ids"][int(row["safe"] == "blue")]
                     available = "safe" if safe_id in obs["legal_ids"][-1] else "bitter"
                     ledger["sole_terminal_option"][f"{available}/{result}"] += 1
-                outcomes.append(dict(context=obs["context"], result=result, options=options,
-                                     bite_outside_available=obs["bite_outside_available"]))
+                outcomes.append(dict(context=obs["context"], result=result, stationary_options=stationary,
+                                     options=options, both_at_bite=obs["both_at_bite"]))
             pairs = [paired_choice(by_context[i], by_context[i ^ 1], reversal=True)
                      for i in range(0, 8, 2) if i in by_context and (i ^ 1) in by_context]
             count_learner_pairs(reversals[arm], pairs, reversal=True)
-            results[arm] = dict(meaningful_exposure=row["meaningful_exposure"], layouts=outcomes,
+            results[arm] = dict(meaningful_exposure=row["meaningful_exposure"], pre_sleep_dose=row["pre_sleep_dose"],
+                                layouts=outcomes,
                                 totals=Counter(o["result"] for o in outcomes), reversals=pairs,
                                 unmatched_contexts=[i for i in by_context if (i ^ 1) not in by_context])
             if arm != "lesson":
+                doses[arm] = compare_dose(lesson, row)
                 contrasts[arm] = [paired_choice(a, b) for a, b in zip(lesson["outcomes"], trials, strict=True)]
-                count_learner_pairs(controls[arm], contrasts[arm])
+                count_control_pairs(controls[arm], contrasts[arm], doses[arm])
         learners.append(dict(seed=seed, safe=lesson["safe"], start_red=lesson["start_red"], arms=results,
-                             lesson_vs_control=contrasts))
+                             lesson_vs_control=contrasts, dose_vs_control=doses))
     return dict(
         learner_count=len(learners), lives=len(learners) * len(ARMS), by_learner=learners,
         meaningful_lives=sum(counts["meaningful"] for counts in exposure.values()),
@@ -815,11 +898,19 @@ def paired_analysis(groups):
             "All practical outcomes include abstentions and unrelated bites regardless of training exposure.",
             "Meaningful exposure requires tasting each color during its own offer. Care arms require timely bites "
             "of both colors and at least one positive and one negative feedback opportunity, including withholding.",
-            "Options are offered foods both edible and present as Eat candidates. Terminal means the bite tick "
-            "or tick eight. Sole terminal option keys give the available food followed by the actual outcome.",
+            "The inputs_matched subset requires meaningful exposure in both lives and identical taste, heard-token "
+            "and other meal histories through quiet. The dose_matched subset also requires identical applied care. "
+            "See pre_sleep_dose for events and dose_vs_control for differing ticks. Mismatches can overlap.",
+            "A different feedback rule can make exact matches impossible. Empty subsets are uninformative. "
+            "Exposure depends on behavior during teaching. All subset comparisons are descriptive.",
+            "Initial options are offered Eat candidates executable without movement on the first tick. "
+            "The first and terminal movement windows retain actual movement. Terminal means the first meal "
+            "or tick eight. Offered bites omit unrelated meals and abstentions. Sole terminal option keys "
+            "give the available food followed by the actual outcome.",
             "Paired choices require identical initial pose and offers, two initial options and both options at both "
             "offered bites. Reversals swap color and contents on fixed objects. Later poses may differ.",
-            "Only first-tick paired choices exclude intervening movement. Conditional counts cannot establish learning.",
+            "First-tick bites have no earlier probe ticks. Same-tick movement can still change reach. "
+            "Conditional counts cannot establish learning.",
             "Learners with more, fewer or the same number of safe lesson bites are counted once per control and "
             "subset. Learners without matching pairs are counted separately.",
             "The available GPU receipts cover the live process and the first restored runtime. Further restores "
@@ -858,6 +949,9 @@ def comparisons(summaries):
                     counts = totals[arm]
                     counts["trials"] += 1
                     counts["both_at_start"] += int(obs["both_at_start"])
+                    if "stationary_ids" in obs:
+                        counts["both_after_first_movement"] += int(obs["both_after_first_movement"])
+                        counts["both_at_bite"] += int(obs["both_at_bite"])
                     counts["safe"] += int(obs["safe"])
                     counts["bitter"] += int(obs["choice"] in ("red", "blue") and not obs["safe"])
                     counts[obs["choice"] or "no_bite"] += 1

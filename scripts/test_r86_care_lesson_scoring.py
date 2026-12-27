@@ -82,7 +82,8 @@ def probe(spec, offset, choice=None, ticks=1):
     foods = [item(i, j == 0, variety, angle if (j == 0) == positive else -angle, distance, shade,
                   0.7 if i == safe else 0.15, 0 if i == safe else 0.08) for j, i in enumerate(ids)]
     wake = spec["trials"] * spec["interval"] + 24 + 5
-    steps = [dict(step(wake + i, ids), available_food_ids=list(ids)) for i in range(ticks if choice else 8)]
+    steps = [dict(step(wake + i, ids), stationary_food_ids=list(ids), available_food_ids=list(ids))
+             for i in range(ticks if choice else 8)]
     if choice == "other":
         consume(steps[-1], dict(id=999, nutrition=0.01, hazard_pain=0))
         steps[-1]["eat_candidates"].append(dict(target=999))
@@ -207,6 +208,12 @@ class TeachingEvidence(unittest.TestCase):
                     self.assertEqual(result["heard_words"], 32 if spec["spoken"] else 0)
                     due = (16 if scold else 8) if spec["arm"] not in ("cue", "silent") else 0
                     self.assertEqual(sum(result["doses"].values()), due)
+                    dose = result["pre_sleep_dose"]
+                    self.assertEqual([event["tick"] for event in dose["tastes"]], list(range(0, 32, 2)))
+                    self.assertEqual([event["kind"] for event in dose["care"]],
+                                     [row["care"]["kinds"][0] for row in raw if row["care"]])
+                    self.assertEqual([event["applied_tick"] for event in dose["care"]],
+                                     [row["care"]["applied_tick"] for row in raw if row["care"]])
 
     def test_no_bites_hearing_misses_and_late_bites_stay_visible(self):
         spec = specs()[0]
@@ -227,6 +234,22 @@ class TeachingEvidence(unittest.TestCase):
         result = care.describe_training("fixture", spec, rows)
         self.assertEqual(result["late_bites"], 1)
         self.assertEqual(result["doses"], {})
+        self.assertEqual(result["pre_sleep_dose"]["tastes"],
+                         [dict(trial=0, tick=1, color="red", nutrition=0.002, damage=0)])
+        self.assertEqual(result["pre_sleep_dose"]["heard"][0], dict(trial=1, tick=2, token=8, confidence=1))
+        self.assertEqual(result["pre_sleep_dose"]["care"], [])
+
+    def test_a_prompt_on_an_unsealed_tick_does_not_prove_hearing(self):
+        spec = specs()[0]
+        rows = training_rows(spec, eat=False)
+        unsealed = rows[0]["steps"][0]
+        unsealed.update(learning=0, seq=None, frame_digest=None, eat_candidates=[])
+        with self.assertRaisesRegex(ValueError, "unsealed heard"):
+            care.describe_training("fixture", spec, rows)
+        unsealed["heard"] = []
+        receipts = care.describe_training("fixture", spec, rows)
+        self.assertEqual((receipts["prompts"], receipts["cue_events"]), (4, 3))
+        self.assertEqual([word["tick"] for word in receipts["pre_sleep_dose"]["heard"]], [2, 2, 4, 4, 6, 6])
 
 
 class ScoringEvidence(unittest.TestCase):
@@ -314,7 +337,11 @@ class ScoringEvidence(unittest.TestCase):
             ("training", 0, "offered_physical", "nutrition", 0.7),
             ("training", 0, "steps", 0, "food", "damage", 0.01),
             ("training", 0, "steps", 0, "channels", []),
+            ("training", 0, "steps", 0, "eat_candidates", []),
             ("training", 0, "steps", 0, "heard", 0, "utterance_id", 5),
+            ("training", 0, "steps", 0, "heard", 0, "utterance_id", True),
+            ("training", 0, "steps", 0, "heard", 0, "confidence", True),
+            ("training", 0, "steps", 0, "heard", 1, "token_id", True),
             ("training", 0, "steps", 1, "applied_care", None),
             ("training", 0, "steps", 0, "seq", 2),
             ("training", 0, "steps", 0, "frame_digest", [7] * 4),
@@ -376,11 +403,82 @@ class ScoringEvidence(unittest.TestCase):
         red = raw["offered_physical"][0]
         red["id"] = raw["ids"][0] = raw["safe"] = 900
         for s in raw["steps"]:
+            s["stationary_food_ids"] = [900, 501]
             s["available_food_ids"] = [900, 501]
             s["eat_candidates"][0]["target"] = 900
         self.assertTrue(care.describe_probe(self.spec, raw, awake)["safe_spawned_first"])
         red["spawn_sequence"] = 999
         with self.assertRaisesRegex(ValueError, "spawn order"):
+            care.describe_probe(self.spec, raw, awake)
+
+    def test_opening_and_bite_windows_can_gain_or_lose_reach_on_the_same_tick(self):
+        awake = raw_arm(self.spec, self.root)["awake-state"]
+        raw = probe(self.spec, 0, "red")
+        red, blue = raw["ids"]
+        first = raw["steps"][0]
+        first["stationary_food_ids"] = [blue]
+        gained = care.describe_probe(self.spec, raw, awake)
+        self.assertTrue(gained["both_candidates_at_start"])
+        self.assertFalse(gained["both_at_start"])
+        self.assertTrue(gained["both_after_first_movement"] and gained["both_at_bite"] and gained["safe"])
+        first.update(stationary_food_ids=[blue, red], available_food_ids=[red])
+        lost = care.describe_probe(self.spec, raw, awake)
+        self.assertTrue(lost["both_at_start"] and lost["safe"])
+        self.assertFalse(lost["both_after_first_movement"] or lost["both_at_bite"])
+        first.update(available_food_ids=[blue])
+        with self.assertRaisesRegex(ValueError, "bite outside"):
+            care.describe_probe(self.spec, raw, awake)
+        raw = probe(self.spec, 0, "red", ticks=2)
+        raw["steps"][0]["available_food_ids"] = []
+        raw["steps"][1]["stationary_food_ids"] = [blue]
+        later = care.describe_probe(self.spec, raw, awake)
+        self.assertTrue(later["both_at_start"] and later["both_at_bite"])
+        self.assertFalse(later["both_after_first_movement"])
+        self.assertEqual(later["stationary_ids"], [[red, blue], [blue]])
+        self.assertEqual(later["legal_ids"], [[], [red, blue]])
+        for choice in ("other", None):
+            obs = care.describe_probe(self.spec, probe(self.spec, 0, choice), awake)
+            self.assertTrue(obs["both_at_start"])
+            self.assertFalse(obs["both_at_bite"])
+
+    def test_each_window_requires_its_own_ticks_offered_eat_candidate_ids(self):
+        awake = raw_arm(self.spec, self.root)["awake-state"]
+        for field, other in (("stationary_food_ids", "available_food_ids"),
+                             ("available_food_ids", "stationary_food_ids")):
+            raw = probe(self.spec, 0)
+            red, blue = raw["ids"]
+            middle = raw["steps"][3]
+            middle["eat_candidates"] = [dict(target=red), dict(target=999)]
+            middle[other] = [red]
+            for invalid in (None, "500", [True], [0], [float(red)], [red, red], [red, blue], [999]):
+                with self.subTest(field=field, invalid=invalid), self.assertRaisesRegex(ValueError, field):
+                    middle[field] = invalid
+                    care.describe_probe(self.spec, raw, awake)
+            del middle[field]
+            with self.assertRaisesRegex(ValueError, field):
+                care.describe_probe(self.spec, raw, awake)
+            middle[field] = []
+            self.assertEqual(care.describe_probe(self.spec, raw, awake)["ticks"], 8)
+
+    def test_unsealed_or_invalid_candidates_cannot_supply_opportunity_or_bite_evidence(self):
+        awake = raw_arm(self.spec, self.root)["awake-state"]
+        raw = probe(self.spec, 0)
+        red = raw["ids"][0]
+        middle = raw["steps"][3]
+        middle.update(available_food_ids=[], stationary_food_ids=[])
+        for entries in (None, [{}], [dict(target=True)], [dict(target=2**64)],
+                        [dict(target=red), dict(target=red)]):
+            with self.subTest(entries=entries), self.assertRaisesRegex(ValueError, "Eat"):
+                middle["eat_candidates"] = entries
+                care.describe_probe(self.spec, raw, awake)
+        middle.update(learning=0, seq=None, frame_digest=None, eat_candidates=[dict(target=red)])
+        with self.assertRaisesRegex(ValueError, "unsealed"):
+            care.describe_probe(self.spec, raw, awake)
+        middle["eat_candidates"] = []
+        self.assertEqual(care.describe_probe(self.spec, raw, awake)["ticks"], 8)
+        raw = probe(self.spec, 0, "other")
+        raw["steps"][0]["eat_candidates"].pop()
+        with self.assertRaisesRegex(ValueError, "Eat contact"):
             care.describe_probe(self.spec, raw, awake)
 
     def learner(self):
@@ -395,8 +493,11 @@ class ScoringEvidence(unittest.TestCase):
                 choices = ("blue",) * 8
             raw["resume"] = [probe(spec, i, choice, 2 if i == 1 else 1) for i, choice in enumerate(choices)]
             if spec["arm"] == "lesson":
-                raw["resume"][6]["steps"][0]["eat_candidates"] = [dict(target=raw["resume"][6]["ids"][0])]
-                raw["resume"][7]["steps"][0]["available_food_ids"] = []
+                raw["resume"][5]["steps"][-1]["available_food_ids"] = []
+                one = raw["resume"][6]["ids"][0]
+                raw["resume"][6]["steps"][0].update(eat_candidates=[dict(target=one)],
+                                                    stationary_food_ids=[one], available_food_ids=[one])
+                raw["resume"][7]["steps"][0]["stationary_food_ids"] = []
             raw["post"] = deepcopy(raw["resume"][:1])
             rows.append(self.describe(raw, spec))
         return rows
@@ -427,9 +528,15 @@ class ScoringEvidence(unittest.TestCase):
         self.assertEqual(paired["lesson_vs_control"]["cue"]["two_options_initially"]["learners_with_pairs"], 1)
         options = paired["legal_options"]["lesson"]["terminal"]
         self.assertEqual([options[str(i)]["trials"] for i in range(3)], [1, 1, 6])
-        self.assertEqual(options["0"]["safe"], 1)
+        self.assertEqual(options["0"]["no_bite"], 1)
         self.assertEqual(options["1"]["safe"], 1)
         self.assertEqual(paired["legal_options"]["lesson"]["sole_terminal_option"], {"safe/safe": 1})
+        ledger = paired["legal_options"]["lesson"]
+        self.assertEqual([ledger[stage]["2"]["trials"] for stage in
+                          ("initial", "after_first_movement", "terminal", "offered_bites")], [6, 7, 6, 5])
+        self.assertEqual(ledger["transitions"], {"2->2": 5, "2->0": 1, "1->1": 1, "0->2": 1})
+        self.assertEqual([counts[key] for key in ("both_at_start", "both_after_first_movement", "both_at_bite")],
+                         [6, 7, 5])
 
     def test_lost_opportunity_or_mismatched_pose_cannot_create_matched_choices(self):
         rows = self.learner()
@@ -453,6 +560,101 @@ class ScoringEvidence(unittest.TestCase):
         cue["hardware"]["driver_digest"] = [78] * 4
         with self.assertRaisesRegex(ValueError, "driver"):
             care.comparisons(rows)
+
+    def test_equal_praise_totals_at_different_times_are_not_dose_matches(self):
+        rows = self.learner()
+        paired = care.comparisons(rows)["paired"]
+        learner = paired["by_learner"][0]
+        for arm, ticks in (("lesson", [2, 8]), ("reversed", [4, 6]), ("unpaired", [2, 4])):
+            dose = learner["arms"][arm]["pre_sleep_dose"]
+            self.assertEqual([event["applied_tick"] for event in dose["care"]], ticks)
+            self.assertEqual([event["kind"] for event in dose["care"]], ["Praise", "Praise"])
+        for arm, ticks in (("reversed", [2, 4, 6, 8]), ("unpaired", [4, 8]), ("cue", [2, 8])):
+            counts = paired["lesson_vs_control"][arm]
+            self.assertEqual(learner["dose_vs_control"][arm]["mismatches"], {"care": ticks})
+            self.assertEqual(counts["dose_screen"]["unequal_care"], 1)
+            self.assertEqual(counts["inputs_matched"]["all"]["pairs"], 8)
+            self.assertEqual(counts["inputs_matched"]["outcomes"], counts["outcomes"])
+            self.assertEqual(counts["dose_matched"]["all"],
+                             dict(pairs=0, learners_with_pairs=0, learners_without_pairs=1))
+        silent = learner["dose_vs_control"]["silent"]
+        self.assertEqual(silent["insufficient_exposure"], ["silent"])
+        self.assertEqual(silent["mismatches"], {"tastes": [0, 2, 4, 6], "heard": [0, 2, 4, 6], "care": [2, 8]})
+        self.assertFalse(silent["inputs_matched"])
+
+    def matched_training(self, spec):
+        # The first learner can eat the first and third offers and miss the
+        # others. Lesson and unpaired then deliver identical actual feedback.
+        raw = raw_arm(spec, self.root)
+        missed = training_rows(spec, eat=False)
+        for i in (1, 3):
+            raw["training"][i] = missed[i]
+        return raw
+
+    def test_dose_match_keeps_every_layout_including_unrelated_bites_and_abstentions(self):
+        for quiet in (False, True):
+            rows = []
+            for index, spec in enumerate(specs(quiet=quiet, interval=3)):
+                raw = self.matched_training(spec) if index < 5 else raw_arm(spec, self.root)
+                if spec["arm"] == "unpaired":
+                    raw["resume"][1] = probe(spec, 1, "other")
+                if spec["arm"] == "lesson":
+                    raw["resume"][3] = probe(spec, 3, "red")
+                rows.append(self.describe(raw, spec))
+            paired = care.comparisons(rows)["paired"]
+            group = paired["lesson_vs_control"]["unpaired"]
+            self.assertEqual(group["dose_screen"], dict(learners=2, layout_pairs=16, insufficient_exposure=0,
+                                                        unequal_tastes=0, unequal_other_bites=0, unequal_heard=0,
+                                                        unequal_care=1))
+            self.assertEqual(group["all"]["pairs"], 16)
+            self.assertEqual(group["inputs_matched"]["all"]["pairs"], 16)
+            subset = group["dose_matched"]
+            self.assertEqual(subset["all"]["pairs"], 8)
+            self.assertEqual(subset["all"]["learners_with_pairs"], 1)
+            self.assertEqual(subset["all"]["learners_without_pairs"], 1)
+            self.assertEqual(subset["all"]["learners_more"], 1)
+            self.assertEqual(subset["outcomes"], {"no_bite/no_bite": 6, "no_bite/other": 1, "safe/no_bite": 1})
+            self.assertEqual(subset["two_offered_choices"]["learners_without_pairs"], 2)
+            no_care = paired["lesson_vs_control"]["silent" if quiet else "cue"]
+            self.assertEqual(no_care["inputs_matched"]["all"]["pairs"], 16)
+            self.assertEqual(no_care["dose_matched"]["all"]["pairs"], 0)
+            dose = paired["by_learner"][0]["arms"]["lesson"]["pre_sleep_dose"]
+            self.assertEqual(dose["tastes"], [dict(trial=0, tick=0, color="red", nutrition=0.002, damage=0),
+                                               dict(trial=2, tick=6, color="blue", nutrition=0.002, damage=0)])
+            self.assertEqual(dose["care"], [dict(trial=0, applied_tick=2, kind="Praise", color="red")])
+            self.assertEqual(len(dose["heard"]), 0 if quiet else 8)
+
+    def test_identical_counts_cannot_hide_different_taste_hearing_or_other_meal_histories(self):
+        lesson, _, unpaired = specs(interval=3)[:3]
+        reference = self.describe(self.matched_training(lesson), lesson)
+        for change, mismatch in (("taste", {"tastes": [6, 7]}), ("portion", {"tastes": [6]}),
+                                 ("heard_tick", {"heard": [6, 7]}),
+                                 ("confidence", {"heard": [6]}), ("training_bite", {"other_bites": [4]}),
+                                 ("quiet_bite", {"other_bites": [35]})):
+            raw = self.matched_training(unpaired)
+            steps = raw["training"][2]["steps"]
+            if change == "taste":
+                steps[0].update(channels=[], food=None, consumed=None)
+                consume(steps[1], raw["training"][2]["offered_physical"])
+            elif change == "portion":
+                # Even two doses inside the receipt's float tolerance can differ.
+                steps[0]["food"]["nutrition"] = raw["training"][2]["offered_physical"]["nutrition"] = 0.0020000001
+            elif change == "heard_tick":
+                steps[1]["heard"].append(steps[0]["heard"].pop())
+            elif change == "confidence":
+                steps[0]["heard"][1]["confidence"] = 0.75
+            else:
+                extra = raw["quiet"][-1] if change == "quiet_bite" else raw["training"][1]["steps"][1]
+                extra["eat_candidates"].append(dict(target=987))
+                consume(extra, dict(id=987, nutrition=0.2, hazard_pain=0))
+            with self.subTest(change=change):
+                control = self.describe(raw, unpaired)
+                for key in ("bites", "timely_bites", "heard_words", "fully_heard_prompts", "doses"):
+                    self.assertEqual(control[key], reference[key])
+                result = care.compare_dose(reference, control)
+                self.assertEqual(result["insufficient_exposure"], [])
+                self.assertEqual(result["mismatches"], mismatch)
+                self.assertFalse(result["inputs_matched"] or result["dose_matched"])
 
     def test_speech_and_quiet_lives_cannot_be_pooled_as_one_cohort(self):
         quiet = [self.describe(raw_arm(spec, self.root), spec) for spec in specs("quiet", quiet=True)[:5]]
@@ -480,6 +682,7 @@ class ScoringEvidence(unittest.TestCase):
                         s["eat_candidates"] = []
                 for p in raw["resume"] + raw["post"]:
                     for s in p["steps"]:
+                        s["stationary_food_ids"] = []
                         s["available_food_ids"] = []
                 rows.append(self.describe(raw, spec))
             report = care.comparisons(rows)
@@ -492,12 +695,22 @@ class ScoringEvidence(unittest.TestCase):
                 self.assertEqual(report["all_layouts"]["counts"][arm]["no_bite"], 128)
                 self.assertEqual(paired["color_reversals"][arm]["all"]["incomplete"], 64)
                 self.assertEqual(paired["exposure"][arm]["meaningful"], 0)
+                self.assertEqual(paired["exposure"][arm]["training_trials"], 256)
+                self.assertEqual(paired["exposure"][arm]["probe_trials"], 128)
                 self.assertEqual(paired["exposure"][arm]["no_offered_bites"], 16)
                 self.assertEqual(paired["exposure"][arm]["no_offered_candidates"], 16)
                 self.assertEqual(paired["exposure"][arm]["no_two_option_tick"], 16)
                 self.assertEqual(paired["color_reversals"][arm]["two_options_initially"]["pairs"], 0)
                 self.assertEqual(paired["color_reversals"][arm]["two_options_initially"]["learners_without_pairs"], 16)
             self.assertEqual(paired["lesson_vs_control"]["cue"]["all"]["learners_same"], 16)
+            for counts in paired["lesson_vs_control"].values():
+                self.assertEqual(counts["dose_screen"]["insufficient_exposure"], 16)
+                self.assertEqual(counts["dose_screen"]["layout_pairs"], 128)
+                self.assertEqual(counts["all"]["pairs"], 128)
+                for key in ("inputs_matched", "dose_matched"):
+                    self.assertEqual(counts[key]["all"],
+                                     dict(pairs=0, learners_with_pairs=0, learners_without_pairs=16))
+            self.assertEqual(paired["lesson_vs_control"]["reversed"]["dose_screen"]["unequal_care"], 0)
             self.assertEqual(paired["speech"]["lesson"]["prompts"], 0 if quiet else 256)
             self.assertEqual(paired["speech"]["cue"]["heard_words"], 512)
             self.assertEqual(paired["speech"]["silent"]["heard_words"], 0)
