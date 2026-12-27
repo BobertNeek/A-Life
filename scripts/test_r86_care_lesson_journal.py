@@ -1,6 +1,7 @@
 """Synthetic R86 journal tests. No binary, GPU, player files or live saves are used."""
 import contextlib
 import io
+import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import stat
 import tempfile
@@ -31,6 +32,9 @@ class JournalTests(unittest.TestCase):
         self.retry = self.args + ["--resume", "--retry-interrupted"]
         self.calls = []
         self.interrupt = None
+        self.stop_after_layout = None
+        self.measured = []
+        self.choices = {}
         self.plan = list(care.design("script-fixture", 1))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(patch.object(care.subprocess, "Popen", side_effect=AssertionError("unexpected process")))
@@ -56,14 +60,30 @@ class JournalTests(unittest.TestCase):
             rows = synthetic_post(spec) | {"place-setting": []}
             (root / "gpu-brain" / "bank.bin").write_bytes(b"raw weights fixture")
         else:
-            rows = {"resume-gpu": care.read(root / "gpu.json"), "restored-state": care.read(root / "awake-state.json"),
-                    "resume": [probe(spec, i) for i in range(spec["probes"])]}
+            rows = {"resume-gpu": care.read(root / "gpu.json"), "restored-state": care.read(root / "awake-state.json")}
         for name, data in rows.items():
             (root / (name + ".json")).write_bytes(care.encoded(data))
         stamp = time.time_ns()
         status = PASSED
         if phase == "post":
             status = status.replace("... ok", "... adapter=synthetic GPU phenotype=9 class=Standard2048 authority=true\nok")
+        else:
+            inputs = care.read(root / "resume-input.json")
+            prefix = inputs["prefix"]
+            lines = STARTED
+            for i in range(len(prefix), spec["probes"]):
+                row = probe(spec, i, choice=self.choices.get((root, i)))
+                raw = json.dumps(row, separators=(",", ":"))
+                with (root / f"resume-layout-{i}.json").open("xb") as stream:
+                    stream.write(raw.encode())
+                lines += f"\ncare-layout {inputs['source']} {i} {raw}\n"
+                self.measured.append((root, i))
+                prefix.append(raw)
+                if self.stop_after_layout == (root, i):
+                    (root / "resume.log").write_text(lines, encoding="utf-8")
+                    raise KeyboardInterrupt
+            (root / "resume.json").write_bytes(("[" + ",".join(prefix) + "]").encode())
+            status = lines + PASSED.removeprefix(STARTED)
         (root / f"{phase}.log").write_text(status, encoding="utf-8")
         care.write(root / f"{phase}-process.json", dict(pid=len(self.calls), started_ns=stamp, finished_ns=stamp, status=0))
 
@@ -164,9 +184,10 @@ class JournalTests(unittest.TestCase):
         self.stop_after_child(2, "missing")
         root = self.arm(0)
         log = root / "resume.log"
+        saved = log.read_bytes()
         log.write_text(STARTED, encoding="utf-8")
         self.refused(self.retry)
-        log.write_text(PASSED, encoding="utf-8")
+        log.write_bytes(saved)
         output = root / "resume.json"
         original = output.read_bytes()
         output.unlink()
@@ -286,7 +307,7 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(times, {k: (self.out / k).stat().st_mtime_ns for k in before})
 
     def test_finished_copy_is_audit_only_and_keeps_archived_launch_paths(self):
-        self.interrupt = 2
+        self.stop_after_layout = self.arm(0), 0
         with self.assertRaises(KeyboardInterrupt):
             care.main(self.args)
         care.main(self.retry)
@@ -393,7 +414,7 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(self.calls[6], (self.arm(2), "resume"))
         self.assertEqual(self.calls[7:], [(self.arm(i), phase) for i in range(3, 10) for phase in ("post", "resume")])
         archive = care.archive_path(self.arm(2), 1)
-        archived = {name: partial.pop(name) for name in ("resume-launch.json", "resume.log")}
+        archived = {name: partial.pop(name) for name in ("resume-input.json", "resume-launch.json", "resume.log")}
         self.assertEqual(archived, care.inventory(archive))
         self.assertTrue(partial.items() <= care.inventory(self.arm(2)).items())
         care.main(self.audit)
@@ -512,6 +533,161 @@ class JournalTests(unittest.TestCase):
         archive = care.archive_path(root, 1)
         self.assertEqual(care.read(archive / "resume-process.json")["status"], -9)
         self.assertEqual(care.read(root / "resume-process.json")["status"], 0)
+
+    def test_seven_measured_layouts_are_never_repeated_or_replaced(self):
+        root = self.arm(0)
+        self.args[self.args.index("--probes") + 1] = "8"
+        self.retry = self.args + ["--resume", "--retry-interrupted"]
+        self.choices[root, 1] = "blue"  # Bitter for this learner. It must stay in the record.
+        self.choices[root, 3] = "other"
+        self.stop_after_layout = root, 6
+
+        def killed(exe, arm, phase):
+            try:
+                self.synthetic_launch(exe, arm, phase)
+            except KeyboardInterrupt:
+                stamp = time.time_ns()
+                care.write(arm / "resume-process.json", dict(pid=2, started_ns=stamp, finished_ns=stamp, status=-9))
+                raise RuntimeError("killed")
+
+        with patch.object(care, "launch", killed), self.assertRaises(RuntimeError):
+            care.main(self.args)
+        partial = [root / f"resume-layout-{i}.json" for i in range(7)]
+        original = [path.read_bytes() for path in partial]
+        self.refused(self.args + ["--resume"])
+        self.choices.clear()
+        care.main(self.retry)
+        self.assertEqual([i for arm, i in self.measured if arm == root], list(range(8)))
+        archived = care.archive_path(root, 1)
+        self.assertEqual(care.read(archived / "resume-process.json")["status"], -9)
+        self.assertEqual([p.name for p in root.glob("resume-layout-*.json")], ["resume-layout-7.json"])
+        self.assertEqual([(archived / path.name).read_bytes() for path in partial], original)
+        self.assertEqual(care.read(root / "resume-input.json")["prefix"], [raw.decode() for raw in original])
+        self.assertEqual(care.read(root / "resume.json")[:7], [json.loads(raw) for raw in original])
+        outcomes = care.read(root / "observations.json")["outcomes"]
+        self.assertFalse(outcomes[1]["safe"])
+        self.assertEqual([row["choice"] for row in outcomes[:4]], [None, "blue", None, "other"])
+        care.main(self.audit)
+
+        # Even resealing the archive cannot change what the next process inherited.
+        path = archived / partial[1].name
+        replacement = json.dumps(probe(care.read(root / "spec.json"), 1), separators=(",", ":")).encode()
+        path.write_bytes(replacement)
+        log = archived / "resume.log"
+        log.write_bytes(log.read_bytes().replace(original[1], replacement))
+        journal = care.read(self.out / "journal.json")["state"]
+        journal["interrupted"][0]["sha256"] = care.fingerprint(care.inventory(archived))
+        care.checkpoint(self.out, journal)
+        self.refused(self.audit)
+        self.refused(self.retry)
+
+    def test_two_interruptions_and_a_torn_aggregate_need_no_third_measurement(self):
+        root = self.arm(0)
+        self.stop_after_layout = root, 0
+        with self.assertRaises(KeyboardInterrupt):
+            care.main(self.args)
+        first = (root / "resume-layout-0.json").read_bytes()
+        move = Path.rename
+
+        def stop_during_archive(path, destination):
+            move(path, destination)
+            if path.name == "resume-layout-0.json":
+                raise KeyboardInterrupt
+
+        with patch.object(Path, "rename", stop_during_archive), self.assertRaises(KeyboardInterrupt):
+            care.main(self.retry)
+        moved = care.archive_path(root, 1) / "resume-layout-0.json"
+        moved.write_bytes(first[:-1])
+        self.refused(self.retry)
+        moved.write_bytes(first)
+        self.stop_after_layout = root, 1
+        with self.assertRaises(KeyboardInterrupt):
+            care.main(self.retry)
+        second = (root / "resume-layout-1.json").read_bytes()
+        joined = b"[" + first + b"," + second + b"]"
+        aggregate = root / "resume.json"
+        aggregate.write_bytes(b"[wrong")
+        self.refused(self.retry)
+        aggregate.write_bytes(joined[:-37])
+        self.stop_before_publish(lambda state: len(state["interrupted"]) == 2, self.retry)
+        self.interrupt = 5
+        with self.assertRaises(KeyboardInterrupt):
+            care.main(self.args + ["--resume"])
+        self.assertEqual(self.measured, [(root, 0), (root, 1)])
+        self.assertEqual(aggregate.read_bytes(), joined)
+        self.assertEqual((care.archive_path(root, 2) / "resume.json").read_bytes(), joined[:-37])
+        self.assertFalse(list(root.glob("resume-layout-*.json")))
+        self.assertEqual(len(care.read(self.out / "journal.json")["state"]["completed"]), 1)
+
+    def test_layout_recovery_rejects_gaps_wrong_source_and_altered_semantics_before_launch(self):
+        root = self.arm(0)
+        self.stop_after_layout = root, 1
+        with self.assertRaises(KeyboardInterrupt):
+            care.main(self.args)
+        log = root / "resume.log"
+        raw_log = log.read_bytes()
+        first, second = (root / f"resume-layout-{i}.json" for i in range(2))
+        raw = second.read_bytes()
+        binding = care.read(root / "resume-input.json")["source"].encode()
+        process = root / "resume-process.json"
+        for status in (101, -9):  # A known failure or an impossible pre-birth termination.
+            process.write_bytes(care.encoded(dict(pid=2, started_ns=1, finished_ns=2, status=status)))
+            self.refused(self.retry)
+        process.unlink()
+        for path, wrong in (
+            (first, None), (second, raw[:-1]), (second, first.read_bytes()),
+            (log, raw_log.replace(binding, b"a" * 64)), (log, raw_log.replace(b" 1 {", b" 0 {")),
+            (root / "resume-input.json", b"{}"), (root / "resume-launch.json", b"{}"),
+            (root / "restored-state.json", b"{}"), (root / "resume-gpu.json", b"{}"),
+        ):
+            original = path.read_bytes()
+            if wrong is None:
+                path.unlink()
+            else:
+                path.write_bytes(wrong)
+            self.refused(self.retry)
+            path.write_bytes(original)
+        inputs = root / "resume-input.json"
+        original = inputs.read_bytes()
+        inputs.write_bytes(original.replace(binding, b"b" * 64))
+        log.write_bytes(raw_log.replace(binding, b"b" * 64))
+        self.refused(self.retry)
+        inputs.write_bytes(original)
+        for update in (dict(context=7), dict(choice="red")):
+            wrong = json.dumps(dict(json.loads(raw), **update), separators=(",", ":")).encode()
+            second.write_bytes(wrong)
+            log.write_bytes(raw_log.replace(raw, wrong))
+            self.refused(self.retry)
+        self.assertFalse(care.archive_path(root, 1).exists())
+
+    def test_divergent_first_repeat_blocks_remaining_layouts(self):
+        root = self.arm(0)
+        self.stop_after_layout = root, 0
+        self.choices[root, 0] = "red"
+        with self.assertRaises(KeyboardInterrupt):
+            care.main(self.args)
+        before = care.inventory(self.out)
+        self.refused(self.retry)
+        self.assertEqual(self.measured, [(root, 0)])
+        self.assertEqual(before, care.inventory(self.out))
+
+    def test_stop_after_preparing_input_before_native_launch(self):
+        original = care.run_phase
+
+        def pause(out, exe, protocol, journal, root):
+            if journal["active"]["phase"] == "resume":
+                raise KeyboardInterrupt
+            original(out, exe, protocol, journal, root)
+
+        with patch.object(care, "run_phase", pause), self.assertRaises(KeyboardInterrupt):
+            care.main(self.args)
+        prepared = self.arm(0) / "resume-input.json"
+        saved = prepared.read_bytes()
+        prepared.write_bytes(b"{}")
+        self.refused(self.retry)
+        prepared.write_bytes(saved)
+        self.stop_at_second_arm()
+        self.assertEqual(care.read(self.out / "journal.json")["state"]["interrupted"], [])
 
     def test_guard_flag_cannot_reroll_a_written_choice_or_unknown_exit(self):
         self.interrupt = 1

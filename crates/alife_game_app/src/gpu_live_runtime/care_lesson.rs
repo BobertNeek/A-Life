@@ -505,6 +505,15 @@ fn restored(root: &Path) -> Runtime {
     rt
 }
 
+fn publish_resume(root: &Path, name: &str, raw: &str) {
+    use std::io::Write;
+
+    // An interrupted write remains visible and cannot be silently replaced.
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(root.join(name)).unwrap();
+    file.write_all(raw.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+}
+
 #[test]
 #[ignore = "private R86 GPU experiment; run under the care lesson driver"]
 fn run_care_lesson() {
@@ -517,15 +526,46 @@ fn run_care_lesson() {
     if resume {
         // The first replay tests continuity in a separate process. Every transfer
         // trial branches from the very same pre-probe save, never the last bite.
-        let mut log = Vec::new();
-        for offset in 0..spec.probes {
-            let mut rt = restored(root);
-            if offset == 0 {
-                write(root, "resume-gpu.json", rt.backend.hardware_receipt());
-            }
-            log.push(probe(&mut rt, (spec.first + offset) % 8, safe_red));
+        let input: Value = serde_json::from_slice(&fs::read(root.join("resume-input.json")).unwrap()).unwrap();
+        let source = input["source"].as_str().unwrap();
+        assert!(source.len() == 64 && source.bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut log: Vec<String> = serde_json::from_value(input["prefix"].clone()).unwrap();
+        assert!((1..=8).contains(&spec.probes) && log.len() <= spec.probes);
+        for name in ["resume.json", "resume-gpu.json", "restored-state.json"] {
+            assert!(!root.join(name).try_exists().unwrap(), "unarchived restart evidence");
         }
-        write(root, "resume.json", &log);
+        for offset in 0..spec.probes {
+            assert!(!root.join(format!("resume-layout-{offset}.json")).try_exists().unwrap(), "unarchived layout");
+        }
+        for (offset, raw) in log.iter().enumerate() {
+            let row: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(row["context"], json!((spec.first + offset) % 8));
+        }
+        let original: Value = serde_json::from_slice(&fs::read(root.join("gpu.json")).unwrap()).unwrap();
+        let restore_branch = || {
+            let rt = restored(root);
+            // Generation is local to each new backend. All hardware and driver
+            // fields must match before presenting any remaining layout.
+            let mut expected = original.clone();
+            expected["generation"] = json!(rt.backend.hardware_receipt().generation);
+            assert_eq!(serde_json::to_value(rt.backend.hardware_receipt()).unwrap(), expected);
+            rt
+        };
+        // Even a fully recorded prefix needs a successful restore receipt, but
+        // no previously measured layout is ever presented a second time.
+        let mut first = Some(restore_branch());
+        write(root, "resume-gpu.json", first.as_ref().unwrap().backend.hardware_receipt());
+        for offset in log.len()..spec.probes {
+            let mut rt = first.take().unwrap_or_else(restore_branch);
+            let raw = serde_json::to_string(&probe(&mut rt, (spec.first + offset) % 8, safe_red)).unwrap();
+            publish_resume(root, &format!("resume-layout-{offset}.json"), &raw);
+            // The driver's exclusive process log independently witnesses each
+            // file until the journal can seal the entire attempt.
+            eprintln!("\ncare-layout {source} {offset} {raw}");
+            log.push(raw);
+        }
+        // Splice original native JSON, including float spellings, without rounding.
+        publish_resume(root, "resume.json", &format!("[{}]", log.join(",")));
         return;
     }
     let mut rt = new_life(root, spec.seed);

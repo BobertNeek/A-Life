@@ -1015,8 +1015,10 @@ NATIVE_RESULT = re.compile(r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignore
 NATIVE_START = f"running 1 test\ntest {TEST} ..."
 ADAPTER_LINE = re.compile(r"adapter=.* phenotype=\S+ class=\S+ authority=true")
 KILLED = {-2, -9, -15, -1073741510, 0xC000013A, 0xFFFFFFFF}
-RESTART_FILES = {"resume.log", "resume-launch.json", "resume-process.json", "resume-gpu.json", "restored-state.json"}
-AFTER_POST = RESTART_FILES | {"resume.json", "resume-recovered.json", "observations.json"}
+LAYOUT_LOG = re.compile(r"^care-layout ([0-9a-f]{64}) ([0-7]) (\{[^\r\n]*\})$", re.MULTILINE)
+RESTART_FILES = {"resume.log", "resume-launch.json", "resume-process.json", "resume-gpu.json", "restored-state.json",
+                 "resume-input.json", "resume.json"} | {f"resume-layout-{i}.json" for i in range(8)}
+AFTER_POST = RESTART_FILES | {"resume-recovered.json", "observations.json"}
 
 
 def process_record(path):
@@ -1052,6 +1054,10 @@ def phase_result(root, phase):
     record = process_record(receipt)
     path = root / f"{phase}.log"
     log = checked_path(path).read_text(encoding="utf-8", errors="replace").strip() if os.path.lexists(path) else ""
+    if phase == "resume":
+        # These lines are checked byte for byte against the native layout files by resume_input.
+        log = LAYOUT_LOG.sub("", log).strip()
+        check("care-layout" not in log, f"unrecognized layout receipt in {root}")
     check(not re.search(r"FAILED|panicked|fatal error|error:|assertion failed|backtrace", log),
           f"failed {phase} experiment in {root}")
     result = NATIVE_RESULT.search(log)
@@ -1073,8 +1079,8 @@ def phase_result(root, phase):
     tail = log.removeprefix(NATIVE_START).strip()
     check((not log or log == "running 1 test" or log.startswith(NATIVE_START)
            and (not tail or ADAPTER_LINE.fullmatch(tail)))
-          and not any(os.path.lexists(root / name) for name in
-                      (f"{phase}.json", f"{phase}-recovered.json", "observations.json")),
+          and (phase == "resume" or not os.path.lexists(root / "post.json"))
+          and not any(os.path.lexists(root / name) for name in (f"{phase}-recovered.json", "observations.json")),
           f"ambiguous or already measured {phase} result in {root}")
     return "unfinished", record
 
@@ -1128,8 +1134,76 @@ def check_start(root, spec, starts):
     check(start == starts.setdefault(spec["seed"], start), f"unmatched starting individual in {root}")
 
 
-def replay_arm(root, spec, starts, files, recovering=None, *, launch_root=None):
+def resume_input(root, spec, files, journal, index, *, current=False, complete=False):
+    """Rebuild the one immutable layout prefix from the original attempts, in journal order."""
+    source = fingerprint({k: files[k] for k in ("spec.json", "awake.json", "awake-state.json", "post.json", "gpu.json")})
+    prefix = []
+    attempts = [archive_path(root, n) for n, entry in enumerate(journal["interrupted"], 1)
+                if entry["index"] == index and entry["phase"] == "resume"]
+    if current:
+        attempts.append(root)
+    last_end = check_receipt(root, "post")[1] if attempts else None
+    for attempt in attempts:
+        expected = dict(source=source, prefix=prefix)
+        check(checked_path(attempt / "resume-input.json").read_bytes() == encoded(expected),
+              f"changed restart source or inherited layouts in {attempt}")
+        # A guard may stop both processes before an exit can be recorded.
+        # Where receipts exist, the process that produced the prefix counts too.
+        process = process_record(attempt / "resume-process.json")
+        if process is not None:
+            check(process["started_ns"] >= last_end, f"out-of-order restart in {attempt}")
+            last_end = process["finished_ns"]
+        log = checked_path(attempt / "resume.log").read_text(encoding="utf-8")
+        records = LAYOUT_LOG.findall(log)
+        aggregate = attempt / "resume.json"
+        names = {p.name for p in attempt.iterdir() if p.name.startswith("resume-layout-")}
+        check(names == {f"resume-layout-{i}.json" for i in range(len(prefix), len(prefix) + len(records))}
+              and len(prefix) + len(records) <= spec["probes"], f"missing or extra layout in {attempt}")
+        if records or aggregate.exists():
+            check(log.strip().startswith(NATIVE_START), f"unidentified layout process in {attempt}")
+            for name in ("resume-launch.json", "restored-state.json", "resume-gpu.json"):
+                checked_path(attempt / name)
+        if (attempt / "restored-state.json").exists():
+            check(digest(attempt / "restored-state.json") == files["awake-state.json"],
+                  f"restart restored a different state in {attempt}")
+        if (attempt / "resume-gpu.json").exists():
+            original, restarted = read(root / "gpu.json"), read(attempt / "resume-gpu.json")
+            check(isinstance(restarted, dict) and object_id(restarted.get("generation"))
+                  and encoded(dict(original, generation=restarted["generation"])) == encoded(restarted),
+                  f"restart changed hardware in {attempt}")
+        for binding, offset, raw in records:
+            i = len(prefix)
+            check(binding == source and int(offset) == i
+                  and (attempt / f"resume-layout-{i}.json").read_bytes() == raw.encode(),
+                  f"changed or reordered layout {i} in {attempt}")
+            prefix.append(raw)
+        if aggregate.exists() or (complete and attempt == root):
+            raw = checked_path(aggregate).read_bytes()
+            joined = ("[" + ",".join(prefix) + "]").encode()
+            # An interrupted aggregate can only be an exact leading fragment
+            # of a full set of receipts. It is archived with the stopped process.
+            check(len(prefix) == spec["probes"] and joined.startswith(raw)
+                  and (attempt != root or not complete or joined == raw), f"changed restart results in {attempt}")
+    if prefix and not complete:
+        # The normal scorer validates a finished arm. Apply its same probe
+        # invariants before permitting any more independent observations.
+        awake = read(root / "awake-state.json")
+        contexts = {}
+        for i, raw in enumerate(prefix):
+            row = json.loads(raw)
+            context = (spec["first"] + i) % 8
+            check(isinstance(row, dict) and row.get("context") == context, f"wrong retained layout in {root}")
+            if i == 0:
+                check(encoded([row]) == encoded(read(root / "post.json")), f"divergent restart repeat in {root}")
+            contexts[context] = describe_probe(spec, row, awake)
+            if (context ^ 1) in contexts:
+                check_reversal(contexts[context & ~1], contexts[context | 1])
+    return dict(source=source, prefix=prefix)
+
+
+def replay_arm(root, spec, starts, files, journal, index, recovering=None, *, launch_root=None):
     check_start(root, spec, starts)
+    resume_input(root, spec, files, journal, index, current=True, complete=True)
     summary = describe(root, spec, launch_root)
     summary["save_sha256"] = files["awake.json"]
     check(len(summary["outcomes"]) == spec["probes"], f"missing probes in {root}")
@@ -1258,13 +1332,9 @@ def preserve_interruption(out, spec, journal, files):
               f"missing interrupted {phase} log in {root}")
         if phase == "resume":
             check(partial.keys() <= RESTART_FILES, f"unknown restart evidence in {root}")
-            if "restored-state.json" in partial:
-                check(partial["restored-state.json"] == files["awake-state.json"],
-                      f"restart restored a different state in {root}")
-            if "resume-gpu.json" in partial:
-                original, restarted = read(root / "gpu.json"), read(root / "resume-gpu.json")
-                check(all(original[k] == restarted[k] for k in ("backend_api", "adapter_name", "vendor_id", "device_id")),
-                      f"restart changed hardware in {root}")
+            if "resume-launch.json" in partial:
+                check_environment(root, "resume")
+            resume_input(root, spec, files, journal, len(journal["completed"]), current=True)
         current["archiving"] = partial
         checkpoint(out, journal)
     if phase == "post":
@@ -1323,7 +1393,8 @@ def seal_post(out, root, spec, journal, starts, files, recovering=False):
 
 def finish_arm(out, root, spec, journal, starts, files, recovering=False):
     check(journal["active"]["post"].items() <= files.items(), f"resume changed the source evidence in {root}")
-    summary = replay_arm(root, spec, starts, files, journal["active"] if recovering else None)
+    summary = replay_arm(root, spec, starts, files, journal, len(journal["completed"]),
+                         journal["active"] if recovering else None)
     if recovering and (root / "resume-recovered.json").exists():
         files["resume-recovered.json"] = digest(root / "resume-recovered.json")
     if "observations.json" not in files:
@@ -1340,7 +1411,8 @@ def recover_arm(out, spec, journal, starts, files, retry):
     phase = current["phase"]
     root = arm_dir(out, spec)
     if "archiving" not in current:
-        if phase == "resume" and files == current["post"] and "stopped" not in current:
+        if (phase == "resume" and "stopped" not in current
+                and files.keys() - current["post"].keys() <= {"resume-input.json"}):
             return None  # Between the two processes. There was no restart to retry.
         if phase_result(root, phase)[0] != "unfinished":
             if phase == "resume":
@@ -1364,8 +1436,15 @@ def collect_arm(out, exe, protocol, journal, spec, starts):
         run_phase(out, exe, protocol, journal, root)
         seal_post(out, root, spec, journal, starts, inventory(root))
     else:
-        check(journal["active"]["phase"] == "resume" and inventory(root) == journal["active"]["post"],
+        check(journal["active"]["phase"] == "resume"
+              and {k: v for k, v in inventory(root).items() if k != "resume-input.json"} == journal["active"]["post"],
               f"cannot restart without the sealed original post in {root}")
+    inputs = resume_input(root, spec, journal["active"]["post"], journal, len(journal["completed"]))
+    path = root / "resume-input.json"
+    if os.path.lexists(path):
+        check(checked_path(path).read_bytes() == encoded(inputs), f"changed restart inputs in {root}")
+    else:
+        write(path, inputs)
     run_phase(out, exe, protocol, journal, root)
     return finish_arm(out, root, spec, journal, starts, inventory(root))
 
@@ -1403,7 +1482,8 @@ def run(out, args):
             if predecessor and len(summaries) == len(predecessor["completed"]):
                 check(predecessor["active"]["post"].items() <= files.items(), f"pending commit replaced post in {root}")
             check("observations.json" in files, f"missing observations in {root}")
-            summaries.append(replay_arm(root, spec, starts, files, launch_root=arm_dir(launch_out, spec)))
+            summaries.append(replay_arm(root, spec, starts, files, journal, len(summaries),
+                                        launch_root=arm_dir(launch_out, spec)))
 
         if args.audit_only:
             check(journal["finished"], f"incomplete experiment: verified {len(summaries)} of {len(plan)} arms")
