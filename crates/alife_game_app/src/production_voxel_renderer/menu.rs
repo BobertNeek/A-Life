@@ -157,7 +157,7 @@ const QUIT_STOPPED: [(Action, &str); 2] =
 const STOPPED: [(Action, &str); 1] = [(Action::Quit, "Quit…")];
 const STOPPED_WARNING: &str = "This session has stopped and can’t save.\nQuitting loses changes since the last save.";
 const STOPPED_NOTICE: &str = "This session has stopped.\nYou can reopen your last save after quitting.";
-const LOAD_WARNING: &str = "Load replaces this world.\nUnsaved changes are lost.";
+const LOAD_WARNING: &str = "Load the current Island?\nUnsaved changes will be lost.";
 const QUIT_WARNING: &str = "Couldn’t save your world.\nQuitting now will lose changes since your last save.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -230,6 +230,7 @@ impl QuitPersistence {
 #[derive(Clone)]
 pub(super) struct SelectedSave {
     pub(super) path: PathBuf,
+    prompt: String,
     #[cfg(feature = "gpu-runtime")]
     pub(super) digest: crate::GpuSaveManifestDigest,
 }
@@ -849,6 +850,23 @@ struct MenuButton {
 struct Status;
 #[derive(Component)]
 struct LoadWarning;
+#[derive(Component)]
+struct SaveHeading(Screen);
+
+// The visible warning and the dialog announced to screen readers must describe
+// the same selection. Refresh only when entering a screen or a scan completes.
+fn set_save_heading(world: &mut World, screen: Screen, heading: &str) {
+    for (marker, mut text) in world.query::<(&SaveHeading, &mut Text)>().iter_mut(world) {
+        if marker.0 == screen && text.0 != heading {
+            text.0 = heading.to_owned();
+        }
+    }
+    for (panel, mut node) in world.query::<(&MenuPanel, &mut AccessibilityNode)>().iter_mut(world) {
+        if panel.0 == screen && node.label() != Some(heading) {
+            node.set_label(heading);
+        }
+    }
+}
 
 pub(super) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
     let mut state = MenuState::default();
@@ -1029,6 +1047,7 @@ fn spawn_ui(world: &mut World) {
                         }
                         Screen::Main => {
                             panel.spawn((
+                                SaveHeading(screen),
                                 paper::text("Sanctuary", 20.0),
                                 Node { width: Val::Percent(100.0), margin: UiRect::bottom(Val::Px(3.0)), ..default() },
                                 TextLayout::justify(Justify::Center),
@@ -1048,7 +1067,7 @@ fn spawn_ui(world: &mut World) {
                                 Name::new("Load warning: current world replacement and unsaved changes"),
                                 LoadWarning,
                                 ImageNode::new(glyphs.warning.clone()).with_color(paper::CORAL),
-                                accessible(Role::Image, LOAD_WARNING),
+                                accessible(Role::Image, "Unsaved changes will be lost."),
                                 Node {
                                     height: Val::Px(36.0),
                                     width: Val::Px(36.0),
@@ -1057,7 +1076,12 @@ fn spawn_ui(world: &mut World) {
                                     ..default()
                                 },
                             ));
-                            panel.spawn((paper::text("Unsaved Changes", 16.0), TextLayout::justify(Justify::Center)));
+                            panel.spawn((
+                                SaveHeading(screen),
+                                paper::text(LOAD_WARNING, 16.0),
+                                Node { width: Val::Percent(100.0), ..default() },
+                                TextLayout::justify(Justify::Center),
+                            ));
                         }
                         _ => {}
                     }
