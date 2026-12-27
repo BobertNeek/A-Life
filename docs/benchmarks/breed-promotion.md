@@ -100,8 +100,32 @@ Read `new_frozen_misses` and `capability_room_losses` alongside `observed_drops`
 
 `comparison.json` records the holds. No private layout is opened. Long Gardens begins with a training-life retention stage requiring a living Current and actor/value state. A promoted catalog has no such training provenance. The script leaves that track ungraded and produces no overall capability percentage. Independent blind parity or improvement, private survival qualification and the official v3 operator process remain outstanding. A full public run exits 3 while held. A successful selection or smoke exits 0. A missing or failed run is unusable evidence.
 
+### Continue after a foreground guard stop
+
+Use an existing immutable catalog and selection receipt. Start in a **new** comparison directory with the lab foreground guard supervising the following command directly. Keep the guard's logs and receipts outside that directory. The checker still uses the lab GPU queue. Only the external guard monitors foreground applications.
+
+```powershell
+$compare = @('-3.14', '-B', 'scripts/check_breed_promotion.py',
+  '--exe', $exe, '--lab', $lab, '--snapshot', $snapshot,
+  '--organism-id', $organismId, '--verification-seed', $verificationSeed,
+  '--breed', $breed, '--selection', $receipt, '--output', $comparisonDir)
+py @compare --resumable
+```
+
+After the guard stops the process tree, supply its exit-75 `.run.json` as `$stop`. Run under the guard again from the same checkout with the same arguments. Each further stop requires the receipt for that particular invocation.
+
+```powershell
+py @compare --resume $stop
+```
+
+The guard receipt must contain the original `cmd` array (including `py -3.14 -B` or `python -B`, script and exact arguments), absolute working `directory`, Python or launcher `pid`, integer `pending_ns`, `begin_ns` and `end_ns` in Unix nanoseconds, numeric `elapsed_seconds` and integer `exit_code` 75. The window must cover this attempt. Preserve the original receipts. The checker relies on the trusted host guard for the reason the process stopped. A native failure, including a native exit of 75, invalidates the comparison.
+
+The first invocation repeats the cold selection check. Recovery starts once `inputs.json` and `progress.json` exist. Resume reopens the source and checks the same inputs, catalog, protocol, public layouts, sampler, adapter and slot count. A room pass becomes reusable after all its suites and mirrored rooms finish and the native panel shuts down successfully. The Island is a separate unit. The checker reuses the complete prefix in order, including exact room fractions, and reruns only an unfinished unit from its opening.
+
+Keep the whole directory together. `progress.json` retains the stop receipts and hashes of the published and interrupted evidence. Unfinished files remain under `attempt-*.partial`. Missing or edited evidence, ambiguous unsealed native output and failed or completed comparisons cannot be resumed. A guarded full comparison retains the same three rounds, evidence scope and held exit 3.
+
 ## Reproduce the focused check
 
 Build the same binary with `--features hot-weight-workbench,world-epoch,gpu-tests` to enable `fixture NEW_DIRECTORY`. The synthetic fixture creates one juvenile and one genetic descendant, uses the test age shortcut and sets high fatigue and sleep pressure after eight native GPU decisions. The native fatigue scheduler must complete a cycle and turn a zero lifetime bank into a nonzero one. Use organism 2 from `world.json` and `world-assets` with verification seed 61430. The full public comparison rejects this test fixture. The smoke checks Tier-0 and development admission, six mirrored 96-decision food, contact and speech rooms, then two Island ticks per arm. It cannot demonstrate deployment readiness or attribute a skill to learning alone.
 
-Run `python -B scripts/test_check_breed_promotion.py` for gate failure cases. Run the focused Rust fixture with `cargo test --locked -j 2 -p alife_game_app --features gpu-tests --lib founder_promotion -- --test-threads=1` when the local GPU is available. Keep automated runs silent and use the local lab GPU queue for shared hardware.
+Run `py -3.14 -B -m unittest discover -s scripts -p "test_*breed*.py"` for gate failure cases and synthetic guard stops. Run the focused Rust fixture with `cargo test --locked -j 2 -p alife_game_app --features gpu-tests --lib founder_promotion -- --test-threads=1` when the local GPU is available. Keep automated runs silent and use the local lab GPU queue for shared hardware.

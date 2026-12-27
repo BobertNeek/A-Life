@@ -6,16 +6,18 @@ import argparse
 import hashlib
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from fractions import Fraction
 from pathlib import Path
 from statistics import mean
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+import breed_comparison_resume as recovery
 import n2048_rooms as rooms
 import n2048_scoring as survival
-from run_world_epoch import snapshot_run, verify_publication
+from run_world_epoch import snapshot_run, unique_object, verify_publication
 
 SCRIPTS = Path(__file__).resolve().parent
 PARENT = "17ecdfcb365ebe75505839e132d3645245eecaf9c89ca34e731c4edc82b8c965"
@@ -44,7 +46,7 @@ def sha(path):
 
 
 def read(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object)
 
 
 def write(path, obj):
@@ -200,13 +202,8 @@ def source_kind(receipt):
     return "epoch-publication"
 
 
-def select(args):
-    require(args.organism_id and args.verification_seed and args.verification_seed > 0,
-            "Supply --organism-id and a fresh --verification-seed")
+def source_files(args):
     require((args.snapshot is None) == (args.assets is not None), "Use --snapshot or --save with --assets")
-    require((args.breed and args.selection and not args.select_only and not args.name)
-            or (not args.breed and not args.selection and args.name),
-            "Use --name for a new export or --breed and --selection for a fresh recheck")
     files = [args.exe]
     if args.snapshot:
         args.save = args.snapshot / "save.json"
@@ -216,7 +213,16 @@ def select(args):
     files.append(args.save)
     if args.breed:
         files.extend([args.breed, args.selection])
-    pins = pin(files)
+    return files
+
+
+def select(args):
+    require(args.organism_id and args.verification_seed and args.verification_seed > 0,
+            "Supply --organism-id and a fresh --verification-seed")
+    require((args.breed and args.selection and not args.select_only and not args.name)
+            or (not args.breed and not args.selection and args.name),
+            "Use --name for a new export or --breed and --selection for a fresh recheck")
+    pins = pin(source_files(args))
     before = inspect_source(args)
     require(before["world_seed"] != args.verification_seed, "Verification must use a different world")
     require(args.select_only or args.smoke or before["test_fixture"] is False, "Fixtures are for smoke only")
@@ -259,6 +265,35 @@ def select(args):
         pins = {**catalog, **pins}
     check_pins(pins)
     return manifest, receipt, before, pins
+
+
+def settings(args):
+    paths = ("exe", "lab", "snapshot", "save", "assets", "breed", "selection", "output")
+    return dict(paths={k: str(getattr(args, k)) if getattr(args, k) else None for k in paths},
+                organism_id=args.organism_id, verification_seed=args.verification_seed, slots=args.slots,
+                python=sys.version, interpreter=sys.executable)
+
+
+def resume_selection(args, inputs):
+    """Reopen the source, never select again or adopt a replacement receipt."""
+    files = source_files(args)
+    saved = inputs["continuation"]
+    require(same_json(settings(args), saved["settings"]), "Comparison settings changed")
+    for name in saved["catalog"]:
+        relative = Path(name)
+        require(not relative.anchor and ".." not in relative.parts, "Unsafe catalog path")
+        asset = args.breed.parent / relative
+        require(asset.resolve(strict=True) == asset, "Catalog alias changed")
+        files.append(asset)
+    pins = {str(path): inputs["sha256"][str(path)] for path in files}
+    check_pins(pins)  # Before starting even the native read-only inspection.
+    receipt = read(args.selection)
+    require(same_json(receipt, inputs["selection"]), "Changed original selection")
+    before = inspect_source(args)
+    require(recovery.fingerprint(before) == saved["inspection_sha256"], "Original source changed")
+    validate_selection(receipt, before, read(args.breed), args.organism_id, args.verification_seed)
+    check_pins(pins)
+    return args.breed, receipt, before, pins
 
 
 def bind(subject, role, candidate_sha, selection):
@@ -304,7 +339,7 @@ def checked_rows(packet, cut, ids, horizon):
     return rows
 
 
-def open_lab(root):
+def open_lab(root, expected=None):
     """Read the locked contract and verify only public files. Never enumerate held designs."""
     stage = root / "runs/stage7-scorecard-v2"
     designs = stage / "designs"
@@ -319,7 +354,10 @@ def open_lab(root):
     paths += [SCRIPTS / name for name in (
         "check_breed_promotion.py", "n2048_rooms.py", "n2048_scoring.py",
         "run_qualia_workbench_card.py", "qualia_v3/judge.py", "qualia_v3/observe.py",
-        "qualia_workbench_v3_terrain.py")]
+        "qualia_workbench_v3_terrain.py", "qualia_workbench_v3_screen.py", "qualia_v3/flat.py",
+        "run_hot_weight_workbench_capacity.py", "run_world_epoch.py", "breed_comparison_resume.py")]
+    if expected is not None:
+        check_pins({str(p): expected[str(p)] for p in paths})
     base = read(paths[0])
     require(base["name"] == "R86" and base["sha256"] == sha(parent) == PARENT
             and (root / base["checkpoint"]).resolve() == parent.resolve(), "Certified parent changed")
@@ -370,6 +408,16 @@ def open_lab(root):
     return parent, designs, rules["frozen_core_guard_min_score"], g4, fresh_gate, lab_gpu_access, paths
 
 
+def panel_slots(loaded, slots):
+    require(loaded["schema"] == "qualia.breed.panel.v1" and loaded["revision"] == "0"
+            and loaded["world_tick"] == loaded["subject"]["birth_tick"] == 3074
+            and loaded["subject"]["organism_id"] == 3 and loaded["sampler"]["counter"] == 0,
+            "Expected the fresh published receiver")
+    admitted = loaded["admitted_wave_slots"]
+    require(type(admitted) is int and 0 < admitted <= slots, "Invalid GPU slot admission")
+    return admitted
+
+
 @contextmanager
 def panel(exe, parent, source, slots, g4):
     # Same request framing and chunking as the lab. The receiver is born once
@@ -380,13 +428,8 @@ def panel(exe, parent, source, slots, g4):
             packet = json.loads(proc.stdout.readline())
             require(packet.get("id") == "birth" and packet["ok"], "Missing native birth receipt")
             loaded = packet["result"]
-            require(loaded["schema"] == "qualia.breed.panel.v1" and loaded["revision"] == "0"
-                    and loaded["world_tick"] == loaded["subject"]["birth_tick"] == 3074
-                    and loaded["subject"]["organism_id"] == 3 and loaded["sampler"]["counter"] == 0,
-                    "Expected the fresh published receiver")
             client = g4.WorkbenchClient(proc)
-            client.slots = loaded["admitted_wave_slots"]
-            require(0 < client.slots <= slots, "Invalid GPU slot admission")
+            client.slots = panel_slots(loaded, slots)
             yield client, loaded
             client.call("shutdown")
             require(proc.wait(timeout=120) == 0, "Native comparison failed at shutdown")
@@ -406,11 +449,13 @@ def probe(client, name, suite, horizon):
     return checked_rows(packet, name, ids, horizon)
 
 
-def survival_rooms(client, parent, seed, smoke):
+def survival_rooms(client, parent, seed, smoke, expected_layout=None):
     # R86 supplies coordinates for both arms. The client already holds the
     # selected receiver, and the room generator has no access to its weights.
     layouts = rooms.suite(parent, seed)
     batches = list(rooms.batches(layouts))
+    if expected_layout is not None:
+        require(recovery.fingerprint(batches) == expected_layout, "Public room layouts changed")
     require(sum(len(b) for _, b in batches) == 58, "Wrong mirrored public room count")
     if smoke:
         # Actual fresh-situation behavior at the published short horizon.
@@ -450,7 +495,13 @@ def tier_zero(client, gate, floor, smoke):
     return result
 
 
-def capability(client, loaded, g4, designs, exe, source, seed, output, smoke):
+def suite_summary(designs, case, seed, block):
+    ids = set(read(designs / case / f"{seed}.json")["bindings"])
+    require(ids == set(block["outcomes"]) and len(ids) == block["summary"]["rooms"], "Missing capability rows")
+    return block["summary"]
+
+
+def capability(client, loaded, g4, designs, exe, source, seed, output, smoke, record=write):
     require(seed in DEV, "Only public capability layouts are accepted")
     if smoke:
         spec = read(designs / "danger-select" / f"{seed}.json")["suite"][0]
@@ -461,11 +512,32 @@ def capability(client, loaded, g4, designs, exe, source, seed, output, smoke):
                                              shared_client=client, shared_loaded=loaded)
         require(name == case and set(blocks) == {str(seed)}, "Wrong development suite or layout")
         block = blocks[str(seed)]
-        ids = set(read(designs / case / f"{seed}.json")["bindings"])
-        require(ids == set(block["outcomes"]) and len(ids) == block["summary"]["rooms"], "Missing capability rows")
-        write(output / f"{case}.json", block)
-        result[case] = block["summary"]
+        result[case] = suite_summary(designs, case, seed, block)
+        record(output / f"{case}.json", block)
     return result
+
+
+def room_record(sides, exact):
+    record = {}
+    for side, (rates, observations) in sides.items():
+        record[side] = dict(rates={k: float(v) for k, v in rates.items()}, observations=observations)
+        if exact:
+            # The scorer aggregates fractions. A float round trip can change a grade.
+            record[side]["ratios"] = {k: str(Fraction(v)) for k, v in rates.items()}
+    return record
+
+
+def restore_rooms(folder, designs, cases, seed, arm, first):
+    if first:
+        arm["tier_zero"] = read(folder / "tier-zero.json")
+    arm["capability"][str(seed)] = {
+        case: suite_summary(designs, case, seed, read(folder / f"{case}.json")) for case in cases}
+    record = read(folder / "rooms.json")
+    sides = {side: ({k: Fraction(v) for k, v in data["ratios"].items()}, data["observations"])
+             for side, data in record.items()}
+    require(set(sides) == {"L", "R"} and same_json(record, room_record(sides, True)),
+            "Inconsistent exact room observations")
+    return sides
 
 
 def lost_observations(before, after):
@@ -486,10 +558,21 @@ def lost_observations(before, after):
     return drops
 
 
-def island(exe, parent, source, role, seed, smoke, selection, candidate_sha, adapter):
+def island(exe, parent, source, role, seed, smoke, selection, candidate_sha, adapter, capture=None):
     ticks = 2 if smoke else survival.FULL_TICKS
-    raw = subprocess.check_output([exe, "island", parent, source, str(seed), str(ticks)])
-    data = json.loads(raw)
+    command = [exe, "island", parent, source, str(seed), str(ticks)]
+    if capture is None:
+        data = json.loads(subprocess.check_output(command))
+    else:
+        # Preserve native stdout even if the entire process tree is stopped.
+        with capture.open("xb") as out:
+            subprocess.run(command, stdout=out, check=True)
+        data = read(capture)
+    return check_island(data, role, seed, smoke, selection, candidate_sha, adapter)
+
+
+def check_island(data, role, seed, smoke, selection, candidate_sha, adapter):
+    ticks = 2 if smoke else survival.FULL_TICKS
     require(data["schema"] == "qualia.breed.island.v1" and len(data["subjects"]) == 4
             and len({s["organism_id"] for s in data["subjects"]}) == 4, "Missing Island founders")
     for subject in data["subjects"]:
@@ -497,7 +580,7 @@ def island(exe, parent, source, role, seed, smoke, selection, candidate_sha, ada
         require(subject["birth_tick"] == 0, "Non-juvenile Island start")
     report = data["report"]
     digest = PARENT if role == "parent" else candidate_sha
-    require(hardware(report["hardware"]) == adapter and report["checkpoint_sha256"] == digest
+    require(same_json(hardware(report["hardware"]), adapter) and report["checkpoint_sha256"] == digest
             and report["seed"] == seed and report["ticks_requested"] == ticks
             and report["eat_interaction_protocol"] == rooms.EAT_INTERACTION_PROTOCOL
             and report["execution_backend"] == "gpu_authoritative"
@@ -572,9 +655,38 @@ def compare(rounds):
             "observed_drops": sorted(k for k, v in comparisons.items() if v["delta"] < 0)}
 
 
-def measure(args, manifest, selection, inspected_source, original_pins):
+@contextmanager
+def room_pass(args, directory, replay, parent, source, g4, access):
+    if replay:
+        loaded = read(directory / "admission.json")
+        yield None, loaded, panel_slots(loaded, args.slots)
+    else:
+        directory.mkdir(parents=True)
+        with access.lab_gpu(), panel(args.exe, parent, source, args.slots, g4) as (client, loaded):
+            yield client, loaded, client.slots
+
+
+def match_panel(loaded, slots, role, candidate_sha, selection, fixed, journal):
+    bind(loaded["subject"], role, candidate_sha, selection)
+    if role == "candidate":
+        require(loaded["topology_blake3"] == selection["topology_blake3"],
+                "The evaluated GPU graph differs from the selected adult")
+    current = (hardware(loaded["hardware"]), loaded["sampler"], slots)
+    if fixed is None:
+        if journal:
+            journal.pin_panel(current)
+        return current
+    require(same_json(fixed, current), "Adapter, sampler or slot count changed between runs")
+    return fixed
+
+
+def measure(args, manifest, selection, inspected_source, original_pins, journal=None):
     check_pins(original_pins)
-    parent, designs, floor, g4, fresh_gate, access, files = open_lab(args.lab)
+    expected = journal.inputs["sha256"] if journal and journal.inputs else None
+    lab = open_lab(args.lab, expected) if expected else open_lab(args.lab)
+    parent, designs, floor, g4, fresh_gate, access, files = lab
+    if journal:
+        files = [*files, Path(sys.executable)]
     pins = {**pin(files), **original_pins}
     candidate_sha = pins[str(manifest)]
     require(candidate_sha != PARENT and (args.smoke or selection["test_fixture"] is False),
@@ -586,52 +698,91 @@ def measure(args, manifest, selection, inspected_source, original_pins):
                   "source_save_blake3": selection["source_save_blake3"], "last_trigger": selection["gpu_last_trigger"],
                   "uninterrupted_history_verified": False, "world_epoch": selection.get("world_epoch")}
     inputs = args.output / "inputs.json"
-    write(inputs, {"sha256": pins, "candidate_sha256": candidate_sha, "selection": selection,
-                   "provenance": provenance, "slots": args.slots, "smoke": args.smoke})
-    pins.update(pin([inputs]))
+    record = {"sha256": pins, "candidate_sha256": candidate_sha, "selection": selection,
+              "provenance": provenance, "slots": args.slots, "smoke": args.smoke}
+    pairs = list(zip(survival.DEV_SEEDS, DEV, strict=True))
+    if journal:
+        catalog = sorted(Path(p).relative_to(manifest.parent).as_posix() for p in original_pins
+                         if Path(p).is_relative_to(manifest.parent) and Path(p) != manifest)
+        layouts = {str(seed): recovery.fingerprint(list(rooms.batches(rooms.suite(parent, seed))))
+                   for seed, _ in pairs}
+        record["continuation"] = dict(settings=settings(args), catalog=catalog,
+                                      inspection_sha256=recovery.fingerprint(inspected_source),
+                                      suites=list(g4.ALL_SUITES), layouts=layouts, ticks=survival.FULL_TICKS,
+                                      schedule=[[n + 1, seed, dev, role] for n in range(ROUNDS)
+                                                for i, (seed, dev) in enumerate(pairs) for role in order(n, i)])
+    if not journal or journal.inputs is None:
+        write(inputs, record)
+    if journal:
+        journal.prepare(record)
+    pins = {**pins, **pin([inputs])}
+
+    def stage(kind, target):
+        if journal:
+            return journal.stage(kind, target, lambda: check_pins(pins))
+        return nullcontext((target, False))
+
+    def record_room(path, data):
+        write(path, data)
+        if journal:
+            journal.observe(path)
+
+    def publish(kind, target, value):
+        with stage(kind, target) as (path, replay):
+            if replay:
+                require(same_json(read(path), value), "Recomputed comparison summary changed")
+            else:
+                write(path, value)
+
     results = []
     losses = []
-    fixed = None
+    fixed = journal.state["panel"] if journal else None
     for index in range(1 if args.smoke else ROUNDS):
         arms = {role: {"capability": {}} for role in ("parent", "candidate")}
         trials = {role: [] for role in arms}
-        for position, (seed, dev) in enumerate(zip(survival.DEV_SEEDS, DEV, strict=True)):
+        for position, (seed, dev) in enumerate(pairs):
             if args.smoke and position:
                 break
             opening = None
             for role in order(index, position):
                 output = args.output / f"round-{index+1}" / str(seed) / role
-                output.mkdir(parents=True)
                 source = manifest if role == "candidate" else "parent"
                 arm = arms[role]
-                with access.lab_gpu(), panel(args.exe, parent, source, args.slots, g4) as (client, loaded):
-                    bind(loaded["subject"], role, candidate_sha, selection)
-                    if role == "candidate":
-                        require(loaded["topology_blake3"] == selection["topology_blake3"],
-                                "The evaluated GPU graph differs from the selected adult")
-                    current = (hardware(loaded["hardware"]), loaded["sampler"], client.slots)
-                    if fixed is None:
-                        fixed = current
-                    require(fixed == current, "Adapter, sampler or slot count changed between runs")
-                    write(output / "admission.json", loaded)
-                    if position == 0:
-                        arm["tier_zero"] = tier_zero(client, fresh_gate(), floor, args.smoke)
-                        write(output / "tier-zero.json", arm["tier_zero"])
-                    arm["capability"][str(dev)] = capability(client, loaded, g4, designs, args.exe, source,
-                                                              dev, output, args.smoke)
-                    sides = survival_rooms(client, parent, seed, args.smoke)
-                    write(output / "rooms.json", sides if args.smoke else {
-                        side: {"rates": {k: float(v) for k, v in rates.items()}, "observations": info}
-                        for side, (rates, info) in sides.items()})
-                with access.lab_gpu():
-                    data, grades = island(args.exe, parent, source, role, seed, args.smoke, selection,
-                                          candidate_sha, fixed[0])
-                write(output / "island.json", data)
-                if opening is None:
-                    opening = data["opening_blake3"]
-                require(opening == data["opening_blake3"], "Unmatched Island openings")
+                with stage("rooms", output) as (directory, replay):
+                    if journal and not replay:
+                        check_pins(pins)
+                    with room_pass(args, directory, replay, parent, source, g4, access) as (client, loaded, slots):
+                        fixed = match_panel(loaded, slots, role, candidate_sha, selection, fixed, journal)
+                        if replay:
+                            sides = restore_rooms(directory, designs, g4.ALL_SUITES, dev, arm, position == 0)
+                        else:
+                            record_room(directory / "admission.json", loaded)
+                            if position == 0:
+                                arm["tier_zero"] = tier_zero(client, fresh_gate(), floor, args.smoke)
+                                record_room(directory / "tier-zero.json", arm["tier_zero"])
+                            arm["capability"][str(dev)] = capability(client, loaded, g4, designs, args.exe, source,
+                                                                     dev, directory, args.smoke, record_room)
+                            sides = survival_rooms(client, parent, seed, args.smoke,
+                                                   layouts[str(seed)] if journal else None)
+                    if not replay:
+                        write(directory / "rooms.json", sides if args.smoke else room_record(sides, bool(journal)))
+                with stage("island", output / "island.json") as (path, replay):
+                    if replay:
+                        data, grades = check_island(read(path), role, seed, False, selection, candidate_sha, fixed[0])
+                    else:
+                        if journal:
+                            check_pins(pins)
+                        with access.lab_gpu():
+                            data, grades = island(args.exe, parent, source, role, seed, args.smoke, selection,
+                                                  candidate_sha, fixed[0], path if journal else None)
+                        if not journal:
+                            write(path, data)
+                            check_pins(pins)
+                    if opening is None:
+                        opening = data["opening_blake3"]
+                    require(isinstance(opening, str) and opening and opening == data["opening_blake3"],
+                            "Unmatched Island openings")
                 trials[role].append((seed, sides, grades))
-                check_pins(pins)
             if not args.smoke:
                 folder = args.output / f"round-{index+1}" / str(seed)
                 for case in g4.ALL_SUITES:
@@ -642,7 +793,7 @@ def measure(args, manifest, selection, inspected_source, original_pins):
         if not args.smoke:
             for role, arm in arms.items():
                 arm["survival"] = survival.score(trials[role], qualify=False)
-        write(args.output / f"round-{index+1}" / "summary.json", arms)
+        publish("summary", args.output / f"round-{index+1}" / "summary.json", arms)
         results.append(arms)
     report = {"schema": "qualia.breed.public-comparison.v1", "tier_expansion": "held", "official": False,
               "provenance": provenance,
@@ -652,7 +803,7 @@ def measure(args, manifest, selection, inspected_source, original_pins):
         report.update(compare(results))
         report["capability_room_losses"] = losses
     recheck_source(args, inspected_source, pins)
-    write(args.output / "comparison.json", report)
+    publish("report", args.output / "comparison.json", report)
     return report
 
 
@@ -660,7 +811,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--lab", type=Path, default=Path(r"D:\Qualia-Local-Lab-20261128"))
-    parser.add_argument("--output", type=Path, required=True, help="New output directory")
+    parser.add_argument("--output", type=Path, required=True, help="New directory, or the original one with --resume")
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--save", type=Path, help="Standalone production save for private comparison, requires --assets")
     src.add_argument("--snapshot", type=Path, help="Reviewed World Epoch snapshot, selection requires world-epoch")
@@ -675,7 +826,16 @@ def main():
     modes.add_argument("--select-only", action="store_true", help="Export and verify cold birth only")
     modes.add_argument("--smoke", action="store_true", help="Unscored native admission and execution checks")
     modes.add_argument("--diagnose-recovery", action="store_true", help="Assisted sleep in a disposable copy, no breed")
+    modes.add_argument("--resumable", action="store_true", help="Seal each full panel and Island for guard recovery")
+    modes.add_argument("--resume", type=Path, metavar="GUARD_RECEIPT",
+                       help="Continue a --resumable comparison stopped by the foreground guard (exit 75)")
     args = parser.parse_args()
+    if args.resumable or args.resume:
+        if not (args.breed and args.selection and args.organism_id and args.verification_seed and not args.name):
+            parser.error("Guard recovery requires --breed, --selection, --organism-id and --verification-seed")
+        if args.resume:
+            recovery.plain(args.output, True)
+            recovery.plain(args.resume, False)
     args.exe = args.exe.resolve(strict=True)
     args.lab = args.lab.resolve(strict=True)
     args.output = args.output.resolve()
@@ -693,11 +853,15 @@ def main():
     if args.diagnose_recovery:
         diagnose(args)
         return
-    manifest, receipt, source, pins = select(args)
+    if not args.resume:
+        manifest, receipt, source, pins = select(args)
     if args.select_only:
         print(json.dumps(receipt, indent=2))
         return
-    result = measure(args, manifest, receipt, source, pins)
+    with recovery.session(args) as journal:
+        if args.resume:
+            manifest, receipt, source, pins = resume_selection(args, journal.inputs)
+        result = measure(args, manifest, receipt, source, pins, journal)
     print(json.dumps({k: v for k, v in result.items() if k != "paired_means"}, indent=2))
     if not args.smoke:
         # A completed public measurement is still on hold. Never let a
