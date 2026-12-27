@@ -18,3 +18,9 @@ bincode.workspace = true
 
 [features]
 n4096-selective-plasticity = []
+terrain-blockage-recall = []
+# Build context only. An experiment must be requested separately, and a
+# frontend build (including --all-features) always keeps ordinary recall.
+lab-gpu-tests = []
+lab-world-epoch = []
+game-frontend = []

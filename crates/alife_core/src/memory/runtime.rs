@@ -251,6 +251,8 @@ impl MemoryBank {
         Ok((
             PreparedMemoryRecall {
                 blockage_support: None,
+                #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+                terrain_cue: terrain_blockage::current_cue(self, draft),
                 executed_actions,
                 family_sources: None,
                 context,

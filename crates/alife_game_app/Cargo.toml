@@ -132,12 +132,15 @@ rodio = { version = "0.22", default-features = false }
 alife_semantic = { path = "../alife_semantic" }
 
 [features]
-world-epoch = ["gpu-runtime", "alife_storage/write-receipts", "alife_runtime/epoch-reader-leases"]
+# Only effective in an explicitly selected headless gpu-tests + world-epoch build.
+terrain-blockage-recall = ["alife_runtime?/terrain-blockage-recall"]
+world-epoch = ["gpu-runtime", "alife_storage/write-receipts", "alife_runtime/epoch-reader-leases", "alife_core/lab-world-epoch"]
 hot-weight-workbench = ["foundation-training", "alife_gpu_backend/hot-weight-workbench", "alife_runtime/hot-weight-workbench", "serde_json/raw_value"]
 default = []
 # Explicit engineering/review launch; not implied by production-voxel-frontend.
 qualia-village-review = ["alife_world/qualia-village-review"]
 bevy-app = [
+    "alife_core/game-frontend",
     "dep:accesskit",
     "dep:bevy",
     "dep:image",
@@ -185,6 +188,7 @@ gpu-runtime = ["dep:rayon", "dep:windows-sys", "dep:alife_archive", "dep:alife_g
 foundation-training = ["gpu-runtime", "dep:alife_training", "alife_training/receipt-lineage", "alife_runtime/training-rollout", "dep:sha2", "dep:bincode", "dep:zstd", "dep:bytemuck"]
 cpu-training = ["foundation-training", "alife_training/cpu-backend"]
 gpu-tests = [
+    "alife_core/lab-gpu-tests",
     "gpu-runtime",
     "dep:alife_training",
     "alife_gpu_backend/gpu-tests",

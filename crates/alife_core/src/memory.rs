@@ -29,6 +29,10 @@ mod drive_memory;
 mod joint_membership;
 pub use joint_membership::JointMembershipSourceV1;
 mod executed_action;
+#[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+mod terrain_blockage;
+#[cfg(test)]
+mod terrain_blockage_tests;
 pub use executed_action::{ExecutedActionMemoryV1, ExecutedActionRecallV1, ExecutionEvidenceInspectionV1};
 
 mod ingest_outcome_basis2286;
@@ -184,6 +188,8 @@ impl MemoryRecallReceipt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedMemoryRecall {
     blockage_support: Option<Vec<f32>>,
+    #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+    terrain_cue: Option<terrain_blockage::Cue>,
     executed_actions: Vec<Option<ExecutedActionRecallV1>>,
     family_sources: Option<Vec<MemoryFamilySourcesV1>>,
     context: EpisodicRetrievalContextV1,
@@ -624,6 +630,8 @@ enum MemoryBankUndoChange {
 
 #[derive(Debug)]
 pub(in crate::memory) struct MemoryBankObservationUndo {
+    #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+    previous_block: Option<terrain_blockage::RecentBlock>,
     organism_id_raw: u64,
     previous_generation: u64,
     previous_next_memory_id: u64,
@@ -927,6 +935,9 @@ impl Validate for MemoryRecord {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MemoryBank {
     config: MemoryBankConfig,
+    #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+    #[serde(skip)]
+    recent_block: Option<terrain_blockage::RecentBlock>,
     #[serde(default)]
     candidate_store: CandidateMemoryStoreV2,
     records: Vec<Option<MemoryRecord>>,
@@ -1003,6 +1014,8 @@ impl<'de> Deserialize<'de> for MemoryBank {
         }
         Ok(Self {
             config: wire.config,
+            #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+            recent_block: None,
             candidate_store: wire.candidate_store,
             records: wire.records,
             lifetime_records: wire.lifetime_records,
@@ -1019,6 +1032,8 @@ impl MemoryBank {
         config.validate_contract()?;
         Ok(Self {
             records: vec![None; config.capacity],
+            #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+            recent_block: None,
             config,
             candidate_store: CandidateMemoryStoreV2::default(),
             next_write_index: 0,
@@ -1103,6 +1118,8 @@ impl MemoryBank {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
         let (support, work) = executed_action::blockage_support(&self.candidate_store, &prepared.candidate_queries);
+        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+        let (support, work) = terrain_blockage::extend(self, prepared, support, work);
         executed_action::validate_blockage_support(Some(&support), prepared.candidate_queries.len())?;
         prepared.blockage_support = Some(support);
         prepared.receipt.execution_evidence_work = prepared.receipt.execution_evidence_work.saturating_add(work);
@@ -1386,6 +1403,8 @@ impl MemoryBank {
         receipt.validate_contract()?;
         let prepared = PreparedMemoryRecall {
             blockage_support: None,
+            #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+            terrain_cue: terrain_blockage::current_cue(self, draft),
             executed_actions,
             family_sources,
             context,
@@ -1440,6 +1459,10 @@ impl MemoryBank {
         self.observe_sealed_patch_inner(patch, runtime, false)
     }
     pub(in crate::memory) fn restore_observation_undo(&mut self, undo: MemoryBankObservationUndo) {
+        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+        {
+            self.recent_block = undo.previous_block;
+        }
         self.candidate_store.generation = undo.previous_generation;
         self.candidate_store.next_memory_id = undo.previous_next_memory_id;
         self.candidate_store.merge_count = undo.previous_merge_count;
@@ -1744,6 +1767,8 @@ impl MemoryBank {
             }
         };
         let undo = MemoryBankObservationUndo {
+            #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+            previous_block: self.recent_block,
             organism_id_raw,
             previous_generation: input_generation,
             previous_next_memory_id,
@@ -1752,6 +1777,10 @@ impl MemoryBank {
             previous_last_sequence,
             change,
         };
+        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+        {
+            self.recent_block = terrain_blockage::observe(self.recent_block, patch, kind);
+        }
         Ok((
             MemoryUpdateReceipt {
                 runtime_approximate: runtime,

@@ -363,6 +363,10 @@ impl MemorySidecarState {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
         let mut bank = self.bank.clone();
+        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+        {
+            bank.recent_block = None;
+        }
         let previous_sequence =
             bank.candidate_store.last_sequence_by_organism.get(&self.organism_id.raw()).copied().unwrap_or(0);
         for record in bank.candidate_store.records.values_mut() {
@@ -1372,6 +1376,8 @@ fn memory_bank_from_portable(asset: PortableMemoryBankAssetV2) -> Result<MemoryB
     candidate_store.rebuild_indices();
     Ok(MemoryBank {
         config,
+        #[cfg(all(feature = "terrain-blockage-recall", not(feature = "game-frontend")))]
+        recent_block: None,
         candidate_store,
         records: vec![None; config.capacity],
         next_write_index: 0,
