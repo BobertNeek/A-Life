@@ -20,6 +20,9 @@ use alife_gpu_backend::{
 
 const ID: OrganismId = OrganismId(57);
 
+#[path = "selective_grounded.rs"]
+mod grounded;
+
 fn observation(before: &BiochemistryState, audible: bool) -> (PerceptionFrame, FinalizedMemoryRecall) {
     let terrain = terrain_frame(ID, before.tick.raw());
     let sensory = if audible {

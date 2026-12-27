@@ -566,6 +566,32 @@ impl BrainPhenotype {
         Ok(self)
     }
 
+    #[cfg(feature = "n4096-selective-plasticity")]
+    pub(super) fn with_research_reserve_inputs(
+        mut self,
+        encoder: SensorEncoderPlan,
+        gains: impl IntoIterator<Item = (u32, f32)>,
+    ) -> Result<Self, ScaffoldContractError> {
+        for (id, gain) in gains {
+            let cell = self.neuron_dynamics.get_mut(id as usize).ok_or(ScaffoldContractError::PhenotypeCompile)?;
+            if cell.leak() != 0.0 || cell.bias() != 0.0 || !(gain > 0.0 && gain <= 1.0) {
+                return Err(ScaffoldContractError::PhenotypeCompile);
+            }
+            *cell = NeuronDynamics::new(
+                cell.bias(),
+                gain,
+                cell.activation(),
+                cell.activity_ema_decay(),
+                cell.metabolic_decay(),
+                cell.homeostatic_gain(),
+            );
+        }
+        self.sensor_encoder = encoder;
+        self.phenotype_hash = self.recompute_phenotype_hash()?;
+        self.validate_against(&BrainCapacityClass::n4096_research())?;
+        Ok(self)
+    }
+
     pub fn recompute_phenotype_hash(&self) -> Result<PhenotypeHash, ScaffoldContractError> {
         let mut d = CanonicalDigestBuilder::new(PHENOTYPE_DOMAIN);
         d.write_u16(self.schema_version);

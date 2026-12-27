@@ -143,7 +143,35 @@ The test reports active neurons, scheduled peers, coactivity, eligibility,
 credit lanes and actual fast-weight changes. It checks inherited traces as
 a positive control, verifies protected banks after each commit, and compares
 the entire restored checkpoint and live topology after rebuilding the plan.
-This probes passive physiology and neural support only. A subsequent test
-of useful learning needs a separate research migration with nonzero update
-gain and a grounded input path into the reserve. It should demonstrate
-coactivity before testing any action-dependent benefit.
+This probes passive physiology and neural support only.
+
+## Does interoceptive recruitment produce repeated native updates?
+
+After the unchanged migration, call
+[`SelectivePlasticityPlan::compile_grounded_reserve`](../../../crates/alife_core/src/phenotype/selective_plasticity/grounded.rs)
+with the same authenticated inputs, optional target mask, source rows
+`[6656, 6704]` and `ReserveInput::Interoceptive { postsynaptic_lane: 6 }`.
+Keep the recipe for recovery. All inherited rows stay protected. The R86
+rows carry hunger and fatigue to one lower reserve cell. A separate brain
+ATP afferent reaches that same cell. The experiment copies the two source
+encodings to their upper homologues and taps the existing ATP lane directly
+at the upper target. It copies only the three homologous update gains.
+The original scales, clamps, weights and addresses stay intact. The new
+sensor assignments and gains enter the research phenotype hash.
+
+The [hardware test](../../../crates/alife_gpu_backend/tests/gpu_contracts/selective_grounded.rs)
+compares ordinary migration, receptor recruitment alone, the same gains
+without new inputs, and the full recipe. The gain-only control can respond
+to background chemical thresholds. Four silent observations span consecutive
+metabolic boundaries. Each learning arm seals the same passive body changes
+without a physical world action. The test requires repeated coactivity,
+eligibility and fast-weight changes distinct from the gain-only control
+on both rows. It compares both protected weight banks, inherited activations,
+motor choices and every candidate logit, then checks exact recovery with a
+rebuilt plan. The isolated circuit has no action readout. Even a positive
+result cannot establish a behavioral benefit or admission to gameplay.
+
+```powershell
+cargo test --locked -j 2 -p alife_core --features n4096-selective-plasticity --lib grounded_reserve -- --test-threads=1
+cargo test --locked -j 2 -p alife_gpu_backend --features gpu-tests,n4096-selective-plasticity --test gpu_contracts grounded_reserve -- --nocapture --test-threads=1
+```

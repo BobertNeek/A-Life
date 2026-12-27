@@ -8,6 +8,9 @@ use serde::Deserialize;
 use super::{BrainPhenotype, CompiledSynapseKind, DecoderHeadKind, PhenotypeCompilerInputs, PhenotypeGrowthMigration};
 use crate::ScaffoldContractError;
 
+mod grounded;
+pub use grounded::ReserveInput;
+
 const INVALID: ScaffoldContractError = ScaffoldContractError::PhenotypeCompile;
 
 /// Without an audited source mask the conservative experiment protects the
@@ -258,6 +261,97 @@ mod tests {
         let source = PhenotypeCompiler::compile_validated(&inputs, &BrainCapacityClass::n2048()).unwrap();
         let growth = PhenotypeGrowthMigration::compile_n2048_to_n4096(&source, &inputs).unwrap();
         (inputs, source, growth)
+    }
+
+    #[test]
+    fn grounded_reserve_preserves_anchors_and_only_opens_verified_body_routes() {
+        use crate::SensorEncoderSourceGroup::Homeostasis;
+        let (inputs, source, growth) = fixture();
+        let base = &growth.phenotype;
+        // R86 hunger and fatigue converge on the same cell as brain ATP.
+        let templates = [6656, 6704];
+        for (id, neuron, lane) in [(6656_usize, 256, 0), (6704, 259, 1), (6768, 263, 6)] {
+            let row = &source.synapses()[id];
+            assert_eq!((row.source(), row.target()), (neuron, 1968));
+            assert!(source.sensor_encoder().assignments().iter().any(|a| {
+                a.target_neuron() == neuron && a.source_group() == Homeostasis && a.source_index() == lane
+            }));
+        }
+        let grounded = ReserveInput::Interoceptive { postsynaptic_lane: 6 };
+        let compile = |rows: &[u32], mode, mask: Option<&str>| {
+            SelectivePlasticityPlan::compile_grounded_reserve(&source, &inputs, &growth, mask, rows, mode)
+        };
+        let dormant = SelectivePlasticityPlan::compile(
+            &source,
+            &inputs,
+            &growth,
+            SourceProtection::AllInherited,
+            None,
+            &templates,
+        )
+        .unwrap();
+        let gain = compile(&templates, ReserveInput::GainOnlyControl, None).unwrap();
+        let plan = compile(&templates, grounded, None).unwrap();
+        let brain = plan.phenotype();
+        assert_eq!(dormant.phenotype().neuron_dynamics(), base.neuron_dynamics());
+        assert_eq!(gain.phenotype().neuron_dynamics(), brain.neuron_dynamics());
+        assert_eq!(gain.phenotype().sensor_encoder(), base.sensor_encoder());
+        assert_ne!(dormant.phenotype().phenotype_hash(), gain.phenotype().phenotype_hash());
+        assert_ne!(gain.phenotype().phenotype_hash(), brain.phenotype_hash());
+        for control in [&dormant, &gain] {
+            assert_eq!(control.recruited(), plan.recruited());
+            assert!(control.strata() == plan.strata());
+            assert!(control.phenotype().synapses() == brain.synapses());
+        }
+        assert_eq!(brain.persistent_address_map(), base.persistent_address_map());
+        assert_eq!(brain.replay_capture_plan(), base.replay_capture_plan());
+        assert_eq!(brain.plasticity_receptors(), base.plasticity_receptors());
+        assert_eq!(brain.candidate_decoder(), base.candidate_decoder());
+        for &id in &growth.receipt.source_to_target_synapses {
+            assert_eq!(plan.strata()[id as usize], Protected);
+            assert_eq!(brain.synapses()[id as usize], base.synapses()[id as usize]);
+        }
+        assert!(brain
+            .synapses()
+            .iter()
+            .zip(base.synapses())
+            .all(|(a, b)| a.genetic_weight().to_bits() == b.genetic_weight().to_bits()));
+        let peers = plan.recruited().iter().map(|&id| &brain.synapses()[id as usize]).collect::<Vec<_>>();
+        assert_eq!(peers[0].target(), peers[1].target());
+        let cells = [(peers[0].source(), 256, 0), (peers[1].source(), 259, 1), (peers[0].target(), 1968, 6)];
+        let assignments = brain.sensor_encoder().assignments();
+        let original = base.sensor_encoder().assignments();
+        assert_eq!(assignments.len(), original.len() + cells.len());
+        assert!(original.iter().all(|a| assignments.contains(a)));
+        for (id, dynamics) in brain.neuron_dynamics().iter().enumerate() {
+            if let Some(&(_, homolog, lane)) = cells.iter().find(|&&(n, _, _)| n == id as u32) {
+                assert!(!growth.receipt.source_to_target_neurons.contains(&(id as u32)));
+                assert_eq!(base.neuron_dynamics()[id].leak(), 0.0);
+                assert_eq!(dynamics.leak(), source.neuron_dynamics()[homolog].leak());
+                assert!(dynamics.leak() > 0.0 && dynamics.leak() <= 1.0);
+                assert_eq!(dynamics.bias(), 0.0);
+                let a = assignments.iter().find(|a| a.target_neuron() == id as u32).unwrap();
+                assert_eq!((a.source_group(), a.source_index()), (Homeostasis, lane));
+                let sensor =
+                    original.iter().find(|s| s.source_group() == Homeostasis && s.source_index() == lane).unwrap();
+                assert_eq!(
+                    (a.scale(), a.bias(), a.clamp_range()),
+                    (sensor.scale(), sensor.bias(), sensor.clamp_range())
+                );
+            } else {
+                assert_eq!(dynamics, &base.neuron_dynamics()[id]);
+            }
+        }
+        let mask = serde_json::json!({
+            "schema":"qualia.framework_mask.v1", "protected_neurons":{"afferent":[peers[0].source()]}
+        })
+        .to_string();
+        assert!(compile(&templates, grounded, Some(&mask)).is_err());
+        assert!(compile(&[0], grounded, None).is_err()); // different projection
+        assert!(compile(&[6656, 6656], grounded, None).is_err());
+        for postsynaptic_lane in [0, 1, 10, u16::MAX] {
+            assert!(compile(&templates, ReserveInput::Interoceptive { postsynaptic_lane }, None).is_err());
+        }
     }
 
     #[test]
