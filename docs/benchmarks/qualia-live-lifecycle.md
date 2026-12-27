@@ -17,14 +17,18 @@ Each phase starts a separate process and must emit a success marker.
 
 1. Start New Game with public seed 21419 and the default four certified R86
    Standard2048 founders. Verify both pairs' scents and the inherited weights.
-   Let the GPU simulation produce descendants, give the children a praise
-   interaction through the ordinary care API and save through the game.
+   Let the GPU simulation produce descendants and praise the children through
+   the ordinary care API. If no two offspring have learned each other's scent
+   after 31 ticks, use the player Hand to set one down near another. The
+   32nd live tick must record the encounter in both directions. Save through
+   the game.
 2. Reopen the checkpoint. Compare the complete saved creatures, referenced
    assets, world, relationship evidence and learned scent history. Project
    each founder's organs through late and terminal wear using the production
    ageing curve. The fixture accelerates body wear only. The next live ticks
    must perform death, archive publication and retirement. Verify the
-   surviving roster, reload with the menu, visit the family tree and select
+   surviving roster and every surviving pair's encounter history, reload
+   with the menu, visit the family tree and select
    a memorial with the Family shortcut. Rewind to the earlier living cohort
    and return. Damage only the disposable archive's derived SQLite index.
 3. Reopen after turnover. Check the rebuilt archive, immutable birth and life

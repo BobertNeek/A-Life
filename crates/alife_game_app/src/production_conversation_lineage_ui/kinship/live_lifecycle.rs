@@ -285,7 +285,66 @@ fn assert_exact(app: &mut App, saved: &PortableSaveFile, phase: &str) {
         saved.world.peer_scent_familiarity.len(),
         rt.world().canonical_signature_digest().unwrap()
     );
-    assert!(learned > 0 && observed > 0 && !saved.world.peer_scent_familiarity.is_empty());
+    assert!(learned > 0, "{phase} lost all learning transactions");
+    assert!(observed > 0, "{phase} has no observed relationships");
+    assert!(!saved.world.peer_scent_familiarity.is_empty(), "{phase} has no learned peer scent");
+}
+
+// Sight reaches farther than scent. Praise builds familiarity with the player.
+// Neither guarantees a scent encounter between two surviving offspring.
+fn introduce_offspring_if_needed(app: &mut App) -> Option<(OrganismId, OrganismId)> {
+    let mut host = app.world_mut().non_send_mut::<ProductionGpuBrainRuntimeResource>();
+    let world = host.runtime.world();
+    let mut children: Vec<_> = world
+        .organism_registry()
+        .iter()
+        .filter(|r| r.genome().provenance.ordinary_birth && r.lifecycle().is_alive())
+        .map(|r| (r.organism_id(), r.world_entity_id()))
+        .collect();
+    if children.iter().any(|&(a, _)| children.iter().any(|&(b, _)| world.peer_scent_familiarity(a, b).is_some())) {
+        return None;
+    }
+
+    // Use the ordinary Hand once, on dry, clear ground. Only the following
+    // live tick can create the two directed familiarity records.
+    children.sort_unstable_by_key(|(id, _)| id.raw());
+    let objects = world.object_snapshot_map();
+    let terrain = world.terrain().unwrap();
+    let &(visitor, body) = children
+        .iter()
+        .find(|&&(id, entity)| {
+            let origin = world.entity(entity).unwrap().position;
+            world.can_begin_player_hold(entity)
+                && terrain.walkable(origin.x, origin.z)
+                && !objects.values().any(|o| !o.consumed && o.carried_by == Some(id))
+        })
+        .expect("no unencumbered offspring for the Hand");
+    let radius = terrain.limits().body_radius.max(world.entity(body).unwrap().radius);
+    let separation = 0.4 * alife_world::KIN_SCENT_RADIUS;
+    let (peer, site) = children
+        .iter()
+        .filter(|&&(id, _)| id != visitor)
+        .find_map(|&(peer, entity)| {
+            let p = world.entity(entity).unwrap().position;
+            (0..16).find_map(|i| {
+                let (z, x) = (i as f32 * std::f32::consts::TAU / 16.0).sin_cos();
+                let target = Vec3f::new(p.x + separation * x, p.y, p.z + separation * z);
+                let site = world.grounded_unladen_endpoint(p, target)?;
+                let clear = world.island_water_at(site.x, site.z).is_none()
+                    && objects.values().all(|o| {
+                        o.consumed
+                            || o.id == body
+                            || (site.x - o.position.x).hypot(site.z - o.position.z) > radius + o.radius
+                    });
+                clear.then_some((peer, site))
+            })
+        })
+        .expect("no clear landing near a surviving peer");
+    host.runtime.begin_player_hold(body).unwrap();
+    host.runtime.move_player_hold(site).unwrap();
+    assert_eq!(host.runtime.release_player_hold().unwrap(), Some(body));
+    assert!(host.runtime.world().peer_scent_familiarity(visitor, peer).is_none());
+    Some((visitor, peer))
 }
 
 fn hatch(root: &Path) {
@@ -342,8 +401,18 @@ fn hatch(root: &Path) {
             .provide_player_interaction_v1(id, source, alife_world::PlayerInteractionV1::Praise)
             .unwrap();
     }
-    for _ in 0..32 {
+    for _ in 0..31 {
         step(&mut app);
+    }
+    let introduced = introduce_offspring_if_needed(&mut app);
+    step(&mut app);
+    if let Some((a, b)) = introduced {
+        let world = runtime(&app).world();
+        for (observer, peer) in [(a, b), (b, a)] {
+            let learned = world.peer_scent_familiarity(observer, peer).expect("live tick missed the introduction");
+            assert_eq!((learned.encounters, learned.last_interaction_tick), (1, world.tick()));
+        }
+        println!("offspring {} and {} learned each other's scent at tick={}", a.raw(), b.raw(), tick(&app));
     }
     let saved = save(&mut app, &summary);
     assert!(saved.world.last_familiarity.keys().any(|id| *id > 4));
@@ -533,6 +602,10 @@ fn retire(root: &Path) {
     let (mut app, summary, cold_input) = open(root, false);
     let saved = cold_input.unwrap();
     assert_exact(&mut app, &saved, "cold load before retirement");
+    let surviving_pairs: Vec<_> =
+        saved.world.peer_scent_familiarity.iter().filter(|p| p.observer.raw() > 4 && p.peer.raw() > 4).collect();
+    assert!(!surviving_pairs.is_empty(), "no offspring learned a surviving peer's scent before turnover");
+    println!("offspring scent records before retirement={}", surviving_pairs.len());
     let prior = root.join("before-retirement.json");
     saved.to_json_file(&prior).unwrap();
     for raw in 1..=4 {
@@ -556,6 +629,13 @@ fn retire(root: &Path) {
         step(&mut app);
     }
     verify_lives(&app);
+    for pair in surviving_pairs {
+        let now = runtime(&app).world().peer_scent_familiarity(pair.observer, pair.peer).expect("lost surviving pair");
+        assert!(
+            now.encounters >= pair.state.encounters && now.last_interaction_tick >= pair.state.last_interaction_tick,
+            "surviving scent history regressed from {pair:?} to {now:?}"
+        );
+    }
     let saved = save(&mut app, &summary);
     assert!(saved.creatures.iter().all(|c| c.organism_id.raw() > 4));
     assert!(!saved.world.last_familiarity.is_empty() && saved.world.last_familiarity.keys().all(|id| *id > 4));
