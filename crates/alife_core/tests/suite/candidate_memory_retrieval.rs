@@ -587,6 +587,48 @@ fn poisoned_target_memory_is_candidate_and_target_specific() {
 }
 
 #[test]
+fn sleep_retains_candidate_evidence_without_filling_the_legacy_lifetime_tier() {
+    let config = MemoryBankConfig::new(4, 64, 4, 0.72, Confidence::new(0.0).unwrap()).unwrap();
+    let mut sidecar = grounded_sidecar(config);
+    let patch = poisoned_cyan_ingest_patch();
+    sidecar.observe_sealed_patch_runtime(&patch).unwrap();
+    let probe = cyan_amber_family_draft();
+    let before = sidecar.recall_frame(&probe).unwrap();
+    assert!(before.context().candidates[0].family_value[0] < 0.0);
+
+    // Candidate replay resolves the existing record. Only the legacy ring
+    // moves records to a separate lifetime collection.
+    let query = patch.decision().episodic_key().unwrap().query();
+    let seq = patch.header().sequence_id;
+    let mut replay = sidecar.bank().clone();
+    let id = replay
+        .memory_id_for_sleep_sequence(seq, ORGANISM, query.action_id(), query.action_family(), query.tick())
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.memory_ids_for_sleep(&[seq], &[id], 4).unwrap(), vec![id]);
+    assert_eq!(&replay, sidecar.bank());
+
+    let prepared = sidecar.prepare_compaction(1, 4, 1).unwrap();
+    let committed = sidecar.commit_compaction(prepared).unwrap();
+    let active = sidecar.export_active_bank().unwrap();
+    assert_eq!(committed.record_count, 1);
+    assert_eq!(active.records.len(), 1);
+    assert_eq!(active.records[0].memory_id_raw, id.raw());
+    let bytes = serde_json::to_vec(&active).unwrap();
+    let restored = MemorySidecarState::restore_portable(
+        sidecar.profile(),
+        *sidecar.compaction_checkpoint(),
+        serde_json::from_slice(&bytes).unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(restored.compaction_checkpoint().last_committed_cycle_id, Some(1));
+    assert_eq!(restored.bank().fast_len(), active.records.len());
+    assert_eq!(restored.bank().lifetime_len(), 0);
+    assert_eq!(restored.recall_frame(&probe).unwrap().context(), before.context());
+}
+
+#[test]
 fn compaction_is_prepared_offline_committed_once_and_replay_safe() {
     let config = MemoryBankConfig::new(4, 64, 4, 0.72, Confidence::new(0.0).unwrap()).unwrap();
     let mut sidecar = grounded_sidecar(config);
