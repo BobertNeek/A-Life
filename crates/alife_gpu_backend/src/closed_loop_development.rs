@@ -185,21 +185,21 @@ impl GpuDevelopmentalPlasticity {
         development: &DevelopmentState,
     ) -> Result<Self, ScaffoldContractError> {
         use alife_core::phenotype::selective_plasticity::PlasticityStratum;
-        let invalid = ScaffoldContractError::GpuLayoutMismatch;
+        use ScaffoldContractError::GpuLayoutMismatch;
         let phenotype = plan.phenotype();
         let parameters = plan.parameters_for(development.genome_id)?;
-        let upload = crate::GpuPhenotypeUpload::try_from(phenotype).map_err(|_| invalid)?;
+        let upload = crate::GpuPhenotypeUpload::try_from(phenotype).map_err(|_| GpuLayoutMismatch)?;
         if plan.strata().len() != 65_536 || upload.canonical_to_local_synapse.len() != plan.strata().len() {
-            return Err(invalid);
+            return Err(GpuLayoutMismatch);
         }
         // One-hot nibbles make missing rows and single-bit corruption invalid.
         // The immutable upload is CSR-sorted, unlike the growth receipt.
         let mut packed = vec![0u32; Self::SELECTIVE_WORDS - 1];
         for (&local, stratum) in upload.canonical_to_local_synapse.iter().zip(plan.strata()) {
-            let word = packed.get_mut(local as usize / 8).ok_or(invalid)?;
+            let word = packed.get_mut(local as usize / 8).ok_or(GpuLayoutMismatch)?;
             let shift = (local % 8) * 4;
             if (*word >> shift) & 15 != 0 {
-                return Err(invalid);
+                return Err(GpuLayoutMismatch);
             }
             *word |= match stratum {
                 PlasticityStratum::Protected => 1,
