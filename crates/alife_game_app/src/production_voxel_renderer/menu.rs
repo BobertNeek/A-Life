@@ -147,7 +147,7 @@ const MAP: [(Action, &str); 5] = [
 ];
 const CONFIRM_LOAD: [(Action, &str); 2] = [(Action::CancelLoad, "Cancel"), (Action::ConfirmLoad, "Load")];
 const QUIT_SAVING: [(Action, &str); 1] = [(Action::Back, "Stay in game")];
-const QUIT_PROGRESS: &str = "Saving your world.\nThe game will close when the save finishes.";
+const QUIT_PROGRESS: &str = "Finishing your world’s checkpoint.\nThe game will close when it’s ready.";
 const QUIT_FAILED: [(Action, &str); 3] = [
     (Action::Back, "Stay in game"),
     (Action::Quit, "Retry save and quit"),
@@ -200,9 +200,9 @@ struct InputOutcome {
 
 #[cfg(feature = "gpu-runtime")]
 #[derive(Debug)]
-struct QuitCheckpoint {
-    destination: PathBuf,
-    tick: alife_core::Tick,
+enum QuitRequest {
+    DrainOpening,
+    Checkpoint { destination: PathBuf, tick: alife_core::Tick },
 }
 
 #[cfg(any(feature = "gpu-runtime", test))]
@@ -333,7 +333,7 @@ pub(crate) struct MenuState {
     #[cfg(feature = "gpu-runtime")]
     opening_world: Option<OpeningWorld>,
     #[cfg(feature = "gpu-runtime")]
-    quit: Option<QuitCheckpoint>,
+    quit: Option<QuitRequest>,
     #[cfg(feature = "gpu-runtime")]
     native_close_requested: bool,
 }
@@ -397,7 +397,7 @@ impl MenuState {
     }
     #[cfg(feature = "gpu-runtime")]
     fn wait_for_quit(&mut self, destination: PathBuf, tick: alife_core::Tick) {
-        self.quit = Some(QuitCheckpoint { destination, tick });
+        self.quit = Some(QuitRequest::Checkpoint { destination, tick });
         self.show_quit_screen(Screen::QuitSaving);
     }
     fn show_quit_screen(&mut self, screen: Screen) {
@@ -1294,20 +1294,46 @@ pub(crate) fn handle_input(world: &mut World) {
         report_quit_failure(world, "Runtime stopped while saving on quit".into());
     }
     let availability = load_availability(world);
+    // A restored Completed sleeper can own the writer on the very first
+    // frame. Take the baseline before that drain or any paused player edit.
     #[cfg(feature = "gpu-runtime")]
     if !world.resource::<MenuState>().initialized
         && world.resource::<MenuState>().screen == Screen::Main
-        && availability == LoadAvailability::Ready
+        && availability != LoadAvailability::Unavailable
     {
         let opening = OpeningWorld::capture(world);
         world.resource_mut::<MenuState>().opening_world = opening;
     }
     handle_input_with_availability(world, availability);
+    // Stay cancels the exit above, even on the frame the writer returns.
+    // Recheck the original baseline now, before UX can submit a new save.
+    #[cfg(feature = "gpu-runtime")]
+    if matches!(world.resource::<MenuState>().quit, Some(QuitRequest::DrainOpening)) {
+        match availability {
+            LoadAvailability::Busy => return,
+            LoadAvailability::Unavailable => {
+                report_quit_failure(world, "Runtime unavailable while finishing the opening checkpoint".into());
+                return;
+            }
+            LoadAvailability::Ready => {}
+        }
+        let mut menu = world.resource_mut::<MenuState>();
+        menu.quit = None;
+        menu.back();
+        menu.pending = Some(Action::Quit);
+    }
     #[cfg(feature = "gpu-runtime")]
     if matches!(world.resource::<MenuState>().pending, Some(Action::Save | Action::Quit)) {
         let mut menu = world.resource_mut::<MenuState>();
-        let opening = menu.opening_world.take();
         let cold_quit = menu.pending == Some(Action::Quit) && menu.screen == Screen::Main && !menu.busy();
+        if cold_quit && availability == LoadAvailability::Busy && menu.opening_world.is_some() {
+            // Paused persistence already drives this writer. A manual request
+            // would retire its journal and give the launcher a new timestamp.
+            menu.quit = Some(QuitRequest::DrainOpening);
+            menu.show_quit_screen(Screen::QuitSaving);
+            return;
+        }
+        let opening = menu.opening_world.take();
         if cold_quit && availability == LoadAvailability::Ready && opening.is_some_and(|w| w.unchanged(world)) {
             // A launcher restore is not a player save. Republishing it here
             // would replace the player's most recent Continue choice.
@@ -1775,8 +1801,8 @@ fn report_quit_failure(world: &mut World, message: String) {
 #[cfg(feature = "gpu-runtime")]
 fn poll_quit(world: &mut World) {
     sanctuary::observe_queued_save(world);
-    let Some(quit) = world.resource::<MenuState>().quit.as_ref() else { return };
-    let (destination, tick) = (quit.destination.clone(), quit.tick);
+    let Some(QuitRequest::Checkpoint { destination, tick }) = &world.resource::<MenuState>().quit else { return };
+    let (destination, tick) = (destination.clone(), *tick);
     let res = (|| -> Result<bool, String> {
         let mut rt = world
             .get_non_send_mut::<ProductionGpuBrainRuntimeResource>()

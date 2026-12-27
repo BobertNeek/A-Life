@@ -191,6 +191,33 @@ fn continue_does_not_offer_an_unverifiable_cached_selection() {
 }
 
 #[test]
+fn corrupt_legacy_journal_removes_the_card_without_retargeting_continue() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let current = root.join("island.json");
+    let legacy = root.join("world-slots/world-2/sanctuary.json");
+    publish(root, &current, "older", 1);
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fixture_save("legacy").to_json_file(&legacy).unwrap();
+    modified(&legacy, 2);
+    let original = fs::read(&legacy).unwrap();
+    let mut app = opened_menu(root, &current);
+    assert_eq!(app.world().resource::<Shelf>().catalog.slots[0].target.path, legacy);
+
+    let journal = legacy.with_file_name(".sanctuary.json.sleep-journal-v2.json");
+    fs::write(&journal, b"invalid journal").unwrap();
+    let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(&legacy, root).unwrap();
+    assert!(manifest.published_journal_len(&loaded).is_err());
+    click(&mut app, Action::Continue);
+    assert_recovery_menu(&mut app, "World 2");
+    let cards = &app.world().resource::<Shelf>().catalog.slots;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].target.path, current);
+    assert_eq!(fs::read(legacy).unwrap(), original);
+    assert_eq!(fs::read(journal).unwrap(), b"invalid journal");
+}
+
+#[test]
 fn missing_checkpoint_asset_on_a_full_shelf_requires_an_explicit_alternative() {
     let scratch = alife_storage::TemporaryDirectory::new().unwrap();
     let root = scratch.path();
@@ -493,6 +520,107 @@ fn cold_quit_and_resume_after_cancel_and_back_do_not_promote_the_launcher_world(
     untouched(app);
 }
 
+#[cfg(all(feature = "production-voxel-frontend", feature = "gpu-tests"))]
+#[test]
+#[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
+fn cold_quit_waits_for_restored_sleep_and_preserves_the_journal_unless_edited() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let (mut app, mut launch, current, other) = live_menu(scratch.path());
+    // Leave a real Completed checkpoint with its promotion in the journal.
+    let entity = crate::bevy_shell::run_authoritative_command(app.world_mut(), |runtime| {
+        let (id, entity) = runtime.world().organism_entity_ids()[0];
+        for _ in 0..8 {
+            runtime.tick()?;
+        }
+        runtime.request_recovery_sleep(id)?;
+        for _ in 0..128 {
+            runtime.tick()?;
+            runtime.finish_checkpoint_publication(Duration::from_secs(60))?;
+            if matches!(
+                runtime.sleep_state_for_test(id)?.consolidation,
+                alife_core::ConsolidationState::Completed { .. }
+            ) {
+                runtime.tick()?;
+                runtime.finish_checkpoint_publication(Duration::from_secs(60))?;
+                return Ok(entity);
+            }
+        }
+        panic!("sleeper did not reach Completed");
+    })
+    .unwrap();
+    drop(app);
+    let assets = &launch.app_launch.asset_root;
+    let (manifest, head) = GpuDurableSaveManifest::open_loaded(&current, assets).unwrap();
+    assert!(manifest.published_journal_len(&head).unwrap() > 0);
+    let tick = head.save.world.tick;
+    modified(&current, 1);
+    modified(&other, 2);
+    let stamp = fs::metadata(&current).unwrap().modified().unwrap();
+    launch.world_source = crate::ProductionWorldSource::LoadExisting;
+    launch.resume_island(261227).unwrap();
+    let resume = || {
+        let (mut app, _) = crate::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
+        app.init_resource::<Messages<ActionRequest>>();
+        crate::bevy_shell::enable_authoritative_worker_for_test(&mut app);
+        let runtime = &app.world().non_send::<ProductionGpuBrainRuntimeResource>().runtime;
+        assert_eq!(runtime.exact_checkpoint_state_for_test().1, "AwaitingJournal");
+        assert_eq!(load_availability(app.world()), LoadAvailability::Busy);
+        app
+    };
+    let quit = |mut app: App| {
+        click(&mut app, Action::Quit);
+        wait_for_menu(&mut app, |app| app.should_exit().is_some());
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+        let runtime = &app.world().non_send::<ProductionGpuBrainRuntimeResource>().runtime;
+        assert!(runtime.persistence_idle_for_shutdown());
+        assert_eq!(runtime.world().tick(), tick);
+        runtime.manual_checkpoint_status().clone()
+    };
+
+    for immediate in [true, false] {
+        let mut app = resume();
+        if !immediate {
+            wait_for_menu(&mut app, |app| load_availability(app.world()) == LoadAvailability::Ready);
+            settle(&mut app);
+            click(&mut app, Action::Continue);
+            assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().path, other);
+            app.update();
+            click(&mut app, Action::CancelLoad);
+            app.update();
+        }
+        assert_eq!(quit(app), GpuManualCheckpointStatus::Idle);
+        assert_eq!(manifest.load().unwrap(), head);
+        assert_eq!(fs::metadata(&current).unwrap().modified().unwrap(), stamp);
+    }
+
+    // An edit arriving after the opening observation but before the paused
+    // worker drains must still reach the ordinary exact quit checkpoint.
+    let mut app = resume();
+    let mut edited = false;
+    app.add_systems(
+        Update,
+        (move |world: &mut World| {
+            if edited {
+                return;
+            }
+            assert!(matches!(world.resource::<MenuState>().quit, Some(QuitRequest::DrainOpening)));
+            assert_eq!(load_availability(world), LoadAvailability::Busy);
+            crate::bevy_shell::run_authoritative_command(world, move |runtime| {
+                runtime.rename_player_creature(entity, "Hazel").unwrap();
+                Ok(())
+            })
+            .unwrap();
+            edited = true;
+        })
+        .after(handle_input)
+        .before(ProductionVoxelPresentationSet::LiveGpuTick),
+    );
+    assert_eq!(quit(app), GpuManualCheckpointStatus::Complete { destination: current, checkpoint_tick: tick });
+    let saved = manifest.load().unwrap();
+    assert_eq!(saved.save.world.tick, tick);
+    assert_eq!(saved.save.world.objects.iter().find(|o| o.id == entity).unwrap().label, "Hazel");
+}
+
 #[cfg(feature = "production-voxel-frontend")]
 #[test]
 #[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
@@ -540,10 +668,12 @@ fn confirmed_switch_to_a_same_tick_world_still_saves_that_world_on_quit() {
     click(&mut app, Action::Quit);
     wait_for_menu(&mut app, |app| app.should_exit().is_some());
     assert_eq!(app.should_exit(), Some(AppExit::Success));
-    let quit = app.world().resource::<MenuState>().quit.as_ref().unwrap();
-    assert_eq!(quit.destination, other);
+    let Some(QuitRequest::Checkpoint { destination, tick }) = &app.world().resource::<MenuState>().quit else {
+        panic!("switching worlds must request a checkpoint");
+    };
+    assert_eq!(destination, &other);
     let (_, saved) = GpuDurableSaveManifest::open_loaded(&other, &launch.app_launch.asset_root).unwrap();
-    assert_eq!(saved.save.world.tick, quit.tick);
+    assert_eq!(saved.save.world.tick, *tick);
     assert_ne!(fs::metadata(&other).unwrap().modified().unwrap(), stamp);
     assert_eq!(fs::read(&current).unwrap(), original);
 }

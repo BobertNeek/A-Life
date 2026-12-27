@@ -27,8 +27,8 @@ fn request_close(
 }
 
 fn observe_close(menu: Res<MenuState>, tick: Res<ClosingTick>, mut exit: MessageWriter<AppExit>) {
-    if let Some(quit) = &menu.quit {
-        tick.0.store(quit.tick.raw(), Ordering::Relaxed);
+    if let Some(QuitRequest::Checkpoint { tick: requested, .. }) = &menu.quit {
+        tick.0.store(requested.raw(), Ordering::Relaxed);
     } else if matches!(menu.screen, Screen::QuitFailed | Screen::QuitStopped) {
         exit.write(AppExit::error());
     }

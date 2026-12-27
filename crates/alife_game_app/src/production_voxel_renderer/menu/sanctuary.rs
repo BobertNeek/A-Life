@@ -222,7 +222,10 @@ fn catalog(root: &Path, current: &Path, assets: &Path, screen: Screen, previous:
 fn verified_save(path: &Path, managed: bool, assets: &Path) -> Result<(SelectedSave, PortableSaveFile), String> {
     #[cfg(feature = "gpu-runtime")]
     let (digest, save) = {
-        let (_, loaded) = crate::GpuDurableSaveManifest::open_loaded(path, assets).map_err(|e| e.to_string())?;
+        let (manifest, loaded) = crate::GpuDurableSaveManifest::open_loaded(path, assets).map_err(|e| e.to_string())?;
+        // Generation pointers validate their journal on open. Direct saves
+        // still need their separate journal checked before offering a card.
+        manifest.published_journal_len(&loaded).map_err(|e| e.to_string())?;
         (loaded.digest.clone(), loaded.into_save())
     };
     #[cfg(not(feature = "gpu-runtime"))]
