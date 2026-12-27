@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -106,11 +107,84 @@ def exclusive_run(out):
 
 
 def checkpoint(out, journal):
-    # The committed prefix advances only after a complete, validated observation.
-    # Never truncate the previous checkpoint or silently adopt unjournaled runs.
+    # Bind a staged checkpoint to its exact predecessor. On restart, validate it
+    # against the arm files before completing an interrupted atomic replacement.
+    live = out / "journal.json"
+    parent = digest(checked_path(live)) if os.path.lexists(live) else None
     pending = out / "journal.pending"
-    write(pending, dict(state=journal, sha256=fingerprint(journal)))
-    os.replace(pending, out / "journal.json")
+    write(pending, dict(state=journal, sha256=fingerprint(journal), parent=parent))
+    os.replace(pending, live)
+
+
+def journal_record(path):
+    raw = checked_path(path).read_bytes()
+    receipt = json.loads(raw)
+    check(isinstance(receipt, dict) and set(receipt) == {"state", "sha256", "parent"}
+          and encoded(receipt) == raw and fingerprint(receipt["state"]) == receipt["sha256"],
+          f"invalid experiment journal: {path}")
+    state = receipt["state"]
+    check(isinstance(state, dict) and set(state) == {"protocol_sha256", "completed", "interrupted", "active", "finished"}
+          and type(state["finished"]) is bool and isinstance(state["completed"], list)
+          and isinstance(state["interrupted"], list), f"unknown experiment state: {path}")
+    arm = state["active"]
+    if arm is not None:
+        check(isinstance(arm, dict) and arm.get("phase") in ("post", "resume", "failed")
+              and type(arm.get("opened_ns")) is int and arm["opened_ns"] > 0
+              and (arm["phase"] == "failed" or ("post" in arm) == (arm["phase"] == "resume")),
+              f"invalid active phase: {path}")
+    return receipt
+
+
+def load_journal(out):
+    live, pending = out / "journal.json", out / "journal.pending"
+    previous = journal_record(live) if os.path.lexists(live) else None
+    if not os.path.lexists(pending):
+        check(previous is not None, "missing journal: unsealed runs cannot be resumed or audited")
+        return previous["state"], None
+    record = journal_record(pending)
+    check(record["parent"] == (fingerprint(previous) if previous else None), "stale pending journal")
+    new = record["state"]
+    if previous is None:
+        check(not (new["completed"] or new["interrupted"] or new["active"] or new["finished"]),
+              "pending journal has no predecessor")
+        return new, None
+    old = previous["state"]
+    arm = old["active"] or {}
+    check(old["protocol_sha256"] == new["protocol_sha256"] and not old["finished"]
+          and arm.get("phase") != "failed", "pending journal conflicts with recorded experiment")
+    for key in ("completed", "interrupted"):
+        check(new[key][:len(old[key])] == old[key] and len(new[key]) <= len(old[key]) + 1,
+              f"pending journal changed {key} history")
+    advanced = len(new["completed"]) > len(old["completed"])
+    archived = len(new["interrupted"]) > len(old["interrupted"])
+    next_arm = new["active"] or {}
+    clean_restart = next_arm.get("phase") == "resume" and set(next_arm) == {"phase", "post", "opened_ns"}
+    if advanced:
+        valid = (not archived and arm.get("phase") == "resume" and "archiving" not in arm
+                 and "stopped" not in arm and not next_arm and not new["finished"])
+    elif archived:
+        valid = ("archiving" in arm and new["interrupted"][-1] == interruption_entry(old)
+                 and not new["finished"] and (not next_arm if arm["phase"] == "post"
+                                              else clean_restart and next_arm["post"] == arm["post"]))
+    elif new["finished"]:
+        valid = not arm and not next_arm
+    elif not arm:
+        valid = next_arm.get("phase") == "post" and set(next_arm) == {"phase", "opened_ns"}
+    else:
+        added = next_arm.keys() - arm.keys()
+        valid = (arm["phase"] == "post" and clean_restart and set(arm) == {"phase", "opened_ns"}
+                 or added in ({"archiving"}, {"stopped"}) and arm.items() <= next_arm.items())
+    check(valid, "invalid pending journal transition")
+    return new, old
+
+
+def publish_pending(out, journal):
+    pending, live = out / "journal.pending", out / "journal.json"
+    record = journal_record(pending)
+    parent = digest(checked_path(live)) if os.path.lexists(live) else None
+    check(record["parent"] == parent and encoded(record["state"]) == encoded(journal),
+          "journal changed during verification")
+    os.replace(pending, live)
 
 
 def design(cohort, pairs, quiet_care=False):
@@ -402,12 +476,117 @@ def arm_dir(out, spec):
     return out / str(spec["seed"]) / spec["arm"]
 
 
-def check_receipt(root, phase):
-    record = read(root / f"{phase}-process.json")
-    log = (root / f"{phase}.log").read_text(errors="replace")
-    check(record["status"] == 0 and record["pid"] > 0 and record["finished_ns"] >= record["started_ns"]
-          and "1 passed;" in log and "FAILED" not in log, f"failed or missing {phase} test in {root}")
+# A missing process receipt is different from a nonzero exit. The foreground
+# guard can stop Python after libtest's final line and before write() finishes.
+NATIVE_RESULT = re.compile(r"(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                           r"\d+ filtered out; finished in \d+(?:\.\d+)?s\Z")
+NATIVE_START = f"running 1 test\ntest {TEST} ..."
+ADAPTER_LINE = re.compile(r"adapter=.* phenotype=\S+ class=\S+ authority=true")
+KILLED = {-2, -9, -15, -1073741510, 0xC000013A, 0xFFFFFFFF}
+RESTART_FILES = {"resume.log", "resume-process.json", "resume-gpu.json", "restored-state.json"}
+AFTER_POST = RESTART_FILES | {"resume.json", "resume-recovered.json", "observations.json"}
+
+
+def process_record(path):
+    if not os.path.lexists(path):
+        return None
+    raw = checked_path(path).read_bytes()
+    try:
+        record = json.loads(raw)
+    except json.JSONDecodeError:
+        # Accept only a prefix of our exact successful process-record encoding,
+        # never an arbitrary broken file or the beginning of a failing status.
+        for key in ("pid", "started_ns", "finished_ns", "status"):
+            label = (b"{" if key == "pid" else b",") + b'\n  "' + key.encode() + b'": '
+            if label.startswith(raw):
+                return None
+            check(raw.startswith(label), f"invalid truncated receipt: {path}")
+            raw = raw[len(label):]
+            number = re.match(rb"0" if key == "status" else rb"[1-9][0-9]*", raw)
+            check(number, f"invalid truncated receipt: {path}")
+            raw = raw[number.end():]
+        check(b"\n}\n".startswith(raw), f"invalid truncated receipt: {path}")
+        return None
+    check(isinstance(record, dict) and set(record) == {"pid", "status", "started_ns", "finished_ns"}
+          and all(type(v) is int for v in record.values()) and record["pid"] > 0
+          and record["finished_ns"] >= record["started_ns"] > 0 and encoded(record).rstrip() == raw.rstrip(),
+          f"invalid process receipt: {path}")
     return record
+
+
+def phase_result(root, phase):
+    """Return a successful receipt, native-only completion, or an unfinished attempt."""
+    receipt = root / f"{phase}-process.json"
+    record = process_record(receipt)
+    path = root / f"{phase}.log"
+    log = checked_path(path).read_text(encoding="utf-8", errors="replace").strip() if os.path.lexists(path) else ""
+    check(not re.search(r"FAILED|panicked|fatal error|error:|assertion failed|backtrace", log),
+          f"failed {phase} experiment in {root}")
+    result = NATIVE_RESULT.search(log)
+    if result and log.count("test result:") == 1:
+        check(log.startswith(NATIVE_START) and log.count(NATIVE_START) == 1,
+              f"unidentified native {phase} test in {root}")
+        lines = log[len(NATIVE_START):result.start()].strip().splitlines()
+        check(lines and lines[-1] == "ok", f"missing native {phase} success in {root}")
+        if record is not None:
+            check(record["status"] == 0, f"unsuccessful {phase} process in {root}")
+            return "receipt", record
+        check(len(lines) == 1 or len(lines) == 2 and ADAPTER_LINE.fullmatch(lines[0]),
+              f"unexpected log-only {phase} diagnostic in {root}")
+        return "native", None
+    check(not os.path.lexists(receipt) or record is not None and record["status"] in KILLED and path.is_file(),
+          f"unsuccessful or ambiguous {phase} exit in {root}")
+    # Do not interpret a truncated success, panic, unknown diagnostic, or any
+    # published choice as permission to run the experiment again.
+    tail = log.removeprefix(NATIVE_START).strip()
+    check((not log or log == "running 1 test" or log.startswith(NATIVE_START)
+           and (not tail or ADAPTER_LINE.fullmatch(tail)))
+          and not any(os.path.lexists(root / name) for name in
+                      (f"{phase}.json", f"{phase}-recovered.json", "observations.json")),
+          f"ambiguous or already measured {phase} result in {root}")
+    return "unfinished", record
+
+
+def check_receipt(root, phase, recovering=None):
+    """Bound the phase in time without inventing a PID, exit code or native timestamps."""
+    kind, record = phase_result(root, phase)
+    evidence = root / f"{phase}-recovered.json"
+    if kind == "receipt":
+        check(not os.path.lexists(evidence), f"conflicting {phase} receipts in {root}")
+        return record["started_ns"], record["finished_ns"]
+    check(kind == "native", f"missing {phase} completion in {root}")
+    receipt = root / f"{phase}-process.json"
+    proof = dict(source="named native test log", phase=phase, log_sha256=digest(root / f"{phase}.log"),
+                 torn_receipt_sha256=digest(receipt) if os.path.lexists(receipt) else None)
+    if recovering and not os.path.lexists(evidence):
+        write(evidence, dict(proof, opened_ns=recovering["opened_ns"], observed_ns=time.time_ns()))
+    saved = read(checked_path(evidence))
+    lower, upper = saved.pop("opened_ns"), saved.pop("observed_ns")
+    check(saved == proof and type(lower) is int and type(upper) is int and 0 < lower <= upper
+          and (not recovering or lower == recovering["opened_ns"]), f"invalid recovery witness in {root}")
+    return lower, upper
+
+
+def check_post(root, spec, starts, files, recovering=None):
+    check_start(root, spec, starts)
+    required = {"awake", "awake-state", "before-sleep", "before-replay", "gpu", "training",
+                "quiet", "schedule", "sleep-request", "replay", "sleep", "post"}
+    check(all(files.get(name + ".json") for name in required), f"missing post evidence in {root}")
+    if recovering:
+        check(isinstance(read(root / "place-setting.json"), list), f"missing place setting in {root}")
+        if spec["trace"]:
+            check(isinstance(read(root / "receptors.json"), list), f"missing receptor trace in {root}")
+        for name in required:
+            check(read(root / f"{name}.json"), f"empty post evidence: {name}")
+        check(any(key.startswith("gpu-brain/live-structural-topology-") for key in files),
+              f"missing post topology in {root}")
+        check(len(read(root / "training.json")) == spec["trials"], f"incomplete training in {root}")
+        probes = read(root / "post.json")
+        check(len(probes) == 1 and probes[0]["context"] == spec["first"] and probes[0]["steps"],
+              f"incomplete live probe in {root}")
+    check_receipt(root, "post", recovering)
+    if recovering and (root / "post-recovered.json").exists():
+        files["post-recovered.json"] = digest(root / "post-recovered.json")
 
 
 def check_start(root, spec, starts):
@@ -416,14 +595,17 @@ def check_start(root, spec, starts):
     check(start == starts.setdefault(spec["seed"], start), f"unmatched starting individual in {root}")
 
 
-def replay_arm(root, spec, starts, files):
+def replay_arm(root, spec, starts, files, recovering=None):
     check_start(root, spec, starts)
-    post = check_receipt(root, "post")
-    resume = check_receipt(root, "resume")
-    check(post["finished_ns"] <= resume["started_ns"], f"out-of-order processes in {root}")
     summary = describe(root, spec)
     summary["save_sha256"] = files["awake.json"]
     check(len(summary["outcomes"]) == spec["probes"], f"missing probes in {root}")
+    if "observations.json" in files:
+        check((root / "observations.json").read_bytes() == encoded(summary), f"altered observations in {root}")
+    # Only record a log-only completion after replay and any extant observations agree.
+    _, post_end = check_receipt(root, "post")
+    resume_start, _ = check_receipt(root, "resume", recovering)
+    check(post_end <= resume_start, f"out-of-order processes in {root}")
     return summary
 
 
@@ -431,7 +613,7 @@ def archive_path(root, number):
     return root.with_name(f"{root.name}.interrupted-{number:04d}")
 
 
-def verify_layout(out, exe, plan, journal):
+def verify_layout(out, exe, plan, journal, starts):
     """Only a complete prefix, its recorded archives and one active attempt can exist."""
     count = len(journal["completed"])
     active = journal["active"]
@@ -439,14 +621,22 @@ def verify_layout(out, exe, plan, journal):
     check(not journal["finished"] or count == len(plan), "journal ended before the last arm")
     expected = [arm_dir(out, spec) for spec in plan[:count]]
     for number, entry in enumerate(journal["interrupted"], 1):
-        check(0 <= entry["index"] <= count and entry["index"] < len(plan), "invalid interruption index")
+        check(type(entry["index"]) is int and 0 <= entry["index"] <= count and entry["index"] < len(plan),
+              "invalid interruption index")
+        if entry["phase"] == "resume" and entry["index"] == count:
+            check(active and active.get("post") == entry["post"], "lost original post after restart interruption")
         expected.append(archive_path(arm_dir(out, plan[entry["index"]]), number))
     if active:
         root = arm_dir(out, plan[count])
-        if "archiving" in active and not os.path.lexists(root):
-            root = archive_path(root, len(journal["interrupted"]) + 1)
+        if "archiving" in active:
+            archive = archive_path(root, len(journal["interrupted"]) + 1)
+            if active["phase"] == "resume" and os.path.lexists(archive):
+                expected.append(archive)
+            elif active["phase"] == "post" and not os.path.lexists(root):
+                root = archive
         expected.append(root)
-    names = {"protocol.json", "journal.json", exe.name} | {p.parent.name for p in expected}
+    names = {"protocol.json", exe.name} | {p.parent.name for p in expected}
+    names.update(f for f in ("journal.json", "journal.pending") if os.path.lexists(out / f))
     if count == len(plan):
         for report in REPORTS:
             if journal["finished"] or os.path.lexists(out / report):
@@ -457,90 +647,198 @@ def verify_layout(out, exe, plan, journal):
         children = {p.name for p in checked_path(folder, directory=True).iterdir()}
         check(children == {p.name for p in expected if p.parent == folder}, f"missing or unexpected arms in {folder}")
     for number, entry in enumerate(journal["interrupted"], 1):
-        archived = archive_path(arm_dir(out, plan[entry["index"]]), number)
-        check(fingerprint(inventory(archived)) == entry["sha256"], f"interrupted evidence changed in {archived}")
+        spec = plan[entry["index"]]
+        archived = archive_path(arm_dir(out, spec), number)
+        files = inventory(archived)
+        check(fingerprint(files) == entry["sha256"], f"interrupted evidence changed in {archived}")
+        check(entry["phase"] in ("post", "resume") and phase_result(archived, entry["phase"])[0] == "unfinished",
+              f"archived a completed or invalid attempt in {archived}")
+        if entry["phase"] == "resume":
+            check(files.keys() <= RESTART_FILES and entry["post"], f"invalid restart archive in {archived}")
+        elif "start.json" in files:
+            # A guard stop may precede the first completed arm for this learner.
+            # Its observed starting identity still binds all later attempts.
+            check_start(archived, spec, starts)
+        else:
+            check((archived / "spec.json").read_bytes() == encoded(spec), f"wrong archived spec in {archived}")
 
 
-def preserve_interruption(out, spec, journal, starts):
+def verify_retained_post(journal, index, files):
+    for entry in journal["interrupted"]:
+        if entry["index"] == index and entry["phase"] == "resume":
+            check(entry["post"].items() <= files.items(), "recovery replaced the original live probe")
+
+
+def interruption_entry(journal):
+    active = journal["active"]
+    record = dict(index=len(journal["completed"]), phase=active["phase"], sha256=fingerprint(active["archiving"]))
+    if active["phase"] == "resume":
+        record["post"] = active["post"]
+    return record
+
+
+def active_files(out, spec, journal, starts):
     current = journal["active"]
-    check(current["phase"] in ("post", "resume"), "a failed experiment cannot be retried as an interruption")
     root = arm_dir(out, spec)
+    phase = current["phase"]
+    check(phase in ("post", "resume"), f"experiment failed in {root}, preserving evidence")
     archive = archive_path(root, len(journal["interrupted"]) + 1)
-    source = root if os.path.lexists(root) else archive
+    source = archive if "archiving" in current and not os.path.lexists(root) else root
     files = inventory(source)
     check((source / "spec.json").read_bytes() == encoded(spec), f"partial specification mismatch in {source}")
-    check("observations.json" not in files, f"uncommitted observations require investigation in {source}")
-    phase = current["phase"]
-    if "start.json" in files or phase == "resume":
-        check_start(source, spec, starts)
-    if phase == "resume":
-        check(current["post"].items() <= files.items(), f"completed post files changed in {source}")
-        check_receipt(source, "post")
+    if phase == "post":
+        check(not AFTER_POST & files.keys(), f"unexpected restart data in {source}")
+        if "start.json" in files:
+            check_start(source, spec, starts)
     else:
-        check("resume-process.json" not in files and "resume.log" not in files,
-              f"unexpected restart attempt in {source}")
-    if f"{phase}-process.json" in files:
-        check_receipt(source, phase)
-        if phase == "resume":
-            replay_arm(source, spec, starts, files)
-    if f"{phase}.log" in files:
-        log = (source / f"{phase}.log").read_text(errors="replace")
-        check("FAILED" not in log and "panicked at" not in log, f"failed {phase} experiment in {source}")
-    # Record the intended rename first so a second interruption cannot orphan evidence.
-    seal = fingerprint(files)
-    check(current.setdefault("archiving", seal) == seal, f"interrupted files changed in {source}")
-    if source == root:
-        check(not os.path.lexists(archive), f"archive already exists: {archive}")
-        checkpoint(out, journal)
-        root.rename(archive)
-    journal["interrupted"].append(dict(index=len(journal["completed"]), sha256=seal))
-    journal["active"] = None
-    checkpoint(out, journal)
-    print(f"Preserved interrupted attempt in {archive}", flush=True)
+        check(not AFTER_POST & current["post"].keys(), f"restart evidence claimed as part of post in {root}")
+        check(current["post"].items() <= files.items(), f"completed post files changed in {source}")
+        check_post(root, spec, starts, files)
+    if "archiving" in current:
+        # A guard may have stopped a previous recovery between individual renames.
+        if phase == "post":
+            check(phase_result(source, phase)[0] == "unfinished", "cannot move a completed live probe")
+        else:
+            check(current["archiving"].keys() <= RESTART_FILES, "cannot move a completed restart")
+        moved = inventory(archive) if phase == "resume" and os.path.lexists(archive) else {}
+        remaining = {k: v for k, v in files.items() if k not in current.get("post", {})}
+        check(not moved.keys() & remaining.keys() and moved | remaining == current["archiving"],
+              f"interrupted evidence changed in {source}")
+    elif "stopped" in current:
+        check(fingerprint(files) == current["stopped"] and phase_result(source, phase)[0] == "unfinished",
+              f"stopped experiment changed in {source}")
+    return files
 
 
-def collect_arm(out, exe, protocol, journal, spec, starts):
+def preserve_interruption(out, spec, journal, files):
+    """Archive only an unfinished phase. Never move or overwrite a measured live probe."""
+    current = journal["active"]
+    phase = current["phase"]
     root = arm_dir(out, spec)
-    root.parent.mkdir(exist_ok=True)
-    checked_path(root.parent, directory=True)
-    root.mkdir()
-    write(root / "spec.json", spec)
-    journal["active"] = dict(phase="post")
-    checkpoint(out, journal)
-    try:
-        check_binary(exe, protocol)
-        launch(exe, root, "post")
-        post = inventory(root)
-        check_start(root, spec, starts)
-        check_receipt(root, "post")
-        check(post.get("awake.json"), f"missing awake save in {root}")
-        journal["active"] = dict(phase="resume", post=post)
+    archive = archive_path(root, len(journal["interrupted"]) + 1)
+    if "archiving" not in current:
+        check(not os.path.lexists(archive), f"archive already exists: {archive}")
+        partial = {k: v for k, v in files.items() if k not in current.get("post", {})}
+        check(partial.keys() == {"spec.json"} or partial.get(f"{phase}.log"),
+              f"missing interrupted {phase} log in {root}")
+        if phase == "resume":
+            check(partial.keys() <= RESTART_FILES, f"unknown restart evidence in {root}")
+            if "restored-state.json" in partial:
+                check(partial["restored-state.json"] == files["awake-state.json"],
+                      f"restart restored a different state in {root}")
+            if "resume-gpu.json" in partial:
+                original, restarted = read(root / "gpu.json"), read(root / "resume-gpu.json")
+                check(all(original[k] == restarted[k] for k in ("backend_api", "adapter_name", "vendor_id", "device_id")),
+                      f"restart changed hardware in {root}")
+        current["archiving"] = partial
         checkpoint(out, journal)
-        check_binary(exe, protocol)
-        launch(exe, root, "resume")
-        files = inventory(root)
-        check(post.items() <= files.items(), f"resume changed the source evidence in {root}")
-        summary = replay_arm(root, spec, starts, files)
-        write(root / "observations.json", summary)
-        files["observations.json"] = fingerprint(summary)
-    except Exception:
-        # An ordinary failure, including a validation failure, is never a pause.
-        journal["active"]["phase"] = "failed"
+    if phase == "post":
+        if os.path.lexists(root):
+            root.rename(archive)
+    else:
+        # Keep the exact save, live choice, logs and all other post files in
+        # place. Move only names from the fixed restart allowlist.
+        check(current["archiving"].keys() <= RESTART_FILES, f"unsafe restart archive in {root}")
+        archive.mkdir(exist_ok=True)
+        checked_path(archive, directory=True)
+        for name in sorted(RESTART_FILES & files.keys()):
+            check(not os.path.lexists(archive / name), f"duplicate restart evidence in {archive}")
+            checked_path(root / name).rename(archive / name)
+        check(inventory(root) == current["post"], f"post changed during recovery in {root}")
+    check(inventory(archive) == current["archiving"], f"changed interrupted evidence in {archive}")
+    check(phase_result(archive, phase)[0] == "unfinished", f"cannot retry a measured phase in {archive}")
+    journal["interrupted"].append(interruption_entry(journal))
+    journal["active"] = (dict(phase="resume", post=current["post"], opened_ns=time.time_ns())
+                         if phase == "resume" else None)
+    checkpoint(out, journal)
+    print(f"Preserved interrupted {phase} attempt in {archive}", flush=True)
+
+
+def run_phase(out, exe, protocol, journal, root):
+    active = journal["active"]
+    phase = active["phase"]
+    check_binary(exe, protocol)
+    try:
+        launch(exe, root, phase)
+    except Exception as error:
+        # A child killed before libtest produced a result may leave an actual
+        # termination receipt. Never treat an ordinary error as a guard stop.
+        try:
+            kind, record = phase_result(root, phase)
+        except (ValueError, OSError):
+            kind, record = "failed", None
+        if kind == "native" and isinstance(error, OSError):
+            # The launcher could not persist its receipt. The native result
+            # still needs complete evidence and a separate recovery witness.
+            raise
+        if kind == "unfinished" and record:
+            active["stopped"] = fingerprint(inventory(root))
+        else:
+            active["phase"] = "failed"
         checkpoint(out, journal)
         raise
+
+
+def seal_post(out, root, spec, journal, starts, files, recovering=False):
+    check(not AFTER_POST & files.keys(), f"unexpected restart data in {root}")
+    check_post(root, spec, starts, files, journal["active"] if recovering else None)
+    journal["active"] = dict(phase="resume", post=files, opened_ns=time.time_ns())
+    checkpoint(out, journal)
+
+
+def finish_arm(out, root, spec, journal, starts, files, recovering=False):
+    check(journal["active"]["post"].items() <= files.items(), f"resume changed the source evidence in {root}")
+    summary = replay_arm(root, spec, starts, files, journal["active"] if recovering else None)
+    if recovering and (root / "resume-recovered.json").exists():
+        files["resume-recovered.json"] = digest(root / "resume-recovered.json")
+    if "observations.json" not in files:
+        write(root / "observations.json", summary)
+        files["observations.json"] = fingerprint(summary)
     journal["completed"].append(arm_fingerprint(journal, files))
     journal["active"] = None
     checkpoint(out, journal)
     return summary
 
 
+def recover_arm(out, spec, journal, starts, files, retry):
+    current = journal["active"]
+    phase = current["phase"]
+    root = arm_dir(out, spec)
+    if "archiving" not in current:
+        if phase == "resume" and files == current["post"] and "stopped" not in current:
+            return None  # Between the two processes. There was no restart to retry.
+        if phase_result(root, phase)[0] != "unfinished":
+            if phase == "resume":
+                return finish_arm(out, root, spec, journal, starts, files, recovering=True)
+            seal_post(out, root, spec, journal, starts, files, recovering=True)
+            return None
+    check(retry, f"unfinished {phase} in {root}, use --resume --retry-interrupted after stopping both processes")
+    preserve_interruption(out, spec, journal, files)
+    return None
+
+
+def collect_arm(out, exe, protocol, journal, spec, starts):
+    root = arm_dir(out, spec)
+    if journal["active"] is None:
+        root.parent.mkdir(exist_ok=True)
+        checked_path(root.parent, directory=True)
+        root.mkdir()
+        write(root / "spec.json", spec)
+        journal["active"] = dict(phase="post", opened_ns=time.time_ns())
+        checkpoint(out, journal)
+        run_phase(out, exe, protocol, journal, root)
+        seal_post(out, root, spec, journal, starts, inventory(root))
+    else:
+        check(journal["active"]["phase"] == "resume" and inventory(root) == journal["active"]["post"],
+              f"cannot restart without the sealed original post in {root}")
+    run_phase(out, exe, protocol, journal, root)
+    return finish_arm(out, root, spec, journal, starts, inventory(root))
+
+
 def run(out, args):
     with exclusive_run(out) as raw_protocol:
-        check(os.path.lexists(out / "journal.json"), "missing journal: unsealed runs cannot be resumed or audited")
-        receipt = read(checked_path(out / "journal.json"))
-        check(isinstance(receipt, dict) and set(receipt) == {"state", "sha256"}, "invalid experiment journal")
-        journal = receipt["state"]
-        check(fingerprint(journal) == receipt["sha256"], "changed experiment journal")
+        pending = os.path.lexists(out / "journal.pending")
+        journal, predecessor = load_journal(out)
         check(hashlib.sha256(raw_protocol).hexdigest() == journal["protocol_sha256"], "changed experiment protocol")
         protocol = json.loads(raw_protocol)
         check(protocol["version"] == 1 and protocol["output"] == str(out), "wrong experiment directory or version")
@@ -556,24 +854,36 @@ def run(out, args):
             source = args.exe.resolve(strict=True)
             check(source.is_file() and source != exe and digest(source) == protocol["executable_sha256"],
                   "supply the original matching executable")
-        verify_layout(out, exe, plan, journal)
         starts, summaries = {}, []
+        verify_layout(out, exe, plan, journal, starts)
         for spec, seal in zip(plan, journal["completed"]):
             root = arm_dir(out, spec)
             files = inventory(root)
             check(arm_fingerprint(journal, files) == seal, f"raw evidence or observations changed in {root}")
-            summary = replay_arm(root, spec, starts, files)
-            check((root / "observations.json").read_bytes() == encoded(summary), f"altered observations in {root}")
-            summaries.append(summary)
+            verify_retained_post(journal, len(summaries), files)
+            if predecessor and len(summaries) == len(predecessor["completed"]):
+                check(predecessor["active"]["post"].items() <= files.items(), f"pending commit replaced post in {root}")
+            check("observations.json" in files, f"missing observations in {root}")
+            summaries.append(replay_arm(root, spec, starts, files))
 
         if args.audit_only:
             check(journal["finished"], f"incomplete experiment: verified {len(summaries)} of {len(plan)} arms")
         else:
             if journal["active"]:
-                check(journal["active"]["phase"] != "failed",
-                      f"experiment failed in {arm_dir(out, plan[len(summaries)])}, preserving evidence")
-                check(args.retry_interrupted, "unfinished arm: only --resume --retry-interrupted can preserve and retry it")
-                preserve_interruption(out, plan[len(summaries)], journal, starts)
+                spec = plan[len(summaries)]
+                active = journal["active"]
+                files = active_files(out, spec, journal, starts)
+                verify_retained_post(journal, len(summaries), files)
+                if pending and "archiving" not in active and "stopped" not in active:
+                    check(files == active.get("post", {"spec.json": fingerprint(spec)}),
+                          "files disagree with pending phase boundary")
+            if pending and len(summaries) < len(plan):
+                publish_pending(out, journal)
+                pending = False
+            if journal["active"]:
+                summary = recover_arm(out, spec, journal, starts, files, args.retry_interrupted)
+                if summary is not None:
+                    summaries.append(summary)
             for spec in plan[len(summaries):]:
                 print(f"{spec['seed']} {spec['arm']} (safe {spec['safe']})", flush=True)
                 summary = collect_arm(out, exe, protocol, journal, spec, starts)
@@ -587,6 +897,8 @@ def run(out, args):
                 check(checked_path(path).read_bytes() == encoded(data), f"altered report: {name}")
             else:
                 missing.append((path, data))
+        if pending and not args.audit_only:
+            publish_pending(out, journal)
         if not args.audit_only and not journal["finished"]:
             for path, data in missing:
                 write(path, data)
@@ -625,8 +937,8 @@ def main(argv=None):
         report(run(output_path(args.out), args))
         return
     parser.add_argument("--retry-interrupted", action="store_true", help=(
-        "with --resume, after stopping both processes, retain the incomplete arm as ARM.interrupted-NNNN and "
-        "rerun it from birth. Failed tests cannot be retried this way"))
+        "with --resume, after stopping both processes, preserve unfinished phase files in ARM.interrupted-NNNN "
+        "and retry only that phase. Completed probes are retained. Failed tests cannot be retried"))
     parser.add_argument("--exe", required=True, type=Path, help="alife_game_app --lib GPU test executable")
     parser.add_argument("--cohort", required=True, help="public seed namespace for this run")
     parser.add_argument("--pairs", type=int, default=8, help="number of red/blue nursery pairs")
