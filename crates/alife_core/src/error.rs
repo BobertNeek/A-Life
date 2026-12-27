@@ -82,4 +82,5 @@ contract_errors! {
     BrainAtpExhausted => "brain ATP is insufficient for the completed neural dispatch",
     GpuTimestampQueryUnavailable => "required GPU timestamp queries are unavailable",
     NeuralBackendUnavailable => "the GPU-authoritative neural backend is unavailable",
+    PhenotypeGenomeMismatch => "stored phenotype differs from the inherited genome's expression",
 }

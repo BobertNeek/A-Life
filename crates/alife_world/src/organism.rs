@@ -687,9 +687,8 @@ impl WorldOrganismRecord {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         if self.genetic_validation.genetics.get().is_none() {
-            self.genome.validate_contract()?;
-            if !self.phenotype.matches_expressed(&self.genome.express()?) {
-                return Err(ScaffoldContractError::InvalidId);
+            if !self.phenotype.matches_genome(&self.genome)? {
+                return Err(ScaffoldContractError::PhenotypeGenomeMismatch);
             }
             // Concurrent readers may race to install the same immutable proof.
             let _ = self.genetic_validation.genetics.set(genetics_digest);

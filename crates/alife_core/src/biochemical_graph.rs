@@ -572,9 +572,19 @@ impl BiochemicalPhenotype {
         chemistry: &crate::ChemistryPhenotype,
         temperament: &crate::PredispositionPhenotype,
     ) -> Result<Self, ScaffoldContractError> {
+        self.apply_traits(body, chemistry, temperament, f32::exp2)
+    }
+
+    fn apply_traits(
+        &self,
+        body: &crate::BodyPhenotype,
+        chemistry: &crate::ChemistryPhenotype,
+        temperament: &crate::PredispositionPhenotype,
+        exp2: impl Fn(f32) -> f32,
+    ) -> Result<Self, ScaffoldContractError> {
         use ids::*;
         let center = crate::ContinuousLocus::midpoint_value;
-        let scale = |value: f32, reference: f32| (value - reference).exp2();
+        let scale = |value: f32, reference: f32| exp2(value - reference);
         let stress = scale(chemistry.stress_baseline, center(0.18, 0.24));
         let reward = scale(chemistry.reward_sensitivity, center(0.50, 0.58));
         let bond = scale(chemistry.bonding_sensitivity, center(0.46, 0.54));
@@ -683,10 +693,43 @@ impl BiochemicalPhenotype {
         Ok(result)
     }
 
-    /// Cross-platform equivalence against freshly expressed chemistry.
-    /// Allows at most 4 ULPs on fields scaled by platform `libm` (`exp2`/`powf`)
-    /// while requiring exact equality on all structural and linear fields.
+    /// The ordinary comparison has no access to unscaled genetic coefficients.
     pub fn matches_expressed(&self, other: &Self) -> bool {
+        self.matches_graph(other, None)
+    }
+
+    /// A one-ULP difference in each of two exp2 factors can move a product
+    /// six ULPs across MSVC and glibc. Bound each factor before multiplication.
+    /// Only the two products below use this fallback. Use the same f32
+    /// multiplication order and clamps as expression, including negative gains.
+    pub(crate) fn matches_rounded_products(
+        &self,
+        inherited: &Self,
+        expressed: &crate::CreaturePhenotype,
+    ) -> Result<bool, ScaffoldContractError> {
+        let native = &expressed.chemistry.biochemical;
+        if native.emitters.len() != inherited.emitters.len() || native.species.len() != inherited.species.len() {
+            return Ok(false);
+        }
+        let bound = |step: fn(f32) -> f32| {
+            inherited.apply_traits(&expressed.body, &expressed.chemistry, &expressed.predisposition, |delta| {
+                let nearest = f64::from(delta).exp2() as f32;
+                if delta.fract() == 0.0 {
+                    nearest
+                } else {
+                    step(nearest)
+                }
+            })
+        };
+        let lower = bound(f32::next_down)?;
+        let upper = bound(f32::next_up)?;
+        Ok(self.matches_graph(&expressed.chemistry.biochemical, Some((&lower, &upper))))
+    }
+
+    fn matches_graph(&self, other: &Self, bounds: Option<(&Self, &Self)>) -> bool {
+        fn within_product(value: f32, a: f32, b: f32) -> bool {
+            (a.min(b)..=a.max(b)).contains(&value)
+        }
         fn f32_within_ulps(a: f32, b: f32, max_ulps: u32) -> bool {
             if a == b {
                 return true;
@@ -704,17 +747,20 @@ impl BiochemicalPhenotype {
             && self.reactions == other.reactions
             && self.compiled == other.compiled
             && self.species.len() == other.species.len()
-            && self.species.iter().zip(&other.species).all(|(a, b)| {
+            && self.species.iter().zip(&other.species).enumerate().all(|(i, (a, b))| {
                 a.id == b.id
                     && a.kind == b.kind
                     && a.compartment == b.compartment
                     && a.minimum == b.minimum
                     && a.maximum == b.maximum
-                    && f32_within_ulps(a.baseline, b.baseline, MAX_LIBM_ULPS)
+                    && (f32_within_ulps(a.baseline, b.baseline, MAX_LIBM_ULPS)
+                        || bounds.is_some_and(|(lo, hi)| {
+                            within_product(a.baseline, lo.species[i].baseline, hi.species[i].baseline)
+                        }))
                     && f32_within_ulps(a.decay_retention, b.decay_retention, MAX_LIBM_ULPS)
             })
             && self.emitters.len() == other.emitters.len()
-            && self.emitters.iter().zip(&other.emitters).all(|(a, b)| {
+            && self.emitters.iter().zip(&other.emitters).enumerate().all(|(i, (a, b))| {
                 a.source == b.source
                     && a.target == b.target
                     && a.cadence_ticks == b.cadence_ticks
@@ -722,7 +768,9 @@ impl BiochemicalPhenotype {
                     && a.response == b.response
                     && a.inverted == b.inverted
                     && a.developmental_expression_floor == b.developmental_expression_floor
-                    && f32_within_ulps(a.gain, b.gain, MAX_LIBM_ULPS)
+                    && (f32_within_ulps(a.gain, b.gain, MAX_LIBM_ULPS)
+                        || bounds
+                            .is_some_and(|(lo, hi)| within_product(a.gain, lo.emitters[i].gain, hi.emitters[i].gain)))
             })
             && self.receptors.len() == other.receptors.len()
             && self.receptors.iter().zip(&other.receptors).all(|(a, b)| {
@@ -2431,6 +2479,71 @@ mod ids {
     pub const PRAISE: ChemicalSpeciesId = ChemicalSpeciesId(21);
     pub const BOREDOM: ChemicalSpeciesId = ChemicalSpeciesId(22);
     pub const MATING_INHIBITOR: ChemicalSpeciesId = ChemicalSpeciesId(23);
+}
+
+#[cfg(test)]
+mod portable_expression_tests {
+    use super::{ids, BiochemicalSourceLocus};
+    use crate::{
+        AlleleSide, BiochemicalGraphChromosome, BrainCapacityClass, ContinuousLocus, CreatureGenome,
+        FoundationCompatibilityFamilyId, FoundationGeneticIdentity, FoundationId,
+    };
+
+    #[test]
+    fn restored_compound_gains_must_follow_the_inherited_factors() {
+        let foundation = FoundationGeneticIdentity::new(
+            FoundationId::N512_V1.raw(),
+            1,
+            FoundationCompatibilityFamilyId::N512_FOUNDATION.raw(),
+            BrainCapacityClass::N512_ID,
+        )
+        .unwrap();
+        let mut genome = CreatureGenome::early_mammal_founder(7103, foundation).unwrap();
+        genome.chemistry.stress_baseline = ContinuousLocus::mean(0.29, 0.29).unwrap();
+        genome.chemistry.hormone_production = ContinuousLocus::mean(0.55, 0.55).unwrap();
+        let mut graph = genome.chemistry.graph.expressed().clone();
+        let adrenaline = graph.species_index(ids::ADRENALINE).unwrap();
+        let cortisol = graph
+            .emitters
+            .iter()
+            .position(|e| e.source == BiochemicalSourceLocus::TemperatureStress && e.target == ids::CORTISOL)
+            .unwrap();
+        // Coefficients observed on public Islands 53047 and 240910 at tick 72000.
+        graph.species[adrenaline].baseline = 0.18897639;
+        graph.emitters[cortisol].gain = 0.000052392483;
+        graph.compile().unwrap();
+        genome.chemistry.graph = BiochemicalGraphChromosome::new(graph.clone(), graph, AlleleSide::Maternal).unwrap();
+        let native = genome.express().unwrap();
+        // Exercise both directions on every host. Capture values differ by 5 and 6 ULPs.
+        for (baseline, gain) in [(0.20895702, 0.000057931982), (0.20895694, 0.00005793196)] {
+            let mut saved = native.clone();
+            saved.chemistry.biochemical.species[adrenaline].baseline = baseline;
+            saved.chemistry.biochemical.emitters[cortisol].gain = gain;
+            let bytes = serde_json::to_vec(&saved).unwrap();
+            let mut restored: crate::CreaturePhenotype = serde_json::from_slice(&bytes).unwrap();
+            assert!(restored.matches_genome(&genome).unwrap());
+            assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+            restored.chemistry.biochemical.emitters[cortisol].threshold = 0.0001;
+            assert!(!restored.matches_genome(&genome).unwrap());
+        }
+        let mut invalid = native.clone();
+        invalid.chemistry.biochemical.emitters[cortisol].gain *= -1.0;
+        assert!(!invalid.matches_genome(&genome).unwrap());
+        let mut invalid = native.clone();
+        let single = &mut invalid.chemistry.biochemical.receptors[0].gain;
+        *single = f32::from_bits(single.to_bits() + 5);
+        assert!(!invalid.matches_genome(&genome).unwrap());
+        let mut invalid = native.clone();
+        invalid.chemistry.biochemical.species[adrenaline].baseline = 0.20896;
+        assert!(!invalid.matches_genome(&genome).unwrap());
+        let mut invalid = native.clone();
+        invalid.chemistry.biochemical.emitters[cortisol].gain = 0.00005795;
+        assert!(!invalid.matches_genome(&genome).unwrap());
+        let mut invalid = native.clone();
+        invalid.body.temperature_tolerance = native.body.temperature_tolerance.next_up();
+        assert!(!invalid.matches_genome(&genome).unwrap());
+        assert_eq!(genome.express().unwrap(), native);
+    }
 }
 
 #[cfg(test)]

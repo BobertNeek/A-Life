@@ -1552,10 +1552,28 @@ impl CreatureGenome {
 }
 
 impl CreaturePhenotype {
-    /// Cross-platform check that a persisted phenotype matches `genome.express()`.
-    /// Allows <= 4 ULPs only on fields derived via OS `libm` (`exp2f`/`powf`)
-    /// so checkpoints saved on Windows MSVC load cleanly on Linux glibc and vice versa.
+    /// Compare a stored phenotype without changing any saved coefficients.
+    /// Replay compounded rounding only when the ordinary comparison fails.
+    pub fn matches_genome(&self, genome: &CreatureGenome) -> Result<bool, ScaffoldContractError> {
+        let expressed = genome.express()?;
+        if !self.matches_outside_graph(&expressed) {
+            return Ok(false);
+        }
+        let graph = &self.chemistry.biochemical;
+        if graph.matches_expressed(&expressed.chemistry.biochemical) {
+            return Ok(true);
+        }
+        let inherited = express_chemistry(&genome.chemistry)?.biochemical;
+        graph.matches_rounded_products(&inherited, &expressed)
+    }
+
+    /// Compare two already expressed phenotypes with the ordinary four-ULP
+    /// tolerance on libm results. Use `matches_genome` for portable saves.
     pub fn matches_expressed(&self, other: &Self) -> bool {
+        self.matches_outside_graph(other) && self.chemistry.biochemical.matches_expressed(&other.chemistry.biochemical)
+    }
+
+    fn matches_outside_graph(&self, other: &Self) -> bool {
         fn f32_within_ulps(a: f32, b: f32, max_ulps: u32) -> bool {
             if a == b {
                 return true;
@@ -1576,8 +1594,7 @@ impl CreaturePhenotype {
             && self.body.injury_resistance == other.body.injury_resistance
             && self.body.temperature_tolerance == other.body.temperature_tolerance
             && self.body.appearance_hue == other.body.appearance_hue;
-        let chemistry_matches = self.chemistry.biochemical.matches_expressed(&other.chemistry.biochemical)
-            && self.chemistry.endocrine == other.chemistry.endocrine
+        let chemistry_matches = self.chemistry.endocrine == other.chemistry.endocrine
             && self.chemistry.stress_baseline == other.chemistry.stress_baseline
             && self.chemistry.reward_sensitivity == other.chemistry.reward_sensitivity
             && self.chemistry.bonding_sensitivity == other.chemistry.bonding_sensitivity
