@@ -10,8 +10,12 @@ fn phase31_reloaded_completed_sleeper_can_save_edits_before_play() {
     let id = organisms[0];
     enter_recovery_sleep(&mut runtime, &organisms);
     assert_eq!(drive_to_durable_completed(&mut runtime, &organisms), organisms);
+    // A journal drain can submit the exact capture in tick preflight. The
+    // live world can then advance while the captured sleeper waits. A cold
+    // load must resume the capture's tick, including every paused edit.
+    let tick = runtime.exact_checkpoint_active_tick_for_test().expect("durable Completed permit");
+    assert!(tick <= runtime.world_tick_for_test());
     drain_completed_sleep_while_paused(&mut runtime);
-    let tick = runtime.world_tick_for_test();
     let completed = runtime.sleep_state_for_test(id).unwrap();
     let replay = runtime.sleep_replay_for_test(id).unwrap().canonical_digest;
     let before = runtime.active_fast_weights_for_test(id).unwrap();
@@ -25,6 +29,7 @@ fn phase31_reloaded_completed_sleeper_can_save_edits_before_play() {
     launch.start_paused = true;
     let (staging, committed) = {
         let (_, base) = GpuDurableSaveManifest::open_loaded(&save_path, &asset_root).unwrap();
+        assert_eq!(base.save.world.tick, tick);
         fs::write(&launch.config_path, serde_json::to_vec(&base.save.config).unwrap()).unwrap();
         fs::write(&launch.asset_manifest_path, serde_json::to_vec(&AssetManifest::empty()).unwrap()).unwrap();
         let brain = base.save.creatures[0].gpu_brain.as_ref().unwrap();
@@ -39,6 +44,7 @@ fn phase31_reloaded_completed_sleeper_can_save_edits_before_play() {
     // repeat with the permit parked after a full opening-menu drain.
     for (drain, name) in [(false, "Clover"), (true, "Hazel")] {
         let mut paused = load();
+        assert_eq!(paused.world_tick_for_test(), tick);
         assert_eq!(paused.sleep_state_for_test(id).unwrap(), completed);
         assert!(!paused.persistence_idle_for_shutdown_for_test());
         if drain {
