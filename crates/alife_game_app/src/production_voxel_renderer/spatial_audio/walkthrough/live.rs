@@ -55,6 +55,32 @@ impl Walk {
         assert_eq!(frame.iter().filter(|s| s.sound == Some(Sound::Voice)).count(), new);
     }
 
+    // The audio check needs an actual recipient. The hand rub's subject can
+    // stay asleep for the entire walkthrough. Keep it when awake, otherwise
+    // point at the first awake resident without altering anyone's sleep.
+    fn awake_target(&mut self, action: care_dock::Action, preferred: StableVoxelObjectRef) -> StableVoxelObjectRef {
+        let start = self.tick();
+        loop {
+            let world = self.app.world().non_send::<ProductionGpuBrainRuntimeResource>().runtime.world();
+            let awake = world
+                .organism_registry()
+                .iter()
+                .filter(|r| r.lifecycle().is_alive() && !r.biochemistry().body.sleeping)
+                .min_by_key(|r| (Some(r.world_entity_id()) != preferred.stable_id, r.organism_id().raw()));
+            if let Some(listener) = awake {
+                eprintln!(
+                    "Audio {action:?} at tick {} for awake resident {}",
+                    self.tick(),
+                    listener.organism_id().raw()
+                );
+                return care_dock::contextual_target(action, None, None, Some(listener.world_entity_id()), world)
+                    .expect("awake listener must have a live target");
+            }
+            assert!(self.tick() - start < 600, "no awake recipient before {action:?}");
+            self.step();
+        }
+    }
+
     fn key(&mut self, code: KeyCode) {
         let world = self.app.world_mut();
         world.write_message(KeyboardInput {
@@ -167,7 +193,6 @@ fn r86_gpu_hand_care_and_conversation() {
         care_dock::contextual_target(care_dock::Action::Pet, None, None, Some(founder.world_entity_id()), world)
             .unwrap();
     let position = point(world.entity(founder.world_entity_id()).unwrap().position);
-    let listener = founder.organism_id();
     walk.pet_by_hand(target, position);
     assert_eq!(walk.tick(), 0);
     walk.step();
@@ -179,25 +204,12 @@ fn r86_gpu_hand_care_and_conversation() {
         (KeyCode::KeyV, AudioCue::CareScold),
         (KeyCode::KeyB, AudioCue::CareSlap),
     ] {
-        if matches!(code, KeyCode::KeyK | KeyCode::KeyV | KeyCode::KeyC) {
-            let start = walk.tick();
-            while walk
-                .app
-                .world()
-                .non_send::<ProductionGpuBrainRuntimeResource>()
-                .runtime
-                .world()
-                .organism_registry()
-                .get(listener)
-                .unwrap()
-                .biochemistry()
-                .body
-                .sleeping
-            {
-                assert!(walk.tick() - start < 600, "listener still asleep before {code:?}");
-                walk.step();
-            }
-        }
+        let target = match code {
+            KeyCode::KeyC => walk.awake_target(care_dock::Action::Pet, target),
+            KeyCode::KeyK => walk.awake_target(care_dock::Action::Praise, target),
+            KeyCode::KeyV => walk.awake_target(care_dock::Action::Scold, target),
+            _ => target,
+        };
         {
             let mut selection = walk.app.world_mut().resource_mut::<Fvr03ProductionVoxelSelectionResource>();
             selection.selected = Some(target);
