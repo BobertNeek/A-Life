@@ -1,13 +1,27 @@
 //! Offboard observations only. World positions and food classification are
 //! descriptive. Nothing here is passed to perception, recall or selection.
+//!
+//! Per resident, `physical` starts at restore or hatch. `followup` starts at
+//! the first ordinary continuation tick or a later hatch. Each uses its own
+//! initial pose. A missing period means no exposure in that part of the run.
+//! Time bounds run from the first pre-action tick to the last outcome tick.
+//! Feeding milestones use outcome ticks, with decision ticks in the records.
+mod feeding;
+mod movement;
+#[cfg(test)]
+mod tests;
+
 use super::{check, LiveBrainTickSummary, Result, Runtime};
 use alife_core::{
     experience::ChannelPhysicalOutcome, ChannelCommand, ExperiencePatch, MotorChannel, OrganismId, PhysicalContactKind,
     SleepPhase, Vec3f,
 };
 use alife_world::{
-    ActionPhase, FoodStage, FoodVariety, HeadlessActionIds as Id, HeadlessWorld, WorldObjectKind, WorldOrganismRecord,
+    ActionPhase, DayPhase, FoodStage, FoodVariety, HeadlessActionIds as Id, HeadlessWorld, WorldObjectKind,
+    WorldOrganismRecord,
 };
+use feeding::{Feeding, Food, Intake};
+use movement::{Accepted, Coverage, Movement, Tail};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -49,6 +63,63 @@ impl Body {
 
 fn distance(a: Vec3f, b: Vec3f) -> f32 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
+}
+
+// Only the current tick crosses this boundary. The two summaries use the
+// same sealed observations but different origins and exposure windows.
+struct Choice {
+    blocked: bool,
+    accepted: Option<Accepted>,
+    intake: Intake,
+}
+
+#[derive(Serialize)]
+struct Period {
+    start_tick: u64,
+    end_tick: u64,
+    start_position: Vec3f,
+    coverage: Coverage,
+    movement: Movement,
+    last_128: Tail,
+    feeding: Feeding,
+}
+
+impl Default for Period {
+    fn default() -> Self {
+        Self::new(0, Vec3f::ZERO)
+    }
+}
+
+impl Period {
+    fn new(tick: u64, start_position: Vec3f) -> Self {
+        Self {
+            start_tick: tick,
+            end_tick: tick,
+            start_position,
+            coverage: Coverage::default(),
+            movement: Movement::new(),
+            last_128: Tail::default(),
+            feeding: Feeding::default(),
+        }
+    }
+
+    fn record(&mut self, before: Body, after: Option<Body>, night: Option<bool>, choice: Option<&Choice>) {
+        let tick = self.end_tick;
+        self.end_tick += 1;
+        let prior = self.coverage;
+        self.coverage.observe(before, night);
+        let pose = after.map(|body| distance(self.start_position, body.position));
+        let shift = after.map(|body| distance(before.position, body.position));
+        let own = choice.and_then(|c| c.accepted).filter(|a| a.distance_m > 0.);
+        self.movement.pose(pose, shift, own.is_some());
+        // A bite and the first displacement in a single motor bundle are
+        // contemporaneous. Only a previous sealed move counts as earlier.
+        self.feeding.observe(self.end_tick, choice.map(|c| &c.intake), self.movement.last_displacement, own);
+        if let Some(c) = choice {
+            self.movement.seal(self.end_tick, pose, c);
+            self.last_128.push(tick, c, prior, self.coverage);
+        }
+    }
 }
 
 // Descriptive subsets of a physical outcome, never recall eligibility.
@@ -203,6 +274,10 @@ struct Life {
     consumed_with_hunger_relief: u64,
     nutrition_input: f64,
     prefix: Prefix,
+    // The whole observed life, including the prefix, and the ordinary
+    // continuation alone. No continuation is fabricated for a prefix death.
+    physical: Period,
+    followup: Option<Period>,
 }
 
 impl Life {
@@ -213,10 +288,32 @@ impl Life {
             right_censored_at_tick: Some(tick),
             initial: Some(body),
             last_alive: Some(body),
+            physical: Period::new(tick, body.position),
             peak_hunger: body.hunger,
             peak_temperature_stress: body.temperature_stress,
             ..Self::default()
         }
+    }
+
+    fn observe_periods(
+        &mut self,
+        prior: Body,
+        after: Option<Body>,
+        night: Option<bool>,
+        choice: Option<&Choice>,
+        followup: bool,
+    ) {
+        if followup {
+            let continuation = self.followup.get_or_insert_with(|| {
+                let mut period = Period::new(self.physical.end_tick, prior.position);
+                // A preceding observed bite is known even across the cut.
+                // Movement and subsequent milestones start again at the cut.
+                period.feeding = self.physical.feeding.continuation();
+                period
+            });
+            continuation.record(prior, after, night, choice);
+        }
+        self.physical.record(prior, after, night, choice);
     }
 
     fn body(&mut self, tick: u64, before: Body, after: Option<Body>, nearest: Option<f32>) {
@@ -250,7 +347,13 @@ impl Life {
 
     // Streaks are consecutive sealed decisions, independent of the number
     // of sleep or scheduler ticks between them. A different choice ends one.
-    fn decision(&mut self, p: &ExperiencePatch, row: &LiveBrainTickSummary, detailed: bool) -> Result<Option<Value>> {
+    fn decision(
+        &mut self,
+        p: &ExperiencePatch,
+        row: &LiveBrainTickSummary,
+        food: &[Food],
+        detailed: bool,
+    ) -> Result<(Option<Value>, Choice)> {
         self.sealed += 1;
         let tick = p.header().world_tick.raw();
         let frame = p.pre_action().perception();
@@ -302,14 +405,15 @@ impl Life {
         // cue, not an oracle for which source is edible, nearby or reachable.
         let odor = &frame.sensory().channels.smell_chemistry[4..6];
         let slots = frame.grounded_object_slots().iter().filter(|s| s.chemical[1] > 0. && s.confidence.raw() > 0.);
-        let offered = frame.candidates().iter().any(|c| c.action_id == Id::EAT);
         self.food_odor_frames += u64::from(odor.iter().any(|&x| x > 0.));
         self.positive_food_band_slot_frames += u64::from(slots.clone().next().is_some());
-        self.eat_candidate_frames += u64::from(offered);
         let eat = row
             .motor_execution
             .as_ref()
             .and_then(|m| m.channel_receipts.iter().find(|c| c.command.primitive == Id::EAT));
+        let intake = Intake::read(p, eat, outcomes, food);
+        let offered = intake.offers > 0;
+        self.eat_candidate_frames += u64::from(offered);
         let consumed = eat
             .is_some_and(|c| c.phase == ActionPhase::Completed && c.physical.contact == PhysicalContactKind::Consumed);
         let nutrition = outcomes
@@ -321,8 +425,8 @@ impl Life {
         if let Some(b) = biology {
             self.last_measured_age_ticks = Some(b.after.development.age_ticks.raw());
         }
-        let energy_delta = biology.map(|b| b.after.body.energy - b.before.body.energy);
-        let hunger_delta = biology.map(|b| b.after.homeostasis.drives.hunger - b.before.homeostasis.drives.hunger);
+        let energy_delta = intake.joint_energy_delta;
+        let hunger_delta = intake.joint_hunger_delta;
         if let Some(bite) = eat {
             self.eat_attempts += 1;
             if let Some(why) = &bite.eat_failure {
@@ -339,7 +443,8 @@ impl Life {
                 self.consumed_with_hunger_relief += u64::from(hunger_delta.is_some_and(|x| x < 0.));
             }
         }
-        Ok(detailed.then(|| json!({
+        let choice = Choice { blocked, accepted: Accepted::read(request, locomotion), intake };
+        let detail = detailed.then(|| json!({
             "sequence":p.header().sequence_id.raw(),"profile":frame.sensor_profile(),
             "sealed_hunger":frame.homeostasis().drives.hunger,
             "sealed_temperature_stress":frame.homeostasis().drives.temperature_stress,
@@ -353,11 +458,16 @@ impl Life {
             "eat_offered":offered, "eat_attempted":eat.is_some(), "consumed":consumed,"nutrition_input":nutrition,
             "eat_failure":eat.and_then(|c|c.eat_failure.as_ref()).map(|why|format!("{why:?}")),
             "joint_energy_delta":energy_delta,"joint_hunger_delta":hunger_delta,
-        })))
+        }));
+        Ok((detail, choice))
     }
 }
 
-type Before = BTreeMap<u64, (Body, Option<f32>)>;
+pub(super) struct Before {
+    residents: BTreeMap<u64, (Body, Option<f32>)>,
+    night: Option<bool>,
+    food: Vec<Food>,
+}
 
 #[derive(Default, Serialize)]
 #[serde(transparent)]
@@ -389,6 +499,21 @@ impl Study {
                     && life.prefix.decisions <= life.sealed,
                 "inconsistent resident observation window",
             )?;
+            let followup = life.followup.as_ref();
+            check(
+                life.physical.start_tick == life.first_tick
+                    && life.physical.end_tick == stop
+                    && life.physical.coverage.world_ticks == life.resident_ticks
+                    && life.physical.movement.sealed() == life.sealed
+                    && life.physical.feeding.totals() == (life.eat_candidate_frames, life.eat_attempts, life.consumed)
+                    && followup.map_or(0, |p| p.movement.sealed()) == life.sealed - life.prefix.decisions
+                    && followup.is_none_or(|p| {
+                        p.start_tick >= life.first_tick
+                            && p.end_tick == stop
+                            && stop.checked_sub(p.start_tick) == Some(p.coverage.world_ticks)
+                    }),
+                "physical chronology disagrees with resident or sealed decision totals",
+            )?;
         }
         Ok(())
     }
@@ -397,30 +522,33 @@ impl Study {
         let world = rt.world();
         // Same positive, non-spoiled food inventory as World Epoch. Distances
         // are straight-line center distances, irrespective of reachability.
-        let food: Vec<_> = world
-            .object_snapshot_map()
-            .values()
-            .filter(|o| {
-                o.kind == WorldObjectKind::Food
-                    && !o.consumed
-                    && o.hazard_pain <= 0.
-                    && o.nutrition > 0.
-                    && world.island_food(o.id).is_none_or(|f| {
-                        !matches!(f.stage, FoodStage::Spoiled | FoodStage::Composted)
-                            && !matches!(f.variety, FoodVariety::SpoiledFood | FoodVariety::VenomPuffShroom)
-                    })
-            })
-            .map(|o| o.position)
-            .collect();
-        world
+        let mut food = Vec::new();
+        let mut edible = Vec::new();
+        for o in world.object_snapshot_map().values().filter(|o| o.kind == WorldObjectKind::Food && !o.consumed) {
+            let stock = world.island_food(o.id);
+            // Look up the actual target after execution using its pre-action
+            // contents. The world may already have consumed or spoiled it.
+            food.push(Food::read(o, stock));
+            if o.hazard_pain <= 0.
+                && o.nutrition > 0.
+                && stock.is_none_or(|f| {
+                    !matches!(f.stage, FoodStage::Spoiled | FoodStage::Composted)
+                        && !matches!(f.variety, FoodVariety::SpoiledFood | FoodVariety::VenomPuffShroom)
+                })
+            {
+                edible.push(o.position);
+            }
+        }
+        let residents = world
             .organism_registry()
             .iter()
             .map(|record| {
                 let body = Body::read(world, record);
-                let nearest = food.iter().map(|&p| distance(body.position, p)).reduce(f32::min);
+                let nearest = edible.iter().map(|&p| distance(body.position, p)).reduce(f32::min);
                 (record.organism_id().raw(), (body, nearest))
             })
-            .collect()
+            .collect();
+        Before { residents, night: world.island_climate().map(|c| c.phase() == DayPhase::Night), food }
     }
 
     pub(super) fn after(
@@ -434,7 +562,8 @@ impl Study {
         let world = rt.world();
         let tick = world.tick().raw() - 1;
         let mut sealed = 0;
-        for (id, (prior, nearest)) in before {
+        let followup = captured.is_none();
+        for (id, (prior, nearest)) in before.residents {
             let life = self.0.entry(id).or_insert_with(|| Life::new(tick, prior, false));
             check(life.right_censored_at_tick == Some(tick), "missing or reused resident interval")?;
             let after = world.organism_registry().get(OrganismId(id)).map(|r| Body::read(world, r));
@@ -442,7 +571,7 @@ impl Study {
             let retiring = rt.epoch_final_ticks.iter().find(|t| t.summary.organism_id.raw() == id);
             let row = retiring.map(|t| &t.summary).or_else(|| rows.iter().find(|r| r.organism_id.raw() == id));
             let native = captured.as_mut().and_then(|map| map.remove(&id));
-            let decision = if let Some(row) = row.filter(|r| r.patch_sealed) {
+            let (decision, choice) = if let Some(row) = row.filter(|r| r.patch_sealed) {
                 let p = retiring
                     .and_then(|t| t.patch.as_ref())
                     .or_else(|| rt.last_sealed_patches().iter().find(|p| p.header().organism_id.raw() == id))
@@ -466,11 +595,13 @@ impl Study {
                     life.prefix.record(evidence);
                 }
                 sealed += 1;
-                life.decision(p, row, raw.is_some())?
+                let (detail, choice) = life.decision(p, row, &before.food, raw.is_some())?;
+                (detail, Some(choice))
             } else {
                 check(native.is_none(), "unsealed native selection")?;
-                None
+                (None, None)
             };
+            life.observe_periods(prior, after, before.night, choice.as_ref(), followup);
             if let Some(writer) = raw.as_mut() {
                 let record = json!({"id":id,"tick":tick,"before":prior,"after":after,
                     "nearest_edible_m":nearest,"selector":native,"decision":decision});
@@ -484,9 +615,14 @@ impl Study {
         )?;
         // Include even a hatch on the last tick, without inventing a decision.
         for record in world.organism_registry().iter() {
-            self.0
-                .entry(record.organism_id().raw())
-                .or_insert_with(|| Life::new(tick + 1, Body::read(world, record), true));
+            self.0.entry(record.organism_id().raw()).or_insert_with(|| {
+                let body = Body::read(world, record);
+                let mut life = Life::new(tick + 1, body, true);
+                if followup {
+                    life.followup = Some(Period::new(tick + 1, body.position));
+                }
+                life
+            });
         }
         Ok(())
     }
@@ -565,9 +701,17 @@ fn hatch_at_cut_and_death_have_distinct_observation_windows() {
     assert!(study.verify_windows(89, 90, &[], &[]).is_err());
     let life = study.0.get_mut(&1).unwrap();
     life.body(90, body, Some(body), None);
+    life.observe_periods(body, Some(body), None, None, true);
     assert_eq!((life.resident_ticks, life.right_censored_at_tick, life.death_tick), (1, Some(91), None));
     life.body(91, body, None, None);
+    life.observe_periods(body, None, None, None, true);
     assert_eq!((life.resident_ticks, life.right_censored_at_tick, life.death_tick), (2, None, Some(92)));
+    let followup = json!(life.followup);
+    assert_eq!(followup["coverage"]["world_ticks"], 2);
+    assert_eq!(followup["last_128"]["sealed"], 0);
+    assert!(followup["last_128"]["start_tick"].is_null());
+    assert!(followup["feeding"]["last_bite"].is_null());
+    assert!(followup["movement"]["first_displacement"].is_null());
     assert!(study.verify_windows(89, 100, &[], &[]).is_ok());
     assert!(study.verify_windows(89, 100, &[], &hatch).is_err());
 }
