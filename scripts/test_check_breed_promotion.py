@@ -1,6 +1,11 @@
 """Fail-closed checks for the optional public breed comparison."""
 import copy
+from contextlib import nullcontext
 import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +23,27 @@ def candidate():
                 selected_adult=dict(organism_id=29, source_tick=6145))
 
 
+def native_export():
+    actor = dict(organism_id=29, genome_id=83, genome_blake3="g", lifetime_blake3="l", fast_blake3="f",
+                 nonzero_lifetime_weights=9, gpu_cycles_completed=1, gpu_last_trigger="RestOnsetV1")
+    source = dict(world_seed=11, tick=6145, source_anchor="anchor", save_blake3="save", test_fixture=False,
+                  authority_generation=3, journal_blake3="journal", journal_entries_after_base=0,
+                  residents=[dict(actor, eligible=True, alive=True, adult=True, nonzero_fast_weights=2,
+                                  checkpoint_blake3="cp", active_weight_generation=4, last_consolidated_cycle_id=1)])
+    manifest = dict(name="Meadow", origin=dict(source_checkpoint_blake3="cp", completed_sleep_cycles=1,
+                                             last_consolidated_cycle_id=1))
+    birth = dict(world_seed=81, birth_tick=0, organism_id=1, sealed_tick=1, cold_admission_verified=True,
+                 genetic_rebuild_nonzero_lifetime=0, nonzero_lifetime_after_durable_admission=9,
+                 genome_blake3="g", lifetime_blake3="l")
+    receipt = dict(actor, schema="qualia.breed.selection.v1", mode="durable-learned-founder",
+                   source_kind="standalone-save", uninterrupted_history_verified=False, source_seed=11,
+                   source_tick=6145, source_anchor="anchor", source_save_blake3="save", test_fixture=False,
+                   source_authority_generation=3, journal_blake3="journal", journal_entries_after_base=0,
+                   source_weight_generation=4, discarded_nonzero_fast_weights=2, origin=manifest["origin"],
+                   verified_birth=birth, topology_blake3="graph", breed_manifest_blake3="m")
+    return source, manifest, receipt
+
+
 def arm():
     suite = dict(unresolved_count=0, forbidden_count=0, calibrated_v2_pct=75.0)
     return dict(
@@ -32,25 +58,154 @@ def arm():
 class BreedGateTests(unittest.TestCase):
     @patch("check_breed_promotion.subprocess.check_output")
     def test_epoch_member_needs_both_nomination_and_sealed_learning(self, run):
-        evidence = dict(lifetime_changed_from_birth=True, fast_only=False, gpu_cycles_completed=1)
-        actor = dict(organism_id=7, eligible=True, learning_evidence=evidence)
-        inspected = dict(world_epoch=dict(reviewed_ids=[7]), residents=[actor])
+        evidence = dict(birth_anchor=None, birth_bank_observed=False, lifetime_changed_from_birth=None,
+                        birth=dict(tick=55, manifest="birth"), admission=dict(manifest="birth", on_resume=False),
+                        fast_only=False, gpu_cycles_completed=1)
+        actor = dict(organism_id=7, eligible=True, learning_evidence=evidence, birth_tick=55,
+                     gpu_cycles_completed=1, gpu_last_trigger="FatigueThreshold")
+        epoch = dict(reviewed_ids=[7], native_snapshot_verified=True, run=dict(declared_protocol="ordinary", resumed=False))
+        inspected = dict(world_epoch=epoch, residents=[actor], test_fixture=False)
         run.return_value = json.dumps(inspected)
         self.assertEqual(gate.reviewed_member("exe", "epoch", 7)["world_epoch"]["selected_evidence"], evidence)
+        self.assertEqual(gate.source_kind(inspected), "epoch-publication")
         with self.assertRaises(ValueError):
             gate.reviewed_member("exe", "epoch", 7, recovery=True)
         with self.assertRaises(ValueError):
             gate.reviewed_member("exe", "epoch", 8)
-        evidence["lifetime_changed_from_birth"] = False
+        for obj, key, bad in [(epoch, "native_snapshot_verified", False), (inspected, "test_fixture", True),
+                              (epoch["run"], "declared_protocol", "matched-control"),
+                              (epoch["run"], "declared_protocol", "rest-onset-v1"),
+                              (evidence["birth"], "tick", 1), (evidence["admission"], "manifest", "other"),
+                              (evidence, "birth_bank_observed", True), (evidence, "lifetime_changed_from_birth", False),
+                              *((actor, "gpu_last_trigger", t) for t in (None, "RestOnsetV1", "ForcedRequest", "RecoveryProtocol"))]:
+            with self.subTest(key=key, bad=bad), patch.dict(obj, {key: bad}), self.assertRaises(ValueError):
+                run.return_value = json.dumps(inspected)
+                gate.reviewed_member("exe", "epoch", 7)
+        evidence.update(birth_anchor="opening", birth_bank_observed=True, lifetime_changed_from_birth=False)
         run.return_value = json.dumps(inspected)
         with self.assertRaises(ValueError):
             gate.reviewed_member("exe", "epoch", 7)
+        evidence.update(lifetime_changed_from_birth=True)
+        run.return_value = json.dumps(inspected)
+        gate.reviewed_member("exe", "epoch", 7)
+        epoch["run"].update(resumed=True, start_tick=100)
+        evidence.update(birth_anchor=None, birth_bank_observed=False, lifetime_changed_from_birth=None,
+                        admission=dict(manifest="readmission", on_resume=True))
+        run.return_value = json.dumps(inspected)
+        self.assertEqual(gate.source_kind(gate.reviewed_member("exe", "epoch", 7)), "epoch-continuation")
         evidence.update(fast_only=True, gpu_cycles_completed=0)
         actor["eligible"] = False
         run.return_value = json.dumps(inspected)
         self.assertEqual(gate.reviewed_member("exe", "epoch", 7, recovery=True)["residents"], [actor])
         with self.assertRaises(ValueError):
             gate.reviewed_member("exe", "epoch", 7)
+
+    def test_source_and_cold_identity_are_independent_of_the_receipt(self):
+        source, manifest, receipt = native_export()
+        gate.validate_selection(receipt, source, manifest, 29, 81)
+        for key in ("source_seed", "source_tick", "source_anchor", "source_save_blake3", "source_kind",
+                    "source_authority_generation", "source_weight_generation", "journal_blake3", "gpu_last_trigger",
+                    "journal_entries_after_base", "uninterrupted_history_verified", "world_epoch", "origin"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                gate.validate_selection(dict(receipt, **{key: "changed"}), source, manifest, 29, 81)
+        for key in receipt["verified_birth"]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                birth = dict(receipt["verified_birth"], **{key: False})
+                gate.validate_selection(dict(receipt, verified_birth=birth), source, manifest, 29, 81)
+        with self.assertRaises(ValueError):
+            gate.validate_selection(receipt, source, manifest, 29, 82)
+        manifest["origin"]["source_checkpoint_blake3"] = "different"
+        with self.assertRaises(ValueError):
+            gate.validate_selection(receipt, source, manifest, 29, 81)
+
+    @patch("check_breed_promotion.subprocess.check_output")
+    def test_reuse_reselects_and_pins_original_inputs(self, run):
+        source, breed, receipt = native_export()
+
+        def native(cmd):
+            if cmd[1] == "inspect":
+                return json.dumps(source)
+            self.assertEqual(cmd[1], "select")
+            self.assertEqual(cmd[2:6], [root / "save", root / "assets", "29", "Meadow"])
+            self.assertEqual(cmd[7], "81")
+            folder = cmd[6]
+            (folder / "assets").mkdir(parents=True)
+            (folder / "assets" / "bank").write_bytes(b"weights")
+            gate.write(folder / "breed.json", breed)
+            return json.dumps(receipt)
+
+        run.side_effect = native
+        with TemporaryDirectory() as tmp, patch.object(sys, "path", list(sys.path)):
+            root = Path(tmp).resolve()
+            (root / "save").write_bytes(b"source")
+            (root / "exe").write_bytes(b"binary")
+            args = SimpleNamespace(snapshot=None, save=root / "save", assets=root / "assets", exe=root / "exe",
+                                   lab=root, organism_id=29, verification_seed=81, output=root / "new",
+                                   breed=None, selection=None, name="Meadow", select_only=True, smoke=False)
+            access = SimpleNamespace(ROOT=root, lab_gpu=nullcontext)
+            with patch.dict(sys.modules, lab_gpu_access=access):
+                args.breed, _, _, _ = gate.select(args)
+                args.selection = args.output / "selection.json"
+                args.output, args.select_only, args.name = root / "reuse", False, None
+                manifest, selected, original, pins = gate.select(args)
+                self.assertEqual(selected["source_kind"], "standalone-save")
+                self.assertFalse(selected["uninterrupted_history_verified"])
+                gate.recheck_source(args, original, pins)
+                with patch.dict(source, source_anchor="changed"), self.assertRaises(ValueError):
+                    gate.recheck_source(args, original, pins)
+                bank = manifest.parent / "assets" / "bank"
+                bank.write_bytes(b"altered")
+                with self.assertRaises(ValueError):
+                    gate.recheck_source(args, original, pins)
+                args.output = root / "bad-bank"
+                with self.assertRaises(ValueError):
+                    gate.select(args)
+                bank.write_bytes(b"weights")
+                args.selection.write_text(json.dumps(dict(receipt, topology_blake3="other")), encoding="utf-8")
+                args.output = root / "bad-receipt"
+                with self.assertRaises(ValueError):
+                    gate.select(args)
+                with self.assertRaises(ValueError):
+                    gate.recheck_source(args, original, pins)
+                args.selection.write_text(json.dumps(receipt), encoding="utf-8")
+                args.output = root / "fixture"
+                with patch.dict(source, test_fixture=True), self.assertRaisesRegex(ValueError, "Fixtures"):
+                    gate.select(args)
+
+    def test_smoke_reopens_the_source_and_checks_final_pins_before_reporting(self):
+        source, _, receipt = native_export()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            manifest = root / "breed.json"
+            manifest.write_bytes(b"selected")
+            pins = gate.pin([manifest])
+            args = SimpleNamespace(output=root, smoke=True, lab=root, exe="exe", slots=1)
+
+            def panel(exe, parent, subject, slots, g4):
+                subject = (dict(candidate(), source_sha256=gate.sha(manifest)) if subject == manifest else
+                           dict(role="parent", source_sha256=gate.PARENT, parent_sha256=gate.PARENT,
+                                nonzero_lifetime_weights=0, selected_adult=None))
+                return nullcontext((args, dict(subject=subject, topology_blake3="graph", hardware={}, sampler={})))
+
+            def lab(path):
+                return "parent", None, 0, None, dict, SimpleNamespace(lab_gpu=nullcontext), []
+
+            def late_change(args):
+                manifest.write_bytes(b"replaced")
+                return source
+
+            with patch.multiple(gate, open_lab=lab, panel=panel, hardware=dict, tier_zero=lambda *_: {},
+                                capability=lambda *_: {}, survival_rooms=lambda *_: {},
+                                island=lambda *_: ({"opening_blake3": "same"}, None)):
+                with patch.object(gate, "inspect_source", return_value=source):
+                    report = gate.measure(args, manifest, receipt, source, pins)
+                self.assertEqual(report["provenance"]["evidence_scope"], "smoke")
+                self.assertFalse(report["official"])
+                args.output = root / "second"
+                args.output.mkdir()
+                with patch.object(gate, "inspect_source", late_change), self.assertRaisesRegex(ValueError, "inputs"):
+                    gate.measure(args, manifest, receipt, source, pins)
+                self.assertFalse((args.output / "comparison.json").exists())
 
     def test_reject_wrong_parent_or_bank_even_if_scores_match(self):
         gate.bind(candidate(), "candidate", "subject", selection())

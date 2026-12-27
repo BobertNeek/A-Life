@@ -136,12 +136,18 @@ pub fn inspect_breeding_save(save: &Path, assets: &Path) -> Result<Value, GameAp
             "genome_id": record.genome().id,
             "genome_blake3": digest(record.genome())?,
             "birth_tick": record.birth_tick().raw(),
+            "birth_manifest": record.archive().birth_manifest_digest().map(|d| d.to_string()),
+            "ordinary_birth": record.genome().provenance.ordinary_birth,
             "parent_genome_ids": record.genome().parent_genome_ids,
             "mutation_records": record.genome().provenance.mutations.len(),
             "sleep": brain.map(|cp| cp.sleep.phase),
             "gpu_cycles_completed": brain.map(|cp| cp.sleep.cycles_completed),
             "gpu_last_trigger": brain.and_then(|cp| cp.sleep.last_trigger),
             "last_consolidated_cycle_id": brain.map(|cp| cp.sleep.last_consolidated_cycle_id),
+            "checkpoint_blake3": brain.map(digest).transpose()?,
+            "active_weight_generation": brain.map(|cp| cp.active_weight_generation),
+            "native_sleep": brain.map(|cp| cp.sleep),
+            "fast_weights": brain.map(|cp| &cp.fast_weights),
             "lifetime_weights": brain.map(|cp| &cp.lifetime_weights),
             "exact_cognitive_state": brain.and_then(|cp| cp.exact_cognitive_state.as_ref()),
             "lifetime_blake3": learned.as_ref().map(digest).transpose()?,
@@ -157,6 +163,9 @@ pub fn inspect_breeding_save(save: &Path, assets: &Path) -> Result<Value, GameAp
         "schema": "qualia.breed.candidates.v1",
         "world_seed": world.seed(),
         "tick": world.tick().raw(),
+        "test_fixture": loaded.save.save_id == "breed-fixture",
+        "save_blake3": blake3::hash(&fs::read(save)?).to_hex().to_string(),
+        "journal_blake3": digest(&journal)?,
         "authority_generation": loaded.authority_generation(),
         "source_anchor": loaded.exact_save_anchor_digest()?.0,
         "journal_entries_after_base": journal.entries.len(),
@@ -178,6 +187,7 @@ pub fn promote_saved_adult(
     if output.try_exists()? || output.file_name().is_none() {
         return Err(invalid("Choose a new breed directory"));
     }
+    let save_digest = blake3::hash(&fs::read(save)?);
     let (authority, loaded) = GpuDurableSaveManifest::open_loaded(save, assets)?;
     let journal = authority.load_sleep_transaction_journal(&loaded)?;
     let world = loaded.save.restore_headless_world()?;
@@ -220,7 +230,8 @@ pub fn promote_saved_adult(
     }
     let restored = verify_birth(&manifest, &breed, verification_seed, &source_bits)?;
     let current = authority.load()?;
-    if loaded.digest != current.digest
+    if save_digest != blake3::hash(&fs::read(save)?)
+        || loaded.digest != current.digest
         || loaded.authority_generation() != current.authority_generation()
         || authority.load_sleep_transaction_journal(&current)? != journal
     {
@@ -229,8 +240,13 @@ pub fn promote_saved_adult(
     let result = json!({
         "schema": "qualia.breed.selection.v1",
         "mode": breed.mode.slug(),
+        "source_kind": if loaded.save.save_id == "breed-fixture" { "test-fixture" } else { "standalone-save" },
+        "uninterrupted_history_verified": false,
         "source_seed": world.seed(),
         "test_fixture": loaded.save.save_id == "breed-fixture",
+        "source_save_blake3": save_digest.to_hex().to_string(),
+        "source_authority_generation": loaded.authority_generation(),
+        "journal_blake3": digest(&journal)?,
         "source_anchor": loaded.exact_save_anchor_digest()?.0,
         "source_tick": world.tick().raw(),
         "journal_entries_after_base": journal.entries.len(),
@@ -302,16 +318,25 @@ fn verify_birth(manifest: &Path, breed: &Breed, seed: u64, source_bits: &[u32]) 
     fs::write(&launch.asset_manifest_path, serde_json::to_vec(&save.assets)?)?;
     let mut runtime = GpuLiveBrainRuntime::from_p34_launch(gpu()?, &launch)?;
     let cold = runtime.capture_portable_checkpoint()?;
+    if cold.deterministic_seed != seed || cold.creatures.len() != 1 || cold.creatures[0].organism_id != id {
+        return Err(invalid("Cold restore changed the verification world or founder"));
+    }
     verify_newborn(breed, manifest, &cold, scratch.path(), source_bits)?;
+    let admitted = cold.creatures[0].gpu_brain.as_ref().ok_or_else(|| invalid("Missing cold founder"))?;
+    let bank = GpuCheckpointAssetStore::new(scratch.path())?.active_lifetime_bits(&cold.assets, admitted)?;
+    let genome =
+        digest(runtime.world().organism_registry().get(id).ok_or_else(|| invalid("Missing cold genome"))?.genome())?;
     let rows = runtime.tick()?;
     if rows.len() != 1 || rows[0].organism_id != id || !rows[0].patch_sealed || runtime.world().tick() != Tick::new(1) {
         return Err(invalid("Cold readmission did not complete a sealed GPU tick"));
     }
     Ok(json!({
-        "world_seed":seed, "birth_tick":0, "sealed_tick":1, "organism_id":id.raw(),
+        "world_seed":cold.deterministic_seed, "birth_tick":cold.world.tick.raw(),
+        "sealed_tick":runtime.world().tick().raw(), "organism_id":id.raw(),
         "cold_admission_verified":true,
+        "genome_blake3":genome, "lifetime_blake3":digest(&bank)?,
         "genetic_rebuild_nonzero_lifetime":0,
-        "nonzero_lifetime_after_durable_admission": nonzero(source_bits),
+        "nonzero_lifetime_after_durable_admission": nonzero(&bank),
     }))
 }
 

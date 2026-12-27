@@ -51,25 +51,60 @@ def write(path, obj):
         f.write("\n")
 
 
+def same_json(left, right):
+    # In particular, a numeric zero is not a JSON false.
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
+def pin(paths):
+    return {str(p): sha(p) for p in paths}
+
+
+def check_pins(pins):
+    require(all(sha(Path(p)) == digest for p, digest in pins.items()), "Comparison inputs changed")
+
+
+def member(report, organism_id):
+    rows = [r for r in report["residents"] if r["organism_id"] == organism_id]
+    require(len(rows) == 1, "Missing or duplicate selected adult")
+    return rows[0]
+
+
 def reviewed_member(exe, snapshot, organism_id, *, recovery=False):
     candidate = json.loads(subprocess.check_output([exe, "inspect-epoch", snapshot]))
-    require(organism_id in candidate["world_epoch"]["reviewed_ids"], "ID absent from the World Epoch shortlist")
-    rows = [r for r in candidate["residents"] if r["organism_id"] == organism_id]
-    require(len(rows) == 1, "Missing or duplicate World Epoch nominee")
-    evidence = rows[0]["learning_evidence"]
+    epoch = candidate["world_epoch"]
+    require(organism_id in epoch["reviewed_ids"], "ID absent from the World Epoch shortlist")
+    row = member(candidate, organism_id)
+    evidence = row["learning_evidence"]
     if recovery:
         require(evidence["fast_only"] and evidence["gpu_cycles_completed"] == 0,
                 "Recovery diagnosis requires fast weights and no committed GPU cycle")
     else:
-        require(rows[0]["eligible"] and evidence["lifetime_changed_from_birth"] is not False,
+        require(epoch["native_snapshot_verified"] is True,
+                "Build breed_promotion with world-epoch to verify the colony publication")
+        require(epoch["run"]["declared_protocol"] == "ordinary" and candidate["test_fixture"] is False,
+                "Experimental snapshots are outside the ordinary protocol. Use --save for private evidence.")
+        require(all(r["gpu_last_trigger"] not in ("RestOnsetV1", "ForcedRequest", "RecoveryProtocol")
+                    and (not r["gpu_cycles_completed"] or r["gpu_last_trigger"]) for r in candidate["residents"]),
+                "Ambiguous or non-ordinary sleep history. Use --save for private evidence.")
+        # An observed unchanged bank is evidence against selection. Missing
+        # birth weights are common for hatchlings and remain unknown.
+        birth, admission = evidence["birth"], evidence["admission"]
+        restored = epoch["run"]["resumed"] and row["birth_tick"] <= epoch["run"]["start_tick"]
+        require(birth["tick"] == row["birth_tick"] and birth["manifest"] and admission["manifest"]
+                and admission["on_resume"] is restored and (restored or birth["manifest"] == admission["manifest"]),
+                "Missing or inconsistent birth and admission evidence")
+        observed = evidence["birth_anchor"] is not None
+        require(row["eligible"] and evidence["birth_bank_observed"] is observed
+                and evidence["lifetime_changed_from_birth"] is (True if observed else None),
                 "The shortlisted adult lacks committed lifetime change at this tick")
-    candidate["world_epoch"]["selected_evidence"] = evidence
+    epoch["selected_evidence"] = evidence
     return candidate
 
 
 def diagnose(args):
     require(args.snapshot and args.organism_id and not any(x is not None for x in (
-        args.name, args.assets, args.selection, args.verification_seed)), "Use only --snapshot and --organism-id for diagnosis")
+        args.name, args.assets, args.breed, args.selection, args.verification_seed)), "Use only --snapshot and --organism-id for diagnosis")
     def check():
         return reviewed_member(args.exe, args.snapshot, args.organism_id, recovery=True)
     before = check()
@@ -89,36 +124,121 @@ def diagnose(args):
     print(json.dumps(report, indent=2))
 
 
-def select(args):
-    before = None
+def inspect_source(args):
     if args.snapshot:
-        require(args.assets is None, "A World Epoch snapshot already includes its assets")
-        before = reviewed_member(args.exe, args.snapshot, args.organism_id)
+        return reviewed_member(args.exe, args.snapshot, args.organism_id)
+    return json.loads(subprocess.check_output([args.exe, "inspect", args.save, args.assets]))
+
+
+def recheck_source(args, original, pins):
+    check_pins(pins)
+    require(same_json(original, inspect_source(args)), "Original source changed")
+    check_pins(pins)
+
+
+def validate_selection(receipt, source, manifest, organism_id, verification_seed):
+    """Compare native export and cold admission with a separate opening of the supplied source."""
+    actor = member(source, organism_id)
+    expected = {
+        "schema": "qualia.breed.selection.v1", "mode": "durable-learned-founder",
+        "source_kind": source_kind(source), "uninterrupted_history_verified": False,
+        "source_seed": source["world_seed"], "source_tick": source["tick"], "source_anchor": source["source_anchor"],
+        "source_save_blake3": source["save_blake3"], "source_authority_generation": source["authority_generation"],
+        "journal_blake3": source["journal_blake3"], "journal_entries_after_base": source["journal_entries_after_base"],
+        "source_weight_generation": actor["active_weight_generation"], "test_fixture": source["test_fixture"],
+        "discarded_nonzero_fast_weights": actor["nonzero_fast_weights"], "origin": manifest["origin"],
+        **{key: actor[key] for key in ("organism_id", "genome_id", "genome_blake3", "lifetime_blake3",
+                                        "fast_blake3", "nonzero_lifetime_weights", "gpu_cycles_completed",
+                                        "gpu_last_trigger")},
+    }
+    origin = manifest["origin"]
+    require(actor["eligible"] and actor["alive"] and actor["adult"] and actor["nonzero_lifetime_weights"] > 0
+            and actor["gpu_last_trigger"] not in ("ForcedRequest", "RecoveryProtocol")
+            and origin["source_checkpoint_blake3"] == actor["checkpoint_blake3"]
+            and origin["last_consolidated_cycle_id"] == actor["last_consolidated_cycle_id"] > 0
+            and origin["completed_sleep_cycles"] == actor["gpu_cycles_completed"] > 0
+            and same_json({k: receipt[k] for k in expected}, expected)
+            and same_json(receipt.get("world_epoch"), source.get("world_epoch")),
+            "Selected breed differs from the supplied adult or publication")
+    birth = receipt["verified_birth"]
+    expected_birth = {
+        "world_seed": verification_seed, "birth_tick": 0, "sealed_tick": 1, "cold_admission_verified": True,
+        "genetic_rebuild_nonzero_lifetime": 0,
+        "nonzero_lifetime_after_durable_admission": actor["nonzero_lifetime_weights"],
+        "lifetime_blake3": actor["lifetime_blake3"], "genome_blake3": actor["genome_blake3"],
+    }
+    require(verification_seed > 0 and verification_seed != source["world_seed"]
+            and type(birth["organism_id"]) is int and birth["organism_id"] > 0
+            and same_json({k: birth[k] for k in expected_birth}, expected_birth), "Cold admission identity mismatch")
+
+
+def source_kind(receipt):
+    if receipt["test_fixture"]:
+        return "test-fixture"
+    if "world_epoch" not in receipt:
+        return "standalone-save"
+    return "epoch-continuation" if receipt["world_epoch"]["run"]["resumed"] else "epoch-publication"
+
+
+def select(args):
+    require(args.organism_id and args.verification_seed and args.verification_seed > 0,
+            "Supply --organism-id and a fresh --verification-seed")
+    require((args.snapshot is None) == (args.assets is not None), "Use --snapshot or --save with --assets")
+    require((args.breed and args.selection and not args.select_only and not args.name)
+            or (not args.breed and not args.selection and args.name),
+            "Use --name for a new export or --breed and --selection for a fresh recheck")
+    files = [args.exe]
+    if args.snapshot:
         args.save = args.snapshot / "save.json"
         args.assets = args.snapshot / "assets"
-    require(args.assets and args.organism_id and args.name and args.verification_seed and not args.selection,
-            "Selection requires a save and assets, --organism-id, --name and --verification-seed")
+        files.extend(args.snapshot / name for name in ("receipt.json", "candidates.json", "observations.json"))
+        files.extend(p for p in (args.snapshot / "run.json", args.snapshot.parent / "run.json") if p.exists())
+    files.append(args.save)
+    if args.breed:
+        files.extend([args.breed, args.selection])
+    pins = pin(files)
+    before = inspect_source(args)
+    require(before["world_seed"] != args.verification_seed, "Verification must use a different world")
+    require(args.select_only or args.smoke or before["test_fixture"] is False, "Fixtures are for smoke only")
+    name = read(args.breed)["name"] if args.breed else args.name
     sys.path.insert(0, str(args.lab))
     import lab_gpu_access
     require(Path(lab_gpu_access.ROOT).resolve() == args.lab, "Wrong local GPU queue")
     args.output.mkdir(parents=True)
-    folder = args.output / "breed-selected"
+    manifest = args.breed or args.output / "breed-selected" / "breed.json"
+    selection = args.selection or args.output / "selection.json"
     with TemporaryDirectory(dir=args.output) as scratch:
         pending = Path(scratch) / "breed"
         with lab_gpu_access.lab_gpu():
             receipt = json.loads(subprocess.check_output([
                 args.exe, "select", args.save, args.assets, str(args.organism_id),
-                args.name, pending, str(args.verification_seed)]))
-        if before is not None:
-            require(receipt["source_seed"] == before["world_seed"] and receipt["source_tick"] == before["tick"]
-                    and receipt["source_anchor"] == before["source_anchor"]
-                    and receipt["organism_id"] == args.organism_id
-                    and before == reviewed_member(args.exe, args.snapshot, args.organism_id),
-                    "World Epoch changed during selection")
+                name, pending, str(args.verification_seed)]))
+        if args.snapshot:
             receipt["world_epoch"] = before["world_epoch"]
-        pending.rename(folder)
-    write(args.output / "selection.json", receipt)
-    return folder / "breed.json", receipt
+            receipt["source_kind"] = source_kind(before)
+        recheck_source(args, before, pins)
+        fresh = pending / "breed.json"
+        validate_selection(receipt, before, read(fresh), args.organism_id, args.verification_seed)
+        # Derive the file list from our disposable export, never paths in the
+        # supplied receipt. Check the existing catalog against it byte for byte.
+        catalog = {}
+        for file in pending.rglob("*"):
+            if file.is_file():
+                target = manifest if file == fresh else manifest.parent / file.relative_to(pending)
+                require(target.resolve().is_relative_to(manifest.parent), "Asset outside the selected catalog")
+                catalog[str(target)] = sha(file)
+        if args.breed:
+            require(sha(fresh) == pins[str(manifest)] and same_json(receipt, read(selection)),
+                    "Existing breed or receipt differs from a fresh selection")
+        else:
+            pending.rename(manifest.parent)
+            write(selection, receipt)
+            pins.update(pin([selection]))
+            require(same_json(read(selection), receipt), "Written receipt changed")
+        check_pins(catalog)
+        pins = {**catalog, **pins}
+    check_pins(pins)
+    return manifest, receipt, before, pins
 
 
 def bind(subject, role, candidate_sha, selection):
@@ -432,19 +552,23 @@ def compare(rounds):
             "observed_drops": sorted(k for k, v in comparisons.items() if v["delta"] < 0)}
 
 
-def measure(args, manifest, selection):
+def measure(args, manifest, selection, inspected_source, original_pins):
+    check_pins(original_pins)
     parent, designs, floor, g4, fresh_gate, access, files = open_lab(args.lab)
-    files += [args.exe, manifest]
-    pins = {str(path): sha(path) for path in files}
+    pins = {**pin(files), **original_pins}
     candidate_sha = pins[str(manifest)]
-    require(candidate_sha != PARENT and selection["schema"] == "qualia.breed.selection.v1"
-            and selection["mode"] == "durable-learned-founder" and selection["origin"] == read(manifest)["origin"]
-            and (args.smoke or selection["test_fixture"] is False)
-            and selection["gpu_last_trigger"] not in ("ForcedRequest", "RecoveryProtocol")
-            and selection["verified_birth"]["sealed_tick"] == 1 and selection["origin"]["last_consolidated_cycle_id"] > 0
-            and selection["nonzero_lifetime_weights"] > 0, "A verified, consolidated selection is required")
-    write(args.output / "inputs.json", {"sha256": pins, "candidate_sha256": candidate_sha, "selection": selection,
-                                        "slots": args.slots, "smoke": args.smoke})
+    require(candidate_sha != PARENT and (args.smoke or selection["test_fixture"] is False),
+            "Expected a distinct, eligible selection")
+    kind = source_kind(selection)
+    scope = "smoke" if args.smoke else ("reviewed-epoch" if kind == "epoch-publication" else "private")
+    provenance = {"source_kind": kind, "evidence_scope": scope, "source_seed": selection["source_seed"],
+                  "source_tick": selection["source_tick"], "organism_id": selection["organism_id"],
+                  "source_save_blake3": selection["source_save_blake3"], "last_trigger": selection["gpu_last_trigger"],
+                  "uninterrupted_history_verified": False, "world_epoch": selection.get("world_epoch")}
+    inputs = args.output / "inputs.json"
+    write(inputs, {"sha256": pins, "candidate_sha256": candidate_sha, "selection": selection,
+                   "provenance": provenance, "slots": args.slots, "smoke": args.smoke})
+    pins.update(pin([inputs]))
     results = []
     losses = []
     fixed = None
@@ -487,7 +611,7 @@ def measure(args, manifest, selection):
                     opening = data["opening_blake3"]
                 require(opening == data["opening_blake3"], "Unmatched Island openings")
                 trials[role].append((seed, sides, grades))
-                require(all(sha(Path(p)) == digest for p, digest in pins.items()), "Comparison inputs changed")
+                check_pins(pins)
             if not args.smoke:
                 folder = args.output / f"round-{index+1}" / str(seed)
                 for case in g4.ALL_SUITES:
@@ -501,11 +625,13 @@ def measure(args, manifest, selection):
         write(args.output / f"round-{index+1}" / "summary.json", arms)
         results.append(arms)
     report = {"schema": "qualia.breed.public-comparison.v1", "tier_expansion": "held", "official": False,
+              "provenance": provenance,
               "candidate_sha256": candidate_sha, "parent_sha256": PARENT, "hardware": fixed[0],
               "smoke": args.smoke, "rounds": len(results), "holds": HOLDS}
     if not args.smoke:
         report.update(compare(results))
         report["capability_room_losses"] = losses
+    recheck_source(args, inspected_source, pins)
     write(args.output / "comparison.json", report)
     return report
 
@@ -516,9 +642,9 @@ def main():
     parser.add_argument("--lab", type=Path, default=Path(r"D:\Qualia-Local-Lab-20261128"))
     parser.add_argument("--output", type=Path, required=True, help="New output directory")
     src = parser.add_mutually_exclusive_group(required=True)
-    src.add_argument("--save", type=Path)
-    src.add_argument("--snapshot", type=Path, help="A World Epoch snapshot with its reviewed candidate roster")
-    src.add_argument("--breed", type=Path, help="An existing selected breed.json")
+    src.add_argument("--save", type=Path, help="Standalone production save for private comparison, requires --assets")
+    src.add_argument("--snapshot", type=Path, help="Reviewed World Epoch snapshot, selection requires world-epoch")
+    parser.add_argument("--breed", type=Path, help="Recheck a previous breed.json against the supplied source")
     parser.add_argument("--selection", type=Path, help="The selection.json receipt for an existing breed")
     parser.add_argument("--assets", type=Path)
     parser.add_argument("--organism-id", type=int)
@@ -533,8 +659,10 @@ def main():
     args.exe = args.exe.resolve(strict=True)
     args.lab = args.lab.resolve(strict=True)
     args.output = args.output.resolve()
-    if args.snapshot:
-        args.snapshot = args.snapshot.resolve(strict=True)
+    for field in ("snapshot", "save", "assets", "breed", "selection"):
+        path = getattr(args, field)
+        if path is not None:
+            setattr(args, field, path.resolve(strict=True))
     require(1 <= args.slots <= 64, "Expected 1 to 64 slots")
     require(not any(k.startswith("ALIFE_GRAPHICS_CAPTURE") for k in os.environ),
             "Remove graphics capture overrides for a matched run")
@@ -545,19 +673,11 @@ def main():
     if args.diagnose_recovery:
         diagnose(args)
         return
-    if args.save or args.snapshot:
-        manifest, receipt = select(args)
-        if args.select_only:
-            print(json.dumps(receipt, indent=2))
-            return
-    else:
-        require(args.selection and not args.select_only and not any(
-            x is not None for x in (args.assets, args.organism_id, args.name, args.verification_seed)),
-            "Use --breed and --selection together, without save-selection options")
-        manifest = args.breed.resolve(strict=True)
-        receipt = read(args.selection)
-        args.output.mkdir(parents=True)
-    result = measure(args, manifest, receipt)
+    manifest, receipt, source, pins = select(args)
+    if args.select_only:
+        print(json.dumps(receipt, indent=2))
+        return
+    result = measure(args, manifest, receipt, source, pins)
     print(json.dumps({k: v for k, v in result.items() if k != "paired_means"}, indent=2))
     if not args.smoke:
         # A completed public measurement is still on hold. Never let a
