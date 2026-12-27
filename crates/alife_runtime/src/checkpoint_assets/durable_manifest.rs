@@ -1143,7 +1143,7 @@ impl GpuDurableSaveManifest {
                 })
             }
         });
-        reopen_res.map_err(|reopen_error| {
+        reopen_res.map_err(|reopen_error: GameAppShellError| {
             let message = match self.restore_prior_authority_pointer(&encoded, prior_public_pointer.as_deref(), pointer.prior_generation) {
                 Ok(()) => format!("{reopen_error}; attempted authority generation was rolled back to the byte-identical prior pointer"),
                 Err(e) => format!("{reopen_error}; authority rollback could not be proven: {e}"),
