@@ -80,9 +80,12 @@ pub(super) enum Action {
     Coat,
     Flood,
     Record,
+    Hold(bool),
+    Original(bool),
     EraseKey,
     Eyelids,
     Walk,
+    Greet,
     LoadPose,
     NewClip,
     ShowPose,
@@ -132,14 +135,52 @@ pub(super) fn help(w: &Workspace, bp: &CreatureBlueprint) -> String {
         "Bind whole form captures the visible parts together.\nBind body only leaves the other parts separate.\nBall, Box, Rod and Ring start a fresh form."
     } else {
         match w.mode {
-            Mode::Clips=>"Save the current Pose at a time in seconds.\nScrub to preview. Load a key into Pose to edit its joints.\nRecord again to replace the key, or choose a different time.",
-            Mode::Finish=>"Choose a material or mix a pigment.\nDrag to brush, or fill one connected shell, a joint or the whole form.\nA bone mask follows its strongest influence on every shell.",
-            Mode::Reduce=>"Simplify removes triangles. Fuse clay joins overlapping pieces.\nUse high detail for narrow gaps. Both tools renumber points and faces.\nUndo restores the original.",
-            Mode::Bones=>"Drag a joint to move its branch, or choose Pivot only.\nBranch adds a joint. Grow clay adds a joint and a sleeve.\nDrag from a parent twice to make two separate tips.\nReparent connects a joint to a different parent.",
-            Mode::Pose=>"Choose X, Y or Z and scroll over a joint, or drag the ring.\nBend poses the joint. Set axes turns its frame on the resting model.\nRed, green and blue show X, Y and Z.\nUse Local to isolate a joint or Hide to see the result.",
-        Mode::Weights if w.gesture == Gesture::Smooth=>"Brush across a stiff bend to share influence between neighbours.\nIncrease Passes for a softer transition.\nWhole piece softens one connected surface per click.\nUndo a stroke to compare.",
-        Mode::Weights=>"Choose a joint, then paint its influence on the surface.\nAn amber ring spans more than one joint. Check the names\nunder the brush settings and reduce Radius for a tighter stroke.\nSet Weight to zero to erase influence.",
-            Mode::Mesh=>"Move and Smooth follow the connected surface.\nSplit adds a vertex. Extrude pulls or recesses a face.\nClick a shape to add clay. Reshape moves one connected piece.\nUse Rebuild to join pieces or reduce the triangle count.",
+            Mode::Clips => {
+                "Save the current pose, then extend the clip to add a key.\n\
+                Choose a key and click Edit pose to adjust its joints.\n\
+                Replace updates that key. Hold in clip keeps a joint bent\n\
+                through the entire motion."
+            }
+            Mode::Finish => {
+                "Choose a material or mix a pigment.\n\
+                Drag to brush, or fill a shell, a joint or the whole form.\n\
+                Joint includes the points that follow it most strongly."
+            }
+            Mode::Reduce => {
+                "Simplify removes triangles. Fuse clay joins overlapping pieces.\n\
+                Use high detail for narrow gaps. Both tools renumber points and faces.\n\
+                Undo restores the original."
+            }
+            Mode::Bones => {
+                "Drag a joint to move its branch, or choose Pivot only.\n\
+                Branch adds a joint. Grow clay adds a joint and clay around it.\n\
+                Drag from a parent twice to make two separate tips.\n\
+                Reparent connects a joint to a different parent."
+            }
+            Mode::Pose => {
+                "Choose X, Y or Z and scroll over a joint, or drag the ring.\n\
+                Set axes turns the joint frame on the resting model.\n\
+                Use Local to isolate a joint or Hide to see the result.\n\
+                After Edit pose, try Hold in clip to keep a finger still."
+            }
+            Mode::Weights if w.gesture == Gesture::Smooth => {
+                "Brush across a stiff bend to share influence between neighbours.\n\
+                Increase Passes for a softer transition.\n\
+                Whole piece softens one connected surface per click.\n\
+                Undo a stroke to compare."
+            }
+            Mode::Weights => {
+                "Choose a joint, then paint its influence on the surface.\n\
+                An amber ring spans more than one joint. Check the names\n\
+                under the brush settings and reduce Radius for a tighter stroke.\n\
+                Set Weight to zero to erase influence."
+            }
+            Mode::Mesh => {
+                "Move and Smooth follow the connected surface.\n\
+                Split adds a vertex. Extrude pulls or recesses a face.\n\
+                Click a shape to add clay. Reshape moves one connected piece.\n\
+                Use Rebuild to join pieces or reduce the triangle count."
+            }
         }
     };
     format!("Rig\n\n{text}\n\nPick joint reads the clay without editing it.\nFocus zooms to that joint. Frame fits the whole model.\nRight drag to orbit. Middle drag to pan.\nScroll away from joints to zoom.\n\nF1, Esc or click to close")
@@ -163,7 +204,7 @@ pub(super) fn hover_tip(w: &Workspace, bp: &CreatureBlueprint) -> Option<String>
 struct MeshPreview {
     selected: usize,
     error: Option<String>,
-    reshape: Option<Change>,
+    edit: Option<Change>,
     pieces: Vec<usize>,
     rig: Arc<rig::Rig>,
     source: Arc<ferracotta_core::SourceMesh>,
@@ -175,6 +216,17 @@ struct MeshPreview {
 struct Rebuild {
     before: CreatureBlueprint,
     task: Task<Result<CreatureBlueprint, String>>,
+}
+
+/// A hold has its own playhead. Comparing it with the original or cancelling
+/// must leave the artist on the working pose and the original key time.
+#[derive(Default)]
+pub(super) struct HoldPreview {
+    pub seconds: f32,
+    pub original: bool,
+    pub branch_len: usize,
+    pub changed_keys: usize,
+    pub adds_start: bool,
 }
 
 pub(super) struct Workspace {
@@ -211,6 +263,7 @@ pub(super) struct Workspace {
     pub span: f32,
     pub playing: bool,
     pub preview_clip: bool,
+    pub hold: HoldPreview,
     pub carry: bool,
     pub shape_center: [f32; 3],
     pub radius: f32,
@@ -275,6 +328,7 @@ impl Default for Workspace {
             span: 1.,
             playing: false,
             preview_clip: false,
+            hold: default(),
             carry: true,
             shape_center: [0.; 3],
             radius: 0.12,
@@ -311,6 +365,46 @@ impl Workspace {
     }
     pub fn timeline(&self, bp: &CreatureBlueprint) -> f32 {
         self.clip(bp).map_or(1., |c| c.duration().ceil()).max(self.span)
+    }
+    fn holding(&self) -> bool {
+        matches!(self.prompt, Some(Change::Hold { .. }))
+    }
+    fn preview_hold(&mut self, bp: &CreatureBlueprint, branch: bool) {
+        let Some((rig, clip)) = bp.design.rig.as_ref().zip(self.clip(bp)) else { return };
+        let Ok(mask) = rig.branch_mask(self.selected) else { return };
+        let selected: Vec<_> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &in_branch)| (i == self.selected || branch && in_branch).then_some(i))
+            .collect();
+        let mut preview = HoldPreview {
+            branch_len: mask.iter().filter(|&&on| on).count(),
+            adds_start: clip.keys.first().is_some_and(|k| k.time > 0.)
+                && selected.iter().any(|&i| rig.bones[i].flex != [0.; 3]),
+            ..default()
+        };
+        // Land on an informative frame even if the current key is unchanged.
+        let mut largest = 0.;
+        for key in &clip.keys {
+            let difference = selected
+                .iter()
+                .map(|&i| {
+                    let flex = rig.bones[i].flex;
+                    (0..3).map(|axis| (key.angles[i][axis] - flex[axis]).abs()).sum::<f32>()
+                })
+                .sum::<f32>();
+            if difference > 0. {
+                preview.changed_keys += 1;
+            }
+            if difference > largest {
+                largest = difference;
+                preview.seconds = key.time;
+            }
+        }
+        self.prompt =
+            Some(Change::Hold { bone: rig.bones[self.selected].name.clone(), name: clip.name.clone(), branch });
+        self.hold = preview;
+        self.playing = false;
     }
     fn seek(&mut self, index: usize, seconds: f32) {
         self.key_page = index / PAGE;
@@ -528,10 +622,16 @@ impl Workspace {
         self.preview.as_ref()?.error.as_deref()
     }
 
-    // Keep pending shape transforms and the weight overlay out of history,
+    // Keep pending transforms, clip holds and the weight overlay out of history,
     // the form bank, exports and the game's accepted result.
     fn update_preview(&mut self, bp: &CreatureBlueprint) {
-        let reshape = if self.mode == Mode::Mesh && self.gesture == Gesture::Reshape { self.reshape() } else { None };
+        let edit = if self.holding() {
+            self.prompt.clone()
+        } else if self.mode == Mode::Mesh && self.gesture == Gesture::Reshape {
+            self.reshape()
+        } else {
+            None
+        };
         if self.mode != Mode::Reduce
             || !self.fusing
             || self
@@ -541,7 +641,7 @@ impl Workspace {
         {
             self.pieces.clear();
         }
-        if self.pieces.is_empty() && reshape.is_none() && (self.mode != Mode::Weights || !self.heat) {
+        if self.pieces.is_empty() && edit.is_none() && (self.mode != Mode::Weights || !self.heat) {
             self.preview = None;
             return;
         }
@@ -551,7 +651,7 @@ impl Workspace {
         };
         if self.preview.as_ref().is_some_and(|p| {
             p.selected == self.selected
-                && p.reshape == reshape
+                && p.edit == edit
                 && p.pieces == self.pieces
                 && Arc::ptr_eq(rig, &p.rig)
                 && Arc::ptr_eq(source, &p.source)
@@ -562,12 +662,12 @@ impl Workspace {
         }
         let mut v = bp.clone();
         v.variants = None;
-        if let Some(change) = &reshape {
+        if let Some(change) = &edit {
             let error = rig::apply(&mut v, change).err();
             self.preview = Some(MeshPreview {
                 error,
                 selected: self.selected,
-                reshape,
+                edit,
                 pieces: Vec::new(),
                 rig: rig.clone(),
                 source: source.clone(),
@@ -612,7 +712,7 @@ impl Workspace {
         self.preview = Some(MeshPreview {
             selected: self.selected,
             error: None,
-            reshape: None,
+            edit: None,
             pieces: self.pieces.clone(),
             rig: rig.clone(),
             source: source.clone(),
@@ -630,6 +730,9 @@ pub(super) fn heat_color(t: f32) -> [u8; 3] {
 
 pub(super) fn overlay(state: &StudioState) -> Option<&Arc<CreatureBlueprint>> {
     let t = &state.tools;
+    if t.rig.holding() && t.rig.hold.original {
+        return None;
+    }
     (t.rig.open && state.active_tab == StudioTab::Sculpt && !t.hidden && !t.gallery && t.import.is_none())
         .then(|| t.rig.preview.as_ref().map(|v| &v.view))
         .flatten()
@@ -832,9 +935,24 @@ pub(super) fn action(
         Action::Bind(body_only) => w.prompt = Some(Change::Bind { body_only }),
         Action::New(shape) => w.prompt = Some(Change::New { shape }),
         Action::Cancel => {
+            if w.holding() {
+                w.playing = false;
+            }
             w.field = None;
             w.prompt = None;
             w.gesture = Gesture::Move;
+        }
+        Action::Hold(branch) => w.preview_hold(&bp.blueprint, branch),
+        Action::Original(original) => w.hold.original = original,
+        Action::Confirm if w.holding() => {
+            if w.preview_error().is_some() {
+                return;
+            }
+            w.playing = false;
+            edit = w.prompt.take();
+            w.mode = Mode::Clips;
+            w.seconds = w.hold.seconds;
+            w.preview_clip = true;
         }
         Action::Confirm => {
             if let Some(pending) = w.prompt.take() {
@@ -946,6 +1064,7 @@ pub(super) fn action(
             w.playing = false;
             w.preview_clip = false;
         }
+        Action::Play if w.holding() => w.playing = !w.playing,
         Action::Play => {
             if let Some(clip) = w.clip(&bp.blueprint) {
                 w.playing = !w.playing;
@@ -981,23 +1100,31 @@ pub(super) fn action(
         }
         Action::StepKey(next) => {
             if let Some(c) = w.clip(&bp.blueprint) {
+                let seconds = if w.holding() { w.hold.seconds } else { w.seconds };
                 let key = if next {
-                    c.keys.iter().position(|k| k.time > w.seconds).unwrap_or(0)
+                    c.keys.iter().position(|k| k.time > seconds).unwrap_or(0)
                 } else {
-                    c.keys.iter().rposition(|k| k.time < w.seconds).unwrap_or(c.keys.len().saturating_sub(1))
+                    c.keys.iter().rposition(|k| k.time < seconds).unwrap_or(c.keys.len().saturating_sub(1))
                 };
                 if let Some(k) = c.keys.get(key) {
-                    w.seek(key, k.time);
+                    if w.holding() {
+                        w.hold.seconds = k.time;
+                        w.playing = false;
+                    } else {
+                        w.seek(key, k.time);
+                    }
                 }
             }
         }
-        Action::Eyelids | Action::Walk => {
+        Action::Eyelids | Action::Walk | Action::Greet => {
             let Some(clip) = w.clip(&bp.blueprint) else {
                 t.notice = Some("Save a pose before assigning a clip".into());
                 return;
             };
             edit = Some(if a == Action::Walk {
                 Change::Walk { name: (!clip.walk).then(|| clip.name.clone()) }
+            } else if a == Action::Greet {
+                Change::Greet { name: (!clip.greet).then(|| clip.name.clone()) }
             } else {
                 Change::Eyelids { name: (!clip.eyelids).then(|| clip.name.clone()) }
             });
@@ -1174,7 +1301,7 @@ pub(super) fn action(
             t.rig.gesture = Gesture::Move;
             t.rig.preview = None;
         }
-        if matches!(a, Action::Record | Action::EraseKey) {
+        if matches!(a, Action::Record | Action::EraseKey) || (a == Action::Confirm && t.rig.mode == Mode::Clips) {
             let w = &mut t.rig;
             w.key_page = w.clip(&bp.blueprint).map_or(0, |c| {
                 c.keys.partition_point(|k| k.time < w.seconds).min(c.keys.len().saturating_sub(1)) / PAGE
@@ -1241,7 +1368,8 @@ pub(super) fn update(
         finish_rebuild(&mut state.tools, &mut history, &mut bp);
     }
     let w = &mut state.tools.rig;
-    if visible && w.mode == Mode::Clips {
+    let holding = w.holding();
+    if visible && (w.mode == Mode::Clips || holding) {
         if w.clip_name.is_empty() {
             w.clip_name = bp
                 .blueprint
@@ -1252,11 +1380,12 @@ pub(super) fn update(
                 .map_or_else(|| "Clip 1".into(), |c| c.name.clone());
             w.preview_clip = true;
         }
-        if let Some(clip) = w.clip(&bp.blueprint).filter(|_| w.preview_clip) {
+        if let Some(clip) = w.clip(&bp.blueprint).filter(|_| w.preview_clip || holding) {
+            let seconds = if holding { &mut w.hold.seconds } else { &mut w.seconds };
             if w.playing {
-                w.seconds = (w.seconds + clock.as_ref().map_or(0., |t| t.delta_secs())).rem_euclid(clip.duration());
+                *seconds = (*seconds + clock.as_ref().map_or(0., |t| t.delta_secs())).rem_euclid(clip.duration());
             }
-            let next = crate::runtime::RigPlayback { name: clip.name.clone(), seconds: w.seconds };
+            let next = crate::runtime::RigPlayback { name: clip.name.clone(), seconds: *seconds };
             if playback != Some(&next) {
                 commands.entity(owner).insert(next);
             }

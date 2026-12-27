@@ -82,7 +82,11 @@ To add a nail, place a small flattened ball over the fingertip. Choose **Mesh â†
 
 For a creature with its own eyelid joints, save an open pose at zero and a closed pose at the end of a separate clip. Keep the body still between those keys. Click **Use to blink** to blink during movement and close the eyes for sleep. Click **Drives blink** again to switch this off. Previewing a saved clip plays its own poses exactly.
 
-For a custom walk, start with a planted foot, key the stride and finish on the first pose. In **Clips**, click **Use to walk** and try moving the creature. Click **Drives walk** again to bring back the original gait. Give walking and blinking separate clips. Assigning a clip to one clears its other role.
+For a custom walk, start with a planted foot, key the stride and finish on the first pose. In **Clips**, click **Use to walk** and try moving the creature. Click **Drives walk** again to bring back the original gait.
+
+If a captured wave clips through a reshaped limb, record a gesture that fits. Choose **Use to greet** to play it when the creature signals. Click **Drives greeting** to bring back the original wave. Use separate clips for walking, blinking and greeting. Changing a clipâ€™s role keeps the keys.
+
+To keep a finger still while the others curl, click an open key and choose **Edit pose**. Select its first joint and click **Hold in clip**. Choose **Branch** to include the knuckles. Compare **Original** and **With hold** at the same time. **Apply hold** updates all affected keys in one undoable edit. **Cancel** restores the working pose.
 
 In Studio, use **Rebuild** to fuse overlapping clay or simplify a detailed model. The current form stays in place while the edit runs. **Cancel** discards the pending result. After it finishes, **Undo** restores the entire previous shape in one step.
 

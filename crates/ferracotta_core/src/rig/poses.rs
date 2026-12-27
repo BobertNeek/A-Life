@@ -2,6 +2,7 @@
 //! A positive first key implicitly starts at rest. An explicit zero key
 //! allows a held pose or a transition that starts away from rest.
 use super::*;
+const MAX_KEYS: usize = 128;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PoseKey {
@@ -19,6 +20,9 @@ pub struct PoseClip {
     /// Repeat this pose sequence during locomotion instead of the captured stride.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub walk: bool,
+    /// Play this pose sequence while the character is signalling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub greet: bool,
 }
 impl PoseClip {
     // Extra keys shape the motion. A single saved pose is the closed target.
@@ -60,7 +64,7 @@ impl PoseClip {
             && self.name.len() <= 64
             && !self.name.chars().any(char::is_control)
             && !["Walk", "Greet", "Flex"].iter().any(|s| s.eq_ignore_ascii_case(&self.name))
-            && (1..=128).contains(&self.keys.len())
+            && (1..=MAX_KEYS).contains(&self.keys.len())
             && self.keys.windows(2).all(|v| v[0].time < v[1].time)
             && self.keys.iter().all(|k| {
                 (0.0..=60.).contains(&k.time)
@@ -76,6 +80,9 @@ impl PoseClip {
         }
         if self.walk {
             h.update(b"walk_driver");
+        }
+        if self.greet {
+            h.update(b"greet_driver");
         }
         for k in &self.keys {
             h.update(&k.time.to_le_bytes());
@@ -96,6 +103,31 @@ impl Rig {
         }
         Ok(())
     }
+    pub(super) fn hold(&mut self, name: &str, bone: &str, branch: bool) -> Result<(), String> {
+        let joint = self.index(bone)?;
+        let mut mask = if branch { self.branch_mask(joint)? } else { vec![false; self.bones.len()] };
+        mask[joint] = true;
+        let clip = self.animations.iter_mut().find(|c| c.name == name).ok_or("Select a saved clip first")?;
+        // Clips can start with an implicit rest pose. Materialize it only
+        // when a nonzero hold would otherwise fade in from rest.
+        if clip.keys.first().is_some_and(|key| key.time > 0.)
+            && self.bones.iter().zip(&mask).any(|(b, &on)| on && b.flex != [0.; 3])
+        {
+            if clip.keys.len() == MAX_KEYS {
+                return Err("This hold needs a key at zero. Free a key or move the first key to zero.".into());
+            }
+            clip.keys.insert(0, PoseKey { time: 0., angles: vec![[0.; 3]; self.bones.len()] });
+        }
+        for (i, &on) in mask.iter().enumerate() {
+            if on {
+                for key in &mut clip.keys {
+                    key.angles[i] = self.bones[i].flex;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn key(&mut self, name: &str, time: f32, remove: bool) -> Result<(), String> {
         if !(0.0..=60.).contains(&time) {
             return Err("Use a key time between 0 and 60 seconds".into());
@@ -104,7 +136,13 @@ impl Rig {
             Some(i) => i,
             None if remove => return Err("Unknown clip".into()),
             None => {
-                self.animations.push(PoseClip { name: name.into(), keys: vec![], eyelids: false, walk: false });
+                self.animations.push(PoseClip {
+                    name: name.into(),
+                    keys: vec![],
+                    eyelids: false,
+                    walk: false,
+                    greet: false,
+                });
                 self.animations.len() - 1
             }
         };

@@ -313,7 +313,111 @@ impl Pane<'_> {
                 "Record this pose in the active clip",
                 false,
             );
-            self.row(455., choice("next", shorten(&w.clip_name, 18)), A::Mode(M::Clips), "Return to this clip", false);
+            if w.clip(self.bp).is_some() {
+                self.pair(
+                    455.,
+                    [
+                        (&shorten(&w.clip_name, 11), A::Mode(M::Clips), "Return to this clip", false),
+                        ("Hold in clip", A::Hold(false), "Preview this bend on every key of the clip", false),
+                    ],
+                );
+            } else {
+                self.row(
+                    455.,
+                    choice("next", shorten(&w.clip_name, 18)),
+                    A::Mode(M::Clips),
+                    "Return to this clip",
+                    false,
+                );
+            }
+        }
+    }
+
+    fn hold_preview(&mut self, bone: &str, name: &str, branch: bool) {
+        let hold = &self.w.hold;
+        let count = if branch { hold.branch_len } else { 1 };
+        let changed = hold.changed_keys > 0 || hold.adds_start;
+        let error = self.w.preview_error();
+        let describe = if let Some(message) = error {
+            message.to_owned()
+        } else if changed {
+            let mut text = format!(
+                "Hold {count} joint{} across the clip. Update {} key{}.",
+                if count == 1 { "" } else { "s" },
+                hold.changed_keys,
+                if hold.changed_keys == 1 { "" } else { "s" }
+            );
+            if hold.adds_start {
+                text.push_str(" Add a key at zero.");
+            } else if self.bp.design.rig.as_ref().is_some_and(|rig| count == rig.bones.len()) {
+                text.push_str(" All joints will stay still.");
+            }
+            text
+        } else {
+            "Already held through the entire clip.".into()
+        };
+        caption(
+            self.l,
+            self.x,
+            self.y + 12.,
+            232.,
+            79.,
+            "Hold in clip",
+            format!("{}\n{}", shorten(name, 22), joint_label(bone, 22)),
+        );
+        if hold.branch_len > 1 {
+            self.pair(
+                99.,
+                [
+                    ("Joint only", A::Hold(false), "Keep this joint at its current bend", !branch),
+                    ("Branch", A::Hold(true), "Hold this joint and every joint below it", branch),
+                ],
+            );
+        } else {
+            self.row(99., Art::Label("Joint only".into()), A::Hold(false), "This joint has no children", true);
+        }
+        self.l.line(self.x, self.y + 151., 232.);
+        caption(
+            self.l,
+            self.x,
+            self.y + 164.,
+            232.,
+            104.,
+            if error.is_some() { "Cannot apply hold".into() } else { format!("Preview   {:.2} s", hold.seconds) },
+            describe,
+        );
+        self.pair(
+            274.,
+            [
+                ("Original", A::Original(true), "See this frame without the hold", hold.original),
+                ("With hold", A::Original(false), "See this frame with the hold", !hold.original),
+            ],
+        );
+        self.pair(
+            322.,
+            [
+                ("Prev key", A::StepKey(false), "See the previous key", false),
+                ("Next key", A::StepKey(true), "See the next key", false),
+            ],
+        );
+        self.row(
+            370.,
+            Art::Label(if self.w.playing { "Pause" } else { "Play" }.into()),
+            A::Play,
+            "Watch the clip with the chosen bends",
+            self.w.playing,
+        );
+        self.l.line(self.x, self.y + 435., 232.);
+        if changed && error.is_none() {
+            self.pair(
+                470.,
+                [
+                    ("Cancel", A::Cancel, "Return to Pose without changing any key", false),
+                    ("Apply hold", A::Confirm, "Apply the hold to this clip as one undoable edit", true),
+                ],
+            );
+        } else {
+            self.row(470., choice("back", "Back to Pose"), A::Cancel, "Keep the original clip", false);
         }
     }
     fn weights(&mut self) {
@@ -574,6 +678,14 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
     let w = &state.tools.rig;
     let left = 16.;
     let right = l.w - 280.;
+    if let Some(Change::Hold { name, bone, branch }) = &w.prompt {
+        // The model stays visible during comparison. Hide controls that would
+        // change the draft while the player is choosing the extent of a hold.
+        l.items.clear();
+        l.panel(right, y, 264., 528.);
+        Pane { l, w, bp, x: right + 16., y }.hold_preview(bone, name, *branch);
+        return;
+    }
     let x = left + 16.;
     l.panel(left, y, 264., 528.);
     if let Some(rig) = bp.design.rig.as_ref() {

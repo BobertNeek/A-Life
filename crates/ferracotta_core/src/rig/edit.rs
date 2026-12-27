@@ -155,10 +155,19 @@ pub enum Change {
         name: String,
         time: f32,
     },
+    Hold {
+        name: String,
+        bone: String,
+        #[serde(default)]
+        branch: bool,
+    },
     Eyelids {
         name: Option<String>,
     },
     Walk {
+        name: Option<String>,
+    },
+    Greet {
         name: Option<String>,
     },
     DeleteKey {
@@ -200,8 +209,10 @@ pub fn guide() -> Value {
             "finish":"mask is brush, all, {bone: name} or {shell: vertex}. Optional vertex and radius 0..2 limit paint to a brush. Set surface, rgb [r,g,b] or both. Neither resets the material. Strength 0..1 blends pigment.",
             "key":"name, time (0..60 seconds). Store current Flex angles as a pose key. Repeat with another time or name.",
             "recall":"name, time. Sample a clip into editable Flex angles.",
+            "hold":"name, bone, optional branch (default false). Keep the current local bend throughout this clip. Branch includes all descendants. Other joints retain their motion.",
             "eyelids":"name of one saved open-to-closed clip, or null to clear. A single key is the closed pose. With multiple keys, the change from time zero is layered over motion during a blink or sleep.",
-            "walk":"name of a saved clip to loop during locomotion, or null to restore the original walk. Match the first and last pose for a continuous stride. This clip can drive walking or eyelids, one at a time.",
+            "walk":"name of a saved clip to loop during locomotion, or null to restore the original walk. Match the first and last pose for a continuous stride. Each clip can have one role.",
+            "greet":"name of a saved clip to play while signaling, or null to restore the original greeting. A clip can drive one of walking, blinking or greeting.",
             "delete_key":"name, time. Removing the last key removes the clip.",
             "add":"name, parent, position [x,y,z], radius? 0..2 (default 0.18), grow? false, weld? false bridges the growth into the parent mesh when enabled. Transfer local parent influence or grow a tapered segment.",
             "move":"bone, position [x,y,z] in rest space, carry? true moves descendants and weighted clay. False changes just the pivot.",
@@ -311,21 +322,23 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change, via: &[usize]) -> Re
             return Arc::make_mut(rig).key(name, *time, matches!(change, DeleteKey { .. }))
         }
         Recall { name, time } => return Arc::make_mut(rig).apply_pose(name, *time),
-        Eyelids { name } | Walk { name } => {
+        Hold { name, bone, branch } => return Arc::make_mut(rig).hold(name, bone, *branch),
+        Eyelids { name } | Walk { name } | Greet { name } => {
             if name.as_ref().is_some_and(|name| !rig.animations.iter().any(|c| &c.name == name)) {
                 return Err("Select a saved clip first".into());
             }
             for c in &mut Arc::make_mut(rig).animations {
                 let selected = name.as_ref() == Some(&c.name);
-                if matches!(change, Walk { .. }) {
-                    c.walk = selected;
-                    if selected {
-                        c.eyelids = false;
-                    }
-                } else {
-                    c.eyelids = selected;
-                    if selected {
-                        c.walk = false;
+                // Clear this role on its old clip and any previous role of
+                // the selected clip. Leave unrelated assignments untouched.
+                let roles = [
+                    (&mut c.walk, matches!(change, Walk { .. })),
+                    (&mut c.eyelids, matches!(change, Eyelids { .. })),
+                    (&mut c.greet, matches!(change, Greet { .. })),
+                ];
+                for (flag, assigned) in roles {
+                    if selected || assigned {
+                        *flag = selected && assigned;
                     }
                 }
             }
@@ -389,11 +402,9 @@ fn apply_inner(bp: &mut CreatureBlueprint, change: &Change, via: &[usize]) -> Re
             let r = Arc::make_mut(rig);
             if *carry {
                 let delta = sub(*position, r.bones[i].position);
-                let mut follows = vec![false; r.bones.len()];
-                for k in r.order()? {
-                    let node = &mut r.bones[k];
-                    follows[k] = k == i || node.parent.is_some_and(|p| follows[p as usize]);
-                    if follows[k] {
+                let follows = r.branch_mask(i)?;
+                for (node, &selected) in r.bones.iter_mut().zip(&follows) {
+                    if selected {
                         node.position = add(node.position, delta);
                     }
                 }

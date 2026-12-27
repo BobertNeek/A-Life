@@ -314,7 +314,7 @@ pub(in crate::editor) fn input(
         return;
     }
     let preview =
-        w.preview.as_ref().filter(|p| w.gesture == Gesture::Reshape && p.reshape.is_some()).map(|p| p.view.clone());
+        w.preview.as_ref().filter(|p| w.gesture == Gesture::Reshape && p.edit.is_some()).map(|p| p.view.clone());
     let visible = preview.as_deref().unwrap_or(&bp.blueprint);
     let Some(frame) = Frame::new(cam, view, visible, driver) else {
         return;
@@ -591,7 +591,7 @@ pub(in crate::editor) fn wheel(
 ) -> bool {
     let t = &mut state.tools;
     let w = &mut t.rig;
-    if w.mode != Mode::Pose || w.picking || !lines.is_finite() {
+    if w.mode != Mode::Pose || w.picking || w.prompt.is_some() || w.field.is_some() || !lines.is_finite() {
         return false;
     }
     let Some(i) = w.hover else {

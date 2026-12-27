@@ -581,7 +581,7 @@ fn assemble(bp: &CreatureBlueprint, capture: bool) -> Result<(Scene, Vec<Value>)
             if activity == AnimationActivity::Moving {
                 r.walk_duration()
             } else {
-                r.clips.iter().find(|c| !c.walk).map(|c| c.duration)
+                r.greeting().map(|c| c.duration()).or_else(|| r.clips.iter().find(|c| !c.walk).map(|c| c.duration))
             }
         });
         if authored.is_empty() || !bp.attachments.is_empty() || period.is_some() {

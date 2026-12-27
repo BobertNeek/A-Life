@@ -177,12 +177,12 @@ impl Rig {
             return Err("Each captured foot must identify a different limb joint.".into());
         }
         let mut names = BTreeSet::new();
-        if self.animations.iter().filter(|a| a.eyelids).count() > 1 {
-            return Err("Only one clip can drive the eyelids.".into());
-        }
-        if self.animations.iter().filter(|a| a.walk).count() > 1 || self.animations.iter().any(|a| a.walk && a.eyelids)
+        if self.animations.iter().filter(|a| a.eyelids).count() > 1
+            || self.animations.iter().filter(|a| a.walk).count() > 1
+            || self.animations.iter().filter(|a| a.greet).count() > 1
+            || self.animations.iter().any(|a| u8::from(a.walk) + u8::from(a.eyelids) + u8::from(a.greet) > 1)
         {
-            return Err("Choose one walk cycle. Use a separate clip for the eyelids.".into());
+            return Err("Choose separate clips for walking, blinking and greeting, one per activity.".into());
         }
         if self.animations.len() > 32 || self.animations.iter().any(|a| !a.valid(n) || !names.insert(&a.name)) {
             return Err("Use up to 32 uniquely named clips, 1–64 bytes each, with up to 128 ordered keys per clip. Walk, Greet and Flex are reserved.".into());
@@ -244,6 +244,18 @@ impl Rig {
             return Err("A joint cannot be parented to its own branch".into());
         }
         Ok(order)
+    }
+
+    /// The selected joint and all its descendants, in stored bone order.
+    pub fn branch_mask(&self, joint: usize) -> Result<Vec<bool>, String> {
+        if joint >= self.bones.len() {
+            return Err("Unknown joint".into());
+        }
+        let mut mask = vec![false; self.bones.len()];
+        for k in self.order()? {
+            mask[k] = k == joint || self.bones[k].parent.is_some_and(|p| mask[p as usize]);
+        }
+        Ok(mask)
     }
 
     pub fn rest(&self, source: &SourceMesh, nodes: &[SpineNode]) -> Vec<V> {

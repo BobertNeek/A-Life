@@ -81,6 +81,10 @@ impl Rig {
         self.animations.iter().find(|c| c.walk)
     }
 
+    pub(crate) fn greeting(&self) -> Option<&PoseClip> {
+        self.animations.iter().find(|c| c.greet)
+    }
+
     pub(crate) fn locals(
         &self,
         rest: &[V],
@@ -98,12 +102,19 @@ impl Rig {
                 rotation: IDENTITY,
             })
             .collect();
-        if let Some(walk) = self.walk_cycle().filter(|_| activity == AnimationActivity::Moving) {
-            let t = time.rem_euclid(walk.duration());
-            for ((p, v), b) in result.iter_mut().zip(walk.sample(t)).zip(&self.bones) {
+        let authored = match activity {
+            AnimationActivity::Moving => self.walk_cycle(),
+            AnimationActivity::Signaling => self.greeting(),
+            _ => None,
+        };
+        if let Some(clip) = authored {
+            let t = time.rem_euclid(clip.duration());
+            for ((p, v), b) in result.iter_mut().zip(clip.sample(t)).zip(&self.bones) {
                 p.rotation = b.bend(v);
             }
-            self.fit_walk(rest, &mut result, fit);
+            if clip.walk {
+                self.fit_walk(rest, &mut result, fit);
+            }
         } else if let Some(clip) = self.clips.iter().find(|c| {
             matches!((c.walk, activity), (true, AnimationActivity::Moving) | (false, AnimationActivity::Signaling))
         }) {

@@ -28,6 +28,78 @@ fn hand() -> CreatureBlueprint {
     bp
 }
 
+#[test]
+fn hold_can_fix_one_joint_or_a_reparented_branch_without_changing_its_neighbours() {
+    let mut bp = hand();
+    apply(
+        &mut bp,
+        json!([
+            {"op":"parent","bone":"Thumb","parent":"Index"},
+            {"op":"key","name":"Point","time":1},
+            {"op":"flex","bone":"Thumb","degrees":[20,0,40]},
+            {"op":"flex","bone":"Index","degrees":[35,0,0]},
+            {"op":"flex","bone":"Wrist","degrees":[0,18,0]},
+            {"op":"key","name":"Point","time":2},
+            {"op":"key","name":"Other","time":0},
+            {"op":"walk","name":"Point"}
+        ]),
+    );
+    let original = bp.clone();
+    let before = original.design.rig.as_ref().unwrap();
+    let thumb = before.index("Thumb").unwrap();
+    let index = before.index("Index").unwrap();
+    assert!(thumb < index);
+    assert!(before.branch_mask(before.bones.len()).is_err());
+    for branch in [false, true] {
+        let mut copy = original.clone();
+        let mut edit = json!({"op":"hold","name":"Point","bone":"Index"});
+        if branch {
+            edit["branch"] = true.into()
+        }
+        apply(&mut copy, json!([edit]));
+        let rig = copy.design.rig.as_ref().unwrap();
+        let clip = &rig.animations[0];
+        assert!(clip.walk);
+        assert_eq!(clip.keys.len(), 3);
+        assert_eq!(rig.animations[1], before.animations[1]);
+        assert_eq!(rig.bones, before.bones);
+        assert_eq!(rig.skin, before.skin);
+        assert_eq!(copy.design.source, original.design.source);
+        for time in [0., 0.5, 1., 1.5, 2.] {
+            let mut expected = before.animations[0].sample(time);
+            expected[index] = before.bones[index].flex;
+            if branch {
+                expected[thumb] = before.bones[thumb].flex;
+            }
+            assert_eq!(clip.sample(time), expected);
+        }
+        let once = copy.clone();
+        apply(&mut copy, json!([edit]));
+        assert!(copy == once);
+    }
+    for (name, bone) in [("Lost", "Index"), ("Point", "Lost")] {
+        assert!(rig::apply(&mut bp, &Change::Hold { name: name.into(), bone: bone.into(), branch: true }).is_err());
+        assert!(bp == original);
+    }
+}
+
+#[test]
+fn holds_never_drop_a_key_to_make_room_for_the_initial_bend() {
+    let mut bp = hand();
+    let keys = (1..=128).map(|i| json!({"op":"key","name":"Full","time":i as f32 / 4.})).collect();
+    apply(&mut bp, Value::Array(keys));
+    let original = bp.clone();
+    let hold = Change::Hold { name: "Full".into(), bone: "Thumb".into(), branch: false };
+    assert!(rig::apply(&mut bp, &hold).unwrap_err().contains("key at zero"));
+    assert!(bp == original);
+    apply(&mut bp, json!([{"op":"flex","bone":"Thumb","degrees":[0,0,0]}]));
+    rig::apply(&mut bp, &hold).unwrap();
+    let clip = &bp.design.rig.as_ref().unwrap().animations[0];
+    assert_eq!(clip.keys.len(), 128);
+    assert_eq!(clip.keys[0].time, 0.25);
+    assert!(clip.keys.iter().all(|key| key.angles[2] == [0.; 3]));
+}
+
 fn header(bp: &CreatureBlueprint) -> Value {
     let bytes = export_glb(bp).unwrap();
     let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
@@ -310,6 +382,54 @@ fn named_stride_loops_in_motion_exports_and_clears_without_losing_keys() {
     apply(&mut bp, json!([{"op":"walk","name":"Step"},{"op":"eyelids","name":"Step"}]));
     let clip = &bp.design.rig.as_ref().unwrap().animations[0];
     assert!(clip.eyelids && !clip.walk);
+}
+
+#[test]
+fn a_named_greeting_loops_when_signalling_exports_and_can_revert_to_the_capture() {
+    let mut bp = hand();
+    apply(
+        &mut bp,
+        json!([
+            {"op":"key","name":"Stride","time":0},
+            {"op":"walk","name":"Stride"},
+            {"op":"key","name":"Wave","time":0},
+            {"op":"flex","bone":"Index","degrees":[0,0,50]},
+            {"op":"key","name":"Wave","time":0.375},
+            {"op":"flex","bone":"Index","degrees":[0,0,0]},
+            {"op":"key","name":"Wave","time":0.75}
+        ]),
+    );
+    let original = bp.clone();
+    assert!(rig::apply(&mut bp, &Change::Greet { name: Some("Missing".into()) }).is_err());
+    assert!(bp == original);
+    apply(&mut bp, json!([{"op":"greet","name":"Wave"}]));
+    assert_ne!(bp.digest(), original.digest());
+    let r = bp.design.rig.as_ref().unwrap();
+    assert!(r.animations[0].walk && r.animations[1].greet);
+    let rest = r.rest(bp.design.source.as_ref().unwrap(), SpineSdf::from_blueprint(&bp).nodes());
+    let mark = [0.35, 1.6, 0.];
+    for t in [0., 0.1875, 0.375, 0.75, 1.125] {
+        let played = r.palette(&rest, AnimationActivity::Signaling, t, 0.);
+        let expected = r.clip_palette(&rest, "Wave", t % 0.75).unwrap();
+        for (a, b) in played.iter().zip(expected) {
+            assert!(math::distance(a.point(mark), b.point(mark)) < 1e-5);
+        }
+    }
+    let doc = header(&bp);
+    let actions = doc["animations"].as_array().unwrap();
+    let greeting = actions.iter().find(|a| a["name"] == "Greet").unwrap();
+    let clock = greeting["samplers"][0]["input"].as_u64().unwrap() as usize;
+    assert_eq!(doc["accessors"][clock]["max"][0], 0.75);
+    assert!(actions.iter().any(|a| a["name"] == "Wave"));
+    assert_eq!(CreatureBlueprint::from_json(&bp.to_json_pretty().unwrap()).unwrap().digest(), bp.digest());
+    apply(&mut bp, json!([{"op":"greet","name":null}]));
+    assert!(bp == original);
+    apply(&mut bp, json!([{"op":"greet","name":"Wave"},{"op":"greet","name":"Stride"}]));
+    let clips = &bp.design.rig.as_ref().unwrap().animations;
+    assert!(clips[0].greet && !clips[0].walk && !clips[1].greet);
+    apply(&mut bp, json!([{"op":"eyelids","name":"Stride"}]));
+    let clips = &bp.design.rig.as_ref().unwrap().animations;
+    assert!(clips[0].eyelids && !clips[0].greet);
 }
 
 #[test]

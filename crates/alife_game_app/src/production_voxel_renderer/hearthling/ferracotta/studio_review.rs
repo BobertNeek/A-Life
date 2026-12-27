@@ -75,7 +75,8 @@ fn render_studio_family_stride_and_clip() {
     let mut report = std::fs::File::create_new(dir.join("contact.csv")).unwrap();
     writeln!(report, "age,action,step,minimum_height,maximum_height").unwrap();
     let animations = &family.adult.design.rig.as_ref().unwrap().animations;
-    let clip = animations.iter().find(|c| !c.eyelids && !c.walk).cloned();
+    let clip =
+        animations.iter().find(|c| c.greet).or_else(|| animations.iter().find(|c| !c.eyelids && !c.walk)).cloned();
     let blink = animations.iter().any(|c| c.eyelids);
     let mut app = App::new();
     app.add_plugins(
@@ -191,12 +192,19 @@ fn render_studio_family_stride_and_clip() {
                             driver.time_sec = 2.21 + phase * 0.42;
                             driver.turntable_yaw = std::f32::consts::PI - 0.35;
                         } else if let Some(key) = &clip {
-                            driver.activity = AnimationActivity::Idle;
-                            driver.time_sec = 0.;
                             driver.turntable_yaw = std::f32::consts::PI - 0.35;
-                            commands
-                                .entity(id)
-                                .insert(RigPlayback { name: key.name.clone(), seconds: phase * key.duration() });
+                            if key.greet {
+                                // Use the same activity as a signalling creature, without any explicit playback.
+                                commands.entity(id).remove::<RigPlayback>();
+                                driver.activity = AnimationActivity::Signaling;
+                                driver.time_sec = phase * key.duration();
+                            } else {
+                                driver.activity = AnimationActivity::Idle;
+                                driver.time_sec = 0.;
+                                commands
+                                    .entity(id)
+                                    .insert(RigPlayback { name: key.name.clone(), seconds: phase * key.duration() });
+                            }
                         }
                     }
                 } else if (tick - 12) % 3 == 2 {
@@ -204,6 +212,8 @@ fn render_studio_family_stride_and_clip() {
                         "stride"
                     } else if index >= blink_at {
                         "blink"
+                    } else if clip.as_ref().is_some_and(|c| c.greet) {
+                        "greet"
                     } else {
                         "clip"
                     };

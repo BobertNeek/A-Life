@@ -252,32 +252,59 @@ impl Pane<'_> {
             self.pair(
                 355.,
                 [
-                    (if clip.eyelids { "Drives blink" } else { "Use to blink" }, A::Eyelids,
-                     if clip.eyelids { "Stop using this clip for blinking and sleep" }
-                     else { "Assign this clip to blinking and sleep. Start open and end closed. This replaces its use as a walk." },
-                     clip.eyelids),
-                    (if clip.walk { "Drives walk" } else { "Use to walk" }, A::Walk,
-                     if clip.walk { "Restore the original walk and keep this clip" }
-                     else { "Loop this clip while moving. Match the first and last pose. This replaces its use for blinking." },
-                     clip.walk),
+                    (
+                        if clip.eyelids { "Drives blink" } else { "Use to blink" },
+                        A::Eyelids,
+                        if clip.eyelids {
+                            "Stop using this clip for blinking and sleep"
+                        } else {
+                            "Assign to blinking and sleep. Start open and end closed. A clip can have one role."
+                        },
+                        clip.eyelids,
+                    ),
+                    (
+                        if clip.walk { "Drives walk" } else { "Use to walk" },
+                        A::Walk,
+                        if clip.walk {
+                            "Restore the original walk and keep this clip"
+                        } else {
+                            "Loop while moving. Match the first and last pose. A clip can have one role."
+                        },
+                        clip.walk,
+                    ),
                 ],
+            );
+            self.row(
+                401.,
+                choice("next", if clip.greet { "Drives greeting" } else { "Use to greet" }),
+                A::Greet,
+                if clip.greet {
+                    "Restore the original greeting and keep this clip"
+                } else {
+                    "Use this clip when signalling. A clip can have one role."
+                },
+                clip.greet,
             );
         }
         let hint = if clip.is_some_and(|c| c.eyelids) {
-            "Blink and sleep use this motion. The last pose closes the eyes."
+            "End with eyes closed."
         } else if clip.is_some_and(|c| c.walk) {
-            "Walking loops this clip. Match the first and last pose for a smooth stride."
+            "Match the first and last pose."
+        } else if clip.is_some_and(|c| c.greet) {
+            "Plays when signalling."
         } else if w.preview_clip && clip.is_some() {
-            "Edit pose copies this frame to the joint controls. Saved keys stay intact."
+            "Edit pose opens this frame."
+        } else if clip.is_some() {
+            "Extend to add the next key."
         } else {
             "Save a key, extend the time, then bend the joints for your next pose."
         };
         caption(
             self.l,
             self.x,
-            self.y + if clip.is_some() { 401. } else { 362. },
+            self.y + if clip.is_some() { 448. } else { 362. },
             232.,
-            if clip.is_some() { 112. } else { 151. },
+            if clip.is_some() { 70. } else { 151. },
             format!(
                 "{count} {}  ·  {:.2} s",
                 if count == 1 { "key" } else { "keys" },

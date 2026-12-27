@@ -170,8 +170,11 @@ fn mouse_grows_siblings_bends_by_wheel_and_ring_and_paints_without_changing_pigm
     assert!(!blueprint(w, actor).design.rig.as_ref().unwrap().animations[0].eyelids);
     click(w, act(A::Walk));
     assert!(blueprint(w, actor).design.rig.as_ref().unwrap().animations[0].walk);
-    click(w, act(A::Walk));
-    assert!(!blueprint(w, actor).design.rig.as_ref().unwrap().animations[0].walk);
+    click(w, act(A::Greet));
+    let clip = &blueprint(w, actor).design.rig.as_ref().unwrap().animations[0];
+    assert!(clip.greet && !clip.walk && !clip.eyelids);
+    click(w, act(A::Greet));
+    assert!(!blueprint(w, actor).design.rig.as_ref().unwrap().animations[0].greet);
     click(w, act(A::StepKey(false)));
     assert_eq!(w.get::<crate::runtime::RigPlayback>(actor).unwrap().seconds, 0.);
     click(w, act(A::LoadPose));
@@ -515,6 +518,85 @@ fn five_welded_fingers_can_be_picked_shaped_painted_keyed_and_reopened_by_mouse(
         let rig = form.design.rig.as_ref().unwrap();
         assert_eq!(rig.animations[0].keys[1].angles[3][2], 30.);
     }
+}
+
+#[test]
+fn mouse_can_compare_a_held_finger_and_undo_the_whole_clip_in_one_step() {
+    use ferracotta_core::rig::apply;
+
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let mut bp = CreatureBlueprint::preset_blank();
+    apply(&mut bp, &Change::New { shape: Primitive::Ball }).unwrap();
+    for (name, parent, x) in [("Index", "Root", 0.2), ("Tip", "Index", 0.3), ("Thumb", "Root", -0.2)] {
+        apply(
+            &mut bp,
+            &Change::Add {
+                name: name.into(),
+                parent: parent.into(),
+                position: [x, 0.8, 0.],
+                radius: 0.,
+                grow: false,
+                weld: false,
+            },
+        )
+        .unwrap();
+    }
+    apply(&mut bp, &Change::Key { name: "Curl".into(), time: 0. }).unwrap();
+    for name in ["Index", "Tip", "Thumb"] {
+        apply(&mut bp, &Change::Flex { bone: name.into(), degrees: [35., 0., 0.] }).unwrap();
+    }
+    apply(&mut bp, &Change::Key { name: "Curl".into(), time: 1. }).unwrap();
+    w.get_mut::<CreatureBlueprintComponent>(actor).unwrap().blueprint = bp;
+    let step = mouse_driver(w, win, actor);
+    let click = |w: &mut World, a: Act| {
+        let p = button(w, actor, a);
+        step(w, p, true);
+        step(w, p, false);
+    };
+    for a in [A::Toggle, A::Mode(M::Clips), A::GoKey(0), A::LoadPose, A::Select(1), A::Hold(false)] {
+        click(w, act(a));
+    }
+    let original = blueprint(w, actor).clone();
+    let angles = |bp: &CreatureBlueprint| bp.design.rig.as_ref().unwrap().animations[0].keys[1].angles.clone();
+    let preview = |w: &World| angles(rigging::overlay(w.resource::<StudioState>()).unwrap());
+    let held = [0.; 3];
+    let curled = [35., 0., 0.];
+    assert_eq!(preview(w), [held, held, curled, curled]);
+    assert_eq!(w.get::<crate::runtime::RigPlayback>(actor).unwrap().seconds, 1.);
+    for size in [Vec2::new(480., 320.), Vec2::new(1280., 760.), Vec2::new(1920., 1080.)] {
+        let controls = items(w, actor, size);
+        for c in controls.iter().filter(|c| c.action.is_some()) {
+            assert!(c.rect.min.cmpge(Vec2::ZERO).all() && c.rect.max.cmple(size).all());
+            assert_eq!(
+                controls.iter().filter(|other| other.action.is_some() && other.rect.contains(c.rect.center())).count(),
+                1
+            );
+        }
+    }
+    click(w, act(A::Hold(true)));
+    assert_eq!(preview(w), [held, held, held, curled]);
+    click(w, act(A::Original(true)));
+    assert!(rigging::overlay(w.resource::<StudioState>()).is_none());
+    click(w, act(A::Original(false)));
+    click(w, act(A::StepKey(false)));
+    assert_eq!(w.get::<crate::runtime::RigPlayback>(actor).unwrap().seconds, 0.);
+    click(w, act(A::Play));
+    assert!(w.resource::<StudioState>().tools.rig.playing);
+    click(w, act(A::Cancel));
+    assert_eq!(w.resource::<StudioState>().tools.rig.mode, M::Pose);
+    assert_eq!(w.resource::<StudioState>().tools.rig.seconds, 0.);
+    assert!(w.get::<crate::runtime::RigPlayback>(actor).is_none());
+    assert!(rigging::overlay(w.resource::<StudioState>()).is_none());
+    assert_eq!(blueprint(w, actor), &original);
+    click(w, act(A::Hold(false)));
+    click(w, act(A::Hold(true)));
+    click(w, act(A::Confirm));
+    assert_eq!(angles(blueprint(w, actor)), [held, held, held, curled]);
+    click(w, Act::UndoEdit);
+    assert_eq!(blueprint(w, actor), &original);
+    click(w, Act::RedoEdit);
+    assert_eq!(angles(blueprint(w, actor)), [held, held, held, curled]);
 }
 
 #[test]
