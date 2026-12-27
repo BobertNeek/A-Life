@@ -282,7 +282,12 @@ and `speech-distances-21419.json` in `qualia-integration-20261226`.
 
 ## Check the first tick after loading
 
+Install `blake3` once in the Python environment used for this check. Each
+reload must identify the exact bytes of the selected parent receipt, its
+seed and its tick. The ordinary colony runner uses only the standard library.
+
 ```powershell
+python -m pip install blake3==1.0.12
 python -B scripts/check_world_epoch_resume.py --binary $exe --seed 240910 --boundary 3000 --output D:\Qualia-Runs\first-tick
 ```
 

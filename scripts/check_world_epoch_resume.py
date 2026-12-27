@@ -13,62 +13,20 @@ import argparse
 import json
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
+
+try:
+    from blake3 import blake3
+except ImportError as exc:
+    raise SystemExit("Install the receipt verifier with this Python: python -m pip install blake3==1.0.12") from exc
 
 from run_world_epoch import (BOUND, SLEEP_ARMS, digest, read, reopen, snapshot_run, unique_object, verify,
                              verify_archive, verify_publication, write)
 
 
 def receipt_blake3(data: bytes) -> str:
-    """Unkeyed BLAKE3-256 for small receipts. hashlib does not provide BLAKE3."""
-    iv = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
-    permutation = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
-    chunk_start, chunk_end, parent, root = 1, 2, 4, 8
-    mask = 0xFFFFFFFF
-
-    def compress(cv, words, counter, size, flags):
-        state = [*cv, *iv[:4], counter & mask, counter >> 32, size, flags]
-
-        def rotate(word, bits):
-            return (word >> bits) | ((word << (32 - bits)) & mask)
-
-        def mix(a, b, c, d, x, y):
-            state[a] = (state[a] + state[b] + x) & mask
-            state[d] = rotate(state[d] ^ state[a], 16)
-            state[c] = (state[c] + state[d]) & mask
-            state[b] = rotate(state[b] ^ state[c], 12)
-            state[a] = (state[a] + state[b] + y) & mask
-            state[d] = rotate(state[d] ^ state[a], 8)
-            state[c] = (state[c] + state[d]) & mask
-            state[b] = rotate(state[b] ^ state[c], 7)
-
-        for _ in range(7):
-            for i in range(4):
-                mix(i, i + 4, i + 8, i + 12, words[2 * i], words[2 * i + 1])
-            for i in range(4):
-                mix(i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4, words[8 + 2 * i], words[9 + 2 * i])
-            words = [words[i] for i in permutation]
-        return tuple(state[i] ^ state[i + 8] for i in range(8))
-
-    def subtree(chunk, data, flags):
-        if len(data) > 1024:
-            # The left child is the largest complete subtree below the root.
-            split = 1 << ((len(data) - 1).bit_length() - 1)
-            left = subtree(chunk, data[:split], 0)
-            right = subtree(chunk + split // 1024, data[split:], 0)
-            return compress(iv, left + right, 0, 64, parent | flags)
-        cv = iv
-        for offset in range(0, max(1, len(data)), 64):
-            block = data[offset:offset + 64]
-            mode = chunk_start if offset == 0 else 0
-            if offset + 64 >= len(data):
-                mode |= chunk_end | flags
-            cv = compress(cv, struct.unpack("<16I", block.ljust(64, b"\0")), chunk, len(block), mode)
-        return cv
-
-    return struct.pack("<8I", *subtree(0, data, root)).hex()
+    return blake3(data).hexdigest()
 
 
 def verify_parent(run: dict, cut: Path | None) -> None:
