@@ -44,7 +44,7 @@ pub(super) enum PendingWork {
 }
 
 enum WorkerMessage {
-    Job(WorkerJob),
+    Job(Box<WorkerJob>),
     Command(Box<dyn FnOnce() + Send>),
     Shutdown,
     #[cfg(test)]
@@ -105,7 +105,8 @@ impl DrainedMailbox {
 }
 
 struct CompletedJob {
-    job: WorkerJob,
+    // Return the same allocation so neither channel copies the large GPU owner.
+    job: Box<WorkerJob>,
     persistence_error: Option<GameAppShellError>,
     next_tick_deadline: Option<Instant>,
 }
@@ -614,8 +615,9 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
             let mut p = world.resource_mut::<ProductionTickProfile>();
             p.input_wait_ns = p.input_wait_ns.saturating_add(input_wait.as_nanos() as u64);
         }
-        world.insert_non_send(job.runtime);
-        match job.work {
+        let WorkerJob { runtime, work, .. } = *job;
+        world.insert_non_send(runtime);
+        match work {
             PendingWork::Tick(_) => {
                 let (drained, elapsed) = {
                     let worker = world.non_send::<LiveTickWorker>();
@@ -709,11 +711,13 @@ fn dispatch_pending_work(world: &mut World) {
     };
     world.resource_mut::<LastCommittedIslandClimate>().0 = runtime.runtime.world().island_climate();
     let mut worker = world.non_send_mut::<LiveTickWorker>();
-    match worker.send.send(WorkerMessage::Job(WorkerJob { runtime, work, retire_frame, next_tick_deadline })) {
+    let job = Box::new(WorkerJob { runtime, work, retire_frame, next_tick_deadline });
+    match worker.send.send(WorkerMessage::Job(job)) {
         Ok(()) => worker.busy = true,
         Err(e) => {
             if let WorkerMessage::Job(job) = e.0 {
-                world.insert_non_send(job.runtime);
+                let WorkerJob { runtime, .. } = *job;
+                world.insert_non_send(runtime);
             }
             fail_disconnected(world);
         }
@@ -781,6 +785,9 @@ fn submit_command<R: Send + 'static, T: Send + 'static>(
         if let Some(owner) = response.owner.as_mut() {
             response.outcome = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(owner))));
         }
+        // Consume the whole guard here so the owner and outcome arrive together
+        // before the worker takes another command.
+        drop(response);
     })));
     result
 }

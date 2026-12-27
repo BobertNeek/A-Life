@@ -206,6 +206,18 @@ fn rejected_and_abandoned_commands_return_the_untouched_owner() {
 }
 
 #[test]
+fn executed_command_delivers_the_owner_and_value_before_returning() {
+    let (send, jobs) = mpsc::channel();
+    let result = submit_command(&send, String::from("before"), |owner| std::mem::replace(owner, "after".into()));
+    let WorkerMessage::Command(run) = jobs.try_recv().unwrap() else { panic!("expected a command") };
+    run();
+    let (owner, outcome) = result.try_recv().unwrap();
+    assert_eq!(owner, "after");
+    assert_eq!(outcome.unwrap().unwrap(), "before");
+    assert!(matches!(result.try_recv(), Err(TryRecvError::Disconnected)));
+}
+
+#[test]
 fn running_commands_return_the_owner_once_on_success_and_unwind() {
     let mut app = App::new();
     install(&mut app);
