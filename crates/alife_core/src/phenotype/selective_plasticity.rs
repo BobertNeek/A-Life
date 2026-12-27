@@ -536,14 +536,17 @@ mod tests {
         assert!(source.synapses().iter().all(|s| s.receptor_index() != 0));
         let route = &source.projections()[source.synapses()[active as usize].route_index() as usize];
         let mut genome = inputs.genome().clone();
-        genome.plasticity_mask.projection_masks.insert(
-            0,
-            crate::ProjectionPlasticityMask {
-                projection: crate::ProjectionKey::new(route.source_lobe(), route.target_lobe()),
-                learning_rate_scale: crate::NormalizedScalar::ZERO,
-                plasticity_enabled: false,
-            },
-        );
+        // R86 already has a mask for this projection. Duplicating it would
+        // exercise malformed input rejection before testing recruitment.
+        let mask = genome
+            .plasticity_mask
+            .projection_masks
+            .iter_mut()
+            .find(|row| row.projection == crate::ProjectionKey::new(route.source_lobe(), route.target_lobe()))
+            .expect("R86 has an explicit mask for the selected projection");
+        assert!(mask.plasticity_enabled);
+        mask.plasticity_enabled = false;
+        mask.learning_rate_scale = crate::NormalizedScalar::ZERO;
         let capacity = BrainCapacityClass::n2048();
         let fixed_inputs = PhenotypeCompilerInputs::try_new_with_n2048_candidate(
             genome,
@@ -555,6 +558,7 @@ mod tests {
         .unwrap();
         let fixed = PhenotypeCompiler::compile_validated(&fixed_inputs, &capacity).unwrap();
         assert_eq!(fixed.synapses()[active as usize].receptor_index(), 0);
+        assert_eq!(fixed.synapses()[active as usize].alpha(), 0.0);
         let fixed_growth = PhenotypeGrowthMigration::compile_n2048_to_n4096(&fixed, &fixed_inputs).unwrap();
         assert!(SelectivePlasticityPlan::compile(
             &fixed,

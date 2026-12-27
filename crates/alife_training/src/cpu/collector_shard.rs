@@ -320,7 +320,7 @@ fn validate_decision(
         config.temperature,
     )?;
     let speech = if sampled.motor_candidates[3].is_some() {
-        decode_cpu_speech(&trainer, features, &dec.replay_tick.effective_weight_offsets)?
+        decode_cpu_speech(trainer, features, &dec.replay_tick.effective_weight_offsets)?
     } else {
         None
     };
