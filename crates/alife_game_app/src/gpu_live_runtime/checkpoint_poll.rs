@@ -364,7 +364,11 @@ impl GpuLiveBrainRuntime {
                     return Err(e);
                 }
                 if let Some(manual) = report.manual_completion {
-                    if matches!(&self.manual_checkpoint_status, GpuManualCheckpointStatus::Queued { destination, checkpoint_tick } if destination == &manual.destination && manual.checkpoint_tick >= *checkpoint_tick)
+                    // A second request can be waiting for a later capture of
+                    // the very same tick and destination.
+                    if !self.exact_checkpoint_coordinator.manual_pending()
+                        && self.manual_checkpoint_waiting_for_sleep_journal.is_none()
+                        && matches!(&self.manual_checkpoint_status, GpuManualCheckpointStatus::Queued { destination, checkpoint_tick } if destination == &manual.destination && manual.checkpoint_tick >= *checkpoint_tick)
                     {
                         self.manual_checkpoint_status = GpuManualCheckpointStatus::Complete {
                             destination: manual.destination,

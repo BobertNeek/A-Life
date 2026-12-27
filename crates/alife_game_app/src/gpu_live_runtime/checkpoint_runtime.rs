@@ -411,9 +411,11 @@ impl GpuLiveBrainRuntime {
             return Ok(());
         }
         self.exact_checkpoint_waiting_for_sleep_journal = false;
-        self.request_exact_population_checkpoint()?;
         if let Some(dest) = self.manual_checkpoint_waiting_for_sleep_journal.take() {
-            let _ = self.request_manual_checkpoint(dest)?;
+            // The manual request starts its own capture after the drain.
+            self.request_manual_checkpoint(dest)?;
+        } else {
+            self.request_exact_population_checkpoint()?;
         }
         Ok(())
     }

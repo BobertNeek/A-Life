@@ -7678,8 +7678,9 @@ impl GpuLiveBrainRuntime {
         if destination.as_os_str().is_empty() {
             return Err(ScaffoldContractError::InvalidId.into());
         }
-        // A manual request names its minimum acceptable world boundary. An
-        // older active capture must finish before a fresh follow-up can serve it.
+        // Take the lower bound before starting a capture. A pre-existing one
+        // can predate edits made while the simulation clock was paused.
+        let earliest_transaction = self.exact_checkpoint_coordinator.next_transaction_id();
         let checkpoint_tick = self.world.tick();
         if self.sleep_journal_publication_worker.is_some() || !self.pending_sleep_journal_entries.is_empty() {
             if let Some(pending) = &self.manual_checkpoint_waiting_for_sleep_journal {
@@ -7699,9 +7700,11 @@ impl GpuLiveBrainRuntime {
             self.request_exact_population_checkpoint()?;
         }
         self.exact_checkpoint_coordinator.active_identity().ok_or(ScaffoldContractError::MissingPhaseData)?;
-        let disposition = self
-            .exact_checkpoint_coordinator
-            .request_manual(ManualCheckpointRequestV1 { checkpoint_tick, destination: destination.clone() });
+        let disposition = self.exact_checkpoint_coordinator.request_manual(ManualCheckpointRequestV1 {
+            earliest_transaction,
+            checkpoint_tick,
+            destination: destination.clone(),
+        });
         match disposition {
             ExactCheckpointRequestDispositionV1::ManualQueued => {
                 self.manual_checkpoint_status = GpuManualCheckpointStatus::Queued { destination, checkpoint_tick };

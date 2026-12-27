@@ -116,6 +116,26 @@ fn phase31_save_continue_and_quit_to_the_live_island() {
 }
 
 #[test]
+fn phase31_quit_includes_an_edit_made_during_a_paused_manual_save() {
+    let CanonicalRuntimeFixture { root, asset_root, save_path, mut runtime, organisms } =
+        canonical_runtime(31_090_903, alife_world::PHASE3_MIN_POPULATION);
+    runtime.tick().unwrap();
+    let tick = runtime.world_tick_for_test();
+    let entity = runtime.world_snapshot().organism_registry().get(organisms[0]).unwrap().world_entity_id();
+    runtime.request_manual_checkpoint(save_path.clone()).unwrap();
+    runtime.rename_player_creature(entity, "Juniper").unwrap();
+    runtime.request_manual_checkpoint(save_path.clone()).unwrap();
+    assert_eq!(runtime.world_tick_for_test(), tick);
+    assert_eq!(wait_for_manual_save_while_paused(&mut runtime, &asset_root, &save_path, tick), tick);
+    let (_, loaded) = GpuDurableSaveManifest::open_loaded(&save_path, &asset_root).unwrap();
+    let world = loaded.save.restore_headless_world().unwrap();
+    assert_eq!(world.tick(), tick);
+    assert_eq!(world.entity(entity).unwrap().label, "Juniper");
+    drop(runtime);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn phase31_manual_save_while_paused_waits_for_the_request_tick() {
     let mut fixture = canonical_runtime(31_090_901, alife_world::PHASE3_MIN_POPULATION);
     fixture.runtime.tick().unwrap();

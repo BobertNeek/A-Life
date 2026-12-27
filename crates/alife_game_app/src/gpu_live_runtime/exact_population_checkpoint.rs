@@ -48,8 +48,17 @@ impl ExactPopulationCheckpointIdentityV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ManualCheckpointRequestV1 {
+    // A paused world can change without advancing its tick. Only a capture
+    // started after this request can contain all of those edits.
+    pub earliest_transaction: u64,
     pub checkpoint_tick: Tick,
     pub destination: PathBuf,
+}
+
+impl ManualCheckpointRequestV1 {
+    fn covered_by(&self, identity: &ExactPopulationCheckpointIdentityV1) -> bool {
+        identity.transaction_id >= self.earliest_transaction && identity.checkpoint_tick >= self.checkpoint_tick
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,29 +172,38 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         )
     }
 
+    pub(super) const fn next_transaction_id(&self) -> u64 {
+        self.next_transaction_id
+    }
+
+    pub(super) const fn manual_pending(&self) -> bool {
+        self.pending_manual.is_some()
+    }
+
     pub(super) fn request_manual(&mut self, request: ManualCheckpointRequestV1) -> ExactCheckpointRequestDispositionV1 {
         use ExactCheckpointRequestDispositionV1 as D;
         use ExactPopulationCheckpointStageV1 as S;
         if self.stage == S::Failed {
             return D::Busy;
         }
-        let Some(active_tick) = self.active.as_ref().map(|a| a.checkpoint_tick) else { return D::Busy };
-        let past_permit = matches!(self.stage, S::DeferredJournalPublishing | S::Complete);
-        if let Some(pending) = self.pending_manual.as_mut() {
+        let Some(active) = &self.active else { return D::Busy };
+        let disposition = if let Some(pending) = &mut self.pending_manual {
             if pending.destination != request.destination {
                 return D::Busy;
             }
             pending.checkpoint_tick = pending.checkpoint_tick.max(request.checkpoint_tick);
-            if active_tick < pending.checkpoint_tick || past_permit {
-                self.checkpoint_needed_after_current = true;
-            }
-            return D::ManualCoalesced;
-        }
-        if active_tick < request.checkpoint_tick || past_permit {
+            pending.earliest_transaction = pending.earliest_transaction.max(request.earliest_transaction);
+            D::ManualCoalesced
+        } else {
+            self.pending_manual = Some(request);
+            D::ManualQueued
+        };
+        if matches!(self.stage, S::DeferredJournalPublishing | S::Complete)
+            || self.pending_manual.as_ref().is_some_and(|r| !r.covered_by(active))
+        {
             self.checkpoint_needed_after_current = true;
         }
-        self.pending_manual = Some(request);
-        D::ManualQueued
+        disposition
     }
 
     pub(super) fn transition(&mut self, next: ExactPopulationCheckpointStageV1) -> Result<(), ScaffoldContractError> {
@@ -219,9 +237,8 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         if self.stage != ExactPopulationCheckpointStageV1::DurablePermitInstalled {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
-        let active_tick =
-            self.active.as_ref().ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?.checkpoint_tick;
-        if self.pending_manual.as_ref().is_some_and(|r| r.checkpoint_tick > active_tick) {
+        let active = self.active.as_ref().ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+        if self.pending_manual.as_ref().is_some_and(|r| !r.covered_by(active)) {
             return Ok(None);
         }
         Ok(self.pending_manual.take())
@@ -245,6 +262,45 @@ mod tests {
     use super::*;
     use ExactCheckpointRequestDispositionV1 as D;
     use ExactPopulationCheckpointStageV1 as S;
+
+    #[test]
+    fn a_repeated_save_at_the_same_tick_requires_one_fresh_capture() {
+        let mut c = ExactPopulationCheckpointCoordinatorV1::default();
+        let tick = Tick::new(10);
+        let mut request = ManualCheckpointRequestV1 {
+            earliest_transaction: c.next_transaction_id(),
+            checkpoint_tick: tick,
+            destination: "island.json".into(),
+        };
+        let publish = |c: &mut ExactPopulationCheckpointCoordinatorV1| {
+            for stage in [
+                S::MappingPending,
+                S::CpuBytesReady,
+                S::Encoding,
+                S::ManifestPrepared,
+                S::CasCommitted,
+                S::ReloadValidated,
+                S::DurablePermitInstalled,
+            ] {
+                c.transition(stage).unwrap();
+            }
+            let manual = c.take_pending_manual_after_durable_permit().unwrap();
+            c.transition(S::Complete).unwrap();
+            (manual, c.finish().unwrap())
+        };
+        c.request_exact(tick, "before".into()).unwrap();
+        assert_eq!(c.request_manual(request.clone()), D::ManualQueued);
+        assert!(!c.checkpoint_needed_after_current());
+        request.earliest_transaction = c.next_transaction_id();
+        for _ in 0..2 {
+            assert_eq!(c.request_manual(request.clone()), D::ManualCoalesced);
+        }
+        assert_eq!(publish(&mut c), (None, true));
+        assert!(c.manual_pending());
+        c.request_exact(tick, "after".into()).unwrap();
+        assert_eq!(publish(&mut c), (Some(request), false));
+        assert!(!c.manual_pending());
+    }
 
     #[test]
     fn ordered_checkpoint_coalesces_follow_ups_and_fail_stops_on_terminal_error() {
@@ -275,6 +331,7 @@ mod tests {
         assert!(!c.is_active() && c.stage() == S::Idle);
         assert_eq!(c.request_exact(Tick::new(30), "base-c".into()).unwrap(), D::Started { transaction_id: 2 });
         let req = ManualCheckpointRequestV1 {
+            earliest_transaction: c.next_transaction_id(),
             checkpoint_tick: Tick::new(31),
             destination: PathBuf::from("manual-terminal.json"),
         };
@@ -292,6 +349,7 @@ mod tests {
         ));
         assert_eq!(
             c.request_manual(ManualCheckpointRequestV1 {
+                earliest_transaction: c.next_transaction_id(),
                 checkpoint_tick: Tick::new(99),
                 destination: req.destination
             }),
