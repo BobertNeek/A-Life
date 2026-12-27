@@ -47,8 +47,7 @@ fn an_idle_restart_releases_unread_frames_and_uses_a_fresh_mailbox() {
 
 #[test]
 fn dropping_after_a_worker_panic_does_not_panic_again_or_detach() {
-    let mut app = App::new();
-    install(&mut app);
+    let mut app = disconnect_app();
     let (locked, ready) = mpsc::channel();
     let mailbox = simulate(&mut app, move |mailbox| {
         let _guard = mailbox.0.lock().unwrap();
@@ -56,9 +55,123 @@ fn dropping_after_a_worker_panic_does_not_panic_again_or_detach() {
         panic!("simulated failure while publishing");
     });
     ready.recv_timeout(TIMEOUT).unwrap();
+    // Both a poisoned mailbox and an already disconnected channel are fatal.
+    app.world_mut().run_schedule(DesktopUpdate);
+    assert_fatal_disconnect(&mut app);
     drop(app);
     assert!(mailbox.0.is_poisoned());
     assert_eq!(Arc::strong_count(&mailbox), 1);
+}
+
+fn disconnect_app() -> App {
+    fn unexpected_update() {
+        panic!("Update requires the missing authoritative runtime");
+    }
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<Messages<WindowCloseRequested>>()
+        .insert_resource(ProductionGpuBrainTickScheduleResource::new(0))
+        .insert_resource(ProductionGpuBrainAuthorityResource {
+            telemetry: crate::GpuBrainAuthorityTelemetry::pending("test"),
+        })
+        .add_systems(Update, unexpected_update)
+        .add_systems(Last, handoff_production_to_headless);
+    install(&mut app);
+    {
+        let mut worker = app.world_mut().non_send_mut::<LiveTickWorker>();
+        worker.queued = Some(PendingWork::Persistence);
+        worker.next_tick_deadline = Some(Instant::now());
+    }
+    app
+}
+
+fn assert_fatal_disconnect(app: &mut App) {
+    let worker = app.world().non_send::<LiveTickWorker>();
+    assert!(!worker.busy && !worker.dispatch_enabled && worker.queued.is_none() && worker.next_tick_deadline.is_none());
+    let schedule = app.world().resource::<ProductionGpuBrainTickScheduleResource>();
+    assert!(schedule.failed);
+    assert_eq!(schedule.scheduler_attempts, 0);
+    let telemetry = &app.world().resource::<ProductionGpuBrainAuthorityResource>().telemetry;
+    assert!(!telemetry.authoritative);
+    assert!(telemetry.unavailable_reason.as_deref().unwrap().contains("runtime was lost"));
+    assert_eq!(app.should_exit(), Some(AppExit::error()));
+    // A runner can still pump schedules before it observes AppExit.
+    app.world_mut().run_schedule(DesktopUpdate);
+    app.world_mut().run_schedule(Last);
+    assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
+}
+
+#[test]
+fn disconnected_completion_channel_clears_busy_and_exits_instead_of_spinning() {
+    let mut app = disconnect_app();
+    let mut worker = app.world_mut().non_send_mut::<LiveTickWorker>();
+    worker.busy = true;
+    worker.send.send(WorkerMessage::Shutdown).unwrap();
+    worker.thread.take().unwrap().join().unwrap();
+    app.world_mut().run_schedule(DesktopUpdate);
+    assert_fatal_disconnect(&mut app);
+}
+
+#[test]
+fn disconnect_during_native_close_reclaim_exits_without_publishing_or_saving() {
+    let mut app = disconnect_app();
+    let mailbox = simulate(&mut app, |mailbox| {
+        let guard = mailbox.0.lock().unwrap();
+        let (state, _) = mailbox.1.wait_timeout_while(guard, TIMEOUT, |s| !s.yield_requested).unwrap();
+        assert!(state.yield_requested);
+    });
+    // The worker cannot reach Shutdown until the input path requests the runtime.
+    app.world().non_send::<LiveTickWorker>().send.send(WorkerMessage::Shutdown).unwrap();
+    assert!(run_command(app.world_mut(), |_| Ok(())).is_err());
+    assert!(app.should_exit().is_none(), "a busy worker still owns the runtime");
+    app.world_mut().write_message(WindowCloseRequested { window: Entity::PLACEHOLDER });
+    app.world_mut().run_schedule(DesktopUpdate);
+    assert!(mailbox.0.lock().unwrap().yield_requested);
+    assert_fatal_disconnect(&mut app);
+}
+
+#[test]
+fn missing_runtime_at_job_or_command_dispatch_fails_closed() {
+    for command in [false, true] {
+        let mut app = disconnect_app();
+        if command {
+            assert!(run_command(app.world_mut(), |_| Ok(())).is_err());
+        } else {
+            dispatch_pending_work(app.world_mut());
+        }
+        assert_fatal_disconnect(&mut app);
+    }
+}
+
+#[test]
+fn rejected_and_abandoned_commands_return_the_untouched_owner() {
+    let (send, jobs) = mpsc::channel();
+    let queued = submit_command(&send, 41, |tick| *tick += 1);
+    assert!(matches!(queued.try_recv(), Err(TryRecvError::Empty)));
+    drop(jobs);
+    let rejected = submit_command(&send, 41, |tick| *tick += 1);
+    for result in [queued, rejected] {
+        let (owner, outcome) = result.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(owner, 41);
+        assert!(outcome.is_none());
+    }
+}
+
+#[test]
+fn running_commands_return_the_owner_once_on_success_and_unwind() {
+    let mut app = App::new();
+    install(&mut app);
+    let send = &app.world().non_send::<LiveTickWorker>().send;
+    for fail in [true, false] {
+        let result = submit_command(send, 41, move |tick| {
+            assert!(!fail, "simulated command failure");
+            *tick += 1;
+        });
+        let (owner, outcome) = result.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(owner, if fail { 41 } else { 42 });
+        assert_eq!(outcome.unwrap().is_err(), fail);
+        assert!(matches!(result.recv_timeout(TIMEOUT), Err(mpsc::RecvTimeoutError::Disconnected)));
+    }
 }
 
 #[test]

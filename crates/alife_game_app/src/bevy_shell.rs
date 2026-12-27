@@ -1289,7 +1289,7 @@ struct ProductionHeadlessHandoff(
 
 #[cfg(feature = "gpu-runtime")]
 fn handoff_production_to_headless(world: &mut bevy::prelude::World) {
-    if world.get_resource::<ProductionGpuBrainTickScheduleResource>().is_some_and(|s| s.is_paused())
+    if world.get_resource::<ProductionGpuBrainTickScheduleResource>().is_some_and(|s| s.failed || s.is_paused())
         || world
             .get_resource::<crate::production_voxel_renderer::menu::MenuState>()
             .is_some_and(crate::production_voxel_renderer::menu::is_open)

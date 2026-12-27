@@ -44,7 +44,7 @@ pub(super) enum PendingWork {
 
 enum WorkerMessage {
     Job(WorkerJob),
-    Command(ProductionGpuBrainRuntimeResource, Box<dyn FnOnce(ProductionGpuBrainRuntimeResource) + Send>),
+    Command(Box<dyn FnOnce() + Send>),
     Shutdown,
     #[cfg(test)]
     Simulate(Box<dyn FnOnce(&Mailbox) + Send>),
@@ -290,8 +290,8 @@ pub(super) fn install(app: &mut App) {
                 let mut job = match message {
                     WorkerMessage::Shutdown => break,
                     WorkerMessage::Job(job) => job,
-                    WorkerMessage::Command(owner, run) => {
-                        run(owner);
+                    WorkerMessage::Command(run) => {
+                        run();
                         continue;
                     }
                     #[cfg(test)]
@@ -499,6 +499,14 @@ fn apply_mailbox_batch(
 fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<InputCursors>) {
     let frame = cursors.sample(world);
     let busy = world.non_send::<LiveTickWorker>().busy;
+    // Update has mandatory NonSend runtime parameters. Never enter it after
+    // losing the owner, even if the runner pumps another frame before exit.
+    if !busy && world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_none() {
+        if !exiting(world) {
+            fail_disconnected(world);
+        }
+        return;
+    }
     let camera_only = busy && crate::production_voxel_renderer::camera_navigation_only_between_ticks(world);
     let wait = busy && input_waiting(world, camera_only, frame);
     let dt = world.resource::<Time>().delta_secs();
@@ -529,7 +537,11 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
                 } else {
                     let (reclaim_now, drained) = {
                         let (lock, cv) = &*mailbox;
-                        let mut state = lock.lock().expect("live tick mailbox lock");
+                        // A worker can unwind between try_recv and this lock.
+                        let Ok(mut state) = lock.lock() else {
+                            fail_disconnected(world);
+                            return;
+                        };
                         if state.sleeping_between_ticks || state.terminal.is_some() {
                             state.yield_requested = true;
                             cv.notify_all();
@@ -552,7 +564,9 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
                             let (progressed, displaced) = apply_mailbox_batch(world, batch, elapsed);
                             if let Some(retired) = displaced {
                                 let (lock, _) = &*mailbox;
-                                lock.lock().expect("live tick mailbox lock").retire_frames.push(retired);
+                                if let Ok(mut state) = lock.lock() {
+                                    state.retire_frames.push(retired);
+                                }
                             }
                             if progressed {
                                 world.non_send_mut::<LiveTickWorker>().elapsed = 0.;
@@ -599,8 +613,12 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
                 let (drained, elapsed) = {
                     let worker = world.non_send::<LiveTickWorker>();
                     let (lock, _) = &*worker.mailbox;
-                    let batch = drain_mailbox_locked(&mut lock.lock().expect("live tick mailbox lock"));
+                    let batch = lock.lock().ok().map(|mut state| drain_mailbox_locked(&mut state));
                     (batch, worker.elapsed)
+                };
+                let Some(drained) = drained else {
+                    fail_disconnected(world);
+                    return;
                 };
                 let (progressed, retired) = apply_mailbox_batch(world, drained, elapsed);
                 let mut worker = world.non_send_mut::<LiveTickWorker>();
@@ -633,6 +651,10 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
     }
 }
 
+fn exiting(world: &World) -> bool {
+    world.get_resource::<Messages<AppExit>>().is_some_and(|events| !events.is_empty())
+}
+
 fn dispatch_pending_work(world: &mut World) {
     let worker = world.non_send::<LiveTickWorker>();
     if !worker.busy && worker.queued.is_none() {
@@ -641,18 +663,21 @@ fn dispatch_pending_work(world: &mut World) {
     // Playback, ownership or the loaded world can change between planning
     // and dispatch. A paused save still needs its persistence polls.
     let schedule = world.resource::<ProductionGpuBrainTickScheduleResource>();
-    let exiting = world.get_resource::<Messages<AppExit>>().is_some_and(|events| !events.is_empty());
     let ticks_allowed = schedule.playback == RuntimePlaybackState::Running
         && !schedule.step_pending
         && schedule.startup_render_frames_remaining == 0
         && schedule.run_mode != crate::ProductionRunMode::HeadlessMaxSpeed;
-    if exiting || schedule.failed || (!ticks_allowed && !matches!(worker.queued, Some(PendingWork::Persistence))) {
+    let persistence = matches!(worker.queued, Some(PendingWork::Persistence));
+    if exiting(world) || schedule.failed || (!ticks_allowed && !persistence) {
         if worker.busy {
             request_yield(&worker.mailbox);
         }
         let mut worker = world.non_send_mut::<LiveTickWorker>();
         worker.queued = None;
         worker.next_tick_deadline = None;
+        return;
+    }
+    if worker.busy {
         return;
     }
     let (work, retire_frame, next_tick_deadline, mailbox) = {
@@ -664,13 +689,17 @@ fn dispatch_pending_work(world: &mut World) {
     };
     {
         let (lock, _) = &*mailbox;
-        let mut state = lock.lock().expect("live tick mailbox lock");
+        let Ok(mut state) = lock.lock() else {
+            fail_disconnected(world);
+            return;
+        };
         state.yield_requested = false;
         state.sleeping_between_ticks = false;
     }
-    let runtime = world
-        .remove_non_send::<ProductionGpuBrainRuntimeResource>()
-        .expect("desktop update retains the authoritative runtime");
+    let Some(runtime) = world.remove_non_send::<ProductionGpuBrainRuntimeResource>() else {
+        fail_disconnected(world);
+        return;
+    };
     world.resource_mut::<LastCommittedIslandClimate>().0 = runtime.runtime.world().island_climate();
     let mut worker = world.non_send_mut::<LiveTickWorker>();
     match worker.send.send(WorkerMessage::Job(WorkerJob { runtime, work, retire_frame, next_tick_deadline })) {
@@ -685,7 +714,24 @@ fn dispatch_pending_work(world: &mut World) {
 }
 
 fn fail_disconnected(world: &mut World) {
-    fail_authority(world, "authoritative tick worker disconnected".into());
+    let mut worker = world.non_send_mut::<LiveTickWorker>();
+    worker.busy = false;
+    worker.queued = None;
+    worker.next_tick_deadline = None;
+    worker.dispatch_enabled = false;
+    if world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_some() {
+        // A rejected dispatch returns the untouched runtime. Stop ticking but
+        // keep Update available for native close and the normal exact-save checks.
+        fail_authority(world, "authoritative tick worker disconnected".into());
+    } else {
+        // No runtime can certify a new save. Leave durable state alone.
+        let reason = "fatal: authoritative tick worker disconnected and the live runtime was lost";
+        if !world.resource::<ProductionGpuBrainAuthorityResource>().telemetry.authoritative {
+            eprintln!("Live simulation stopped: {reason}");
+        }
+        fail_authority(world, reason.into());
+        world.write_message(AppExit::error());
+    }
 }
 
 fn fail_authority(world: &mut World, message: String) {
@@ -694,6 +740,38 @@ fn fail_authority(world: &mut World, message: String) {
         &mut world.resource_mut::<ProductionGpuBrainAuthorityResource>(),
         message,
     );
+}
+
+// Commands run synchronously inside Update. Even if the worker dies with an
+// unstarted command in its queue, later systems still need the runtime back.
+struct CommandReply<R, T> {
+    owner: Option<R>,
+    outcome: Option<T>,
+    reply: mpsc::SyncSender<(R, Option<T>)>,
+}
+
+impl<R, T> Drop for CommandReply<R, T> {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            let _ = self.reply.send((owner, self.outcome.take()));
+        }
+    }
+}
+
+fn submit_command<R: Send + 'static, T: Send + 'static>(
+    sender: &Sender<WorkerMessage>,
+    owner: R,
+    command: impl FnOnce(&mut R) -> T + Send + 'static,
+) -> Receiver<(R, Option<std::thread::Result<T>>)> {
+    let (reply, result) = mpsc::sync_channel(1);
+    let mut response = CommandReply { owner: Some(owner), outcome: None, reply };
+    // A rejected send drops the closure here, so the reply must be buffered.
+    let _ = sender.send(WorkerMessage::Command(Box::new(move || {
+        if let Some(owner) = response.owner.as_mut() {
+            response.outcome = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(owner))));
+        }
+    })));
+    result
 }
 
 pub(crate) fn run_command<T: Send + 'static>(
@@ -707,27 +785,23 @@ pub(crate) fn run_command<T: Send + 'static>(
         return command(&mut owner.runtime);
     };
     let sender = worker.send.clone();
-    let owner = world.remove_non_send::<ProductionGpuBrainRuntimeResource>().ok_or_else(unavailable)?;
-    let (reply, result) = mpsc::sync_channel(1);
-    let work = WorkerMessage::Command(
-        owner,
-        Box::new(move |mut owner| {
-            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(&mut owner.runtime)));
-            let _ = reply.send((owner, out));
-        }),
-    );
-    if let Err(e) = sender.send(work) {
-        if let WorkerMessage::Command(owner, _) = e.0 {
-            world.insert_non_send(owner);
+    let Some(owner) = world.remove_non_send::<ProductionGpuBrainRuntimeResource>() else {
+        // A live job legitimately holds the owner until its next boundary.
+        if !world.non_send::<LiveTickWorker>().busy && !exiting(world) {
+            fail_disconnected(world);
         }
-        fail_disconnected(world);
         return Err(unavailable());
-    }
+    };
+    let result = submit_command(&sender, owner, move |owner| command(&mut owner.runtime));
     let (owner, outcome) = result.recv().map_err(|_| {
         fail_disconnected(world);
         unavailable()
     })?;
     world.insert_non_send(owner);
+    let Some(outcome) = outcome else {
+        fail_disconnected(world);
+        return Err(unavailable());
+    };
     outcome.unwrap_or_else(|_| {
         fail_authority(world, "authoritative command panicked".into());
         Err(unavailable())
