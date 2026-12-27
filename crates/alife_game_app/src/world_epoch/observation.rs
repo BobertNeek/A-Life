@@ -625,7 +625,8 @@ mod tests {
             let id = OrganismId(raw);
             registry
                 .with_biology_mut(id, |bio| {
-                    bio.body.health = 0.;
+                    // Health is derived from organ integrity. Keep the record valid until the world retires it.
+                    bio.body.set_health(0.0)?;
                     Ok(())
                 })
                 .unwrap();
