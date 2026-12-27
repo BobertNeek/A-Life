@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ActionKind, ExperiencePatch, OrganismId, PhysicalContactKind, ScaffoldContractError, Tick, Validate};
+use crate::{
+    ActionKind, ExperiencePatch, MotorChannel, OrganismId, PhysicalContactKind, ScaffoldContractError, Tick, Validate,
+};
 
 pub const PASSIVE_LIFE_STATISTICS_SCHEMA_VERSION: u16 = 1;
 const Q16_ONE: u32 = 65_535;
@@ -383,7 +385,16 @@ impl PassiveLifeStatistics {
         let outcome = patch.outcome();
         let consumed = outcome.physical.contact == PhysicalContactKind::Consumed;
         let beneficial = !(outcome.pain_delta.raw() > 0.0 || outcome.reward_valence.raw() < 0.0);
-        let vocalized = patch.decision().selected_action.kind == ActionKind::Vocalize;
+        // Speech may accompany another action, and cooldown can reject a
+        // selected vocalization. A joint result without execution evidence
+        // cannot establish that the world actually emitted speech.
+        let vocalized = if let Some(joint) = &outcome.joint {
+            joint.channel_outcomes.iter().any(|entry| {
+                entry.channel == MotorChannel::Vocal && entry.execution_evidence.is_some_and(|ev| ev.succeeded)
+            })
+        } else {
+            outcome.success && patch.decision().selected_action.kind == ActionKind::Vocalize
+        };
         if consumed
             && (self.food_success.samples == u64::MAX
                 || self.food_success.sum_q16.checked_add(u128::from(bool_q16(beneficial))).is_none())

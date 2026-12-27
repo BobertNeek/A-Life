@@ -226,6 +226,39 @@ fn legacy_pre_action(tick: Tick) -> alife_core::PreActionSnapshot {
 }
 
 #[test]
+fn passive_utterances_count_executed_vocal_channels_once_even_when_another_action_wins() {
+    use alife_core::{ExecutedChannelEvidenceV1, PassiveLifeStatistics};
+
+    // The fixture's compatibility action is either locomotion (300) or
+    // vocalization (400). Neither its identity nor the joint result tells us
+    // whether the vocal channel actually succeeded.
+    for (primary, vocal_success, joint_success, expected) in [
+        (300, Some(true), true, 1),
+        (300, Some(true), false, 1),
+        (300, Some(false), true, 0), // Ancillary speech rejected on cooldown.
+        (400, Some(false), false, 0),
+        (400, Some(true), true, 1),
+        (400, None, true, 0), // Older recordings lack channel evidence.
+    ] {
+        let mut joint = v12_joint_outcome();
+        let vocal = joint.channel_outcomes.iter_mut().find(|c| c.channel == MotorChannel::Vocal).unwrap();
+        vocal.execution_evidence = vocal_success.map(|succeeded| {
+            ExecutedChannelEvidenceV1::new(ActionId(400), None, succeeded, BodyEventDelta::zero()).unwrap()
+        });
+        let mut outcome = measured_v12_outcome(joint);
+        outcome.success = joint_success;
+        let mut target = prediction();
+        target.decision = ActionId(primary);
+        let patch =
+            ExperiencePatch::new_v12(legacy_pre_action(Tick::new(10)), bundle(), outcome, target, work(), context())
+                .unwrap();
+        let mut stats = PassiveLifeStatistics::new(organism(), Tick::ZERO).unwrap();
+        stats.observe_sealed_patch(&patch).unwrap();
+        assert_eq!(stats.narration_utterances(), expected, "{primary} / {vocal_success:?} / {joint_success}");
+    }
+}
+
+#[test]
 fn v12_sealed_patch_preserves_channel_identities_and_rejects_v11_relabeling() {
     let v11_patch = ExperiencePatch::new_v11(
         legacy_pre_action(Tick::new(10)),
