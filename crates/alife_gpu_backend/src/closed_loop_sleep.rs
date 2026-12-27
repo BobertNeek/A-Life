@@ -192,7 +192,9 @@ pub(crate) struct GpuSleepJobState {
     pub(crate) payload_words: Vec<u32>,
     pub(crate) reset_word_count: u32,
     pub(crate) receipt: GpuSleepStagingReceipt,
-    pub(crate) restored_completed: bool,
+    // A restored job is allowed to be captured again before Play. Bind it
+    // to the complete validated input, including both banks and reset spans.
+    pub(crate) restored_staging_digest: Option<[u64; 4]>,
 }
 
 #[derive(Clone)]
@@ -442,7 +444,7 @@ impl GpuClosedLoopBackend {
             snapshot.sleep_plan.eligibility_reset_policy_raw(),
             snapshot.sleep_plan.replay_consume_policy_raw(),
         )?;
-        if !job.restored_completed {
+        if job.restored_staging_digest.is_none() {
             let exact_request = self.prepare_sleep_consolidation(
                 handle,
                 ConsolidationIntent { cycle_id: request.cycle_id },
@@ -750,7 +752,7 @@ impl GpuClosedLoopBackend {
                 payload_words,
                 reset_word_count,
                 receipt,
-                restored_completed: false,
+                restored_staging_digest: None,
             },
         );
         Ok(job_id)

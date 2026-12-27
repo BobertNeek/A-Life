@@ -158,6 +158,7 @@ pub struct GpuExactCompletedSleepCaptureV1 {
     pub request: GpuConsolidationRequest,
     pub receipt: GpuSleepStagingReceipt,
     pub restored_completed: bool,
+    pub(crate) restored_staging_digest: Option<[u64; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -292,7 +293,7 @@ impl GpuClosedLoopBackend {
         self.require_production()?;
         self.ensure_ready()?;
         if generation != self.next_exact_population_capture_generation
-            || !self.sleep_jobs.values().any(|job| job.restored_completed)
+            || !self.sleep_jobs.values().any(|job| job.restored_staging_digest.is_some())
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
@@ -381,7 +382,8 @@ impl GpuClosedLoopBackend {
             let completed_sleep = matching_sleep_jobs.next().map(|job| GpuExactCompletedSleepCaptureV1 {
                 request: job.request,
                 receipt: job.receipt,
-                restored_completed: job.restored_completed,
+                restored_completed: job.restored_staging_digest.is_some(),
+                restored_staging_digest: job.restored_staging_digest,
             });
             if matching_sleep_jobs.next().is_some() {
                 return Err(ScaffoldContractError::ConsolidationGenerationMismatch);

@@ -209,9 +209,15 @@ fn assert_completed_sleep_staging_restore() {
         .restore_brain(organism, phenotype.clone(), GpuBrainRestoreRequest::try_new(snapshot).unwrap())
         .unwrap();
     let restored_staging = restored
-        .restore_completed_sleep_staging(restore.handle, &request, &replay, &staged.staged, completed_parts)
+        .restore_completed_sleep_staging(restore.handle, &request, &replay, &staged.staged, completed_parts.clone())
         .unwrap();
     assert_eq!(restored_staging.staged, staged.staged);
+    let paused = restored.snapshot_completed_sleep_staging(restore.handle, &request, &staged.staged).unwrap();
+    assert_eq!(paused, completed_parts);
+    assert_eq!(restored.build_sleep_replay_batch(restore.handle).unwrap(), replay);
+    let mut other_request = request;
+    other_request.input_digest[0] ^= 1;
+    assert!(restored.snapshot_completed_sleep_staging(restore.handle, &other_request, &staged.staged).is_err());
 
     let first = restored.commit_sleep_consolidation(restore.handle, &request, &restored_staging.staged).unwrap();
     let second = restored.commit_sleep_consolidation(restore.handle, &request, &restored_staging.staged).unwrap();

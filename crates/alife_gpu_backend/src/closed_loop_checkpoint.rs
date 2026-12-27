@@ -249,10 +249,21 @@ pub fn decode_exact_population_completed_sleep_staging(
 ) -> Result<GpuCompletedSleepStagingParts, ScaffoldContractError> {
     request.validate_contract()?;
     let captured_job = row.completed_sleep().ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
+    let receipt = &captured_job.receipt;
+    let identity = row.identity();
     if captured_job.request != *request
-        || captured_job.receipt.handle.organism_id() != row.identity().organism_id
-        || captured_job.receipt.staged != *staged
-        || captured_job.restored_completed
+        || receipt.handle.organism_id() != identity.organism_id
+        || receipt.handle.class_id() != identity.class_id
+        || receipt.handle.phenotype_hash() != identity.phenotype_hash
+        || receipt.handle.slot() != identity.slot
+        || receipt.handle.generation() != identity.slot_generation
+        || receipt.input_generation != identity.active_weight_generation
+        || receipt.input_generation != request.input_generation
+        || receipt.input_digest != request.input_digest
+        || receipt.replay_digest != request.replay_digest
+        || receipt.cycle_id != request.cycle_id
+        || receipt.staged != *staged
+        || captured_job.restored_completed != captured_job.restored_staging_digest.is_some()
     {
         return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
     }
@@ -316,7 +327,7 @@ pub fn decode_exact_population_completed_sleep_staging(
         row.brain_slot.record().recurrent_synapse_count as usize,
         (row.brain_slot.record().synapse_count - row.brain_slot.record().recurrent_synapse_count) as usize,
     )?;
-    GpuCompletedSleepStagingParts::try_from_parts(staging)
+    GpuCompletedSleepStagingParts::recapture(staging, captured_job.restored_staging_digest)
 }
 
 const fn split_checkpoint_digest(values: [u64; 4]) -> [u32; 8] {
@@ -922,6 +933,20 @@ pub struct GpuCompletedSleepStagingParts {
 }
 
 impl GpuCompletedSleepStagingParts {
+    /// Restoring Completed installs the original inactive bank on the new
+    /// slot. A paused save may serialize it again, but must never synthesize
+    /// a different reset, consume replay, or dispatch a second consolidation.
+    fn recapture(
+        parts: GpuCompletedSleepStagingInputParts,
+        restored_digest: Option<[u64; 4]>,
+    ) -> Result<Self, ScaffoldContractError> {
+        let captured = Self::try_from_parts(parts)?;
+        if restored_digest.is_some_and(|digest| digest != captured.canonical_digest()) {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
+        Ok(captured)
+    }
+
     pub fn try_from_parts(parts: GpuCompletedSleepStagingInputParts) -> Result<Self, ScaffoldContractError> {
         validate_completed_staging_parts(&parts)?;
         let canonical_digest = completed_staging_digest(&parts);
@@ -1984,7 +2009,11 @@ impl GpuClosedLoopBackend {
             .get(&staged.job_id.raw())
             .cloned()
             .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
-        if job.handle != handle || job.request != *request || job.receipt.staged != *staged || job.restored_completed {
+        if job.handle != handle
+            || job.request != *request
+            || job.receipt.staged != *staged
+            || job.replay.canonical_digest != request.replay_digest
+        {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
         let snapshot = self.sleep_slot_snapshot(handle)?;
@@ -2092,7 +2121,7 @@ impl GpuClosedLoopBackend {
             recurrent_count,
             decoder_count,
         )?;
-        GpuCompletedSleepStagingParts::try_from_parts(parts)
+        GpuCompletedSleepStagingParts::recapture(parts, job.restored_staging_digest)
     }
 
     pub fn restore_completed_sleep_staging(
@@ -2137,6 +2166,7 @@ impl GpuClosedLoopBackend {
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
+        let restored_staging_digest = parts.canonical_digest();
         let parts = parts.into_parts();
         let synapse_count = snapshot.brain_slot.record().synapse_count as usize;
         let recurrent_count = snapshot.brain_slot.record().recurrent_synapse_count as usize;
@@ -2254,7 +2284,7 @@ impl GpuClosedLoopBackend {
                 payload_words,
                 reset_word_count,
                 receipt,
-                restored_completed: true,
+                restored_staging_digest: Some(restored_staging_digest),
             },
         );
         Ok(receipt)
