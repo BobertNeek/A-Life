@@ -124,3 +124,48 @@ The run archive is `qualia-integration-20261226/guided-4b63e95c`. The `mutations
 
 - Evaluator SHA-256 `4dba5d6e43df131c56f534d54ad9fafe5ab6170566f527af117aa26d800bfcb2`
 - Checkpoint SHA-256 `17ecdfcb365ebe75505839e132d3645245eecaf9c89ca34e731c4edc82b8c965`
+
+## What changed in the newborn on the GPU
+
+The [paired GPU replay](../../crates/alife_game_app/src/gpu_live_runtime/prenatal_learning.rs)
+uses the [same deliberately sensitive Garden](../../crates/alife_world/src/headless/gestation/tests/garden.rs)
+described above. Both parents had their lower limit set to −0.001 before
+the pairing. The mutation arose during ordinary inheritance. The two
+newborns had identical trained weights, learning rates, initial chemistry
+and eligibility wiring. Only the repaired lower limit differed in the
+uploaded learning rules.
+
+On an RTX 3050 running Vulkan at `694bb3a4`, both newborns started with
+32,768 zero fast weights. On the first update, the control pushed all
+32,768 to the positive minimum of 0.009969437. A positive minimum forces
+a change even when a connection has no local signal to learn from.
+
+| First update at tick 2,492 | Control | Repaired |
+| --- | ---: | ---: |
+| Weights changed among 8,144 with zero eligibility | 8,144 | 0 |
+| Weights changed among 24,624 with nonzero eligibility | 24,624 | 24,624 |
+| Sum of absolute changes across all fast weights | 326.6785 | 0.002763 |
+| Changes among 384 decoder sites in the selected action family | 384 | 48 |
+| Changes among 2,688 decoder sites in the other action families | 2,688 | 0 |
+
+These groups overlap. The decoder rows describe a subset of the same
+weights. In the first eight ticks after birth, the two runs matched on
+perception, executed actions, physical success and experienced value.
+The complete experience digests differed at tick 2,495. Both lives
+committed all eight updates. The repair prevented unrelated first-step
+changes in this cross. Its effects on learning a useful skill and on
+survival remain open.
+
+Run the physical GPU test with gameplay audio and the private prior off.
+
+```powershell
+$env:ALIFE_NO_AUDIO = '1'
+$env:ALIFE_SLM_PRIOR = 'off'
+$env:ALIFE_GPU_BACKEND = 'vulkan'
+cargo test --locked --release -p alife_game_app --features world-epoch,gpu-tests --lib -- `
+  gpu_live_runtime::prenatal_learning::prenatal_repair_paired_garden_gpu_learning `
+  --exact --ignored --test-threads=1 --nocapture
+```
+
+The archived `qualia-integration-20261226/lesson-694bb3a4` directory
+contains `prenatal-1.log`, `prenatal-1.verified.json` and `verify-probes.py`.
