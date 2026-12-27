@@ -6,7 +6,8 @@ fn calibrated(source: &LoadedCheckpointGermline, seed: u64, layout_seed: u64, mi
     let mut game = cohort(source, seed)?;
     let terrain = game.world.terrain_binding();
     let supply = super::super::count_edible_foods(&game.world);
-    let genomes: Vec<_> = game.world.organism_registry().iter().map(|o| o.genome_arc()).collect();
+    // The restored registry is a fresh HashMap. Match each entire genome to its original owner.
+    let genomes: Vec<_> = game.world.organism_registry().iter().map(|o| (o.organism_id(), o.genome_arc())).collect();
     let opening = layout::arrange(&mut game.world, layout_seed, mirror)?;
     // In-memory staging only. The hardware test owns its own private archive.
     let mut staged = stage(game, Path::new("."))?;
@@ -14,8 +15,12 @@ fn calibrated(source: &LoadedCheckpointGermline, seed: u64, layout_seed: u64, mi
     assert_eq!(staged.world.terrain_binding(), terrain);
     assert_eq!(staged.world.seed(), seed);
     assert_eq!(super::super::count_edible_foods(&staged.world), supply);
-    let admitted: Vec<_> = staged.world.organism_registry().iter().map(|o| o.genome_arc()).collect();
-    assert!(admitted == genomes);
+    let admitted = staged.world.organism_registry();
+    assert_eq!(admitted.len(), genomes.len());
+    for (id, genome) in genomes {
+        let founder = admitted.get(id).expect("missing founder after staging");
+        assert!(founder.genome() == genome.as_ref(), "genome changed for founder {}", id.raw());
+    }
     for s in &opening.stations {
         let actor = staged.world.entity(s.body).unwrap();
         assert_eq!(actor.position, s.position);
