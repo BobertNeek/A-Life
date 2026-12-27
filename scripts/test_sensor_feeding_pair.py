@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import run_sensor_feeding_pair as pair
-from sensor_feeding_replay import EAT, check_native, decode, interactions, varint
+from sensor_feeding_replay import EAT, check_native, decode, interactions, replay_revision, varint
 
 
 class MatchedPlan(unittest.TestCase):
@@ -64,6 +64,27 @@ class MatchedPlan(unittest.TestCase):
             _, after = pair.weights(Path("."), receipt)
         self.assertEqual(pair.changed(before, after), 0)
 
+    def test_preflight_requires_trainer_git_checkout(self):
+        rev = "da" * 20
+        source = Path("pinned")
+        with patch.object(pair.subprocess, "run", return_value=Mock(stdout=rev + "\n", returncode=0)) as launch:
+            self.assertEqual(pair.training_revision(source), rev)
+            self.assertEqual(launch.call_args.kwargs["cwd"], source)
+            for rc, stdout in [(128, rev), (0, "not-a-revision"), (0, "z" * 40)]:
+                launch.return_value = Mock(stdout=stdout, returncode=rc)
+                with self.assertRaisesRegex(ValueError, "Git checkout"):
+                    pair.training_revision(source)
+
+    def test_replay_revision_and_policy_must_match(self):
+        for n in (40, 64):
+            raw = varint(2) + varint(n) + b"e" * n + varint(300)
+            self.assertEqual(replay_revision(raw, 300), "e" * n)
+            for broken in (b"", raw[:-1], raw[:4], raw.replace(b"e", b"x"), varint(1) + raw[1:]):
+                with self.assertRaises(ValueError):
+                    replay_revision(broken, 300)
+            with self.assertRaises(ValueError):
+                replay_revision(raw, 2)
+
     def test_read_only_journal_rejects_tampering(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(pair.subprocess, "run") as launch:
             t = object.__new__(pair.Trial)
@@ -78,9 +99,9 @@ class MatchedPlan(unittest.TestCase):
     def test_dispatch_freezes_both_profiles_before_any_screen(self):
         # Exercise the orchestration without a binary or any fabricated
         # on-disk training evidence. The independent verifiers have separate tests.
-        trial = Mock(root=Path("unused"), live=False)
+        trial = Mock(root=Path("unused"), live=False, revision="d" * 40)
         founders = [dict(actor_sha256="same", critic_sha256="same", asset_sha256=lane) for lane in pair.PROFILES]
-        summary = dict(scene={}, replay={"trained": {}})
+        summary = dict(scene={}, replay={"trained": {}, "source_revision": trial.revision})
         with (patch.object(pair, "founder", side_effect=founders),
               patch.object(pair, "read_json", return_value={"hardware": {"device": "mock"}}),
               patch.object(pair, "sha256", return_value="pin"),

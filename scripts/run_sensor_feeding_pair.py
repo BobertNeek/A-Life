@@ -240,22 +240,39 @@ def screen(report, checkpoint, seed):
                 scores={k: float(v) for k, v in grades.items()})
 
 
+def training_revision(source):
+    """Use the trainer's working directory for the same Git lookup that it makes."""
+    result = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=source, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    revision = result.stdout.strip()
+    require(result.returncode == 0 and len(revision) in (40, 64)
+            and all(c in "0123456789abcdef" for c in revision),
+            "native training needs a Git checkout matching the binaries. Supply --source before running")
+    return revision
+
+
 class Trial:
     """During audit replay the command journal without executing anything."""
 
-    def __init__(self, root, binaries):
+    def __init__(self, root, binaries, source=None):
         self.root = root
         self.live = binaries is not None
+        self.source = source
         if self.live:
             require(os.name == "nt" and (root.drive.upper() == "D:" or root.is_relative_to(Path(r"E:\Dev"))),
                     "choose a new lab directory on D: or E:\\Dev")
             sources = [binaries / f"{name}.exe" for name in PROGRAMS]
             require(all(p.is_file() for p in sources), "missing native care, handoff or evaluator binaries")
+            self.revision = training_revision(self.source)
             root.mkdir()
             (root / "bin").mkdir()
             (root / "logs").mkdir()
             for source in sources:
                 shutil.copyfile(source, root / "bin" / source.name)
+        else:
+            self.revision = read_json(root / "training-source.json")["revision"]
+        self.record(root / "training-source.json", dict(revision=self.revision))
         self.pins = {name: sha256(root / "bin" / f"{name}.exe") for name in PROGRAMS}
         self.record(root / "executables.json", self.pins)
 
@@ -277,7 +294,7 @@ class Trial:
             started = time.monotonic()
             require(sha256(exe) == self.pins[program], "executable changed")
             with out.open("xb") as stdout, err.open("xb") as stderr:
-                result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                result = subprocess.run(command, cwd=self.source, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
                                         env={**os.environ, **ENV}, creationflags=subprocess.CREATE_NO_WINDOW)
             self.record(base.with_suffix(".json"), dict(command=command, sha256=self.pins[program], env=ENV,
                         seconds=time.monotonic() - started, exit=result.returncode, stdout=sha256(out), stderr=sha256(err)))
@@ -329,6 +346,7 @@ def experiment(trial, plan):
             trial.call(tag + "-train", "train_n2048_care", *cmd)
             native = trial.call(tag + "-replay", "train_n2048_care", "--inspect-cycle", directory)
             summary = audit_cycle(directory, previous.get(lane), proofs[lane], row, profile, read_json(native))
+            require(summary["replay"]["source_revision"] == trial.revision, "training source revision changed")
             trial.record(trial.root / lane / f"{i:02d}-evidence.json", summary)
             pair[lane] = summary
             previous[lane] = directory
@@ -360,6 +378,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("plan", "run", "audit"))
     parser.add_argument("--first-seed", type=int)
+    parser.add_argument("--source", type=Path, help="Git checkout matching the native tools, defaults to the current directory")
     parser.add_argument("--bin-dir", type=Path, help="four owned native .exe files, copied before running")
     parser.add_argument("--output", type=Path, help="must be new for run, existing for read-only audit")
     args = parser.parse_args()
@@ -369,6 +388,8 @@ def main():
         parser.error("run and audit require --output")
     if (args.mode == "run") != bool(args.bin_dir):
         parser.error("--bin-dir is required for run and forbidden for plan and audit")
+    if args.source is not None and args.mode != "run":
+        parser.error("--source is only valid for run")
     seed = args.first_seed if args.first_seed is not None else 862701
     if args.mode == "audit":
         if args.first_seed is not None:
@@ -378,7 +399,7 @@ def main():
     if args.mode == "plan":
         print(json.dumps(plan, indent=2))
     else:
-        experiment(Trial(args.output.resolve(), args.bin_dir), plan)
+        experiment(Trial(args.output.resolve(), args.bin_dir, args.source), plan)
 
 
 if __name__ == "__main__":

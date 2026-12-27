@@ -48,6 +48,17 @@ def varint(value):
     raise ValueError("oversized replay integer")
 
 
+def replay_revision(raw, policy):
+    """Read schema 2 and the leading fields of Rust's FoundationReplaySource."""
+    require(raw.startswith(varint(2)), "unsupported replay schema")
+    size = raw[1] if len(raw) > 1 else 0
+    require(size in (40, 64) and len(raw) >= size + 3, "missing replay revision")
+    revision = raw[2:2 + size].decode("ascii")
+    require(all(c in "0123456789abcdef" for c in revision), "invalid replay revision")
+    require(raw.startswith(varint(policy), 2 + size), "replay policy mismatch")
+    return revision
+
+
 def decode(raw):
     """Only read GpuTrainingRolloutReceipt and the adjacent replay_patch_json.
 
@@ -203,11 +214,16 @@ def inspect_cycle(directory, receipt, profile, native=None):
     relocation = (receipt.get("food_relocation") or {}).get("relocation")
     trace, rows = [], []
     seal = hashlib.sha256()
+    revision = None
     for i, ref in enumerate(manifest):
         data = (directory / "replay" / f"replay-{i:012d}.bin.zst").read_bytes()
         require(ref["record_index"] == i and ref["encoded_bytes"] == len(data), "manifest mismatch")
         seal.update(hashlib.sha256(data).digest())
-        patch, temp, ranked, probabilities, manipulation = decode(decompress(data))
+        raw = decompress(data)
+        source = replay_revision(raw, receipt["policy_version"])
+        require(revision is None or revision == source, "mixed training revisions within cycle")
+        revision = source
+        patch, temp, ranked, probabilities, manipulation = decode(raw)
         header, pre, decision = patch["header"], patch["pre_action"], patch["decision"]
         base = pre["perception"]["base"]
         require(header["phase"] == "Sealed" and header["world_tick"] == ref["tick"] == base["tick"]
@@ -271,7 +287,7 @@ def inspect_cycle(directory, receipt, profile, native=None):
                 and receipt["trained_held_food_consumption_events"] <= sum(e["trained"] and e["nourished"] for e in trace),
                 "invalid prepared-food credit")
     return dict(manifest_sha256=hashlib.sha256((directory / "replay-manifest.json").read_bytes()).hexdigest(),
-                ordered_replay_sha256=seal.hexdigest(), food=food, attempts=trace,
+                ordered_replay_sha256=seal.hexdigest(), source_revision=revision, food=food, attempts=trace,
                 trained=summarize(rows[:-1], [e for e in trace if e["trained"]]),
                 bootstrap=summarize(rows[-1:], [e for e in trace if not e["trained"]]),
                 captured=summarize(rows, trace))

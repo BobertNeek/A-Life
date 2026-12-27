@@ -83,17 +83,21 @@ On the two 2,400-tick public Island screens, each profile logged 19,200 hungry t
 
 ## Next matched feeding experiment
 
-[Run the pair](../../scripts/run_sensor_feeding_pair.py) with Python 3.14 on Windows. The schedule is fixed before either founder trains. Use the archived final tools for direct comparability, or supply one directory of four matching native binaries from a combined build. The runner copies and hashes them, disables audio and the semantic prior, and refuses an existing output directory. Only `run` launches executables.
+[Run the pair](../../scripts/run_sensor_feeding_pair.py) with Python 3.14 on Windows. The schedule is fixed before either founder trains. Use the archived final tools for direct comparability, or supply one directory of four matching native binaries from a combined build. The runner copies and hashes them, disables audio and the semantic prior, and refuses an existing output directory. Only `run` launches executables. The native trainer gets the revision from Git in its working directory. Pass the checkout used for those executables with `--source` if it differs from the current directory. An exported archive alone cannot supply the revision. The audit verifies the revision and policy against every sealed replay row.
 
 ```powershell
 $env:TEMP = $env:TMP = 'E:\Dev\tmp'
 $runs = 'D:\Qualia-Local-Lab-20261128\runs'
 $archive = Join-Path $runs 'sensor-vnext-20261226'
 $out = Join-Path $runs 'sensor-feeding-20261227-862701'
+$training = 'E:\Dev\tmp\qualia-sensor-feeding-d77e87ef-20261227'
+# For the archived tools, use the original implementation commit in a local clone.
+git clone --local --no-checkout . $training
+git -C $training checkout --detach d77e87ef4e8b7c18a74a517a26fb050c117da58c
 py -3.14 -B -m unittest discover -s scripts -p test_sensor_feeding_pair.py -q
 py -3.14 -B scripts/sensor_feeding_replay.py "$archive\native-vision-01\cycles" "$archive\native-motion-01\cycles"
 py -3.14 -B scripts/run_sensor_feeding_pair.py plan
-py -3.14 -B scripts/run_sensor_feeding_pair.py run --bin-dir "$archive\bin-final" --output $out
+py -3.14 -B scripts/run_sensor_feeding_pair.py run --bin-dir "$archive\bin-final" --source $training --output $out
 py -3.14 -B scripts/run_sensor_feeding_pair.py audit --output $out
 ```
 
