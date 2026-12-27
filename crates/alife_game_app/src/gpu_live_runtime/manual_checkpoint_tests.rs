@@ -27,7 +27,17 @@ fn committed_edit(label: &str) -> (PathBuf, GpuLiveCheckpointDurability) {
     assert_ne!(initial.digest, published.digest);
     assert_eq!(initial.save.world.tick, published.save.world.tick);
     let store = GpuCheckpointAssetStore::new(root.clone()).unwrap();
-    (root, GpuLiveCheckpointDurability { store, durable_manifest, published, sleep_journal_entry_count: 0 })
+    (
+        root,
+        GpuLiveCheckpointDurability {
+            store,
+            durable_manifest,
+            published,
+            sleep_journal_entry_count: 0,
+            pending_restore: Default::default(),
+            legacy_journal_source: None,
+        },
+    )
 }
 
 fn finalize(durability: GpuLiveCheckpointDurability, destination: PathBuf) -> ExactPopulationCheckpointWorkerFinalV1 {
