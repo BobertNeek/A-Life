@@ -60,7 +60,7 @@ struct State {
     held: bool,
     controls: Vec<Entity>,
     promotion_name: Option<String>,
-    promotion_status: Option<&'static str>,
+    promotion_status: Option<String>,
     edit_focus: Option<Control>,
     name_reader: MessageCursor<KeyboardInput>,
     archived: std::collections::BTreeMap<u64, ArchivedSelection>,
@@ -310,14 +310,14 @@ fn input(world: &mut World) {
                 };
                 let res = menu::promote_breed(world, stable, &name, archived);
                 let mut s = world.resource_mut::<State>();
-                s.promotion_status = Some(if res.is_ok() { "Promoted" } else { "Unavailable" });
-                if res.is_ok() {
-                    s.promotion_name = None;
-                }
+                s.promotion_status = Some(match res {
+                    Ok(()) => {
+                        s.promotion_name = None;
+                        "Promoted".into()
+                    }
+                    Err(reason) => reason,
+                });
                 s.dirty = true;
-                if let Err(e) = res {
-                    eprintln!("Breed promotion: {e}");
-                }
             }
             Some(Control::CancelBreed) => {
                 let mut s = world.resource_mut::<State>();

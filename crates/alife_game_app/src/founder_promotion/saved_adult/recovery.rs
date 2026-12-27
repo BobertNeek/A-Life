@@ -100,7 +100,7 @@ pub fn diagnose_recovery_sleep(save: &Path, assets: &Path, id: OrganismId) -> Re
     let mut phase = SleepPhase::Awake;
     let mut progress = Instant::now();
     loop {
-        runtime.tick_outcome()?;
+        advance_sleep_tick(&mut runtime)?;
         let observed = runtime.observe_sleep_structure(id).ok_or_else(|| invalid("Lost the selected resident"))?;
         let state: SleepState =
             serde_json::from_value(observed["state"].clone()).map_err(|e| invalid(e.to_string()))?;
@@ -115,7 +115,7 @@ pub fn diagnose_recovery_sleep(save: &Path, assets: &Path, id: OrganismId) -> Re
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    let after = runtime.capture_portable_checkpoint()?;
+    let after = publish_after_sleep(&mut runtime, &path, &copy)?;
     let hardware = serde_json::to_value(runtime.live_hardware_receipt()).map_err(|e| invalid(e.to_string()))?;
     drop(runtime);
     let awake = after

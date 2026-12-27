@@ -158,6 +158,7 @@ pub(crate) fn read(path: &Path) -> Result<Breed, GameAppShellError> {
         let referenced = cp.asset_references();
         if origin.reset_policy != RESET_POLICY
             || origin.payload_blake3 != breed.payload_digest(origin)?
+            || origin.last_consolidated_cycle_id == 0
             || origin.last_consolidated_cycle_id > u64::from(origin.completed_sleep_cycles)
             || cp.tracked_objects.world_seed != 1
             || cp.last_learning_replay_key.is_some()
@@ -213,7 +214,6 @@ pub(crate) fn promote(
     if !runtime.persistence_idle_for_shutdown() {
         return Err(invalid("Checkpoint publication is in progress"));
     }
-    let backend = runtime.new_staging_like_live()?;
     // The live and archived source captures contain exact private state. They
     // must never enter the directory eventually published to the catalog.
     let scratch = alife_storage::TemporaryDirectory::new()?;
@@ -227,15 +227,22 @@ pub(crate) fn promote(
             .get(organism)
             .filter(|r| r.lifecycle().is_alive() && adult(r))
             .ok_or_else(|| invalid("A living adult is required"))?;
-        let genome = record.genome().clone();
-        if !supported_capacity_class_id(genome.foundation.brain_class_id) {
+        if !supported_capacity_class_id(record.genome().foundation.brain_class_id) {
             return Err(invalid("Unsupported founder capacity"));
         }
-        (genome, runtime.checkpoint_brain(organism, &store)?)
+        let checkpoint = runtime.checkpoint_brain(organism, &store)?;
+        let record =
+            runtime.world().organism_registry().get(organism).ok_or_else(|| invalid("Missing living adult"))?;
+        saved_adult::inspect_brain(record, &checkpoint.save_state, runtime.world().tick())?;
+        (record.genome().clone(), checkpoint)
     };
+    if source.save_state.organism_id != organism {
+        return Err(invalid("The selected individual differs from the checkpoint owner"));
+    }
     let mut assets = AssetManifest::empty();
     merge_gpu_checkpoint_manifest_entries(&mut assets, source.manifest_entries)?;
     saved_adult::require_consolidation(&source.save_state, &store.active_lifetime_bits(&assets, &source.save_state)?)?;
+    let backend = runtime.new_staging_like_live()?;
     write_breed(name, directory, genome, &store, &assets, &source.save_state, backend)
 }
 
@@ -399,7 +406,18 @@ pub(crate) fn archived(runtime: &GpuLiveBrainRuntime) -> Vec<ArchivedMember> {
 pub(crate) fn stage(staged: &mut StagedCanonicalNewGame, breed: &Breed) -> Result<(), GameAppShellError> {
     let tier = breed.brain_scale_tier()?;
     let phenotype = breed.genome.express()?;
-    for (summary, receipt) in staged.save.creatures.iter_mut().zip(&mut staged.receipt.founders) {
+    if staged.save.creatures.len() != staged.receipt.founders.len()
+        || staged.save.creatures.len() != staged.world.organism_registry().len()
+    {
+        return Err(invalid("Incomplete New Game founder roster"));
+    }
+    for summary in &mut staged.save.creatures {
+        let receipt = staged
+            .receipt
+            .founders
+            .iter_mut()
+            .find(|r| r.organism_id == summary.organism_id)
+            .ok_or_else(|| invalid("Missing New Game founder receipt"))?;
         summary.appearance = summary.appearance.with_body_phenotype(&phenotype.body);
         summary.weights.genetic_fixed_digest = alife_world::persistence::PortableAssetDigest::for_bytes(
             &serde_json::to_vec(&breed.genome).map_err(|e| invalid(e.to_string()))?,
@@ -529,8 +547,38 @@ fn birth_checkpoint(
 mod tests {
     use super::*;
     use crate::{CanonicalNewGameLaunchRequest, NewGameFounderSelection};
-    use alife_core::{ArchiveLearnedCapturePolicy, SensorProfile};
-    use alife_gpu_backend::GpuRuntimeProfile;
+    use alife_core::{BodyEventDelta, PassiveBodyUpkeepPolicy};
+
+    // Give the elder terminal organ wear. The normal world tick must detect
+    // the death, archive the life and remove the resident from the habitat.
+    fn retire_elder(runtime: &mut GpuLiveBrainRuntime) {
+        let id = OrganismId(3);
+        let mut registry = runtime.world().organism_registry().clone();
+        let elder = registry.get(id).unwrap();
+        let age = Tick::new(PassiveBodyUpkeepPolicy::reference_lifespan_ticks(elder.phenotype()) * 2);
+        let terminal = elder
+            .biochemistry()
+            .advance_with_age(
+                Tick::new(elder.birth_tick().raw() + age.raw()),
+                age,
+                BodyEventDelta::zero(),
+                elder.phenotype(),
+            )
+            .unwrap()
+            .body;
+        assert_eq!(terminal.health, 0.);
+        registry
+            .with_biology_mut(id, |bio| {
+                bio.body = terminal;
+                Ok(())
+            })
+            .unwrap();
+        runtime.world_mut().replace_organism_record_exact(registry.get(id).unwrap().clone()).unwrap();
+        saved_adult::advance_sleep_tick(runtime).unwrap();
+        assert!(runtime.archive_retirement_receipt(id).is_some());
+        assert!(runtime.world().organism_registry().get(id).is_none());
+        assert!(runtime.world().habitat_authority().membership(id).is_none());
+    }
 
     fn catalog_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, blake3::Hash> {
         let mut files = std::collections::BTreeMap::new();
@@ -569,25 +617,24 @@ mod tests {
             crate::stage_phase3_new_game_with_founder(request(seed, 3, "source.json"), source_founder).unwrap();
         assert_eq!(source.save.config.brain_class, tier);
         source.world.prepare_island_family_capture().unwrap();
-        let backend = GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1()).unwrap();
-        let mut runtime = GpuLiveBrainRuntime::new_profiled_archived(
-            backend,
-            source.world,
-            seed,
-            tier,
-            SensorProfile::GroundedObjectSlotsV1,
-            alife_archive::LineageLibraryConfig::profile_default(root.join("source-lineage")),
-            format!("source-{label}-world"),
-            ArchiveLearnedCapturePolicy::GeneticOnly,
-        )
-        .unwrap();
-        let store = GpuCheckpointAssetStore::new(root).unwrap();
-        runtime.attach_soak_checkpoint(&store, "source").unwrap();
+        let source = fixture::admit_aged_game(source).unwrap();
+        let mut runtime = source.runtime;
+        assert_eq!(source.exact_save.creatures.len(), 3);
+        retire_elder(&mut runtime);
         fixture::exercise_fatigue_sleep(&mut runtime, OrganismId(2)).unwrap();
-        runtime.capture_portable_checkpoint().unwrap();
+        let saved = saved_adult::publish_after_sleep(&mut runtime, &source.save_path, &source.asset_root).unwrap();
+        let reloaded = saved.restore_headless_world().unwrap();
+        assert_eq!(reloaded.organism_registry().len(), saved.creatures.len());
+        assert!(saved.creatures.iter().all(|c| reloaded.habitat_authority().membership(c.organism_id).is_some()));
+        assert!(!saved.creatures.iter().any(|c| c.organism_id == OrganismId(3)));
+        assert!(reloaded.habitat_authority().membership(OrganismId(3)).is_none());
+        let weights = runtime.active_lifetime_weights_for_test(OrganismId(2)).unwrap();
+        assert!(weights.iter().any(|w| *w != 0.));
         let catalog = root.join("founder-breeds");
         let directory = catalog.join(format!("breed-{label}"));
         fs::create_dir_all(&directory).unwrap();
+        assert!(promote(&mut runtime, OrganismId(3), breed_name, &directory, None).is_err());
+        assert!(directory.read_dir().unwrap().next().is_none());
         let manifest_path = directory.join("breed.json");
         let mut app = bevy::prelude::App::new();
         app.insert_non_send(crate::bevy_shell::ProductionGpuBrainRuntimeResource::new(runtime));
@@ -621,6 +668,11 @@ mod tests {
         assert_eq!(restored.creatures[0].brain_class, tier);
         assert_eq!(restored.creatures[0].genome_id, breed.genome.id);
         let gpu_brain = restored.creatures[0].gpu_brain.as_ref().unwrap();
+        assert_ne!(gpu_brain.organism_id, OrganismId(2));
+        assert_eq!(
+            GpuCheckpointAssetStore::new(root).unwrap().active_lifetime_bits(&restored.assets, gpu_brain).unwrap(),
+            weights.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        );
         assert_eq!(gpu_brain.capacity_class_id, tier.default_class_id());
         assert!(gpu_brain.exact_cognitive_state.is_some());
         if tick_after_restore {

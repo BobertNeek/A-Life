@@ -5,7 +5,7 @@ use super::*;
 use crate::{CanonicalNewGameLaunchRequest, GpuDurableSaveManifest};
 use alife_core::{SensorProfile, SleepPhase};
 use alife_gpu_backend::GpuRuntimeProfile;
-use alife_world::{persistence::PortableAssetDigest, PortableSaveFile};
+use alife_world::persistence::PortableAssetDigest;
 use std::time::{Duration, Instant};
 
 pub fn create_breeding_fixture(directory: &Path) -> Result<serde_json::Value, GameAppShellError> {
@@ -21,7 +21,7 @@ pub fn create_breeding_fixture(directory: &Path) -> Result<serde_json::Value, Ga
         disable_age_death: false,
         save_path: directory.join("world.json"),
         asset_root: assets.clone(),
-        config: config.clone(),
+        config,
         assets: AssetManifest::empty(),
     })?;
     let id = OrganismId(2);
@@ -29,7 +29,12 @@ pub fn create_breeding_fixture(directory: &Path) -> Result<serde_json::Value, Ga
     let reg = game.world.organism_registry();
     let child = CreatureGenome::reproduce(reg.get(first).unwrap().genome(), reg.get(id).unwrap().genome(), seed + 10)?;
     let phenotype = child.express()?;
-    let selected = &mut game.save.creatures[1];
+    let selected = game
+        .save
+        .creatures
+        .iter_mut()
+        .find(|c| c.organism_id == id)
+        .ok_or_else(|| invalid("Missing descendant slot"))?;
     selected.appearance = selected.appearance.with_body_phenotype(&phenotype.body);
     let descendant =
         WorldOrganismRecord::newborn(id, reg.get(id).unwrap().world_entity_id(), child, phenotype, Tick::ZERO)
@@ -47,46 +52,74 @@ pub fn create_breeding_fixture(directory: &Path) -> Result<serde_json::Value, Ga
         game.world.tick(),
     )
     .map_err(|e| invalid(e.to_string()))?
-    .with_missing_birth_appearance(game.save.creatures[0].appearance);
+    .with_missing_birth_appearance(
+        game.save
+            .creatures
+            .iter()
+            .find(|c| c.organism_id == first)
+            .ok_or_else(|| invalid("Missing juvenile slot"))?
+            .appearance,
+    );
     game.world.replace_organism_record_exact(juvenile)?;
+    game.save.save_id = "breed-fixture".into();
+    let mut source = admit_aged_game(game)?;
+    if source.runtime.active_lifetime_weights_for_test(id)?.iter().any(|w| *w != 0.) {
+        return Err(invalid("Ordinary genetic birth unexpectedly has learned weights"));
+    }
+    // Keep the untouched genetic control in a separate slot. Sleep owns the
+    // live slot's exact checkpoint and journal until publication completes.
+    GpuDurableSaveManifest::publish_snapshot(directory.join("genetic.json"), &assets, &source.exact_save)?;
+    exercise_fatigue_sleep(&mut source.runtime, id)?;
+    let path = source.save_path.clone();
+    let published = saved_adult::publish_after_sleep(&mut source.runtime, &path, &assets)?;
+    let world = published.restore_headless_world()?;
+    let resident = world.organism_registry().get(id).ok_or_else(|| invalid("Missing selected descendant"))?;
+    let brain = published
+        .creatures
+        .iter()
+        .find(|c| c.organism_id == id)
+        .and_then(|c| c.gpu_brain.as_ref())
+        .ok_or_else(|| invalid("The selected descendant did not survive"))?;
+    saved_adult::inspect_brain(resident, brain, world.tick())?;
+    let bits = GpuCheckpointAssetStore::new(&assets)?.active_lifetime_bits(&published.assets, brain)?;
+    saved_adult::require_consolidation(brain, &bits)?;
+    if source.runtime.active_lifetime_weights_for_test(id)?.iter().map(|w| w.to_bits()).ne(bits) {
+        return Err(invalid("Published lifetime weights differ from the trained descendant"));
+    }
+    drop(source);
+    inspect_breeding_save(&path, &assets)
+}
+
+// Both fixtures change the ages of an already staged Island. Keep the real
+// roster and habitat membership together through ordinary New Game admission.
+pub(super) fn admit_aged_game(
+    mut game: StagedCanonicalNewGame,
+) -> Result<crate::CanonicalNewGameLaunchResult, GameAppShellError> {
     for c in &mut game.save.creatures {
-        let r = game.world.organism_registry().get(c.organism_id).unwrap();
+        let r = game.world.organism_registry().get(c.organism_id).ok_or_else(|| invalid("Missing staged resident"))?;
+        let receipt = game
+            .receipt
+            .founders
+            .iter_mut()
+            .find(|f| f.organism_id == c.organism_id && f.world_entity_id == r.world_entity_id())
+            .ok_or_else(|| invalid("Missing staged founder receipt"))?;
+        receipt.genome_id = r.genome().id;
+        receipt.lineage_id = r.genome().lineage_id;
         c.genome_id = r.genome().id;
         c.weights.genetic_fixed_digest =
             PortableAssetDigest::for_bytes(&serde_json::to_vec(r.genome()).map_err(|e| invalid(e.to_string()))?).0;
         c.mind.homeostasis = r.biochemistry().homeostasis;
         c.mind.tick = r.biochemistry().tick;
         c.development_tick = r.biochemistry().development.last_update_tick;
+        if r.birth_appearance().is_none() {
+            game.world.replace_organism_record_exact(r.clone().with_missing_birth_appearance(c.appearance))?;
+        }
     }
-    let mut runtime = GpuLiveBrainRuntime::new_profiled(
-        GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())?,
-        game.world,
-        seed,
-        tier,
-        SensorProfile::GroundedTerrainVisionV1,
-    )?;
-    let base = PortableSaveFile::from_headless_world(
-        "breed-fixture".to_string(),
-        runtime.world(),
-        config,
-        AssetManifest::empty(),
-        game.save.creatures,
-    )?;
-    runtime.attach_durable_checkpoint_boundary(&game.save_path, &assets, base)?;
-    let first_save = runtime.capture_portable_checkpoint()?;
-    if runtime.active_lifetime_weights_for_test(id)?.iter().any(|w| *w != 0.) {
-        return Err(invalid("Ordinary genetic birth unexpectedly has learned weights"));
-    }
-    GpuDurableSaveManifest::publish_snapshot(directory.join("genetic.json"), &assets, &first_save)?;
-    // Anchor the sleep journal to the actual first neural snapshot. Keep the
-    // genetic control independent of further publications to the live slot.
-    GpuDurableSaveManifest::publish_snapshot(&game.save_path, &assets, &first_save)?;
-    runtime.rebind_durable_checkpoint_boundary(&game.save_path, &assets, &first_save)?;
-    exercise_fatigue_sleep(&mut runtime, id)?;
-    let save = runtime.capture_portable_checkpoint()?;
-    drop(runtime);
-    GpuDurableSaveManifest::publish_snapshot(&game.save_path, &assets, &save)?;
-    inspect_breeding_save(&game.save_path, &assets)
+    game.save.replace_headless_world_snapshot(&game.world)?;
+    game.save.validate_with_asset_root(&game.asset_root)?;
+    crate::new_game_lifecycle::admit_staged_new_game(game, SensorProfile::GroundedTerrainVisionV1, None, false, || {
+        GpuClosedLoopBackend::new_required(GpuRuntimeProfile::production_v1())
+    })
 }
 
 pub(super) fn exercise_fatigue_sleep(
@@ -94,7 +127,7 @@ pub(super) fn exercise_fatigue_sleep(
     id: OrganismId,
 ) -> Result<(), GameAppShellError> {
     for _ in 0..8 {
-        runtime.tick_outcome()?;
+        saved_adult::advance_sleep_tick(runtime)?;
     }
     // Drive the normal fatigue threshold in this synthetic test only. The
     // separate recovery diagnostic cannot export a breed.
@@ -107,7 +140,7 @@ pub(super) fn exercise_fatigue_sleep(
     let mut phase = SleepPhase::Awake;
     let mut progress = Instant::now();
     loop {
-        runtime.tick_outcome()?;
+        saved_adult::advance_sleep_tick(runtime)?;
         let sleep = runtime.sleep_state_for_test(id)?;
         if sleep.phase != phase {
             phase = sleep.phase;
@@ -122,9 +155,6 @@ pub(super) fn exercise_fatigue_sleep(
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
-    }
-    if !runtime.active_lifetime_weights_for_test(id)?.iter().any(|w| *w != 0.) {
-        return Err(invalid("Sleep produced no consolidated weight change"));
     }
     Ok(())
 }
@@ -142,8 +172,11 @@ mod tests {
         let source = world.join("world.json");
         let output = root.path().join("breed-test");
         let inspection = create_breeding_fixture(&world).unwrap();
-        let adult = &inspection["residents"][1];
+        assert_eq!(inspection["journal_entries_after_base"], 0);
+        assert_eq!(inspection["residents"].as_array().unwrap().len(), 2);
+        let adult = inspection["residents"].as_array().unwrap().iter().find(|r| r["organism_id"] == 2).unwrap();
         assert_eq!(adult["eligible"], true);
+        assert_eq!(adult["gpu_cycles_completed"], 1);
         assert_eq!(adult["gpu_last_trigger"], "FatigueThreshold");
         assert!(adult["nonzero_lifetime_weights"].as_u64().unwrap() > 0);
         assert_eq!(adult["parent_genome_ids"].as_array().unwrap().len(), 2);
@@ -154,12 +187,24 @@ mod tests {
         assert!(select(2, 61429).is_err());
         let genetic = world.join("genetic.json");
         let before_sleep = inspect_breeding_save(&genetic, &assets).unwrap();
-        assert_eq!(before_sleep["residents"][1]["nonzero_lifetime_weights"], 0);
-        assert_eq!(before_sleep["residents"][1]["eligible"], false);
+        let control = before_sleep["residents"].as_array().unwrap().iter().find(|r| r["organism_id"] == 2).unwrap();
+        assert_eq!(control["genome_blake3"], adult["genome_blake3"]);
+        assert_eq!(control["nonzero_lifetime_weights"], 0);
+        assert_eq!(control["eligible"], false);
         assert!(promote_saved_adult(&genetic, &assets, OrganismId(2), "Genetic", &output, 61430).is_err());
         assert!(!output.exists());
         let receipt = select(2, 61430).unwrap();
         assert_eq!(receipt["test_fixture"], true);
+        assert_eq!(receipt["source_tick"], inspection["tick"]);
+        assert_eq!(receipt["organism_id"], adult["organism_id"]);
+        assert_eq!(receipt["lifetime_blake3"], adult["lifetime_blake3"]);
+        assert_eq!(receipt["verified_birth"]["cold_admission_verified"], true);
+        assert_ne!(receipt["verified_birth"]["organism_id"], receipt["organism_id"]);
+        assert_ne!(receipt["verified_birth"]["world_seed"], receipt["source_seed"]);
+        assert_eq!(
+            receipt["verified_birth"]["nonzero_lifetime_after_durable_admission"],
+            adult["nonzero_lifetime_weights"]
+        );
         assert_eq!(receipt["verified_birth"]["sealed_tick"], 1);
         assert!(select(2, 61431).is_err());
         assert_eq!(original, fs::read(&source).unwrap());
@@ -170,7 +215,10 @@ mod tests {
         assert!(breed.assets.entries.iter().all(|e| !e.relative_path.contains("exact-cognitive")));
         assert_eq!(breed.checkpoint.tracked_objects.world_seed, 1);
         let (_, loaded) = GpuDurableSaveManifest::open_loaded(&source, &assets).unwrap();
-        let cp = loaded.save.creatures[1].gpu_brain.as_ref().unwrap();
+        let cp =
+            loaded.save.creatures.iter().find(|c| c.organism_id == OrganismId(2)).unwrap().gpu_brain.as_ref().unwrap();
+        assert_eq!(cp.checkpoint_tick, loaded.save.world.tick);
+        assert_ne!(breed.checkpoint.organism_id, cp.organism_id);
         assert!(cp.memory.summary.record_count > 0);
         let store = GpuCheckpointAssetStore::new(&assets).unwrap();
         let original_cognition =
@@ -200,6 +248,10 @@ mod tests {
         assert_eq!(replay.save_state.fast_weights.digest, cp.fast_weights.digest);
         let mut exact_assets = AssetManifest::empty();
         merge_gpu_checkpoint_manifest_entries(&mut exact_assets, replay.manifest_entries).unwrap();
+        assert_eq!(
+            exact.active_lifetime_bits(&exact_assets, &replay.save_state).unwrap(),
+            store.active_lifetime_bits(&loaded.save.assets, cp).unwrap()
+        );
         let recovered = exact
             .read_exact_cognitive_state(&exact_assets, replay.save_state.exact_cognitive_state.as_ref().unwrap())
             .unwrap();
@@ -233,6 +285,9 @@ mod tests {
         read(&manifest).unwrap();
         let mut tampered = breed.clone();
         tampered.origin.as_mut().unwrap().last_consolidated_cycle_id = 0;
+        // Even a consistent payload digest cannot substitute for consolidation.
+        let recomputed = tampered.payload_digest(tampered.origin.as_ref().unwrap()).unwrap();
+        tampered.origin.as_mut().unwrap().payload_blake3 = recomputed;
         fs::write(&manifest, serde_json::to_vec(&tampered).unwrap()).unwrap();
         assert!(read(&manifest).is_err());
         for invalid_mode in ["genetic-rebuild", "exact-resume"] {

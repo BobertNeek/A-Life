@@ -769,10 +769,9 @@ fn breeds_directory(ux: &Fvr05ProductionUxStateResource) -> PathBuf {
 pub(crate) fn breed_eligible(runtime: &crate::GpuLiveBrainRuntime, stable: u64) -> Option<alife_core::OrganismId> {
     let rec = runtime.world().organism_registry().iter().find(|r| r.world_entity_id().raw() == stable)?;
     let id = rec.organism_id();
-    (crate::founder_promotion::adult(rec)
-        && crate::founder_promotion::supported_capacity_class_id(rec.genome().foundation.brain_class_id)
-        && (rec.lifecycle().is_alive()
-            || runtime.archive_retirement_receipt(id).is_some_and(|r| r.learned_checkpoint_digest.is_some())))
+    (rec.lifecycle().is_alive()
+        && crate::founder_promotion::adult(rec)
+        && crate::founder_promotion::supported_capacity_class_id(rec.genome().foundation.brain_class_id))
     .then_some(id)
 }
 
@@ -801,7 +800,13 @@ pub(crate) fn promote_breed(
         fs::rename(pending.path(), root.join(format!("breed-{token}")))?;
         Ok(())
     })
-    .map_err(|e| e.to_string())
+    .map_err(|e| match e {
+        GameAppShellError::InvalidProductionFrontend { message } => message,
+        other => {
+            eprintln!("Breed promotion: {other}");
+            "Could not save the breed. The original creature is unchanged.".into()
+        }
+    })
 }
 
 #[cfg(test)]

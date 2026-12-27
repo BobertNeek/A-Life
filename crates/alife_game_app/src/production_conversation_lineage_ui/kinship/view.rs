@@ -285,7 +285,7 @@ pub(super) fn draw(world: &mut World) {
             } else {
                 promotion_control(w, promote, Control::Promote, "Promote");
             }
-            if let Some(status) = state.promotion_status {
+            if let Some(status) = state.promotion_status.as_deref() {
                 w.spawn((paper::text(status, 13.), ChildOf(panel)));
             }
         }

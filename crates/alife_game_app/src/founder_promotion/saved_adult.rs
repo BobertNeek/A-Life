@@ -11,7 +11,80 @@ mod recovery;
 #[cfg(feature = "hot-weight-workbench")]
 pub use recovery::diagnose_recovery_sleep;
 
-fn inspect_brain(record: &WorldOrganismRecord, brain: &GpuBrainSaveState, tick: Tick) -> Result<(), GameAppShellError> {
+// A committed neural cycle and a published exact save are separate events.
+// During publication the worker temporarily owns the runtime's durable slot.
+// Finish that transaction without adding any decisions or changing the world.
+#[cfg(any(feature = "gpu-tests", feature = "hot-weight-workbench"))]
+fn finish_publications(runtime: &mut GpuLiveBrainRuntime) -> Result<(), GameAppShellError> {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    while !runtime.persistence_idle_for_shutdown() {
+        if runtime.persistence_failed_for_shutdown() || started.elapsed() >= Duration::from_secs(900) {
+            return Err(invalid(format!(
+                "Cannot finish breed checkpoint publication: {}",
+                runtime.persistence_shutdown_diagnostics()
+            )));
+        }
+        runtime.poll_persistence_for_shutdown()?;
+        if !runtime.persistence_idle_for_shutdown() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "gpu-tests", feature = "hot-weight-workbench"))]
+pub(super) fn advance_sleep_tick(runtime: &mut GpuLiveBrainRuntime) -> Result<(), GameAppShellError> {
+    use crate::{GpuLiveNoProgressReason, GpuLiveTickOutcome};
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    loop {
+        match runtime.tick_outcome()? {
+            GpuLiveTickOutcome::Progressed(_) => return Ok(()),
+            // A pending sleep commit must reach an ordinary tick. Only drain
+            // for a final publication once the sleeper is awake again.
+            GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointPublicationPending)
+                if started.elapsed() < Duration::from_secs(900) =>
+            {
+                std::thread::sleep(Duration::from_millis(2))
+            }
+            GpuLiveTickOutcome::NoProgress(_) => {
+                return Err(invalid(runtime.persistence_shutdown_diagnostics()));
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "gpu-tests", feature = "hot-weight-workbench"))]
+pub(super) fn publish_after_sleep(
+    runtime: &mut GpuLiveBrainRuntime,
+    path: &Path,
+    assets: &Path,
+) -> Result<PortableSaveFile, GameAppShellError> {
+    let tick = runtime.world().tick();
+    finish_publications(runtime)?;
+    runtime.request_manual_checkpoint(path.to_owned())?;
+    finish_publications(runtime)?;
+    match runtime.manual_checkpoint_status() {
+        crate::GpuManualCheckpointStatus::Complete { destination, checkpoint_tick }
+            if destination == path && *checkpoint_tick == tick => {}
+        status => return Err(invalid(format!("No exact post-sleep checkpoint at {tick:?}: {status:?}"))),
+    }
+    let (authority, loaded) = GpuDurableSaveManifest::open_loaded(path, assets)?;
+    if loaded.save.world.tick != tick
+        || loaded.save.deterministic_seed != runtime.world().seed()
+        || !authority.load_sleep_transaction_journal(&loaded)?.entries.is_empty()
+    {
+        return Err(invalid("Post-sleep save did not publish the selected world boundary"));
+    }
+    Ok(loaded.into_save())
+}
+
+pub(super) fn inspect_brain(
+    record: &WorldOrganismRecord,
+    brain: &GpuBrainSaveState,
+    tick: Tick,
+) -> Result<(), GameAppShellError> {
     if !record.lifecycle().is_alive() || !adult(record) {
         return Err(invalid("A living adult or elder is required"));
     }
@@ -46,7 +119,7 @@ fn nonzero(bits: &[u32]) -> usize {
 pub(super) fn require_consolidation(brain: &GpuBrainSaveState, bits: &[u32]) -> Result<(), GameAppShellError> {
     use alife_core::sleep::SleepTrigger;
     if brain.sleep.last_consolidated_cycle_id == 0 || brain.sleep.cycles_completed == 0 || nonzero(bits) == 0 {
-        return Err(invalid("A completed sleep cycle and nonzero committed lifetime bank are required for selection"));
+        return Err(invalid("This adult needs a completed sleep cycle that retains learning."));
     }
     if matches!(brain.sleep.last_trigger, Some(SleepTrigger::ForcedRequest | SleepTrigger::RecoveryProtocol)) {
         return Err(invalid("A requested recovery cycle is diagnostic only"));
@@ -230,25 +303,34 @@ fn verify_birth(manifest: &Path, breed: &Breed, seed: u64, source_bits: &[u32]) 
     drop(target);
     let (_, loaded) = GpuDurableSaveManifest::open_loaded(&save_path, scratch.path())?;
     let save = &loaded.save;
+    if save.creatures.len() != 1 || save.deterministic_seed != seed {
+        return Err(invalid("Expected one founder in the verification world"));
+    }
     verify_newborn(breed, manifest, save, scratch.path(), source_bits)?;
-    let cp = save.creatures[0].gpu_brain.as_ref().ok_or_else(|| invalid("Missing founder GPU state"))?;
-    let store = GpuCheckpointAssetStore::new(scratch.path())?;
-    let mut runtime = GpuLiveBrainRuntime::restore_with_checkpoints(
-        gpu()?,
-        save.restore_headless_world()?,
-        seed,
-        tier,
-        &store,
-        &save.assets,
-        std::slice::from_ref(cp),
-    )?;
-    runtime.rebind_durable_checkpoint_boundary(&save_path, scratch.path(), save)?;
+    let id = save.creatures[0].organism_id;
+    // Use the game loader on the newly published slot. A bare neural restore
+    // skips save policy, appearance admission and durable journal reconciliation.
+    let launch = crate::AppShellLaunchConfig {
+        fixture_root: scratch.path().into(),
+        config_path: scratch.path().join("config.json"),
+        asset_manifest_path: scratch.path().join("assets.json"),
+        save_path,
+        asset_root: scratch.path().into(),
+        start_paused: false,
+        brain_policy: alife_core::PolicyBackend::NeuralClosedLoopGpu,
+    };
+    fs::write(&launch.config_path, serde_json::to_vec(&save.config)?)?;
+    fs::write(&launch.asset_manifest_path, serde_json::to_vec(&save.assets)?)?;
+    let mut runtime = GpuLiveBrainRuntime::from_p34_launch(gpu()?, &launch)?;
+    let cold = runtime.capture_portable_checkpoint()?;
+    verify_newborn(breed, manifest, &cold, scratch.path(), source_bits)?;
     let rows = runtime.tick()?;
-    if rows.len() != 1 || !rows[0].patch_sealed || runtime.world().tick() != Tick::new(1) {
+    if rows.len() != 1 || rows[0].organism_id != id || !rows[0].patch_sealed || runtime.world().tick() != Tick::new(1) {
         return Err(invalid("Cold readmission did not complete a sealed GPU tick"));
     }
     Ok(json!({
-        "world_seed":seed, "birth_tick":0, "sealed_tick":1, "organism_id":cp.organism_id.raw(),
+        "world_seed":seed, "birth_tick":0, "sealed_tick":1, "organism_id":id.raw(),
+        "cold_admission_verified":true,
         "genetic_rebuild_nonzero_lifetime":0,
         "nonzero_lifetime_after_durable_admission": nonzero(source_bits),
     }))
@@ -266,7 +348,10 @@ pub(super) fn verify_newborn(
     let catalog = GpuCheckpointAssetStore::new(manifest.parent().ok_or_else(|| invalid("Missing catalog root"))?)?;
     let learned = catalog.read_durable_founder_state(&breed.assets, &breed.learned)?;
     let graph = catalog.promoted_topology(&breed.assets, &breed.checkpoint)?;
-    if save.creatures.is_empty() || world.tick() != Tick::ZERO {
+    if save.creatures.is_empty()
+        || world.tick() != Tick::ZERO
+        || save.creatures.len() != world.organism_registry().len()
+    {
         return Err(invalid("Expected a fresh founder population"));
     }
     for founder in &save.creatures {
@@ -277,9 +362,15 @@ pub(super) fn verify_newborn(
             &save.assets,
             brain.exact_cognitive_state.as_ref().ok_or_else(|| invalid("Missing exact founder state"))?,
         )?;
-        if record.genome() != &breed.genome
+        if !record.lifecycle().is_alive()
+            || world.habitat_authority().membership(founder.organism_id).is_none()
+            || record.genome() != &breed.genome
             || record.birth_tick() != Tick::ZERO
             || record.birth_appearance() != Some(founder.appearance)
+            || brain.organism_id != founder.organism_id
+            || brain.organism_id == breed.checkpoint.organism_id
+            || brain.checkpoint_tick != Tick::ZERO
+            || brain.tracked_objects.world_seed != world.seed()
             || brain.phenotype_hash != breed.checkpoint.phenotype_hash
             || store.active_lifetime_bits(&save.assets, brain)? != expected_bits
             || store.promoted_topology(&save.assets, brain)? != graph
