@@ -2,6 +2,8 @@
 
 pub mod canonical_preparation;
 mod checkpoint_assets;
+#[cfg(feature = "epoch-reader-leases")]
+pub mod epoch_readers;
 mod session;
 mod sleep_scheduler;
 

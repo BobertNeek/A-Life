@@ -20,6 +20,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [features]
+epoch-reader-leases = []
 hot-weight-workbench = ["alife_gpu_backend/hot-weight-workbench"]
 default = []
 training-rollout = ["alife_gpu_backend/training-rollout"]

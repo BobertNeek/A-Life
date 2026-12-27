@@ -635,6 +635,8 @@ pub struct GpuLoadedSaveManifest {
     exact: Arc<GpuExactSave>,
     pub digest: GpuSaveManifestDigest,
     authority: GpuCheckpointAuthoritySource,
+    #[cfg(feature = "epoch-reader-leases")]
+    _reader: crate::epoch_readers::Lease,
 }
 
 /// Decoded checkpoint and its canonical serialized identity. The raw artifact
@@ -769,6 +771,10 @@ impl GpuDurableSaveManifest {
     }
 
     pub fn load(&self) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
+        // Cover the read-to-decode gap. Publication reopens are already
+        // protected by the publisher's file lock.
+        #[cfg(feature = "epoch-reader-leases")]
+        let _loading = crate::epoch_readers::Lease::reserve(&self.asset_root, || None);
         self.decode_manifest(&fs::read(&self.save_path)?)
     }
 
@@ -799,7 +805,13 @@ impl GpuDurableSaveManifest {
                 )
             }
         };
-        Ok(GpuLoadedSaveManifest { exact: Arc::new(exact), digest, authority })
+        Ok(GpuLoadedSaveManifest {
+            #[cfg(feature = "epoch-reader-leases")]
+            _reader: crate::epoch_readers::Lease::from_save(&self.asset_root, &exact.save),
+            exact: Arc::new(exact),
+            digest,
+            authority,
+        })
     }
 
     fn load_current_manifest_identity(
@@ -980,6 +992,13 @@ impl GpuDurableSaveManifest {
             reopened.authority.generation() != Some(&pointer),
             invalid("GPU checkpoint journal authority generation failed reopen validation")
         );
+        // Reusing a save can bypass decode. Attach the lease before releasing
+        // the publisher lock, even when the base came from a different root.
+        #[cfg(feature = "epoch-reader-leases")]
+        let reopened = GpuLoadedSaveManifest {
+            _reader: crate::epoch_readers::Lease::from_save(&self.asset_root, &reopened.save),
+            ..reopened
+        };
         drop(guard);
         Ok(GpuSleepJournalPublicationReceipt { published: reopened, timing })
     }
@@ -1140,6 +1159,8 @@ impl GpuDurableSaveManifest {
                     exact: Arc::clone(exact),
                     digest: GpuSaveManifestDigest::for_authority(pointer.save.digest.clone(), pointer.authority_digest),
                     authority: GpuCheckpointAuthoritySource::GenerationV1(pointer.clone()),
+                    #[cfg(feature = "epoch-reader-leases")]
+                    _reader: Default::default(),
                 })
             }
         });
