@@ -31,7 +31,14 @@ fn open_durability(save_path: &Path, asset_root: &Path) -> Result<GpuLiveCheckpo
     let (durable_manifest, published) = GpuDurableSaveManifest::open_loaded(save_path, asset_root)?;
     let store = GpuCheckpointAssetStore::new(durable_manifest.asset_root().to_path_buf())?;
     let sleep_journal_entry_count = durable_manifest.published_journal_len(&published)?;
-    Ok(GpuLiveCheckpointDurability { store, durable_manifest, published, sleep_journal_entry_count })
+    Ok(GpuLiveCheckpointDurability {
+        store,
+        durable_manifest,
+        published,
+        sleep_journal_entry_count,
+        pending_restore: Default::default(),
+        legacy_journal_source: None,
+    })
 }
 
 impl GpuLiveCheckpointDurability {
@@ -195,13 +202,17 @@ impl GpuLiveBrainRuntime {
             #[cfg(all(test, feature = "gpu-tests"))]
             let durable_cap = self.sleep_journal_durable_capacity_override.unwrap_or(durable_cap);
             let in_flight = self.sleep_journal_publication_worker.as_ref().map_or(0, |w| w.incremental_entry_count);
-            if ordinary_sleep_journal_requires_rollover(
-                d.sleep_journal_entry_count,
+            // The candidate has now been admitted and Play was requested.
+            // Use the same exact capture and edge accounting as a rollover.
+            // A manual save while paused may already have satisfied this.
+            let rollover = ordinary_sleep_journal_requires_rollover(
+                d.active_sleep_journal_entry_count(),
                 in_flight,
                 self.pending_sleep_journal_entries.len(),
                 reserve,
                 durable_cap,
-            )? {
+            )?;
+            if rollover || d.pending_restore.requires_exact_checkpoint {
                 self.request_exact_population_checkpoint()?;
                 return Ok(Some(GpuLiveNoProgressReason::CheckpointPublicationPending));
             }
@@ -265,8 +276,14 @@ impl GpuLiveBrainRuntime {
         let store = GpuCheckpointAssetStore::new(std::fs::canonicalize(asset_root.as_ref())?)?;
         let (durable_manifest, published) =
             GpuDurableSaveManifest::publish_snapshot_loaded(save_path.as_ref(), asset_root.as_ref(), &base)?;
-        let durability =
-            GpuLiveCheckpointDurability { store, durable_manifest, published, sleep_journal_entry_count: 0 };
+        let durability = GpuLiveCheckpointDurability {
+            store,
+            durable_manifest,
+            published,
+            sleep_journal_entry_count: 0,
+            pending_restore: Default::default(),
+            legacy_journal_source: None,
+        };
         self.backend.note_durable_checkpoint(durability.durable_reference()?)?;
         self.appearances = appearances;
         self.canonical_save_id = Some(durability.published.save.save_id.clone());
@@ -545,6 +562,26 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
+    /// A direct save can use different whitespace or older defaults. Its first
+    /// journal CAS stores the canonical encoding. Only that specific transfer
+    /// may change the backend's exact reference without a new neural capture.
+    pub(super) fn admit_legacy_journal_promotion(&mut self) -> Result<(), GameAppShellError> {
+        let d = self.checkpoint_durability.as_mut().ok_or(ScaffoldContractError::MissingPhaseData)?;
+        let Some(source) = d.legacy_journal_source.as_ref() else { return Ok(()) };
+        let prior = GpuLiveCheckpointDurability::durable_reference_for(&source.save, source.digest.as_str())?;
+        if source.authority_generation().is_some()
+            || d.published.authority_generation() != Some(1)
+            || !source.same_exact_save(&d.published)
+            || source.exact_save_anchor_digest()?.0 != d.published.digest.as_str()
+            || self.backend.authority().latest_durable_checkpoint() != Some(&prior)
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+        }
+        self.backend.note_durable_checkpoint(d.durable_reference()?)?;
+        d.legacy_journal_source = None;
+        Ok(())
+    }
+
     pub(super) fn admit_sleep_journal_publication(
         &mut self,
         final_res: SleepJournalPublicationWorkerFinalV1,
@@ -568,20 +605,21 @@ impl GpuLiveBrainRuntime {
         let expected_gen = final_res.expected_base_generation.map_or(Some(1), |g| g.checked_add(1));
         let entry_count = usize::try_from(final_res.entry_count)
             .ok()
-            .and_then(|c| d.sleep_journal_entry_count.checked_add(c))
+            .and_then(|c| d.active_sleep_journal_entry_count().checked_add(c))
             .filter(|&c| c <= alife_runtime::GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES);
-        if d.published.digest.as_str() != final_res.expected_base_digest
-            || d.published.authority_generation() != final_res.expected_base_generation
-            || published.authority_generation() != expected_gen
-            || !d.published.same_exact_save(&published)
-            || entry_count.is_none()
-        {
+        let Some(entry_count) = entry_count.filter(|count| {
+            d.published.digest.as_str() == final_res.expected_base_digest
+                && d.published.authority_generation() == final_res.expected_base_generation
+                && published.authority_generation() == expected_gen
+                && d.published.same_exact_save(&published)
+                && d.durable_manifest.published_journal_len(&published).is_ok_and(|actual| actual == *count)
+        }) else {
             let error = ScaffoldContractError::ConsolidationGenerationMismatch.into();
             self.fail_checkpoint_publication(&error);
             return Err(error);
-        }
-        d.published = published;
-        d.sleep_journal_entry_count = entry_count.unwrap();
+        };
+        d.adopt_published_journal(published, entry_count);
+        self.admit_legacy_journal_promotion().inspect_err(|error| self.fail_checkpoint_publication(error))?;
         self.record_sleep_journal_publication_timing(timing);
         self.performance_metrics.sleep_journal_worker_completions =
             self.performance_metrics.sleep_journal_worker_completions.saturating_add(1);
@@ -862,53 +900,6 @@ impl GpuLiveBrainRuntime {
         self.fail_checkpoint_publication(&error);
         self.exact_checkpoint_work =
             ExactPopulationCheckpointRuntimeWorkV1::CaptureFailed { transaction_id, ticket, error: Some(error) };
-    }
-
-    pub(super) fn persist_sleep_checkpoint_boundary(&mut self) -> Result<(), GameAppShellError> {
-        self.flush_sleep_journal_publication_blocking()?;
-        let Some(mut durability) = self.checkpoint_durability.take() else { return Ok(()) };
-        self.performance_metrics.sleep_persistence_calls =
-            self.performance_metrics.sleep_persistence_calls.saturating_add(1);
-        let store = durability.store.clone();
-        let before = self.backend.mutable_slot_readback_metrics();
-        let measure = self.performance_measurement_enabled;
-        let cap_t0 = measure.then(Instant::now);
-        let replacement = self.capture_checkpointed_save(durability.published.save.clone(), &store);
-        let after = self.backend.mutable_slot_readback_metrics();
-        let pm = &mut self.performance_metrics;
-        pm.sleep_checkpoint_capture_calls = pm.sleep_checkpoint_capture_calls.saturating_add(1);
-        record_optional_elapsed_ns(&mut pm.sleep_checkpoint_capture_wall_ns, cap_t0);
-        pm.sleep_checkpoint_readback_calls =
-            pm.sleep_checkpoint_readback_calls.saturating_add(after.calls.saturating_sub(before.calls));
-        pm.sleep_checkpoint_readback_bytes =
-            pm.sleep_checkpoint_readback_bytes.saturating_add(after.bytes.saturating_sub(before.bytes));
-        if measure {
-            pm.sleep_checkpoint_readback_poll_wait_ns = pm
-                .sleep_checkpoint_readback_poll_wait_ns
-                .saturating_add(after.poll_wait_ns.saturating_sub(before.poll_wait_ns));
-            pm.sleep_checkpoint_readback_map_receive_wait_ns = pm
-                .sleep_checkpoint_readback_map_receive_wait_ns
-                .saturating_add(after.map_receive_wait_ns.saturating_sub(before.map_receive_wait_ns));
-        }
-        let result = replacement.and_then(|(rep, captures)| {
-            self.performance_metrics.sleep_exact_neural_capture_organisms =
-                self.performance_metrics.sleep_exact_neural_capture_organisms.saturating_add(captures);
-            let reference = durability.prospective_durable_reference(&rep)?;
-            let permit = self.backend.prevalidate_durable_checkpoint(reference)?;
-            let pub_t0 = measure.then(Instant::now);
-            let res = durability.publish(rep).and_then(|published| {
-                published
-                    .map(|_| permit)
-                    .ok_or_else(|| invalid_frontend("Required GPU checkpoint publication lock unavailable"))
-            });
-            self.performance_metrics.sleep_checkpoint_publish_calls =
-                self.performance_metrics.sleep_checkpoint_publish_calls.saturating_add(1);
-            record_optional_elapsed_ns(&mut self.performance_metrics.sleep_checkpoint_publish_wall_ns, pub_t0);
-            res
-        });
-        self.checkpoint_durability = Some(durability);
-        self.backend.install_prevalidated_durable_checkpoint(result?);
-        Ok(())
     }
 
     // A missing sleeper is only accounted for once its archive transaction

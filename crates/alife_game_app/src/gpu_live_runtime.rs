@@ -1490,7 +1490,11 @@ struct GpuLiveCheckpointDurability {
     store: GpuCheckpointAssetStore,
     durable_manifest: GpuDurableSaveManifest,
     published: GpuLoadedSaveManifest,
+    // Physical count at the published generation, including any rollback tail.
     sleep_journal_entry_count: usize,
+    pending_restore: restore_reconciliation::PendingRestore,
+    // Kept only between a direct-file promotion and admission of its receipt.
+    legacy_journal_source: Option<Box<GpuLoadedSaveManifest>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2375,6 +2379,33 @@ impl GpuLiveRuntimeConstructionOptions {
 }
 
 impl GpuLiveCheckpointDurability {
+    fn active_sleep_journal_entry_count(&self) -> usize {
+        if self.pending_restore.rolled_back_journal.is_some() {
+            0
+        } else {
+            self.sleep_journal_entry_count
+        }
+    }
+
+    fn verified_sleep_journal(&self) -> Result<GpuSleepTransactionJournalV2, GameAppShellError> {
+        let journal = self.durable_manifest.load_sleep_transaction_journal(&self.published)?;
+        if journal.entries.len() != self.sleep_journal_entry_count
+            || self.pending_restore.rolled_back_journal.is_some_and(|digest| digest != journal.journal_digest)
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+        }
+        Ok(journal)
+    }
+
+    fn adopt_published_journal(&mut self, published: GpuLoadedSaveManifest, entry_count: usize) {
+        let prior = std::mem::replace(&mut self.published, published);
+        if prior.authority_generation().is_none() && prior.digest.as_str() != self.published.digest.as_str() {
+            self.legacy_journal_source = Some(Box::new(prior));
+        }
+        self.sleep_journal_entry_count = entry_count;
+        self.pending_restore.rolled_back_journal = None;
+    }
+
     fn publish_sleep_journal_entries(
         &mut self,
         entries: Vec<GpuSleepTransactionJournalEntryV2>,
@@ -2385,19 +2416,20 @@ impl GpuLiveCheckpointDurability {
             return Ok(timing);
         }
         let started = measure.then(Instant::now);
-        let current = self.durable_manifest.load_sleep_transaction_journal(&self.published)?;
-        if current.entries.len() != self.sleep_journal_entry_count {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
-        }
-        let next_count = current
-            .entries
-            .len()
+        let current = self.verified_sleep_journal()?;
+        let next_count = self
+            .active_sleep_journal_entry_count()
             .checked_add(entries.len())
             .filter(|count| *count <= alife_runtime::GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES)
             .ok_or(ScaffoldContractError::ConsolidationGenerationMismatch)?;
         record_optional_elapsed_ns(&mut timing.current_journal_load_validation_wall_ns, started);
         let started = measure.then(Instant::now);
+        // Atomically replace the rollback tail with the first new chain. Never
+        // expose an intermediate empty generation, even on repeated restarts.
         let mut combined = current.entries;
+        if self.pending_restore.rolled_back_journal.is_some() {
+            combined.clear();
+        }
         combined.extend(entries);
         record_optional_elapsed_ns(&mut timing.merge_wall_ns, started);
         let started = measure.then(Instant::now);
@@ -2415,8 +2447,7 @@ impl GpuLiveCheckpointDurability {
         let receipt =
             self.durable_manifest.publish_sleep_transaction_journal_profiled(&self.published, &journal, measure)?;
         timing.durable = receipt.timing;
-        self.published = receipt.published;
-        self.sleep_journal_entry_count = next_count;
+        self.adopt_published_journal(receipt.published, next_count);
         Ok(timing)
     }
 
@@ -2463,7 +2494,39 @@ impl GpuLiveCheckpointDurability {
         Self::durable_reference_for(replacement, digest.as_str())
     }
 
+    fn retire_restored_journal(
+        &self,
+        published: GpuLoadedSaveManifest,
+    ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
+        if self.pending_restore.rolled_back_journal.is_none() {
+            return Ok(published);
+        }
+        if published.digest != self.published.digest {
+            // A real replacement has new content and an empty journal. An
+            // AlreadyApplied result can instead belong to a competing writer.
+            if published.digest.as_str() == self.published.digest.as_str()
+                || self.durable_manifest.published_journal_len(&published)? != 0
+            {
+                return Err(alife_runtime::GpuRuntimeError::GpuCheckpointManifestConflict {
+                    expected: self.published.digest.as_str().to_owned(),
+                    actual: published.digest.as_str().to_owned(),
+                }
+                .into());
+            }
+            return Ok(published);
+        }
+        // The explicit save matched the original content byte for byte.
+        // Retire the verified rollback tail using the original full CAS token.
+        self.verified_sleep_journal()?;
+        let empty = GpuSleepTransactionJournalV2::empty(&self.published)?;
+        Ok(self.durable_manifest.publish_sleep_transaction_journal_profiled(&self.published, &empty, false)?.published)
+    }
+
     fn publish(&mut self, replacement: PortableSaveFile) -> Result<Option<DurableGpuCheckpointRef>, GameAppShellError> {
+        // Legacy direct manifests do not bind their journal in the CAS token.
+        if self.pending_restore.rolled_back_journal.is_some() && self.published.authority_generation().is_none() {
+            self.verified_sleep_journal()?;
+        }
         let Some((_, published)) =
             self.durable_manifest.compare_and_swap_loaded_for_checkpoint(&self.published.digest, &replacement)?
         else {
@@ -2487,9 +2550,11 @@ impl GpuLiveCheckpointDurability {
                 message: "published GPU checkpoint save differs from its validated replacement".to_string(),
             });
         }
+        let published = self.retire_restored_journal(published)?;
         let count = self.durable_manifest.published_journal_len(&published)?;
         self.published = published;
         self.sleep_journal_entry_count = count;
+        self.pending_restore = Default::default();
         self.durable_reference().map(Some)
     }
 
@@ -2505,6 +2570,9 @@ impl GpuLiveCheckpointDurability {
             });
         }
         let count = self.durable_manifest.published_journal_len(&published)?;
+        if published.digest != self.published.digest {
+            self.pending_restore = Default::default();
+        }
         self.published = published;
         self.sleep_journal_entry_count = count;
         self.durable_reference()
@@ -5063,30 +5131,19 @@ impl GpuLiveBrainRuntime {
             durable_manifest,
             published: loaded_save,
             sleep_journal_entry_count: rollback_journal.entries.len(),
+            pending_restore: restore_reconciliation::PendingRestore {
+                rolled_back_journal: (!rollback_journal.entries.is_empty()).then_some(rollback_journal.journal_digest),
+                requires_exact_checkpoint: requires_checkpoint_reconciliation,
+            },
+            legacy_journal_source: None,
         });
         let durable_reference =
             runtime.checkpoint_durability.as_ref().expect("durability was just installed").durable_reference()?;
         runtime.backend.note_durable_checkpoint(durable_reference)?;
-        if !rollback_journal.entries.is_empty() {
-            let exact_base = runtime.checkpoint_durability.as_ref().expect("durability was just installed");
-            let cleared = GpuSleepTransactionJournalV2::empty(&exact_base.published)?;
-            // Adopt the generation published under the lock. A second
-            // load could pair a later writer's journal with our empty count.
-            let refreshed = exact_base
-                .durable_manifest
-                .publish_sleep_transaction_journal_profiled(&exact_base.published, &cleared, false)?
-                .published;
-            let durability = runtime
-                .checkpoint_durability
-                .as_mut()
-                .expect("durability remains installed during startup reconciliation");
-            durability.published = refreshed;
-            durability.sleep_journal_entry_count = cleared.entries.len();
-        }
+        // The caller may still reject this candidate (for example, missing
+        // indexed lineage). Neither restore nor a paused drain may consume the
+        // running world's durable generation or its rollback evidence.
         runtime.admit_restored_durable_completed_recommit(rollback_journal)?;
-        if requires_checkpoint_reconciliation {
-            runtime.persist_sleep_checkpoint_boundary()?;
-        }
         // Only an ordinary tick may commit sleep. A menu drain can release
         // the writer and keep the validated permit until that tick.
         Ok(runtime)
@@ -11026,6 +11083,8 @@ mod tests {
                 durable_manifest,
                 published,
                 sleep_journal_entry_count: 0,
+                pending_restore: Default::default(),
+                legacy_journal_source: None,
             }),
             lineage_library: Some(lineage_library),
             archive_run_id: "curated-runtime-archive".to_string(),

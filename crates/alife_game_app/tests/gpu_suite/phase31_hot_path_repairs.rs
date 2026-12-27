@@ -14,6 +14,7 @@ use alife_game_app::{
 use alife_world::{AssetManifest, RuntimeConfig};
 
 mod paused_restore;
+mod rejected_load;
 mod submitted_restore;
 
 fn isolated_root() -> PathBuf {
@@ -535,7 +536,8 @@ fn phase31_one_sleep_cycle_has_one_exact_capture_and_journaled_promotion() {
     assert_eq!(batch_capture_before.completed_captures, 0);
     // The opening menu drains persistence before the first gameplay tick.
     let paused_base = durable.load().unwrap();
-    assert!(durable.load_sleep_transaction_journal(&paused_base).unwrap().entries.is_empty());
+    assert_eq!(paused_base.digest, exact_base.digest);
+    assert_eq!(durable.load_sleep_transaction_journal(&paused_base).unwrap(), journal);
     assert!(!restored.persistence_idle_for_shutdown_for_test());
     drain_completed_sleep_while_paused(&mut restored);
     assert_eq!(durable.load().unwrap(), paused_base);

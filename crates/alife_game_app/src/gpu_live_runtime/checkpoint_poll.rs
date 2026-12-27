@@ -490,6 +490,7 @@ impl GpuLiveBrainRuntime {
                 };
                 self.checkpoint_durability = Some(report.durability);
                 report.result?;
+                self.admit_legacy_journal_promotion()?;
                 if let Some(jc) = journal_commit {
                     if jc.contains_completed_promotion {
                         self.performance_metrics.sleep_promotion_publish_calls =
