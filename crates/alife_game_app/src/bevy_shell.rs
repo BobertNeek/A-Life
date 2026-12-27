@@ -662,6 +662,17 @@ fn tick_production_gpu_brain(
         return;
     }
     if schedule.failed {
+        // A rejected dispatch can return a healthy owner with a save in flight.
+        // Stay ends the menu's quit poll while the authorized write continues.
+        let Some(w) = worker.as_mut().filter(|w| w.drain_after_disconnect) else { return };
+        let rt = &mut runtime.runtime;
+        if rt.persistence_terminal_for_shutdown() || rt.session_authority().ensure_neural_actions_available().is_err() {
+            return;
+        }
+        if let Err(e) = rt.poll_persistence_for_shutdown() {
+            w.drain_after_disconnect = false;
+            fail_schedule(&mut schedule, &mut authority, format!("checkpoint after worker disconnect failed: {e}"));
+        }
         return;
     }
     if schedule.is_paused() && !runtime.runtime.persistence_terminal_for_shutdown() {

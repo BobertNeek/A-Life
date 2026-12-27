@@ -1,6 +1,7 @@
 //! Owns GPU simulation ticks and persistence work between desktop updates.
 use super::*;
 use bevy::{
+    a11y::ActionRequest,
     app::{Last, MainScheduleOrder},
     ecs::{
         message::{MessageCursor, Messages},
@@ -122,6 +123,7 @@ pub(super) struct LiveTickWorker {
     pub(super) elapsed: f32,
     pub(super) published: bool,
     pub(super) dispatch_enabled: bool,
+    pub(super) drain_after_disconnect: bool,
 }
 
 fn request_yield((lock, cv): &Mailbox) {
@@ -344,6 +346,7 @@ pub(super) fn install(app: &mut App) {
         elapsed: 0.,
         published: false,
         dispatch_enabled: false,
+        drain_after_disconnect: false,
     })
     .init_resource::<LastCommittedIslandClimate>()
     .add_systems(DesktopUpdate, drive_desktop_update)
@@ -358,12 +361,13 @@ struct InputCursors {
     wheel: MessageCursor<MouseWheel>,
     focus: MessageCursor<WindowFocused>,
     close: MessageCursor<WindowCloseRequested>,
+    accessibility: MessageCursor<ActionRequest>,
 }
 
 #[derive(Clone, Copy)]
 struct FrameInput {
     wheel: bool,
-    window: bool,
+    full_update: bool,
 }
 
 impl InputCursors {
@@ -377,7 +381,10 @@ impl InputCursors {
         }
         let focus = fresh(world, &mut self.focus);
         let close = fresh(world, &mut self.close);
-        FrameInput { wheel: fresh(world, &mut self.wheel), window: focus || close }
+        // Sample every cursor, even when another event already requires Update.
+        // Menu and HUD readers must still receive the original action exactly once.
+        let accessibility = fresh(world, &mut self.accessibility);
+        FrameInput { wheel: fresh(world, &mut self.wheel), full_update: focus || close || accessibility }
     }
 }
 
@@ -396,7 +403,7 @@ fn input_waiting(world: &World, camera_only: bool, frame: FrameInput) -> bool {
                         && !crate::production_voxel_renderer::is_camera_only_button(world, e.button))
             })
         });
-    key || mouse || (!camera_only && frame.wheel) || frame.window || pad
+    key || mouse || (!camera_only && frame.wheel) || frame.full_update || pad
 }
 
 fn apply_mailbox_batch(
@@ -524,7 +531,7 @@ fn drive_desktop_update(world: &mut World, mut cursors: bevy::prelude::Local<Inp
                     // The HUD can acknowledge Pause without running Update. Close
                     // admission before changing playback, even on that fast path.
                     request_yield(&mailbox);
-                    if !frame.window
+                    if !frame.full_update
                         && !frame.wheel
                         && crate::production_voxel_renderer::try_hud_input_between_ticks(world)
                     {
@@ -714,12 +721,16 @@ fn dispatch_pending_work(world: &mut World) {
 }
 
 fn fail_disconnected(world: &mut World) {
+    let retained = world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_some();
+    let already_failed = world.resource::<ProductionGpuBrainTickScheduleResource>().failed;
     let mut worker = world.non_send_mut::<LiveTickWorker>();
     worker.busy = false;
     worker.queued = None;
     worker.next_tick_deadline = None;
     worker.dispatch_enabled = false;
-    if world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_some() {
+    // A later rejected command must never re-enable polling after a fatal failure.
+    worker.drain_after_disconnect = retained && (!already_failed || worker.drain_after_disconnect);
+    if retained {
         // A rejected dispatch returns the untouched runtime. Stop ticking but
         // keep Update available for native close and the normal exact-save checks.
         fail_authority(world, "authoritative tick worker disconnected".into());
@@ -811,6 +822,9 @@ pub(crate) fn run_command<T: Send + 'static>(
 #[cfg(test)]
 mod lifecycle_tests;
 
+#[cfg(all(test, feature = "production-voxel-frontend"))]
+mod retained_save_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -845,7 +859,7 @@ mod tests {
         w.write_message(WindowCloseRequested { window: Entity::PLACEHOLDER });
         w.resource_mut::<Messages<MouseWheel>>().update();
         let frame = cursors.sample(&w);
-        assert!(frame.window && frame.wheel && input_waiting(&w, false, frame));
+        assert!(frame.full_update && frame.wheel && input_waiting(&w, false, frame));
         assert_eq!(w.resource::<Messages<MouseWheel>>().len(), 1);
         assert!(!input_waiting(&w, false, cursors.sample(&w)));
         w.write_message(WindowCloseRequested { window: Entity::PLACEHOLDER });

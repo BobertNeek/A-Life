@@ -26,6 +26,44 @@ fn simulate(app: &mut App, run: impl FnOnce(&Mailbox) + Send + 'static) -> Arc<M
     Arc::clone(&worker.mailbox)
 }
 
+pub(super) fn click_accessible(world: &mut World, target: Entity) {
+    world.write_message(ActionRequest(accesskit::ActionRequest {
+        action: accesskit::Action::Click,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: accesskit::NodeId(target.to_bits()),
+        data: None,
+    }));
+}
+
+#[test]
+fn accessibility_requires_one_full_update_and_preserves_the_hud_reader() {
+    use crate::production_voxel_renderer::{
+        status_hud::{collect_input, Control, HudInput},
+        ui_kit::UiPointer,
+    };
+    let mut world = World::new();
+    world.init_resource::<Messages<ActionRequest>>();
+    world.init_resource::<Messages<WindowFocused>>();
+    world.init_resource::<ButtonInput<MouseButton>>();
+    world.init_resource::<HudInput>();
+    let target = world.spawn((Control::Pause, UiPointer::None, bevy::prelude::InheritedVisibility::VISIBLE)).id();
+    let mut cursors = InputCursors::default();
+    for with_focus in [false, true] {
+        if with_focus {
+            world.write_message(WindowFocused { window: Entity::PLACEHOLDER, focused: true });
+        }
+        click_accessible(&mut world, target);
+        let frame = cursors.sample(&world);
+        assert!(frame.full_update && input_waiting(&world, true, frame));
+        collect_input(&mut world);
+        assert_eq!(world.resource::<HudInput>().action, Some(Control::Pause));
+        world.resource_mut::<Messages<ActionRequest>>().update();
+        assert!(!input_waiting(&world, false, cursors.sample(&world)));
+        collect_input(&mut world);
+        assert_eq!(world.resource::<HudInput>().action, None);
+    }
+}
+
 #[test]
 fn an_idle_restart_releases_unread_frames_and_uses_a_fresh_mailbox() {
     for tick in 1..=3 {
@@ -87,6 +125,7 @@ fn disconnect_app() -> App {
 
 fn assert_fatal_disconnect(app: &mut App) {
     let worker = app.world().non_send::<LiveTickWorker>();
+    assert!(!worker.drain_after_disconnect);
     assert!(!worker.busy && !worker.dispatch_enabled && worker.queued.is_none() && worker.next_tick_deadline.is_none());
     let schedule = app.world().resource::<ProductionGpuBrainTickScheduleResource>();
     assert!(schedule.failed);
@@ -112,22 +151,31 @@ fn disconnected_completion_channel_clears_busy_and_exits_instead_of_spinning() {
     assert_fatal_disconnect(&mut app);
 }
 
+pub(super) fn wait_for_yield(mailbox: &Mailbox) {
+    let guard = mailbox.0.lock().unwrap();
+    let (state, _) = mailbox.1.wait_timeout_while(guard, TIMEOUT, |s| !s.yield_requested).unwrap();
+    assert!(state.yield_requested);
+}
+
 #[test]
-fn disconnect_during_native_close_reclaim_exits_without_publishing_or_saving() {
-    let mut app = disconnect_app();
-    let mailbox = simulate(&mut app, |mailbox| {
-        let guard = mailbox.0.lock().unwrap();
-        let (state, _) = mailbox.1.wait_timeout_while(guard, TIMEOUT, |s| !s.yield_requested).unwrap();
-        assert!(state.yield_requested);
-    });
-    // The worker cannot reach Shutdown until the input path requests the runtime.
-    app.world().non_send::<LiveTickWorker>().send.send(WorkerMessage::Shutdown).unwrap();
-    assert!(run_command(app.world_mut(), |_| Ok(())).is_err());
-    assert!(app.should_exit().is_none(), "a busy worker still owns the runtime");
-    app.world_mut().write_message(WindowCloseRequested { window: Entity::PLACEHOLDER });
-    app.world_mut().run_schedule(DesktopUpdate);
-    assert!(mailbox.0.lock().unwrap().yield_requested);
-    assert_fatal_disconnect(&mut app);
+fn disconnect_during_native_close_or_accessibility_reclaim_exits_without_publishing_or_saving() {
+    for native_close in [true, false] {
+        let mut app = disconnect_app();
+        let mailbox = simulate(&mut app, wait_for_yield);
+        // The worker cannot reach Shutdown until the input path requests the runtime.
+        app.world().non_send::<LiveTickWorker>().send.send(WorkerMessage::Shutdown).unwrap();
+        assert!(run_command(app.world_mut(), |_| Ok(())).is_err());
+        assert!(app.should_exit().is_none(), "a busy worker still owns the runtime");
+        if native_close {
+            app.world_mut().write_message(WindowCloseRequested { window: Entity::PLACEHOLDER });
+        } else {
+            app.init_resource::<Messages<ActionRequest>>();
+            click_accessible(app.world_mut(), Entity::PLACEHOLDER);
+        }
+        app.world_mut().run_schedule(DesktopUpdate);
+        assert!(mailbox.0.lock().unwrap().yield_requested);
+        assert_fatal_disconnect(&mut app);
+    }
 }
 
 #[test]
