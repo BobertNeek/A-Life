@@ -29,6 +29,8 @@ mod neural_receptor_cache;
 #[cfg(test)]
 mod newborn_admission_tests;
 mod performance_accounting;
+#[cfg(all(test, feature = "gpu-tests"))]
+mod prenatal_learning;
 #[cfg(feature = "hot-weight-workbench")]
 mod qualia_growth;
 #[cfg(all(test, feature = "gpu-tests"))]

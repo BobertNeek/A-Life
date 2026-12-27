@@ -1,39 +1,14 @@
 use super::*;
-use crate::{
-    create_canonical_new_game_with_n2048_germline_and_breeds, AssetManifest, CanonicalNewGame, CanonicalNewGameConfig,
-    CreatureSaveState, FoundingBreedPlan, PortableSaveFile, RuntimeConfig,
-};
+use crate as world;
+use crate::{AssetManifest, CanonicalNewGame, CreatureSaveState, PortableSaveFile, RuntimeConfig};
 use alife_core::{
     AlleleSide, BrainScaleTier, ChromosomeKind, CompiledSynapseKind, DevelopmentState, MutationRecord,
-    NormalizedScalar, PhenotypeCompiler, SensorProfile,
+    NormalizedScalar, PhenotypeCompiler,
 };
 use std::time::Instant;
 
-fn founders() -> CanonicalNewGame {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/founders/standard-n2048-r86");
-    let asset = |name| std::fs::read(path.join(name)).unwrap();
-    let inputs = serde_json::from_slice(&asset("compiler-inputs.json")).unwrap();
-    let donor = serde_json::from_slice(&asset("donor-genome.json")).unwrap();
-    let wiring = serde_json::from_slice(&asset("inherited-wiring.json")).unwrap();
-    let mut config = CanonicalNewGameConfig::phase3(53047, 4).unwrap();
-    config.brain_class = BrainScaleTier::Standard2048;
-    config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
-    create_canonical_new_game_with_n2048_germline_and_breeds(
-        &config,
-        &inputs,
-        Some(&donor),
-        Some(&wiring),
-        FoundingBreedPlan::RivalLineages,
-        false,
-    )
-    .unwrap()
-}
-
-fn advance(world: &mut HeadlessWorld, ticks: u64) {
-    for _ in 0..ticks {
-        world.try_advance_tick().unwrap();
-    }
-}
+mod garden;
+use garden::{advance, founders};
 
 fn portable_round_trip(world: &HeadlessWorld, founders: &[CreatureSaveState]) -> HeadlessWorld {
     let mut creatures = founders.to_vec();
@@ -295,67 +270,9 @@ fn guided_evolution_r86_rebinds_the_recall_decoder_and_keeps_the_plasticity_coor
 
 #[test]
 fn guided_evolution_spontaneous_fast_interval_loss_during_gestation() {
-    let mut world = founders().world;
-    // Give both parents the same legal, narrow margin. Leave all mutation
-    // settings, learned foundations and other inherited settings alone.
-    let narrow = |g: &mut CreatureGenome| {
-        let c = &mut g.brain.construction;
-        for rates in [&mut c.maternal_learning, &mut c.paternal_learning] {
-            let mut wire = serde_json::to_value(*rates).unwrap();
-            wire["fast_min"] = serde_json::json!(-0.001);
-            *rates = serde_json::from_value(wire).unwrap();
-        }
-    };
-    for id in [OrganismId(1), OrganismId(2)] {
-        let old = world.organism_registry().get(id).unwrap();
-        let mut g = old.genome().clone();
-        narrow(&mut g);
-        let g = g.bind_newborn_foundation().unwrap();
-        let phenotype = g.express().unwrap();
-        let parent = WorldOrganismRecord::newborn(id, old.world_entity_id(), g, phenotype, Tick::ZERO)
-            .unwrap()
-            .with_missing_birth_appearance(old.birth_appearance().unwrap());
-        world.replace_organism_record_exact(parent).unwrap();
-    }
-    let mut treatment = world.clone();
-    treatment.enable_guided_evolution_for_new_game().unwrap();
-    world.start_with_adult_founders().unwrap();
-    treatment.start_with_adult_founders().unwrap();
-    let (mother, father) = world.breeding_pair(OrganismId(1), OrganismId(2)).unwrap();
-    // First observed spontaneous loss with this seed and margin. Replay the
-    // same conception directly, without building a search cohort in the test.
-    let delay = 68;
-    advance(&mut world, delay);
-    advance(&mut treatment, delay);
-    world.conceive(mother, father).unwrap();
-    treatment.conceive(mother, father).unwrap();
-    let original = pregnancy(&world, mother).clone();
-    assert_eq!(original.genome.conception_seed, 4_367_762_093_591_053_887);
-    assert!(pregnancy(&treatment, mother) == &original);
-    let before = original.genome.express().unwrap().brain_genome.plasticity_parameters().fast_bounds();
-    assert!(before.0 > 0.);
-    let mut expected = (*original.genome).clone();
-    narrow(&mut expected);
-    expected.provenance.mutations.retain(|m| !brain_record_at(m, 85));
-    let count = original.genome.provenance.mutations.len() - expected.provenance.mutations.len();
-    assert!(count > 0);
-    for w in [&mut world, &mut treatment] {
-        advance(w, GESTATION_TICKS);
-        assert_eq!(w.tick(), original.due_at);
-    }
-    let sibling = |w: &HeadlessWorld| w.organism_registry().get(OrganismId(5)).unwrap().genome().clone();
-    assert!(sibling(&world) == *original.genome);
-    let newborn = sibling(&treatment);
-    assert!(newborn == expected);
-    let stats = treatment.guided_evolution_stats().unwrap();
-    assert_eq!((stats.restored_circuits, stats.restored_alleles, stats.inconclusive_checks), (1, count as u64, 0));
-    let after = newborn.express().unwrap().brain_genome.plasticity_parameters().fast_bounds();
-    assert_eq!(after, (-0.001, before.1));
-    compile(&newborn);
-    println!(
-        "spontaneous cross after {delay} ticks at seed {}, {before:?} -> {after:?}, {stats:?}",
-        newborn.conception_seed
-    );
+    let (control, treatment, original) = garden::birth_pair();
+    assert!(control.organism_registry().get(garden::CHILD).unwrap().genome() == original.genome.as_ref());
+    compile(treatment.organism_registry().get(garden::CHILD).unwrap().genome());
 }
 
 #[test]
