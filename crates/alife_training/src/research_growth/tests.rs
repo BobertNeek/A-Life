@@ -362,3 +362,243 @@ fn device_free_slot_plan_packs_the_full_extension_capacity_of_each_tier() {
         assert!(compile(cp).is_err());
     }
 }
+
+#[test]
+fn detached_v5_chemistry_and_receptor_projection_preserve_kv_parity() {
+    use alife_core::{
+        ActionCandidate, ActionId, ActionKind, ActionTarget, BiochemistryState, BodySnapshot, CandidateActionFamily,
+        CandidateObservationRef, Confidence, CreatureGenome, DurationTicks, FoundationGeneticIdentity,
+        GroundedObjectSlotV1, HomeostaticSnapshot, NeuralReceptorEffects, NeuralReceptorPhenotype, NormalizedScalar,
+        PerceptionFrame, Pose, SensorEncoderSourceGroup, SensorProfileProvenance, SensoryAbiVersion, SensoryChannels,
+        SensorySnapshot, Tick, TrackedObjectId, Vec3f, Velocity,
+    };
+
+    let source = rich_fixture().unwrap();
+    let p = source_brain(&source);
+    let bundle = source.migrate().unwrap();
+    let g = &bundle.growth;
+    let q = &g.migration.phenotype;
+    let map = &g.migration.receipt.source_to_target_neurons;
+    let foundation = FoundationGeneticIdentity::new(57, 1, 1, p.brain_class_id()).unwrap();
+    let physiology = CreatureGenome::early_mammal_founder(57, foundation).unwrap().express().unwrap();
+
+    let run_cpu = |brain: &BrainPhenotype,
+                   cp: &GpuV11Checkpoint,
+                   sealed: &SealedBrain,
+                   topo: GpuLiveTopologyCheckpointV1| {
+        let layout = Layout::new(brain, topo).unwrap();
+        let state = GpuV11CausalState::restore(cp.clone()).unwrap();
+        let ctx = crate::VNextReplayContext::from_causal_state(&state);
+        let b = &sealed.parts;
+        let active = if b.active_activation_side == 0 { &b.activation_a_bits } else { &b.activation_b_bits };
+        let (lifetime, fast) = if b.active_weight_bank == 0 {
+            (&b.lifetime_bank_0_bits, &b.fast_bank_0_bits)
+        } else {
+            (&b.lifetime_bank_1_bits, &b.fast_bank_1_bits)
+        };
+        let offset = |i: usize| {
+            f32::from_bits(lifetime[i]) + f32::from_bits(layout.topology.alpha_bits[i]) * f32::from_bits(fast[i])
+        };
+        let offsets: Vec<f32> = layout.local.iter().map(|&i| offset(i)).collect();
+        let structural: Vec<crate::TrainingFrozenSynapse> = cp
+            .sparse_spans
+            .iter()
+            .flat_map(|span| &span.edges)
+            .zip(&layout.structural)
+            .map(|(edge, &local)| crate::TrainingFrozenSynapse {
+                source: edge.source,
+                target: edge.target,
+                route: edge.route,
+                cadence: brain.projections()[edge.route as usize].update_cadence().raw().into(),
+                effective_weight: edge.weight + offset(local),
+            })
+            .collect();
+        let weights: Vec<f32> = brain.synapses().iter().map(|s| s.genetic_weight()).collect();
+        let mut initial = crate::TrainingInitialState {
+            activations: active.iter().map(|&bits| f32::from_bits(bits)).collect(),
+            activity_ema: b.neuron_homeostasis_bits.as_chunks::<2>().0.iter().map(|c| f32::from_bits(c[0])).collect(),
+            metabolic_load: b.neuron_homeostasis_bits.as_chunks::<2>().0.iter().map(|c| f32::from_bits(c[1])).collect(),
+            dendrites: cp.dendritic_branches.clone(),
+        };
+        let graph = crate::cpu::replay::SparseGraph::new(brain);
+        let mut kv = ctx.initial_kv_scratchpad.clone();
+        let receptor_pheno = NeuralReceptorPhenotype::compile(brain).unwrap();
+        let mut traces = Vec::new();
+        for (i, nonzero) in [true, false, true].into_iter().enumerate() {
+            let tick = Tick::new(1001 + i as u64);
+            let id = b.organism_id;
+            let mut channels = SensoryChannels::ZERO;
+            let translation = if nonzero {
+                channels.auditory_acoustic[0] = 0.5;
+                channels.novelty_signal = NormalizedScalar::new(0.6).unwrap();
+                Vec3f::new(0.25, -0.5, 0.75)
+            } else {
+                Vec3f::ZERO
+            };
+            let sensory = SensorySnapshot::new(id, tick, Vec3f::ZERO, channels, Default::default()).unwrap();
+            let slots: Vec<_> = (0..2)
+                .map(|index| GroundedObjectSlotV1 {
+                    slot_index: index as u16,
+                    tracked_object_id: TrackedObjectId(id.raw() * 16 + index as u64 + 1),
+                    bearing: if nonzero { [0.5 + index as f32 * 0.1, 0.0] } else { [0.0; 2] },
+                    distance: 0.25,
+                    relative_velocity: [0.0; 3],
+                    color: [0.0; 3],
+                    material: [0.0; 3],
+                    shape: [0.0; 3],
+                    chemical: [0.0; 3],
+                    contact: 0.0,
+                    proprioception: [0.0; 2],
+                    temperature: 0.0,
+                    terrain: [0.0; 2],
+                    confidence: Confidence::new(0.8).unwrap(),
+                })
+                .collect();
+            let candidates: Vec<_> = slots
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| {
+                    ActionCandidate::new(
+                        index as u16,
+                        ActionId(4 + index as u32),
+                        ActionKind::Inspect,
+                        CandidateActionFamily::Inspect,
+                        CandidateObservationRef::ObjectSlot(slot.slot_index),
+                        ActionTarget::NONE,
+                        slot.candidate_features().unwrap(),
+                        Confidence::new(0.8).unwrap(),
+                        NormalizedScalar::new(0.1).unwrap(),
+                        DurationTicks::new(1),
+                        DurationTicks::new(1),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let frame = PerceptionFrame::new(
+                id,
+                tick,
+                brain.sensor_profile(),
+                sensory,
+                BodySnapshot { pose: Pose { translation, ..Pose::IDENTITY }, velocity: Velocity::ZERO },
+                HomeostaticSnapshot::baseline(tick),
+                candidates,
+                SensorProfileProvenance::new(brain.sensor_profile(), SensoryAbiVersion::CURRENT, tick).unwrap(),
+                slots,
+            )
+            .unwrap();
+            let receptors =
+                BiochemistryState::new(&physiology, tick).unwrap().neural_receptor_frame(&physiology).unwrap();
+            let effects = NeuralReceptorEffects::from_frame(&receptors, &receptor_pheno).unwrap();
+            let sensory_flat = frame.sensory().channels.as_flat_array();
+            let bp = frame.body().neural_projection(frame.sensor_profile());
+            let (t, r, v, a) = (bp.pose.translation, bp.pose.rotation, bp.velocity.linear, bp.velocity.angular);
+            let body = [t.x, t.y, t.z, r.x, r.y, r.z, r.w, v.x, v.y, v.z, a.x, a.y, a.z];
+            let home: Vec<f32> = frame
+                .homeostasis()
+                .drives
+                .to_array()
+                .into_iter()
+                .chain(frame.homeostasis().hormones.to_array())
+                .collect();
+            let language = frame.sensory().language_prior_neural_lanes();
+            let mut encoded = vec![0.0_f32; brain.neuron_count() as usize];
+            for asgn in brain.sensor_encoder().assignments() {
+                let idx = asgn.source_index() as usize;
+                let src = match asgn.source_group() {
+                    SensorEncoderSourceGroup::SensoryChannel => sensory_flat[idx] * effects.attention_gain,
+                    SensorEncoderSourceGroup::Body => body[idx],
+                    SensorEncoderSourceGroup::Homeostasis => home[idx] * effects.interoceptive_gain,
+                    SensorEncoderSourceGroup::HeardLanguage => language[idx],
+                    SensorEncoderSourceGroup::SemanticPrior => language[128 + idx],
+                    SensorEncoderSourceGroup::VisibleObject => 0.0,
+                };
+                let (min, max) = asgn.clamp_range();
+                encoded[asgn.target_neuron() as usize] += (src * asgn.scale() + asgn.bias()).clamp(min, max);
+            }
+            let gate = (effects.structural_growth_gate + effects.sleep_gate + effects.consolidation_gate) / 3.0;
+            for val in &mut encoded {
+                *val = (*val * effects.regional_excitability + (gate - 0.5) * 0.05).clamp(-1.0, 1.0);
+            }
+            crate::cpu::input::apply_vnext_semantic_role_summary_cpu(&mut encoded, &frame, &effects, &ctx.config);
+            let replay_candidates = frame
+                .candidates()
+                .iter()
+                .map(|c| {
+                    let mut inputs = [0.0_f32; 54];
+                    inputs[..24].copy_from_slice(&c.features.0);
+                    let fam = brain.candidate_decoder().families().iter().find(|f| f.family() == c.family).unwrap();
+                    crate::TrainingReplayCandidate {
+                        memory_readout: None,
+                        family: c.family,
+                        decoder_inputs: inputs,
+                        innate_bias: fam.innate_contribution(frame.homeostasis().drives, c.features),
+                    }
+                })
+                .collect();
+            let replay_tick = crate::TrainingReplayTick {
+                encoded_inputs: encoded,
+                projection_gain: effects.projection_gain,
+                local_threshold_shift: effects.local_threshold_shift,
+                microstep_count: u32::from(
+                    ctx.config.requested_ponder_microsteps(&frame).unwrap_or(brain.microstep_count()),
+                ),
+                enabled_routes: vec![true; brain.projections().len()],
+                effective_weight_offsets: offsets.clone(),
+                structural_synapses: structural.clone(),
+                candidates: replay_candidates,
+            };
+            let sequence = crate::TrainingSequence {
+                phenotype_hash: brain.phenotype_hash(),
+                initial,
+                ticks: vec![replay_tick],
+                burn_in_ticks: 0,
+                memory_candidate_gain: brain.candidate_decoder().memory_channel().unwrap().max_candidate_gain(),
+            };
+            let tape =
+                graph.forward_with_vnext(brain, &weights, &sequence, &ctx.config, &ctx.sparse_edges, &mut kv).unwrap();
+            initial = sequence.initial;
+            initial.activations = tape.evaluation.final_activations[0].clone();
+            initial.activity_ema = tape.evaluation.final_activity_ema[0].clone();
+            initial.metabolic_load = tape.evaluation.final_metabolic_load[0].clone();
+            traces.push((kv.clone(), initial.activations.clone(), tape.evaluation.candidate_logits[0].clone()));
+        }
+        (receptor_pheno, traces)
+    };
+
+    let (old_receptors, old_traces) = run_cpu(
+        &p,
+        &source.v11_checkpoint,
+        source.sealed_brain.as_ref().unwrap(),
+        GpuLiveTopologyCheckpointV1::recompile_for_phenotype(&p, source.v11_checkpoint.clone()).unwrap(),
+    );
+    let (new_receptors, new_traces) = run_cpu(
+        q,
+        &g.v11_checkpoint,
+        g.sealed_brain.as_ref().unwrap(),
+        GpuLiveTopologyCheckpointV1::recompile_n4096_research(q, g.v11_checkpoint.clone()).unwrap(),
+    );
+
+    assert_eq!(old_receptors, new_receptors);
+    for (a, b) in old_receptors.expression().iter().zip(new_receptors.expression()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    let mut anchored = vec![false; 4096];
+    for &id in map {
+        anchored[id as usize] = true;
+    }
+    for ((old_kv, old_act, old_logits), (new_kv, new_act, new_logits)) in old_traces.iter().zip(&new_traces) {
+        assert_eq!(old_kv, new_kv);
+        for (idx, (a, b)) in old_kv.iter().zip(new_kv).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "kv lane {idx}");
+        }
+        assert_eq!(old_logits, new_logits);
+        for (i, &j) in map.iter().enumerate() {
+            assert_eq!(old_act[i].to_bits(), new_act[j as usize].to_bits(), "neuron {i} -> {j}");
+        }
+        for (i, &is_anchored) in anchored.iter().enumerate() {
+            if !is_anchored {
+                assert_eq!(new_act[i], 0.0, "nonzero reserve at {i}");
+            }
+        }
+    }
+}

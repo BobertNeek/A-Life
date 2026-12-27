@@ -7,6 +7,10 @@ fn grow(inputs: &PhenotypeCompilerInputs) -> PhenotypeGrowthMigration {
     grown.phenotype.validate_against(&BrainCapacityClass::n4096_research()).unwrap();
     assert!(!grown.receipt.promoted);
     assert!(grown.receipt.language_codebook_preserved);
+    assert_eq!(
+        crate::NeuralReceptorPhenotype::compile(&p).unwrap(),
+        crate::NeuralReceptorPhenotype::compile(&grown.phenotype).unwrap()
+    );
     let mut reserved = vec![true; grown.phenotype.synapses().len()];
     let a = super::super::RecurrentExpression::for_brain(&p);
     let b = super::super::RecurrentExpression::for_brain(&grown.phenotype);
@@ -242,4 +246,38 @@ fn disabled_gates_and_dormant_fields_are_still_addresses() {
     let mut shifted = map.clone();
     shifted[256] = 256;
     assert!(N4096ResearchLayoutV1::transport_wiring(&shifted, &set, config, &[]).is_err());
+}
+
+#[test]
+fn neural_receptor_expression_is_invariant_under_growth_with_regional_allocation() {
+    let cap = BrainCapacityClass::n2048();
+    let base_genome = BrainGenome::scaffold(0x4096_A110, cap.id());
+    let dev = DevelopmentState::new(base_genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+    let base_inputs = PhenotypeCompilerInputs::try_new(
+        base_genome.clone(),
+        &cap,
+        dev.clone(),
+        SensorProfile::GroundedTerrainVisionV1,
+    )
+    .unwrap();
+    let base_p = PhenotypeCompiler::compile_validated(&base_inputs, &cap).unwrap();
+    let base_receptors = crate::NeuralReceptorPhenotype::compile(&base_p).unwrap();
+
+    for (sensory, association, working_context) in [(-16, 16, -8), (0, -2, 1), (12, -5, 7), (-3, -4, -5)] {
+        let mut genome = base_genome.clone();
+        genome.neural_allocation.sensory = sensory;
+        genome.neural_allocation.association = association;
+        genome.neural_allocation.working_context = working_context;
+        let inputs =
+            PhenotypeCompilerInputs::try_new(genome, &cap, dev.clone(), SensorProfile::GroundedTerrainVisionV1)
+                .unwrap();
+        let p = PhenotypeCompiler::compile_validated(&inputs, &cap).unwrap();
+        let grown = grow(&inputs);
+        let old_expr = crate::NeuralReceptorPhenotype::compile(&p).unwrap();
+        let new_expr = crate::NeuralReceptorPhenotype::compile(&grown.phenotype).unwrap();
+        assert_ne!(old_expr, base_receptors);
+        for (a, b) in old_expr.expression().iter().zip(new_expr.expression()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
 }

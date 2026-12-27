@@ -53,6 +53,7 @@ impl PhenotypeGrowthReceipt {
             || wiring.as_ref() != b.inherited_wiring()
             || source.sensor_encoder().assignments().len() != target.sensor_encoder().assignments().len()
             || target.plasticity_receptors().first().is_none_or(|r| r.is_delta_enabled())
+            || crate::NeuralReceptorPhenotype::compile(source)? != crate::NeuralReceptorPhenotype::compile(target)?
         {
             return Err(compile_error());
         }
