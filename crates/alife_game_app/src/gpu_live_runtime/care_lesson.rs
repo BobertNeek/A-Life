@@ -2,6 +2,7 @@
 //! Only the world can present objects, spatial speech, and player interactions.
 mod offers;
 mod opportunity;
+mod prompt_onset;
 mod tests;
 
 use std::{
@@ -309,29 +310,40 @@ fn unpaired_care_covers_both_responses_on_each_side_for_each_color() {
     }
 }
 
+fn serve_tasting(
+    rt: &mut Runtime,
+    trial: usize,
+    start_red: bool,
+    spoken: bool,
+) -> (bool, [OfferedPhysical; 1], Option<alife_world::AudibleUtterance>) {
+    let (red, angle) = lesson_offer(trial, start_red);
+    let pos = position(&rt.world, angle, 0.48);
+    let id = offer(&mut rt.world, pos, FoodVariety::Sunberry, red, 0.0);
+    // Matched tasting portions. A regular meal would satisfy hunger before
+    // the learner could sample the second color.
+    let offered = set_contents(
+        rt,
+        FoodVariety::Sunberry,
+        [FoodConsequence { object: id, nutrition: 0.002, ingestion_pain: 0.0 }],
+    );
+    let source = position(&rt.world, 0.0, 0.5);
+    let prompt = spoken.then(|| {
+        rt.emit_player_tokens(
+            Some(LEARNER),
+            source,
+            vec![LanguageTokenId::new(8).unwrap(), LanguageTokenId::new(1).unwrap()],
+        )
+        .unwrap()
+    });
+    (red, offered, prompt)
+}
+
 fn teach(rt: &mut Runtime, spec: &Spec) -> Vec<Value> {
     let diagnostic = spec.trace.then(|| upload(rt));
     let mut log = Vec::new();
     for i in 0..spec.trials {
-        let (red, angle) = lesson_offer(i, spec.start_red);
-        let pos = position(&rt.world, angle, 0.48);
-        let id = offer(&mut rt.world, pos, FoodVariety::Sunberry, red, 0.0);
-        // Matched tasting portions. A regular meal would satisfy hunger before
-        // the learner could sample the second color.
-        let offered = set_contents(
-            rt,
-            FoodVariety::Sunberry,
-            [FoodConsequence { object: id, nutrition: 0.002, ingestion_pain: 0.0 }],
-        );
-        let source = position(&rt.world, 0.0, 0.5);
-        let prompt = spec.spoken.then(|| {
-            rt.emit_player_tokens(
-                Some(LEARNER),
-                source,
-                vec![LanguageTokenId::new(8).unwrap(), LanguageTokenId::new(1).unwrap()],
-            )
-            .unwrap()
-        });
+        let (red, offered, prompt) = serve_tasting(rt, i, spec.start_red, spec.spoken);
+        let id = offered[0].id;
         let mut taken = false;
         let mut steps = Vec::new();
         let mut feedback = None;

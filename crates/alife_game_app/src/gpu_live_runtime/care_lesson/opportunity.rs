@@ -15,9 +15,9 @@ pub(super) struct FoodAvailability {
 }
 
 impl FoodAvailability {
-    pub(super) fn measure(
+    pub(super) fn measure<const N: usize>(
         before: &HeadlessWorld,
-        offered: [WorldEntityId; 2],
+        offered: [WorldEntityId; N],
         candidates: &[ActionCandidate],
         bundle: &MotorCommandBundle,
         actual: &[HeadlessMotorChannelReceipt],
@@ -37,11 +37,11 @@ impl FoodAvailability {
     }
 }
 
-pub(super) fn food_availability(
+pub(super) fn food_availability<const N: usize>(
     before: &HeadlessWorld,
     rt: &Runtime,
     row: &LiveBrainTickSummary,
-    offered: [WorldEntityId; 2],
+    offered: [WorldEntityId; N],
 ) -> FoodAvailability {
     assert_eq!(before.tick(), row.world_tick_before);
     if !row.patch_sealed {
@@ -76,9 +76,9 @@ fn before_manipulation(channel: MotorChannel) -> bool {
     matches!(channel, MotorChannel::Locomotion | MotorChannel::Orientation)
 }
 
-pub(super) fn executable_targets(
+pub(super) fn executable_targets<const N: usize>(
     before: &HeadlessWorld,
-    offered: [WorldEntityId; 2],
+    offered: [WorldEntityId; N],
     candidates: &[ActionCandidate],
     bundle: &MotorCommandBundle,
     actual: &[HeadlessMotorChannelReceipt],

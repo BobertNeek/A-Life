@@ -195,7 +195,7 @@ fn contact_alone_cannot_bypass_a_blocked_grip_and_a_legal_swap_stays_on_the_copy
     assert_eq!(w.entity(ball).unwrap().carried_by, Some(LEARNER));
 }
 
-fn approach_availability(w: &HeadlessWorld, ids: [WorldEntityId; 2]) -> Value {
+fn approach_availability<const N: usize>(w: &HeadlessWorld, ids: [WorldEntityId; N]) -> Value {
     let candidates = meals(w);
     assert!(ids.iter().all(|id| candidates.iter().any(|c| c.target.entity == Some(*id))));
     let digest = w.canonical_signature_digest().unwrap();
@@ -217,6 +217,10 @@ fn opportunity_includes_actual_motion_before_the_reach_check() {
     let mut w = world();
     let far = offer(&mut w, Vec3f::new(1.251, 0.0, 0.0), FoodVariety::Sunberry, true, 0.0);
     let near = offer(&mut w, Vec3f::new(0.0, 0.0, 0.6), FoodVariety::Sunberry, false, 0.0);
+    // A one-offer audit must ignore every other candidate, even the nearer meal.
+    let single = approach_availability(&w, [far]);
+    assert_eq!(single["stationary_food_ids"], json!([]));
+    assert_eq!(single["available_food_ids"], json!([far.raw()]));
     // The approach brings a second target into reach.
     assert_eq!(
         approach_availability(&w, [far, near]),
