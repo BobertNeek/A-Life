@@ -83,12 +83,24 @@ impl Screen {
     }
 }
 
+fn needs_birth_publication_step(
+    world: &alife_world::HeadlessWorld,
+    frame: &LiveBrainPresentationFrame,
+    id: OrganismId,
+) -> bool {
+    world
+        .organism_registry()
+        .get(id)
+        .is_some_and(|record| record.lifecycle().is_alive() && frame.organism(record.world_entity_id()).is_none())
+}
+
 pub(super) fn operate(
     mut kiln: ResMut<Kiln>,
     keys: Res<ButtonInput<KeyCode>>,
     controls: Query<(&Control, Ref<UiPointer>)>,
     runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
     schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
+    frame: Option<Res<LiveBrainPresentationFrameResource>>,
     library: Res<Wardrobe>,
 ) {
     let Some(screen) = kiln.screen.as_mut() else { return };
@@ -104,11 +116,21 @@ pub(super) fn operate(
         controls.iter().find_map(|(c, b)| (b.is_changed() && *b == UiPointer::Pressed).then_some(*c))
     };
     // The GPU worker temporarily owns the world between ticks.
-    if screen.firing.is_some() {
+    if let Some(id) = screen.firing {
         // The world already accepted the firing. Leaving the view never
         // undoes the birth or takes a second simulation step.
         if action == Some(Control::Close) || keys.just_pressed(KeyCode::Enter) {
             kiln.screen = None;
+            return;
+        }
+        // Eggs hatch during world advance after that tick's decisions, so the
+        // shell retains the pre-hatch presentation frame until the newborn
+        // completes its first tick. When paused, step once more so the
+        // published frame includes the newborn and starts its awakening.
+        if let (Some(r), Some(mut schedule), Some(frame)) = (runtime, schedule, frame) {
+            if schedule.is_paused() && needs_birth_publication_step(r.runtime.world(), &frame.current, id) {
+                schedule.queue_step();
+            }
         }
         return;
     }
@@ -483,6 +505,84 @@ mod tests {
         assert!(!screen.enabled(Control::Load));
         assert_eq!(screen.selected, None);
     }
+    #[test]
+    fn paused_kiln_firing_requests_publication_step_until_newborn_is_published() {
+        use alife_core::{BrainTickStatus, FoundationWeightAsset};
+        use alife_world::{create_canonical_new_game, CanonicalNewGameConfig};
+
+        let config = CanonicalNewGameConfig::phase3(20261227, 4).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut world = create_canonical_new_game(&config, &foundation).unwrap().world;
+        world.enable_island_v2_for_new_game().unwrap();
+        let village = world.village_snapshot();
+        let studio_piece = village.pieces.iter().find_map(|(&id, p)| (p.kind == "studio").then_some(id)).unwrap();
+        let kiln_piece = village.pieces.iter().find_map(|(&id, p)| (p.kind == KILN).then_some(id)).unwrap();
+        let mut form = CreatureBlueprint::preset_biped();
+        form.auto_generate_variants();
+        let ball = world.create_studio_ball(studio_piece, Arc::new(form)).unwrap();
+        assert!(world.load_station_ball(ball, kiln_piece));
+        let child = world.next_organism_id();
+        assert!(world.fire_clay_ball(ball).unwrap());
+        assert!(world.reserve_clay_ball(None));
+
+        let mut frames = LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap();
+        // Before the hatch tick executes, the newborn does not exist yet.
+        assert!(!needs_birth_publication_step(&world, &frames.current, child));
+
+        // Simulate the hatch tick: founders already produced summaries, then
+        // the fired clay ball hatches during world advance. The shell retains
+        // the complete pre-hatch frame because the newborn has no summary yet.
+        let pre_hatch_founders: Vec<_> = world.organism_registry().iter().map(|r| r.organism_id()).collect();
+        let before_tick = world.tick();
+        let hatch_tick = world.advance_tick();
+        let summary = |organism_id, before, after| crate::LiveBrainTickSummary {
+            schema: crate::G03_LIVE_BRAIN_LOOP_SCHEMA,
+            schema_version: crate::G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
+            organism_id,
+            tick_before: before,
+            tick_after: after,
+            world_tick_before: before,
+            world_tick_after: after,
+            status: BrainTickStatus::Normal,
+            selected_action_kind: None,
+            selected_action_id: None,
+            target_entity: None,
+            patch_sealed: true,
+            patch_sequence_id: Some(1),
+            patch_success: Some(true),
+            physical_contact: None,
+            action_failure: None,
+            motor_execution: None,
+            sealed_patch_count: 1,
+            packed_record_count: 1,
+            memory_updates: 0,
+            topology_updates: 0,
+            learning_updates: 0,
+            invalid_or_rejected_action_count: 0,
+            last_diagnostic: None,
+            causal_stages: Vec::new(),
+        };
+        let pre_hatch_summaries: Vec<_> =
+            pre_hatch_founders.into_iter().map(|id| summary(id, before_tick, hatch_tick)).collect();
+        frames.try_publish_successful_tick(pre_hatch_summaries, &world).unwrap();
+        assert_eq!(frames.current.authoritative_world_tick, before_tick);
+        assert!(
+            needs_birth_publication_step(&world, &frames.current, child),
+            "paused kiln must queue the post-hatch publication tick while the newborn is absent from the frame"
+        );
+
+        // Once the follow-up tick publishes summaries for the full cohort
+        // including the newborn, no further paused step should be requested.
+        let publish_tick = world.advance_tick();
+        let full_summaries: Vec<_> =
+            world.organism_registry().iter().map(|r| summary(r.organism_id(), hatch_tick, publish_tick)).collect();
+        assert_eq!(full_summaries.len(), 5);
+        frames.try_publish_successful_tick(full_summaries, &world).unwrap();
+        assert_eq!(frames.current.authoritative_world_tick, publish_tick);
+        assert!(frames.current.organisms().any(|row| row.organism_id == child));
+        assert!(!needs_birth_publication_step(&world, &frames.current, child));
+    }
+
     #[test]
     #[ignore = "Silent GPU review of empty, selected and loaded kiln"]
     fn render_furnace() {

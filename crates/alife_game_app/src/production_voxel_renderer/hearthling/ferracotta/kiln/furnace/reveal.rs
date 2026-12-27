@@ -75,6 +75,20 @@ fn compose_shot(loaded: Vec3, t: f32, center: Vec3, half: Vec2, height: f32) -> 
     ShotFrame { oven_transform, oven_hidden: vanish >= 1., disk_transform, camera_transform }
 }
 
+fn watch_wait_limit(world: &World, id: OrganismId) -> f32 {
+    let awaiting_publication = world
+        .get_resource::<LiveBrainPresentationFrameResource>()
+        .is_some_and(|frame| !frame.current.organisms().any(|row| row.organism_id == id))
+        && world
+            .get_resource::<ProductionGpuBrainAuthorityResource>()
+            .is_none_or(|a| a.telemetry.unavailable_reason.is_none());
+    if awaiting_publication {
+        30.
+    } else {
+        3.
+    }
+}
+
 impl View {
     pub(super) fn dismiss(self, world: &mut World) {
         for (entity, original) in self.shot.original_layers {
@@ -98,9 +112,10 @@ impl View {
         }
         let Some(subject) = self.shot.subject else {
             // An island can have more residents than visible rig slots.
-            // Release the screen even if no visual rig is admitted.
+            // Give an unpublished newborn time for its hatch + publication
+            // ticks, then release the screen if no visual rig is admitted.
             self.shot.wait += world.resource::<Time<Real>>().delta_secs().min(0.25);
-            return self.shot.wait < 3.;
+            return self.shot.wait < watch_wait_limit(world, id);
         };
         let Some(birth) = world.get::<birth::Birth>(subject) else { return false };
         let (t, center, half, height) = birth.framing();
@@ -177,5 +192,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn watch_wait_limit_waits_for_publication_before_slot_fallback() {
+        use alife_core::FoundationWeightAsset;
+        use alife_world::{create_canonical_new_game, CanonicalNewGameConfig};
+
+        let config = CanonicalNewGameConfig::phase3(20261227, 4).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let world_sim = create_canonical_new_game(&config, &foundation).unwrap().world;
+        let present = world_sim.organism_registry().iter().next().unwrap().organism_id();
+        let upcoming = world_sim.next_organism_id();
+
+        let mut ecs = World::new();
+        assert_eq!(watch_wait_limit(&ecs, upcoming), 3.);
+        ecs.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&world_sim).unwrap());
+        assert_eq!(watch_wait_limit(&ecs, upcoming), 30.);
+        assert_eq!(watch_wait_limit(&ecs, present), 3.);
+        let mut telemetry = crate::GpuBrainAuthorityTelemetry::pending("N2048");
+        telemetry.unavailable_reason = Some("failed".into());
+        ecs.insert_resource(ProductionGpuBrainAuthorityResource { telemetry });
+        assert_eq!(watch_wait_limit(&ecs, upcoming), 3.);
     }
 }
