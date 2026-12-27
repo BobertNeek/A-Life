@@ -148,7 +148,7 @@ fn seal(
         contact: PhysicalContactKind::None,
         target_entity: None,
         displacement: Vec3f::ZERO,
-        collision_normal: Vec3f::ZERO,
+        collision_normal: None,
         energy_cost: NormalizedScalar::ZERO,
     };
     let work = step.v11_work.cognitive;
