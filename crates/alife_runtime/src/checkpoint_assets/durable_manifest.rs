@@ -87,7 +87,26 @@ fn check_manifest_destination(path: &Path) -> Result<(), GameAppShellError> {
     Ok(())
 }
 
-fn lock_cas(path: &Path) -> Result<(fs::File, MutexGuard<'static, ()>), GameAppShellError> {
+type PublicationGuard = (fs::File, MutexGuard<'static, ()>);
+
+enum PublicationLock {
+    Held(PublicationGuard),
+    Contended(std::io::Error),
+}
+
+fn lock_cas(path: &Path) -> Result<PublicationGuard, GameAppShellError> {
+    match acquire_publication_lock(path)? {
+        PublicationLock::Held(guard) => Ok(guard),
+        PublicationLock::Contended(error) => Err(error.into()),
+    }
+}
+
+fn windows_lock_contention(error: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION.
+    cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+fn acquire_publication_lock(path: &Path) -> Result<PublicationLock, GameAppShellError> {
     check_manifest_destination(path)?;
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
@@ -97,14 +116,15 @@ fn lock_cas(path: &Path) -> Result<(fs::File, MutexGuard<'static, ()>), GameAppS
     // Atomic replace changes the manifest's file identity. Lock a stable,
     // empty sibling across processes until validation or rollback completes.
     // Never unlink the lock file: other handles may already be waiting on it.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_file_name(PUBLISH_LOCK))?;
+    let opened =
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_file_name(PUBLISH_LOCK));
+    let file = match opened {
+        // Only opening this stable sibling can report precommit contention.
+        Err(error) if windows_lock_contention(&error) => return Ok(PublicationLock::Contended(error)),
+        result => result?,
+    };
     file.lock()?;
-    Ok((file, local))
+    Ok(PublicationLock::Held((file, local)))
 }
 
 fn timed<T>(measure: bool, field: &mut u64, f: impl FnOnce() -> T) -> T {
@@ -571,6 +591,16 @@ impl GpuSaveManifestDigest {
     pub fn as_str(&self) -> &str {
         &self.save_content.0
     }
+
+    fn verify_current(&self, actual: &Self) -> Result<(), GameAppShellError> {
+        if self != actual {
+            return Err(GameAppShellError::GpuCheckpointManifestConflict {
+                expected: self.as_str().to_string(),
+                actual: actual.as_str().to_string(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -947,7 +977,7 @@ impl GpuDurableSaveManifest {
             GpuCheckpointAuthoritySource::GenerationV1(p) => return self.read_authority_journal(p, &base.exact),
             GpuCheckpointAuthoritySource::LegacyDirectV1 => {
                 let path = self.sleep_journal_path()?;
-                if !path.exists() {
+                if !path.try_exists()? {
                     return Ok(GpuSleepTransactionJournalV2::empty(base)?);
                 }
                 serde_json::from_slice(&fs::read(path)?)?
@@ -1327,37 +1357,60 @@ impl GpuDurableSaveManifest {
         self.commit_authority_pointer(replacement, &pointer)
     }
 
-    fn snapshot_destination(req: &Path) -> Result<(PathBuf, Option<PathBuf>), GameAppShellError> {
+    fn snapshot_path(req: &Path) -> Result<PathBuf, GameAppShellError> {
         let req = if req.is_absolute() { req.to_path_buf() } else { std::env::current_dir()?.join(req) };
         let parent = req.parent().ok_or_else(|| invalid("GPU checkpoint save manifest has no parent directory"))?;
         fs::create_dir_all(parent)?;
         let file_name = req.file_name().ok_or_else(|| invalid("GPU checkpoint save manifest requires a file name"))?;
         let path = fs::canonicalize(parent)?.join(file_name);
         check_manifest_destination(&path)?;
-        // Check existing aliases (including Windows short names) without
-        // redirecting a write through a symlink.
-        let existing = match fs::canonicalize(&path) {
-            Ok(resolved) => {
-                check_manifest_destination(&resolved)?;
-                Some(resolved)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        Ok((path, existing))
+        Ok(path)
     }
 
-    /// Complete a manual request after the live exact save has been published.
-    /// Replacing the live pointer a second time would detach the next CAS from
-    /// its base and discard any journal just attached to this generation.
+    fn existing_snapshot(path: &Path) -> Result<Option<PathBuf>, GameAppShellError> {
+        // Check existing aliases (including Windows short names) without
+        // redirecting a write through a symlink.
+        match fs::canonicalize(path) {
+            Ok(resolved) => {
+                check_manifest_destination(&resolved)?;
+                Ok(Some(resolved))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Synchronous callers require the timestamp refresh as well as the save.
     pub fn complete_manual_save(
         &self,
         destination: &Path,
         published: &GpuLoadedSaveManifest,
     ) -> Result<(), GameAppShellError> {
-        let (path, existing) = Self::snapshot_destination(destination)?;
-        let same = path == self.save_path || existing.as_ref() == Some(&self.save_path);
-        if !same {
+        if let Some(error) = self.complete_manual_save_for_checkpoint(destination, published)? {
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Finish a worker request after its live exact publication and journal
+    /// have committed and reopened. Some reports a recency warning for that
+    /// verified live destination only. An independent copy must still commit.
+    pub fn complete_manual_save_for_checkpoint(
+        &self,
+        destination: &Path,
+        published: &GpuLoadedSaveManifest,
+    ) -> Result<Option<std::io::Error>, GameAppShellError> {
+        if destination == self.save_path {
+            return self.refresh_committed_recency(published);
+        }
+        let path = Self::snapshot_path(destination)?;
+        if path == self.save_path {
+            return self.refresh_committed_recency(published);
+        }
+        let existing = Self::existing_snapshot(&path)?;
+        if existing.as_ref() == Some(&self.save_path) {
+            self.refresh_committed_recency(published)
+        } else {
             // A loaded older pointer may use a custom artifact name.
             if let Some(pointer) = published.authority.generation() {
                 for name in [&pointer.save.file_name, &pointer.journal.file_name] {
@@ -1368,22 +1421,62 @@ impl GpuDurableSaveManifest {
                 }
             }
             Self::publish_snapshot(path, &self.asset_root, &published.save)?;
-            return Ok(());
+            Ok(None)
         }
-        // A successful close must still point at the verified generation.
-        let _guard = lock_cas(&self.save_path)?;
-        let current = self.load()?;
-        if current.digest != published.digest {
-            return Err(GameAppShellError::GpuCheckpointManifestConflict {
-                expected: published.digest.as_str().to_string(),
-                actual: current.digest.as_str().to_string(),
-            });
+    }
+
+    fn refresh_committed_recency(
+        &self,
+        published: &GpuLoadedSaveManifest,
+    ) -> Result<Option<std::io::Error>, GameAppShellError> {
+        // A second lock cannot undo the original commit. Still check for
+        // another writer or damage even if we cannot update the timestamp.
+        let lock = match lock_cas(&self.save_path) {
+            Ok(guard) => Ok(guard),
+            Err(GameAppShellError::Io(error)) => Err(error),
+            Err(error) => return Err(error),
+        };
+        let unavailable = |error: &std::io::Error| {
+            use std::io::ErrorKind::{Interrupted, PermissionDenied, TimedOut, WouldBlock};
+            matches!(error.kind(), Interrupted | PermissionDenied | TimedOut | WouldBlock)
+                || windows_lock_contention(error)
+        };
+        match self.load() {
+            Ok(current) => published.digest.verify_current(&current.digest)?,
+            Err(GameAppShellError::Io(error)) if unavailable(&error) => {
+                // An inaccessible artifact may belong to a newer generation.
+                // Reject a visible mismatch even if cold validation stalled.
+                match self.load_current_manifest_identity() {
+                    Ok((head, _)) => published.digest.verify_current(&head)?,
+                    Err(GameAppShellError::Io(e)) if unavailable(&e) => {}
+                    Err(e) => return Err(e),
+                }
+                return Ok(Some(error));
+            }
+            Err(error) => return Err(error),
         }
-        // Saving a paused world can reuse its exact generation. Make that
-        // successful manual save visible to Continue without republishing
-        // the pointer or disturbing the associated journal.
-        OpenOptions::new().write(true).open(&self.save_path)?.set_modified(std::time::SystemTime::now())?;
-        Ok(())
+        let _guard = match lock {
+            Ok(guard) => guard,
+            Err(error) => return Ok(Some(error)),
+        };
+        // A known live path can bypass alias resolution before the read.
+        // Keep the reserved-name check on the resolved target before writing.
+        match Self::existing_snapshot(&self.save_path) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(invalid("GPU checkpoint disappeared before its timestamp refresh")),
+            Err(GameAppShellError::Io(error)) if unavailable(&error) => return Ok(Some(error)),
+            Err(error) => return Err(error),
+        }
+        // A paused save may reuse its generation. Refresh Continue under the
+        // same lock as the check, preserving the pointer and its journal.
+        let file = match OpenOptions::new().write(true).open(&self.save_path) {
+            Ok(file) => file,
+            Err(error) if unavailable(&error) || error.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {
+                return Ok(Some(error));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(file.set_modified(std::time::SystemTime::now()).err())
     }
 
     pub fn publish_snapshot(
@@ -1402,12 +1495,13 @@ impl GpuDurableSaveManifest {
         replacement: &PortableSaveFile,
     ) -> Result<(Self, GpuLoadedSaveManifest), GameAppShellError> {
         let asset_root = fs::canonicalize(asset_root)?;
-        let (save_path, _) = Self::snapshot_destination(save_path.as_ref())?;
+        let save_path = Self::snapshot_path(save_path.as_ref())?;
+        let _ = Self::existing_snapshot(&save_path)?;
         replacement.validate_with_asset_root(&asset_root)?;
         let encoded = EncodedArtifact::new(replacement)?;
         let durable = Self { _output_budget: alife_storage::budget_for(&save_path)?, save_path, asset_root };
         let _guard = lock_cas(&durable.save_path)?;
-        let prior = if durable.save_path.exists() {
+        let prior = if durable.save_path.try_exists()? {
             durable.load()?.authority
         } else {
             GpuCheckpointAuthoritySource::LegacyDirectV1
@@ -1432,9 +1526,49 @@ impl GpuDurableSaveManifest {
         expected: &GpuSaveManifestDigest,
         replacement: &PortableSaveFile,
     ) -> Result<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest), GameAppShellError> {
-        replacement.validate_with_asset_root(&self.asset_root)?;
-        let encoded = EncodedArtifact::new(replacement)?;
+        let encoded = self.encode_replacement(replacement)?;
         let _guard = lock_cas(&self.save_path)?;
+        self.compare_and_swap_under_lock(expected, replacement, encoded)
+    }
+
+    /// The checkpoint worker may defer a capture only when opening the stable
+    /// Windows lock failed with sharing contention and its entire base is still
+    /// valid. None grants no permit. A retry must acquire the lock and CAS again.
+    pub fn compare_and_swap_loaded_for_checkpoint(
+        &self,
+        expected: &GpuSaveManifestDigest,
+        replacement: &PortableSaveFile,
+    ) -> Result<Option<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest)>, GameAppShellError> {
+        let encoded = self.encode_replacement(replacement)?;
+        let _guard = match acquire_publication_lock(&self.save_path)? {
+            PublicationLock::Held(guard) => guard,
+            PublicationLock::Contended(_) => {
+                let prior = self.load()?;
+                expected.verify_current(&prior.digest)?;
+                // Also verify a legacy direct save's unbound journal. A v1
+                // authority already checked the journal during load.
+                self.published_journal_len(&prior)?;
+                // No lock was acquired. A writer may have replaced the head
+                // during cold verification, even with the same save content.
+                let (head, _) = self.load_current_manifest_identity()?;
+                expected.verify_current(&head)?;
+                return Ok(None);
+            }
+        };
+        self.compare_and_swap_under_lock(expected, replacement, encoded).map(Some)
+    }
+
+    fn encode_replacement(&self, replacement: &PortableSaveFile) -> Result<EncodedArtifact, GameAppShellError> {
+        replacement.validate_with_asset_root(&self.asset_root)?;
+        EncodedArtifact::new(replacement)
+    }
+
+    fn compare_and_swap_under_lock(
+        &self,
+        expected: &GpuSaveManifestDigest,
+        replacement: &PortableSaveFile,
+        encoded: EncodedArtifact,
+    ) -> Result<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest), GameAppShellError> {
         let current = self.load()?;
         if current.digest.save_content == encoded.digest {
             return Ok((
@@ -1442,12 +1576,7 @@ impl GpuDurableSaveManifest {
                 current,
             ));
         }
-        if &current.digest != expected {
-            return Err(GameAppShellError::GpuCheckpointManifestConflict {
-                expected: expected.as_str().to_string(),
-                actual: current.digest.as_str().to_string(),
-            });
-        }
+        expected.verify_current(&current.digest)?;
         let published = self.publish_replacement_under_lock(replacement, encoded, current.authority)?;
         Ok((GpuSaveManifestCasOutcome::Replaced { replacement_digest: published.digest.clone() }, published))
     }
@@ -1603,6 +1732,8 @@ fn sync_parent_directory(_parent: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod checkpoint_publication;
+
     use super::*;
     use alife_core::{BrainScaleTier, ConsolidationState, SleepPhase, Vec3f, SLEEP_CONSOLIDATION_SCHEMA_VERSION};
     use alife_world::{

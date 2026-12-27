@@ -2238,9 +2238,21 @@ fn run_exact_population_checkpoint_finalize_worker(
                         };
                         match durability
                             .durable_manifest
-                            .complete_manual_save(&request.destination, &durability.published)
+                            .complete_manual_save_for_checkpoint(&request.destination, &durability.published)
                         {
-                            Ok(()) => (Ok(()), Some(completion)),
+                            Ok(recency_warning) => {
+                                if let Some(error) = recency_warning {
+                                    use std::io::Write;
+                                    // The verified checkpoint is durable even if Continue
+                                    // cannot refresh its order or stderr is unavailable.
+                                    let _ = writeln!(
+                                        std::io::stderr().lock(),
+                                        "Saved checkpoint at tick {}. Could not refresh Continue ordering ({error}).",
+                                        completion.checkpoint_tick.raw()
+                                    );
+                                }
+                                (Ok(()), Some(completion))
+                            }
                             Err(error)
                                 if durability.manual_copy_failure_is_recoverable(&request.destination, &error) =>
                             {
@@ -2267,6 +2279,9 @@ fn run_exact_population_checkpoint_finalize_worker(
         manual_completion,
     }));
 }
+
+#[cfg(test)]
+mod manual_checkpoint_tests;
 
 #[derive(Debug, Clone, Copy)]
 struct GpuLiveRuntimeConstructionOptions {
