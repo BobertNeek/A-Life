@@ -192,6 +192,8 @@ pub fn verify_snapshot(source: &Path) -> Result<Value> {
 
 #[cfg(test)]
 mod restart;
+#[cfg(test)]
+mod voluntary_speech;
 
 fn restore_runtime(save: &PortableSaveFile, assets: &Path, work: &Path) -> Result<GpuLiveBrainRuntime> {
     copy_assets(save, assets, work)?;

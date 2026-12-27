@@ -132,14 +132,43 @@ fn player_phrase_reaches_only_its_listener_and_needs_an_independent_matching_con
     let spoken = world.emit_player_tokens(receipt.addressee, FRUIT, receipt.literal_tokens).unwrap();
     let other = world.sensory_report(PIP, world.tick()).unwrap().core_snapshot;
     assert!(other.language_context.heard_tokens.iter().all(Option::is_none));
+    // Exercise the indexed terrain draft used in ordinary GPU preparation,
+    // without consuming delivery before the independent object-slot seal.
+    let index = world.build_perception_batch_index().unwrap();
+    let terrain_slots = |id| {
+        world
+            .perception_frame_draft_readonly(
+                id,
+                world.tick(),
+                SensorProfile::GroundedTerrainVisionV1,
+                HomeostaticSnapshot::baseline(world.tick()),
+                &index,
+                None,
+            )
+            .unwrap()
+            .draft
+            .sensory()
+            .language_context
+            .heard_tokens
+    };
+    assert!(terrain_slots(PIP).iter().all(Option::is_none));
+    let terrain_heard = terrain_slots(LUNA);
     let patch = meal(&mut world, false);
     let heard = &patch.pre_action().perception().sensory().language_context.heard_tokens;
+    let slot = |t: &alife_core::HeardToken| (t.utterance_id, t.sequence_position, t.token_id);
+    assert!(terrain_heard.iter().flatten().map(slot).eq(heard.iter().flatten().map(slot)));
     let word = heard[1].unwrap();
     assert_eq!(word.token_id, u32::from(alias.raw()));
     assert_eq!(word.utterance_id, spoken.utterance_id);
     assert_eq!(word.source_kind, UtteranceSourceKind::Player);
     assert_eq!(word.addressee, Some(LUNA));
     assert!(word.teacher_channel.is_none() && word.speaker_id.is_none());
+    // Hearing counts each occupied slot in the sealed pre-action frame.
+    // A two-word player cue is two exposures and no creature utterance.
+    let mut stats = alife_core::PassiveLifeStatistics::new(LUNA, Tick::ZERO).unwrap();
+    stats.observe_sealed_patch(&patch).unwrap();
+    assert_eq!(stats.heard_token_exposures(), 2);
+    assert_eq!(stats.narration_utterances(), 0);
     let target = patch.outcome().physical.target_entity.unwrap();
     // Era 1 teacher/peer evidence must still reject host-authored speech.
     assert!(UtteranceGroundingReceiptV2::try_from_sealed(&patch, spoken.utterance_id, 1, target).is_err());
