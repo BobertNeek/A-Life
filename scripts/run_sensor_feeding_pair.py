@@ -5,6 +5,8 @@ already frozen study and runs only its evaluator, in a separate new directory.
 Resume extends only a verified detached screen after a documented guard stop.
 Transfer-plan and transfer-train select the fixed cue-free temperature study.
 The latter stops after freezing all four arms for a detached screen.
+Transfer-check verifies a guarded training interruption. Transfer-resume
+continues the same fixed journal without overwriting an earlier attempt.
 """
 
 import argparse
@@ -15,6 +17,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -24,8 +27,9 @@ import time
 from care_host import read_json, sha256
 from n2048_scoring import DEV_SEEDS, EAT_INTERACTION_PROTOCOL, SCREEN_TICKS, grade_island
 from run_mixed_care_serial import validate_feeding_food, validate_receipt
-from sensor_feeding_replay import inspect_cycle, require
-from sensor_screen_recovery import ScreenRecovery, check_archive, plain_path, read_journal
+from sensor_feeding_replay import decode, decompress, inspect_cycle, replay_revision, require
+from sensor_screen_recovery import (ScreenRecovery, check_archive, interrupted_files, journal_json,
+                                    plain_path, read_journal)
 import sensor_transfer as transfer
 
 
@@ -392,6 +396,309 @@ class Trial:
         require({p.name for p in (self.root / "logs").iterdir()} == expected, "unexpected or missing command logs")
 
 
+def stopped_process(pid, streams):
+    """Windows kill(pid, 0) can terminate a process. Only wait on a read-only handle."""
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if handle:
+        try:
+            if kernel.WaitForSingleObject(ctypes.c_void_p(handle), 0) != 0:
+                return False
+        finally:
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+    elif ctypes.get_last_error() != 87:  # invalid PID, not access denied
+        return False
+    # The guard waits for Python. Also exclude surviving native writers
+    # holding either inherited log handle by denying write sharing.
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    for path in streams:
+        stream = kernel.CreateFileW(str(path), 0, 1, None, 3, 0, None)  # FILE_SHARE_READ, OPEN_EXISTING
+        if stream == ctypes.c_void_p(-1).value:
+            return False
+        kernel.CloseHandle(ctypes.c_void_p(stream))
+    return True
+
+
+def training_guard(raw, lab, root, source, binaries, previous):
+    receipt = journal_json(raw)
+    begin, end, pid = receipt["begin_ns"], receipt["end_ns"], receipt["pid"]
+    require(all(type(receipt[k]) is int for k in ("pending_ns", "begin_ns", "end_ns", "pid", "exit_code"))
+            and receipt["exit_code"] == 75 and 0 < pid < 2**32
+            and 0 < receipt["pending_ns"] <= begin < end <= time.time_ns()
+            and type(receipt["elapsed_seconds"]) in (int, float) and receipt["elapsed_seconds"] >= 0
+            and abs(receipt["elapsed_seconds"] - (end - begin) / 1e9) < 1,
+            "need a completed exit-75 training guard receipt")
+    cmd, cwd = receipt["cmd"], Path(receipt["directory"])
+    require(isinstance(cmd, list) and len(cmd) >= 10 and all(isinstance(s, str) for s in cmd)
+            and "-B" in cmd[:3] and Path(cmd[0]).stem.lower() in ("python", "python3", "py"),
+            "unexpected training guard launcher")
+    i = cmd.index("-B") + 1
+    require(cmd[1:i] in (["-B"], ["-3.14", "-B"]) and cwd.is_absolute()
+            and cwd / cmd[i] == cwd / "scripts" / "run_sensor_feeding_pair.py"
+            and cmd[i + 1] == ("transfer-resume" if previous else "transfer-train"),
+            "wrong guarded runner or mode")
+    flags = {"--output": str(root), "--source": str(source), "--bin-dir": str(binaries)}
+    if previous:
+        flags.update({"--lab-root": str(lab), "--interruption": previous})
+    args = cmd[i + 2:]
+    require(len(args) == 2 * len(flags) and dict(zip(args[::2], args[1::2])) == flags,
+            "guard covers different training inputs")
+    return begin, end, pid
+
+
+def interrupted_collection(folder, profile, row, prior, peer, samples):
+    """A new native process must reproduce every previously published sample byte."""
+    require(not any((folder / p).exists() for p in (
+        "failure.json", "stall.json", "runtime-performance-failed.json", "next-lineage",
+        "critic-residual-update.json", "trained.alife-foundation", "actor-checkpoint.json",
+        "value-checkpoint.json", "provisional-cycle.json", "cycle.json", "adaptation.json", "warmup.json")),
+        "failed, completed or already updated training cannot be retried")
+    require(sha256(folder / "initial.alife-foundation") == sha256(prior / "trained.alife-foundation"),
+            "interrupted collection has a different predecessor")
+    phase = (folder / "phase.txt").read_text(encoding="utf-8")
+    collecting = re.fullmatch(r"collecting world_tick=\d+ waking_records=(\d+)", phase)
+    require(phase in ("source-written", "runtime-admitted", "first-capture", "replay-writer-ready", "collection-complete")
+            or collecting, "not in collection")
+    inputs = [folder / "initial.alife-foundation"]
+    if (folder / "scenario.json").exists() or phase != "source-written":
+        inputs.append(folder / "scenario.json")
+        scene = read_journal(folder / "scenario.json")
+        require(scene.pop("sensor_profile") == profile and scene["world_seed"] == row["seed"]
+                and scene["founder_seed_base"] == transfer.FIRST and scene["lesson"] == row["lesson"]
+                and not scene["teacher_cue_tokens"] and scene["food_need_initialization"]["condition"] == "newborn_v1"
+                and (peer is None or scene == peer), "interrupted collection has a different scene")
+    replay = folder / "replay"
+    records = sorted(replay.iterdir()) if replay.exists() else []
+    if records and records[-1].name == f"replay-{len(records) - 1:012d}.pending":
+        records.pop()  # Native publishes a completed record by rename. Keep the pending bytes as evidence.
+    require(len(records) <= row["decisions"] + 1 and (not collecting or int(collecting[1]) <= len(records))
+            and (phase != "collection-complete" or len(records) == row["decisions"] + 1),
+            "interrupted replay does not match collection progress")
+    manifest = None
+    if (folder / "replay-manifest.json").exists():
+        inputs.append(folder / "replay-manifest.json")
+        manifest = read_journal(folder / "replay-manifest.json")
+        require(phase == "collection-complete" and len(manifest) == len(records) == row["decisions"] + 1,
+                "inconsistent interrupted replay manifest")
+    for i, path in enumerate(records):
+        require(path.name == f"replay-{i:012d}.bin.zst", "out-of-order interrupted replay")
+        raw = decompress(path.read_bytes())
+        require(replay_revision(raw, row["policy"]) == transfer.REVISION, "wrong partial replay revision")
+        patch, temp, *_ = decode(raw)
+        base, header = patch["pre_action"]["perception"]["base"], patch["header"]
+        require(header["phase"] == "Sealed" and header["world_tick"] == base["tick"]
+                and header["sensor_profile"]["profile"] == base["sensor_profile"] == profile
+                and temp == row["temperature"], "wrong partial replay phase, profile or dose")
+        if manifest is not None:
+            ref = manifest[i]
+            require(ref["record_index"] == i and ref["tick"] == header["world_tick"]
+                    and ref["encoded_bytes"] == path.stat().st_size and isinstance(ref["digest"], list)
+                    and len(ref["digest"]) == 32 and all(type(v) is int and 0 <= v <= 255 for v in ref["digest"]),
+                    "partial manifest differs from sealed sample")
+    for path in inputs + records:
+        key, pin = path.relative_to(folder), sha256(path)
+        require(samples.setdefault(key, pin) == pin, f"interrupted attempts differ at {key}")
+
+
+class VerifiedStop(Exception):
+    """Read-only prefix audit finished before dispatch."""
+
+
+class RestartTransfer(Trial):
+    """Replay the fixed plan until the first unsealed command. Never move its files."""
+
+    def __init__(self, root, request=None):
+        self.request = request  # None during a normal frozen audit
+        self.stops = root / "training-stops"
+        self.previous, self.last_end = None, 0
+        self.outputs, self.old_logs, self.targets, self.failed = set(), set(), {}, set()
+        self.locations = None
+        super().__init__(root, None)
+
+    @staticmethod
+    def tree(path):
+        return {path, *path.rglob("*")} if path.is_dir() else {path}
+
+    def _prefix(self):
+        paths = {self.root / name for name in self.files}
+        paths.update(self.root / "bin" / f"{name}.exe" for name in self.pins)
+        paths.update(self.root / "logs" / f"{label}.{suffix}" for label in self.commands for suffix in ("out", "err"))
+        for folder in self.outputs:
+            paths.update(self.tree(folder))
+        return paths | self.failed
+
+    def _stop(self, label, command, pending, parent=None):
+        marker = self.stops / f"{label}.json"
+        saved = read_journal(marker) if marker.exists() else None
+        if saved is None:
+            require(self.request is not None, f"missing successful command or guard evidence at {label}")
+            a = self.request
+            lab, source, binaries, receipt = a.lab_root, a.source, a.bin_dir, a.interruption
+            raw = receipt.read_bytes().decode("utf-8")
+        else:
+            lab, source, binaries, receipt = (Path(saved[k]) for k in ("lab", "source", "binaries", "receipt_path"))
+            raw = saved["receipt"]
+        require(lab.is_absolute() and source.is_absolute() and binaries.is_absolute()
+                and self.root.is_relative_to(lab) and receipt.is_relative_to(lab)
+                and not receipt.is_relative_to(self.root), "guard or study outside the declared lab")
+        locations = lab, source, binaries
+        require(self.locations in (None, locations), "changed recovery locations")
+        self.locations = locations
+        begin, end, pid = training_guard(raw, lab, self.root, source, binaries, self.previous)
+        require(begin > self.last_end, "stale or overlapping training guard")
+        if self.previous is None:
+            require(begin <= (self.root / "plan.json").stat().st_mtime_ns <= end,
+                    "guard did not cover publication of this training protocol")
+        prefix = self._prefix()
+        if saved is None:
+            claimed = prefix | pending
+            parents = {p for path in claimed for p in path.parents if p != self.root and p.is_relative_to(self.root)}
+            if parent and parent != self.root and parent.exists():
+                parents.add(parent)
+            require(set(self.root.rglob("*")) == claimed | parents, "unexpected, missing or out-of-order training output")
+            streams = [p for p in pending if p.parent == self.root / "logs" and p.suffix in (".out", ".err")]
+            require(stopped_process(pid, streams), "guarded process or native writer still live or inaccessible")
+        require(all(begin <= p.stat().st_mtime_ns <= end for p in pending if p.is_file())
+                and begin <= max(p.stat().st_mtime_ns for p in prefix | pending if p.is_file()) <= end,
+                "training writes outside the guard window")
+
+        def inventory(paths):
+            return {p.relative_to(self.root).as_posix(): None if p.is_dir() else sha256(p) for p in paths}
+
+        event = dict(schema=1, attempt=label, command=command, source=str(source), binaries=str(binaries),
+                     lab=str(lab), receipt_path=str(receipt), receipt=raw, artifacts=inventory(pending),
+                     prefix_sha256=digest(json.dumps(inventory(prefix), sort_keys=True).encode()))
+        if saved is None:
+            require(training_revision(source, clean=True) == self.revision
+                    and all(sha256(plain_path(binaries / f"{name}.exe", directory=False)) == pin
+                            for name, pin in self.pins.items()),
+                    "changed training source or original executables")
+            if self.request.mode == "transfer-check":
+                raise VerifiedStop(f"Verified {len(self.commands)} commands through the stop at {label}. No writes.")
+            self.live, self.source = True, source
+        # Exclusive creation claims this attempt. A second writer cannot launch it.
+        super().record(marker, event)
+        self.previous, self.last_end = str(receipt), end
+        self.failed.update(pending)
+        self.old_logs.update(p.name for p in pending if p.parent == self.root / "logs")
+
+    def record(self, path, data):
+        # A guard may stop Python after a verified native command and before
+        # publication. Only regenerate missing derived files, never replace one.
+        if not self.live and (path.name.endswith("-evidence.json") or path.name in (
+                "founders.json", "training-seed-exclusions.json", "frozen.json")):
+            key = path.relative_to(self.root).as_posix()
+            if path.name.endswith("-evidence.json"):
+                dose = data["replay"]["trained"]["probe"]
+                budget = transfer.protocol(PROFILES, DEV_SEEDS, SCREEN_TICKS)["ppo"]["epoch_budget"]
+                require(0 < dose["completed_epochs"] <= budget and dose["actor_updates"] == dose["critic_updates"] > 0,
+                        "unexpected optimizer budget in training prefix")
+            if key.startswith("explore/") and (path.name == "founders.json" or path.name.endswith("-evidence.json")):
+                control = read_journal(self.root / "control" / path.relative_to(self.root / "explore"))
+                if path.name == "founders.json":
+                    require(control == data, "different founders across training arms")
+                else:
+                    fields = ["scene"]
+                    if path.name == "00-evidence.json":
+                        fields += ["initial_sha256", "actor_sha256", "critic_sha256", "actor_step", "critic_step"]
+                    require(all(control[k] == data[k] for k in fields), "mismatched control prefix")
+            label = "publish-" + key.replace("/", "-")
+            if not path.exists() or (self.stops / f"{label}.json").exists():
+                self._stop(label, [key, digest(json.dumps(data, sort_keys=True).encode())], set(), path.parent)
+        super().record(path, data)
+
+    def call(self, label, program, *arguments, **kwargs):
+        args = list(arguments)
+        samples = {}
+        mode = args[0]
+        target_at = {"--cycle": 1, "--resume-cycle": 2, "--initialize-founder": 2,
+                     "--import-current": -1, "--export-current-actor": -1}.get(mode)
+        original = args[target_at] if target_at is not None else None
+        training = mode in ("--cycle", "--resume-cycle")
+        attempt = 1
+        while True:
+            suffix = "" if attempt == 1 else f"-attempt-{attempt:02d}"
+            job = label + suffix
+            if training:
+                args[target_at] = original.with_name(original.name + suffix)
+                self.targets[original] = args[target_at]
+            target = args[target_at] if original else None
+            log = self.root / "logs" / f"{job}.json"
+            files = {p for p in (log, log.with_suffix(".out"), log.with_suffix(".err")) if p.exists()}
+            if self.live:
+                require(not files and (target is None or not target.exists()), "attempt output already exists")
+                if mode == "--initialize-founder":
+                    target.parent.mkdir(exist_ok=True)
+                break
+            historical = (self.stops / f"{job}.json").exists()
+            if not historical and log in files:
+                entry = read_journal(log)
+                require(set(entry) == {"command", "sha256", "env", "exit", "seconds", "stdout", "stderr"},
+                        "invalid training command log")
+                if entry["exit"] == 0:
+                    break  # Trial checks exact argv, inputs, hashes and exit. Never retry bad success.
+                require(entry["exit"] == 1 and target and target.is_dir() and training,
+                        "ordinary native failure is not a guard interruption")
+            exe = self.root / "bin" / f"{program}.exe"
+            command = [str(exe), *map(str, args)]
+            require(not any(p.suffix != ".json" and p.stat().st_size for p in files),
+                    "native output or diagnostics require investigation")
+            interrupted_files(files, log, command, self.pins[program], ENV)
+            if target and target.exists() and (training or not historical):
+                require(training and log.with_suffix(".out") in files and log.with_suffix(".err") in files,
+                        "unverified native output cannot be replaced")
+                arm, lane, number, _ = label.split("-")
+                row = transfer.protocol(PROFILES, DEV_SEEDS, SCREEN_TICKS)["arms"][arm]["schedule"][int(number)]
+                prior = args[1] if mode == "--resume-cycle" else target.parent / "construction-only"
+                peer = None
+                if lane == "v3" or arm == "explore":
+                    peer = read_journal(self.root / "control" / "v1" / f"{number}-evidence.json")["scene"]
+                interrupted_collection(target, PROFILES[lane][0], row, prior, peer, samples)
+                files.update(self.tree(target))
+            self._stop(job, command, files, target.parent if target else None)
+            attempt += 1
+        out = super().call(job, program, *args, **kwargs)
+        if training:
+            require(not any((target / p).exists() for p in ("failure.json", "stall.json", "runtime-performance-failed.json",
+                                                           "adaptation.json", "warmup.json", "provisional-cycle.json")),
+                    "failed or ambiguous native training output")
+        if target:
+            for relative, pin in samples.items():
+                require(sha256(target / relative) == pin, f"recreated cycle changed {relative}. Stop before advancing")
+            self.outputs.add(target)
+        return out
+
+    def check_logs(self, interrupted=()):
+        super().check_logs(self.old_logs | set(interrupted))
+        require({p for p in self.stops.iterdir()} == {self.root / f for f in self.files
+                                                     if (self.root / f).parent == self.stops},
+                "unexpected training interruption history")
+
+
+def restart_transfer(args):
+    for name in ("lab_root", "output", "source", "bin_dir", "interruption"):
+        setattr(args, name, plain_path(getattr(args, name), directory=name != "interruption"))
+    root = args.output
+    require_lab_output(root)
+    separate(root, args.source, args.bin_dir.parent)
+    require(root != args.lab_root and root.is_relative_to(args.lab_root) and args.interruption.is_relative_to(args.lab_root)
+            and not any((root / f).exists() for f in ("frozen.json", "results.json", "island")),
+            "need an interrupted training-only study inside the lab")
+    check_archive(root)
+    try:
+        transfer_evidence(RestartTransfer(root, args))
+    except VerifiedStop as stop:
+        print(stop)
+
+
 def freeze(trial, lane, directory, row, plan):
     tag = f"{lane}-{row['policy']:02d}"
     folder = trial.root / lane / f"policy-{row['policy']:02d}"
@@ -411,7 +718,7 @@ def freeze(trial, lane, directory, row, plan):
     return audit_checkpoint(directory, lane, plan, row, checkpoint, read_json(frontier), read_json(inspected), exported)
 
 
-def training_evidence(trial, plan, *, probes=None):
+def training_evidence(trial, plan, *, probes=None, targets=None):
     """Execute or replay the planned journal through every frozen handoff."""
     trial.record(trial.root / "plan.json", plan)
     proofs, previous, founders, snapshots = {}, {}, {}, {}
@@ -434,6 +741,8 @@ def training_evidence(trial, plan, *, probes=None):
             directory = trial.root / lane / f"{i:02d}-{row['seed']}-{row['lesson']}"
             cmd = arguments(row, lane, previous.get(lane), directory)
             stdout = trial.call(tag + "-train", "train_n2048_care", *cmd)
+            if targets is not None:
+                directory = targets.get(directory, directory)
             require(read_json(stdout) == read_json(directory / "cycle.json"), "trainer stdout differs from cycle")
             native = trial.call(tag + "-replay", "train_n2048_care", "--inspect-cycle", directory)
             summary = audit_cycle(directory, previous.get(lane), proofs[lane], row, profile, read_json(native),
@@ -457,7 +766,8 @@ def transfer_evidence(trial):
     trial.record(trial.root / "plan.json", plan)
     training, snapshots = [], {}
     for name, arm in plan["arms"].items():
-        rows, checkpoints = training_evidence(transfer.Arm(trial, name), arm)
+        targets = trial.targets if isinstance(trial, RestartTransfer) else None
+        rows, checkpoints = training_evidence(transfer.Arm(trial, name), arm, targets=targets)
         training.extend(rows)
         snapshots.update({f"{name}-{tag}": cp for tag, cp in checkpoints.items()})
     transfer.check_pair(trial.root, plan)
@@ -544,8 +854,10 @@ def from_frozen(archive, output, source=None, *, resume=False, interruption=None
         if source:
             require(resume or not os.path.lexists(output), "screen requires a new destination")
             separate(source, archive, output)
-    frozen = Trial(archive, None)
     saved = read_journal(archive / "plan.json")
+    recovery_history = (archive / "training-stops").exists()
+    require(not recovery_history or saved.get("kind") == transfer.KIND, "unexpected training recovery history")
+    frozen = RestartTransfer(archive) if recovery_history else Trial(archive, None)
     probes = {} if probe else None
     if saved.get("kind") == transfer.KIND:
         require(not probe, "transfer already records probes in each training evidence file")
@@ -573,7 +885,9 @@ def from_frozen(archive, output, source=None, *, resume=False, interruption=None
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("plan", "run", "screen", "resume", "audit", "transfer-plan", "transfer-train"))
+    parser.add_argument("mode", choices=("plan", "run", "screen", "resume", "audit", "transfer-plan", "transfer-train",
+                                         "transfer-check", "transfer-resume"))
+    parser.add_argument("--lab-root", type=Path, help="lab containing the stopped training and its guard receipt")
     parser.add_argument("--first-seed", type=int)
     parser.add_argument("--source", type=Path, help="matching Git checkout, required clean for screen or resume")
     parser.add_argument("--bin-dir", type=Path, help="four owned native .exe files, copied before running")
@@ -586,6 +900,13 @@ def main(argv=None):
         parser.error("--probe requires audit --frozen without --output")
     if args.mode not in ("plan", "transfer-plan") and sys.version_info < (3, 14):
         parser.error("use Python 3.14 or newer for the standard-library Zstandard reader")
+    if args.mode in ("transfer-check", "transfer-resume"):
+        if (args.first_seed is not None or args.frozen
+                or not (args.source and args.bin_dir and args.output and args.interruption and args.lab_root)):
+            parser.error("training recovery requires --source --bin-dir --output --lab-root --interruption, no overrides")
+        return restart_transfer(args)
+    if args.lab_root:
+        parser.error("--lab-root is only valid for transfer-check and transfer-resume")
     if args.mode in ("transfer-plan", "transfer-train"):
         if args.first_seed is not None or args.frozen or args.interruption:
             parser.error("transfer fixes all seeds and starts fresh")

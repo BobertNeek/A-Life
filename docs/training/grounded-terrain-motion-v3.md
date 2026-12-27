@@ -185,7 +185,26 @@ py -3.14 -B scripts/run_sensor_feeding_pair.py screen --frozen $next --output $s
 py -3.14 -B scripts/run_sensor_feeding_pair.py audit --frozen $next --output $screens
 ```
 
-Training requires a fresh destination. Preserve any partial training directory. Only detached screening supports recovery. After a foreground stop, keep the matching exit-75 guard receipt at its original path. Set `$stop` to that path and audit the prefix, then run the resume line under a fresh guard. Each retry appends a new attempt. Finish with the full audit above. A contradictory success, complete unverified report, unrelated file or changed summary blocks recovery.
+### Guarded training restart
+
+Start `transfer-train` in a new directory. If the foreground guard stops it, leave all artifacts in place. Use the same absolute output, native source and binary directory as the interrupted invocation. The host runner can come from a newer checkout. The lab root must contain the output and the guard receipt. Run the read-only check first. Submit only the `transfer-resume` command through the foreground guard with a **new** receipt.
+
+```powershell
+$stop = Join-Path $runs 'qualia-integration-20261226\sensor-feeding-104\practice-862781.run.json'
+py -3.14 -B scripts/run_sensor_feeding_pair.py transfer-check --source $training --bin-dir $bin --output $next --lab-root $runs --interruption $stop
+py -3.14 -B scripts/run_sensor_feeding_pair.py transfer-resume --source $training --bin-dir $bin --output $next --lab-root $runs --interruption $stop
+py -3.14 -B scripts/run_sensor_feeding_pair.py audit --frozen $next
+```
+
+For example, the guard stopped the `1de3084e` runner during study 862781 after seven completed cycles. Control V1 had finished policies 0–3 and V3 had finished 0–2. The V3 policy 3 directory `03-862784-feeding` reported `collection-complete` with 257 replay records. The trainer had empty output streams, no command receipt, no cycle receipt and no updated checkpoints. The first replacement command targets `03-862784-feeding-attempt-02` from the same V3 policy 2 predecessor, seed 862784, temperature 1 and 256 decisions. The seven completed cycles remain untouched.
+
+The native trainer can restore a sealed cycle boundary. It cannot continue the interrupted optimizer in memory. Recovery therefore recreates the unsealed cycle in a fresh directory. Before advancing, the initial foundation, scenario, every published compressed replay record including bootstrap, and any published manifest must match the interrupted attempt byte for byte. A partial native `.pending` write is retained separately. The check does not assert identical wall time, housekeeping or an unobserved optimizer result. A different sample stops the study with both attempts intact. Never choose between their outcomes.
+
+The runner rechecks the fixed plan, pinned executables, clean native revision, command journal, matched peers and the guard's exit 75, process and time window. An ordinary failure, unverified completed output, damaged prefix or unrelated suffix blocks restart. A stop during read-only inspection does not repeat successful training. Each restart records the guard and hashes under `training-stops/` before dispatch, without moving files. For another interrupted attempt, use the latest matching receipt. Complete the frozen audit before starting the detached screens above.
+
+### Guarded screen restart
+
+After a screen stop, keep the matching exit-75 guard receipt at its original path. Set `$stop` to that path and audit the prefix, then run the resume line under a fresh guard. Each retry appends a new attempt. Finish with the full audit above. A contradictory success, complete unverified report, unrelated file or changed summary blocks recovery.
 
 ```powershell
 py -3.14 -B scripts/run_sensor_feeding_pair.py audit --frozen $next --output $screens --interruption $stop
