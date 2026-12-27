@@ -238,6 +238,31 @@ lab evidence is under `world-epoch-1-20261226/uninterrupted-72k`,
 `world-epoch-1-20261226/intermediate-authority` and
 `qualia-integration-20261226/independent-epoch-audit`.
 
+### Speech in the older colony
+
+The saved Island allocates a new identifier when it emits speech. Seed
+21419 ran without player or teacher input. At the seven checkpoints up to
+and including tick 36,000 the next identifier was 1. At ticks 42,000 and
+48,000 it was 108 and 342. That gives **341 utterances** across the run.
+An observer stopping at tick 18,000 would have seen none.
+
+The old per-life counter on `f44de497` counted selections of the primary
+vocal action, including unsuccessful attempts. Six creatures accounted
+for 10,655 such selections by tick 48,000. The world imposes a 32-tick
+cooldown on spontaneous speech. The current counter uses the sealed
+execution result for the vocal channel and includes successful speech
+alongside other actions. Earlier per-life counts retain their old meaning.
+
+The observations recorded zero heard tokens. At tick 42,000 the two
+surviving creatures that had spoken were 43.4 and 155.6 metres from their
+nearest peers. At tick 48,000 the surviving speaker was 74.0 metres from
+its nearest peer. The [hearing radius](../../crates/alife_world/src/speech.rs)
+is six metres. Those positions were sampled 11, 29 and 10 ticks after the
+respective utterances. They cannot tell us where listeners were for every
+utterance or what the speakers said. The nine checkpoints were verified
+against their save, run and observation digests. See `speech-age-21419.json`
+and `speech-distances-21419.json` in `qualia-integration-20261226`.
+
 ## Check the first tick after loading
 
 ```powershell
