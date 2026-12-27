@@ -1,0 +1,411 @@
+//! Offboard observations only. World positions and food classification are
+//! descriptive. Nothing here is passed to perception, recall or selection.
+use super::{check, LiveBrainTickSummary, Result, Runtime};
+use alife_core::{ExperiencePatch, MotorChannel, OrganismId, PhysicalContactKind, SleepPhase, Vec3f};
+use alife_world::{
+    ActionPhase, FoodStage, FoodVariety, HeadlessActionIds as Id, HeadlessWorld, WorldObjectKind, WorldOrganismRecord,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufWriter, Write},
+};
+
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct Body {
+    age_ticks: u64,
+    hunger: f32,
+    temperature_stress: f32,
+    energy: f32,
+    health: f32,
+    sleeping: bool,
+    scheduled_sleep: bool,
+    position: Vec3f,
+    yaw: f32,
+}
+
+impl Body {
+    fn read(world: &HeadlessWorld, record: &WorldOrganismRecord) -> Self {
+        let bio = record.biochemistry();
+        let obj = world.entity(record.world_entity_id()).expect("missing world body");
+        Self {
+            age_ticks: bio.development.age_ticks.raw(),
+            hunger: bio.homeostasis.drives.hunger,
+            temperature_stress: bio.homeostasis.drives.temperature_stress,
+            energy: bio.body.energy,
+            health: bio.body.health,
+            sleeping: bio.body.sleeping,
+            scheduled_sleep: record.sleep_phase() != SleepPhase::Awake,
+            position: obj.position,
+            yaw: obj.body_yaw,
+        }
+    }
+}
+
+fn distance(a: Vec3f, b: Vec3f) -> f32 {
+    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
+}
+
+#[derive(Default, Serialize)]
+struct Margins {
+    samples: u64,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+impl Margins {
+    fn observe(&mut self, value: &Value) {
+        if let Some(v) = value.as_f64() {
+            self.samples += 1;
+            self.min = Some(v.min(self.min.unwrap_or(v)));
+            self.max = Some(v.max(self.max.unwrap_or(v)));
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Prefix {
+    decisions: u64,
+    forward_offered: u64,
+    forward_tracked: u64,
+    forward_recalled_execution: u64,
+    forward_support_samples: u64,
+    forward_support_positive: u64,
+    peak_forward_support: Option<f64>,
+    selector_forward_samples: u64,
+    selector_forward_positive: u64,
+    forward_upload_mismatches: u64,
+    slot_step_forward: u64,
+    slot_step_with_positive_support: u64,
+    global_margin: Margins,
+    move_margin: Margins,
+    slot_differs_from_local_rank: u64,
+}
+
+impl Prefix {
+    fn record(&mut self, row: &Value) {
+        self.decisions += 1;
+        let step = &row["forward"];
+        self.forward_offered += u64::from(!step.is_null());
+        self.forward_tracked += u64::from(!step["tracked"].is_null());
+        self.forward_recalled_execution += u64::from(!step["recalled_execution"].is_null());
+        if let Some(support) = step["support"].as_f64() {
+            self.forward_support_samples += 1;
+            self.forward_support_positive += u64::from(support > 0.);
+            self.peak_forward_support = Some(self.peak_forward_support.unwrap_or(support).max(support));
+        }
+        if let Some(support) = step["selector_support"].as_f64() {
+            self.selector_forward_samples += 1;
+            self.selector_forward_positive += u64::from(support > 0.);
+            self.forward_upload_mismatches += u64::from(step["upload_matches"] == false);
+            self.slot_step_with_positive_support +=
+                u64::from(support > 0. && row["slot_action"] == Id::STEP_FORWARD.raw());
+        }
+        self.slot_step_forward += u64::from(row["slot_action"] == Id::STEP_FORWARD.raw());
+        self.global_margin.observe(&row["all"]["winning_margin"]);
+        let moves = &row["moves"];
+        self.move_margin.observe(&moves["winning_margin"]);
+        self.slot_differs_from_local_rank +=
+            u64::from(moves["winner"].is_number() && moves["winner"] != moves["reconstructed_best"]);
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Life {
+    first_tick: u64,
+    initial: Option<Body>,
+    last_alive: Option<Body>,
+    death_tick: Option<u64>,
+    last_measured_age_ticks: Option<u64>,
+    resident_ticks: u64,
+    physical_sleep_ticks: u64,
+    first_physical_sleep_onset: Option<u64>,
+    first_scheduled_sleep_onset: Option<u64>,
+    peak_hunger: f32,
+    peak_temperature_stress: f32,
+    closest_edible_m: Option<f32>,
+    world_path_m: f64,
+    body_turn_radians: f64,
+    first_body_turn: Option<u64>,
+    sealed: u64,
+    primary_step_forward: u64,
+    requested_locomotion: BTreeMap<u32, u64>,
+    executed_locomotion: BTreeMap<u32, u64>,
+    missing_locomotion_evidence: u64,
+    failed_locomotion: u64,
+    consecutive_failed_locomotion: u64,
+    max_consecutive_failed_locomotion: u64,
+    blocked_targetless_forward: u64,
+    consecutive_blocked_forward: u64,
+    max_consecutive_blocked_forward: u64,
+    locomotion_distance_m: f64,
+    first_locomotion_displacement: Option<u64>,
+    turn_commands: u64,
+    successful_turns: u64,
+    peak_frustration_delta: f32,
+    summed_frustration_delta: f64,
+    food_odor_frames: u64,
+    positive_food_band_slot_frames: u64,
+    eat_candidate_frames: u64,
+    eat_attempts: u64,
+    eat_failures: BTreeMap<String, u64>,
+    consumed: u64,
+    first_consumed: Option<u64>,
+    consumed_with_positive_nutrition: u64,
+    consumed_with_energy_gain: u64,
+    consumed_with_hunger_relief: u64,
+    nutrition_input: f64,
+    prefix: Prefix,
+}
+
+impl Life {
+    fn new(tick: u64, body: Body) -> Self {
+        Self {
+            first_tick: tick,
+            initial: Some(body),
+            last_alive: Some(body),
+            peak_hunger: body.hunger,
+            peak_temperature_stress: body.temperature_stress,
+            ..Self::default()
+        }
+    }
+
+    fn body(&mut self, tick: u64, before: Body, after: Option<Body>, nearest: Option<f32>) {
+        self.resident_ticks += 1;
+        self.physical_sleep_ticks += u64::from(before.sleeping);
+        if let Some(d) = nearest {
+            self.closest_edible_m = Some(d.min(self.closest_edible_m.unwrap_or(d)));
+        }
+        let Some(after) = after else {
+            self.death_tick = Some(tick + 1);
+            return;
+        };
+        self.last_alive = Some(after);
+        self.peak_hunger = self.peak_hunger.max(after.hunger);
+        self.peak_temperature_stress = self.peak_temperature_stress.max(after.temperature_stress);
+        if !before.sleeping && after.sleeping {
+            self.first_physical_sleep_onset.get_or_insert(tick + 1);
+        }
+        if !before.scheduled_sleep && after.scheduled_sleep {
+            self.first_scheduled_sleep_onset.get_or_insert(tick + 1);
+        }
+        self.world_path_m += f64::from(distance(before.position, after.position));
+        let yaw = after.yaw - before.yaw;
+        let turned = yaw.sin().atan2(yaw.cos()).abs();
+        if turned > 0. {
+            self.first_body_turn.get_or_insert(tick + 1);
+            self.body_turn_radians += f64::from(turned);
+        }
+    }
+
+    // Streaks are consecutive sealed decisions, independent of the number
+    // of sleep or scheduler ticks between them. A different choice ends one.
+    fn decision(&mut self, p: &ExperiencePatch, row: &LiveBrainTickSummary, detailed: bool) -> Result<Option<Value>> {
+        self.sealed += 1;
+        let tick = p.header().world_tick.raw();
+        let frame = p.pre_action().perception();
+        let primary = &p.decision().selected_action;
+        self.primary_step_forward += u64::from(primary.action_id == Id::STEP_FORWARD);
+        let frustration = p.outcome().frustration_delta.raw();
+        self.summed_frustration_delta += f64::from(frustration);
+        self.peak_frustration_delta = self.peak_frustration_delta.max(frustration);
+        let bundle = p.selected_bundle().ok_or("missing gameplay motor bundle")?;
+        let outcomes = &p.outcome().joint.as_ref().ok_or("missing joint outcome")?.channel_outcomes;
+        let request = bundle.channels.iter().find(|c| c.channel == MotorChannel::Locomotion);
+        if let Some(command) = request {
+            *self.requested_locomotion.entry(command.primitive.raw()).or_default() += 1;
+        }
+        let is_turn = |primitive| matches!(primitive, Id::TURN_LEFT | Id::TURN_RIGHT);
+        self.turn_commands += u64::from(bundle.channels.iter().any(|c| is_turn(c.primitive)));
+        self.successful_turns += u64::from(
+            outcomes.iter().any(|c| c.execution_evidence.is_some_and(|e| is_turn(e.primitive) && e.succeeded)),
+        );
+        let locomotion = outcomes.iter().find(|c| c.channel == MotorChannel::Locomotion);
+        let execution = locomotion.and_then(|c| c.execution_evidence);
+        self.missing_locomotion_evidence += u64::from(request.is_some() && execution.is_none());
+        if let Some(ev) = execution {
+            *self.executed_locomotion.entry(ev.primitive.raw()).or_default() += 1;
+        }
+        let failed = execution.is_some_and(|e| !e.succeeded && e.primitive != Id::NO_LOCOMOTION);
+        let blocked = failed
+            && execution.is_some_and(|e| e.primitive == Id::STEP_FORWARD && e.command_target.is_none())
+            && locomotion.is_some_and(|c| {
+                c.physical.contact == PhysicalContactKind::Blocked && c.physical.displacement == Vec3f::ZERO
+            });
+        self.failed_locomotion += u64::from(failed);
+        self.consecutive_failed_locomotion = if failed { self.consecutive_failed_locomotion + 1 } else { 0 };
+        self.max_consecutive_failed_locomotion =
+            self.max_consecutive_failed_locomotion.max(self.consecutive_failed_locomotion);
+        self.blocked_targetless_forward += u64::from(blocked);
+        self.consecutive_blocked_forward = if blocked { self.consecutive_blocked_forward + 1 } else { 0 };
+        self.max_consecutive_blocked_forward =
+            self.max_consecutive_blocked_forward.max(self.consecutive_blocked_forward);
+        if let Some(c) = locomotion {
+            let moved = distance(c.physical.displacement, Vec3f::ZERO);
+            self.locomotion_distance_m += f64::from(moved);
+            if moved > 0. {
+                self.first_locomotion_displacement.get_or_insert(tick + 1);
+            }
+        }
+
+        // Grounded component 1 positive is the food odor band. It is a local
+        // cue, not an oracle for which source is edible, nearby or reachable.
+        let odor = &frame.sensory().channels.smell_chemistry[4..6];
+        let slots = frame.grounded_object_slots().iter().filter(|s| s.chemical[1] > 0. && s.confidence.raw() > 0.);
+        let offered = frame.candidates().iter().any(|c| c.action_id == Id::EAT);
+        self.food_odor_frames += u64::from(odor.iter().any(|&x| x > 0.));
+        self.positive_food_band_slot_frames += u64::from(slots.clone().next().is_some());
+        self.eat_candidate_frames += u64::from(offered);
+        let eat = row
+            .motor_execution
+            .as_ref()
+            .and_then(|m| m.channel_receipts.iter().find(|c| c.command.primitive == Id::EAT));
+        let consumed = eat
+            .is_some_and(|c| c.phase == ActionPhase::Completed && c.physical.contact == PhysicalContactKind::Consumed);
+        let nutrition = outcomes
+            .iter()
+            .filter_map(|c| c.execution_evidence)
+            .find(|e| e.primitive == Id::EAT)
+            .map(|e| e.body_inputs.nutrition);
+        let biology = p.outcome().measured_physiology.as_ref();
+        if let Some(b) = biology {
+            self.last_measured_age_ticks = Some(b.after.development.age_ticks.raw());
+        }
+        let energy_delta = biology.map(|b| b.after.body.energy - b.before.body.energy);
+        let hunger_delta = biology.map(|b| b.after.homeostasis.drives.hunger - b.before.homeostasis.drives.hunger);
+        if let Some(bite) = eat {
+            self.eat_attempts += 1;
+            if let Some(why) = &bite.eat_failure {
+                *self.eat_failures.entry(format!("{why:?}")).or_default() += 1;
+            }
+            if consumed {
+                self.consumed += 1;
+                self.first_consumed.get_or_insert(tick + 1);
+                self.consumed_with_positive_nutrition += u64::from(nutrition.is_some_and(|n| n > 0.));
+                self.nutrition_input += f64::from(nutrition.unwrap_or(0.));
+                // Joint body changes are contemporaneous, not assigned to the
+                // bite as counterfactual credit for an individual channel.
+                self.consumed_with_energy_gain += u64::from(energy_delta.is_some_and(|x| x > 0.));
+                self.consumed_with_hunger_relief += u64::from(hunger_delta.is_some_and(|x| x < 0.));
+            }
+        }
+        Ok(detailed.then(|| json!({
+            "sequence":p.header().sequence_id.raw(),"profile":frame.sensor_profile(),
+            "sealed_hunger":frame.homeostasis().drives.hunger,
+            "sealed_temperature_stress":frame.homeostasis().drives.temperature_stress,
+            "primary":primary.action_id.raw(), "frustration_delta":frustration,
+            "requested":bundle.channels.iter().map(|c|(c.channel,c.primitive.raw(),&c.target)).collect::<Vec<_>>(),
+            "world":outcomes, "failed_locomotion":failed, "blocked_targetless_forward":blocked,
+            "failed_streak":self.consecutive_failed_locomotion,"blocked_streak":self.consecutive_blocked_forward,
+            "food_odor":odor, "positive_food_band_slots":slots.map(|s|(s.slot_index,s.bearing,s.distance,s.chemical[1],s.confidence)).collect::<Vec<_>>(),
+            "eat_offered":offered, "eat_attempted":eat.is_some(), "consumed":consumed,"nutrition_input":nutrition,
+            "eat_failure":eat.and_then(|c|c.eat_failure.as_ref()).map(|why|format!("{why:?}")),
+            "joint_energy_delta":energy_delta,"joint_hunger_delta":hunger_delta,
+        })))
+    }
+}
+
+type Before = BTreeMap<u64, (Body, Option<f32>)>;
+
+#[derive(Default, Serialize)]
+#[serde(transparent)]
+pub(super) struct Study(BTreeMap<u64, Life>);
+
+impl Study {
+    pub(super) fn before(&self, rt: &Runtime) -> Before {
+        let world = rt.world();
+        // Same positive, non-spoiled food inventory as World Epoch. Distances
+        // are straight-line center distances, irrespective of reachability.
+        let food: Vec<_> = world
+            .object_snapshot_map()
+            .values()
+            .filter(|o| {
+                o.kind == WorldObjectKind::Food
+                    && !o.consumed
+                    && o.hazard_pain <= 0.
+                    && o.nutrition > 0.
+                    && world.island_food(o.id).is_none_or(|f| {
+                        !matches!(f.stage, FoodStage::Spoiled | FoodStage::Composted)
+                            && !matches!(f.variety, FoodVariety::SpoiledFood | FoodVariety::VenomPuffShroom)
+                    })
+            })
+            .map(|o| o.position)
+            .collect();
+        world
+            .organism_registry()
+            .iter()
+            .map(|record| {
+                let body = Body::read(world, record);
+                let nearest = food.iter().map(|&p| distance(body.position, p)).reduce(f32::min);
+                (record.organism_id().raw(), (body, nearest))
+            })
+            .collect()
+    }
+
+    pub(super) fn after(
+        &mut self,
+        rt: &Runtime,
+        before: Before,
+        rows: &[LiveBrainTickSummary],
+        mut captured: Option<BTreeMap<u64, Value>>,
+        mut raw: Option<&mut BufWriter<File>>,
+    ) -> Result<()> {
+        let world = rt.world();
+        let tick = world.tick().raw() - 1;
+        let mut sealed = 0;
+        for (id, (prior, nearest)) in before {
+            let life = self.0.entry(id).or_insert_with(|| Life::new(tick, prior));
+            let after = world.organism_registry().get(OrganismId(id)).map(|r| Body::read(world, r));
+            life.body(tick, prior, after, nearest);
+            let retiring = rt.epoch_final_ticks.iter().find(|t| t.summary.organism_id.raw() == id);
+            let row = retiring.map(|t| &t.summary).or_else(|| rows.iter().find(|r| r.organism_id.raw() == id));
+            let native = captured.as_mut().and_then(|map| map.remove(&id));
+            let decision = if let Some(row) = row.filter(|r| r.patch_sealed) {
+                let p = retiring
+                    .and_then(|t| t.patch.as_ref())
+                    .or_else(|| rt.last_sealed_patches().iter().find(|p| p.header().organism_id.raw() == id))
+                    .ok_or("missing sealed decision")?;
+                check(
+                    p.header().organism_id.raw() == id
+                        && Some(p.header().sequence_id.raw()) == row.patch_sequence_id
+                        && p.header().world_tick.raw() == tick
+                        && p.outcome().outcome_tick == world.tick(),
+                    "stale or misattributed decision",
+                )?;
+                if captured.is_some() {
+                    let evidence = native.as_ref().ok_or("missing native selection")?;
+                    check(
+                        evidence["tick"] == tick
+                            && evidence["id"] == id
+                            && evidence["frame"] == json!(p.pre_action().perception().frame_digest())
+                            && evidence["global"] == p.decision().neural_evidence()?.candidate_index,
+                        "unmatched selector evidence",
+                    )?;
+                    life.prefix.record(evidence);
+                }
+                sealed += 1;
+                life.decision(p, row, raw.is_some())?
+            } else {
+                check(native.is_none(), "unsealed native selection")?;
+                None
+            };
+            if let Some(writer) = raw.as_mut() {
+                let record = json!({"id":id,"tick":tick,"before":prior,"after":after,
+                    "nearest_edible_m":nearest,"selector":native,"decision":decision});
+                serde_json::to_writer(&mut **writer, &record)?;
+                writer.write_all(b"\n")?;
+            }
+        }
+        check(
+            sealed == rt.last_gpu_authority_receipts().len() && captured.is_none_or(|m| m.is_empty()),
+            "unaccounted dispatch or sealed decision",
+        )?;
+        // Include even a hatch on the last tick, without inventing a decision.
+        for record in world.organism_registry().iter() {
+            self.0.entry(record.organism_id().raw()).or_insert_with(|| Life::new(tick + 1, Body::read(world, record)));
+        }
+        Ok(())
+    }
+}

@@ -4,6 +4,46 @@ use alife_world::HeadlessActionIds as Id;
 use serde_json::{json, Value};
 use std::{cell::RefCell, io::Write};
 
+#[cfg(all(feature = "world-epoch", feature = "gpu-tests"))]
+mod native;
+
+// Mirrors choice_margin_gap and tied_choice_precedes in closed_loop_decode.
+// A tie among blocked leaders can still leave a gap to a clear alternative.
+fn choice_gap(scores: impl Iterator<Item = (f32, f32)>) -> f32 {
+    let (mut best, mut second, mut clear) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (score, support) in scores {
+        if score > best {
+            second = best;
+            best = score;
+        } else {
+            second = second.max(score);
+        }
+        if support == 0.0 {
+            clear = clear.max(score);
+        }
+    }
+    if !second.is_finite() {
+        0.0
+    } else if best == second && clear.is_finite() {
+        best - clear
+    } else {
+        best - second
+    }
+}
+
+fn precedes((score, support, index): (f32, f32, u16), (other, p, i): (f32, f32, u16)) -> bool {
+    score > other || (score == other && (support < p || (support == p && index < i)))
+}
+
+#[test]
+fn blocked_ties_follow_the_decoder() {
+    assert_eq!(choice_gap([(4., 1.), (4., 0.75), (1., 0.)].into_iter()), 3.);
+    assert_eq!(choice_gap([(4., 1.), (4., 0.75)].into_iter()), 0.);
+    assert_eq!(choice_gap([(4., 1.), (3., 0.75), (1., 0.)].into_iter()), 1.);
+    assert!(precedes((3., 0., 7), (3., 0.5, 1)));
+    assert!(precedes((3., 0.5, 1), (3., 0.5, 7)));
+}
+
 thread_local! {
     static ROWS: RefCell<Option<Vec<(WorldEntityId, Value)>>> = const { RefCell::new(None) };
 }
@@ -18,6 +58,10 @@ pub(super) fn infer(
     memory_batch: &GpuClosedLoopMemoryBatchInput<'_>,
     inputs: Option<Vec<GpuClosedLoopMemoryTickInput<'_>>>,
 ) -> Result<Vec<GpuClosedLoopTick>, GameAppShellError> {
+    #[cfg(all(feature = "world-epoch", feature = "gpu-tests"))]
+    if let Some(detailed) = native::mode() {
+        return native::infer(runtime, batch, memory_batch, detailed);
+    }
     let Some(inputs) = inputs else {
         return runtime.backend.tick_memory_batch(memory_batch).map_err(|e| {
             GameAppShellError::InvalidProductionFrontend { message: format!("neural execution failed: {e}") }
@@ -46,20 +90,19 @@ pub(super) fn infer(
                 }
                 let raw = c.final_logit?;
                 let score = diag.adaptive_exploration.as_ref().map_or(raw, |e| e.score(c, raw));
-                let support = prepared.memory_recall.blockage_support().map_or(0., |v| v[i]);
+                let support =
+                    diag.adaptive_exploration.as_ref().and_then(|e| e.blockage_support.get(i)).copied().unwrap_or(0.);
                 Some((c, raw, score, support))
             })
             .collect();
         moves.sort_by(|a, b| b.2.total_cmp(&a.2));
-        let gap = moves.get(1).map_or(0., |s| moves[0].2 - s.2);
+        let gap = choice_gap(moves.iter().map(|m| (m.2, m.3)));
         let mut candidates = Vec::with_capacity(moves.len());
         let mut best = None;
         for (c, raw, score, p) in moves {
             let final_score = score - 2. * p * gap;
             let i = c.candidate_index;
-            if best.is_none_or(|(s, b, j)| {
-                final_score > s || (final_score == s && if gap == 0. && p != b { p < b } else { i < j })
-            }) {
+            if best.is_none_or(|prior| precedes((final_score, p, i), prior)) {
                 best = Some((final_score, p, i));
             }
             let point = c.target.position.or_else(|| world.entity(c.target.entity?).map(|o| o.position));
@@ -79,7 +122,10 @@ pub(super) fn infer(
             }));
         }
         let winner = tick.factorized_motor_candidates[0].checked_sub(1).expect("locomotion slot");
-        assert_eq!(best.map(|(_, _, i)| i), Some(winner), "{candidates:?}");
+        // A global Move can replace the local winner in the final joint bundle.
+        if winner != tick.selection.candidate_index {
+            assert_eq!(best.map(|(_, _, i)| i), Some(winner), "{candidates:?}");
+        }
         let d = frame.homeostasis().drives;
         let row = json!({
             "tick": frame.tick().raw(), "id": frame.organism_id().raw(), "winner": winner, "global": tick.selection.candidate_index,

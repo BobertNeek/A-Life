@@ -303,6 +303,8 @@ pub fn verify_snapshot(source: &Path) -> Result<Value> {
     Ok(receipt)
 }
 
+#[cfg(all(test, feature = "gpu-tests", not(feature = "foundation-training")))]
+mod blocked_steps;
 #[cfg(test)]
 mod restart;
 #[cfg(test)]
