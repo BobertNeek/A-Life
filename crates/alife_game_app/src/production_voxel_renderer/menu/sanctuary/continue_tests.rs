@@ -32,7 +32,7 @@ fn settle(app: &mut App) {
     loop {
         app.update();
         let shelf = app.world().resource::<Shelf>();
-        if shelf.scan.is_none() && !shelf.continue_pending {
+        if app.should_exit().is_some() || (shelf.scan.is_none() && !shelf.continue_pending) {
             break;
         }
         assert!(Instant::now() < deadline, "shelf scan never completed");
@@ -41,7 +41,10 @@ fn settle(app: &mut App) {
 }
 
 fn opened_menu(root: &Path, current: &Path) -> App {
-    let mut app = super::super::load_tests::input_app();
+    menu_with_shelf(super::super::load_tests::input_app(), root, current)
+}
+
+fn menu_with_shelf(mut app: App, root: &Path, current: &Path) -> App {
     app.add_plugins(MinimalPlugins).init_resource::<Messages<ActionRequest>>().init_resource::<Shelf>();
     let mut ux = app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>();
     ux.ui_settings_path = root.join("settings.json");
@@ -276,6 +279,78 @@ fn removing_the_offered_pointer_cannot_retarget_continue_to_an_older_slot() {
     click(&mut app, Action::Continue);
     assert_recovery_menu(&mut app, "World 2");
     assert_eq!(app.world().resource::<Shelf>().catalog.slots[0].target.path, current);
+    click(&mut app, Action::Back);
+    assert_heading(&mut app, Screen::Main, "World 2 save unavailable");
+    click(&mut app, Action::Continue);
+    assert_recovery_menu(&mut app, "World 2");
+    click(&mut app, Action::Sanctuary(Control::Load(0)));
+    assert_heading(&mut app, Screen::ConfirmLoad, "Load World 1?");
+    app.update();
+    click(&mut app, Action::CancelLoad);
+    app.update();
+    click(&mut app, Action::Back);
+    assert_heading(&mut app, Screen::Main, "World 2 save unavailable");
+    click(&mut app, Action::Continue);
+    assert_recovery_menu(&mut app, "World 2");
+    click(&mut app, Action::Back);
+    let digest = publish(root, &current, "new edit", 3);
+    observe(&mut app, GpuManualCheckpointStatus::Complete { destination: current, checkpoint_tick: Tick(0) });
+    settle(&mut app);
+    click(&mut app, Action::Continue);
+    assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().digest, digest);
+}
+
+#[test]
+fn startup_recovery_uses_only_numbered_plain_shelf_directories() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path().join("world-slots");
+    for number in [2, 6, 7] {
+        fs::create_dir_all(root.join(format!("world-{number}"))).unwrap();
+    }
+    fs::write(root.join("world-3"), b"not a directory").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("world-2"), root.join("world-4")).unwrap();
+    #[cfg(windows)]
+    if let Err(err) = std::os::windows::fs::symlink_dir(root.join("world-2"), root.join("world-4")) {
+        assert_eq!(err.raw_os_error(), Some(1314)); // Symlink privilege unavailable.
+    }
+    assert_eq!(
+        super::super::recovery_world_paths(&root),
+        vec![(2, root.join("world-2/sanctuary.json")), (6, root.join("world-6/sanctuary.json"))]
+    );
+}
+
+#[test]
+fn keep_window_open_shows_verified_alternatives_without_a_live_owner() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let current = root.join("island.json");
+    let other = root.join("world-slots/world-1/sanctuary.json");
+    publish(root, &other, "rescued", 1);
+    let original = fs::read(&other).unwrap();
+    fs::write(&current, b"broken pointer").unwrap();
+    let mut app = super::super::load_tests::input_fixture();
+    app.add_systems(Update, handle_input);
+    let mut app = menu_with_shelf(app, root, &current);
+    assert_eq!(load_availability(app.world()), LoadAvailability::Unavailable);
+    click(&mut app, Action::Quit);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::QuitStopped);
+    app.update();
+    click(&mut app, Action::Back);
+    app.update();
+    click(&mut app, Action::Worlds);
+    assert_heading(&mut app, Screen::Recovery, "Verified saves\nWorld 1");
+    assert_heading(&mut app, Screen::Recovery, "Unavailable\nCurrent Island");
+    let state = app.world().resource::<MenuState>();
+    assert_eq!(state.rows(), &RECOVERY);
+    assert!(state.slot_to_load.is_none() && state.screen.owns_quit_input());
+    app.update();
+    click(&mut app, Action::Back);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::Stopped);
+    assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused);
+    assert!(app.should_exit().is_none());
+    assert_eq!(fs::read(&other).unwrap(), original);
+    assert_eq!(fs::read(&current).unwrap(), b"broken pointer");
 }
 
 #[test]
@@ -309,11 +384,7 @@ fn repeat_save_at_the_same_tick_refreshes_continue_and_changed_authority_is_reje
 }
 
 #[cfg(feature = "production-voxel-frontend")]
-#[test]
-#[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
-fn live_menu_save_continue_and_confirm_restore_the_edit_and_reject_a_changed_selection() {
-    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
-    let root = scratch.path();
+fn live_menu(root: &Path) -> (App, crate::ProductionVoxelLaunchConfig, PathBuf, PathBuf) {
     let mut launch = crate::ProductionVoxelLaunchConfig::from_manifest(
         crate::default_environment_manifest_path(),
         None,
@@ -345,6 +416,195 @@ fn live_menu_save_continue_and_confirm_restore_the_edit_and_reject_a_changed_sel
 
     #[cfg(feature = "gpu-tests")]
     crate::bevy_shell::enable_authoritative_worker_for_test(&mut app);
+    (app, launch, current, other)
+}
+
+#[cfg(feature = "production-voxel-frontend")]
+fn wait_for_menu(app: &mut App, ready: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !ready(app) {
+        let ux = app.world().resource::<Fvr05ProductionUxStateResource>();
+        assert!(
+            app.should_exit().is_none() && Instant::now() < deadline,
+            "unexpected exit or timeout: {} {:?}",
+            ux.last_action,
+            ux.last_error
+        );
+        std::thread::sleep(Duration::from_millis(1));
+        app.update();
+    }
+}
+
+#[cfg(feature = "production-voxel-frontend")]
+fn wait_for_save(app: &mut App, path: &Path, tick: Tick) {
+    wait_for_menu(app, |app| {
+        let Some(owner) = app.world().get_non_send::<ProductionGpuBrainRuntimeResource>() else { return false };
+        let runtime = &owner.runtime;
+        assert!(!runtime.persistence_failed_for_shutdown(), "{}", runtime.persistence_shutdown_diagnostics());
+        if !runtime.persistence_idle_for_shutdown() {
+            return false;
+        }
+        assert!(matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Complete {
+            destination, checkpoint_tick
+        } if destination == path && *checkpoint_tick == tick));
+        true
+    });
+}
+
+#[cfg(feature = "production-voxel-frontend")]
+#[test]
+#[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
+fn cold_quit_and_resume_after_cancel_and_back_do_not_promote_the_launcher_world() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let (app, mut launch, current, other) = live_menu(scratch.path());
+    let original = fs::read(&current).unwrap();
+    let stamp = fs::metadata(&current).unwrap().modified().unwrap();
+    let untouched = |mut app: App| {
+        assert_eq!(load_availability(app.world()), LoadAvailability::Ready);
+        click(&mut app, Action::Quit);
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+        assert!(app.world().resource::<MenuState>().quit.is_none());
+        drop(app);
+        assert_eq!(fs::read(&current).unwrap(), original);
+        assert_eq!(fs::metadata(&current).unwrap().modified().unwrap(), stamp);
+    };
+    untouched(app);
+
+    launch.world_source = crate::ProductionWorldSource::LoadExisting;
+    launch.app_launch.start_paused = false;
+    launch.resume_island(261227).unwrap();
+    let (mut app, _) = crate::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
+    app.init_resource::<Messages<ActionRequest>>();
+    settle(&mut app);
+    #[cfg(feature = "gpu-tests")]
+    crate::bevy_shell::enable_authoritative_worker_for_test(&mut app);
+    click(&mut app, Action::Continue);
+    assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().path, other);
+    app.update();
+    click(&mut app, Action::CancelLoad);
+    app.update();
+    fs::remove_file(&other).unwrap();
+    for _ in 0..2 {
+        click(&mut app, Action::Continue);
+        assert_recovery_menu(&mut app, "World 2");
+        click(&mut app, Action::Back);
+        assert_heading(&mut app, Screen::Main, "World 2 save unavailable");
+    }
+    untouched(app);
+}
+
+#[cfg(feature = "production-voxel-frontend")]
+#[test]
+#[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
+fn damaged_active_save_on_back_and_quit_keeps_the_live_copy_and_shows_recovery() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let (mut app, _launch, current, other) = live_menu(scratch.path());
+    let good = fs::read(&other).unwrap();
+    fs::write(&current, b"broken pointer").unwrap();
+    modified(&current, 3);
+    click(&mut app, Action::Continue);
+    assert_recovery_menu(&mut app, "Current Island");
+    click(&mut app, Action::Back);
+    click(&mut app, Action::Quit);
+    wait_for_menu(&mut app, |app| app.world().resource::<MenuState>().screen == Screen::QuitStopped);
+    assert_eq!(load_availability(app.world()), LoadAvailability::Unavailable);
+    app.update();
+    click(&mut app, Action::Back);
+    app.update();
+    click(&mut app, Action::Worlds);
+    assert_heading(&mut app, Screen::Recovery, "Verified saves\nWorld 2");
+    assert_heading(&mut app, Screen::Recovery, "Unavailable\nCurrent Island");
+    assert!(app.should_exit().is_none());
+    assert!(app.world().resource::<ProductionGpuBrainTickScheduleResource>().is_paused());
+    assert!(app.world().get_non_send::<ProductionGpuBrainRuntimeResource>().is_some());
+    assert_eq!(fs::read(&other).unwrap(), good);
+    assert_eq!(fs::read(&current).unwrap(), b"broken pointer");
+}
+
+#[cfg(feature = "production-voxel-frontend")]
+#[test]
+#[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
+fn confirmed_switch_to_a_same_tick_world_still_saves_that_world_on_quit() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let (mut app, launch, current, other) = live_menu(scratch.path());
+    let original = fs::read(&current).unwrap();
+    click(&mut app, Action::Continue);
+    assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().path, other);
+    app.update();
+    click(&mut app, Action::ConfirmLoad);
+    settle(&mut app);
+    let ux = app.world().resource::<Fvr05ProductionUxStateResource>();
+    assert_eq!(ux.last_error, None);
+    assert_eq!(Path::new(&ux.settings.runtime_save_path), other);
+    let stamp = fs::metadata(&other).unwrap().modified().unwrap();
+    click(&mut app, Action::Quit);
+    wait_for_menu(&mut app, |app| app.should_exit().is_some());
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
+    let quit = app.world().resource::<MenuState>().quit.as_ref().unwrap();
+    assert_eq!(quit.destination, other);
+    let (_, saved) = GpuDurableSaveManifest::open_loaded(&other, &launch.app_launch.asset_root).unwrap();
+    assert_eq!(saved.save.world.tick, quit.tick);
+    assert_ne!(fs::metadata(&other).unwrap().modified().unwrap(), stamp);
+    assert_eq!(fs::read(&current).unwrap(), original);
+}
+
+#[cfg(all(windows, feature = "production-voxel-frontend"))]
+#[test]
+#[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
+fn failed_publication_keeps_the_live_edit_and_allows_continue_and_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let (mut app, launch, current, other) = live_menu(scratch.path());
+    let original = fs::read(&current).unwrap();
+    let (id, tick) = crate::bevy_shell::run_authoritative_command(app.world_mut(), |runtime| {
+        let id = runtime.world().organism_entity_ids()[0].1;
+        runtime.rename_player_creature(id, "Willow").unwrap();
+        Ok((id, runtime.world().tick()))
+    })
+    .unwrap();
+    let lock = current.parent().unwrap().join(".gpu-checkpoint-publish.lock");
+    let guard = fs::OpenOptions::new().read(true).share_mode(0).open(lock).unwrap();
+    click(&mut app, Action::Save);
+    wait_for_menu(&mut app, |app| {
+        app.world().get_non_send::<ProductionGpuBrainRuntimeResource>().is_some_and(|owner| {
+            matches!(owner.runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Failed { destination, .. }
+                if destination == &current)
+        })
+    });
+    drop(guard);
+    wait_for_menu(&mut app, |app| {
+        load_availability(app.world()) == LoadAvailability::Ready
+            && app.world().resource::<Fvr05ProductionUxStateResource>().last_error.is_some()
+    });
+    assert_eq!(fs::read(&current).unwrap(), original);
+    let live = app.world().non_send::<ProductionGpuBrainRuntimeResource>().runtime.world();
+    assert_eq!(live.entity(id).unwrap().label, "Willow");
+    assert_eq!(live.tick(), tick);
+    click(&mut app, Action::Continue);
+    assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().path, other);
+    assert!(app.world().resource::<Fvr05ProductionUxStateResource>().last_error.is_some());
+    app.update();
+    click(&mut app, Action::CancelLoad);
+    app.update();
+    click(&mut app, Action::Save);
+    wait_for_save(&mut app, &current, tick);
+    let (_, saved) = GpuDurableSaveManifest::open_loaded(&current, &launch.app_launch.asset_root).unwrap();
+    assert_eq!(saved.save.world.objects.iter().find(|o| o.id == id).unwrap().label, "Willow");
+    click(&mut app, Action::Continue);
+    assert_eq!(app.world().resource::<Fvr05ProductionUxStateResource>().last_error, None);
+    assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().path, current);
+}
+
+#[cfg(feature = "production-voxel-frontend")]
+#[test]
+#[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
+fn live_menu_save_continue_and_confirm_restore_the_edit_and_reject_a_changed_selection() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let (mut app, launch, current, other) = live_menu(scratch.path());
+    let assets = launch.app_launch.asset_root;
+    let (_, original) = GpuDurableSaveManifest::open_loaded(&current, &assets).unwrap();
+    let held = other.with_file_name("unavailable.json");
     let id = crate::bevy_shell::run_authoritative_command(app.world_mut(), |runtime| {
         #[cfg(feature = "gpu-tests")]
         assert_eq!(std::thread::current().name(), Some("alife-authoritative-tick"));
@@ -358,22 +618,7 @@ fn live_menu_save_continue_and_confirm_restore_the_edit_and_reject_a_changed_sel
         })
         .unwrap();
         click(&mut app, Action::Save);
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            app.update();
-            if let Some(owner) = app.world().get_non_send::<ProductionGpuBrainRuntimeResource>() {
-                let runtime = &owner.runtime;
-                assert!(!runtime.persistence_failed_for_shutdown(), "{}", runtime.persistence_shutdown_diagnostics());
-                if runtime.persistence_idle_for_shutdown() {
-                    assert!(matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Complete {
-                        destination, checkpoint_tick
-                    } if destination == &current && *checkpoint_tick == original.save.world.tick));
-                    break;
-                }
-            }
-            assert!(Instant::now() < deadline, "paused checkpoint did not finish");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_for_save(&mut app, &current, original.save.world.tick);
         let (_, saved) = GpuDurableSaveManifest::open_loaded(&current, &assets).unwrap();
         assert_eq!(saved.save.world.objects.iter().find(|o| o.id == id).unwrap().label, name);
         // A no-op load must not pass the final restore check.
@@ -390,6 +635,19 @@ fn live_menu_save_continue_and_confirm_restore_the_edit_and_reject_a_changed_sel
         if name == "Cedar" {
             click(&mut app, Action::CancelLoad);
             app.update();
+            // Lose an offered pointer between the two manual saves. Only
+            // acceptance of the second save at the same tick may supersede it.
+            modified(&current, 1);
+            modified(&other, 2);
+            click(&mut app, Action::Continue);
+            assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().path, other);
+            app.update();
+            click(&mut app, Action::CancelLoad);
+            app.update();
+            fs::rename(&other, &held).unwrap();
+            click(&mut app, Action::Continue);
+            assert_recovery_menu(&mut app, "World 2");
+            click(&mut app, Action::Back);
         }
     }
     click(&mut app, Action::ConfirmLoad);
@@ -403,6 +661,7 @@ fn live_menu_save_continue_and_confirm_restore_the_edit_and_reject_a_changed_sel
     assert_eq!(frame.authoritative_world_tick, live.tick());
     assert_eq!(frame.organisms().find(|o| o.world_entity_id == id).unwrap().object.label, "Linden");
 
+    fs::rename(&held, &other).unwrap();
     modified(&current, 3);
     modified(&other, 4);
     click(&mut app, Action::Continue);

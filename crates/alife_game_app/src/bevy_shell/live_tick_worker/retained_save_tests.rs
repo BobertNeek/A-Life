@@ -100,6 +100,16 @@ fn rejected_command_keeps_an_ordinary_save_moving() {
 fn accessible_stay_reclaims_a_busy_worker_and_rejected_dispatch_finishes_only_the_save() {
     let (_scratch, mut app, destination) = paused_app();
     let world = app.world_mut();
+    // An edit on the opening menu must still queue a quit save, even
+    // without a single simulation tick or an intervening manual Save.
+    let (id, tick) = run_command(world, |runtime| {
+        let id = runtime.world().organism_entity_ids()[0].1;
+        let tick = runtime.world().tick();
+        runtime.rename_player_creature(id, "Elm").unwrap();
+        assert_eq!(runtime.world().tick(), tick);
+        Ok((id, tick))
+    })
+    .unwrap();
     click(world, "Quit");
     world.run_schedule(Update);
     assert!(menu::quit_captures_input(world.resource::<menu::MenuState>()));
@@ -120,4 +130,7 @@ fn accessible_stay_reclaims_a_busy_worker_and_rejected_dispatch_finishes_only_th
     app.world_mut().run_schedule(DesktopUpdate);
     assert!(!menu::quit_captures_input(app.world().resource::<menu::MenuState>()));
     verify_retained_save(&mut app, &destination);
+    let save = PortableSaveFile::from_json_file(&destination).unwrap();
+    assert_eq!(save.world.tick, tick);
+    assert_eq!(save.world.objects.iter().find(|o| o.id == id).unwrap().label, "Elm");
 }

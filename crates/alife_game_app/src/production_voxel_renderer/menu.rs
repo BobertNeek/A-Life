@@ -22,7 +22,7 @@ use bevy::input::{keyboard::KeyboardInput, ButtonState};
 use bevy::prelude::*;
 use bevy::ui::{BorderColor, BorderRadius, FocusPolicy, UiRect};
 #[cfg(feature = "gpu-runtime")]
-pub(crate) use sanctuary::{breed_eligible, promote_breed};
+pub(crate) use sanctuary::{breed_eligible, promote_breed, recovery_world_paths};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Screen {
@@ -39,6 +39,7 @@ enum Screen {
     QuitFailed,
     QuitStopped,
     Stopped,
+    Recovery,
     Worlds,
     NewWorld,
     ConfirmDelete,
@@ -89,7 +90,7 @@ impl Action {
 
 impl Screen {
     fn stopped(self) -> bool {
-        matches!(self, Self::QuitStopped | Self::Stopped)
+        matches!(self, Self::QuitStopped | Self::Stopped | Self::Recovery)
     }
     fn owns_quit_input(self) -> bool {
         matches!(self, Self::QuitSaving | Self::QuitFailed) || self.stopped()
@@ -154,9 +155,11 @@ const QUIT_FAILED: [(Action, &str); 3] = [
 ];
 const QUIT_STOPPED: [(Action, &str); 2] =
     [(Action::Back, "Keep window open"), (Action::DiscardAndQuit, "Quit without saving")];
-const STOPPED: [(Action, &str); 1] = [(Action::Quit, "Quit…")];
+const STOPPED: [(Action, &str); 2] = [(Action::Quit, "Quit…"), (Action::Worlds, "Saved worlds")];
+const RECOVERY: [(Action, &str); 1] = [(Action::Back, "Back")];
 const STOPPED_WARNING: &str = "This session has stopped and can’t save.\nQuitting loses changes since the last save.";
-const STOPPED_NOTICE: &str = "This session has stopped.\nYou can reopen your last save after quitting.";
+const STOPPED_NOTICE: &str = "This session has stopped.\nCheck your saved worlds before quitting.";
+const RECOVERY_NOTICE: &str = "Checking saved worlds…";
 const LOAD_WARNING: &str = "Load the current Island?\nUnsaved changes will be lost.";
 const QUIT_WARNING: &str = "Couldn’t save your world.\nQuitting now will lose changes since your last save.";
 
@@ -219,11 +222,73 @@ impl QuitPersistence {
         let Some(rt) = runtime else { return Self::Stopped };
         if rt.persistence_failed_for_shutdown() || rt.session_authority().ensure_neural_actions_available().is_err() {
             Self::Stopped
-        } else if rt.persistence_terminal_for_shutdown() {
+        } else if rt.persistence_idle_for_shutdown() {
             Self::Idle
         } else {
             Self::Active
         }
+    }
+}
+
+/// Only the opening menu can leave an untouched launcher save alone. A
+/// paused rename, care action or world edit can leave the tick unchanged.
+#[cfg(feature = "gpu-runtime")]
+struct OpeningWorld {
+    destination: String,
+    mode: crate::ProductionRunMode,
+    signature: alife_world::HeadlessWorldSignatureDigest,
+    with_launch_limit: Option<alife_world::HeadlessWorldSignatureDigest>,
+}
+
+#[cfg(feature = "gpu-runtime")]
+impl OpeningWorld {
+    fn capture(world: &World) -> Option<Self> {
+        let owner = world.get_non_send::<ProductionGpuBrainRuntimeResource>()?;
+        let live = owner.runtime.world();
+        let initial = &world.get_resource::<LiveBrainPresentationFrameResource>()?.current;
+        if !matches!(owner.runtime.manual_checkpoint_status(), crate::GpuManualCheckpointStatus::Idle)
+            || initial.authoritative_world_tick != live.tick()
+            || !initial.objects().eq(live.object_snapshot_map().values())
+        {
+            return None;
+        }
+        // First input follows the automatic artwork seeding. The applied
+        // hatch limit is projected later that frame, without player input.
+        let with_launch_limit =
+            world.get_resource::<super::settings_runtime::PlayerSettingsState>().and_then(|settings| {
+                let limit = settings.applied.gameplay.island_hatch_limit;
+                if live.island_hatch_limit()? == limit {
+                    return None;
+                }
+                let mut projected = owner.runtime.world_snapshot();
+                projected.set_island_hatch_limit(limit);
+                projected.canonical_signature_digest().ok()
+            });
+        Some(Self {
+            destination: world.get_resource::<Fvr05ProductionUxStateResource>()?.settings.runtime_save_path.clone(),
+            mode: world.get_resource::<ProductionGpuBrainTickScheduleResource>()?.run_mode(),
+            signature: live.canonical_signature_digest().ok()?,
+            with_launch_limit,
+        })
+    }
+
+    fn unchanged(&self, world: &World) -> bool {
+        let Some(owner) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() else { return false };
+        let runtime = &owner.runtime;
+        let ux = world.resource::<Fvr05ProductionUxStateResource>();
+        self.destination == ux.settings.runtime_save_path
+            && matches!(runtime.manual_checkpoint_status(), crate::GpuManualCheckpointStatus::Idle)
+            && world
+                .get_resource::<ProductionGpuBrainTickScheduleResource>()
+                .is_some_and(|s| s.is_paused() && !s.performance_failed() && s.run_mode() == self.mode)
+            && world.get_resource::<Messages<ProductionCuratedFounderResetCommand>>().is_none_or(Messages::is_empty)
+            && world.get_resource::<ProductionCuratedFounderResetResultResource>().is_none_or(|reset| {
+                matches!(reset.outcome, crate::gpu_live_runtime::CuratedFounderResetDispatchResult::Idle)
+            })
+            && runtime
+                .world()
+                .canonical_signature_digest()
+                .is_ok_and(|current| current == self.signature || Some(current) == self.with_launch_limit)
     }
 }
 
@@ -262,7 +327,11 @@ pub(crate) struct MenuState {
     garden_action: Option<Action>,
     sanctuary_rows: Vec<(Action, &'static str)>,
     sanctuary_busy: bool,
+    // Retain the offered pointer across Worlds, Back and cancelled loads.
+    offered_save: Option<(PathBuf, bool)>,
     pub(super) slot_to_load: Option<SelectedSave>,
+    #[cfg(feature = "gpu-runtime")]
+    opening_world: Option<OpeningWorld>,
     #[cfg(feature = "gpu-runtime")]
     quit: Option<QuitCheckpoint>,
     #[cfg(feature = "gpu-runtime")]
@@ -276,6 +345,8 @@ impl MenuState {
     }
     #[cfg(feature = "gpu-runtime")]
     pub(super) fn note_loaded_pause(&mut self, saved_paused: bool) {
+        self.offered_save = None;
+        self.opening_world = None;
         if self.screen != Screen::Closed && !self.external_pause {
             self.resume_on_close = !saved_paused;
         }
@@ -291,6 +362,10 @@ impl MenuState {
         self.captured = true;
     }
     fn close(&mut self, play: bool) -> bool {
+        #[cfg(feature = "gpu-runtime")]
+        {
+            self.opening_world = None;
+        }
         let resume = play || self.resume_on_close;
         self.screen = Screen::Closed;
         self.pending = None;
@@ -371,6 +446,7 @@ impl MenuState {
             Screen::QuitFailed => &QUIT_FAILED,
             Screen::QuitStopped => &QUIT_STOPPED,
             Screen::Stopped => &STOPPED,
+            Screen::Recovery => &RECOVERY,
             Screen::Settings | Screen::Closed => &[],
         }
     }
@@ -717,6 +793,16 @@ impl MenuState {
                 (Screen::QuitFailed, Some(Action::Quit)) => self.pending = Some(Action::Quit),
                 (Screen::QuitStopped, Some(Action::Back)) => self.show_quit_screen(Screen::Stopped),
                 (Screen::Stopped, Some(Action::Quit)) => self.show_quit_screen(Screen::QuitStopped),
+                (Screen::Stopped, Some(Action::Worlds)) => {
+                    // A terminal owner may inspect durable alternatives, but
+                    // must never enter editable Worlds or resume simulation.
+                    self.show_quit_screen(if availability == LoadAvailability::Ready && !conversation_open {
+                        Screen::Worlds
+                    } else {
+                        Screen::Recovery
+                    });
+                }
+                (Screen::Recovery, Some(Action::Back)) => self.show_quit_screen(Screen::Stopped),
                 (Screen::QuitFailed | Screen::QuitStopped, Some(Action::DiscardAndQuit)) => {
                     outcome.discard_and_quit = true;
                 }
@@ -1014,6 +1100,7 @@ fn spawn_ui(world: &mut World) {
         (Screen::QuitFailed, QUIT_WARNING, QUIT_FAILED.as_slice()),
         (Screen::QuitStopped, STOPPED_WARNING, QUIT_STOPPED.as_slice()),
         (Screen::Stopped, STOPPED_NOTICE, STOPPED.as_slice()),
+        (Screen::Recovery, RECOVERY_NOTICE, RECOVERY.as_slice()),
     ] {
         world
             .spawn((
@@ -1055,6 +1142,14 @@ fn spawn_ui(world: &mut World) {
                         }
                         Screen::Garden => garden_survey::mount(panel, &glyphs.sow),
                         Screen::Photos => field_camera::paper(panel, &glyphs.shutter),
+                        Screen::Recovery => {
+                            panel.spawn((
+                                SaveHeading(screen),
+                                paper::text(title, 16.0),
+                                Node { width: Val::Percent(100.0), ..default() },
+                                TextLayout::justify(Justify::Center),
+                            ));
+                        }
                         Screen::QuitSaving | Screen::QuitFailed | Screen::QuitStopped | Screen::Stopped => {
                             panel.spawn((
                                 paper::text(title, 16.0),
@@ -1168,16 +1263,19 @@ fn load_availability(
 ) -> LoadAvailability {
     #[cfg(feature = "gpu-runtime")]
     if let Some(rt) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
+        if world.get_resource::<ProductionGpuBrainTickScheduleResource>().is_some_and(|s| s.performance_failed()) {
+            return LoadAvailability::Unavailable;
+        }
         return runtime_load_availability(Some(&rt.runtime));
     }
     LoadAvailability::Unavailable
 }
 #[cfg(feature = "gpu-runtime")]
 fn runtime_load_availability(rt: Option<&crate::GpuLiveBrainRuntime>) -> LoadAvailability {
-    match rt {
-        Some(r) if r.persistence_idle_for_shutdown() => LoadAvailability::Ready,
-        Some(_) => LoadAvailability::Busy,
-        None => LoadAvailability::Unavailable,
+    match QuitPersistence::observe(rt) {
+        QuitPersistence::Idle => LoadAvailability::Ready,
+        QuitPersistence::Active => LoadAvailability::Busy,
+        QuitPersistence::Stopped => LoadAvailability::Unavailable,
     }
 }
 #[cfg(feature = "gpu-runtime")]
@@ -1196,11 +1294,34 @@ pub(crate) fn handle_input(world: &mut World) {
         report_quit_failure(world, "Runtime stopped while saving on quit".into());
     }
     let availability = load_availability(world);
+    #[cfg(feature = "gpu-runtime")]
+    if !world.resource::<MenuState>().initialized
+        && world.resource::<MenuState>().screen == Screen::Main
+        && availability == LoadAvailability::Ready
+    {
+        let opening = OpeningWorld::capture(world);
+        world.resource_mut::<MenuState>().opening_world = opening;
+    }
     handle_input_with_availability(world, availability);
+    #[cfg(feature = "gpu-runtime")]
+    if matches!(world.resource::<MenuState>().pending, Some(Action::Save | Action::Quit)) {
+        let mut menu = world.resource_mut::<MenuState>();
+        let opening = menu.opening_world.take();
+        let cold_quit = menu.pending == Some(Action::Quit) && menu.screen == Screen::Main && !menu.busy();
+        if cold_quit && availability == LoadAvailability::Ready && opening.is_some_and(|w| w.unchanged(world)) {
+            // A launcher restore is not a player save. Republishing it here
+            // would replace the player's most recent Continue choice.
+            world.resource_mut::<MenuState>().pending = None;
+            world.write_message(AppExit::Success);
+            return;
+        }
+    }
     // After a disconnect only the menu may still be runnable. Do not leave a
     // close request queued for a UX system that needs the missing runtime.
     #[cfg(feature = "gpu-runtime")]
-    if availability == LoadAvailability::Unavailable && world.resource::<MenuState>().pending == Some(Action::Quit) {
+    if world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_none()
+        && world.resource::<MenuState>().pending == Some(Action::Quit)
+    {
         report_quit_failure(world, "GPU runtime unavailable during quit".into());
     }
 }
@@ -1483,10 +1604,22 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         }
         god_hand::cancel_for_menu(world);
     }
+    apply_menu_pause(world, resume);
+    if !focused {
+        world.resource_mut::<MenuState>().captured = true;
+    }
+    if world.resource::<MenuState>().captured || world.resource::<MenuState>().conversation_capture {
+        if let Some(mut wheel) = world.get_resource_mut::<Messages<bevy::input::mouse::MouseWheel>>() {
+            wheel.clear();
+        }
+    }
+}
+
+fn apply_menu_pause(world: &mut World, resume: Option<bool>) {
     let modal = world.resource::<MenuState>().screen != Screen::Closed;
     #[cfg(feature = "gpu-runtime")]
     if let Some(mut sched) = world.get_resource_mut::<ProductionGpuBrainTickScheduleResource>() {
-        if modal {
+        if modal || resume == Some(false) {
             sched.pause_for_menu();
         } else if resume == Some(true) && sched.is_paused() {
             sched.toggle_playback();
@@ -1497,14 +1630,22 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
             ux.settings.paused = modal || resume == Some(false);
         }
     }
-    if !focused {
-        world.resource_mut::<MenuState>().captured = true;
-    }
-    if world.resource::<MenuState>().captured || world.resource::<MenuState>().conversation_capture {
-        if let Some(mut wheel) = world.get_resource_mut::<Messages<bevy::input::mouse::MouseWheel>>() {
-            wheel.clear();
+}
+
+/// The startup recovery picker already confirmed and admitted this world.
+/// Consume the initial menu, retaining the launch pause and input release gate.
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn finish_cold_load(world: &mut World) {
+    let resume = {
+        let mut menu = world.resource_mut::<MenuState>();
+        if menu.screen != Screen::Main || menu.busy() {
+            return;
         }
-    }
+        menu.offered_save = None;
+        menu.finish_load();
+        menu.close(false)
+    };
+    apply_menu_pause(world, Some(resume));
 }
 
 fn ui_cursor(world: &mut World) -> Option<Vec2> {
@@ -1633,6 +1774,7 @@ fn report_quit_failure(world: &mut World, message: String) {
 
 #[cfg(feature = "gpu-runtime")]
 fn poll_quit(world: &mut World) {
+    sanctuary::observe_queued_save(world);
     let Some(quit) = world.resource::<MenuState>().quit.as_ref() else { return };
     let (destination, tick) = (quit.destination.clone(), quit.tick);
     let res = (|| -> Result<bool, String> {
@@ -2007,6 +2149,7 @@ fn adapt_layout(world: &mut World, mut cached: Local<Option<(Screen, MenuLayout)
             | Screen::QuitFailed
             | Screen::QuitStopped
             | Screen::Stopped
+            | Screen::Recovery
     ) {
         let key = (screen, menu_layout(world, size));
         if cached.as_ref() == Some(&key) {

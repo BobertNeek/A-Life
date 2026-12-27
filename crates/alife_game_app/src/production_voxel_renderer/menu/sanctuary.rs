@@ -41,6 +41,13 @@ struct Catalog {
     slots: Vec<Slot>,
     unavailable: Vec<String>,
     newest: Option<(PathBuf, bool)>,
+    active_unavailable: bool,
+}
+
+enum ShelfChange {
+    #[cfg(feature = "gpu-runtime")]
+    Created(SelectedSave),
+    Retired(PathBuf),
 }
 
 fn slot_name(path: &Path, managed: bool) -> String {
@@ -73,7 +80,7 @@ pub(super) struct Shelf {
     #[cfg(feature = "gpu-runtime")]
     last_completed: Option<(PathBuf, alife_core::Tick)>,
     cameo: Option<Handle<Image>>,
-    operation: Option<Task<Result<Option<SelectedSave>, String>>>,
+    operation: Option<Task<Result<ShelfChange, String>>>,
     delete: Option<(PathBuf, String)>,
     seed: String,
     pub(super) edit_seed: bool,
@@ -145,17 +152,26 @@ fn is_plain_directory(path: &Path) -> bool {
     md.is_dir() && !md.file_type().is_symlink()
 }
 
-fn catalog(root: &Path, current: &Path, assets: &Path, main: bool, previous: Option<(PathBuf, bool)>) -> Catalog {
+/// The startup picker and in-game shelf share the same managed directories.
+/// The caller still has to verify the final file and its generation.
+pub(crate) fn recovery_world_paths(root: &Path) -> Vec<(usize, PathBuf)> {
     let mut paths = Vec::new();
     if is_plain_directory(root) {
         for i in 0..SLOT_COUNT {
             let folder = slot_dir(root, i);
             if is_plain_directory(&folder) {
-                paths.push((folder.join("sanctuary.json"), true));
+                paths.push((i + 1, folder.join("sanctuary.json")));
             }
         }
     }
-    if !paths.iter().any(|(path, _)| path == current) {
+    paths
+}
+
+fn catalog(root: &Path, current: &Path, assets: &Path, screen: Screen, previous: Option<(PathBuf, bool)>) -> Catalog {
+    let main = screen == Screen::Main;
+    let mut paths: Vec<_> = recovery_world_paths(root).into_iter().map(|(_, path)| (path, true)).collect();
+    // A linked or missing slot must not come back as an unmanaged Island.
+    if !(0..SLOT_COUNT).any(|i| slot_dir(root, i).join("sanctuary.json") == current) {
         paths.push((current.to_path_buf(), false));
     }
     // Rank the current Island even with a full shelf. A file we cannot stat
@@ -172,12 +188,11 @@ fn catalog(root: &Path, current: &Path, assets: &Path, main: bool, previous: Opt
         })
         .collect();
     candidates.sort_by_key(|(path, _, modified)| (*modified, path != current));
-    let mut result = Catalog::default();
+    let mut result =
+        Catalog { active_unavailable: !candidates.iter().any(|(path, _, _)| path == current), ..default() };
     // A previously offered save can disappear between opening Main and
     // pressing Continue. Its absence is different from an unused slot.
-    if let Some((path, managed)) = previous
-        .filter(|(path, _)| !candidates.iter().any(|(p, _, _)| p == path) && matches!(path.try_exists(), Ok(false)))
-    {
+    if let Some((path, managed)) = previous.filter(|(path, _)| !candidates.iter().any(|(p, _, _)| p == path)) {
         result.unavailable.push(slot_name(&path, managed));
         if main {
             result.newest = Some((path, managed));
@@ -187,10 +202,11 @@ fn catalog(root: &Path, current: &Path, assets: &Path, main: bool, previous: Opt
     // Rank first, then verify just that file for Continue. Older saves
     // require an explicit choice from the shelf.
     for (path, managed, modified) in candidates.into_iter().take(if main { 1 } else { SLOT_COUNT + 1 }) {
-        let slot = if main && modified.is_none() { None } else { card(&path, managed, assets, main) };
+        let slot = if main && modified.is_none() { None } else { card(&path, managed, assets, screen) };
         if let Some(slot) = slot {
             result.slots.push(slot);
         } else {
+            result.active_unavailable |= path == current;
             result.unavailable.push(slot_name(&path, managed));
         }
         if main {
@@ -228,7 +244,7 @@ fn verified_save(path: &Path, managed: bool, assets: &Path) -> Result<(SelectedS
     Ok((target, save))
 }
 
-fn card(path: &Path, managed: bool, assets: &Path, main: bool) -> Option<Slot> {
+fn card(path: &Path, managed: bool, assets: &Path, screen: Screen) -> Option<Slot> {
     let (target, save) = verified_save(path, managed, assets).ok()?;
     let residents = save
         .world
@@ -248,26 +264,27 @@ fn card(path: &Path, managed: bool, assets: &Path, main: bool) -> Option<Slot> {
         })
         .collect();
     let day = save.world.island_climate.map_or(1, |c| c.day);
-    let plate = if main { None } else { target.path.parent().and_then(field_camera::latest_near_save) };
-    Some(Slot { target, managed, day, residents, plate })
-}
-
-fn request_scan(shelf: &mut Shelf, ux: &Fvr05ProductionUxStateResource, screen: Screen) {
-    let (root, current, source) =
-        (directory(ux), PathBuf::from(&ux.settings.runtime_save_path), ux.source_save_path.clone());
-    let assets = ux.asset_root.clone();
-    let previous = if shelf.screen == Screen::Main && (shelf.continue_pending || screen == Screen::Worlds) {
-        shelf.catalog.newest.clone()
+    let plate = if matches!(screen, Screen::Worlds | Screen::NewWorld) {
+        target.path.parent().and_then(field_camera::latest_near_save)
     } else {
         None
     };
+    Some(Slot { target, managed, day, residents, plate })
+}
+
+fn request_scan(shelf: &mut Shelf, world: &World, screen: Screen) {
+    let ux = world.resource::<Fvr05ProductionUxStateResource>();
+    let (root, current, source) =
+        (directory(ux), PathBuf::from(&ux.settings.runtime_save_path), ux.source_save_path.clone());
+    let assets = ux.asset_root.clone();
+    let previous = world.resource::<MenuState>().offered_save.clone();
     if shelf.screen != Screen::Main || screen != Screen::Main {
         shelf.catalog = Catalog::default();
     }
     shelf.dirty = true;
     shelf.scan = Some(IoTaskPool::get().spawn(async move {
         let current = if matches!(current.try_exists(), Ok(false)) { source } else { current };
-        catalog(&root, &current, &assets, screen == Screen::Main, previous)
+        catalog(&root, &current, &assets, screen, previous)
     }));
 }
 
@@ -325,6 +342,19 @@ impl Controls<'_> {
     }
 }
 
+// Queued can become Complete between two menu inputs. Observe the actual
+// accepted request after UX dispatch, including repeat writes at one tick.
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn observe_queued_save(world: &mut World) {
+    if world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_some_and(|owner| {
+        matches!(owner.runtime.manual_checkpoint_status(), crate::GpuManualCheckpointStatus::Queued { .. })
+    }) {
+        if let Some(mut shelf) = world.get_resource_mut::<Shelf>() {
+            shelf.last_completed = None;
+        }
+    }
+}
+
 pub(super) fn prepare(world: &mut World) {
     let screen = world.resource::<MenuState>().screen;
     world.resource_scope(|world, mut shelf: Mut<Shelf>| {
@@ -358,8 +388,11 @@ pub(super) fn prepare(world: &mut World) {
         };
         #[cfg(not(feature = "gpu-runtime"))]
         let saved = false;
-        if (entering || saved) && matches!(screen, Screen::Worlds | Screen::Main | Screen::NewWorld) {
-            request_scan(&mut shelf, world.resource(), screen);
+        if saved {
+            world.resource_mut::<MenuState>().offered_save = None;
+        }
+        if (entering || saved) && matches!(screen, Screen::Worlds | Screen::Main | Screen::NewWorld | Screen::Recovery) {
+            request_scan(&mut shelf, world, screen);
         }
         #[cfg(feature = "gpu-runtime")]
         if entering && screen == Screen::NewWorld {
@@ -370,6 +403,16 @@ pub(super) fn prepare(world: &mut World) {
         let scan = shelf.scan.as_mut().and_then(|t| block_on(poll_once(t)));
         let scanned = scan.is_some();
         if let Some(catalog) = scan {
+            // Once the shelf has seen damage to the active save, do not
+            // silently abandon the live copy. Leave the exact CAS checks
+            // and the explicit quit failure choices in charge.
+            #[cfg(feature = "gpu-runtime")]
+            if catalog.active_unavailable {
+                world.resource_mut::<MenuState>().opening_world = None;
+            }
+            if screen == Screen::Main {
+                world.resource_mut::<MenuState>().offered_save = catalog.newest.clone();
+            }
             shelf.scan = None;
             shelf.catalog = catalog;
             shelf.dirty = true;
@@ -392,6 +435,22 @@ pub(super) fn prepare(world: &mut World) {
         } else if screen == Screen::ConfirmLoad {
             let prompt = world.resource::<MenuState>().slot_to_load.as_ref().map(|target| target.prompt.clone());
             set_save_heading(world, screen, prompt.as_deref().unwrap_or(LOAD_WARNING));
+        } else if screen == Screen::Recovery {
+            if shelf.scan.is_some() {
+                set_save_heading(world, screen, RECOVERY_NOTICE);
+            } else {
+                let mut text = if shelf.catalog.slots.is_empty() {
+                    "No verified saves".to_owned()
+                } else {
+                    let names: Vec<_> = shelf.catalog.slots.iter().map(Slot::name).collect();
+                    format!("Verified saves\n{}", names.join(", "))
+                };
+                if !shelf.catalog.unavailable.is_empty() {
+                    text.push_str(&format!("\nUnavailable\n{}", shelf.catalog.unavailable.join(", ")));
+                }
+                text.push_str("\n\nReopen the game to load a saved world.");
+                set_save_heading(world, screen, &text);
+            }
         }
 
         let mut rows = Vec::new();
@@ -767,12 +826,23 @@ pub(super) fn handle(
             shelf.operation = None;
             world.resource_mut::<MenuState>().sanctuary_busy = false;
             shelf.dirty = true;
-            request_scan(&mut shelf, world.resource(), screen);
             match result {
-                Ok(Some(target)) if screen == Screen::NewWorld => select_load(world, target, outcome, availability),
-                Ok(_) => {}
+                #[cfg(feature = "gpu-runtime")]
+                Ok(ShelfChange::Created(target)) => {
+                    world.resource_mut::<MenuState>().offered_save = None;
+                    if screen == Screen::NewWorld {
+                        select_load(world, target, outcome, availability);
+                    }
+                }
+                Ok(ShelfChange::Retired(path)) => {
+                    let mut menu = world.resource_mut::<MenuState>();
+                    if menu.offered_save.as_ref().is_some_and(|(offered, _)| *offered == path) {
+                        menu.offered_save = None;
+                    }
+                }
                 Err(err) => world.resource_mut::<Fvr05ProductionUxStateResource>().last_error = Some(err),
             }
+            request_scan(&mut shelf, world, screen);
         }
         let pending = world.resource::<MenuState>().pending;
         if matches!(pending, Some(Action::Continue | Action::Sanctuary(_))) {
@@ -785,7 +855,7 @@ pub(super) fn handle(
                 // A paused edit can be saved again at the same path and tick.
                 // Re-rank on demand, without waiting on filesystem I/O in Update.
                 shelf.continue_pending = true;
-                request_scan(&mut shelf, world.resource(), screen);
+                request_scan(&mut shelf, world, screen);
             } else {
                 outcome.load_error = availability.error();
             }
@@ -869,7 +939,7 @@ fn remove(world: &mut World, shelf: &mut Shelf, path: PathBuf) {
             return Err("World slot changed".into());
         }
         fs::rename(folder, root.join(format!("retired-{}", stamp()))).map_err(|e| e.to_string())?;
-        Ok(None)
+        Ok(ShelfChange::Retired(path))
     }));
 }
 
@@ -909,7 +979,7 @@ fn create(world: &mut World, shelf: &mut Shelf) {
             assets,
         };
         match crate::create_canonical_new_game_runtime_with_founder(req, founder) {
-            Ok(_) => verified_save(&save_path, true, &asset_root).map(|(target, _)| Some(target)),
+            Ok(_) => verified_save(&save_path, true, &asset_root).map(|(target, _)| ShelfChange::Created(target)),
             Err(e) => {
                 let _ = fs::remove_dir(folder);
                 Err(e.to_string())

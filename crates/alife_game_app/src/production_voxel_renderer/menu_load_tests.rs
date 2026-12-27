@@ -34,7 +34,7 @@ fn ready_input(world: &mut World) {
     handle_input_with_availability(world, LoadAvailability::Ready);
 }
 
-pub(super) fn input_app() -> App {
+pub(super) fn input_fixture() -> App {
     let mut app = App::new();
     app.insert_resource(ux())
         .init_resource::<MenuState>()
@@ -51,8 +51,36 @@ pub(super) fn input_app() -> App {
         .unwrap(),
     );
     spawn_ui(app.world_mut());
+    app
+}
+
+pub(super) fn input_app() -> App {
+    let mut app = input_fixture();
     app.add_systems(Update, (ready_input, (|mut r: ResMut<ReaderRuns>| r.0 += 1).run_if(world_input_allowed)).chain());
     app
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn confirmed_startup_load_releases_input_and_respects_pause() {
+    for (paused, external) in [(false, false), (true, false), (false, true)] {
+        let mut app = input_fixture();
+        let world = app.world_mut();
+        let mut schedule = ProductionGpuBrainTickScheduleResource::new(0);
+        schedule.pause_for_menu();
+        world.insert_resource(schedule);
+        let mut state = world.resource_mut::<MenuState>();
+        state.open(paused);
+        if external {
+            state.note_external_pause();
+        }
+        finish_cold_load(world);
+        let state = world.resource::<MenuState>();
+        assert_eq!(state.screen, Screen::Closed);
+        assert!(state.captured && state.release_gate && state.pending.is_none());
+        assert_eq!(world.resource::<ProductionGpuBrainTickScheduleResource>().is_paused(), paused || external);
+        assert_eq!(world.resource::<Fvr05ProductionUxStateResource>().settings.paused, paused || external);
+    }
 }
 
 fn frame(app: &mut App, codes: &[KeyCode], repeat: bool) {
