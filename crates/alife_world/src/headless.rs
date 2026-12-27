@@ -237,7 +237,12 @@ impl WorldObject {
             id: self.id,
             position: self.position,
             radius: self.radius,
-            box_half_height: flat_shape.map(|[width, height, _]| self.radius * height / width),
+            shape: match flat_shape {
+                Some([width, height, _]) => SightShape::Flat { half_height: self.radius * height / width },
+                // Keep solid barriers, peers and transparent targets on the existing sample-point rule.
+                None if self.kind == WorldObjectKind::Obstacle || !self.blocks_sight() => SightShape::SampledSphere,
+                None => SightShape::RoundObject,
+            },
         }
     }
     pub const fn is_consumed(&self) -> bool {
@@ -1022,26 +1027,51 @@ impl HeadlessPerceptionTiming {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum SightShape {
+    RoundObject,
+    SampledSphere,
+    Flat { half_height: f32 },
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(super) struct SightBounds {
     id: WorldEntityId,
     position: Vec3f,
     radius: f32,
-    box_half_height: Option<f32>,
+    shape: SightShape,
 }
 
 impl SightBounds {
     fn sample_height(self) -> f32 {
-        self.box_half_height.unwrap_or(self.radius * 0.5)
+        match self.shape {
+            SightShape::Flat { half_height } => half_height,
+            _ => self.radius * 0.5,
+        }
     }
     fn hit(self, origin: Vec3f, direction: Vec3f, nearest: f32) -> Option<f32> {
         let p = self.position;
         let r = self.radius;
-        if let Some(h) = self.box_half_height {
+        if let SightShape::Flat { half_height: h } = self.shape {
             sight_box_hit(origin, direction, [p.x - r, p.z - r, p.x + r, p.z + r, p.y, p.y + 2.0 * h], nearest)
         } else {
             let center = Vec3f::new(p.x, p.y + self.sample_height(), p.z);
             sight_sphere_hit(origin, direction, center, r, nearest)
         }
+    }
+
+    fn occluding_hit(self, origin: Vec3f, direction: Vec3f, nearest: f32, target: Option<&Self>) -> Option<f32> {
+        let hit = self.hit(origin, direction, nearest)?;
+        // On a ray ending at the target center, a competing hit after entry into
+        // the target is inside both spheres. Compare the same intersections even
+        // for exact ties. Discard this hit *before* reducing the ray length so
+        // a wall or terrain farther along the ray can still block the sample.
+        if matches!(self.shape, SightShape::RoundObject)
+            && target
+                .is_some_and(|t| matches!(t.shape, SightShape::RoundObject) && t.hit(origin, direction, hit).is_some())
+        {
+            return None;
+        }
+        Some(hit)
     }
 }
 
@@ -5187,20 +5217,25 @@ impl HeadlessWorld {
             }
         }
         let eye = Vec3f::new(observer.position.x, observer.position.y + VISION_EYE_HEIGHT, observer.position.z);
-        let target_point = Vec3f::new(
-            target.position.x,
-            target.position.y + target.sight_bounds(self).sample_height(),
-            target.position.z,
-        );
+        let bounds = target.sight_bounds(self);
+        let target_point = Vec3f::new(target.position.x, target.position.y + bounds.sample_height(), target.position.z);
         let to_target = subtract(target_point, eye);
         let range = distance(eye, target_point);
         if range <= target.radius {
             return true;
         }
         let direction = scale(to_target, 1.0 / range);
-        self.first_sight_hit_with_surface_inner(eye, direction, range, observer.id, Some(target.id), index, opaque_ids)
-            .map(|(hit, _)| hit)
-            .is_none_or(|hit| hit >= range - target.radius * 0.25)
+        self.first_sight_hit_with_surface_inner(
+            eye,
+            direction,
+            range,
+            observer.id,
+            Some(target.id),
+            index,
+            opaque_ids,
+            Some(&bounds),
+        )
+        .is_none_or(|(hit, _)| hit >= range - target.radius * 0.25)
     }
 
     fn build_observer_sight_cache(
@@ -5360,11 +5395,8 @@ impl HeadlessWorld {
             }
         }
         let eye = cache.eye;
-        let target_point = Vec3f::new(
-            target.position.x,
-            target.position.y + target.sight_bounds(self).sample_height(),
-            target.position.z,
-        );
+        let bounds = target.sight_bounds(self);
+        let target_point = Vec3f::new(target.position.x, target.position.y + bounds.sample_height(), target.position.z);
         if (target_point.y - eye.y).abs() > cache.max_vertical_reach {
             return self.object_in_sight_indexed(observer, target, index);
         }
@@ -5391,7 +5423,7 @@ impl HeadlessWorld {
             if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
                 continue;
             }
-            if let Some(hit) = occluder.hit(eye, direction, nearest) {
+            if let Some(hit) = occluder.occluding_hit(eye, direction, nearest, Some(&bounds)) {
                 if hit < cutoff {
                     return false;
                 }
@@ -5699,7 +5731,8 @@ impl HeadlessWorld {
         target: Option<WorldEntityId>,
         index: Option<&HeadlessPerceptionBatchIndex>,
     ) -> Option<(f32, bool)> {
-        self.first_sight_hit_with_surface_inner(origin, direction, max_range, observer, target, index, None)
+        // Terrain fans and autonomous critters request raw intersections, even when skipping an ID.
+        self.first_sight_hit_with_surface_inner(origin, direction, max_range, observer, target, index, None, None)
     }
     #[allow(clippy::too_many_arguments)]
     fn first_sight_hit_with_surface_inner(
@@ -5711,6 +5744,7 @@ impl HeadlessWorld {
         target: Option<WorldEntityId>,
         index: Option<&HeadlessPerceptionBatchIndex>,
         opaque_ids: Option<&[u64]>,
+        target_bounds: Option<&SightBounds>,
     ) -> Option<(f32, bool)> {
         let mut nearest = max_range;
         let mut found = false;
@@ -5761,7 +5795,7 @@ impl HeadlessWorld {
                                                 continue;
                                             }
                                         }
-                                        let hit = occluder.hit(origin, direction, nearest);
+                                        let hit = occluder.occluding_hit(origin, direction, nearest, target_bounds);
                                         if let Some(hit) = hit {
                                             nearest = hit;
                                             found = true;
@@ -5787,7 +5821,7 @@ impl HeadlessWorld {
                         return;
                     }
                 }
-                let hit = object.sight_bounds(self).hit(origin, direction, nearest);
+                let hit = object.sight_bounds(self).occluding_hit(origin, direction, nearest, target_bounds);
                 if let Some(hit) = hit {
                     nearest = hit;
                     found = true;
@@ -12061,5 +12095,7 @@ fn motion_sphere_entry(start: Vec3f, end: Vec3f, center: Vec3f, radius: f32) -> 
 mod body_clearance_tests;
 #[cfg(test)]
 mod lifecycle_safety_tests;
+#[cfg(test)]
+mod object_sight_tests;
 
 mod translation_budget;
