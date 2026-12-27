@@ -35,7 +35,7 @@ fn open_durability(save_path: &Path, asset_root: &Path) -> Result<GpuLiveCheckpo
 }
 
 impl GpuLiveCheckpointDurability {
-    // Only an independent copy may fail without stopping the live writer.
+    // After publication only an independent copy may fail without stopping the live writer.
     // Reopen the exact generation and journal on the worker before allowing
     // another request. A conflict or an uncertain commit is always terminal.
     pub(super) fn manual_copy_failure_is_recoverable(
@@ -486,18 +486,24 @@ impl GpuLiveBrainRuntime {
         )
     }
 
+    pub(super) fn checkpoint_waits_for_journal(&self) -> bool {
+        self.exact_checkpoint_waiting_for_sleep_journal || self.manual_checkpoint_waiting_for_sleep_journal.is_some()
+    }
+
     pub(super) fn resume_exact_checkpoint_after_sleep_journal_drain(&mut self) -> Result<(), GameAppShellError> {
         if self.sleep_journal_publication_worker.is_some()
             || !self.pending_sleep_journal_entries.is_empty()
-            || !self.exact_checkpoint_waiting_for_sleep_journal
+            || !self.checkpoint_waits_for_journal()
         {
             return Ok(());
         }
-        self.exact_checkpoint_waiting_for_sleep_journal = false;
         if let Some(dest) = self.manual_checkpoint_waiting_for_sleep_journal.take() {
-            // The manual request starts its own capture after the drain.
-            self.request_manual_checkpoint(dest).inspect_err(|error| self.fail_queued_manual_checkpoint(error))?;
+            // A simultaneous automatic request still requires this publication.
+            let result = self.request_manual_checkpoint(dest);
+            self.exact_checkpoint_waiting_for_sleep_journal = false;
+            result.inspect_err(|error| self.fail_queued_manual_checkpoint(error))?;
         } else {
+            self.exact_checkpoint_waiting_for_sleep_journal = false;
             self.request_exact_population_checkpoint()?;
         }
         Ok(())
@@ -612,7 +618,7 @@ impl GpuLiveBrainRuntime {
     pub(crate) fn persistence_idle_for_shutdown(&self) -> bool {
         self.sleep_journal_publication_worker.is_none()
             && self.pending_sleep_journal_entries.is_empty()
-            && !self.exact_checkpoint_waiting_for_sleep_journal
+            && !self.checkpoint_waits_for_journal()
             && !self.exact_checkpoint_coordinator.is_active()
             && matches!(self.exact_checkpoint_work, ExactPopulationCheckpointRuntimeWorkV1::Idle)
     }
@@ -683,6 +689,13 @@ impl GpuLiveBrainRuntime {
     }
 
     pub(super) fn request_exact_population_checkpoint(&mut self) -> Result<(), GameAppShellError> {
+        self.start_population_checkpoint(ExactCheckpointOrigin::Automatic)
+    }
+
+    pub(super) fn start_population_checkpoint(
+        &mut self,
+        origin: ExactCheckpointOrigin,
+    ) -> Result<(), GameAppShellError> {
         self.backend.ensure_neural_actions_available()?;
         if let Some(active) = self.exact_checkpoint_coordinator.active_identity() {
             let digest = active.expected_base_digest.clone();
@@ -697,31 +710,41 @@ impl GpuLiveBrainRuntime {
         let Some(durability) = self.checkpoint_durability.as_ref() else { return Ok(()) };
         let tick = self.world.tick();
         let expected_base_digest = durability.published.digest.as_str().to_string();
-        let ExactCheckpointRequestDispositionV1::Started { transaction_id } =
-            self.exact_checkpoint_coordinator.request_exact(tick, expected_base_digest.clone())?
-        else {
-            return Ok(());
+        let transaction_id = match origin {
+            ExactCheckpointOrigin::Manual => {
+                self.exact_checkpoint_coordinator.start_manual_capture(tick, expected_base_digest.clone())?
+            }
+            ExactCheckpointOrigin::Automatic => {
+                let ExactCheckpointRequestDispositionV1::Started { transaction_id } =
+                    self.exact_checkpoint_coordinator.request_exact(tick, expected_base_digest.clone())?
+                else {
+                    return Ok(());
+                };
+                transaction_id
+            }
         };
         self.exact_checkpoint_transaction_started_at = self.performance_measurement_enabled.then(Instant::now);
         self.performance_metrics.exact_checkpoint_transactions_started =
             self.performance_metrics.exact_checkpoint_transactions_started.saturating_add(1);
         let result = (|| {
-            let base = self
-                .checkpoint_durability
-                .as_ref()
-                .ok_or(ScaffoldContractError::MissingPhaseData)?
-                .published
-                .save
-                .clone();
-            let host = self.freeze_exact_population_host_snapshot(base)?;
+            let base =
+                self.checkpoint_durability.as_ref().ok_or(ScaffoldContractError::MissingPhaseData)?.published.clone();
+            let host = self.freeze_exact_population_host_snapshot(base.save.clone())?;
             let cap = BrainCapacityClass::production_for_id(self.brain_class.default_class_id())?;
             let context = GpuExactCheckpointTransactionContextV1::capture(self.backend.backend(), &cap)?;
             let handles: Vec<_> = self.handles.values().copied().collect();
             self.post_irreversible_gpu_commit_fail_stop_armed = true;
             let ticket = self.backend.submit_exact_population_capture(tick, transaction_id, &handles)?;
-            // A fresh save, even at the same paused tick, supersedes the old
-            // permit. Its own validated Completed boundary can be parked again.
-            self.paused_completed_sleep_permit = None;
+            let paused_permit = self.paused_completed_sleep_permit.take();
+            let authorities = std::mem::take(&mut self.sleep_journal_neural_authorities);
+            self.manual_checkpoint_precommit =
+                (origin == ExactCheckpointOrigin::Manual).then_some(ManualCheckpointPrecommit {
+                    transaction_id,
+                    base,
+                    paused_permit,
+                    authorities,
+                    captured_edges: Vec::new(),
+                });
             let captured_edges: Vec<_> = host
                 .brains
                 .iter()
@@ -732,7 +755,6 @@ impl GpuLiveBrainRuntime {
                 .collect();
             self.performance_metrics.sleep_checkpoint_capture_calls =
                 self.performance_metrics.sleep_checkpoint_capture_calls.saturating_add(1);
-            self.sleep_journal_neural_authorities.clear();
             self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::Capture {
                 transaction_id,
                 expected_base_digest,
@@ -741,7 +763,11 @@ impl GpuLiveBrainRuntime {
                 ticket,
             };
             for raw in captured_edges {
-                self.pending_recovery_sleep_edges.remove(&raw);
+                if let Some(edge) = self.pending_recovery_sleep_edges.remove(&raw) {
+                    if let Some(saved) = &mut self.manual_checkpoint_precommit {
+                        saved.captured_edges.push((raw, edge));
+                    }
+                }
             }
             Ok::<_, GameAppShellError>(())
         })();
@@ -870,7 +896,11 @@ impl GpuLiveBrainRuntime {
             let reference = durability.prospective_durable_reference(&rep)?;
             let permit = self.backend.prevalidate_durable_checkpoint(reference)?;
             let pub_t0 = measure.then(Instant::now);
-            let res = durability.publish(rep).map(|_| permit);
+            let res = durability.publish(rep).and_then(|published| {
+                published
+                    .map(|_| permit)
+                    .ok_or_else(|| invalid_frontend("Required GPU checkpoint publication lock unavailable"))
+            });
             self.performance_metrics.sleep_checkpoint_publish_calls =
                 self.performance_metrics.sleep_checkpoint_publish_calls.saturating_add(1);
             record_optional_elapsed_ns(&mut self.performance_metrics.sleep_checkpoint_publish_wall_ns, pub_t0);
@@ -902,7 +932,7 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
-    fn completed_sleep_needs_tick(
+    pub(super) fn completed_sleep_needs_tick(
         &self,
         permit: &DurableCompletedCheckpointPermitV1,
     ) -> Result<bool, ScaffoldContractError> {

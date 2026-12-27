@@ -25,6 +25,8 @@ mod journal_capacity_tests;
 mod live_policy;
 #[cfg(all(test, not(feature = "foundation-training")))]
 mod locomotion_trace;
+#[cfg(all(test, feature = "gpu-tests", windows))]
+mod manual_publication_tests;
 mod neural_receptor_cache;
 #[cfg(test)]
 mod newborn_admission_tests;
@@ -71,8 +73,8 @@ use durability_hold::{
 use neural_receptor_cache::ResidentNeuralReceptors;
 
 use exact_population_checkpoint::{
-    ExactCheckpointRequestDispositionV1, ExactPopulationCheckpointCoordinatorV1, ExactPopulationCheckpointStageV1,
-    ManualCheckpointRequestV1,
+    ExactCheckpointOrigin, ExactCheckpointRequestDispositionV1, ExactPopulationCheckpointCoordinatorV1,
+    ExactPopulationCheckpointStageV1, ManualCheckpointRequestV1,
 };
 
 use std::{
@@ -1593,7 +1595,7 @@ enum ExactPopulationCheckpointRuntimeWorkV1 {
     },
     Finalizing {
         transaction_id: u64,
-        report: ExactPopulationCheckpointWorkerFinalV1,
+        report: ExactCheckpointJoinReport,
         join_handle: JoinHandle<()>,
         journal_commit: Option<ExactPopulationCheckpointJournalCommitV1>,
     },
@@ -1725,6 +1727,7 @@ struct ExactPopulationCheckpointJournalCommitV1 {
 
 enum ExactPopulationCheckpointWorkerEventV1 {
     ManifestPrepared(ExactPopulationCheckpointWorkerPreparedV1),
+    LockBlockedBeforeCommit { transaction_id: u64, durability: GpuLiveCheckpointDurability },
     ExactPublished(ExactPopulationCheckpointWorkerSuccessV1),
     Final(ExactPopulationCheckpointWorkerFinalV1),
 }
@@ -1883,6 +1886,22 @@ struct ExactPopulationCheckpointWorkerFinalV1 {
     durability: GpuLiveCheckpointDurability,
     result: Result<(), GameAppShellError>,
     manual_completion: Option<ManualCheckpointCompletionV1>,
+}
+
+enum ExactCheckpointJoinReport {
+    Finished(ExactPopulationCheckpointWorkerFinalV1),
+    LockBlockedBeforeCommit(GpuLiveCheckpointDurability),
+}
+
+// Capture consumes these records in anticipation of a new durable generation.
+// Only a verified, unpublished manual transaction can return them to the same
+// live runtime. Never replace the world, GPU state or later player edits.
+struct ManualCheckpointPrecommit {
+    transaction_id: u64,
+    base: GpuLoadedSaveManifest,
+    paused_permit: Option<Box<DurableCompletedCheckpointPermitV1>>,
+    authorities: BTreeMap<u64, SleepJournalNeuralAuthority>,
+    captured_edges: Vec<(u64, PendingRecoverySleepEdge)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2102,11 +2121,13 @@ fn spawn_exact_population_checkpoint_worker(
             }
         }
         let published = (|| {
-            let durable_reference = durability.publish(replacement)?;
+            let Some(durable_reference) = durability.publish(replacement)? else {
+                return Ok(None);
+            };
             if durable_reference != prepared.prospective_durable_reference {
                 return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
             }
-            Ok(ExactPopulationCheckpointWorkerSuccessV1 {
+            Ok(Some(ExactPopulationCheckpointWorkerSuccessV1 {
                 transaction_id: prepared.transaction_id,
                 checkpoint_tick: prepared.checkpoint_tick,
                 expected_base_digest: prepared.expected_base_digest.clone(),
@@ -2116,10 +2137,17 @@ fn spawn_exact_population_checkpoint_worker(
                 published: durability.published.clone(),
                 exact_neural_captures: prepared.exact_neural_captures,
                 captured_journal_authorities: prepared.captured_journal_authorities.clone(),
-            })
+            }))
         })();
         let success = match published {
-            Ok(success) => success,
+            Ok(Some(success)) => success,
+            Ok(None) => {
+                let _ = event_sender.send(ExactPopulationCheckpointWorkerEventV1::LockBlockedBeforeCommit {
+                    transaction_id,
+                    durability,
+                });
+                return;
+            }
             Err(error) => {
                 let _ = event_sender.send(ExactPopulationCheckpointWorkerEventV1::Final(
                     ExactPopulationCheckpointWorkerFinalV1 { durability, result: Err(error), manual_completion: None },
@@ -2435,8 +2463,25 @@ impl GpuLiveCheckpointDurability {
         Self::durable_reference_for(replacement, digest.as_str())
     }
 
-    fn publish(&mut self, replacement: PortableSaveFile) -> Result<DurableGpuCheckpointRef, GameAppShellError> {
-        let (_, published) = self.durable_manifest.compare_and_swap_loaded(&self.published.digest, &replacement)?;
+    fn publish(&mut self, replacement: PortableSaveFile) -> Result<Option<DurableGpuCheckpointRef>, GameAppShellError> {
+        let Some((_, published)) =
+            self.durable_manifest.compare_and_swap_loaded_for_checkpoint(&self.published.digest, &replacement)?
+        else {
+            // Only the lock operation can return None. Reconcile the physical
+            // generation (including a restored journal) on the worker. A legacy
+            // sidecar has no generation binding, so only an empty one is safe.
+            let current = self.durable_manifest.load()?;
+            let journal = self.durable_manifest.load_sleep_transaction_journal(&current)?;
+            if current.digest != self.published.digest
+                || !current.same_exact_save(&self.published)
+                || journal.entries.len() != self.durable_manifest.published_journal_len(&self.published)?
+                || (current.authority_generation().is_none()
+                    && (self.sleep_journal_entry_count != 0 || !journal.entries.is_empty()))
+            {
+                return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+            }
+            return Ok(None);
+        };
         if published.save != replacement {
             return Err(GameAppShellError::InvalidProductionFrontend {
                 message: "published GPU checkpoint save differs from its validated replacement".to_string(),
@@ -2445,7 +2490,7 @@ impl GpuLiveCheckpointDurability {
         let count = self.durable_manifest.published_journal_len(&published)?;
         self.published = published;
         self.sleep_journal_entry_count = count;
-        self.durable_reference()
+        self.durable_reference().map(Some)
     }
 
     #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
@@ -3942,6 +3987,7 @@ pub struct GpuLiveBrainRuntime {
     canonical_save_id: Option<String>,
     manual_checkpoint_status: GpuManualCheckpointStatus,
     exact_checkpoint_coordinator: ExactPopulationCheckpointCoordinatorV1,
+    manual_checkpoint_precommit: Option<ManualCheckpointPrecommit>,
     exact_checkpoint_work: ExactPopulationCheckpointRuntimeWorkV1,
     paused_completed_sleep_permit: Option<Box<DurableCompletedCheckpointPermitV1>>,
     lineage_library: Option<LineageLibrary>,
@@ -6152,6 +6198,7 @@ impl GpuLiveBrainRuntime {
             canonical_save_id: None,
             manual_checkpoint_status: GpuManualCheckpointStatus::Idle,
             exact_checkpoint_coordinator: ExactPopulationCheckpointCoordinatorV1::default(),
+            manual_checkpoint_precommit: None,
             exact_checkpoint_work: ExactPopulationCheckpointRuntimeWorkV1::Idle,
             paused_completed_sleep_permit: None,
             lineage_library,
@@ -7624,7 +7671,7 @@ impl GpuLiveBrainRuntime {
         self.backend.ensure_neural_actions_available()?;
         self.post_irreversible_gpu_commit_fail_stop_armed = false;
         self.poll_sleep_journal_publication()?;
-        if self.exact_checkpoint_waiting_for_sleep_journal {
+        if self.checkpoint_waits_for_journal() {
             return Ok(GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointPublicationPending));
         }
         let checkpoint_poll_started = self.performance_measurement_enabled.then(Instant::now);
@@ -7763,13 +7810,17 @@ impl GpuLiveBrainRuntime {
                     Err(ScaffoldContractError::ConsolidationGenerationMismatch.into())
                 };
             }
-            self.exact_checkpoint_waiting_for_sleep_journal = true;
             self.manual_checkpoint_waiting_for_sleep_journal = Some(destination.clone());
             self.manual_checkpoint_status = GpuManualCheckpointStatus::Queued { destination, checkpoint_tick };
             return Ok(GpuManualCheckpointRequestDisposition::Queued);
         }
         if !self.exact_checkpoint_coordinator.is_active() {
-            self.request_exact_population_checkpoint()?;
+            let origin = if self.exact_checkpoint_waiting_for_sleep_journal {
+                ExactCheckpointOrigin::Automatic
+            } else {
+                ExactCheckpointOrigin::Manual
+            };
+            self.start_population_checkpoint(origin)?;
         }
         self.exact_checkpoint_coordinator.active_identity().ok_or(ScaffoldContractError::MissingPhaseData)?;
         let disposition = self.exact_checkpoint_coordinator.request_manual(ManualCheckpointRequestV1 {

@@ -62,6 +62,12 @@ impl ManualCheckpointRequestV1 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExactCheckpointOrigin {
+    Automatic,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExactCheckpointRequestDispositionV1 {
     Started { transaction_id: u64 },
     CoalescedWithActive,
@@ -76,8 +82,10 @@ pub(super) enum ExactCheckpointRequestDispositionV1 {
 pub(super) struct ExactPopulationCheckpointCoordinatorV1 {
     next_transaction_id: u64,
     active: Option<ExactPopulationCheckpointIdentityV1>,
+    last_completed: Option<ExactPopulationCheckpointIdentityV1>,
+    origin: ExactCheckpointOrigin,
     stage: ExactPopulationCheckpointStageV1,
-    checkpoint_needed_after_current: bool,
+    follow_up: Option<ExactCheckpointOrigin>,
     pending_manual: Option<ManualCheckpointRequestV1>,
 }
 
@@ -86,8 +94,10 @@ impl Default for ExactPopulationCheckpointCoordinatorV1 {
         Self {
             next_transaction_id: 1,
             active: None,
+            last_completed: None,
+            origin: ExactCheckpointOrigin::Automatic,
             stage: ExactPopulationCheckpointStageV1::Idle,
-            checkpoint_needed_after_current: false,
+            follow_up: None,
             pending_manual: None,
         }
     }
@@ -111,7 +121,14 @@ impl ExactPopulationCheckpointCoordinatorV1 {
 
     #[cfg(any(test, feature = "gpu-tests"))]
     pub(super) const fn checkpoint_needed_after_current(&self) -> bool {
-        self.checkpoint_needed_after_current
+        self.follow_up.is_some()
+    }
+
+    pub(super) fn manual_publication_only(&self) -> bool {
+        self.stage == ExactPopulationCheckpointStageV1::ManifestPrepared
+            && self.origin == ExactCheckpointOrigin::Manual
+            && self.follow_up != Some(ExactCheckpointOrigin::Automatic)
+            && self.pending_manual.is_some()
     }
 
     fn start_transaction(
@@ -124,6 +141,7 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         let next = tx.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
         let identity = ExactPopulationCheckpointIdentityV1::try_new(tx, checkpoint_tick, expected_base_digest)?;
         self.active = Some(identity);
+        self.origin = ExactCheckpointOrigin::Automatic;
         self.next_transaction_id = next;
         self.stage = initial_stage;
         Ok(tx)
@@ -140,13 +158,14 @@ impl ExactPopulationCheckpointCoordinatorV1 {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
         if let Some(active) = &self.active {
+            // Even a same-tick automatic obligation makes this capture mandatory.
+            self.origin = ExactCheckpointOrigin::Automatic;
             if active.checkpoint_tick == checkpoint_tick && active.expected_base_digest == expected_base_digest {
                 return Ok(D::CoalescedWithActive);
             }
-            return Ok(if self.checkpoint_needed_after_current {
+            return Ok(if self.follow_up.replace(ExactCheckpointOrigin::Automatic).is_some() {
                 D::FollowUpAlreadyQueued
             } else {
-                self.checkpoint_needed_after_current = true;
                 D::FollowUpQueued
             });
         }
@@ -157,6 +176,52 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         Ok(D::Started { transaction_id })
     }
 
+    pub(super) fn start_manual_capture(
+        &mut self,
+        checkpoint_tick: Tick,
+        expected_base_digest: String,
+    ) -> Result<u64, ScaffoldContractError> {
+        if self.active.is_some() || self.stage != ExactPopulationCheckpointStageV1::Idle {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
+        let tx = self.start_transaction(
+            checkpoint_tick,
+            expected_base_digest,
+            ExactPopulationCheckpointStageV1::CaptureSubmitted,
+        )?;
+        self.origin = ExactCheckpointOrigin::Manual;
+        Ok(tx)
+    }
+
+    /// Only the joined worker's verified pre-CAS refusal may take this edge.
+    /// A coalesced manual request also fails and must be explicitly resubmitted.
+    /// The consumed capture generation is never reused, even at the same tick.
+    pub(super) fn cancel_unpublished_manual(
+        &mut self,
+        transaction_id: u64,
+        base: &str,
+        destination: &std::path::Path,
+        checkpoint_tick: Tick,
+    ) -> Result<(), ScaffoldContractError> {
+        if !self.manual_publication_only()
+            || !self
+                .active
+                .as_ref()
+                .is_some_and(|id| id.transaction_id == transaction_id && id.expected_base_digest == base)
+            || !self
+                .pending_manual
+                .as_ref()
+                .is_some_and(|request| request.destination == destination && request.checkpoint_tick == checkpoint_tick)
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
+        self.active = None;
+        self.pending_manual = None;
+        self.follow_up = None;
+        self.stage = ExactPopulationCheckpointStageV1::Idle;
+        Ok(())
+    }
+
     /// Resume only the journal half of the last installed permit. Its GPU
     /// generation was already consumed by capture or restore admission.
     pub(super) fn resume_completed_sleep_permit(
@@ -165,16 +230,20 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         checkpoint_tick: Tick,
         expected_base_digest: String,
     ) -> Result<(), ScaffoldContractError> {
+        // A refused precommit capture consumes its GPU generation but cannot
+        // supersede an installed permit. Require the full last completed identity.
+        let identity =
+            ExactPopulationCheckpointIdentityV1::try_new(transaction_id, checkpoint_tick, expected_base_digest)?;
         if self.stage != ExactPopulationCheckpointStageV1::Idle
             || self.active.is_some()
             || self.pending_manual.is_some()
-            || self.checkpoint_needed_after_current
-            || transaction_id.checked_add(1) != Some(self.next_transaction_id)
+            || self.follow_up.is_some()
+            || self.last_completed.as_ref() != Some(&identity)
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
-        self.active =
-            Some(ExactPopulationCheckpointIdentityV1::try_new(transaction_id, checkpoint_tick, expected_base_digest)?);
+        self.active = Some(identity);
+        self.origin = ExactCheckpointOrigin::Automatic;
         self.stage = ExactPopulationCheckpointStageV1::DurablePermitInstalled;
         Ok(())
     }
@@ -223,7 +292,7 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         if matches!(self.stage, S::DeferredJournalPublishing | S::Complete)
             || self.pending_manual.as_ref().is_some_and(|r| !r.covered_by(active))
         {
-            self.checkpoint_needed_after_current = true;
+            self.follow_up.get_or_insert(ExactCheckpointOrigin::Manual);
         }
         disposition
     }
@@ -266,22 +335,23 @@ impl ExactPopulationCheckpointCoordinatorV1 {
         Ok(self.pending_manual.take())
     }
 
-    pub(super) fn finish(&mut self) -> Result<bool, ScaffoldContractError> {
+    pub(super) fn finish(&mut self) -> Result<Option<ExactCheckpointOrigin>, ScaffoldContractError> {
         if self.stage != ExactPopulationCheckpointStageV1::Complete
             || self.active.is_none()
-            || (self.pending_manual.is_some() && !self.checkpoint_needed_after_current)
+            || (self.pending_manual.is_some() && self.follow_up.is_none())
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
         }
-        self.active = None;
+        self.last_completed = self.active.take();
         self.stage = ExactPopulationCheckpointStageV1::Idle;
-        Ok(std::mem::take(&mut self.checkpoint_needed_after_current))
+        Ok(self.follow_up.take())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ExactCheckpointOrigin::{Automatic, Manual};
     use ExactCheckpointRequestDispositionV1 as D;
     use ExactPopulationCheckpointStageV1 as S;
 
@@ -317,10 +387,10 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(c.request_manual(request.clone()), D::ManualCoalesced);
         }
-        assert_eq!(publish(&mut c), (None, true));
+        assert_eq!(publish(&mut c), (None, Some(Manual)));
         assert!(c.manual_pending());
         c.request_exact(tick, "after".into()).unwrap();
-        assert_eq!(publish(&mut c), (Some(request), false));
+        assert_eq!(publish(&mut c), (Some(request), None));
         assert!(!c.manual_pending());
     }
 
@@ -345,7 +415,7 @@ mod tests {
         ] {
             c.transition(stage).unwrap();
         }
-        assert!(c.finish().unwrap());
+        assert_eq!(c.finish().unwrap(), Some(Automatic));
         assert_eq!(c.stage(), S::Idle);
 
         // An invalid follow-up must leave the coordinator idle and retryable.
@@ -387,7 +457,7 @@ mod tests {
         let finish = |c: &mut ExactPopulationCheckpointCoordinatorV1| {
             c.transition(S::DeferredJournalPublishing).unwrap();
             c.transition(S::Complete).unwrap();
-            assert!(!c.finish().unwrap());
+            assert_eq!(c.finish().unwrap(), None);
         };
         let first = c.admit_durable_recommit(tick, "first".into()).unwrap();
         assert!(c.resume_completed_sleep_permit(first, tick, "first".into()).is_err());
@@ -403,5 +473,77 @@ mod tests {
         assert_eq!(c.take_pending_manual_after_durable_permit().unwrap(), None);
         finish(&mut c);
         assert_eq!(c.request_exact(tick, "next".into()).unwrap(), D::Started { transaction_id: second + 1 });
+    }
+
+    fn prepare_manual(c: &mut ExactPopulationCheckpointCoordinatorV1, tick: Tick) -> u64 {
+        let transaction_id = c.start_manual_capture(tick, "base".into()).unwrap();
+        assert_eq!(
+            c.request_manual(ManualCheckpointRequestV1 {
+                earliest_transaction: transaction_id,
+                checkpoint_tick: tick,
+                destination: "island.json".into(),
+            }),
+            D::ManualQueued
+        );
+        for stage in [S::MappingPending, S::CpuBytesReady, S::Encoding, S::ManifestPrepared] {
+            c.transition(stage).unwrap();
+        }
+        transaction_id
+    }
+
+    #[test]
+    fn manual_refusal_consumes_the_capture_but_keeps_the_installed_permit() {
+        let mut c = ExactPopulationCheckpointCoordinatorV1::default();
+        let tick = Tick::new(23);
+        let installed = c.admit_durable_recommit(tick, "installed".into()).unwrap();
+        c.transition(S::Complete).unwrap();
+        assert_eq!(c.finish().unwrap(), None);
+        let tx = prepare_manual(&mut c, tick);
+        let path = std::path::Path::new("island.json");
+        assert!(c.cancel_unpublished_manual(installed, "base", path, tick).is_err());
+        assert!(c.cancel_unpublished_manual(tx, "stale", path, tick).is_err());
+        assert!(c.cancel_unpublished_manual(tx, "base", path, Tick::new(22)).is_err());
+        assert!(c.cancel_unpublished_manual(tx, "base", &path.with_extension("other"), tick).is_err());
+        assert_eq!(
+            c.request_manual(ManualCheckpointRequestV1 {
+                earliest_transaction: c.next_transaction_id(),
+                checkpoint_tick: tick,
+                destination: path.into(),
+            }),
+            D::ManualCoalesced
+        );
+        c.cancel_unpublished_manual(tx, "base", path, tick).unwrap();
+        assert!(!c.manual_pending() && !c.checkpoint_needed_after_current() && !c.is_active());
+        assert_eq!(c.stage(), S::Idle);
+        assert!(c.cancel_unpublished_manual(tx, "base", path, tick).is_err());
+        assert!(c.resume_completed_sleep_permit(tx, tick, "base".into()).is_err());
+        assert!(c.resume_completed_sleep_permit(installed, tick, "stale".into()).is_err());
+        assert!(c.resume_completed_sleep_permit(installed, Tick::new(24), "installed".into()).is_err());
+        c.resume_completed_sleep_permit(installed, tick, "installed".into()).unwrap();
+        c.transition(S::Complete).unwrap();
+        assert_eq!(c.finish().unwrap(), None);
+        assert_eq!(prepare_manual(&mut c, tick), tx + 1);
+    }
+
+    #[test]
+    fn mandatory_or_postcommit_work_cannot_be_cancelled_as_a_manual_refusal() {
+        let mut c = ExactPopulationCheckpointCoordinatorV1::default();
+        let tick = Tick::new(17);
+        let tx = prepare_manual(&mut c, tick);
+        let reject = |c: &mut ExactPopulationCheckpointCoordinatorV1| {
+            let before = format!("{c:?}");
+            assert!(c.cancel_unpublished_manual(tx, "base", std::path::Path::new("island.json"), tick).is_err());
+            assert_eq!(format!("{c:?}"), before);
+        };
+        let mut same_tick = c.clone();
+        assert_eq!(same_tick.request_exact(tick, "base".into()).unwrap(), D::CoalescedWithActive);
+        reject(&mut same_tick);
+        let mut deferred = c.clone();
+        assert_eq!(deferred.request_exact(Tick::new(18), "base".into()).unwrap(), D::FollowUpQueued);
+        reject(&mut deferred);
+        c.transition(S::CasCommitted).unwrap();
+        reject(&mut c);
+        c.fail_stop();
+        reject(&mut c);
     }
 }

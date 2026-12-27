@@ -52,6 +52,7 @@ impl GpuLiveBrainRuntime {
     /// Keep outstanding worker and capture owners until their normal cleanup.
     pub(super) fn fail_checkpoint_publication(&mut self, error: &GameAppShellError) {
         self.fail_queued_manual_checkpoint(error);
+        self.manual_checkpoint_precommit = None;
         self.exact_checkpoint_coordinator.fail_stop();
         if matches!(self.exact_checkpoint_work, ExactPopulationCheckpointRuntimeWorkV1::Idle) {
             self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::Failed;
@@ -76,10 +77,74 @@ impl GpuLiveBrainRuntime {
         }
         self.exact_checkpoint_work = ExactPopulationCheckpointRuntimeWorkV1::Finalizing {
             transaction_id,
-            report,
+            report: ExactCheckpointJoinReport::Finished(report),
             join_handle: worker.into_join_handle(),
             journal_commit,
         };
+    }
+
+    fn can_recover_unpublished_manual(&self, transaction_id: u64) -> bool {
+        self.manual_checkpoint_precommit.as_ref().is_some_and(|saved| saved.transaction_id == transaction_id)
+            && self.exact_checkpoint_coordinator.manual_publication_only()
+            && self.checkpoint_durability.is_none()
+            && self.pending_exact_sleep_journal_entries.is_empty()
+            && self.pending_sleep_journal_entries.is_empty()
+            && self.sleep_journal_publication_worker.is_none()
+            && !self.checkpoint_waits_for_journal()
+            && self.paused_completed_sleep_permit.is_none()
+            && self.sleep_journal_neural_authorities.is_empty()
+            && self.backend.ensure_neural_actions_available().is_ok()
+    }
+
+    fn recover_unpublished_manual(
+        &mut self,
+        transaction_id: u64,
+        durability: GpuLiveCheckpointDurability,
+    ) -> Result<(), GameAppShellError> {
+        // Recheck after joining. A tick can add an automatic obligation between
+        // receiving the report and the worker actually exiting.
+        if !self.can_recover_unpublished_manual(transaction_id) {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+        }
+        let saved = self.manual_checkpoint_precommit.take().ok_or(ScaffoldContractError::MissingPhaseData)?;
+        let GpuManualCheckpointStatus::Queued { destination, checkpoint_tick } = &self.manual_checkpoint_status else {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+        };
+        if durability.published.digest != saved.base.digest
+            || !durability.published.same_exact_save(&saved.base)
+            || saved.authorities.keys().any(|id| !self.handles.contains_key(id))
+            || saved.captured_edges.iter().any(|(id, edge)| {
+                self.pending_recovery_sleep_edges.contains_key(id)
+                    || !self.residents.get(id).is_some_and(|r| r.sleep_scheduler.state() == edge.target)
+            })
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+        }
+        if let Some(permit) = &saved.paused_permit {
+            permit.validate_restored_provenance()?;
+            if permit.published().digest != saved.base.digest
+                || !permit.published().same_exact_save(&saved.base)
+                || !self.completed_sleep_needs_tick(permit)?
+            {
+                return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+            }
+        }
+        self.exact_checkpoint_coordinator.cancel_unpublished_manual(
+            transaction_id,
+            saved.base.digest.as_str(),
+            destination,
+            *checkpoint_tick,
+        )?;
+        self.manual_checkpoint_status = GpuManualCheckpointStatus::Failed {
+            destination: destination.clone(),
+            message: "The save lock is busy. The previous save is unchanged. Retry when the lock is released.".into(),
+        };
+        self.sleep_journal_neural_authorities = saved.authorities;
+        self.pending_recovery_sleep_edges.extend(saved.captured_edges);
+        self.paused_completed_sleep_permit = saved.paused_permit;
+        self.exact_checkpoint_transaction_started_at = None;
+        self.checkpoint_durability = Some(durability);
+        Ok(())
     }
 
     fn poll_exact_population_checkpoint_inner(&mut self) -> Result<(), GameAppShellError> {
@@ -208,7 +273,7 @@ impl GpuLiveBrainRuntime {
                     self.retain_checkpoint_report(transaction_id, worker, report, None);
                     Ok(())
                 }
-                Ok(Some(Ev::ExactPublished(_))) => {
+                Ok(Some(Ev::ExactPublished(_) | Ev::LockBlockedBeforeCommit { .. })) => {
                     self.retain_failed_exact_checkpoint_worker(
                         transaction_id,
                         worker,
@@ -288,7 +353,33 @@ impl GpuLiveBrainRuntime {
                     self.retain_checkpoint_report(prepared.transaction_id, worker, report, None);
                     Ok(())
                 }
+                Ok(Some(Ev::LockBlockedBeforeCommit { transaction_id, durability })) => {
+                    if prepared.transaction_id != transaction_id || !self.can_recover_unpublished_manual(transaction_id)
+                    {
+                        self.retain_checkpoint_report(
+                            prepared.transaction_id,
+                            worker,
+                            ExactPopulationCheckpointWorkerFinalV1 {
+                                durability,
+                                result: Err(GameAppShellError::InvalidProductionFrontend {
+                                    message: "Required checkpoint publication lock unavailable".into(),
+                                }),
+                                manual_completion: None,
+                            },
+                            None,
+                        );
+                    } else {
+                        self.exact_checkpoint_work = W::Finalizing {
+                            transaction_id,
+                            report: ExactCheckpointJoinReport::LockBlockedBeforeCommit(durability),
+                            join_handle: worker.into_join_handle(),
+                            journal_commit: None,
+                        };
+                    }
+                    Ok(())
+                }
                 Ok(Some(Ev::ExactPublished(success))) => {
+                    self.manual_checkpoint_precommit = None;
                     let tx = prepared.transaction_id;
                     let valid = success.transaction_id == tx
                         && success.checkpoint_tick == prepared.checkpoint_tick
@@ -360,7 +451,7 @@ impl GpuLiveBrainRuntime {
                     );
                     Ok(())
                 }
-                Ok(Some(Ev::ManifestPrepared(_) | Ev::ExactPublished(_))) => {
+                Ok(Some(Ev::ManifestPrepared(_) | Ev::ExactPublished(_) | Ev::LockBlockedBeforeCommit { .. })) => {
                     self.retain_failed_exact_checkpoint_worker(
                         transaction_id,
                         worker,
@@ -391,6 +482,12 @@ impl GpuLiveBrainRuntime {
                 if join_handle.join().is_err() {
                     return Err(ScaffoldContractError::NeuralBackendUnavailable.into());
                 }
+                let report = match report {
+                    ExactCheckpointJoinReport::Finished(report) => report,
+                    ExactCheckpointJoinReport::LockBlockedBeforeCommit(durability) => {
+                        return self.recover_unpublished_manual(transaction_id, durability);
+                    }
+                };
                 self.checkpoint_durability = Some(report.durability);
                 report.result?;
                 if let Some(jc) = journal_commit {
@@ -434,8 +531,8 @@ impl GpuLiveBrainRuntime {
                     let pending = std::mem::take(&mut self.pending_sleep_journal_entries);
                     self.start_sleep_journal_publication(pending)?;
                 }
-                if follow_up {
-                    self.request_exact_population_checkpoint()?;
+                if let Some(origin) = follow_up {
+                    self.start_population_checkpoint(origin)?;
                 }
                 if let Some(manual) = report.manual_completion {
                     self.admit_manual_completion(manual);
