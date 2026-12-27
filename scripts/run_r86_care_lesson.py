@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -18,16 +20,23 @@ import time
 TEST = "gpu_live_runtime::care_lesson::run_care_lesson"
 ARMS = ("lesson", "reversed", "unpaired", "cue", "silent")
 LAYOUTS = (0, 2, 5, 7, 1, 3, 4, 6)
+PARAMETERS = ("cohort", "pairs", "trials", "interval", "scold", "quiet_care", "probes", "trace")
+REPORTS = ("observations.json", "comparisons.json")
 
 
 def read(path):
     return json.loads(path.read_bytes())
 
 
+def encoded(data):
+    return (json.dumps(data, indent=2, allow_nan=False) + "\n").encode()
+
+
 def write(path, data):
-    with path.open("x", encoding="utf-8") as stream:
-        json.dump(data, stream, indent=2)
-        stream.write("\n")
+    with path.open("xb") as stream:
+        stream.write(encoded(data))
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def digest(path):
@@ -38,6 +47,70 @@ def digest(path):
 def check(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+def checked_path(path, directory=False):
+    """Do not follow a tree entry, including junctions on Windows."""
+    info = path.lstat()
+    redirected = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    expected = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    check(expected and not redirected, f"unsafe experiment path: {path}")
+    return path
+
+
+def output_path(path):
+    path = path.absolute()
+    for parent in (*reversed(path.parents), path):
+        if os.path.lexists(parent):
+            checked_path(parent, directory=True)
+    return path.resolve()
+
+
+def inventory(root):
+    """Bind every relative name and file, including logs and the save's asset tree."""
+    files = {}
+
+    def visit(folder):
+        for path in checked_path(folder, directory=True).iterdir():
+            key = path.relative_to(root).as_posix()
+            if stat.S_ISDIR(path.lstat().st_mode):
+                files[key] = None
+                visit(path)
+            else:
+                files[key] = digest(checked_path(path))
+
+    visit(root)
+    return dict(sorted(files.items()))
+
+
+def fingerprint(data):
+    return hashlib.sha256(encoded(data)).hexdigest()
+
+
+def arm_fingerprint(journal, files):
+    return fingerprint(dict(protocol=journal["protocol_sha256"], files=dict(sorted(files.items()))))
+
+
+@contextmanager
+def exclusive_run(out):
+    # Use the same handle for reading and locking on Windows. Closing the
+    # handle releases the lock, including when the driver is interrupted.
+    with checked_path(out / "protocol.json").open("rb") as stream:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield stream.read()
+
+
+def checkpoint(out, journal):
+    # The committed prefix advances only after a complete, validated observation.
+    # Never truncate the previous checkpoint or silently adopt unjournaled runs.
+    pending = out / "journal.pending"
+    write(pending, dict(state=journal, sha256=fingerprint(journal)))
+    os.replace(pending, out / "journal.json")
 
 
 def design(cohort, pairs, quiet_care=False):
@@ -299,29 +372,232 @@ def comparisons(summaries):
     return results
 
 
-def run(exe, out, plan, probes):
-    summaries = []
-    starts = {}
-    for spec in plan:
-        root = out / str(spec["seed"]) / spec["arm"]
-        root.mkdir(parents=True)
-        write(root / "spec.json", spec)
-        print(f"{spec['seed']} {spec['arm']} (safe {spec['safe']})", flush=True)
+def schedule(params):
+    check(set(params) == set(PARAMETERS) and isinstance(params["cohort"], str)
+          and all(type(params[k]) is int for k in ("pairs", "trials", "interval", "probes"))
+          and all(type(params[k]) is bool for k in ("scold", "quiet_care", "trace")), "invalid protocol parameters")
+    check(params["pairs"] >= 1 and 1 <= params["probes"] <= 8 and params["trials"] > 0
+          and params["trials"] % 4 == 0 and params["interval"] >= 2,
+          "use positive pairs, 1 to 8 probe layouts, full four-exposure blocks and at least two ticks per offer")
+    plan = [dict(row, trials=params["trials"], probes=params["probes"], trace=params["trace"],
+                 interval=params["interval"], praise_only=not params["scold"])
+            for row in design(params["cohort"], params["pairs"], params["quiet_care"])]
+    check(len({r["seed"] for r in plan}) == 2 * params["pairs"], "duplicate cohort seeds")
+    return plan
+
+
+def private_binary(out, suffix):
+    check(suffix == "" or (suffix.startswith(".") and suffix[1:].isascii() and suffix[1:].isalnum()),
+          "unsafe executable suffix")
+    return out / ("care-lesson" + suffix)
+
+
+def check_binary(exe, protocol):
+    check(digest(Path(__file__)) == protocol["driver_sha256"], "experiment driver changed")
+    check(digest(checked_path(exe)) == protocol["executable_sha256"], "private executable changed")
+
+
+def arm_dir(out, spec):
+    # Only called on entries from the regenerated schedule, never a recorded path.
+    return out / str(spec["seed"]) / spec["arm"]
+
+
+def check_receipt(root, phase):
+    record = read(root / f"{phase}-process.json")
+    log = (root / f"{phase}.log").read_text(errors="replace")
+    check(record["status"] == 0 and record["pid"] > 0 and record["finished_ns"] >= record["started_ns"]
+          and "1 passed;" in log and "FAILED" not in log, f"failed or missing {phase} test in {root}")
+    return record
+
+
+def check_start(root, spec, starts):
+    check((root / "spec.json").read_bytes() == encoded(spec), f"specification mismatch in {root}")
+    start = read(root / "start.json")
+    check(start == starts.setdefault(spec["seed"], start), f"unmatched starting individual in {root}")
+
+
+def replay_arm(root, spec, starts, files):
+    check_start(root, spec, starts)
+    post = check_receipt(root, "post")
+    resume = check_receipt(root, "resume")
+    check(post["finished_ns"] <= resume["started_ns"], f"out-of-order processes in {root}")
+    summary = describe(root, spec)
+    summary["save_sha256"] = files["awake.json"]
+    check(len(summary["outcomes"]) == spec["probes"], f"missing probes in {root}")
+    return summary
+
+
+def archive_path(root, number):
+    return root.with_name(f"{root.name}.interrupted-{number:04d}")
+
+
+def verify_layout(out, exe, plan, journal):
+    """Only a complete prefix, its recorded archives and one active attempt can exist."""
+    count = len(journal["completed"])
+    active = journal["active"]
+    check(count + int(bool(active)) <= len(plan), "journal exceeds its schedule")
+    check(not journal["finished"] or count == len(plan), "journal ended before the last arm")
+    expected = [arm_dir(out, spec) for spec in plan[:count]]
+    for number, entry in enumerate(journal["interrupted"], 1):
+        check(0 <= entry["index"] <= count and entry["index"] < len(plan), "invalid interruption index")
+        expected.append(archive_path(arm_dir(out, plan[entry["index"]]), number))
+    if active:
+        root = arm_dir(out, plan[count])
+        if "archiving" in active and not os.path.lexists(root):
+            root = archive_path(root, len(journal["interrupted"]) + 1)
+        expected.append(root)
+    names = {"protocol.json", "journal.json", exe.name} | {p.parent.name for p in expected}
+    if count == len(plan):
+        for report in REPORTS:
+            if journal["finished"] or os.path.lexists(out / report):
+                checked_path(out / report)
+                names.add(report)
+    check({p.name for p in out.iterdir()} == names, f"missing or unexpected experiment paths in {out}")
+    for folder in {p.parent for p in expected}:
+        children = {p.name for p in checked_path(folder, directory=True).iterdir()}
+        check(children == {p.name for p in expected if p.parent == folder}, f"missing or unexpected arms in {folder}")
+    for number, entry in enumerate(journal["interrupted"], 1):
+        archived = archive_path(arm_dir(out, plan[entry["index"]]), number)
+        check(fingerprint(inventory(archived)) == entry["sha256"], f"interrupted evidence changed in {archived}")
+
+
+def preserve_interruption(out, spec, journal, starts):
+    current = journal["active"]
+    check(current["phase"] in ("post", "resume"), "a failed experiment cannot be retried as an interruption")
+    root = arm_dir(out, spec)
+    archive = archive_path(root, len(journal["interrupted"]) + 1)
+    source = root if os.path.lexists(root) else archive
+    files = inventory(source)
+    check((source / "spec.json").read_bytes() == encoded(spec), f"partial specification mismatch in {source}")
+    check("observations.json" not in files, f"uncommitted observations require investigation in {source}")
+    phase = current["phase"]
+    if "start.json" in files or phase == "resume":
+        check_start(source, spec, starts)
+    if phase == "resume":
+        check(current["post"].items() <= files.items(), f"completed post files changed in {source}")
+        check_receipt(source, "post")
+    else:
+        check("resume-process.json" not in files and "resume.log" not in files,
+              f"unexpected restart attempt in {source}")
+    if f"{phase}-process.json" in files:
+        check_receipt(source, phase)
+        if phase == "resume":
+            replay_arm(source, spec, starts, files)
+    if f"{phase}.log" in files:
+        log = (source / f"{phase}.log").read_text(errors="replace")
+        check("FAILED" not in log and "panicked at" not in log, f"failed {phase} experiment in {source}")
+    # Record the intended rename first so a second interruption cannot orphan evidence.
+    seal = fingerprint(files)
+    check(current.setdefault("archiving", seal) == seal, f"interrupted files changed in {source}")
+    if source == root:
+        check(not os.path.lexists(archive), f"archive already exists: {archive}")
+        checkpoint(out, journal)
+        root.rename(archive)
+    journal["interrupted"].append(dict(index=len(journal["completed"]), sha256=seal))
+    journal["active"] = None
+    checkpoint(out, journal)
+    print(f"Preserved interrupted attempt in {archive}", flush=True)
+
+
+def collect_arm(out, exe, protocol, journal, spec, starts):
+    root = arm_dir(out, spec)
+    root.parent.mkdir(exist_ok=True)
+    checked_path(root.parent, directory=True)
+    root.mkdir()
+    write(root / "spec.json", spec)
+    journal["active"] = dict(phase="post")
+    checkpoint(out, journal)
+    try:
+        check_binary(exe, protocol)
         launch(exe, root, "post")
-        start = read(root / "start.json")
-        check(start == starts.setdefault(spec["seed"], start), f"unmatched starting individual in {root}")
-        save_hash = digest(root / "awake.json")
+        post = inventory(root)
+        check_start(root, spec, starts)
+        check_receipt(root, "post")
+        check(post.get("awake.json"), f"missing awake save in {root}")
+        journal["active"] = dict(phase="resume", post=post)
+        checkpoint(out, journal)
+        check_binary(exe, protocol)
         launch(exe, root, "resume")
-        check(digest(root / "awake.json") == save_hash, f"resume changed the source save in {root}")
-        summary = describe(root, spec)
-        summary["save_sha256"] = save_hash
-        check(len(summary["outcomes"]) == probes, f"missing probes in {root}")
-        summaries.append(summary)
+        files = inventory(root)
+        check(post.items() <= files.items(), f"resume changed the source evidence in {root}")
+        summary = replay_arm(root, spec, starts, files)
         write(root / "observations.json", summary)
-        choices = [row["choice"] for row in summary["outcomes"]]
-        print(f"  {summary['doses']}  {choices}", flush=True)
-    write(out / "observations.json", summaries)
-    write(out / "comparisons.json", comparisons(summaries))
+        files["observations.json"] = fingerprint(summary)
+    except Exception:
+        # An ordinary failure, including a validation failure, is never a pause.
+        journal["active"]["phase"] = "failed"
+        checkpoint(out, journal)
+        raise
+    journal["completed"].append(arm_fingerprint(journal, files))
+    journal["active"] = None
+    checkpoint(out, journal)
+    return summary
+
+
+def run(out, args):
+    with exclusive_run(out) as raw_protocol:
+        check(os.path.lexists(out / "journal.json"), "missing journal: unsealed runs cannot be resumed or audited")
+        receipt = read(checked_path(out / "journal.json"))
+        check(isinstance(receipt, dict) and set(receipt) == {"state", "sha256"}, "invalid experiment journal")
+        journal = receipt["state"]
+        check(fingerprint(journal) == receipt["sha256"], "changed experiment journal")
+        check(hashlib.sha256(raw_protocol).hexdigest() == journal["protocol_sha256"], "changed experiment protocol")
+        protocol = json.loads(raw_protocol)
+        check(protocol["version"] == 1 and protocol["output"] == str(out), "wrong experiment directory or version")
+        params = protocol["parameters"]
+        check(len(protocol["plan"]) == 2 * params["pairs"] * len(ARMS), "incorrect protocol length")
+        plan = schedule(params)
+        check(protocol["cohort"] == params["cohort"] and encoded(protocol["plan"]) == encoded(plan),
+              "recorded schedule does not match protocol")
+        exe = private_binary(out, protocol["suffix"])
+        check_binary(exe, protocol)
+        if not args.audit_only:
+            check(params == {k: vars(args)[k] for k in PARAMETERS}, "run parameters changed")
+            source = args.exe.resolve(strict=True)
+            check(source.is_file() and source != exe and digest(source) == protocol["executable_sha256"],
+                  "supply the original matching executable")
+        verify_layout(out, exe, plan, journal)
+        starts, summaries = {}, []
+        for spec, seal in zip(plan, journal["completed"]):
+            root = arm_dir(out, spec)
+            files = inventory(root)
+            check(arm_fingerprint(journal, files) == seal, f"raw evidence or observations changed in {root}")
+            summary = replay_arm(root, spec, starts, files)
+            check((root / "observations.json").read_bytes() == encoded(summary), f"altered observations in {root}")
+            summaries.append(summary)
+
+        if args.audit_only:
+            check(journal["finished"], f"incomplete experiment: verified {len(summaries)} of {len(plan)} arms")
+        else:
+            if journal["active"]:
+                check(journal["active"]["phase"] != "failed",
+                      f"experiment failed in {arm_dir(out, plan[len(summaries)])}, preserving evidence")
+                check(args.retry_interrupted, "unfinished arm: only --resume --retry-interrupted can preserve and retry it")
+                preserve_interruption(out, plan[len(summaries)], journal, starts)
+            for spec in plan[len(summaries):]:
+                print(f"{spec['seed']} {spec['arm']} (safe {spec['safe']})", flush=True)
+                summary = collect_arm(out, exe, protocol, journal, spec, starts)
+                summaries.append(summary)
+                choices = [row["choice"] for row in summary["outcomes"]]
+                print(f"  {summary['doses']}  {choices}", flush=True)
+        missing = []
+        for name, data in zip(REPORTS, (summaries, comparisons(summaries)), strict=True):
+            path = out / name
+            if args.audit_only or journal["finished"] or os.path.lexists(path):
+                check(checked_path(path).read_bytes() == encoded(data), f"altered report: {name}")
+            else:
+                missing.append((path, data))
+        if not args.audit_only and not journal["finished"]:
+            for path, data in missing:
+                write(path, data)
+            journal["finished"] = True
+            checkpoint(out, journal)
+        if args.audit_only:
+            print(f"Verified {len(summaries)} arms and both reports from raw evidence.")
+    return summaries
+
+
+def report(summaries):
     for arm in ARMS:
         group = [r for r in summaries if r["arm"] == arm]
         for label, rows in [
@@ -333,10 +609,25 @@ def run(exe, out, plan, probes):
                       "first-frame pairs", sum(r["both_at_start"] for r in rows))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, epilog=(
+        "Start in a new private directory. Resume with the original arguments and unchanged driver and binary. "
+        "Only journaled runs can be reopened. Keep unrelated logs outside the experiment. "
+        "For a read-only replay of a finished run supply only --audit-only --out DIR."))
+    parser.add_argument("--out", required=True, type=Path, help="private experiment directory")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--audit-only", "--audit", action="store_true",
+                      help="verify recorded inputs, raw arms and both reports without running an executable")
+    mode.add_argument("--resume", action="store_true", help="verify completed arms and continue the recorded schedule")
+    if "--audit-only" in argv or "--audit" in argv:
+        args = parser.parse_args(argv)
+        report(run(output_path(args.out), args))
+        return
+    parser.add_argument("--retry-interrupted", action="store_true", help=(
+        "with --resume, after stopping both processes, retain the incomplete arm as ARM.interrupted-NNNN and "
+        "rerun it from birth. Failed tests cannot be retried this way"))
     parser.add_argument("--exe", required=True, type=Path, help="alife_game_app --lib GPU test executable")
-    parser.add_argument("--out", required=True, type=Path, help="new experiment directory")
     parser.add_argument("--cohort", required=True, help="public seed namespace for this run")
     parser.add_argument("--pairs", type=int, default=8, help="number of red/blue nursery pairs")
     parser.add_argument("--trials", type=int, default=16)
@@ -346,22 +637,29 @@ def main():
                         help="omit speech in feedback arms, keeping both silent and spoken no-care controls")
     parser.add_argument("--probes", type=int, default=8)
     parser.add_argument("--trace", action="store_true", help="record extra GPU trace and weight diagnostics during teaching")
-    args = parser.parse_args()
-    if not (args.pairs >= 1 and 1 <= args.probes <= 8 and args.trials > 0 and args.trials % 4 == 0 and args.interval >= 2):
-        parser.error("use positive pairs, 1 to 8 probe layouts, full four-exposure blocks and at least two ticks per offer")
-    plan = [dict(row, trials=args.trials, probes=args.probes, trace=args.trace,
-                 interval=args.interval, praise_only=not args.scold)
-            for row in design(args.cohort, args.pairs, args.quiet_care)]
-    check(len({r["seed"] for r in plan}) == 2 * args.pairs, "duplicate cohort seeds")
-    out = args.out.resolve()
-    out.mkdir(parents=True)
-    exe = out / ("care-lesson" + args.exe.suffix)
-    shutil.copy2(args.exe.resolve(strict=True), exe)
-    write(out / "protocol.json", dict(
-        cohort=args.cohort, executable_sha256=digest(exe),
-        driver_sha256=digest(Path(__file__)), command=sys.argv, plan=plan,
-    ))
-    run(exe, out, plan, args.probes)
+    args = parser.parse_args(argv)
+    if args.retry_interrupted and not args.resume:
+        parser.error("--retry-interrupted requires --resume")
+    params = {k: vars(args)[k] for k in PARAMETERS}
+    try:
+        plan = schedule(params)
+    except ValueError as error:
+        parser.error(str(error))
+    out = output_path(args.out)
+    if not args.resume:
+        source = args.exe.resolve(strict=True)
+        check(source.is_file(), "supply a test executable")
+        exe = private_binary(out, args.exe.suffix)
+        out.mkdir(parents=True)
+        shutil.copy2(source, exe)
+        write(out / "protocol.json", dict(
+            version=1, output=str(out), suffix=args.exe.suffix, parameters=params,
+            cohort=args.cohort, executable_sha256=digest(exe),
+            driver_sha256=digest(Path(__file__)), command=[sys.argv[0], *argv], plan=plan,
+        ))
+        checkpoint(out, dict(protocol_sha256=digest(out / "protocol.json"), completed=[],
+                             interrupted=[], active=None, finished=False))
+    report(run(out, args))
 
 
 if __name__ == "__main__":
