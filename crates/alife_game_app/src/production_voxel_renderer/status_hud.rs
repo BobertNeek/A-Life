@@ -16,9 +16,11 @@ use bevy::{
 
 const DAY_TICKS: u64 = 19_200;
 const PORTRAIT_FOV: f32 = 32_f32.to_radians();
+mod guide;
+mod locator;
 #[cfg(feature = "production-voxel-frontend")]
 mod portrait;
-const CARD_WIDTH: f32 = 248.0;
+const CARD_WIDTH: f32 = 262.0;
 const CARD_HEIGHT: f32 = 166.0;
 
 #[derive(Clone, Copy, Debug, Component, PartialEq, Eq)]
@@ -35,6 +37,14 @@ const QUANTITIES: [Quantity; 5] =
 impl Quantity {
     const fn label(self) -> &'static str {
         ["Hunger", "Energy", "Warmth", "Health", "Mood"][self as usize]
+    }
+    // Alerts name the urgent drive, but every meter fills as the resident
+    // gets better. A high green bar means a full stomach.
+    const fn meter_label(self) -> &'static str {
+        match self {
+            Self::Hunger => "Fullness",
+            _ => self.label(),
+        }
     }
     fn value(self, row: &WorldOrganismPresentationRow) -> Option<f32> {
         let m = normalized(match self {
@@ -311,6 +321,7 @@ fn bio_lens_plasticity_summary(row: &WorldOrganismPresentationRow) -> String {
 
 #[derive(Clone, Copy, Debug, Component, PartialEq, Eq)]
 pub(crate) enum Control {
+    Find,
     Follow,
     Talk,
     Family,
@@ -322,6 +333,9 @@ pub(crate) enum Control {
     Map,
     Garden,
     Photos,
+    Help,
+    Guide(guide::Page),
+    CloseGuide,
     Menu,
 }
 
@@ -333,6 +347,7 @@ pub(crate) struct HudInput {
     pub(super) bio_lens_open: bool,
     pub(super) held: bool,
     pub(super) deferred_panel: Option<Control>,
+    page: guide::Page,
     reader: MessageCursor<ActionRequest>,
 }
 
@@ -348,7 +363,7 @@ struct HudSyncCache {
     strip_desc: String,
     card_desc: String,
     alert_key: Option<(WorldEntityId, &'static str, String)>,
-    shortcut_sig: [&'static str; 12],
+    shortcut_sig: [&'static str; 14],
 }
 
 const EMBEDDED: &[(&str, &[u8])] = &[
@@ -406,7 +421,7 @@ fn control(
     } else if label != "Urgent" {
         world.spawn((skin::text(label, 13.0), ChildOf(entity)));
     }
-    skin::tooltip(world, entity, label, below);
+    skin::tooltip(world, entity, if action == Control::Help { "Field guide" } else { label }, below);
     entity
 }
 
@@ -514,6 +529,7 @@ pub(super) fn spawn(world: &mut World) {
         (Control::Family, "Family", "Family tree. Y."),
         (Control::Garden, "Garden", "Garden survey. F6."),
         (Control::Photos, "Photos", "Open photo album. Take a photo with F5."),
+        (Control::Help, "?", "Open or close the field guide. F1."),
         (Control::Menu, "Menu", "Open player menu. Escape."),
     ] {
         control(world, strip, &icons, act, (lbl, acc), 28.0, true);
@@ -544,7 +560,20 @@ pub(super) fn spawn(world: &mut World) {
             ChildOf(card),
         ))
         .id();
-    world.spawn((Portrait, skin::icon(icons.0["Portrait"].clone(), 36.0), ChildOf(header)));
+    let find = world
+        .spawn((
+            Control::Find,
+            skin::button(36., 36.),
+            UiPointer::None,
+            FocusPolicy::Block,
+            skin::label(Role::Button, "Find selected creature. Home."),
+            BackgroundColor(skin::WELL),
+            BorderColor::all(skin::SEAM),
+            ChildOf(header),
+        ))
+        .id();
+    world.spawn((Portrait, skin::icon(icons.0["Portrait"].clone(), 33.0), ChildOf(find)));
+    skin::tooltip(world, find, "Find", true);
     let rename = world
         .spawn((
             RenameButton,
@@ -606,11 +635,11 @@ pub(super) fn spawn(world: &mut World) {
             let meter = world
                 .spawn((
                     Meter(q),
-                    skin::label(Role::Meter, q.label()),
+                    skin::label(Role::Meter, q.meter_label()),
                     UiPointer::None,
                     bevy::picking::Pickable { should_block_lower: false, ..default() },
                     Node {
-                        width: Val::Px(110.0),
+                        width: Val::Px(117.0),
                         column_gap: Val::Px(4.0),
                         align_items: AlignItems::Center,
                         ..default()
@@ -619,7 +648,7 @@ pub(super) fn spawn(world: &mut World) {
                 ))
                 .id();
             world.spawn((skin::icon(icons.0[q.label()].clone(), 13.0), ChildOf(meter)));
-            world.spawn((skin::text(q.label(), 12.0), TextLayout::no_wrap(), ChildOf(meter)));
+            world.spawn((skin::text(q.meter_label(), 12.0), TextLayout::no_wrap(), ChildOf(meter)));
             let track = world
                 .spawn((
                     Node {
@@ -649,7 +678,7 @@ pub(super) fn spawn(world: &mut World) {
                 ChildOf(track),
             ));
             world.spawn((Unknown(q), skin::text("—", 9.0), ChildOf(track)));
-            skin::tooltip(world, meter, q.label(), false);
+            skin::tooltip(world, meter, q.meter_label(), false);
         }
     }
     let footer = world
@@ -782,6 +811,8 @@ pub(super) fn spawn(world: &mut World) {
 
     world.entity_mut(card).insert(Visibility::Hidden);
     world.insert_resource(icons);
+    guide::spawn(world);
+    locator::spawn(world);
 }
 
 pub(crate) fn collect_input(world: &mut World) {
@@ -796,7 +827,15 @@ pub(crate) fn collect_input(world: &mut World) {
         (m.pressed(MouseButton::Left), m.just_pressed(MouseButton::Left))
     };
     let pointer = world
-        .query_filtered::<(&UiPointer, &InheritedVisibility), Or<(With<Card>, With<BioLensDrawer>, With<Strip>, With<Alert>, With<Control>, With<RenameButton>)>>()
+        .query_filtered::<(&UiPointer, &InheritedVisibility), Or<(
+            With<Card>,
+            With<BioLensDrawer>,
+            With<Strip>,
+            With<Alert>,
+            With<Control>,
+            With<RenameButton>,
+            With<guide::Panel>,
+        )>>()
         .iter(world)
         .any(|(i, v)| v.get() && *i != UiPointer::None);
     let controls: Vec<_> = world
@@ -821,6 +860,14 @@ pub(crate) fn collect_input(world: &mut World) {
         input.pointer = !blocked && (pointer || action.is_some()) || input.held;
         if action == Some(Control::BioLens) {
             input.bio_lens_open = !input.bio_lens_open;
+            input.action = None;
+        } else if let Some(Control::Guide(page)) = action {
+            input.page = page;
+            input.action = None;
+        } else if matches!(action, Some(Control::Help | Control::CloseGuide)) {
+            if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
+                ux.show_help = action == Some(Control::Help) && !ux.show_help;
+            }
             input.action = None;
         } else {
             input.action = action;
@@ -858,7 +905,7 @@ fn set_text<M: Component>(world: &mut World, value: &str) {
 
 fn sync_strip(world: &mut World, size: Vec2, inset: Vec2) -> Option<Entity> {
     let margin = Vec2::splat(12.0) + inset;
-    let compact = size.x - 2.0 * margin.x < 400.0;
+    let compact = size.x - 2.0 * margin.x < 425.0;
     let (strip, parent, mut node) =
         world.query_filtered::<(Entity, &ChildOf, &mut Node), With<Strip>>().iter_mut(world).next()?;
     let row = parent.parent();
@@ -1022,6 +1069,8 @@ pub(super) fn sync(world: &mut World) {
     let card_visible = !hide_hud && name.is_some() && size.y >= card_bottom + CARD_HEIGHT + 55.0;
     let bio_visible = card_visible && bio_lens_open;
     let strip = sync_panels(world, size, hide_hud, card_visible, card_bottom, alert.is_some());
+    let guide_open = guide::sync(world, size, hide_hud);
+    let guide_page = world.resource::<HudInput>().page;
 
     // Bio-Lens Drawer
     for (mut node, mut vis, mut acc) in world
@@ -1064,6 +1113,7 @@ pub(super) fn sync(world: &mut World) {
         }
     }
     sync_portrait(world, selected.filter(|_| card_visible));
+    locator::sync(world, selected.zip(name.as_deref()).filter(|_| card_visible && !guide_open), size);
 
     // Day, Phase & Weather (change-guarded!)
     let climate = island::atmosphere::world_climate(world);
@@ -1154,6 +1204,8 @@ pub(super) fn sync(world: &mut World) {
         kl(GA::FollowToggle, "F"),
         kl(GA::OpenSpeech, "Enter"),
         kl(GA::NextCreature, "Tab"),
+        kl(GA::FindCreature, "Home"),
+        kl(GA::ToggleHelp, "F1"),
     ];
     let shortcuts_changed = {
         let mut cache = world.resource_mut::<HudSyncCache>();
@@ -1233,12 +1285,15 @@ pub(super) fn sync(world: &mut World) {
                 Control::Follow => Some(format!("Follow selected creature. {}.", shortcuts[9])),
                 Control::Talk => Some(format!("Open speech composer. {}.", shortcuts[10])),
                 Control::Next => Some(format!("Next creature. {}.", shortcuts[11])),
+                Control::Find => Some(format!("Find selected creature. {}.", shortcuts[12])),
+                Control::Help => Some(format!("Open or close the field guide. {}.", shortcuts[13])),
                 _ => None,
             };
             if let Some(l) = lbl { acc.set_label(l); }
         }
         let visible = match ctrl {
-            Control::Follow | Control::Talk | Control::Next | Control::BioLens => card_visible,
+            Control::Find | Control::Follow | Control::Talk | Control::Next | Control::BioLens => card_visible,
+            Control::Guide(_) | Control::CloseGuide => guide_open,
             Control::Family => parent.is_some_and(|p| Some(p.parent()) == strip && !debug || card_visible),
             Control::Urgent => true,
             _ => !debug,
@@ -1250,10 +1305,12 @@ pub(super) fn sync(world: &mut World) {
             Control::Pause => paused,
             Control::Speed(m) => !paused && speed == *m,
             Control::Follow => follow,
+            Control::Help => guide_open,
+            Control::Guide(page) => *page == guide_page,
             Control::BioLens => bio_lens_open,
             _ => false,
         };
-        if matches!(ctrl, Control::Pause | Control::Speed(_) | Control::Follow | Control::BioLens) {
+        if matches!(ctrl, Control::Pause | Control::Speed(_) | Control::Follow | Control::BioLens | Control::Help | Control::Guide(_)) {
             acc.set_toggled(if active { accesskit::Toggled::True } else { accesskit::Toggled::False });
         }
         let bg = if *ctrl == Control::Urgent && *i == UiPointer::None { skin::PANEL } else { skin::button_color(*i, active) };
@@ -1289,7 +1346,7 @@ fn apply_player_settings(world: &mut World, debug: bool, has_alert: bool, strip:
         .iter_mut(world)
     {
         if parent.is_some_and(|p| Some(p.parent()) == strip)
-            && matches!(ctrl, Control::Menu | Control::Photos | Control::Garden | Control::Map)
+            && matches!(ctrl, Control::Menu | Control::Photos | Control::Garden | Control::Map | Control::Help)
         {
             set_display_if_changed(&mut node, if show_corner { Display::Flex } else { Display::None });
             vis.set_if_neq(if show_corner { Visibility::Inherited } else { Visibility::Hidden });
@@ -1330,7 +1387,7 @@ fn stage_and_age(row: &WorldOrganismPresentationRow, tick: alife_core::Tick) -> 
 }
 
 pub(super) fn navigation_input_allowed(dock: Option<Res<care_dock::State>>, hud: Option<Res<HudInput>>) -> bool {
-    hud.is_some_and(|i| matches!(i.action, Some(Control::Follow | Control::Next | Control::Urgent)))
+    hud.is_some_and(|i| matches!(i.action, Some(Control::Find | Control::Follow | Control::Next | Control::Urgent)))
         || care_dock::world_input_allowed(dock)
 }
 

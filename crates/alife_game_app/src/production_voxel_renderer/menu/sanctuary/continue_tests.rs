@@ -94,6 +94,36 @@ fn assert_heading(app: &mut App, screen: Screen, expected: &str) {
         .any(|(panel, node)| { panel.0 == screen && node.label() == Some(text.as_str()) }));
 }
 
+fn assert_main_hint(app: &mut App, action: Action, label: &str, hint: &str) {
+    let world = app.world_mut();
+    let (button, access, children) = world
+        .query::<(&MenuButton, &AccessibilityNode, &Children)>()
+        .iter(world)
+        .find(|(b, _, _)| b.screen == Screen::Main && b.action == action)
+        .unwrap();
+    assert_eq!(MAIN[button.index], (action, label));
+    assert_eq!(access.label(), Some(label));
+    assert_eq!(access.description(), Some(hint));
+    assert!(children.iter().any(|e| world.get::<Text>(e).is_some_and(|t| t.0 == label)));
+    assert!(children.iter().any(|e| {
+        world.get::<MainHint>(e).is_some_and(|h| h.0 == action) && world.get::<Text>(e).is_some_and(|t| t.0 == hint)
+    }));
+}
+
+#[test]
+fn first_session_explains_the_live_island_and_empty_shelf_without_renaming_actions() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let mut app = opened_menu(scratch.path(), &scratch.path().join("island.json"));
+    assert_eq!(app.world().resource::<MenuState>().selected, 0);
+    assert!(!app.world().resource::<Shelf>().available(Action::Continue));
+    assert_main_hint(&mut app, Action::Play, "Play", "Enter this island");
+    assert_main_hint(&mut app, Action::Continue, "Continue", "No saves yet");
+    assert_main_hint(&mut app, Action::Worlds, "Worlds", "Browse saves");
+    assert_main_hint(&mut app, Action::NewWorld, "New", "Set up an island");
+    assert_main_hint(&mut app, Action::Save, "Save", "Save this island");
+    assert_main_hint(&mut app, Action::Load, "Load", "Reload this island");
+}
+
 fn assert_recovery_menu(app: &mut App, name: &str) {
     app.update(); // Release the input gate before choosing a recovery slot.
     let world = app.world_mut();
@@ -270,12 +300,15 @@ fn invalid_newest_other_world_is_identified_and_does_not_block_a_later_good_save
     publish(root, &other, "second", 2);
     let mut app = opened_menu(root, &current);
     assert_eq!(app.world().resource::<Shelf>().catalog.slots[0].target.path, other);
+    assert_heading(&mut app, Screen::Main, "Sanctuary · World 1");
+    assert_main_hint(&mut app, Action::Continue, "Continue", "Latest · World 2");
     fs::write(&other, b"invalid pointer").unwrap();
     modified(&other, 2);
     click(&mut app, Action::Continue);
     assert_recovery_menu(&mut app, "World 2");
     click(&mut app, Action::Back);
     assert_heading(&mut app, Screen::Main, "World 2 save unavailable");
+    assert_main_hint(&mut app, Action::Continue, "Continue", "Retry latest save");
     observe(&mut app, GpuManualCheckpointStatus::Failed { destination: current.clone(), message: "disk full".into() });
     click(&mut app, Action::Continue);
     assert_recovery_menu(&mut app, "World 2");
@@ -286,6 +319,7 @@ fn invalid_newest_other_world_is_identified_and_does_not_block_a_later_good_save
     observe(&mut app, GpuManualCheckpointStatus::Complete { destination: current.clone(), checkpoint_tick: Tick(0) });
     settle(&mut app);
     assert_heading(&mut app, Screen::Main, "Sanctuary");
+    assert_main_hint(&mut app, Action::Continue, "Continue", "Latest · World 1");
     click(&mut app, Action::Continue);
     assert_heading(&mut app, Screen::ConfirmLoad, "Load World 1?\nSeed 21\nTick 0");
     assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().digest, digest);
@@ -848,4 +882,101 @@ fn live_menu_save_continue_and_confirm_restore_the_edit_and_reject_a_changed_sel
     assert_eq!(ux.source_save_path, current);
     let live = app.world().non_send::<ProductionGpuBrainRuntimeResource>().runtime.world();
     assert_eq!(live.entity(id).unwrap().label, "Linden");
+}
+
+#[test]
+fn active_slot_path_aliases_block_deletion_and_prevent_duplicate_cards() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let slots = root.join("world-slots");
+    let world1 = slot_dir(&slots, 0).join("sanctuary.json");
+    let world2 = slot_dir(&slots, 1).join("sanctuary.json");
+    publish(root, &world1, "one", 1);
+    publish(root, &world2, "two", 2);
+
+    let mut aliases = vec![root.join(".").join("world-slots").join("world-1").join("sanctuary.json")];
+    #[cfg(windows)]
+    {
+        let canonical = fs::canonicalize(&world1).unwrap();
+        let text = canonical.to_str().unwrap();
+        let upper = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text).to_ascii_uppercase());
+        aliases.push(canonical);
+        aliases.push(upper);
+    }
+
+    for alias in aliases {
+        let cat = catalog(&slots, &alias, root, Screen::Worlds, None);
+        assert_eq!(cat.slots.len(), 2, "alias {} must not duplicate active slot", alias.display());
+        assert!(cat.slots.iter().all(|s| s.managed));
+        assert!(!cat.active_unavailable);
+
+        let mut app = opened_menu(root, &alias);
+        assert_heading(&mut app, Screen::Main, "Sanctuary · World 1");
+        click(&mut app, Action::Worlds);
+        let cards = &app.world().resource::<Shelf>().catalog.slots;
+        let idx1 = cards.iter().position(|s| same_path_identity(&s.target.path, &world1)).unwrap();
+        let idx2 = cards.iter().position(|s| same_path_identity(&s.target.path, &world2)).unwrap();
+        let rows = app.world().resource::<MenuState>().rows();
+        assert!(!rows.iter().any(|(action, _)| *action == Action::Sanctuary(Control::Delete(idx1))));
+        assert!(rows.iter().any(|(action, _)| *action == Action::Sanctuary(Control::Delete(idx2))));
+
+        // Direct removal of the active slot must also be refused even if the
+        // runtime save path was recorded with a different case or prefix alias.
+        let mut shelf = app.world_mut().remove_resource::<Shelf>().unwrap();
+        remove(app.world_mut(), &mut shelf, world1.clone());
+        assert!(shelf.operation.is_none());
+        remove(app.world_mut(), &mut shelf, alias.clone());
+        assert!(shelf.operation.is_none());
+        app.world_mut().insert_resource(shelf);
+        assert!(world1.is_file());
+    }
+}
+
+#[test]
+fn verified_manifest_rejects_directories_and_reparse_links() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let slots = root.join("world-slots");
+    let real = root.join("island.json");
+    publish(root, &real, "real", 1);
+    assert!(verified_manifest(&real, root).is_ok());
+
+    let dir_slot = slot_dir(&slots, 0).join("sanctuary.json");
+    fs::create_dir_all(&dir_slot).unwrap();
+    assert!(matches!(
+        verified_manifest(&dir_slot, root),
+        Err(crate::GpuRuntimeError::InvalidProductionFrontend { .. })
+    ));
+
+    let cat = catalog(&slots, &real, root, Screen::Worlds, None);
+    assert_eq!(cat.slots.len(), 1);
+    assert_eq!(cat.slots[0].target.path, real);
+    assert!(cat.unavailable.iter().any(|name| name == "World 1"), "{:?}", cat.unavailable);
+
+    let link_slot = slot_dir(&slots, 1).join("sanctuary.json");
+    fs::create_dir_all(link_slot.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    let linked = {
+        std::os::unix::fs::symlink(&real, &link_slot).unwrap();
+        true
+    };
+    #[cfg(windows)]
+    let linked = match std::os::windows::fs::symlink_file(&real, &link_slot) {
+        Ok(()) => true,
+        Err(err) => {
+            assert_eq!(err.raw_os_error(), Some(1314));
+            false
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+    if linked {
+        assert!(matches!(
+            verified_manifest(&link_slot, root),
+            Err(crate::GpuRuntimeError::InvalidProductionFrontend { .. })
+        ));
+        let cat = catalog(&slots, &real, root, Screen::Worlds, None);
+        assert_eq!(cat.slots.len(), 1);
+        assert!(cat.unavailable.iter().any(|name| name == "World 2"), "{:?}", cat.unavailable);
+    }
 }

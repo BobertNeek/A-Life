@@ -57,7 +57,7 @@ pub(crate) use camera_navigation::{
     camera_navigation_only_between_ticks, drive_camera_between_ticks, is_camera_only_button, is_camera_only_key,
 };
 #[cfg(feature = "gpu-runtime")]
-pub(crate) use ux_input::try_hud_input_between_ticks;
+pub(crate) use ux_input::{system_chord, try_hud_input_between_ticks};
 pub(crate) mod care_dock;
 pub(crate) mod classical_soundtrack;
 mod creature_grounding;
@@ -77,6 +77,14 @@ fn station_open(_world: &World) -> bool {
     }
     #[cfg(not(feature = "production-voxel-frontend"))]
     false
+}
+
+pub(crate) fn station_or_shaper_open(world: &World) -> bool {
+    #[cfg(feature = "production-voxel-frontend")]
+    if world.get_resource::<shaper::Tray>().is_some_and(|t| t.active()) {
+        return true;
+    }
+    station_open(world)
 }
 
 fn ordinary_world_input(world: &World) -> bool {
@@ -117,6 +125,7 @@ pub(crate) mod renderer_benchmark;
 mod rig_review;
 pub(crate) mod sanctuary_audio;
 pub(crate) mod sanctuary_ink;
+mod save_feedback;
 pub(crate) mod settings_runtime;
 #[cfg(feature = "gpu-runtime")]
 pub(crate) mod spatial_audio;
@@ -1528,10 +1537,27 @@ impl Fvr05ProductionUxStateResource {
                 self.last_action = "GPU checkpoint save failed; prior save retained".into();
             }
         }
+        self.last_manual_checkpoint_status = Some(runtime.manual_checkpoint_status().clone());
     }
 
     #[cfg(feature = "gpu-runtime")]
-    fn observe_gpu_runtime_save_status(&mut self, status: &crate::GpuManualCheckpointStatus) {
+    fn poll_gpu_runtime_save_status(
+        &mut self,
+        status: &crate::GpuManualCheckpointStatus,
+    ) -> save_feedback::SaveStatusTransition {
+        if self.last_manual_checkpoint_status.as_ref() == Some(status) {
+            return save_feedback::SaveStatusTransition::None;
+        }
+        let transition = self.observe_gpu_runtime_save_status(status);
+        self.last_manual_checkpoint_status = Some(status.clone());
+        transition
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    fn observe_gpu_runtime_save_status(
+        &mut self,
+        status: &crate::GpuManualCheckpointStatus,
+    ) -> save_feedback::SaveStatusTransition {
         match status {
             crate::GpuManualCheckpointStatus::Complete { destination, checkpoint_tick } => {
                 self.gpu_runtime_state.last_safe_checkpoint.world_tick = *checkpoint_tick;
@@ -1539,13 +1565,16 @@ impl Fvr05ProductionUxStateResource {
                     format!("{}:GpuAuthoritative:checkpoint-tick={}", self.profile_id.label(), checkpoint_tick.raw());
                 self.last_error = None;
                 self.last_action = format!("Saved exact GPU checkpoint asynchronously: {}", destination.display());
+                save_feedback::SaveStatusTransition::Complete
             }
             crate::GpuManualCheckpointStatus::Failed { destination, message } => {
                 self.last_error = Some(message.clone());
                 self.last_action =
                     format!("GPU checkpoint save failed; prior save retained: {}", destination.display());
+                save_feedback::SaveStatusTransition::Failed
             }
-            crate::GpuManualCheckpointStatus::Idle | crate::GpuManualCheckpointStatus::Queued { .. } => {}
+            crate::GpuManualCheckpointStatus::Queued { .. } => save_feedback::SaveStatusTransition::Pending,
+            crate::GpuManualCheckpointStatus::Idle => save_feedback::SaveStatusTransition::None,
         }
     }
 
@@ -1695,6 +1724,30 @@ fn report_production_runtime_load_failure(world: &mut World, message: String) {
 }
 
 #[cfg(feature = "gpu-runtime")]
+fn ensure_regular_save_pointer(path: &Path) -> Result<(), GameAppShellError> {
+    let md = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        md.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    if reparse || md.file_type().is_symlink() || !md.is_file() {
+        return Err(GameAppShellError::InvalidProductionFrontend {
+            message: "Saved world pointer must be a regular file".into(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn is_cross_world_load(explicit_slot: bool, save_path: &Path, active_runtime_save_path: &str) -> bool {
+    explicit_slot
+        && !crate::production_voxel_frontend::same_path_identity(save_path, Path::new(active_runtime_save_path))
+}
+
+#[cfg(feature = "gpu-runtime")]
 fn apply_production_runtime_load(world: &mut World) {
     if !world.get_resource_mut::<ProductionRuntimeLoadRequest>().is_some_and(|mut r| r.take()) {
         return;
@@ -1722,7 +1775,9 @@ fn apply_production_runtime_load(world: &mut World) {
         let explicit_slot = selection.is_some();
         let (worker_path, asset_root) = (save_path.clone(), current_ux.asset_root.clone());
         let (durable, loaded) = crate::bevy_shell::run_authoritative_command(world, move |_| {
+            ensure_regular_save_pointer(&worker_path)?;
             let (durable, loaded) = crate::GpuDurableSaveManifest::open_loaded(worker_path, asset_root)?;
+            durable.published_journal_len(&loaded)?;
             crate::GpuLiveBrainRuntime::verify_load_generation(
                 &loaded,
                 selection.as_ref().map(|target| &target.digest),
@@ -1787,7 +1842,7 @@ fn apply_production_runtime_load(world: &mut World) {
             RuntimePlaybackState::Running
         };
         let mode = candidate_settings.playback_mode();
-        let cross_world = explicit_slot && save_path != Path::new(&current_ux.settings.runtime_save_path);
+        let cross_world = is_cross_world_load(explicit_slot, &save_path, &current_ux.settings.runtime_save_path);
         let cross_world_launch = if cross_world {
             let launch = crate::AppShellLaunchConfig {
                 fixture_root: current_ux.asset_root.clone(),
@@ -1812,6 +1867,7 @@ fn apply_production_runtime_load(world: &mut World) {
         let (telemetry, lineage_root) = crate::bevy_shell::run_authoritative_command(world, move |runtime| {
             let staging = runtime.new_staging_like_live()?;
             if let Some((launch, archive, config)) = cross_world_launch {
+                ensure_regular_save_pointer(&launch.save_path)?;
                 let mut cand = crate::GpuLiveBrainRuntime::from_validated_launch_config_at(
                     staging,
                     &launch,
@@ -1842,6 +1898,7 @@ fn apply_production_runtime_load(world: &mut World) {
             d.reset();
         }
         live_care_feedback::reset(world);
+        save_feedback::reset(world);
         world.resource_mut::<ProductionGpuBrainTickScheduleResource>().reset_after_load(playback, mode);
         {
             let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
@@ -1954,13 +2011,23 @@ pub fn spawn_fvr03_production_voxel_scene(
     summary: &ProductionVoxelLaunchSummary,
 ) -> Result<(), GameAppShellError> {
     let save = PortableSaveFile::from_json_file(&summary.save_path)?;
-    spawn_production_scene_from_save(app, summary, &save)
+    spawn_production_scene_from_save_inner(app, summary, save, true)
 }
 
-pub(crate) fn spawn_production_scene_from_save(
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn spawn_production_scene_from_validated_save(
     app: &mut App,
     summary: &ProductionVoxelLaunchSummary,
-    save: &PortableSaveFile,
+    save: PortableSaveFile,
+) -> Result<(), GameAppShellError> {
+    spawn_production_scene_from_save_inner(app, summary, save, false)
+}
+
+fn spawn_production_scene_from_save_inner(
+    app: &mut App,
+    summary: &ProductionVoxelLaunchSummary,
+    save: PortableSaveFile,
+    validate_assets: bool,
 ) -> Result<(), GameAppShellError> {
     app.init_resource::<Assets<Image>>();
     if app.world().contains_resource::<bevy::asset::AssetServer>() {
@@ -1969,9 +2036,9 @@ pub(crate) fn spawn_production_scene_from_save(
     let settings = Fvr03ProductionVoxelRendererSettings::for_profile(summary.profile_id);
     let creature_settings =
         Fvr04ProductionCreatureRendererSettings::for_profile(summary.profile_id, summary.effective_population);
-    let runtime_state = load_fvr04_runtime_state_from_save(
+    let runtime_state = load_fvr04_runtime_state_from_save_inner(
         save,
-        &summary.asset_root,
+        validate_assets.then_some(summary.asset_root.as_path()),
         summary.profile_id,
         summary.effective_population,
     )?;
@@ -2112,7 +2179,7 @@ pub(crate) fn spawn_production_scene_from_save(
         Update,
         (
             status_hud::collect_input.before(care_dock::collect_input),
-            care_dock::collect_input.before(menu::handle_input).run_if(ordinary_world_input),
+            care_dock::collect_input.before(menu::handle_input),
             handle_fvr03_mouse_selection
                 .run_if(ordinary_world_input)
                 .before(god_hand::input)
@@ -2157,7 +2224,7 @@ pub(crate) fn spawn_production_scene_from_save(
     )
     .add_systems(
         Update,
-        (sync_v0_player_control_strip, care_dock::sync, status_hud::sync)
+        (sync_v0_player_control_strip, care_dock::sync, status_hud::sync, save_feedback::sync)
             .chain()
             .in_set(ProductionVoxelPresentationSet::RootReaders),
     );
@@ -2252,13 +2319,28 @@ pub(crate) fn spawn_production_scene_from_save(
     Ok(())
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
 fn load_fvr04_runtime_state_from_save(
     save: &PortableSaveFile,
     asset_root: &Path,
     profile_id: ProductionFrontendProfileId,
     population: u16,
 ) -> Result<Fvr04RuntimeSceneState, GameAppShellError> {
-    let prod = production_voxel_save_with_population(save.clone(), asset_root, profile_id, population)?;
+    load_fvr04_runtime_state_from_save_inner(save.clone(), Some(asset_root), profile_id, population)
+}
+
+fn load_fvr04_runtime_state_from_save_inner(
+    save: PortableSaveFile,
+    asset_root: Option<&Path>,
+    profile_id: ProductionFrontendProfileId,
+    population: u16,
+) -> Result<Fvr04RuntimeSceneState, GameAppShellError> {
+    let prod = match asset_root {
+        Some(root) => production_voxel_save_with_population(save, root, profile_id, population)?,
+        None => crate::production_voxel_frontend::production_voxel_save_with_population_validated(
+            save, profile_id, population,
+        )?,
+    };
     let snapshot = crate::saved_terrain_view(&prod)?;
     if snapshot.schema != FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA {
         return Err(GameAppShellError::InvalidProductionFrontend {
@@ -3931,6 +4013,7 @@ fn spawn_v0_player_experience_ui(app: &mut App) {
     status_hud::spawn(app.world_mut());
     status_hud::spawn_portrait(app.world_mut());
     care_dock::spawn(app.world_mut());
+    save_feedback::spawn(app.world_mut());
     app.world_mut().spawn((
         Name::new("A-Life explicit keyboard help"),
         Visibility::Hidden,
@@ -3969,7 +4052,7 @@ fn sync_v0_player_control_strip(
     {
         return;
     }
-    if menu_state.as_deref().is_some_and(menu::is_captured) || (!ux.debug_mode && !ux.show_help) {
+    if menu_state.as_deref().is_some_and(menu::is_captured) || !ux.debug_mode {
         for (_, mut vis) in &mut strips {
             set_vis_if_changed(&mut vis, false);
         }
@@ -4756,8 +4839,10 @@ fn handle_fvr03_camera_mode_input(
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
 ) {
     use crate::player_settings::{CameraViewMode, GameAction, GamepadAction};
+    let idle = ButtonInput::default();
+    let keyboard = ux_input::player_keys(&keyboard, &idle);
     let s_ref = settings.as_deref();
-    let reset = settings_runtime::is_action_just_pressed(s_ref, &keyboard, GameAction::CameraReset)
+    let reset = settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::CameraReset)
         || gamepad_world.as_deref().is_some_and(|g| g.consumed_action(GamepadAction::ResetView));
     if reset {
         if let Some(mut f) = follow {
@@ -4772,9 +4857,9 @@ fn handle_fvr03_camera_mode_input(
             u.last_action = "Recovered the player view".into();
         }
     }
-    let next_mode = if settings_runtime::is_action_just_pressed(s_ref, &keyboard, GameAction::CameraOrbit) {
+    let next_mode = if settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::CameraOrbit) {
         Some(Fvr03ProductionVoxelCameraMode::Orbit)
-    } else if settings_runtime::is_action_just_pressed(s_ref, &keyboard, GameAction::CameraIsometric) {
+    } else if settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::CameraIsometric) {
         Some(Fvr03ProductionVoxelCameraMode::OrthographicIsometric)
     } else if reset {
         Some(match s_ref.map(|s| s.live_preview().gameplay.default_camera_mode) {
@@ -4864,6 +4949,8 @@ fn most_urgent_creature_index(
 #[allow(clippy::too_many_arguments)]
 fn handle_fvr04_camera_follow_input(
     keyboard: Res<ButtonInput<KeyCode>>,
+    mut cameras: bevy::prelude::Query<&mut Projection, With<Fvr03ProductionVoxelCamera>>,
+    terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     mut selection: ResMut<Fvr03ProductionVoxelSelectionResource>,
     mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
     roots: bevy::prelude::Query<(&ProductionCreatureAssemblyRoot, &Fvr03ProductionVoxelCreatureMarker)>,
@@ -4880,28 +4967,31 @@ fn handle_fvr04_camera_follow_input(
     }
     use crate::player_settings::{BindableKey, GameAction, GamepadAction};
     use status_hud::Control;
+    let idle = ButtonInput::default();
+    let keyboard = ux_input::player_keys(&keyboard, &idle);
     let (s_ref, gw) = (settings.as_deref(), gamepad_world.as_deref());
     let player_mode = ux.as_ref().is_none_or(|s| !s.debug_mode);
     let action = hud.as_ref().and_then(|i| i.action);
-    let shift = fvr05_overlay_modifier_pressed(&keyboard);
+    let shift = fvr05_overlay_modifier_pressed(keyboard);
     let tab_bound = s_ref.is_none_or(|s| {
         let slot = s.live_preview().kbm.slot_for(GameAction::NextCreature);
         slot.primary == Some(BindableKey::Tab) || slot.secondary == Some(BindableKey::Tab)
     });
     let tab_cycle = player_mode && tab_bound && keyboard.just_pressed(KeyCode::Tab);
-    let previous = settings_runtime::is_action_just_pressed(s_ref, &keyboard, GameAction::PrevCreature)
+    let previous = settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::PrevCreature)
         || gw.is_some_and(|g| g.consumed_action(GamepadAction::PrevCreature))
         || (tab_cycle && shift);
-    let next = settings_runtime::is_action_just_pressed(s_ref, &keyboard, GameAction::NextCreature)
+    let next = settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::NextCreature)
         || gw.is_some_and(|g| g.consumed_action(GamepadAction::NextCreature))
         || (tab_cycle && !shift)
         || action == Some(Control::Next);
     let urgent = (player_mode
-        && (settings_runtime::is_action_just_pressed(s_ref, &keyboard, GameAction::UrgentCreature)
+        && (settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::UrgentCreature)
             || action == Some(Control::Urgent)))
         || gw.is_some_and(|g| g.consumed_action(GamepadAction::UrgentCreature));
-    let recover = settings_runtime::is_action_just_pressed(s_ref, &keyboard, GameAction::FindCreature);
-    let follow_toggle = settings_runtime::is_action_just_pressed(s_ref, &keyboard, GameAction::FollowToggle)
+    let recover = settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::FindCreature)
+        || action == Some(Control::Find);
+    let follow_toggle = settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::FollowToggle)
         || gw.is_some_and(|g| g.consumed_action(GamepadAction::FollowToggle))
         || action == Some(Control::Follow);
     if !previous && !next && !urgent && !recover && !follow_toggle {
@@ -4957,6 +5047,13 @@ fn handle_fvr04_camera_follow_input(
     }
     let auto_follow = s_ref.is_none_or(|s| s.live_preview().gameplay.auto_follow_selection);
     if let Some(id) = selected_creature {
+        // Find is an explicit request for a close view. Cycling or following
+        // alone must preserve the player's current zoom level.
+        if recover && terrain.is_some_and(|t| island::is_v2(&t.0)) {
+            for mut projection in &mut cameras {
+                camera_navigation::frame_creature(&mut projection);
+            }
+        }
         follow.enabled = if follow_toggle {
             follow.target_stable_id != Some(id) || !follow.enabled
         } else if recover {
@@ -6102,5 +6199,46 @@ mod tests {
             app.world().resource::<ProductionCuratedFounderResetResultResource>().outcome,
             DispRes::Unknown { retryable: false, archive_count: 4, .. }
         ));
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn active_path_alias_is_not_cross_world_and_pointer_check_refuses_non_files() {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let slots = scratch.path().join("world-slots");
+        let world1 = slots.join("world-1").join("sanctuary.json");
+        let world2 = slots.join("world-2").join("sanctuary.json");
+        fs::create_dir_all(world1.parent().unwrap()).unwrap();
+        fs::create_dir_all(world2.parent().unwrap()).unwrap();
+        fs::write(&world1, b"{}").unwrap();
+        fs::write(&world2, b"{}").unwrap();
+
+        let dot_alias = scratch.path().join(".").join("world-slots").join("world-1").join("sanctuary.json");
+        assert!(!is_cross_world_load(false, &world2, world1.to_str().unwrap()));
+        assert!(is_cross_world_load(true, &world2, world1.to_str().unwrap()));
+        assert!(!is_cross_world_load(true, &world1, dot_alias.to_str().unwrap()));
+        #[cfg(windows)]
+        {
+            let canonical = fs::canonicalize(&world1).unwrap();
+            let text = canonical.to_str().unwrap();
+            let upper = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text).to_ascii_uppercase());
+            assert!(!is_cross_world_load(true, &world1, canonical.to_str().unwrap()));
+            assert!(!is_cross_world_load(true, &world1, upper.to_str().unwrap()));
+            assert!(!is_cross_world_load(true, &upper, canonical.to_str().unwrap()));
+        }
+
+        assert!(ensure_regular_save_pointer(&world1).is_ok());
+        assert!(ensure_regular_save_pointer(world1.parent().unwrap()).is_err());
+        let link = slots.join("world-1").join("linked.json");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&world1, &link).unwrap();
+            assert!(ensure_regular_save_pointer(&link).is_err());
+        }
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(&world1, &link) {
+            Ok(()) => assert!(ensure_regular_save_pointer(&link).is_err()),
+            Err(err) => assert_eq!(err.raw_os_error(), Some(1314)),
+        }
     }
 }

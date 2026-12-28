@@ -42,7 +42,7 @@ fn worker_shortcuts_leave_shaper_rotate_resize_and_cancel_to_the_editor() {
     }
 }
 
-fn release_at(x: f32, focused: bool) -> App {
+fn path_app(x: f32, focused: bool) -> App {
     use bevy::camera::{CameraProjection, ComputedCameraValues, PerspectiveProjection, RenderTargetInfo};
 
     let mut app = app();
@@ -67,6 +67,13 @@ fn release_at(x: f32, focused: bool) -> App {
     let mut tray = w.resource_mut::<Tray>();
     tray.act(Action::Toggle);
     tray.act(Action::Tab(Tab::Paths));
+    app
+}
+
+fn release_at(x: f32, focused: bool) -> App {
+    let mut app = path_app(x, focused);
+    let w = app.world_mut();
+    let mut tray = w.resource_mut::<Tray>();
     tray.down = true;
     tray.hold = 0.075;
     tray.last = Some(Vec3::new(86., 0., 195.));
@@ -85,7 +92,7 @@ fn quick_path_release_keeps_the_unsampled_segment_and_its_undo_group() {
     let app = release_at(92., true);
     let tray = app.world().resource::<Tray>();
     assert!(!tray.down);
-    let (end, _) = tray.queued.expect("final brush point");
+    let end = tray.release.expect("final brush point");
     assert!((end.x - 92.).abs() < 0.01);
     assert_eq!(tray.last.unwrap().x, 86.);
     assert!(tray.stroke);
@@ -96,6 +103,160 @@ fn stationary_or_unfocused_release_does_not_paint_again() {
     for (x, focused) in [(86., true), (92., false)] {
         let app = release_at(x, focused);
         let tray = app.world().resource::<Tray>();
-        assert!(!tray.down && tray.queued.is_none() && tray.pending.is_none());
+        assert!(!tray.down && tray.queued.is_none() && tray.release.is_none() && tray.pending.is_none());
     }
+}
+
+fn island_world() -> alife_world::HeadlessWorld {
+    let mut world = alife_world::HeadlessScenarioBuilder::new(1797992995685)
+        .agent("walker", alife_core::OrganismId(1), Vec3f::ZERO)
+        .build()
+        .unwrap();
+    world.enable_island_v2_for_new_game().unwrap();
+    world
+}
+
+#[test]
+fn worker_gap_keeps_both_path_ends_shift_and_one_undo() {
+    let mut app = path_app(86., true);
+    let mut world = island_world();
+    let before = world.village_snapshot();
+    for shift in [false, true] {
+        let w = app.world_mut();
+        w.query::<&mut Window>().single_mut(w).unwrap().set_cursor_position(Some(Vec2::new(640., 360.)));
+        w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        if shift {
+            w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftRight);
+        }
+        app.update();
+        let w = app.world_mut();
+        let start = w.resource::<Tray>().queued.unwrap().0;
+        assert!((start.x - 86.).abs() < 0.01);
+        w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+        mouse.clear_just_pressed(MouseButton::Left);
+        mouse.release(MouseButton::Left);
+        w.query::<&mut Window>().single_mut(w).unwrap().set_cursor_position(Some(Vec2::new(725., 360.)));
+        app.update();
+        let mut tray = app.world_mut().resource_mut::<Tray>();
+        let end = tray.release.expect("worker still owns the world");
+        assert!(end.x > 91.);
+        let batch = tray.actions(&world);
+        let brush = if shift { Brush::Restore } else { Brush::Soil };
+        assert!(batch.len() > 2);
+        for action in batch {
+            assert!(matches!(&action, Shape::Paint { tool, .. } if *tool == brush));
+            tray.record(world.shape_island(action).unwrap());
+        }
+        assert!(tray.actions(&world).is_empty(), "replayed a completed drag");
+        assert_eq!(tray.undo.len(), if shift { 2 } else { 1 });
+        let village = world.village_snapshot();
+        for x in 86..=91 {
+            let tile = alife_world::shaping::at(x as f32, 195.);
+            assert_eq!(village.terrain.finish.get(&tile).copied(), (!shift).then_some(1));
+        }
+    }
+    let mut tray = app.world_mut().resource_mut::<Tray>();
+    world.restore_village(tray.undo.pop().unwrap()).unwrap();
+    assert_eq!(world.village_snapshot().terrain.finish.get(&alife_world::shaping::at(89., 195.)), Some(&1));
+    world.restore_village(tray.undo.pop().unwrap()).unwrap();
+    assert_eq!(world.village_snapshot().terrain.finish, before.terrain.finish);
+}
+
+#[test]
+fn crossing_the_tray_stops_paint_until_a_new_press() {
+    let mut app = path_app(92., true);
+    let w = app.world_mut();
+    let mut tray = w.resource_mut::<Tray>();
+    tray.down = true;
+    tray.last = Some(Vec3::new(86., 0., 195.));
+    tray.stroke = true;
+    let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.press(MouseButton::Left);
+    mouse.clear_just_pressed(MouseButton::Left);
+    for y in [600., 360.] {
+        let w = app.world_mut();
+        w.query::<&mut Window>().single_mut(w).unwrap().set_cursor_position(Some(Vec2::new(640., y)));
+        app.update();
+        let tray = app.world().resource::<Tray>();
+        assert!(!tray.down && !tray.stroke && tray.last.is_none());
+        assert!(tray.queued.is_none() && tray.release.is_none());
+    }
+}
+
+#[test]
+fn focus_loss_discards_delayed_edits_and_ramp_anchor() {
+    let mut app = path_app(92., false);
+    let mut tray = app.world_mut().resource_mut::<Tray>();
+    tray.down = true;
+    tray.queued = Some((Vec3::ONE, false));
+    tray.release = Some(Vec3::X);
+    tray.ramp = Some(Vec3::ZERO);
+    tray.history = Some(false);
+    app.update();
+    let tray = app.world().resource::<Tray>();
+    assert!(tray.open && !tray.down && tray.ramp.is_none() && tray.history.is_none());
+    assert!(tray.queued.is_none() && tray.release.is_none());
+}
+
+#[test]
+fn opening_shaper_interrupts_an_orchard_glide() {
+    let mut app = app();
+    let focus = care_dock::HandFocus::bed(VoxelTileCoord::new(98, 182));
+    app.init_resource::<care_dock::State>();
+    let mut dock = app.world_mut().resource_mut::<care_dock::State>();
+    dock.hand_focus = Some(focus);
+    dock.framing = Some((focus, 0.3));
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F9);
+    app.update();
+    assert!(app.world().resource::<Tray>().open);
+    let dock = app.world().resource::<care_dock::State>();
+    assert!(dock.hand_focus.is_none() && dock.framing.is_none());
+}
+
+#[test]
+fn abandoning_a_move_never_arms_a_duplicate() {
+    let world = island_world();
+    let village = world.village_snapshot();
+    let (&id, p) = village.pieces.iter().find(|(_, p)| !p.plant()).unwrap();
+    for action in [Action::Cancel, Action::Toggle, Action::Undo, Action::Redo] {
+        let mut tray = Tray { open: true, tool: Tool::Move, ..default() };
+        tray.aim(&world, Vec3::new(p.x, 0., p.z), true, false);
+        assert_eq!(tray.picked, Some(id));
+        tray.act(action);
+        if !tray.open {
+            tray.act(Action::Toggle);
+        }
+        assert_eq!(tray.tool, Tool::Move);
+        assert!(tray.picked.is_none() && tray.preview.is_none());
+        tray.aim(&world, Vec3::new(60., 0., 160.), true, false);
+        assert!(tray.pending.is_none());
+    }
+}
+
+#[test]
+fn closing_disarms_uproot_and_shift_only_erases_the_selected_species() {
+    let world = island_world();
+    let mut tray = Tray::default();
+    tray.act(Action::Toggle);
+    tray.act(Action::Tab(Tab::Grow));
+    tray.act(Action::Erase);
+    let pear = FLORA.iter().position(|&k| k == "lantern_pear_tree").unwrap() + 1;
+    tray.act(Action::Tool(Tool::Grow(pear)));
+    assert!(tray.erase);
+    tray.act(Action::Toggle);
+    tray.act(Action::Toggle);
+    assert!(!tray.erase);
+    for erase in [false, true] {
+        tray.reset();
+        tray.down = true;
+        tray.aim(&world, Vec3::new(89., 0., 195.), true, erase);
+        assert_eq!(tray.growth.is_some(), !erase);
+        assert!(
+            matches!(tray.pending.take(), Some(Shape::Grow { kind, erase: e, .. }) if kind == "lantern_pear_tree" && e == erase)
+        );
+    }
+    tray.act(Action::Tool(Tool::Remove));
+    assert_eq!((tray.tab, tray.tool), (Tab::Build, Tool::Remove));
 }

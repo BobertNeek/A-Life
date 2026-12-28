@@ -1,0 +1,120 @@
+//! Finish the garden loop on a fresh process. The hand can set down the
+//! original fruit, but only a resident can decide to eat it.
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    Find,
+    Open,
+    Retrieve,
+    SetDown(VoxelTileCoord),
+    Offer,
+    Check(VoxelTileCoord),
+}
+
+fn clear_patch(world: &HeadlessWorld, at: Vec3) -> VoxelTileCoord {
+    let objects = world.object_snapshot_map();
+    for dz in -5..=5 {
+        for dx in -5..=5 {
+            let t = VoxelTileCoord::new(at.x.floor() as i32 + dx, at.z.floor() as i32 + dz);
+            let (x, z) = (t.x as f32 + 0.5, t.z as f32 + 0.5);
+            if (3.75..5.).contains(&(x - at.x).hypot(z - at.z))
+                && world.terrain().unwrap().walkable(x, z)
+                && world.island_water_at(x, z).is_none()
+                && objects.values().all(|o| o.consumed || (x - o.position.x).hypot(z - o.position.z) > o.radius + 0.8)
+            {
+                return t;
+            }
+        }
+    }
+    panic!("no patch near the selected resident for the recovered pear");
+}
+
+impl Walk {
+    pub(super) fn serve(&mut self, step: Step, w: &mut World, c: &mut Controls) -> Stage {
+        use Step::*;
+        assert!(paused(w));
+        let wait = self.stage;
+        let island = scene(w).island_dressing_state().unwrap();
+        let next = match step {
+            Find => {
+                let pear = island.satchel.values().next().unwrap().object.id;
+                let bed = scene(w)
+                    .ecology()
+                    .orchard_beds
+                    .iter()
+                    .find(|b| b.last_fruit == Some(pear))
+                    .expect("stored harvest");
+                assert!(!bed.offered);
+                self.fruit = Some(pear);
+                c.tap(KeyCode::Home);
+                Open
+            }
+            Open => {
+                let id = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap().stable_id.unwrap();
+                self.who = Some(scene(w).organism_entity_ids().into_iter().find(|p| p.1 == id).unwrap());
+                assert!(scene(w).orchard_offering(id).is_none(), "can't offer a packed pear");
+                c.tap(KeyCode::KeyX);
+                Retrieve
+            }
+            Retrieve => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                c.at = button(w, "Lantern pear");
+                if self.frames == 4 {
+                    return wait;
+                }
+                c.click(c.at);
+                SetDown(clear_patch(scene(w), feet(w, self.who.unwrap().1)))
+            }
+            SetDown(tile) => {
+                c.button = None;
+                let id = self.who.unwrap().1;
+                assert!(island.satchel.is_empty());
+                assert_eq!(scene(w).player_held_object(), self.fruit);
+                assert!(scene(w).orchard_offering(id).is_none(), "can't offer fruit still held");
+                let p = ground(w, tile.x as f32 + 0.5, tile.z as f32 + 0.5);
+                if self.frames == 0 {
+                    aim(w, (feet(w, id) + p) * 0.5, Vec3::new(0.3, 5., 6.));
+                }
+                if self.frames < 4 {
+                    return wait;
+                }
+                c.at = position(w, p);
+                if self.frames < 6 {
+                    return wait;
+                }
+                c.click(c.at);
+                Offer
+            }
+            Offer => {
+                c.button = None;
+                let id = self.who.unwrap().1;
+                assert!(scene(w).player_held_object().is_none());
+                let selected = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected;
+                assert!(matches!(orchard::plan(scene(w), selected), orchard::Plan::Offer(who) if who == id));
+                assert_eq!(scene(w).orchard_offering(id), self.fruit);
+                let landing = harvest_tile(scene(w), id).expect("clear serving spot");
+                c.tap(KeyCode::KeyU);
+                Check(landing)
+            }
+            Check(landing) => {
+                let pear = self.fruit.unwrap();
+                let p = feet(w, pear);
+                let target = Vec2::new(landing.x as f32 + 0.5, landing.z as f32 + 0.5);
+                assert!(p.xz().distance(target) < 0.1, "pear at {p:?}, expected {target:?}");
+                assert_eq!(w.resource::<State>().last_gift, Some(pear));
+                assert!(scene(w).ecology().orchard_beds.iter().any(|b| b.last_fruit == Some(pear) && b.offered));
+                assert!(!scene(w).entity(pear).unwrap().consumed);
+                if self.frames < 3 {
+                    return wait;
+                }
+                eprintln!("offered recovered harvest {pear:?} to {:?} at {target:?}", self.who.unwrap().1);
+                shot(w, "24-offer");
+                return Stage::Done;
+            }
+        };
+        Stage::Serve(next)
+    }
+}

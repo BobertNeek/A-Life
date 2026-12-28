@@ -26,6 +26,23 @@ enum Tool {
     Copy,
     Remove,
 }
+impl Tool {
+    fn modified(self, shift: bool) -> Self {
+        if !shift {
+            return self;
+        }
+        match self {
+            Self::Brush(b) => Self::Brush(match b {
+                Brush::Raise => Brush::Lower,
+                Brush::Lower => Brush::Raise,
+                Brush::Scoop => Brush::Pour,
+                Brush::Water | Brush::Spring => Brush::Drain,
+                _ => Brush::Restore,
+            }),
+            _ => self,
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
     Toggle,
@@ -80,6 +97,8 @@ pub(super) struct Tray {
     last_update: Option<f64>,
     clay: f32,
     queued: Option<(Vec3, bool)>,
+    release: Option<Vec3>,
+    alternate: bool,
 }
 impl Default for Tray {
     fn default() -> Self {
@@ -117,6 +136,8 @@ impl Default for Tray {
             last_update: None,
             clay: 0.,
             queued: None,
+            release: None,
+            alternate: false,
         }
     }
 }
@@ -124,6 +145,13 @@ pub(super) fn install(app: &mut App) {
     models::install(app);
     app.init_resource::<Tray>()
         .add_systems(Update, notice::fade)
+        .add_systems(
+            Update,
+            interrupt
+                .in_set(ProductionVoxelPresentationSet::Input)
+                .before(status_hud::collect_input)
+                .run_if(not(menu::world_input_allowed)),
+        )
         .add_systems(
             Update,
             (input, edit)
@@ -185,10 +213,11 @@ impl Tray {
         if !self.open || self.block {
             return None;
         }
-        if matches!(self.tool, Tool::Brush(Brush::Scoop | Brush::Pour)) {
+        let tool = self.tool.modified(self.alternate);
+        if matches!(tool, Tool::Brush(Brush::Scoop | Brush::Pour)) {
             Some((
                 at + Vec3::Y * 2.,
-                if self.down && self.tool == Tool::Brush(Brush::Pour) {
+                if self.down && tool == Tool::Brush(Brush::Pour) {
                     4
                 } else if self.clay > 0. {
                     3
@@ -207,21 +236,51 @@ impl Tray {
         self.firing = None;
         self.hold = 0.;
         self.growth = None;
+        self.level = None;
+    }
+    fn interrupt(&mut self) {
+        self.reset();
+        self.cancel_move();
+        self.queued = None;
+        self.release = None;
+        self.pending = None;
+        self.history = None;
+        self.preview = None;
+        self.pointer = None;
+        self.alternate = false;
+        self.ramp = None;
+        self.status.clear();
+    }
+    fn cancel_move(&mut self) -> bool {
+        if self.picked.take().is_none() {
+            return false;
+        }
+        // A move temporarily uses Build for its placement preview. Dropping
+        // just the ID would silently turn the next click into a new copy.
+        self.tool = Tool::Move;
+        true
     }
     fn act(&mut self, a: Action) {
         self.reset();
         self.queued = None;
+        self.release = None;
+        self.preview = None;
+        self.pointer = None;
         self.status.clear();
+        if matches!(a, Action::Toggle | Action::Cancel) {
+            self.history = None;
+            self.pending = None;
+            self.alternate = false;
+            self.erase = false;
+        }
         match a {
             Action::Toggle => {
                 self.open = !self.open;
-                self.picked = None;
+                self.cancel_move();
                 self.ramp = None;
             }
             Action::Cancel => {
-                if self.picked.take().is_some() {
-                    self.tool = Tool::Move;
-                } else if self.ramp.take().is_none() {
+                if !self.cancel_move() && self.ramp.take().is_none() {
                     self.open = false;
                 }
             }
@@ -242,6 +301,10 @@ impl Tray {
                 }
             }
             Action::Tool(t) => {
+                if matches!(t, Tool::Move | Tool::Copy | Tool::Remove) && self.tab != Tab::Build {
+                    self.tab = Tab::Build;
+                    self.page = 0;
+                }
                 self.tool = t;
                 self.picked = None;
                 self.ramp = None;
@@ -261,7 +324,8 @@ impl Tray {
             Action::Page => self.page = (self.page + 1) % tray::pages(self.tab),
             Action::Undo | Action::Redo => {
                 self.history = Some(a == Action::Redo);
-                self.picked = None;
+                self.cancel_move();
+                self.ramp = None;
             }
         }
     }
@@ -281,7 +345,7 @@ impl Tray {
         if self.pending.is_some() {
             return;
         }
-        match self.tool {
+        match self.tool.modified(alternate) {
             Tool::Build(i) => {
                 let scale =
                     self.picked.and_then(|id| world.village_snapshot().pieces.get(&id).map(|p| p.scale)).unwrap_or(1.);
@@ -294,6 +358,9 @@ impl Tray {
                 self.preview = Some((p.clone(), check.is_ok()));
                 if (!self.down || press) && self.firing.is_none() {
                     self.status = match check {
+                        Ok(n) if self.picked.is_some() => {
+                            format!("Move {}   /   Clears {}   /   Click to set", tray::name(&p.kind), n)
+                        }
                         Ok(n) => format!(
                             "{}   /   Clears {}   /   {:.0}s   /   Hold to fire",
                             tray::name(&p.kind),
@@ -317,7 +384,11 @@ impl Tray {
                     self.status = format!(
                         "{}   /   {}",
                         tray::name(&p.kind),
-                        if self.tool == Tool::Remove { "Click to remove" } else { "Click to pick up" }
+                        match self.tool {
+                            Tool::Remove => "Click to remove",
+                            Tool::Copy => "Click to copy",
+                            _ => "Click to move",
+                        }
                     );
                     if press {
                         if self.tool == Tool::Remove {
@@ -335,10 +406,10 @@ impl Tray {
                 }
             }
             Tool::Grow(i) => {
+                let erase = self.erase || alternate;
                 if !self.down {
                     return;
                 }
-                let erase = self.erase || alternate;
                 if !erase {
                     self.growth = Some((center, self.radius));
                 }
@@ -353,18 +424,9 @@ impl Tray {
                     self.last = Some(pos);
                 }
             }
-            Tool::Brush(mut tool) => {
+            Tool::Brush(tool) => {
                 if !self.down {
                     return;
-                }
-                if alternate {
-                    tool = match tool {
-                        Brush::Raise => Brush::Lower,
-                        Brush::Lower => Brush::Raise,
-                        Brush::Scoop => Brush::Pour,
-                        Brush::Water | Brush::Spring => Brush::Drain,
-                        _ => Brush::Restore,
-                    };
                 }
                 if self.hold > 0. && !press {
                     return;
@@ -400,6 +462,11 @@ impl Tray {
     }
 }
 
+fn interrupt(mut tray: ResMut<Tray>) {
+    tray.interrupt();
+    tray.block = false;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn input(
     mut t: ResMut<Tray>,
@@ -416,8 +483,13 @@ fn input(
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
     mut follow: Option<ResMut<Fvr04ProductionCreatureFollowResource>>,
     hand: Option<Res<god_hand::HandInteraction>>,
+    mut travel: camera_navigation::CameraTravel,
 ) {
-    let Ok(win) = windows.single() else { return };
+    let Ok(win) = windows.single() else {
+        t.interrupt();
+        t.block = false;
+        return;
+    };
     t.block = false;
     t.growth = None;
     if runtime.is_some() {
@@ -433,24 +505,25 @@ fn input(
     let finishing = !left
         && t.down
         && mouse.just_released(MouseButton::Left)
-        && matches!(t.tool, Tool::Brush(b) if b != Brush::Ramp)
-        && t.last.is_some();
-    if !win.focused {
-        t.queued = None;
-        t.reset();
+        && matches!(t.tool, Tool::Brush(_) | Tool::Grow(_))
+        && t.tool != Tool::Brush(Brush::Ramp)
+        && (t.last.is_some() || t.queued.is_some());
+    if !win.focused || !terrain.as_ref().is_some_and(|s| island::is_v2(&s.0)) || hand.is_some_and(|h| h.held.is_some())
+    {
+        t.interrupt();
         return;
     }
     if !left {
         t.down = false;
-        if !finishing && t.queued.is_none() {
+        if !finishing && t.queued.is_none() && t.release.is_none() {
             t.reset();
         }
     }
-    if !terrain.as_ref().is_some_and(|s| island::is_v2(&s.0)) || hand.is_some_and(|h| h.held.is_some()) {
-        return;
-    }
     if keys.clear_just_pressed(KeyCode::F9) {
         t.act(Action::Toggle);
+        if t.open {
+            travel.interrupt();
+        }
         t.block = true;
         return;
     }
@@ -482,20 +555,11 @@ fn input(
         if ctrl && keys.clear_just_pressed(KeyCode::KeyY) {
             t.act(Action::Redo)
         }
-        if let Some(r) = runtime.as_ref() {
-            if let Some((pos, shift)) = t.queued.take() {
-                let held = t.down;
-                t.down = true;
-                t.aim(r.runtime.world(), pos, true, shift);
-                if !held {
-                    t.down = false;
-                }
-                return;
-            }
-        }
     }
     let Some(cursor) = win.cursor_position() else {
-        t.reset();
+        if t.down || finishing {
+            t.interrupt();
+        }
         return;
     };
     let scale = ui.map_or(1., |s| s.0);
@@ -503,11 +567,21 @@ fn input(
     let pressed = mouse.just_pressed(MouseButton::Left);
     let layout = tray::layout(&t, size);
     let hit = layout.iter().rev().find(|b| b.rect.contains(cursor / scale));
-    if let Some(button) = hit {
+    if hit.is_some() || (t.open && controls.iter().any(|p| *p != UiPointer::None)) {
         t.block = true;
+        t.pointer = None;
+        t.preview = None;
+        // Crossing UI ends the stroke. Never join the points on opposite
+        // sides of the tray, even if the mouse stays down throughout.
+        if t.down || finishing {
+            t.reset();
+        }
         if pressed {
-            if let Some(a) = button.action {
-                t.act(a)
+            if let Some(a) = hit.and_then(|b| b.action) {
+                t.act(a);
+                if a == Action::Toggle && t.open {
+                    travel.interrupt();
+                }
             }
         }
         return;
@@ -536,15 +610,12 @@ fn input(
         }
         return;
     }
-    if pressed {
-        t.down = true;
-        t.stroke = false;
-        t.last = None;
-        t.level = None;
-    }
     let Some(terrain) = terrain else { return };
     let Some(ray) = cameras.iter().filter(|(c, _)| c.is_active).find_map(|(c, g)| c.viewport_to_world(g, cursor).ok())
     else {
+        if t.down || finishing {
+            t.reset();
+        }
         return;
     };
     let dir = *ray.direction;
@@ -553,6 +624,9 @@ fn input(
         Vec3f::new(dir.x, dir.y, dir.z),
         4000.,
     ) else {
+        if t.down || finishing {
+            t.reset();
+        }
         return;
     };
     let mut pos = Vec3::new(hit.x, hit.y, hit.z);
@@ -561,23 +635,83 @@ fn input(
         pos.z = pos.z.round();
     }
     t.pointer = Some(pos);
-    // A drag can end between periodic brush samples. Keep its previous
-    // point and undo snapshot until edit() has joined the last segment.
+    // Press and release may both arrive while the worker owns the world.
+    // Keep each end and the modifier from the last held frame.
     if finishing {
-        if t.last.is_none_or(|p| p.xz().distance(pos.xz()) < t.radius * 0.18) {
-            t.reset();
-            return;
+        let from = t.last.or_else(|| t.queued.map(|(p, _)| p));
+        if from.is_some_and(|p| p.xz().distance(pos.xz()) >= t.radius * 0.18) {
+            t.release = Some(pos);
         }
-        t.hold = 0.;
+        return;
+    }
+    if t.release.is_some() || t.queued.is_some() || t.history.is_some() {
+        return;
+    }
+    if pressed {
+        t.reset();
+        t.status.clear();
         t.down = true;
     }
+    if shift != t.alternate && matches!(t.tool, Tool::Grow(_) | Tool::Brush(_)) {
+        t.status.clear();
+    }
+    t.alternate = shift;
     if let Some(r) = runtime {
         t.aim(r.runtime.world(), pos, pressed, shift);
-    } else if pressed || finishing {
+    } else if pressed {
         t.queued = Some((pos, shift));
     }
-    if finishing {
-        t.down = false;
+}
+
+impl Tray {
+    fn actions(&mut self, world: &alife_world::HeadlessWorld) -> Vec<Shape> {
+        if let Some((pos, shift)) = self.queued.take() {
+            let held = self.down;
+            self.down = true;
+            self.aim(world, pos, true, shift);
+            self.down &= held;
+            if !self.down {
+                self.growth = None;
+            }
+        }
+        let mut batch = Vec::new();
+        if let Some(action) = self.pending.take() {
+            self.append(action, &mut batch);
+        }
+        if let Some(end) = self.release.take() {
+            self.hold = 0.;
+            self.down = true;
+            self.aim(world, end, false, self.alternate);
+            self.down = false;
+            self.growth = None;
+            if let Some(action) = self.pending.take() {
+                self.append(action, &mut batch);
+            }
+        }
+        batch
+    }
+
+    fn append(&mut self, action: Shape, batch: &mut Vec<Shape>) {
+        if let Shape::Paint { tool, center, radius, strength, softness, target } = action {
+            let end = Vec3::new(center[0], target, center[1]);
+            let start = if tool == Brush::Ramp { self.ramp.take() } else { self.last };
+            if let Some(from) = start {
+                let n = (from.xz().distance(end.xz()) / (radius * 0.6)).ceil().clamp(1., 64.) as usize;
+                for i in 1..n {
+                    let p = from.lerp(end, i as f32 / n as f32);
+                    batch.push(Shape::Paint {
+                        tool,
+                        center: [p.x, p.z],
+                        radius,
+                        strength: if tool == Brush::Ramp { 1. } else { strength },
+                        softness,
+                        target: p.y,
+                    });
+                }
+            }
+            self.last = Some(end);
+        }
+        batch.push(action);
     }
 }
 
@@ -615,49 +749,39 @@ fn edit(
             }
         }
     }
-    if let Some(action) = t.pending.take() {
-        let place = matches!(&action, Shape::Place(_, None));
-        let moved = matches!(&action, Shape::Place(_, Some(_)));
-        let mut batch = Vec::new();
-        if let Shape::Paint { tool, center, radius, strength, softness, target } = action {
-            let end = Vec3::new(center[0], target, center[1]);
-            let start = if tool == Brush::Ramp { t.ramp.take() } else { t.last };
-            if let Some(from) = start {
-                let n = (from.xz().distance(end.xz()) / (radius * 0.6)).ceil().clamp(1., 64.) as usize;
-                for i in 1..n {
-                    let p = from.lerp(end, i as f32 / n as f32);
-                    batch.push(Shape::Paint {
-                        tool,
-                        center: [p.x, p.z],
-                        radius,
-                        strength: if tool == Brush::Ramp { 1. } else { strength },
-                        softness,
-                        target: p.y,
-                    });
+    for a in t.actions(rt.world()) {
+        let place = matches!(&a, Shape::Place(_, None));
+        let moved = matches!(&a, Shape::Place(_, Some(_)));
+        let planting = matches!(&a, Shape::Grow { erase: false, .. });
+
+        match rt.shape_island(a) {
+            Ok(old) => {
+                t.status.clear();
+                if planting {
+                    let count = rt.world().village_snapshot().latest().saturating_sub(old.latest());
+                    t.status = format!("Planted {count}   /   Hold to speed growth");
+                }
+                t.record(old);
+                if place && t.down {
+                    t.firing = Some(rt.world().village_snapshot().latest());
+                }
+                if moved {
+                    t.picked = None;
+                    t.tool = Tool::Move;
+                } else if place && !t.repeat {
+                    t.tool = Tool::Move;
                 }
             }
-            t.last = Some(end);
-        }
-        batch.push(action);
-        for a in batch {
-            match rt.shape_island(a) {
-                Ok(old) => {
-                    t.record(old);
-                    t.status.clear();
-                    if place && t.down {
-                        t.firing = Some(rt.world().village_snapshot().latest());
+            Err(e) => {
+                t.status = match (&t.tool, e) {
+                    (Tool::Grow(i), "Needs open, suitable ground")
+                        if *i > 0 && matches!(FLORA[*i - 1], "marsh_reeds" | "lotus_pad_bloom") =>
+                    {
+                        "Try open water away from other plants".into()
                     }
-                    if moved {
-                        t.picked = None;
-                        t.tool = Tool::Move;
-                    } else if place && !t.repeat {
-                        t.tool = Tool::Move;
-                    }
-                }
-                Err(e) => {
-                    t.status = e.into();
-                    break;
-                }
+                    _ => e.into(),
+                };
+                break;
             }
         }
     }
@@ -668,7 +792,12 @@ fn edit(
     if let Some(v) = rt.world().island_dressing_state().and_then(|s| s.village.as_ref()) {
         t.clay = v.clay;
         if let Some(id) = t.firing {
-            t.status = format!("Firing   {:.0}%", 100. * v.progress(id));
+            let progress = v.progress(id);
+            t.status = if progress >= 1. {
+                "Built   /   Release to finish".into()
+            } else {
+                format!("Firing   {:.0}%", (100. * progress).floor())
+            };
         }
         if before != Some(v.revision) {
             if let Some(f) = frame.as_mut() {

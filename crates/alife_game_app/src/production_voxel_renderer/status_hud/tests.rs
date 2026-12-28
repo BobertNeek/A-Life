@@ -66,6 +66,7 @@ fn need_meters_urgent_alert_pregnancy_and_debug_lines_preserve_truth() {
     assert_eq!(stage_and_age(&row, Tick::new(1)), ("Pregnant", "Due in 30s".into()));
     assert_eq!(stage_and_age(&row, Tick::new(601)), ("Pregnant", "Due now".into()));
 
+    assert_eq!(Quantity::Hunger.meter_label(), "Fullness");
     row.biochemistry.homeostasis.drives.hunger = 0.11;
     row.body.energy = 0.22;
     row.body.health = 0.47;

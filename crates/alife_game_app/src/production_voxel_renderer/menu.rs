@@ -940,6 +940,20 @@ struct Status;
 struct LoadWarning;
 #[derive(Component)]
 struct SaveHeading(Screen);
+#[derive(Component)]
+struct MainHint(Action);
+
+fn main_hint(action: Action) -> Option<&'static str> {
+    match action {
+        Action::Play => Some("Enter this island"),
+        Action::Continue => Some("Checking saves…"),
+        Action::Worlds => Some("Browse saves"),
+        Action::NewWorld => Some("Set up an island"),
+        Action::Save => Some("Save this island"),
+        Action::Load => Some("Reload this island"),
+        _ => None,
+    }
+}
 
 // The visible warning and the dialog announced to screen readers must describe
 // the same selection. Refresh only when entering a screen or a scan completes.
@@ -1138,7 +1152,7 @@ fn spawn_ui(world: &mut World) {
                             panel.spawn((
                                 SaveHeading(screen),
                                 paper::text("Sanctuary", 20.0),
-                                Node { width: Val::Percent(100.0), margin: UiRect::bottom(Val::Px(3.0)), ..default() },
+                                Node { width: Val::Percent(100.0), ..default() },
                                 TextLayout::justify(Justify::Center),
                             ));
                         }
@@ -1185,14 +1199,21 @@ fn spawn_ui(world: &mut World) {
                     for (index, &(action, label)) in rows.iter().enumerate() {
                         let a11y_lbl =
                             if action == Action::ConfirmLoad { "Load and discard unsaved changes" } else { label };
+                        let hint = main_hint(action).filter(|_| screen == Screen::Main);
+                        let mut access = accessible(Role::Button, a11y_lbl);
+                        let mut button = button_node();
+                        if let Some(description) = hint {
+                            access.set_description(description);
+                            button.flex_direction = FlexDirection::Column;
+                        }
                         panel
                             .spawn((
                                 Name::new(a11y_lbl),
                                 UiPointer::None,
                                 FocusPolicy::Block,
-                                accessible(Role::Button, a11y_lbl),
+                                access,
                                 MenuButton { screen, action, index },
-                                button_node(),
+                                button,
                                 BackgroundColor(paper::WELL),
                                 BorderColor::all(paper::STONE),
                             ))
@@ -1216,6 +1237,10 @@ fn spawn_ui(world: &mut World) {
                                 }
                                 if !screen.illustrated() {
                                     b.spawn(paper::text(label, 16.0));
+                                    if let Some(description) = hint {
+                                        b.spawn((MainHint(action), paper::text(description, 13.0)))
+                                            .insert(TextColor(paper::WALNUT));
+                                    }
                                 } else {
                                     let mut ic = b.spawn((
                                         ImageNode::new(glyphs.action(action).clone()).with_color(paper::INK),
@@ -1232,10 +1257,12 @@ fn spawn_ui(world: &mut World) {
                         ImageNode::new(glyphs.pending.clone()),
                         Visibility::Hidden,
                         Node {
-                            width: Val::Px(22.0),
-                            height: Val::Px(22.0),
+                            width: if screen == Screen::Main { Val::Percent(5.0) } else { Val::Px(22.0) },
+                            height: if screen == Screen::Main { Val::Auto } else { Val::Px(22.0) },
+                            aspect_ratio: Some(1.0),
                             position_type: PositionType::Absolute,
-                            bottom: Val::Px(-30.0),
+                            bottom: if screen == Screen::Main { Val::Percent(4.0) } else { Val::Px(-30.0) },
+                            right: if screen == Screen::Main { Val::Percent(6.0) } else { Val::Auto },
                             align_self: AlignSelf::Center,
                             ..default()
                         },
@@ -1502,7 +1529,9 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
     let shortcuts = {
         let kb = filtered_kb.as_ref().unwrap_or_else(|| world.resource::<ButtonInput<KeyCode>>());
         let ps = world.get_resource::<super::settings_runtime::PlayerSettingsState>();
-        let pressed_act = |a| super::settings_runtime::is_action_just_pressed(ps, kb, a);
+        // Desktop chords such as Ctrl+L or Alt+M must not open a world panel.
+        let pressed_act =
+            |a| !super::ux_input::system_chord(kb) && super::settings_runtime::is_action_just_pressed(ps, kb, a);
         use crate::player_settings::{GameAction as GA, GamepadAction as GPA};
         let mut s = MenuShortcuts {
             open_speech: pressed_act(GA::OpenSpeech) || pressed_act(GA::OpenFamily),
@@ -2068,9 +2097,43 @@ fn sync_menu_focus(world: &mut World) {
     }
 }
 
+struct MainLayout {
+    scale: f32,
+    width: f32,
+    padding: f32,
+    gap: f32,
+    hint_height: f32,
+    plain_height: f32,
+}
+
+impl MainLayout {
+    fn fit(safe: Vec2, text_scale: f32) -> Self {
+        // Three rows with hints, three plain rows and up to three lines for
+        // the save warning. Tighten gaps and padding before shrinking text.
+        let inner = (safe - Vec2::splat(4.0)).max(Vec2::ONE); // panel border
+        let compact_height = 76.0 + 3.0 * (44.0 + 27.0) + 6.0 * 3.0 + 2.0 * 4.0;
+        let scale = text_scale.min(inner.x / 336.0).min(inner.y / compact_height);
+        let extra = 3.0 * (12.0 + 14.0) + 6.0 * 6.0 + 2.0 * 8.0;
+        let space = ((inner.y / scale - compact_height) / extra).clamp(0.0, 1.0);
+        Self {
+            scale,
+            width: inner.x.min(384.0 * scale),
+            padding: (4.0 + 8.0 * space) * scale,
+            gap: (3.0 + 6.0 * space) * scale,
+            hint_height: (44.0 + 12.0 * space) * scale,
+            plain_height: (27.0 + 14.0 * space) * scale,
+        }
+    }
+
+    fn button_width(&self) -> f32 {
+        ((self.width - 2.0 * self.padding - self.gap) * 0.5).floor()
+    }
+}
+
 fn apply_layout(world: &mut World, size: Vec2) {
     let MenuLayout { safe_pct, text_scale, high_contrast, .. } = menu_layout(world, size);
     let (inset_x, inset_y) = (size.x * ((100.0 - safe_pct) * 0.005), size.y * ((100.0 - safe_pct) * 0.005));
+    let main = MainLayout::fit(size * (safe_pct * 0.01), text_scale);
     for (panel, mut bg, mut border) in
         world.query::<(&MenuPanel, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
     {
@@ -2082,24 +2145,25 @@ fn apply_layout(world: &mut World, size: Vec2) {
         }
         border.set_if_neq(BorderColor::all(if high_contrast { paper::INK } else { paper::WALNUT }));
     }
-    let mut stack: Vec<Entity> = world
+    let mut stack: Vec<_> = world
         .query::<(Entity, &MenuRoot)>()
         .iter(world)
-        .filter_map(|(e, r)| (r.0 != Screen::Settings).then_some(e))
+        .filter(|(_, root)| root.0 != Screen::Settings)
+        .map(|(e, root)| (e, if root.0 == Screen::Main { main.scale } else { text_scale }))
         .collect();
     let mut text_entities = Vec::new();
-    while let Some(e) = stack.pop() {
+    while let Some((e, scale)) = stack.pop() {
         if world.get::<settings_ui::SettingsAccessNode>(e).is_some() {
             continue;
         }
         if world.get::<TextFont>(e).is_some() {
-            text_entities.push(e);
+            text_entities.push((e, scale));
         }
         if let Some(children) = world.get::<Children>(e) {
-            stack.extend(children.iter());
+            stack.extend(children.iter().map(|child| (child, scale)));
         }
     }
-    for e in text_entities {
+    for (e, scale) in text_entities {
         let base = if let Some(b) = world.get::<MenuBaseFont>(e) {
             b.0
         } else if let Some(f) = world.get::<TextFont>(e) {
@@ -2109,7 +2173,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
         } else {
             continue;
         };
-        let scaled = base * text_scale;
+        let scaled = base * scale;
         if let Some(mut f) = world.get_mut::<TextFont>(e) {
             if f.font_size != scaled {
                 f.font_size = scaled;
@@ -2139,18 +2203,18 @@ fn apply_layout(world: &mut World, size: Vec2) {
                     node.flex_direction = FlexDirection::Row; node.flex_wrap = FlexWrap::Wrap;
                     node.justify_content = JustifyContent::Center; node.column_gap = Val::Px(6.0);
                 }
+                Screen::Main => {
+                    node.width = Val::Px(main.width + 4.0);
+                    node.padding = UiRect::all(Val::Px(main.padding));
+                    node.row_gap = Val::Px(main.gap);
+                    node.column_gap = Val::Px(main.gap);
+                    node.flex_direction = FlexDirection::Row;
+                    node.flex_wrap = FlexWrap::Wrap;
+                    node.justify_content = JustifyContent::Center;
+                }
                 s => {
-                    let wide = s == Screen::Main;
-                    if wide {
-                        let (p, g) = (UiRect::all(Val::Px(if size.y < 300.0 { 3.0 } else { 14.0 })), Val::Px(if size.y < 300.0 { 2.0 } else { 10.0 }));
-                        if node.padding != p { node.padding = p; }
-                        if node.row_gap != g { node.row_gap = g; }
-                    }
-                    let w = (if wide { 344.0 } else if s == Screen::Map { (size.y - 105.0).clamp(185.0, 870.0) } else { 256.0 }).min((size.x - 24.0).max(188.0));
-                    let (dir, wrap) = if wide { (FlexDirection::Row, FlexWrap::Wrap) } else { (FlexDirection::Column, FlexWrap::NoWrap) };
+                    let w = (if s == Screen::Map { (size.y - 105.0).clamp(185.0, 870.0) } else { 256.0 }).min((size.x - 24.0).max(188.0));
                     if node.width != Val::Px(w) { node.width = Val::Px(w); }
-                    if node.flex_direction != dir { node.flex_direction = dir; }
-                    if node.flex_wrap != wrap { node.flex_wrap = wrap; }
                     if node.column_gap != Val::Px(10.0) { node.column_gap = Val::Px(10.0); }
                 }
             }
@@ -2166,10 +2230,13 @@ fn apply_layout(world: &mut World, size: Vec2) {
                     }
                 }
                 s if s.illustrated() => { node.width = Val::Px(42.0); node.height = Val::Px(36.0); }
-                s => {
+                Screen::Main => {
+                    node.width = Val::Px(main.button_width());
+                    node.height = Val::Px(if main_hint(b.action).is_some() { main.hint_height } else { main.plain_height });
+                }
+                _ => {
                     node.height = Val::Px(if size.y < 300.0 { 32.0 } else { 46.0 });
-                    let w = if s == Screen::Main { ((size.x - 24.0).clamp(188.0, 344.0) - 42.0) * 0.5 } else { 216.0 };
-                    if node.width != Val::Px(w) { node.width = Val::Px(w); }
+                    if node.width != Val::Px(216.0) { node.width = Val::Px(216.0); }
                 }
             }
         }
@@ -2236,6 +2303,23 @@ mod tests {
     use super::*;
     #[derive(Resource, Default)]
     struct Calls(usize);
+
+    #[test]
+    fn sanctuary_grid_fits_safe_area_with_large_text_and_save_warning() {
+        for size in [Vec2::new(320., 240.), Vec2::new(640., 360.), Vec2::new(1280., 720.)] {
+            for safe in [size, size * 0.85] {
+                let layout = MainLayout::fit(safe, 1.18);
+                let frame = 4.0 + 2.0 * layout.padding;
+                let width = frame + 2.0 * layout.button_width() + layout.gap;
+                let rows = 3.0 * (layout.hint_height + layout.plain_height);
+                let height = frame + rows + 6.0 * layout.gap + 3.0 * 24.0 * layout.scale;
+                assert!(width <= layout.width + 4.01 && layout.width + 4.0 <= safe.x + 0.01);
+                assert!(height <= safe.y);
+                assert!(layout.hint_height >= (16.0 + 13.0) * 1.2 * layout.scale + 3.0);
+            }
+        }
+        assert_eq!(MainLayout::fit(Vec2::new(1280., 720.), 1.18).scale, 1.18);
+    }
 
     #[test]
     fn menu_open_close_play_and_input_gate_invariants() {

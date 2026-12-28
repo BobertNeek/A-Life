@@ -13,6 +13,7 @@ use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::prelude::*;
 use bevy::ui::{BorderColor, FocusPolicy, UiRect};
 
+mod notice;
 mod satchel;
 
 /// Full-colour reliefs are independent of the small, tintable feedback marks
@@ -67,7 +68,7 @@ impl Action {
     }
     fn accessible_label(self) -> &'static str {
         [
-            "Place food. Select ground first. E.",
+            "Place food near a creature or on selected ground. E.",
             "Offer a pet. Select a living creature first. C.",
             "Offer a toy to a selected creature, or roll a selected ball toward its chime table. J.",
             "Offer praise. Select a living creature first. K.",
@@ -133,6 +134,8 @@ impl HandFocus {
 
 #[derive(Resource, Default)]
 pub(crate) struct State {
+    pub(crate) tools_suspended: bool,
+    notice: notice::Feedback,
     pending: Option<Action>,
     feed_open: bool,
     feed_focus: usize,
@@ -169,6 +172,30 @@ pub(crate) struct State {
 }
 
 impl State {
+    // A building tool or station owns the next click. Do not replay an old
+    // planting gesture, basket target or inventory transfer on return.
+    fn put_away(&mut self) {
+        self.pending = None;
+        self.feed_open = false;
+        self.feed_choice = None;
+        self.feed_aim = None;
+        self.garden_pending = false;
+        self.garden_armed = false;
+        self.garden_ground_click = false;
+        self.garden_pointer = false;
+        self.drawer.open = false;
+        self.captured = false;
+        self.speech_opened = false;
+        #[cfg(feature = "gpu-runtime")]
+        {
+            self.garden_cursor = None;
+            self.wick_pot = None;
+            self.wick_watch = None;
+            self.hand_focus = None;
+            self.framing = None;
+        }
+    }
+
     #[cfg(feature = "gpu-runtime")]
     pub(super) fn blocks_hud_shortcuts(&self) -> bool {
         // Escape closes an open satchel even with the cursor over the island.
@@ -199,7 +226,13 @@ impl State {
             self.last_gift = Some(id);
         }
         self.evidence[action.index()] = evidence;
+        self.notice.care(action, evidence);
     }
+    #[cfg(feature = "gpu-runtime")]
+    pub(super) fn garden_note(&mut self, text: &'static str) {
+        self.notice.show(text);
+    }
+
     #[cfg(feature = "gpu-runtime")]
     pub(super) fn reset(&mut self) {
         let (captured, release_gate, pressed, speech_opened) =
@@ -320,7 +353,6 @@ pub(super) fn spawn_accessory(
         world.spawn((accessory, Name::new(label), key_frame(), skin::label(Role::Button, label), ChildOf(parent))).id();
     let icon = world.spawn((key_face(image), ChildOf(root))).id();
     hotkey_badge(world, root, crate::player_settings::GameAction::GardenTool);
-    skin::tooltip(world, root, "Plant", false);
     (root, icon)
 }
 
@@ -490,6 +522,7 @@ pub(super) fn spawn(world: &mut World) {
     ));
     super::orchard::spawn_tool(world, root);
     satchel::spawn(world, root);
+    notice::spawn(world);
     #[cfg(feature = "gpu-runtime")]
     super::field_signs::glass::spawn(world);
     super::live_care_feedback::prepare_art(world, &icons);
@@ -497,6 +530,23 @@ pub(super) fn spawn(world: &mut World) {
 }
 
 pub(crate) fn collect_input(world: &mut World) {
+    if !ordinary_world_input(world) {
+        // Hovering the closed Shaper button also captures a pointer for
+        // one frame. Only an actual switch of tools clears the player's aim.
+        if station_or_shaper_open(world) {
+            world.resource_mut::<State>().put_away();
+            let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
+            if ux.pending_food_move.is_some() {
+                ux.pending_food_move = None;
+            }
+            if ux.show_help {
+                ux.show_help = false;
+            }
+        }
+        world.resource_mut::<State>().tools_suspended = true;
+        return;
+    }
+    world.resource_mut::<State>().tools_suspended = false;
     let menu_blocked =
         world.get_resource::<menu::MenuState>().is_some_and(|s| menu::is_open(s) || menu::is_captured(s));
     #[cfg(feature = "gpu-runtime")]
@@ -574,7 +624,7 @@ pub(crate) fn collect_input(world: &mut World) {
     let (feed_key, cancel_feed, prev_food, next_food, choose_food) =
         world.get_resource::<ButtonInput<KeyCode>>().map_or((false, false, false, false, false), |k| {
             (
-                food_keys.iter().any(|&key| k.just_pressed(key)),
+                !ux_input::system_chord(k) && food_keys.iter().any(|&key| k.just_pressed(key)),
                 k.just_pressed(KeyCode::Escape),
                 k.just_pressed(KeyCode::ArrowLeft),
                 k.just_pressed(KeyCode::ArrowRight),
@@ -615,9 +665,19 @@ pub(crate) fn collect_input(world: &mut World) {
     }
     let ground_click = left_just && !pointer;
     let tool = pointer_tool.or(accessible_tool).filter(|_| !blocked && click.is_none());
+    let other_tool = tool.is_some() || click.is_some_and(|a| a != Action::Food);
+    if !blocked && cancel_feed && !feed_was_open && !drawer.acted {
+        if world.resource::<State>().garden_armed {
+            world.resource_mut::<State>().put_away();
+            world.resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::Escape);
+        } else if world.resource::<Fvr05ProductionUxStateResource>().show_help {
+            world.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
+            world.resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::Escape);
+        }
+    }
     {
         let mut state = world.resource_mut::<State>();
-        if !feed_enabled || blocked || cancel_feed || drawer.acted || (ground_click && feed_was_open) {
+        if !feed_enabled || blocked || cancel_feed || drawer.acted || other_tool || (ground_click && feed_was_open) {
             state.feed_open = false;
             state.feed_aim = None;
             state.feed_choice = None;
@@ -784,18 +844,10 @@ pub(super) fn contextual_target(
         return None;
     }
     let z = if world.terrain_binding().is_some() { obj.position.z } else { obj.position.y };
-    let yaw = obj.body_yaw + obj.head_yaw;
-    let tile_at = |x: f32, z: f32| VoxelTileCoord::new(x.floor() as i32, z.floor() as i32);
     let tile = if action == Action::Food {
-        [0.0, 0.8, -0.8, 1.6, -1.6]
-            .into_iter()
-            .map(|off| {
-                let a = yaw + off;
-                tile_at(obj.position.x + a.cos() * 1.1, z + a.sin() * 1.1)
-            })
-            .find(|&t| tile_accepts_offering(world, t))?
+        near_creature(obj.position.x, z, obj.body_yaw + obj.head_yaw).find(|&t| tile_accepts_offering(world, t))?
     } else {
-        tile_at(obj.position.x, z)
+        VoxelTileCoord::new(obj.position.x.floor() as i32, z.floor() as i32)
     };
     Some(StableVoxelObjectRef {
         kind: StableVoxelRefKind::Creature,
@@ -803,6 +855,22 @@ pub(super) fn contextual_target(
         chunk: VoxelChunkCoord::for_tile(16, tile),
         tile: Some(tile),
     })
+}
+
+#[cfg(any(feature = "gpu-runtime", test))]
+fn near_creature(x: f32, z: f32, yaw: f32) -> impl Iterator<Item = VoxelTileCoord> {
+    [0.0, 0.8, -0.8, 1.6, -1.6].into_iter().map(move |offset| {
+        let a = yaw + offset;
+        VoxelTileCoord::new((x + a.cos() * 1.1).floor() as i32, (z + a.sin() * 1.1).floor() as i32)
+    })
+}
+
+#[cfg(any(feature = "gpu-runtime", test))]
+pub(super) fn harvest_tile(world: &alife_world::HeadlessWorld, id: WorldEntityId) -> Option<VoxelTileCoord> {
+    let obj = world.entity(id)?;
+    let z = if world.terrain().is_some() { obj.position.z } else { obj.position.y };
+    near_creature(obj.position.x, z, obj.body_yaw + obj.head_yaw)
+        .find(|&t| world.orchard_fruit_landing(id, t).is_some())
 }
 
 #[cfg(any(feature = "gpu-runtime", test))]
@@ -1089,6 +1157,7 @@ pub(super) fn sync(world: &mut World) {
         vis.set_if_neq(if hidden { Visibility::Hidden } else { Visibility::Inherited });
     }
     satchel::sync(world, dock, hidden);
+    notice::sync(world, size, hidden);
     sync_keys(world, key_width(dock.x));
 
     #[cfg(feature = "gpu-runtime")]

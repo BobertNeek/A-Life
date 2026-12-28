@@ -147,6 +147,20 @@ pub(in crate::production_voxel_renderer) fn drift(
     }
 }
 
+// The overhead view uses a distant eye and an orthographic zoom. Reusing
+// that eye under perspective shrinks the bed to a speck. Keep the player's
+// bearing and fit the same patch of ground at the current field of view.
+const PATCH_HEIGHT: f32 = 5.6;
+
+fn perspective_patch(pose: &Transform, fov: f32, at: Vec3) -> Transform {
+    let back = pose.rotation * Vec3::Z;
+    let horizontal = back.with_y(0.).try_normalize().unwrap_or(Vec3::Z);
+    let direction = (horizontal + Vec3::Y * 0.90).normalize();
+    let distance = (PATCH_HEIGHT * 0.5 / (0.5 * fov).tan()).clamp(3.8, 18.);
+    let target = at + Vec3::Y * 0.70;
+    Transform::from_translation(target + direction * distance).looking_at(target, Vec3::Y)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     mut dock: ResMut<care_dock::State>,
@@ -165,9 +179,6 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     committed_climate: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
     mut camera: Query<(&Fvr03ProductionVoxelCamera, &mut Transform, &mut Projection)>,
 ) {
-    if runtime.is_none() && committed_climate.is_some() {
-        return;
-    }
     if let Some(tile) = dock.hand_focus.take() {
         dock.framing = Some((tile, 0.));
     }
@@ -188,6 +199,11 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
         || conversation.as_deref().is_some_and(|s| s.blocks_world_shortcuts())
     {
         dock.framing = None;
+        return;
+    }
+    // A bed is stationary. Only tracking a particular gift needs the live
+    // world. Camera input above must always cancel travel, even between ticks.
+    if focus.gift.is_some() && runtime.is_none() && committed_climate.is_some() {
         return;
     }
     let dt = time.delta_secs().min(0.1);
@@ -214,13 +230,15 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     let mut position = Vec3::new(point.x, 0., point.y);
     position.y = surface.height(position).unwrap_or(0.) - 0.265;
     for (mode, mut transform, mut projection) in &mut camera {
-        let target =
-            production_follow_camera_transform(mode.mode, production_camera_extent(scene.profile_id), position);
+        let target = match &*projection {
+            Projection::Perspective(p) => perspective_patch(&transform, p.fov, position),
+            _ => production_follow_camera_transform(mode.mode, production_camera_extent(scene.profile_id), position),
+        };
         transform.translation = transform.translation.lerp(target.translation, blend);
         transform.rotation = transform.rotation.slerp(target.rotation, blend);
         if let Projection::Orthographic(p) = projection.as_mut() {
             if let bevy::camera::ScalingMode::FixedVertical { viewport_height } = p.scaling_mode {
-                let wanted = (5.6 / viewport_height).min(p.scale);
+                let wanted = (PATCH_HEIGHT / viewport_height).min(p.scale);
                 p.scale += (wanted - p.scale) * blend;
             }
         }
@@ -230,4 +248,22 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     } else {
         (!settle || focus.gift.is_some()).then_some((focus, age + dt))
     };
+}
+
+#[test]
+fn perspective_focus_keeps_the_harvest_in_reach_without_flipping_the_view() {
+    let at = Vec3::new(112., 7.3, 64.);
+    let focus = at + Vec3::Y * 0.70;
+    for fov in [0.55, 0.68, 0.94, 1.20] {
+        for heading in [Vec3::Z, Vec3::X, -Vec3::Z, -Vec3::X] {
+            let pose = Transform::from_translation(focus + heading * 41. + Vec3::Y * 25.).looking_at(focus, Vec3::Y);
+            let target = perspective_patch(&pose, fov, at);
+            let eye = target.translation - focus;
+            let height = 2. * eye.length() * (fov * 0.5).tan();
+            assert!((height - PATCH_HEIGHT).abs() < 0.01);
+            assert!(eye.normalize().dot(heading) > 0.68);
+            assert!(eye.y > 2.5);
+            assert!(target.forward().dot(-eye.normalize()) > 0.999);
+        }
+    }
 }

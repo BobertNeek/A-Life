@@ -207,10 +207,31 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
         );
     }
     let hint = match t.tab {
-        Tab::Build => "Click to place. Hold to fire.".into(),
+        Tab::Build => match t.tool {
+            Tool::Move => "Click a building to move it.".into(),
+            Tool::Remove => "Click a building to remove it.".into(),
+            Tool::Copy => "Click a building to copy it.".into(),
+            _ if t.picked.is_some() => "Click to move. Esc to cancel.".into(),
+            _ => "Click to place. Hold to fire.".into(),
+        },
+        Tab::Paths if t.alternate => "Restore ground   /   Release Shift to lay path".into(),
         Tab::Paths => "Drag to lay a path. Shift to restore.".into(),
-        Tab::Grow => "Hold to grow. Shift to uproot.".into(),
-        Tab::Sculpt => match t.tool {
+        Tab::Grow => {
+            let kind = match t.tool {
+                Tool::Grow(i) if i > 0 => FLORA[i - 1],
+                _ => "mixed",
+            };
+            if t.erase || t.alternate {
+                let target = if kind == "mixed" { "all plants".into() } else { name(kind) };
+                format!("Uproot {target}   /   Drag to remove")
+            } else if matches!(kind, "marsh_reeds" | "lotus_pad_bloom") {
+                format!("{}   /   Hold in water to grow", name(kind))
+            } else {
+                format!("{}   /   Hold to grow   /   Shift to uproot", name(kind))
+            }
+        }
+        Tab::Sculpt => match t.tool.modified(t.alternate) {
+            Tool::Brush(b) if t.alternate => format!("{}   /   Release Shift to switch back", brush(b).0),
             Tool::Brush(Brush::Scoop | Brush::Pour) => format!("Clay in hand   {:.1} m³", t.clay),
             Tool::Brush(Brush::Ramp) => "Select both ends of the ramp.".into(),
             _ => "Drag to sculpt. [ and ] resize.".into(),
@@ -251,7 +272,18 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             add(x + 91., 146., 31., 33., Button, "", "plus", Some(up), false, tip);
         }
         if grow {
-            add(266., 144., 87., 37., Button, "Uproot", "", Some(Action::Erase), t.erase, "Remove plants");
+            add(
+                266.,
+                144.,
+                87.,
+                37.,
+                Button,
+                "Uproot",
+                "",
+                Some(Action::Erase),
+                t.erase || t.alternate,
+                "Remove plants",
+            );
         } else {
             add(
                 266.,

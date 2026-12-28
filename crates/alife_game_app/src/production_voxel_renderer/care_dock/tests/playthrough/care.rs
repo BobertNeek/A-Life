@@ -16,6 +16,7 @@ use bevy::{
 
 mod garden_shaper;
 mod player;
+mod serve;
 mod workshop;
 
 const SEED: u64 = 1797992995685;
@@ -163,6 +164,7 @@ struct Run {
 enum Stage {
     #[default]
     Menu,
+    Start,
     Island,
     Player(player::Step),
     Garden(garden_shaper::Step),
@@ -171,6 +173,7 @@ enum Stage {
     Saved,
     Restored,
     Resume,
+    Serve(serve::Step),
     Done,
 }
 
@@ -241,10 +244,29 @@ impl Walk {
         let wait = self.stage;
         match self.stage {
             Menu => {
+                if self.frames < 3 {
+                    return wait;
+                }
                 authority(w);
                 assert!(menu::is_open(w.resource::<menu::MenuState>()));
+                if w.resource::<Run>().reload {
+                    c.at = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size() * 0.5;
+                    c.tap(KeyCode::Escape);
+                    Island
+                } else {
+                    shot(w, "00-menu");
+                    c.click(button(w, "Play"));
+                    Start
+                }
+            }
+            Start => {
+                c.button = None;
+                if menu::captures_input_state(w.resource::<menu::MenuState>()) || tick == self.entered {
+                    return wait;
+                }
+                assert!(!paused(w), "Play should advance the island");
                 c.at = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size() * 0.5;
-                c.tap(KeyCode::Escape);
+                c.tap(KeyCode::Space);
                 Island
             }
             Island => {
@@ -257,7 +279,7 @@ impl Walk {
                 }
                 player::inspect_founders(w);
                 shot(w, "01-island");
-                Player(player::Step::Portrait)
+                Player(player::Step::Guide)
             }
             Player(step) => self.player(step, w, c, tick, elapsed),
             Garden(step) => self.garden_shaper(step, w, c),
@@ -337,8 +359,9 @@ impl Walk {
                 authority(w);
                 shot(w, "23-resumed");
                 c.tap(KeyCode::Space);
-                Done
+                Serve(serve::Step::Find)
             }
+            Serve(step) => self.serve(step, w, c),
             Done => {
                 let captures = &w.resource::<Run>().captures;
                 if !captures.iter().all(|p| p.metadata().is_ok_and(|m| m.len() > 0)) {

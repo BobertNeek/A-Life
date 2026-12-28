@@ -297,6 +297,115 @@ fn camera_mode_reset_and_wheel_input_precedence() {
 }
 
 #[test]
+fn wheel_keeps_pointer_ground_in_place_but_respects_follow_and_ui() {
+    let mut app = App::new();
+    app.add_message::<MouseWheel>()
+        .add_systems(Update, camera_navigation::zoom_camera)
+        .insert_resource(creature_grounding::SelectedTerrain(flat_terrain(0.)))
+        .insert_resource(Fvr04ProductionCreatureFollowResource { enabled: false, target_stable_id: None });
+    let mut window = Window { focused: true, ..default() };
+    window.resolution.set(1280., 720.);
+    let cursor = Vec2::new(850., 420.);
+    window.set_cursor_position(Some(cursor));
+    let win = app.world_mut().spawn((window, PrimaryWindow)).id();
+    let cam = spawn_camera(&mut app, down_camera(Vec3::new(0.5, 40., 0.5)), orthographic(20.));
+    app.world_mut().entity_mut(cam).insert(Camera::default());
+    let scroll = |app: &mut App, y| {
+        app.world_mut().write_message(MouseWheel {
+            phase: bevy::input::touch::TouchPhase::Moved,
+            unit: MouseScrollUnit::Line,
+            x: 0.,
+            y,
+            window: win,
+        });
+        app.update();
+    };
+    let ground = |w: &World| {
+        let pose = w.get::<Transform>(cam).unwrap();
+        let p = (cursor - Vec2::new(640., 360.)) * (20. * ortho_scale(w, cam) / 720.);
+        pose.translation.with_y(0.) + *pose.right() * p.x - *pose.up() * p.y
+    };
+    let before = ground(app.world());
+    scroll(&mut app, 3.);
+    assert!(ortho_scale(app.world(), cam) < 1.);
+    assert!(ground(app.world()).distance(before) < 1e-4);
+    let parked = *app.world().get::<Transform>(cam).unwrap();
+    app.world_mut().resource_mut::<Fvr04ProductionCreatureFollowResource>().enabled = true;
+    scroll(&mut app, -3.);
+    assert!((ortho_scale(app.world(), cam) - 1.).abs() < 1e-5);
+    assert_eq!(*app.world().get::<Transform>(cam).unwrap(), parked);
+    let hud = app.world_mut().spawn(UiPointer::Hovered).id();
+    let scale = ortho_scale(app.world(), cam);
+    scroll(&mut app, 2.);
+    app.world_mut().despawn(hud);
+    app.update();
+    assert_eq!(ortho_scale(app.world(), cam), scale);
+}
+
+#[test]
+fn parked_edge_and_interrupted_drags_cannot_steal_the_camera() {
+    use bevy::input::{mouse::MouseButtonInput, ButtonState, InputPlugin};
+    let mut app = App::new();
+    let mut time = Time::<()>::default();
+    time.advance_by(std::time::Duration::from_millis(40));
+    app.add_plugins(InputPlugin)
+        .insert_resource(time)
+        .insert_resource(camera_scene(ProductionFrontendProfileId::Balanced1080p))
+        .insert_resource(Fvr04ProductionCreatureFollowResource {
+            enabled: true,
+            target_stable_id: Some(WorldEntityId(8)),
+        })
+        .init_resource::<god_hand::HandInteraction>()
+        .add_systems(Update, camera_navigation::pan_camera);
+    let mut window = Window { focused: true, ..default() };
+    window.resolution.set(1280., 720.);
+    let win = app.world_mut().spawn((window, PrimaryWindow)).id();
+    let initial = Transform::from_xyz(0., 15., 20.).looking_at(Vec3::ZERO, Vec3::Y);
+    let cam = spawn_camera(&mut app, initial, orthographic(20.));
+    let at = |app: &mut App, x| {
+        app.world_mut().get_mut::<Window>(win).unwrap().set_cursor_position(Some(Vec2::new(x, 320.)));
+        app.update();
+    };
+    let button = |app: &mut App, button, state| {
+        app.world_mut().write_message(MouseButtonInput { button, state, window: win });
+    };
+    at(&mut app, 2.);
+    at(&mut app, 2.);
+    assert!(app.world().resource::<Fvr04ProductionCreatureFollowResource>().enabled);
+    for b in [MouseButton::Right, MouseButton::Middle] {
+        button(&mut app, b, ButtonState::Pressed);
+        at(&mut app, 100.);
+        let hud = app.world_mut().spawn(UiPointer::Hovered).id();
+        at(&mut app, 400.);
+        app.world_mut().despawn(hud);
+        at(&mut app, 700.);
+        at(&mut app, 710.);
+        button(&mut app, b, ButtonState::Released);
+        at(&mut app, 710.);
+        assert_eq!(*app.world().get::<Transform>(cam).unwrap(), initial);
+    }
+    // A right click used to drop a pinned object already cleared held in Update.
+    app.world_mut().resource_mut::<god_hand::HandInteraction>().right_claimed = true;
+    button(&mut app, MouseButton::Right, ButtonState::Pressed);
+    at(&mut app, 710.);
+    app.world_mut().resource_mut::<god_hand::HandInteraction>().right_claimed = false;
+    at(&mut app, 910.);
+    button(&mut app, MouseButton::Right, ButtonState::Released);
+    at(&mut app, 930.);
+    assert_eq!(*app.world().get::<Transform>(cam).unwrap(), initial);
+    // Entering the edge intentionally still pans, and the next turn can
+    // receive its entire motion on button-up.
+    at(&mut app, 1278.);
+    assert!(!app.world().resource::<Fvr04ProductionCreatureFollowResource>().enabled);
+    assert_ne!(app.world().get::<Transform>(cam).unwrap().translation, initial.translation);
+    button(&mut app, MouseButton::Right, ButtonState::Pressed);
+    at(&mut app, 700.);
+    button(&mut app, MouseButton::Right, ButtonState::Released);
+    at(&mut app, 790.);
+    assert_ne!(app.world().get::<Transform>(cam).unwrap().rotation, initial.rotation);
+}
+
+#[test]
 fn left_drag_grips_only_ground_and_releases_without_selecting_the_tile() {
     use god_hand::HandInteraction;
     let mut app = App::new();
@@ -410,8 +519,9 @@ fn map_travel_yields_to_camera_commands_and_never_replays_after_release() {
         Reset,
         Orbit,
         Follow,
+        PickUp,
     }
-    for cmd in [Cmd::Key, Cmd::Stick, Cmd::Drag, Cmd::Wheel, Cmd::Reset, Cmd::Orbit, Cmd::Follow] {
+    for cmd in [Cmd::Key, Cmd::Stick, Cmd::Drag, Cmd::Wheel, Cmd::Reset, Cmd::Orbit, Cmd::Follow, Cmd::PickUp] {
         let mut app = App::new();
         let mut time = Time::<()>::default();
         time.advance_by(std::time::Duration::from_millis(50));
@@ -456,13 +566,14 @@ fn map_travel_yields_to_camera_commands_and_never_replays_after_release() {
             Cmd::Reset => w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyR),
             Cmd::Orbit => w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyO),
             Cmd::Follow => w.resource_mut::<Fvr04ProductionCreatureFollowResource>().enabled = true,
+            Cmd::PickUp => w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left),
         }
         app.update();
         let stopped = app.world().get::<Transform>(cam).unwrap().translation;
         if matches!(cmd, Cmd::Key | Cmd::Stick | Cmd::Drag) {
             assert_ne!(stopped.x, before.x, "{cmd:?}");
         }
-        if matches!(cmd, Cmd::Follow | Cmd::Wheel) {
+        if matches!(cmd, Cmd::Follow | Cmd::PickUp | Cmd::Wheel) {
             assert_eq!(stopped, before, "{cmd:?}");
         }
         let w = app.world_mut();

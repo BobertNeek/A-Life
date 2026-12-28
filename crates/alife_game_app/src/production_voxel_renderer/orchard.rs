@@ -18,6 +18,8 @@ pub(super) use wick_pot::{WickPot, WickReturn};
 pub(super) struct GardenTool;
 #[derive(Component)]
 struct ToolIcon;
+#[derive(Component)]
+struct ToolTip;
 #[derive(Resource)]
 struct Signs([Handle<Image>; 6]);
 
@@ -107,6 +109,8 @@ pub(super) fn spawn_tool(world: &mut World, parent: Entity) {
         handles[0].clone(),
         "Tend the selected soil",
     );
+    let tip = hud_skin::tooltip(world, root, "Tend the selected soil", false);
+    world.entity_mut(tip).insert(ToolTip);
     world.entity_mut(root).insert(GardenTool);
     world.entity_mut(icon).insert(ToolIcon);
     world.insert_resource(Signs(handles));
@@ -115,33 +119,39 @@ pub(super) fn spawn_tool(world: &mut World, parent: Entity) {
 pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef>, debug: bool) {
     let armed = world.resource::<care_dock::State>().garden_armed;
     #[cfg(feature = "gpu-runtime")]
-    let art = world
-        .get_non_send::<ProductionGpuBrainRuntimeResource>()
-        .filter(|_| {
-            !debug
-                && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
-                && !world
-                    .get_resource::<ProductionConversationLineageUiState>()
-                    .is_some_and(|s| s.blocks_world_shortcuts())
-        })
-        .map(|r| {
-            if armed {
+    let art = {
+        let blocked = debug
+            || world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
+            || world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.blocks_world_shortcuts());
+        if blocked {
+            None
+        } else if let Some(r) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
+            Some(if armed {
                 (0, "Cancel soil selection")
             } else {
                 match plan(r.runtime.world(), selected) {
                     Plan::Soil(_, g) => gesture_art(g),
-                    Plan::Offer(_) => (4, "Bring a harvested pear to this individual"),
+                    Plan::Offer(_) => (4, "Offer a harvested pear"),
                     Plan::Return(_) => (5, "Return to your pear garden"),
                     Plan::Choose => (0, "Choose soil for a lantern pear"),
                 }
-            }
-        });
+            })
+        } else if world.contains_resource::<crate::bevy_shell::LastCommittedIslandClimate>() {
+            // Keep the last published tool while the simulation owns the live world.
+            return;
+        } else {
+            None
+        }
+    };
     #[cfg(not(feature = "gpu-runtime"))]
     let art: Option<(usize, &str)> = {
         let _ = (selected, debug);
         None
     };
-    if let Some((slot, _)) = art {
+    if let Some((slot, label)) = art {
+        for mut tip in world.query_filtered::<&mut Text, With<ToolTip>>().iter_mut(world) {
+            ui_kit::set_text_if_changed(&mut tip, label);
+        }
         let img = world.resource::<Signs>().0[slot].clone();
         for mut icon in world.query_filtered::<&mut ImageNode, With<ToolIcon>>().iter_mut(world) {
             if icon.image != img {
@@ -156,10 +166,12 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
             a.clear_hidden();
         }
         if let Some((_, label)) = art {
-            a.set_label(label);
+            if a.label() != Some(label) {
+                a.set_label(label);
+            }
             a.clear_disabled();
         } else {
-            a.set_label("Plant.");
+            a.set_label("Garden tool unavailable.");
             a.set_disabled();
         }
     }
@@ -211,23 +223,26 @@ pub(super) fn drive_with_shortcut(
         let (was_armed, p) = (dock.garden_armed, plan(runtime.world(), selection.selected));
         let soil = if let Plan::Soil(t, _) = p { Some(t) } else { None };
         if let (true, false, Plan::Offer(id)) = (tool, dock.garden_armed, p) {
-            let Some(tile) =
-                care_dock::contextual_target(care_dock::Action::Food, selection.selected, None, None, runtime.world())
-                    .and_then(|t| t.tile)
-            else {
+            let Some(tile) = care_dock::harvest_tile(runtime.world(), id) else {
+                dock.garden_note("No room for fruit here. Try a creature on open ground.");
                 ux.last_error = Some("No clear place for this offering".into());
                 return;
             };
             match runtime.offer_orchard_fruit(id, tile) {
                 Ok(id) => {
                     dock.last_gift = Some(id);
+                    dock.garden_note("Harvested fruit placed nearby. Watch who takes a bite.");
                     frame.refresh_world_objects(runtime.world());
                     ux.last_error = None;
                 }
-                Err(e) => ux.last_error = Some(e.to_string()),
+                Err(e) => {
+                    dock.garden_note("Couldn’t offer the fruit. Check the bed and try again.");
+                    ux.last_error = Some(e.to_string());
+                }
             }
         } else if let (true, false, Plan::Return(tile)) = (tool, dock.garden_armed, p) {
             selection.selected = Some(selected_soil(tile));
+            dock.garden_note("Back at the garden. Use the garden tool to tend this bed.");
             follow.enabled = false;
             dock.hand_focus = Some(care_dock::HandFocus::bed(tile));
         } else if let Some(tile) = aim(&mut dock.garden_armed, tool && !commit_marker, ground, soil) {
@@ -236,6 +251,33 @@ pub(super) fn drive_with_shortcut(
                     if let alife_world::orchard::OrchardReceipt::Picked(id) = receipt {
                         dock.last_gift = Some(id);
                     }
+                    use alife_world::orchard::OrchardReceipt;
+                    dock.garden_note(match receipt {
+                        OrchardReceipt::Sown => {
+                            if runtime.world().ecology().orchard_beds.iter().any(|bed| bed.tile == tile && bed.watered)
+                            {
+                                "Pear planted. The rain has watered it."
+                            } else {
+                                "Pear planted. Use the garden tool to water it once it sprouts."
+                            }
+                        }
+                        OrchardReceipt::Watered => "Watered. Watch for blossom, then pick the ripe pear.",
+                        OrchardReceipt::Watching => {
+                            let live = runtime.world();
+                            if live.ecology().orchard_beds.iter().any(|bed| {
+                                bed.tile == tile && bed.stage(live.tick()) == alife_world::orchard::OrchardStage::Ripe
+                            }) {
+                                "Ripe. Clear space beside the bed for the pear."
+                            } else if ux.settings.paused {
+                                "Growth is paused. Resume play to let the pear grow."
+                            } else {
+                                "Still growing. Come back when the fruit is ripe."
+                            }
+                        }
+                        OrchardReceipt::Picked(_) => {
+                            "Pear picked. Select a nearby creature and use the garden tool to offer it."
+                        }
+                    });
                     dock.garden_effect = Some((tile, receipt));
                     if receipt == alife_world::orchard::OrchardReceipt::Watching {
                         wick_pot::observe_watch(dock, runtime.world(), tile);
@@ -250,7 +292,10 @@ pub(super) fn drive_with_shortcut(
                     frame.refresh_world_objects(runtime.world());
                     ux.last_error = None;
                 }
-                Err(e) => ux.last_error = Some(e.to_string()),
+                Err(e) => {
+                    dock.garden_note("Couldn’t tend this spot. Try an open patch of soil.");
+                    ux.last_error = Some(e.to_string());
+                }
             }
         }
         if !was_armed && dock.garden_armed {

@@ -8,6 +8,18 @@ use bevy::math::{Rect, Vec2};
 pub(super) const ENCOUNTER_HEIGHT: f32 = 4.8;
 pub(super) const FIELD_HEIGHT: f32 = 9.8;
 
+pub(super) fn frame_creature(projection: &mut Projection) {
+    match projection {
+        Projection::Perspective(camera) => camera.fov = 0.55,
+        Projection::Orthographic(camera) => {
+            if let ScalingMode::FixedVertical { viewport_height } = camera.scaling_mode {
+                camera.scale = ENCOUNTER_HEIGHT / viewport_height;
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct CameraTravel<'w> {
     map: Option<ResMut<'w, menu::island_map::Glide>>,
@@ -120,16 +132,7 @@ pub(crate) fn camera_navigation_only_between_ticks(world: &mut World) -> bool {
 #[cfg(feature = "gpu-runtime")]
 pub(crate) fn is_camera_only_key(world: &World, key: KeyCode) -> bool {
     use crate::player_settings::GameAction;
-    if world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|kb| {
-        kb.any_pressed([
-            KeyCode::ControlLeft,
-            KeyCode::ControlRight,
-            KeyCode::AltLeft,
-            KeyCode::AltRight,
-            KeyCode::SuperLeft,
-            KeyCode::SuperRight,
-        ])
-    }) {
+    if world.get_resource::<ButtonInput<KeyCode>>().is_some_and(ux_input::system_chord) {
         return false;
     }
     if matches!(
@@ -227,7 +230,7 @@ pub(crate) fn drive_camera_between_ticks(world: &mut World) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn apply_zoom(
     mut wheel: bevy::prelude::MessageReader<MouseWheel>,
     mut travel: CameraTravel,
@@ -236,7 +239,12 @@ fn apply_zoom(
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     gamepad_world: Option<Res<super::settings_runtime::GamepadWorldInput>>,
     time: Option<Res<Time>>,
-    mut cameras: bevy::prelude::Query<(&mut Projection, Option<&Camera>), With<Fvr03ProductionVoxelCamera>>,
+    follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
+    ui: bevy::prelude::Query<&UiPointer>,
+    mut cameras: bevy::prelude::Query<
+        (&mut Projection, Option<&Camera>, Option<&mut Transform>),
+        With<Fvr03ProductionVoxelCamera>,
+    >,
 ) {
     let Ok((window_entity, window)) = windows.single() else {
         wheel.clear();
@@ -262,26 +270,89 @@ fn apply_zoom(
     if wheel_delta == 0.0 && pad_zoom == 0.0 {
         return;
     }
-    for (mut projection, view) in &mut cameras {
-        let wheel_inside = view
-            .is_none_or(|c| c.viewport.is_none() || viewport_cursor(window, game_viewport(window, Some(c))).is_some());
+    let over_ui = ui.iter().any(|i| *i != UiPointer::None);
+    for (mut projection, view, pose) in &mut cameras {
+        let wheel_inside = !over_ui
+            && view.is_none_or(|c| {
+                c.viewport.is_none() || viewport_cursor(window, game_viewport(window, Some(c))).is_some()
+            });
         let delta = pad_zoom + if wheel_inside { wheel_delta * kbm_zoom } else { 0.0 };
         if delta == 0.0 || !delta.is_finite() {
             continue;
         }
+        // Follow owns the centre of a portrait. A controller has no mouse
+        // target, so a parked pointer must not steer its zoom either.
+        let viewport = game_viewport(window, view);
+        let anchor = view
+            .and_then(|_| viewport_cursor(window, viewport))
+            .filter(|_| pad_zoom == 0. && !follow.as_ref().is_some_and(|f| f.enabled))
+            .zip(terrain.as_deref())
+            .zip(pose);
+        match &mut *projection {
+            Projection::Perspective(camera) => {
+                let old = camera.fov;
+                camera.fov = (old * (-delta * 0.09).exp()).clamp(0.55, 1.36);
+                if old == camera.fov {
+                    continue;
+                }
+                if let Some(((cursor, terrain), mut pose)) = anchor {
+                    let shift = field_zoom_shift(&pose, viewport, cursor, old, camera.fov, terrain.0.surface());
+                    pose.translation += shift;
+                }
+            }
+            Projection::Orthographic(camera) => {
+                let height = terrain.is_some().then_some(match camera.scaling_mode {
+                    ScalingMode::FixedVertical { viewport_height } => viewport_height,
+                    _ => 32.0,
+                });
+                let old = camera.scale;
+                camera.scale = zoom_scale(old, delta, height);
+                if old == camera.scale {
+                    continue;
+                }
+                if let (Some(((cursor, _), mut pose)), ScalingMode::FixedVertical { viewport_height }) =
+                    (anchor, &camera.scaling_mode)
+                {
+                    let shift = drag_pan_world_delta(
+                        (cursor - viewport.center()) * (camera.scale - old),
+                        viewport.height(),
+                        *viewport_height,
+                        1.,
+                        *pose.right(),
+                        *pose.up(),
+                    );
+                    pose.translation += shift;
+                }
+            }
+            _ => continue,
+        }
         travel.interrupt();
-        if let Projection::Perspective(camera) = &mut *projection {
-            camera.fov = (camera.fov * (-delta * 0.09).exp()).clamp(0.55, 1.36);
-        }
-        if let Projection::Orthographic(camera) = &mut *projection {
-            let height = terrain.is_some().then_some(match camera.scaling_mode {
-                bevy::camera::ScalingMode::FixedVertical { viewport_height } => viewport_height,
-                _ => 32.0,
-            });
-            camera.scale = zoom_scale(camera.scale, delta, height);
-        }
     }
 }
+
+// Reproject the old ground hit at the new FOV, translating parallel to
+// the ground. Never chase a sky ray or a horizon hundreds of metres away.
+fn field_zoom_shift(
+    pose: &Transform,
+    viewport: Rect,
+    cursor: Vec2,
+    old: f32,
+    new: f32,
+    terrain: &alife_world::TerrainSurface,
+) -> Vec3 {
+    let ray = god_hand::hover_ray(pose, old, viewport.size(), (cursor - viewport.min) / viewport.size());
+    let eye = pose.translation;
+    let dir = ray.normalize();
+    let Some(hit) = terrain.ray_hit(Vec3f::new(eye.x, eye.y, eye.z), Vec3f::new(dir.x, dir.y, dir.z), 80.) else {
+        return Vec3::ZERO;
+    };
+    let pixels = (cursor - viewport.center()) * (1. - (old * 0.5).tan() / (new * 0.5).tan());
+    ground_plane_delta(pose, new, viewport, cursor, pixels, hit.y)
+        .filter(|delta| delta.length() <= 12.)
+        .unwrap_or(Vec3::ZERO)
+}
+
+const EDGE: f32 = 16.0;
 
 fn camera_pan_axis(
     keys: Vec2,
@@ -296,7 +367,6 @@ fn camera_pan_axis(
     }
     let mut axis = keys;
     if let Some(c) = cursor.filter(|p| p.x >= 0.0 && p.y >= 0.0 && p.x < window_size.x && p.y < window_size.y) {
-        const EDGE: f32 = 16.0;
         axis.x += f32::from(c.x >= window_size.x - EDGE) - f32::from(c.x < EDGE);
         axis.y += f32::from(c.y < EDGE) - f32::from(c.y >= window_size.y - EDGE);
     }
@@ -405,6 +475,7 @@ fn revolve(camera: &mut Transform, pivot: Vec3, angles: Vec2) {
 pub(super) struct DragInput<'w, 's> {
     middle: Local<'s, Option<Vec2>>,
     orbit: Local<'s, Option<Orbit>>,
+    edge_armed: Local<'s, bool>,
     selection: Option<Res<'w, Fvr03ProductionVoxelSelectionResource>>,
     ui: bevy::prelude::Query<'w, 's, &'static UiPointer>,
     frame: Local<'s, Option<u32>>,
@@ -417,6 +488,7 @@ impl DragInput<'_, '_> {
     fn cancel(&mut self) {
         *self.middle = None;
         *self.orbit = None;
+        *self.edge_armed = false;
         if let Some(hand) = self.hand.as_deref_mut() {
             hand.drag_ground(None);
         }
@@ -457,15 +529,19 @@ pub(super) fn pan_camera(
     }
     let s_ref = settings.as_deref();
     let player_mode = ux.as_ref().is_none_or(|s| !s.debug_mode);
+    let idle_keys = ButtonInput::default();
+    let keys = ux_input::player_keys(&keyboard, &idle_keys);
     let snap = [
         GameAction::FindCreature,
         GameAction::FollowToggle,
         GameAction::PrevCreature,
         GameAction::NextCreature,
         GameAction::CameraReset,
+        GameAction::CameraOrbit,
+        GameAction::CameraIsometric,
     ]
     .into_iter()
-    .any(|a| super::settings_runtime::is_action_just_pressed(s_ref, &keyboard, a))
+    .any(|a| super::settings_runtime::is_action_just_pressed(s_ref, keys, a))
         || gamepad_world.as_deref().is_some_and(|p| {
             [
                 GamepadAction::FollowToggle,
@@ -477,8 +553,7 @@ pub(super) fn pan_camera(
             .into_iter()
             .any(|a| p.consumed_action(a))
         })
-        || (player_mode
-            && super::settings_runtime::is_action_just_pressed(s_ref, &keyboard, GameAction::UrgentCreature));
+        || (player_mode && super::settings_runtime::is_action_just_pressed(s_ref, keys, GameAction::UrgentCreature));
     if snap {
         drag.cancel();
         return;
@@ -488,19 +563,34 @@ pub(super) fn pan_camera(
         drag.cancel();
         return;
     };
+    if !window.focused || keyboard.just_pressed(KeyCode::Escape) {
+        drag.cancel();
+        return;
+    }
     let viewport = game_viewport(window, cameras.iter().find_map(|(_, _, v)| v));
-    let cursor = viewport_cursor(window, viewport);
+    let cursor = viewport_cursor(window, viewport).filter(|_| drag.ui.iter().all(|i| *i == UiPointer::None));
+    if cursor.is_none() {
+        // Never turn a trip across the HUD or another monitor into one
+        // enormous drag sample on re-entry.
+        drag.cancel();
+    }
     let button = |b| mouse.as_ref().is_some_and(|m| m.just_pressed(b));
+    if cursor.is_some() && (button(MouseButton::Left) || button(MouseButton::Right)) {
+        // Stop a pending map or orchard glide at button-down. Waiting for
+        // drag slop or the hold timer moves the target out from under us.
+        travel.interrupt();
+    }
     let alt = keyboard.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     let right_on_ground = button(MouseButton::Right)
+        && !fvr05_overlay_modifier_pressed(&keyboard)
+        && drag.hand.as_ref().is_none_or(|h| !h.right_claimed)
         && drag.selection.as_ref().and_then(|s| s.hovered).is_none_or(|h| h.kind == StableVoxelRefKind::Tile);
     #[cfg(feature = "production-voxel-frontend")]
     let right_on_ground = right_on_ground && !drag.tray.as_deref().is_some_and(shaper::Tray::captured);
     // Decide who owns the gesture on the first frame. Crossing a creature
     // during a turn must not lead it, and walking off one must not turn.
     if (right_on_ground || (alt && button(MouseButton::Middle)))
-        && drag.ui.iter().all(|i| *i == UiPointer::None)
-        && drag.hand.as_ref().is_none_or(|h| h.held.is_none())
+        && drag.hand.as_ref().is_none_or(|h| h.held.is_none() && h.leading.is_none())
         && !mouse.as_ref().is_some_and(|m| m.pressed(MouseButton::Left))
     {
         if let (Some(cursor), Some((camera, _, _))) = (cursor, cameras.iter().next()) {
@@ -514,13 +604,12 @@ pub(super) fn pan_camera(
                 button: if right_on_ground { MouseButton::Right } else { MouseButton::Middle },
             });
             *drag.middle = None;
+            *drag.edge_armed = false;
         }
     }
     if let Some(turn) = drag.orbit.as_mut() {
-        if !window.focused
-            || keyboard.just_pressed(KeyCode::Escape)
-            || !mouse.as_ref().is_some_and(|m| m.pressed(turn.button))
-        {
+        let released = mouse.as_ref().is_some_and(|m| m.just_released(turn.button) && !m.pressed(turn.button));
+        if !released && !mouse.as_ref().is_some_and(|m| m.pressed(turn.button)) {
             *drag.orbit = None;
         } else {
             if let Some(next) = cursor {
@@ -542,10 +631,17 @@ pub(super) fn pan_camera(
                     }
                 }
             }
+            if released {
+                *drag.orbit = None;
+            }
             return;
         }
     }
-    let middle_dragging = window.focused && mouse.as_ref().is_some_and(|m| m.pressed(MouseButton::Middle));
+    let middle_dragging = cursor.is_some()
+        && mouse.as_ref().is_some_and(|m| {
+            (button(MouseButton::Middle) && !alt && !m.pressed(MouseButton::Left) && !m.pressed(MouseButton::Right))
+                || (drag.middle.is_some() && (m.pressed(MouseButton::Middle) || m.just_released(MouseButton::Middle)))
+        });
     let released = mouse.as_ref().is_some_and(|m| m.just_released(MouseButton::Left) && !m.pressed(MouseButton::Left));
     let left = !middle_dragging
         && !keyboard.just_pressed(KeyCode::Escape)
@@ -563,6 +659,7 @@ pub(super) fn pan_camera(
         mouse.as_ref().is_some_and(|m| m.just_pressed(MouseButton::Middle)),
     );
     if middle_dragging || ground.is_some() {
+        *drag.edge_armed = false;
         let drag_delta = ground.map_or(middle_delta, |(d, _)| d);
         if drag_delta == Vec2::ZERO {
             return;
@@ -603,17 +700,28 @@ pub(super) fn pan_camera(
         }
         return;
     }
-    let pressed = |a| f32::from(super::settings_runtime::is_action_pressed(s_ref, &keyboard, a));
+    let pressed = |a| f32::from(super::settings_runtime::is_action_pressed(s_ref, keys, a));
     let keys = Vec2::new(
         pressed(GameAction::PanRight) - pressed(GameAction::PanLeft),
         pressed(GameAction::PanUp) - pressed(GameAction::PanDown),
     );
-    let edge = s_ref.is_none_or(|s| s.live_preview().kbm.edge_scrolling);
     let pad_pan = gamepad_world.as_deref().map_or(Vec2::ZERO, |g| g.pan);
+    // Enter the edge from the game area. A parked cursor at launch, after
+    // Home/Tab, or after returning from a panel must not steal the camera.
+    let edge = s_ref.is_none_or(|s| s.live_preview().kbm.edge_scrolling)
+        && !ux_input::system_chord(&keyboard)
+        && !mouse.as_ref().is_some_and(|m| m.get_pressed().next().is_some())
+        && keys == Vec2::ZERO
+        && pad_pan == Vec2::ZERO;
+    if !edge {
+        *drag.edge_armed = false;
+    } else if cursor.is_some_and(|p| (p - viewport.min).min(viewport.max - p).min_element() >= EDGE) {
+        *drag.edge_armed = true;
+    }
     let pan_mult = s_ref.map_or(1.0, |s| f32::from(s.live_preview().kbm.pan_sensitivity) / 100.0);
     let axis = camera_pan_axis(
         keys,
-        cursor.filter(|_| edge).map(|p| p - viewport.min),
+        cursor.filter(|_| *drag.edge_armed).map(|p| p - viewport.min),
         viewport.size(),
         window.focused,
         pan_mult,
@@ -625,11 +733,20 @@ pub(super) fn pan_camera(
     travel.interrupt();
     follow.enabled = false;
     for (mut camera, projection, _) in &mut cameras {
-        let scale = match projection {
-            Projection::Orthographic(p) => p.scale,
-            _ => 1.0,
+        let height = match projection {
+            Projection::Orthographic(p) => match p.scaling_mode {
+                ScalingMode::FixedVertical { viewport_height } => viewport_height * p.scale,
+                _ => production_camera_extent(scene.profile_id) * p.scale,
+            },
+            Projection::Perspective(p) => {
+                let depth = terrain
+                    .as_ref()
+                    .map_or(24., |t| camera.translation.distance(island::focus_on_surface(&camera, t.0.surface())));
+                (2. * depth * (0.5 * p.fov).tan()).clamp(ENCOUNTER_HEIGHT, 80.)
+            }
+            _ => production_camera_extent(scene.profile_id),
         };
-        let dist = production_camera_extent(scene.profile_id) * scale * 0.55 * time.delta_secs().min(0.05);
+        let dist = height * 0.55 * time.delta_secs().min(0.05);
         let right = (camera.rotation * Vec3::X).with_y(0.0).normalize_or_zero();
         let forward = (camera.rotation * Vec3::NEG_Z).with_y(0.0).normalize_or_zero();
         camera.translation += (right * axis.x + forward * axis.y) * dist;
@@ -786,6 +903,29 @@ mod tests {
         assert!(camera_scale(&app, camera) < zoomed);
         app.world_mut().spawn(UiPointer::Hovered);
         assert!(!camera_navigation_only_between_ticks(app.world_mut()));
+    }
+
+    #[test]
+    fn field_zoom_preserves_off_center_hits_and_ignores_the_sky() {
+        let terrain = alife_world::island_terrain();
+        let surface = terrain.surface();
+        let ground = Vec3::new(80., surface.height(80., 250.).unwrap(), 250.);
+        let pose = Transform::from_translation(ground + Vec3::new(2., 7., 15.)).looking_at(ground, Vec3::Y);
+        let viewport = Rect::new(120., 50., 1400., 770.);
+        let cursor = viewport.center() + Vec2::new(125., 95.);
+        let hit = |camera: &Transform, fov| {
+            let dir = god_hand::hover_ray(camera, fov, viewport.size(), (cursor - viewport.min) / viewport.size())
+                .normalize();
+            let eye = camera.translation;
+            let p = surface.ray_hit(Vec3f::new(eye.x, eye.y, eye.z), Vec3f::new(dir.x, dir.y, dir.z), 80.).unwrap();
+            Vec3::new(p.x, p.y, p.z)
+        };
+        let before = hit(&pose, 1.1);
+        let mut after = pose;
+        after.translation += field_zoom_shift(&pose, viewport, cursor, 1.1, 0.99, surface);
+        assert_ne!(after.translation, pose.translation);
+        assert!(before.distance(hit(&after, 0.99)) < 0.002);
+        assert_eq!(field_zoom_shift(&pose, viewport, viewport.min, 1.1, 0.99, surface), Vec3::ZERO);
     }
 
     #[test]

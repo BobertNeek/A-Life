@@ -231,14 +231,16 @@ pub(super) fn project(world: &mut World) {
     }
     let t = world.resource::<Tray>();
     let open = t.open
+        && !t.block
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
         && !world.get_resource::<bevy_ferracotta::StudioSession>().is_some_and(|s| s.is_open());
-    let growing = !t.erase && !t.down;
+    let uprooting = t.erase || t.alternate;
+    let growing = !t.down && !uprooting;
     let (preview, point, radius, tool, clay) = (
         t.preview.clone().filter(|_| open && t.firing.is_none()),
         t.pointer.filter(|_| open),
         t.radius,
-        t.tool,
+        t.tool.modified(t.alternate),
         t.clay,
     );
     if let Some(at) = point.filter(|_| t.down && matches!(tool, Tool::Brush(Brush::Scoop | Brush::Pour))) {
@@ -285,9 +287,8 @@ pub(super) fn project(world: &mut World) {
             }
         }
     }
-    let shift = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|keys| keys.pressed(KeyCode::ShiftLeft));
     let plant = point.and_then(|at| match tool {
-        Tool::Grow(i) if growing && !shift => {
+        Tool::Grow(i) if growing => {
             Some(Piece { kind: FLORA[i.saturating_sub(1)].into(), x: at.x, z: at.z, yaw: 0., scale: 1., born: 0 })
         }
         _ => None,
@@ -318,7 +319,8 @@ pub(super) fn project(world: &mut World) {
     }
     if let Some(at) = point.filter(|_| preview.is_some() || matches!(tool, Tool::Brush(_) | Tool::Grow(_))) {
         let mesh = world.resource_mut::<Assets<Mesh>>().add(outline(&s, at, preview.as_ref().map(|v| &v.0), radius));
-        let mat = stage.colors[preview.as_ref().map_or(6, |v| if v.1 { 4 } else { 5 })].clone();
+        let default_ring = if matches!(tool, Tool::Grow(_)) && uprooting { 5 } else { 6 };
+        let mat = stage.colors[preview.as_ref().map_or(default_ring, |v| if v.1 { 4 } else { 5 })].clone();
         stage.ring = Some(
             world
                 .spawn((

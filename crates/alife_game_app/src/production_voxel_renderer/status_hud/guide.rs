@@ -1,0 +1,205 @@
+//! A mouse-accessible reference that leaves the island running and the dock usable.
+use super::*;
+use crate::player_settings::GameAction;
+
+#[derive(Component)]
+pub(super) struct Panel;
+
+#[derive(Component)]
+struct Body;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Page {
+    #[default]
+    Hand,
+    Care,
+    Island,
+    Keys,
+}
+
+pub(super) fn spawn(world: &mut World) {
+    let panel = root(
+        world,
+        Panel,
+        Node {
+            display: Display::None,
+            position_type: PositionType::Absolute,
+            flex_direction: FlexDirection::Column,
+            padding: UiRect::all(px(12.)),
+            row_gap: px(10.),
+            ..skin::border(1.5, 12.)
+        },
+        Role::Group,
+        "Island field guide",
+    );
+    world.entity_mut(panel).insert((Visibility::Hidden, GlobalZIndex(76)));
+    let row =
+        world.spawn((Node { column_gap: px(4.), align_items: AlignItems::Center, ..default() }, ChildOf(panel))).id();
+    for (action, text, label) in [
+        (Control::Guide(Page::Hand), "Hand", "Camera and hand"),
+        (Control::Guide(Page::Care), "Care", "Food, gardening and speech"),
+        (Control::Guide(Page::Island), "Island", "Shaper, Studio and Kiln"),
+        (Control::Guide(Page::Keys), "Keys", "Keyboard shortcuts"),
+        (Control::CloseGuide, "×", "Close field guide"),
+    ] {
+        let close = action == Control::CloseGuide;
+        let button = world
+            .spawn((
+                action,
+                UiPointer::None,
+                FocusPolicy::Block,
+                skin::label(Role::Button, label),
+                Node { flex_grow: if close { 0. } else { 1. }, ..skin::button(if close { 30. } else { 0. }, 30.) },
+                BackgroundColor(skin::WELL),
+                BorderColor::all(skin::SEAM),
+                ChildOf(row),
+            ))
+            .id();
+        world.spawn((skin::text(text, if close { 18. } else { 14. }), ChildOf(button)));
+    }
+    world.spawn((
+        Body,
+        Text::default(),
+        TextFont::from_font_size(15.),
+        TextColor(skin::IVORY),
+        TextLayout::linebreak(bevy::text::LineBreak::WordOrCharacter),
+        Node { width: percent(100), ..default() },
+        FocusPolicy::Pass,
+        bevy::picking::Pickable::IGNORE,
+        ChildOf(panel),
+    ));
+}
+
+fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
+    use GameAction::*;
+    match page {
+        Page::Hand => format!(
+            "Click a creature to see its needs. Click its portrait or press {} to find it. Use {} to visit the next one.\n\n\
+             Drag empty ground to pan. Right-drag to orbit. Scroll to zoom. {} resets the view.\n\n\
+             Stroke a creature with the left button. Hold the right button to lead it. Release to let go.\n\n\
+             Shift + right-click lifts a creature. Click open ground to set it down. Hold left to carry loose items.",
+            key(FindCreature), key(NextCreature), key(CameraReset)),
+        Page::Care => format!(
+            "Select a creature or a patch of ground. Open the apple and pick a food. Watch what the creature chooses.\n\n\
+             Select soil and use the garden tool to plant, water sprouts and pick pears. Select a nearby creature to offer a pear. {} finds beds.\n\n\
+             Open the speech bubble to type or pick words. Enter sends from the selected spot. Nearby creatures can hear you.\n\n\
+             {} pauses or resumes life on the island.",
+            key(GardenSurvey), key(PlayPause)),
+        Page::Island => format!(
+            "Open Shaper with F9. Choose a building and click to place it. Drag to lay a path or shape terrain. Middle-drag pans.\n\n\
+             R turns a building. Right-click cancels. Ctrl+Z undoes an edit and Ctrl+Y redoes it.\n\n\
+             In Studio, choose Create ball. Carry the clay ball to the Kiln or select it there. Load it, then fire to awaken a creature.\n\n\
+             Drag items to the satchel to store them. {} opens it. A stored ball waits for you.",
+            key(Inventory)),
+        Page::Keys => format!(
+            "{} Pause    {} 1x    {} 2x    {} 4x    {} Max\n{} Save    {} Load    Esc Menu\n\n\
+             {} Find    {} Follow    {} Urgent\n{} Previous    {} Next    F2 Rename\n{} Isometric    {} Orbit    {} Reset\n\n\
+             {} Feed    {} Move food    {} Pet    {} Play\n{} Praise    {} Scold    {} Slap    {} Talk\n{} Plant    {} Satchel    {} Inspect\n\n\
+             {} Map    {} Family    {} Garden    F9 Shaper\n{} Photo    F12 Screenshot    {} Guide\n{} Narration    {} Translation",
+            key(PlayPause), key(Speed1x), key(Speed2x), key(Speed4x), key(SpeedMax), key(QuickSave), key(QuickLoad),
+            key(FindCreature), key(FollowToggle), key(UrgentCreature), key(PrevCreature), key(NextCreature),
+            key(CameraIsometric), key(CameraOrbit), key(CameraReset), key(PlaceFood), key(MoveFood), key(Pet),
+            key(OfferToy), key(Praise), key(Scold), key(Slap), key(OpenSpeech), key(GardenTool), key(Inventory),
+            key(Fieldglass), key(OpenMap), key(OpenFamily), key(GardenSurvey), key(PhotoShutter), key(ToggleHelp),
+            key(SpeechNarration), key(SpeechTranslation)),
+    }
+}
+
+pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> bool {
+    let open = !blocked
+        && world.resource::<Fvr05ProductionUxStateResource>().show_help
+        && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
+        && !station_or_shaper_open(world);
+    #[cfg(feature = "gpu-runtime")]
+    let open = open
+        && !world
+            .get_resource::<ProductionConversationLineageUiState>()
+            .is_some_and(|state| state.blocks_world_shortcuts());
+    let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
+    let inset =
+        settings.map_or(0., |s| f32::from(100 - s.live_preview().display.safe_area_percent.clamp(85, 100)) * 0.005);
+    let margin = Vec2::splat(12.) + size * inset;
+    let text = open.then(|| {
+        contents(world.resource::<HudInput>().page, |a| {
+            settings.map_or_else(
+                || a.default_slot().primary.map_or("Unbound", crate::player_settings::BindableKey::label),
+                |s| s.first_key_label(a),
+            )
+        })
+    });
+    for (mut n, mut v, mut a) in
+        world.query_filtered::<(&mut Node, &mut Visibility, &mut AccessibilityNode), With<Panel>>().iter_mut(world)
+    {
+        v.set_if_neq(if open { Visibility::Inherited } else { Visibility::Hidden });
+        set_display_if_changed(&mut n, if open { Display::Flex } else { Display::None });
+        if a.is_hidden() == open {
+            if open {
+                a.clear_hidden();
+            } else {
+                a.set_hidden();
+            }
+        }
+        if open {
+            let width = px((size.x - 2. * margin.x).clamp(0., 435.));
+            let top = px(margin.y + if size.x - 2. * margin.x < 355. { 82. } else { 50. });
+            if (n.left, n.top, n.width) != (px(margin.x), top, width) {
+                n.left = px(margin.x);
+                n.top = top;
+                n.width = width;
+            }
+        }
+    }
+    if let Some(text) = text {
+        for (mut value, mut font) in world.query_filtered::<(&mut Text, &mut TextFont), With<Body>>().iter_mut(world) {
+            set_text_if_changed(&mut value, &text);
+            let px = if size.y < 620. || size.x < 460. { 13. } else { 15. };
+            if font.font_size != bevy::text::FontSize::Px(px) {
+                font.font_size = bevy::text::FontSize::Px(px);
+            }
+        }
+    }
+    open
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_labels_follow_key_changes_and_the_panel_respects_the_viewport() {
+        let keys = contents(Page::Keys, |action| if action == GameAction::QuickSave { "Q" } else { "Unbound" });
+        assert!(keys.contains("Q Save") && keys.contains("Unbound Feed"));
+        for size in [Vec2::new(360., 640.), Vec2::new(1280., 720.), Vec2::new(1920., 1080.)] {
+            let mut app = care_dock::tests::layout_app(size);
+            super::super::spawn(app.world_mut());
+            app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
+            for page in [Page::Hand, Page::Care, Page::Island, Page::Keys] {
+                let w = app.world_mut();
+                w.resource_mut::<HudInput>().page = page;
+                super::super::sync(w);
+                app.update();
+                let w = app.world_mut();
+                let (panel, node, visible) =
+                    w.query_filtered::<(&ComputedNode, &Node, &Visibility), With<Panel>>().single(w).unwrap();
+                assert!(*visible == Visibility::Inherited && node.display == Display::Flex);
+                assert!(panel.size().x <= size.x - 23. && panel.size().x >= 300., "{:?}", panel.size());
+                let buttons: Vec<_> = w
+                    .query::<(&Control, &ComputedNode)>()
+                    .iter(w)
+                    .filter(|(c, _)| matches!(c, Control::Guide(_) | Control::CloseGuide))
+                    .collect();
+                assert_eq!(buttons.len(), 5);
+                assert!(
+                    buttons.iter().all(|(_, n)| n.size().min_element() >= 28.),
+                    "unusable pointer target at {size:?}"
+                );
+                let text = w.query_filtered::<&Text, With<Body>>().single(w).unwrap();
+                assert!(!text.0.is_empty());
+            }
+            let w = app.world_mut();
+            w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
+            super::super::sync(w);
+            assert!(w.query_filtered::<&AccessibilityNode, With<Panel>>().single(w).unwrap().is_hidden());
+        }
+    }
+}

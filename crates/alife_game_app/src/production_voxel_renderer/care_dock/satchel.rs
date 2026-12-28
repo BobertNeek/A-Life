@@ -12,6 +12,7 @@ const EMPTY: &str = "Stored clay balls wait here without awakening.";
 pub(super) struct Drawer {
     pub open: bool,
     page: usize,
+    reveal: Option<WorldEntityId>,
     message: Option<&'static str>,
     reader: MessageCursor<ActionRequest>,
 }
@@ -56,9 +57,22 @@ pub(super) struct Event {
 struct Entry {
     id: WorldEntityId,
     label: String,
-    detail: &'static str,
+    detail: String,
     icon: Handle<Image>,
     colours: Option<[[u8; 3]; 3]>,
+}
+
+fn food_detail(variety: alife_world::FoodVariety, stage: alife_world::FoodStage, bites: u8) -> String {
+    use alife_world::{FoodStage, FoodVariety};
+    if matches!(variety, FoodVariety::VenomPuffShroom | FoodVariety::SpoiledFood) {
+        return "Causes discomfort".into();
+    }
+    let age = match stage {
+        FoodStage::Fresh => "Fresh",
+        FoodStage::Aging => "Aging",
+        FoodStage::Spoiled | FoodStage::Composted => return "Spoiled".into(),
+    };
+    format!("{age} · {bites} {}", if bites == 1 { "bite" } else { "bites" })
 }
 
 fn entry(world: &World, item: &alife_world::StoredItem) -> Entry {
@@ -107,6 +121,8 @@ fn entry(world: &World, item: &alife_world::StoredItem) -> Entry {
     } else {
         label.to_owned()
     };
+    let detail =
+        item.food.map_or_else(|| detail.to_owned(), |f| food_detail(f.visible_variety(), f.stage, f.bites_left));
     Entry { id: item.object.id, label, detail, icon: relief(world, icon), colours }
 }
 
@@ -314,15 +330,19 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
     }
     let keys = world.get_resource::<ButtonInput<KeyCode>>();
     let shortcut = keys.is_some_and(|k| {
-        settings_runtime::is_action_just_pressed(
-            world.get_resource::<settings_runtime::PlayerSettingsState>(),
-            k,
-            GameAction::Inventory,
-        )
+        !ux_input::system_chord(k)
+            && settings_runtime::is_action_just_pressed(
+                world.get_resource::<settings_runtime::PlayerSettingsState>(),
+                k,
+                GameAction::Inventory,
+            )
     });
     let held = world.get_resource::<god_hand::HandInteraction>().and_then(|h| h.held);
-    let drop_on_bag =
-        held.is_some() && on_bag && world.resource::<ButtonInput<MouseButton>>().just_released(MouseButton::Left);
+    // Releasing a Take click over the bag must not put the item straight back.
+    let drop_on_bag = held.is_some()
+        && on_bag
+        && !world.resource::<State>().release_gate
+        && world.resource::<ButtonInput<MouseButton>>().just_released(MouseButton::Left);
     action = action.or(request);
     if shortcut || drop_on_bag {
         action = Some(Button::Bag);
@@ -338,11 +358,15 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
     if let Some(cmd) = action {
         let mut show = true;
         let mut message = None;
+        let mut reveal = None;
         match cmd {
             Button::Bag => {
                 if let Some(id) = held {
                     message = Some(match transfer(world, id, false) {
-                        Ok(()) => "Stored. Select an item to take it back.",
+                        Ok(()) => {
+                            reveal = Some(id);
+                            "Stored. Select an item to take it back."
+                        }
                         Err(reason) => reason,
                     });
                 } else {
@@ -356,12 +380,20 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
                 Err(reason) => message = Some(reason),
             },
         }
-        let drawer = &mut world.resource_mut::<State>().drawer;
+        let mut dock = world.resource_mut::<State>();
+        #[cfg(feature = "gpu-runtime")]
+        if show || matches!(cmd, Button::Take(_)) {
+            dock.hand_focus = None;
+            dock.framing = None;
+        }
+        let drawer = &mut dock.drawer;
         drawer.open = show;
         drawer.message = message;
+        drawer.reveal = reveal;
         drawer.page = match cmd {
             Button::Previous => drawer.page.saturating_sub(1),
             Button::Next => drawer.page.saturating_add(1),
+            Button::Take(_) if show => drawer.page,
             _ => 0,
         };
     }
@@ -370,8 +402,17 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
 }
 
 pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
+    // Shaper owns input while open, so collect() cannot close the drawer
+    // during this switch. Do not let a hidden inventory reclaim Escape.
+    #[cfg(feature = "production-voxel-frontend")]
+    if hidden
+        && world.resource::<State>().drawer.open
+        && world.get_resource::<shaper::Tray>().is_some_and(|t| t.active())
+    {
+        world.resource_mut::<State>().drawer.open = false;
+    }
     let drawer = &world.resource::<State>().drawer;
-    let (open, page, message) = (drawer.open && !hidden, drawer.page, drawer.message);
+    let (open, page, message, reveal) = (drawer.open && !hidden, drawer.page, drawer.message, drawer.reveal);
     let width = (dock.x - 4.).min(482.);
     let columns = if width < 430. { 1 } else { 2 };
     let per_page = 3 * columns;
@@ -385,6 +426,17 @@ pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
     if !open {
         return;
     }
+    // The worker can own the runtime between ticks. An absent snapshot
+    // must not blank the drawer, reset the page or discard its slot IDs.
+    #[cfg(feature = "gpu-runtime")]
+    if world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_none() {
+        if let Some(message) = message {
+            for mut text in world.query_filtered::<&mut Text, With<Hint>>().iter_mut(world) {
+                set_text_if_changed(&mut text, message);
+            }
+        }
+        return;
+    }
     #[cfg(feature = "gpu-runtime")]
     let stored = world
         .get_non_send::<ProductionGpuBrainRuntimeResource>()
@@ -394,7 +446,12 @@ pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
     let stored: Option<&BTreeMap<u64, alife_world::StoredItem>> = None;
     let count = stored.map_or(0, BTreeMap::len);
     let pages = count.div_ceil(per_page).max(1);
-    let page = page.min(pages - 1);
+    // IDs are assigned at spawn, so storing an older harvest can put it
+    // several pages behind newer items.
+    let page = reveal
+        .and_then(|id| stored?.keys().rev().position(|&key| key == id.raw()))
+        .map_or(page, |slot| slot / per_page)
+        .min(pages - 1);
     let visible: Vec<_> = stored
         .into_iter()
         .flat_map(|s| s.values().rev())
@@ -402,8 +459,10 @@ pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
         .take(per_page)
         .map(|s| entry(world, s))
         .collect();
-    if world.resource::<State>().drawer.page != page {
-        world.resource_mut::<State>().drawer.page = page;
+    if reveal.is_some() || world.resource::<State>().drawer.page != page {
+        let drawer = &mut world.resource_mut::<State>().drawer;
+        drawer.page = page;
+        drawer.reveal = None;
     }
     let title =
         if pages > 1 { format!("Inventory    {} / {}", page + 1, pages) } else { format!("Inventory    {count}") };
@@ -473,7 +532,7 @@ pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
     }
     for (slot, mut text) in world.query::<(&Info, &mut Text)>().iter_mut(world) {
         if let Some(item) = visible.get(slot.0) {
-            set_text_if_changed(&mut text, item.detail);
+            set_text_if_changed(&mut text, &item.detail);
         }
     }
     for (slot, mut img) in world.query::<(&Icon, &mut ImageNode)>().iter_mut(world) {
@@ -491,5 +550,65 @@ pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
         } else {
             set_display_if_changed(&mut n, Display::None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn satchel_food_distinguishes_meals_from_discomfort() {
+        use alife_world::{FoodStage::*, FoodVariety::*};
+        assert_eq!(food_detail(LanternPear, Fresh, 1), "Fresh · 1 bite");
+        assert_eq!(food_detail(HoneyMelon, Aging, 2), "Aging · 2 bites");
+        assert_eq!(food_detail(SpoiledFood, Spoiled, 1), "Causes discomfort");
+        assert_eq!(food_detail(VenomPuffShroom, Fresh, 1), "Causes discomfort");
+    }
+
+    #[test]
+    fn interrupted_take_keeps_the_page_and_does_not_retry_after_close() {
+        let mut world = World::new();
+        world.init_resource::<State>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        let drawer = &mut world.resource_mut::<State>().drawer;
+        drawer.open = true;
+        drawer.page = 2;
+        let cell = world.spawn((Button::Take(WorldEntityId(41)), UiPointer::Pressed)).id();
+        let event = collect(&mut world, false, true);
+        assert!(event.acted && event.captured);
+        let drawer = &world.resource::<State>().drawer;
+        assert!(drawer.open && drawer.message.is_some());
+        assert_eq!(drawer.page, 2);
+        #[cfg(feature = "gpu-runtime")]
+        {
+            sync(&mut world, Vec2::new(480., 60.), false);
+            assert_eq!(world.resource::<State>().drawer.page, 2);
+            assert!(matches!(world.get::<Button>(cell), Some(Button::Take(WorldEntityId(41)))));
+        }
+        let event = collect(&mut world, true, true);
+        assert!(!event.acted && !world.resource::<State>().drawer.open);
+        world.entity_mut(cell).insert(UiPointer::Hovered);
+        let event = collect(&mut world, false, false);
+        assert!(!event.acted && !event.captured);
+    }
+
+    #[test]
+    fn releasing_a_taken_item_over_the_bag_is_not_a_new_drag() {
+        let mut world = World::new();
+        world.init_resource::<State>();
+        world.resource_mut::<State>().release_gate = true;
+        world.init_resource::<god_hand::HandInteraction>();
+        world.resource_mut::<god_hand::HandInteraction>().held = Some(WorldEntityId(41));
+        world.spawn((Button::Bag, UiPointer::Hovered));
+        let mut mouse = ButtonInput::default();
+        mouse.press(MouseButton::Left);
+        mouse.release(MouseButton::Left);
+        world.insert_resource(mouse);
+        let event = collect(&mut world, false, false);
+        assert!(event.captured && !event.acted);
+        assert!(!world.resource::<State>().drawer.open);
+        world.resource_mut::<State>().release_gate = false;
+        assert!(collect(&mut world, false, false).acted);
     }
 }

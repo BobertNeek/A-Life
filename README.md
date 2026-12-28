@@ -28,12 +28,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_prod
 
 Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is the graphics floor; cognition always requires GPU).
 
+## The first few minutes
+
+Choose **Play** to start the island in front of you. Click a creature, then click its portrait to bring it closer. The **?** button opens the field guide, including your current keys. **Space** pauses or resumes play.
+
+- Stroke a creature with the left mouse button. Watch the needs panel and the creature itself.
+- Choose the apple and pick a food. You can also select ground first to choose where to leave it. Each creature decides whether to eat.
+- Select open soil and click the seedling to plant a lantern pear. Use the same tool to water a sprout, then pick the ripe fruit. Select a nearby creature and use the garden tool again to offer the harvest.
+- Click the speech bubble, then type or choose words. **Enter** speaks from the selected spot. The expanding ring shows the range of your voice.
+
 ## Clay families and buildings
 
 Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta forms. It can awaken naturally. Edits to its appearance can pass to descendants without changing their biology.
 
 - **Studio** opens the in-game Ferracotta editor. Select **Create ball** to bring the design into the world as a new clay ball at this Studio. Drop an existing ball here to edit its appearance at each life stage. The checkmark updates that ball, or saves a draft for this session if you started with an empty Studio. **Create ball** always makes a separate ball and leaves the original unchanged.
-- **Kiln** opens a separate firing screen. Choose a clay ball with the arrows and select **Load ball**, or drop one directly on the Kiln. You can leave with **Escape** before firing. **Fire** awakens the creature on the next simulation tick. A paused island advances one tick and stays paused. If the island is full, the ball keeps its original deadline.
+- **Kiln** opens a separate firing screen. Choose a clay ball with the arrows and select **Load ball**, or drop one directly on the Kiln. You can leave with **Escape** before firing. **Fire** awakens the creature on the next simulation tick. A paused island advances just enough for the hatch and the newborn’s first decision, then stays paused. If the island is full, the ball keeps its original deadline.
 - **Awakening** follows the newborn in close-up as its own coat, limbs and features emerge from the clay. Press **Enter** or **Escape** to return to the island early. Skipping the close-up leaves the newborn in the world.
 
 **Settings → Gameplay → Pause in Studio** starts on. Switch it off to keep the island running while the ball waits. See the [Ferracotta guide](scripts/ferracotta/ALIFE.md) to choose different founders.
@@ -47,7 +56,7 @@ Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta f
 
 ### Shape the island
 
-Drag empty ground with the **left button** to pan or the **right button** to turn and tilt the camera. Middle-drag pans and **Alt + middle-drag** rotates, including while building. Scroll to zoom. Move in close to the pavilion to see beneath its roof. A click selects a tile and a double-click recenters the camera.
+Drag empty ground with the **left button** to pan or the **right button** to turn and tilt the camera. Middle-drag pans and **Alt + middle-drag** rotates, including while building. Scroll to zoom toward the pointer. Move in close to the pavilion to see beneath its roof. A click selects a tile and a double-click recenters the camera.
 
 Press **F9** or click **Shaper**. All designs are available. Use the arrows to browse model previews. Select a building to see it on the island before placing it. **Studio** and **Kiln** are separate buildings. With rotation snapping on and grid snapping off, a kiln snaps against either side wall of a Studio. You can still move them independently.
 

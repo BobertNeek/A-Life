@@ -3,7 +3,11 @@ use alife_world::{FoundingChemistryBreed, PlayerCareKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
+    Guide,
+    Browse,
+    CloseGuide,
     Portrait,
+    Approach,
     Stroke,
     Reverse,
     Release,
@@ -136,13 +140,64 @@ impl Walk {
         let hand = scene(w).player_held_object();
         let wait = self.stage;
         let next = match step {
-            Portrait => {
-                if self.frames == 0 {
-                    focus(w, id);
-                }
-                if self.frames < 6 {
+            Guide => {
+                c.click(button(w, "?"));
+                Browse
+            }
+            Browse => {
+                c.button = None;
+                if self.frames < 3 {
                     return wait;
                 }
+                assert!(w.resource::<Fvr05ProductionUxStateResource>().show_help);
+                shot(w, "01-guide");
+                c.click(button(w, "Care"));
+                CloseGuide
+            }
+            CloseGuide => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(
+                    w.query::<(&Text, &InheritedVisibility)>()
+                        .iter(w)
+                        .any(|(t, v)| v.get() && t.0.contains("pick a food")),
+                    "care tab did not open"
+                );
+                shot(w, "01-guide-care");
+                c.tap(KeyCode::Escape);
+                Portrait
+            }
+            Portrait => {
+                if self.frames < 2 {
+                    return wait;
+                }
+                assert!(!w.resource::<Fvr05ProductionUxStateResource>().show_help);
+                assert!(!menu::captures_input_state(w.resource::<menu::MenuState>()));
+                let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+                let (_, pose, _) = w
+                    .query::<(&status_hud::Control, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
+                    .iter(w)
+                    .find(|(a, _, v)| **a == status_hud::Control::Find && v.get())
+                    .expect("selected creature has a visible portrait");
+                c.click(pose.affine().transform_point2(Vec2::ZERO) / scale);
+                Approach
+            }
+            Approach => {
+                c.button = None;
+                if self.frames < 10 || elapsed < 0.9 {
+                    return wait;
+                }
+                let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
+                assert!(follow.enabled && follow.target_stable_id == Some(id), "portrait did not find the resident");
+                let projection = w.query_filtered::<&Projection, With<Fvr03ProductionVoxelCamera>>().single(w).unwrap();
+                match projection {
+                    Projection::Perspective(p) => assert!(p.fov < 0.6),
+                    Projection::Orthographic(_) => assert!(island::view_height(projection) < 5.),
+                    _ => panic!("unexpected island projection"),
+                }
+                shot(w, "01-portrait");
                 c.at = position(w, p + Vec3::Y * 0.43);
                 Stroke
             }
@@ -238,6 +293,10 @@ impl Walk {
                 if self.frames < 2 {
                     return wait;
                 }
+                let (draft, node, visibility) = w.query_filtered::<(&Text, &Node, &InheritedVisibility),
+                    With<crate::production_conversation_lineage_ui::ProductionSpeechEntryPanel>>().single(w).unwrap();
+                assert_eq!(draft.0, "eat food|");
+                assert!(visibility.get() && node.display == Display::Flex, "draft hidden while typing");
                 shot(w, "04-speech");
                 c.tap(KeyCode::Enter);
                 Listen

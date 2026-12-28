@@ -13,7 +13,7 @@ use serde_json::json;
 #[cfg(feature = "production-voxel-frontend")]
 mod playthrough;
 
-fn authoritative_world() -> HeadlessWorld {
+pub(super) fn authoritative_world() -> HeadlessWorld {
     let organism = OrganismId(1);
     let mut world = HeadlessScenarioBuilder::new(21)
         .agent("agent", organism, Vec3f::ZERO)
@@ -323,6 +323,66 @@ fn satchel_owns_escape_between_ticks_even_when_the_cursor_is_over_the_world() {
 }
 
 #[test]
+fn desktop_shortcuts_leave_care_and_menu_alone_and_escape_closes_one_layer() {
+    let mut app = input_app();
+    app.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
+    let keys = |app: &mut App, press: &[KeyCode]| {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.reset_all();
+        for key in press {
+            kb.press(*key);
+        }
+    };
+    for key in [KeyCode::KeyE, KeyCode::KeyX, KeyCode::KeyM, KeyCode::KeyL, KeyCode::F6] {
+        keys(&mut app, &[KeyCode::ControlLeft, key]);
+        app.update();
+        let dock = app.world().resource::<State>();
+        assert!(!dock.feed_open && !dock.drawer.open, "Ctrl+{key:?} opened a tool");
+        assert!(!menu::is_open(app.world().resource::<menu::MenuState>()), "Ctrl+{key:?} opened a menu");
+    }
+    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
+    keys(&mut app, &[KeyCode::KeyE]);
+    app.update();
+    assert!(app.world().resource::<State>().feed_open);
+    keys(&mut app, &[KeyCode::Escape]);
+    app.update();
+    assert!(!app.world().resource::<State>().feed_open);
+    assert!(app.world().resource::<Fvr05ProductionUxStateResource>().show_help);
+    assert!(!menu::is_open(app.world().resource::<menu::MenuState>()));
+    app.world_mut().resource_mut::<State>().garden_armed = true;
+    keys(&mut app, &[KeyCode::Escape]);
+    app.update();
+    assert!(!app.world().resource::<State>().garden_armed);
+    assert!(app.world().resource::<Fvr05ProductionUxStateResource>().show_help);
+    keys(&mut app, &[KeyCode::Escape]);
+    app.update();
+    assert!(!app.world().resource::<Fvr05ProductionUxStateResource>().show_help);
+    assert!(!menu::is_open(app.world().resource::<menu::MenuState>()));
+    keys(&mut app, &[KeyCode::Escape]);
+    app.update();
+    assert!(menu::is_open(app.world().resource::<menu::MenuState>()));
+}
+
+#[test]
+fn changing_world_tool_discards_a_stale_offer_and_planting_gesture() {
+    let mut s = State {
+        feed_open: true,
+        pending: Some(Action::Pet),
+        feed_choice: Some(BASKET[0].1),
+        feed_aim: Some(reference(StableVoxelRefKind::Creature, Some(WorldEntityId(1)))),
+        garden_armed: true,
+        garden_ground_click: true,
+        garden_pending: true,
+        ..default()
+    };
+    s.drawer.open = true;
+    s.put_away();
+    assert!(s.take_pending().is_none() && s.take_feed_choice().is_none());
+    assert!(!s.garden_armed && !s.garden_ground_click && !s.garden_pending);
+    assert!(!s.feed_open && s.feed_aim.is_none() && !s.drawer.open);
+}
+
+#[test]
 fn ceramic_controls_fit_small_and_large_viewports() {
     for size in [Vec2::new(360., 640.), Vec2::new(1280., 720.), Vec2::new(1920., 1080.)] {
         let mut app = layout_app(size);
@@ -404,6 +464,30 @@ fn vocal_source_override_honors_real_source_while_direct_care_stays_accessible()
         Evidence::Queued
     );
     assert_eq!(port.calls.last(), Some(&Call::Care(OrganismId(1), Vec3f::ZERO, alife_world::PlayerInteractionV1::Pet)));
+}
+
+#[test]
+fn harvest_tries_the_next_clear_tile_when_the_first_is_too_close_to_rock() {
+    let mut world = authoritative_world();
+    let id = world.entity_id("agent").unwrap();
+    let t = harvest_tile(&world, id).unwrap();
+    world
+        .editor_spawn_object(alife_world::WorldEditorSpawnSpec {
+            label: "rock by the serving spot".into(),
+            kind: WorldObjectKind::Obstacle,
+            organism_id: None,
+            position: Vec3f::new(t.x as f32 + 1.6, t.z as f32 + 0.5, 0.0),
+            nutrition: 0.,
+            hazard_pain: 0.,
+            radius: 0.8,
+            token_id: None,
+        })
+        .unwrap();
+    assert!(tile_accepts_offering(&world, t));
+    assert!(world.orchard_fruit_landing(id, t).is_none());
+    let clear = harvest_tile(&world, id).unwrap();
+    assert_ne!(t, clear);
+    assert!(world.orchard_fruit_landing(id, clear).is_some());
 }
 
 #[test]

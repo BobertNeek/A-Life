@@ -13,6 +13,8 @@ pub(super) enum Step {
     PickUp,
     Store,
     Stored,
+    TakePear,
+    ReturnPear,
     Open,
     Build,
     Rotate,
@@ -179,6 +181,13 @@ impl Walk {
                 if self.frames < 2 {
                     return wait;
                 }
+                let tile = self.bed.unwrap();
+                let soil = ground(w, tile.x as f32 + 0.5, tile.z as f32 + 0.5);
+                let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+                let center = position(w, soil + Vec3::Y * 0.44);
+                let height = center.distance(position(w, soil + Vec3::Y * 1.44));
+                assert!(center.distance(size * 0.5) < size.y * 0.20, "bed off center {center:?}");
+                assert!(height > size.y * 0.08, "ripe bed too small to tend ({height} px/m)");
                 shot(w, "09-ripe");
                 c.tap(KeyCode::KeyU);
                 PickUp
@@ -187,10 +196,7 @@ impl Walk {
                 let fruit = planted_bed(w, self.bed.unwrap()).last_fruit.unwrap();
                 assert_eq!(scene(w).entity(fruit).unwrap().kind, WorldObjectKind::Food);
                 self.fruit = Some(fruit);
-                if self.frames == 0 {
-                    aim(w, feet(w, fruit), Vec3::new(0.4, 3., 3.8));
-                    return wait;
-                }
+                // The camera used for tending should already frame the harvest.
                 if self.frames < 3 {
                     return wait;
                 }
@@ -226,12 +232,47 @@ impl Walk {
                 if self.frames < 3 {
                     return wait;
                 }
-                eprintln!("stored harvested {fruit:?}");
-                shot(w, "10-satchel");
+                if self.frames == 3 {
+                    eprintln!("stored harvested {fruit:?}");
+                    shot(w, "10-satchel");
+                    c.at = button(w, "Lantern pear");
+                    return wait;
+                }
+                assert!(w.resource::<State>().captured, "satchel did not receive the pointer");
+                c.click(c.at);
+                TakePear
+            }
+            TakePear => {
+                let fruit = self.fruit.unwrap();
+                assert_eq!(hand, Some(fruit));
+                assert!(!dressing.satchel.contains_key(&fruit.raw()));
+                assert!(!w.resource::<State>().drawer.open);
+                c.button = None;
+                if self.frames == 0 {
+                    let here = feet(w, fruit);
+                    c.at = position(w, here);
+                    return wait;
+                }
+                // Releasing the inventory slot leaves the same pear pinned.
+                // Store it again for the existing save/reload check.
+                assert_eq!(w.resource::<god_hand::HandInteraction>().held, Some(fruit));
+                assert_eq!(scene(w).entity(fruit).unwrap().kind, WorldObjectKind::Food);
+                c.tap(KeyCode::KeyX);
+                ReturnPear
+            }
+            ReturnPear => {
+                let fruit = self.fruit.unwrap();
+                assert!(hand.is_none() && scene(w).entity(fruit).is_none());
+                assert_eq!(dressing.satchel[&fruit.raw()].object.id, fruit);
+                assert!(w.resource::<State>().drawer.open);
+                if self.frames < 2 {
+                    return wait;
+                }
                 c.tap(KeyCode::KeyX);
                 Open
             }
             Open => {
+                assert!(!w.resource::<State>().drawer.open);
                 let here = ground(w, 89., 193.);
                 aim(w, here, Vec3::new(0.2, 15., 11.));
                 c.tap(KeyCode::F9);
@@ -355,6 +396,21 @@ impl Walk {
 }
 
 #[test]
+fn inventory_interrupts_planting_and_orchard_camera_travel() {
+    let mut app = crate::production_voxel_renderer::care_dock::tests::input_app();
+    let focus = HandFocus::bed(VoxelTileCoord::new(98, 182));
+    let mut dock = app.world_mut().resource_mut::<State>();
+    dock.garden_armed = true;
+    dock.hand_focus = Some(focus);
+    dock.framing = Some((focus, 0.4));
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
+    app.update();
+    let dock = app.world().resource::<State>();
+    assert!(dock.drawer.open && !dock.garden_armed && !dock.garden_ground_click);
+    assert!(dock.hand_focus.is_none() && dock.framing.is_none());
+}
+
+#[test]
 fn starter_island_selects_clear_nursery_soil_outside_shaper_zone() {
     let center = alife_world::NURSERY_CENTER;
     let released = Vec3::new(96.650, 9.954, 183.005);
@@ -472,6 +528,7 @@ fn pickup_aim_cancels_active_hand_focus_framing_and_keeps_fruit_stable() {
             creature_refs_by_tile: BTreeMap::new(),
             selection_positions_by_raw_id: BTreeMap::new(),
         })
+        .insert_resource(crate::bevy_shell::LastCommittedIslandClimate(None))
         .insert_resource(creature_grounding::RenderedTerrainSurface::from_meshes([], 9.95))
         .insert_resource(State { framing: Some((focus, 0.72)), ..default() })
         .add_systems(Update, orchard::fx::frame_hand_focus);
@@ -492,12 +549,12 @@ fn pickup_aim_cancels_active_hand_focus_framing_and_keeps_fruit_stable() {
         app.update();
     };
 
-    // Without cancelling dock.framing, an unfinished orchard focus glide pulls
-    // the camera far away from the picked fruit while the bed stays selected.
+    // The bed stays selected while the simulation worker owns the live world.
+    // A camera glide should still advance without a round trip to that worker.
     step_frame(&mut app);
     step_frame(&mut app);
     let drifted = app.world().get::<Transform>(cam).unwrap().translation;
-    assert!(drifted.distance(staged.translation) > 5.0, "expected active framing to pull camera away, got {drifted:?}");
+    assert!((0.1..20.0).contains(&drifted.distance(staged.translation)), "expected a local glide, got {drifted:?}");
 
     // Re-arm an in-flight hand_focus/framing and confirm aim() cancels both so
     // the camera remains fixed across PickUp frames 0..3 and Store frame 0.
