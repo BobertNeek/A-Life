@@ -4,6 +4,50 @@ use alife_core::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity, 
 use alife_world::{HeadlessScenarioBuilder, HeadlessWorld, WorldOrganismRecord};
 use std::time::Duration;
 
+#[test]
+fn sleep_rings_climb_clear_of_the_face_and_remain_round_when_the_body_turns() {
+    let body = Vec3::new(99.25, 9.84, 186.4);
+    let field = crate::terrain_lighting::production_follow_camera_transform(
+        Fvr03ProductionVoxelCameraMode::OrthographicIsometric,
+        30.,
+        body,
+    );
+    let camera = Camera::default();
+    for (view, span) in [(field, 30.), (encounter_camera(field, body, 0.8, 1.), camera_navigation::ENCOUNTER_HEIGHT)] {
+        let lens = Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::FixedVertical { viewport_height: span },
+            ..OrthographicProjection::default_3d()
+        });
+        for yaw in [0.0, 1.1, 2.7] {
+            let root = Transform::from_translation(body)
+                .with_rotation(Quat::from_rotation_y(yaw))
+                .with_scale(Vec3::new(1.35, 1.28, 1.15));
+            let pose =
+                CuePose::new(&root, hearthling::LOCAL_BOUNDS, 0.58, Some((&view, &lens, &camera)), CueSide::Sleep);
+            let screen = |p: Vec3| (view.rotation.inverse() * (p - body)).truncate() * (1080. / span);
+            let head = screen(body + Vec3::Y * (0.58 * 1.75));
+            for seconds in [0., 1.2, 3.6] {
+                let anchor = pose.transform(seconds);
+                let mut previous = Vec2::ZERO;
+                for index in 0..3 {
+                    let ring = bubble_transform(pose.facing, seconds, index);
+                    let project = |p| screen(root.transform_point(anchor.transform_point(ring.transform_point(p))));
+                    let center = project(Vec3::ZERO);
+                    let right = project(Vec3::X) - center;
+                    let up = project(Vec3::Y) - center;
+                    assert!(right.y.abs() < 0.02 && up.x.abs() < 0.02 && (right.x - up.y).abs() < 0.02);
+                    assert!(right.x > 3. && center.x - right.x > 0.30 * 1080. / span);
+                    assert!(center.y + up.y < head.y + 2.);
+                    if index > 0 {
+                        assert!(center.x > previous.x && center.y > previous.y);
+                    }
+                    previous = center;
+                }
+            }
+        }
+    }
+}
+
 fn authoritative_world(phase: SleepPhase) -> HeadlessWorld {
     let mut world = HeadlessScenarioBuilder::new(21).agent("agent0", OrganismId(1), Vec3f::ZERO).build().unwrap();
     let entity = world.entity_id("agent0").unwrap();
@@ -100,6 +144,11 @@ fn sleep_phase_cue_lifecycle_death_and_scene_reload_stay_authoritative() {
     let root = spawn(&mut app, Transform::default());
     tick(&mut app);
     assert_eq!(rings(&mut app), 3);
+    let cue = cues(&mut app)[0];
+    for &ring in app.world().get::<Children>(cue).unwrap() {
+        assert_eq!(app.world().get::<bevy::picking::Pickable>(ring), Some(&bevy::picking::Pickable::IGNORE));
+        assert!(app.world().get::<bevy::light::NotShadowCaster>(ring).is_some());
+    }
     reseed(&mut app, &awake);
     tick(&mut app);
     assert!(cues(&mut app).is_empty() && rings(&mut app) == 0);
