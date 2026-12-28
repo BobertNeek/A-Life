@@ -286,6 +286,14 @@ impl Walk {
                             .creatures
                             .iter()
                             .all(|r| r.gpu_brain.as_ref().unwrap().checkpoint_tick.raw() == tick));
+                        if w.contains_resource::<WorkshopCard>() {
+                            // Founders also have clay forms. Carry the admitted organism and
+                            // entity IDs across processes outside the game save.
+                            let fired = self.birth.expect("kiln admission");
+                            let pair = scene(w).organism_entity_ids().into_iter().find(|p| p.0 == fired).unwrap();
+                            std::fs::write(folder.join("fired-resident.json"), serde_json::to_vec(&pair).unwrap())
+                                .unwrap();
+                        }
                         let receipt = checkpoint(w);
                         std::fs::write(folder.join("state.json"), serde_json::to_vec_pretty(&receipt).unwrap())
                             .unwrap();
@@ -300,15 +308,10 @@ impl Walk {
                 let current = checkpoint(w);
                 assert_eq!(saved, serde_json::to_string_pretty(&current).unwrap());
                 if w.contains_resource::<WorkshopCard>() {
-                    let world = scene(w);
-                    let forms = &world.island_dressing_state().unwrap().clay_forms;
-                    let mut children = world
-                        .organism_entity_ids()
-                        .into_iter()
-                        .map(|(id, _)| id)
-                        .filter(|id| forms.contains_key(&id.raw()));
-                    let child = children.next().expect("resident from the kiln");
-                    assert!(children.next().is_none(), "expected exactly one fired resident");
+                    let pair =
+                        serde_json::from_slice(&std::fs::read(folder.join("fired-resident.json")).unwrap()).unwrap();
+                    let child = fired_resident(&scene(w).organism_entity_ids(), pair)
+                        .expect("the same kiln resident and entity after reload");
                     workshop::verify_rendered_card(w, child);
                 }
                 eprintln!("fresh-process reload matched {current}");
@@ -348,6 +351,24 @@ impl Walk {
             }
         }
     }
+}
+
+fn fired_resident(residents: &[(OrganismId, WorldEntityId)], fired: (OrganismId, WorldEntityId)) -> Option<OrganismId> {
+    let mut found = residents.iter().filter(|p| p.0 == fired.0 || p.1 == fired.1);
+    (found.next() == Some(&fired) && found.next().is_none()).then_some(fired.0)
+}
+
+#[test]
+fn fired_resident_matches_the_recorded_pair_among_other_sculpted_residents() {
+    let founder = (OrganismId(1), WorldEntityId(1));
+    let child = (OrganismId(5), WorldEntityId(1530));
+    let recorded = serde_json::from_slice(&serde_json::to_vec(&child).unwrap()).unwrap();
+    assert_eq!(fired_resident(&[founder, child], recorded), Some(child.0));
+    assert_eq!(fired_resident(&[child, founder], recorded), Some(child.0));
+    assert_eq!(fired_resident(&[founder], recorded), None);
+    assert_eq!(fired_resident(&[(child.0, founder.1)], recorded), None);
+    assert_eq!(fired_resident(&[(founder.0, child.1)], recorded), None);
+    assert_eq!(fired_resident(&[child, child], recorded), None);
 }
 
 fn checkpoint(w: &World) -> serde_json::Value {
