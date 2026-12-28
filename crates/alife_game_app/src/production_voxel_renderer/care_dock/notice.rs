@@ -1,6 +1,7 @@
 //! Short care captions. A request, a placement and a response are different events.
 use super::*;
 
+mod bites;
 #[cfg(feature = "gpu-runtime")]
 mod hearing;
 
@@ -29,11 +30,12 @@ pub(super) struct AwaitingCare {
 
 impl State {
     #[cfg(feature = "gpu-runtime")]
-    pub(in super::super) fn pear_offered(&mut self, id: WorldEntityId) {
+    pub(in super::super) fn pear_offered(&mut self, id: WorldEntityId, offered_at: u64) {
         self.last_gift = Some(id);
         self.notice.show("Pear placed nearby. Watch who takes a bite.");
         self.notice.when_paused = Some("Pear placed nearby. Resume to watch.");
         self.notice.offer = Some((id, "Find pear"));
+        self.notice.bites = bites::Watch::placed(id, offered_at);
     }
 
     #[cfg(feature = "gpu-runtime")]
@@ -59,6 +61,9 @@ impl State {
         frame: &LiveBrainPresentationFrame,
     ) {
         self.record(action, evidence);
+        if let (Action::Food, Evidence::Placed(id)) = (action, evidence) {
+            self.notice.bites = bites::Watch::placed(id, frame.authoritative_world_tick.raw());
+        }
         if evidence != Evidence::Queued {
             return;
         }
@@ -119,7 +124,7 @@ pub(super) struct Feedback {
     suggested_food: bool,
     text: std::sync::Arc<str>,
     when_paused: Option<&'static str>,
-    checked_tick: Option<u64>,
+    bites: bites::Watch,
     seconds: f32,
     intro: Intro,
     #[cfg(feature = "gpu-runtime")]
@@ -129,6 +134,8 @@ pub(super) struct Feedback {
 impl Feedback {
     pub(super) fn show(&mut self, text: impl Into<std::sync::Arc<str>>) {
         self.confirming = None;
+        // A newer result owns the banner. Never backfill a bite across it.
+        self.bites = bites::Watch::default();
         #[cfg(feature = "gpu-runtime")]
         {
             self.offer = None;
@@ -182,10 +189,7 @@ impl Feedback {
 
 // Name the animal only when a sealed, completed bite identifies this very gift.
 // A food mesh disappearing, a grasp or a choice of Eat alone is not a bite.
-fn bite(frame: &LiveBrainPresentationFrame, gift: WorldEntityId) -> Option<String> {
-    if frame.object(gift).is_some_and(|o| o.kind != WorldObjectKind::Food) {
-        return None;
-    }
+fn bite(frame: &LiveBrainPresentationFrame, gift: WorldEntityId) -> Option<&WorldOrganismPresentationRow> {
     frame.tick_summaries.iter().find_map(|s| {
         if !s.patch_sealed || s.world_tick_after != frame.authoritative_world_tick {
             return None;
@@ -201,8 +205,7 @@ fn bite(frame: &LiveBrainPresentationFrame, gift: WorldEntityId) -> Option<Strin
         if !took_bite {
             return None;
         }
-        let row = frame.organisms().find(|row| status_hud::valid_row(row.world_entity_id, s.organism_id, row))?;
-        Some(format!("{} took a bite of your food.", row.object.label))
+        frame.organisms().find(|row| status_hud::valid_row(row.world_entity_id, s.organism_id, row))
     })
 }
 
@@ -316,7 +319,9 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     let mut message = "";
     let mut food_move = None;
     let inset = live.map_or(0., |l| (100 - l.display.safe_area_percent.clamp(85, 100)) as f32 * 0.005);
-    if !hidden {
+    if hidden {
+        bites::sync(world, true);
+    } else {
         let hand = world.get_resource::<god_hand::HandInteraction>();
         let active = if hand.is_some_and(|h| h.leading.is_some()) {
             Some("Release the right button to let go.")
@@ -353,26 +358,15 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
             .get_resource::<LiveBrainPresentationFrameResource>()
             .is_some_and(|f| f.current.authoritative_world_tick.raw() <= 240 && f.current.organisms().next().is_some());
         let dt = world.get_resource::<Time<Real>>().map_or(0., |t| t.delta_secs().min(0.25));
-        let check = dock.last_gift.and_then(|gift| {
-            let frame = &world.get_resource::<LiveBrainPresentationFrameResource>()?.current;
-            let tick = frame.authoritative_world_tick.raw();
-            (dock.notice.checked_tick != Some(tick)).then(|| (tick, bite(frame, gift)))
-        });
         #[cfg(feature = "gpu-runtime")]
-        let stale_offer = dock.notice.offer.is_some() && dock.active_offer(world).is_none();
+        if dock.notice.offer.is_some() && dock.active_offer(world).is_none() {
+            let mut dock = world.resource_mut::<State>();
+            dock.notice.offer = None;
+            dock.notice.seconds = 0.;
+        }
+        bites::sync(world, active.is_some() || food_move.is_some());
         let mut dock = world.resource_mut::<State>();
         let feedback = &mut dock.notice;
-        #[cfg(feature = "gpu-runtime")]
-        if stale_offer {
-            feedback.offer = None;
-            feedback.seconds = 0.;
-        }
-        if let Some((tick, result)) = check {
-            feedback.checked_tick = Some(tick);
-            if let Some(text) = result {
-                feedback.show(text);
-            }
-        }
         if let Some(tip) = active.or(food_move.as_deref()) {
             feedback.intro = Intro::Done;
             feedback.confirming = None;
@@ -510,6 +504,7 @@ mod tests {
         let mut scene = super::super::tests::authoritative_world();
         let gift = scene.entity_id("food").unwrap();
         let before = scene.tick();
+        let placed = LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap();
         let tick = scene.try_advance_tick().unwrap();
         let command = ChannelCommand::new(
             MotorChannel::Manipulation,
@@ -571,7 +566,7 @@ mod tests {
             causal_stages: Vec::new(),
         };
         let mut frame = LiveBrainPresentationFrame::from_authoritative_world(vec![summary], &scene).unwrap();
-        assert_eq!(bite(&frame, gift).as_deref(), Some("agent took a bite of your food."));
+        assert_eq!(bite(&frame, gift).unwrap().organism_id, OrganismId(1));
         assert!(bite(&frame, WorldEntityId(500)).is_none());
         frame.tick_summaries[0].patch_sealed = false;
         assert!(bite(&frame, gift).is_none());
@@ -590,8 +585,11 @@ mod tests {
         let size = Vec2::new(1280., 720.);
         let mut app = super::super::tests::layout_app(size);
         let w = app.world_mut();
+        w.resource_mut::<State>().record_targeted(Action::Food, Evidence::Placed(gift), None, &placed.current);
+        w.insert_resource(placed);
+        sync(w, size, false);
+        assert!(caption(w).starts_with("Food placed."));
         w.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
-        w.resource_mut::<State>().record(Action::Food, Evidence::Placed(gift));
         sync(w, size, false);
         assert_eq!(caption(w), "agent took a bite of your food.");
         w.resource_mut::<State>().record(Action::Praise, Evidence::Queued);
@@ -635,7 +633,7 @@ mod tests {
         w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
         w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = selected;
         w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
-        w.resource_mut::<State>().pear_offered(pear);
+        w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
         sync(w, size, false);
         assert!(caption(w).contains("Resume"));
         assert!(w.resource::<State>().hand_focus.is_none());
@@ -681,7 +679,7 @@ mod tests {
         let scene = super::super::tests::authoritative_world();
         let pear = scene.entity_id("food").unwrap();
         w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
-        w.resource_mut::<State>().pear_offered(pear);
+        w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
         sync(w, size, false);
         let button = w.query_filtered::<Entity, With<OfferButton>>().single(w).unwrap();
         w.entity_mut(button).insert(InheritedVisibility::VISIBLE);
@@ -705,15 +703,15 @@ mod tests {
         assert_eq!(click(w), Some(Control::FindGift));
         w.resource_mut::<State>().notice.seconds = 0.;
         assert_eq!(click(w), None);
-        w.resource_mut::<State>().pear_offered(pear);
+        w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
         w.resource_mut::<State>().last_gift = None;
         assert_eq!(click(w), None);
-        w.resource_mut::<State>().pear_offered(pear);
+        w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
         w.resource_mut::<State>().garden_note("Couldn’t offer the fruit.");
         assert_eq!(click(w), None);
         sync(w, size, false);
         assert!(w.get::<OfferButton>(button).is_none());
-        w.resource_mut::<State>().pear_offered(pear);
+        w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
         sync(w, size, false);
         let replacement = w.query_filtered::<Entity, With<OfferButton>>().single(w).unwrap();
         w.entity_mut(replacement).insert(InheritedVisibility::VISIBLE);

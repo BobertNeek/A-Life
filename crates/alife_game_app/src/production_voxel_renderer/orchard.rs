@@ -265,7 +265,7 @@ pub(super) fn drive_with_shortcut(
             };
             match runtime.offer_orchard_fruit(id, tile) {
                 Ok(id) => {
-                    dock.pear_offered(id);
+                    dock.pear_offered(id, runtime.world().tick().raw());
                     frame.refresh_world_objects(runtime.world());
                     ux.last_error = None;
                 }
