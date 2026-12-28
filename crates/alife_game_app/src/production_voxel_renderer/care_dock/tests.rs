@@ -398,6 +398,29 @@ fn changing_world_tool_discards_a_stale_offer_and_planting_gesture() {
 }
 
 #[test]
+fn hovering_the_apple_never_covers_the_open_basket_with_a_feed_label() {
+    let mut app = layout_app(Vec2::new(1280., 720.));
+    app.add_systems(PostUpdate, parchment::sync_tooltips);
+    let w = app.world_mut();
+    let tip = w
+        .query::<(&CareTooltip, &ChildOf)>()
+        .iter(w)
+        .find_map(|(hint, parent)| (hint.0 == Action::Food).then_some(parent.parent()))
+        .unwrap();
+    let apple = w.get::<ChildOf>(tip).unwrap().parent();
+    w.entity_mut(apple).insert(UiPointer::Hovered);
+    for open in [false, true, false] {
+        app.world_mut().resource_mut::<State>().feed_open = open;
+        sync(app.world_mut());
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(tip).unwrap(),
+            if open { Visibility::Hidden } else { Visibility::Inherited }
+        );
+    }
+}
+
+#[test]
 fn ceramic_controls_fit_small_and_large_viewports() {
     for size in [Vec2::new(360., 640.), Vec2::new(1280., 720.), Vec2::new(1920., 1080.)] {
         let mut app = layout_app(size);

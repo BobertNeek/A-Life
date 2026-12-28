@@ -619,6 +619,22 @@ mod tests {
         use status_hud::{Control, HudInput};
         let size = Vec2::new(1280., 720.);
         let mut app = super::super::tests::layout_app(size);
+        use bevy::{
+            input::{
+                mouse::{mouse_button_input_system, MouseButtonInput},
+                touch::TouchInput,
+                ButtonState,
+            },
+            picking::{DefaultPickingPlugins, PickingSystems},
+            ui::{picking_backend::UiPickingPlugin, UiGlobalTransform, UiStack},
+            window::{CursorMoved, PrimaryWindow, WindowEvent},
+        };
+        app.init_resource::<UiStack>()
+            .add_message::<WindowEvent>()
+            .add_message::<TouchInput>()
+            .add_message::<MouseButtonInput>()
+            .add_plugins((DefaultPickingPlugins, UiPickingPlugin))
+            .add_systems(PreUpdate, (mouse_button_input_system, ui_kit::update_pointer.after(PickingSystems::Last)));
         let scene = super::super::tests::authoritative_world();
         let pear = scene.entity_id("food").unwrap();
         let selected = Some(StableVoxelObjectRef {
@@ -643,8 +659,25 @@ mod tests {
             w.query_filtered::<(Entity, &ComputedNode, &AccessibilityNode), With<OfferButton>>().single(w).unwrap();
         assert_eq!(label.label(), Some("Find pear"));
         assert!(!label.is_hidden() && node.size().x >= 100. && node.size().y >= 30.);
-        w.entity_mut(button).insert((InheritedVisibility::VISIBLE, UiPointer::Pressed));
-        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        // This layout fixture has no renderer. Supply the banner's paint order and
+        // drive both picking and ButtonInput with an actual move and press.
+        let banner = w.get::<ChildOf>(button).unwrap().parent();
+        let label = w.get::<Children>(button).unwrap()[0];
+        let text = w.query_filtered::<Entity, With<Caption>>().single(w).unwrap();
+        let uinodes = vec![banner, text, button, label];
+        for &node in &uinodes {
+            w.entity_mut(node).insert(InheritedVisibility::VISIBLE);
+        }
+        w.insert_resource(UiStack { partition: std::iter::once(0..uinodes.len()).collect(), uinodes });
+        let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+        let position = w.get::<UiGlobalTransform>(button).unwrap().affine().transform_point2(Vec2::ZERO);
+        let press = MouseButtonInput { window, state: ButtonState::Pressed, button: MouseButton::Left };
+        w.write_message(WindowEvent::CursorMoved(CursorMoved { window, position, delta: Some(position) }));
+        w.write_message(WindowEvent::MouseButtonInput(press));
+        w.write_message(press);
+        app.update();
+        let w = app.world_mut();
+        assert_eq!(w.get::<UiPointer>(button), Some(&UiPointer::Pressed));
         status_hud::collect_input(w);
         collect_input(w);
         assert!(w.resource::<State>().captured);
@@ -660,10 +693,27 @@ mod tests {
         sync(w, size, false);
         assert!(w.get::<OfferButton>(button).is_none());
         assert!(!caption(w).contains("eaten"));
-        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        // PostUpdate pan_camera interrupts a trip on any unclaimed press.
+        // Even after the button disappears, its press must not hit the ground.
+        use bevy::ecs::system::RunSystemOnce;
+        assert!(w.resource::<ButtonInput<MouseButton>>().just_pressed(MouseButton::Left));
+        assert!(!w.run_system_once(world_input_allowed).unwrap());
+
+        app.update();
+        let w = app.world_mut();
         status_hud::collect_input(w);
         collect_input(w);
         assert!(w.resource::<State>().captured && w.resource::<HudInput>().action.is_none());
+
+        let release = MouseButtonInput { state: ButtonState::Released, ..press };
+        w.write_message(WindowEvent::MouseButtonInput(release));
+        w.write_message(release);
+        app.update();
+        let w = app.world_mut();
+        status_hud::collect_input(w);
+        collect_input(w);
+        assert!(w.run_system_once(world_input_allowed).unwrap());
+        assert_eq!(w.resource::<State>().hand_focus.unwrap().gift, Some(pear));
     }
 
     #[cfg(feature = "gpu-runtime")]

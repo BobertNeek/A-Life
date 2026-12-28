@@ -82,16 +82,17 @@ pub(super) fn tooltip(world: &mut World, parent: Entity, label: &str, below: boo
 
 pub(super) fn sync_tooltips(
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
-    parents: Query<&UiPointer>,
+    dock: Option<Res<super::care_dock::State>>,
+    parents: Query<(&UiPointer, Has<super::care_dock::ReliefKey>)>,
     mut tips: Query<(&ChildOf, &mut Visibility), With<Tooltip>>,
 ) {
     let show_hints = settings.is_none_or(|s| s.live_preview().gameplay.contextual_hints);
+    let picker_open = dock.is_some_and(|s| s.picker_open());
     for (parent, mut visible) in &mut tips {
-        let next = if show_hints && parents.get(parent.parent()) == Ok(&UiPointer::Hovered) {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
+        let hovered = parents
+            .get(parent.parent())
+            .is_ok_and(|(pointer, key)| *pointer == UiPointer::Hovered && !(key && picker_open));
+        let next = if show_hints && hovered { Visibility::Inherited } else { Visibility::Hidden };
         visible.set_if_neq(next);
     }
 }

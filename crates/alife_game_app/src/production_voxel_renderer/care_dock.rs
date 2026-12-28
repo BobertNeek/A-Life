@@ -23,7 +23,7 @@ pub(super) use satchel::food_detail;
 #[derive(Resource)]
 struct Reliefs(BTreeMap<&'static str, Handle<Image>>);
 #[derive(Component)]
-struct ReliefKey;
+pub(super) struct ReliefKey;
 
 fn load_reliefs(world: &mut World) -> Reliefs {
     macro_rules! fired {
@@ -193,7 +193,8 @@ impl State {
         self.garden_ground_click = false;
         self.garden_pointer = false;
         self.drawer.open = false;
-        self.captured = false;
+        // A Find button can disappear before the camera handles this frame.
+        // Keep the HUD's capture until collect_input samples the next input.
         self.speech_opened = false;
         #[cfg(feature = "gpu-runtime")]
         {
@@ -216,6 +217,10 @@ impl State {
         self.drawer.open || self.garden_armed || self.feed_open || self.release_gate
     }
 
+    // Both trays open directly above the care keys, where their hints normally sit.
+    pub(super) fn picker_open(&self) -> bool {
+        self.feed_open || self.drawer.open
+    }
     pub(super) fn camera_keys_allowed(&self) -> bool {
         !self.feed_open
     }
@@ -588,7 +593,10 @@ pub(crate) fn collect_input(world: &mut World) {
         // Hovering the closed Shaper button also captures a pointer for
         // one frame. Only an actual switch of tools clears the player's aim.
         if station_or_shaper_open(world) {
-            world.resource_mut::<State>().put_away();
+            // The station or Shaper now has its own input loop.
+            let mut dock = world.resource_mut::<State>();
+            dock.put_away();
+            dock.captured = false;
             let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
             if ux.pending_food_move.is_some() {
                 ux.pending_food_move = None;
