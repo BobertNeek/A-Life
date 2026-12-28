@@ -49,6 +49,8 @@ The report preserves all arms and blocked outcomes, phase totals, first latencie
 
 The ridge panel repeats each lesson and control with the hearth near each of two sites. A held hand places the founder on an open cold slope before the first tick. Guided and social tours visit both sites in a fixed order per seed. Opposite assignments share the same tour and differ in where the heat comes from. The baseline probes exchange markers, move the fire, or extinguish it.
 
+Use the original, byte-identical study scripts for offline review. Git keeps these files in LF format across systems. If an older Windows checkout reports driver drift, compare the script SHA-256 digests with the protocol and use a fresh copy from the matching revision. Keep the original trial directory and manifest intact.
+
 Use the same executable for the optional transfer probes. The source and destination must be separate directories. Each probe starts a fresh process on its own copy of the saved world. The original 72 assignments and blocked trials remain in the report.
 
 ~~~powershell
