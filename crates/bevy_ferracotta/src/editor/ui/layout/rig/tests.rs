@@ -805,3 +805,96 @@ fn embedded_baby_can_bind_and_share_its_rig_with_all_ages_or_undo() {
     click(w, Act::RedoEdit);
     assert!(w.resource::<StudioFormBank>().female.design.rig.is_some());
 }
+
+#[test]
+fn mouse_mesh_tools_match_the_command_edit_and_undo_the_whole_stroke() {
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let step = mouse_driver(w, win, actor);
+    let tap = |w: &mut World, at: Vec2| {
+        step(w, at, true);
+        step(w, at, false);
+    };
+    let click = |w: &mut World, a: Act| tap(w, button(w, actor, a));
+    for a in [A::Toggle, A::New(Primitive::Ball), A::Confirm, A::Mode(M::Mesh)] {
+        click(w, act(a));
+    }
+
+    let at = joint_pixel(w, actor, 0) + Vec2::new(13., -7.);
+    let original = blueprint(w, actor).clone();
+    for tool in [G::Split, G::Extrude, G::Smooth] {
+        click(w, act(A::Gesture(tool)));
+        step(w, at, false);
+        let rig = &w.resource::<StudioState>().tools.rig;
+        let face = rig.face.expect("visible clay under the pointer");
+        let change = match tool {
+            G::Split => Change::Split { face },
+            G::Extrude => Change::Extrude { face, distance: rig.extrusion },
+            G::Smooth => Change::Smooth { vertex: rig.vertex.unwrap(), radius: rig.brush(), strength: rig.strength },
+            _ => unreachable!(),
+        };
+        let mut expected = original.clone();
+        ferracotta_core::rig::apply(&mut expected, &change).unwrap();
+        assert_ne!(expected.design.source, original.design.source, "{tool:?} must alter the mesh");
+        tap(w, at);
+        assert_eq!(*blueprint(w, actor), expected, "mouse disagrees with {tool:?}");
+        click(w, Act::UndoEdit);
+        assert_eq!(*blueprint(w, actor), original, "undo after {tool:?}");
+    }
+}
+
+#[test]
+fn mouse_changes_parent_removes_a_joint_and_deletes_only_the_selected_key() {
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let step = mouse_driver(w, win, actor);
+    let click = |w: &mut World, a: Act| {
+        let p = button(w, actor, a);
+        step(w, p, true);
+        step(w, p, false);
+    };
+    for a in [A::Toggle, A::New(Primitive::Ball), A::Confirm, A::Gesture(G::Grow)] {
+        click(w, act(a));
+    }
+    let p = joint_pixel(w, actor, 0);
+    for dx in [-155., 155.] {
+        let q = p + Vec2::new(dx, -94.);
+        step(w, p, true);
+        step(w, q, true);
+        step(w, q, false);
+    }
+    let mut expected = blueprint(w, actor).clone();
+    let bones = &expected.design.rig.as_ref().unwrap().bones;
+    assert_eq!(bones.len(), 3);
+    let parent = bones[1].name.clone();
+    let child = bones[2].name.clone();
+    ferracotta_core::rig::apply(&mut expected, &Change::Parent { bone: child, parent: parent.clone() }).unwrap();
+    for a in [A::Gesture(G::Move), A::Select(2), A::Gesture(G::Reparent), A::Select(1)] {
+        click(w, act(a));
+    }
+    assert_eq!(*blueprint(w, actor), expected);
+    click(w, act(A::Select(1)));
+    click(w, act(A::Remove));
+    assert_eq!(*blueprint(w, actor), expected);
+    click(w, act(A::Confirm));
+    let mut removed = expected.clone();
+    ferracotta_core::rig::apply(&mut removed, &Change::Remove { bone: parent }).unwrap();
+    assert_eq!(*blueprint(w, actor), removed);
+    click(w, Act::UndoEdit);
+    assert_eq!(*blueprint(w, actor), expected);
+    for a in [A::Mode(M::Clips), A::Record, A::Extend, A::Record, A::StepKey(false)] {
+        click(w, act(a));
+    }
+    let original = blueprint(w, actor).clone();
+    assert_eq!(original.design.rig.as_ref().unwrap().animations[0].keys.len(), 2);
+    let rig = &w.resource::<StudioState>().tools.rig;
+    assert_eq!(rig.seconds, 0.);
+    let mut remaining = original.clone();
+    let change = Change::DeleteKey { name: rig.clip_name.clone(), time: rig.seconds };
+    ferracotta_core::rig::apply(&mut remaining, &change).unwrap();
+    assert_eq!(remaining.design.rig.as_ref().unwrap().animations[0].keys.len(), 1);
+    click(w, act(A::EraseKey));
+    assert_eq!(*blueprint(w, actor), remaining);
+    click(w, Act::UndoEdit);
+    assert_eq!(*blueprint(w, actor), original);
+}
