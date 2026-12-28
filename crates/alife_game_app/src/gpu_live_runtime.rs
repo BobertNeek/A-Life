@@ -10936,20 +10936,86 @@ mod tests {
 
     #[test]
     fn restore_resident_authority_verified_n2048_fast_path_matches_slow_path_and_rejects_mismatches() {
-        let cases = [(SensorProfile::GroundedTerrainVisionV1, false), (SensorProfile::GroundedObjectSlotsV1, true)];
-        for (sensor_profile, use_candidate) in cases {
-            let foundation = FoundationWeightAsset::builtin_n2048_v1(sensor_profile).unwrap();
-            let config = alife_world::CanonicalNewGameConfig {
-                brain_class: BrainScaleTier::Standard2048,
-                sensor_profile,
-                ..alife_world::CanonicalNewGameConfig::phase3(77_204, 1).unwrap()
-            };
-            let game = if use_candidate {
-                alife_world::create_canonical_new_game_with_n2048_candidate(&config, &foundation).unwrap()
-            } else {
-                alife_world::create_canonical_new_game_builtin_n2048(&config, &foundation).unwrap()
-            };
+        let assert_plans_eq = |lhs: &ResidentAuthorityPlan, rhs: &ResidentAuthorityPlan| {
+            assert_eq!(lhs.organism_id, rhs.organism_id);
+            assert_eq!(lhs.world_tick, rhs.world_tick);
+            assert_eq!(lhs.phenotype, rhs.phenotype);
+            assert_eq!(lhs.compiler_inputs, rhs.compiler_inputs);
+            assert_eq!(lhs.legacy_nano512_compatibility_receipt, rhs.legacy_nano512_compatibility_receipt);
+            assert_eq!(lhs.genome, rhs.genome);
+            assert_eq!(lhs.development, rhs.development);
+            assert_eq!(lhs.biochemistry, rhs.biochemistry);
+        };
+
+        // 1. Built-in migrated N2048 (`GroundedTerrainVisionV1`, no external candidate blob).
+        let builtin_sensor = SensorProfile::GroundedTerrainVisionV1;
+        let builtin_foundation = FoundationWeightAsset::builtin_n2048_v1(builtin_sensor).unwrap();
+        let builtin_config = alife_world::CanonicalNewGameConfig {
+            brain_class: BrainScaleTier::Standard2048,
+            sensor_profile: builtin_sensor,
+            ..alife_world::CanonicalNewGameConfig::phase3(77_204, 1).unwrap()
+        };
+        let builtin_game =
+            alife_world::create_canonical_new_game_builtin_n2048(&builtin_config, &builtin_foundation).unwrap();
+
+        // 2. Certified R86 Standard2048 germline candidate (`GroundedTerrainVisionV1`).
+        let germline = crate::certified_n2048_germline().unwrap();
+        let r86_sensor = germline.compiler_inputs.n2048_candidate_asset().unwrap().manifest().sensor_profile();
+        assert_eq!(r86_sensor, builtin_sensor);
+        let r86_config = alife_world::CanonicalNewGameConfig {
+            brain_class: BrainScaleTier::Standard2048,
+            sensor_profile: r86_sensor,
+            ..alife_world::CanonicalNewGameConfig::phase3(77_204, 1).unwrap()
+        };
+        let r86_game = alife_world::create_canonical_new_game_with_n2048_germline(
+            &r86_config,
+            &germline.compiler_inputs,
+            Some(&germline.donor_genome),
+            Some(&germline.inherited_wiring),
+        )
+        .unwrap();
+
+        // 3. Native-v2 external N2048 candidate (`GroundedObjectSlotsV1`) compiled against
+        //    the resident's expressed coordinates. The pre-v2 built-in asset must NOT be
+        //    accepted as an external native-v2 candidate.
+        let candidate_sensor = SensorProfile::GroundedObjectSlotsV1;
+        let candidate_config = alife_world::CanonicalNewGameConfig {
+            brain_class: BrainScaleTier::Standard2048,
+            sensor_profile: candidate_sensor,
+            ..alife_world::CanonicalNewGameConfig::phase3(77_204, 1).unwrap()
+        };
+        let pre_v2_builtin = FoundationWeightAsset::builtin_n2048_v1(candidate_sensor).unwrap();
+        let invalid_candidate_draft =
+            alife_world::create_canonical_new_game_with_n2048_candidate(&candidate_config, &pre_v2_builtin).unwrap();
+        let draft_record = invalid_candidate_draft.world.organism_registry().iter().next().unwrap();
+        let draft_genome = draft_record.phenotype().brain_genome.clone();
+        let cap = BrainCapacityClass::n2048();
+        let draft_dev = foundation_construction_development(
+            &draft_genome,
+            &cap,
+            &draft_record
+                .phenotype()
+                .development_state_at(draft_record.age_at(invalid_candidate_draft.world.tick()).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let expressed =
+            PhenotypeCompiler::compile_testing_procedural_baseline(&draft_genome, &cap, &draft_dev, candidate_sensor)
+                .unwrap();
+        let native_candidate = FoundationWeightAsset::from_phenotype_for_genetic_birth(&expressed).unwrap();
+        let candidate_game =
+            alife_world::create_canonical_new_game_with_n2048_candidate(&candidate_config, &native_candidate).unwrap();
+
+        let cases = [
+            ("builtin-n2048", builtin_sensor, false, &builtin_game),
+            ("certified-r86", r86_sensor, true, &r86_game),
+            ("native-v2-candidate", candidate_sensor, true, &candidate_game),
+        ];
+
+        let mut baselines = Vec::with_capacity(cases.len());
+        for (label, sensor_profile, expect_candidate, game) in cases {
             let record = game.world.organism_registry().iter().next().unwrap();
+            assert_eq!(record.genome().n2048_foundation_candidate.is_some(), expect_candidate, "{label}");
             let organism_id = record.organism_id();
             let entity_id = record.world_entity_id();
             let tick = game.world.tick();
@@ -10975,6 +11041,17 @@ mod tests {
                 legacy_nano512_compatibility_receipt: None,
             };
 
+            let direct_fast = try_fast_verified_n2048_resident_authority(
+                record,
+                organism_id,
+                entity_id,
+                tick,
+                BrainScaleTier::Standard2048,
+                sensor_profile,
+                valid_meta,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{label}: expected verified N2048 restore fast path hit"));
             let fast = restore_verified_resident_authority_from_record(
                 record,
                 organism_id,
@@ -10995,16 +11072,25 @@ mod tests {
                 Some(valid_meta),
             )
             .unwrap();
-            assert_eq!(fast.organism_id, slow.organism_id);
-            assert_eq!(fast.world_tick, slow.world_tick);
-            assert_eq!(fast.phenotype, slow.phenotype);
-            assert_eq!(fast.compiler_inputs, slow.compiler_inputs);
-            assert_eq!(fast.genome, slow.genome);
-            assert_eq!(fast.development, slow.development);
-            assert_eq!(fast.biochemistry, slow.biochemistry);
+            assert_plans_eq(&direct_fast, &slow);
+            assert_plans_eq(&fast, &slow);
 
             let mut wrong_tick = valid_meta;
             wrong_tick.checkpoint_tick = Tick(tick.raw() + 1);
+            assert!(
+                try_fast_verified_n2048_resident_authority(
+                    record,
+                    organism_id,
+                    entity_id,
+                    tick,
+                    BrainScaleTier::Standard2048,
+                    sensor_profile,
+                    wrong_tick,
+                )
+                .unwrap()
+                .is_none(),
+                "{label}: wrong tick must not take fast path"
+            );
             assert_eq!(
                 restore_verified_resident_authority_from_record(
                     record,
@@ -11021,6 +11107,20 @@ mod tests {
 
             let mut wrong_hash = valid_meta;
             wrong_hash.phenotype_hash = alife_core::PhenotypeHash([0; 4]);
+            assert!(
+                try_fast_verified_n2048_resident_authority(
+                    record,
+                    organism_id,
+                    entity_id,
+                    tick,
+                    BrainScaleTier::Standard2048,
+                    sensor_profile,
+                    wrong_hash,
+                )
+                .unwrap()
+                .is_none(),
+                "{label}: wrong hash must not take fast path"
+            );
             assert_eq!(
                 restore_verified_resident_authority_from_record(
                     record,
@@ -11037,6 +11137,20 @@ mod tests {
 
             let mut wrong_org = valid_meta;
             wrong_org.organism_id = OrganismId(organism_id.raw() + 99);
+            assert!(
+                try_fast_verified_n2048_resident_authority(
+                    record,
+                    organism_id,
+                    entity_id,
+                    tick,
+                    BrainScaleTier::Standard2048,
+                    sensor_profile,
+                    wrong_org,
+                )
+                .unwrap()
+                .is_none(),
+                "{label}: wrong organism id must not take fast path"
+            );
             assert_eq!(
                 restore_verified_resident_authority_from_record(
                     record,
@@ -11050,7 +11164,309 @@ mod tests {
                 .unwrap_err(),
                 ScaffoldContractError::BrainOwnershipMismatch
             );
+
+            let mut wrong_class = valid_meta;
+            wrong_class.capacity_class_id = BrainCapacityClass::N512_ID;
+            assert!(
+                try_fast_verified_n2048_resident_authority(
+                    record,
+                    organism_id,
+                    entity_id,
+                    tick,
+                    BrainScaleTier::Standard2048,
+                    sensor_profile,
+                    wrong_class,
+                )
+                .unwrap()
+                .is_none(),
+                "{label}: wrong class id must not take fast path"
+            );
+            assert_eq!(
+                restore_verified_resident_authority_from_record(
+                    record,
+                    organism_id,
+                    entity_id,
+                    tick,
+                    BrainScaleTier::Standard2048,
+                    sensor_profile,
+                    wrong_class,
+                )
+                .unwrap_err(),
+                ScaffoldContractError::PhenotypeCompile
+            );
+
+            let wrong_entity = WorldEntityId(entity_id.raw() + 99);
+            assert_eq!(
+                restore_verified_resident_authority_from_record(
+                    record,
+                    organism_id,
+                    wrong_entity,
+                    tick,
+                    BrainScaleTier::Standard2048,
+                    sensor_profile,
+                    valid_meta,
+                )
+                .unwrap_err(),
+                ScaffoldContractError::BrainOwnershipMismatch
+            );
+
+            let wrong_sensor = if sensor_profile == SensorProfile::GroundedTerrainVisionV1 {
+                SensorProfile::GroundedObjectSlotsV1
+            } else {
+                SensorProfile::GroundedTerrainVisionV1
+            };
+            assert!(
+                try_fast_verified_n2048_resident_authority(
+                    record,
+                    organism_id,
+                    entity_id,
+                    tick,
+                    BrainScaleTier::Standard2048,
+                    wrong_sensor,
+                    valid_meta,
+                )
+                .unwrap()
+                .is_none(),
+                "{label}: wrong sensor profile must not take fast path"
+            );
+            assert_eq!(
+                restore_verified_resident_authority_from_record(
+                    record,
+                    organism_id,
+                    entity_id,
+                    tick,
+                    BrainScaleTier::Standard2048,
+                    wrong_sensor,
+                    valid_meta,
+                )
+                .unwrap_err(),
+                ScaffoldContractError::PhenotypeCompile
+            );
+
+            baselines.push(baseline);
         }
+
+        // Pre-v2 built-in asset attached as an external n2048_foundation_candidate must
+        // be rejected by both slow and fast-path entrypoints.
+        let candidate_baseline = &baselines[2];
+        let candidate_meta = ResidentCheckpointMetadata {
+            organism_id: candidate_baseline.organism_id,
+            phenotype_hash: candidate_baseline.phenotype.phenotype_hash(),
+            capacity_class_id: candidate_baseline.phenotype.brain_class_id(),
+            checkpoint_tick: candidate_baseline.world_tick,
+            phenotype: &candidate_baseline.phenotype,
+            compiler_inputs: &candidate_baseline.compiler_inputs,
+            legacy_nano512_compatibility_receipt: None,
+        };
+        assert_eq!(
+            restore_resident_authority_from_record(
+                draft_record,
+                draft_record.organism_id(),
+                draft_record.world_entity_id(),
+                invalid_candidate_draft.world.tick(),
+                BrainScaleTier::Standard2048,
+                candidate_sensor,
+                None,
+            )
+            .unwrap_err(),
+            ScaffoldContractError::PhenotypeCompile
+        );
+        assert_eq!(
+            restore_verified_resident_authority_from_record(
+                draft_record,
+                draft_record.organism_id(),
+                draft_record.world_entity_id(),
+                invalid_candidate_draft.world.tick(),
+                BrainScaleTier::Standard2048,
+                candidate_sensor,
+                candidate_meta,
+            )
+            .unwrap_err(),
+            ScaffoldContractError::PhenotypeCompile
+        );
+
+        // Cross-swapping phenotype vs compiler_inputs (both N2048 GroundedTerrainVisionV1)
+        // must bypass the fast path and fail with PhenotypeCompile.
+        let builtin_record = builtin_game.world.organism_registry().iter().next().unwrap();
+        let builtin_baseline = &baselines[0];
+        let r86_baseline = &baselines[1];
+        let swapped_phenotype = ResidentCheckpointMetadata {
+            organism_id: builtin_record.organism_id(),
+            phenotype_hash: r86_baseline.phenotype.phenotype_hash(),
+            capacity_class_id: r86_baseline.phenotype.brain_class_id(),
+            checkpoint_tick: builtin_game.world.tick(),
+            phenotype: &r86_baseline.phenotype,
+            compiler_inputs: &builtin_baseline.compiler_inputs,
+            legacy_nano512_compatibility_receipt: None,
+        };
+        assert!(try_fast_verified_n2048_resident_authority(
+            builtin_record,
+            builtin_record.organism_id(),
+            builtin_record.world_entity_id(),
+            builtin_game.world.tick(),
+            BrainScaleTier::Standard2048,
+            builtin_sensor,
+            swapped_phenotype,
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            restore_verified_resident_authority_from_record(
+                builtin_record,
+                builtin_record.organism_id(),
+                builtin_record.world_entity_id(),
+                builtin_game.world.tick(),
+                BrainScaleTier::Standard2048,
+                builtin_sensor,
+                swapped_phenotype,
+            )
+            .unwrap_err(),
+            ScaffoldContractError::PhenotypeCompile
+        );
+        let swapped_inputs = ResidentCheckpointMetadata {
+            organism_id: builtin_record.organism_id(),
+            phenotype_hash: builtin_baseline.phenotype.phenotype_hash(),
+            capacity_class_id: builtin_baseline.phenotype.brain_class_id(),
+            checkpoint_tick: builtin_game.world.tick(),
+            phenotype: &builtin_baseline.phenotype,
+            compiler_inputs: &r86_baseline.compiler_inputs,
+            legacy_nano512_compatibility_receipt: None,
+        };
+        assert!(try_fast_verified_n2048_resident_authority(
+            builtin_record,
+            builtin_record.organism_id(),
+            builtin_record.world_entity_id(),
+            builtin_game.world.tick(),
+            BrainScaleTier::Standard2048,
+            builtin_sensor,
+            swapped_inputs,
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            restore_verified_resident_authority_from_record(
+                builtin_record,
+                builtin_record.organism_id(),
+                builtin_record.world_entity_id(),
+                builtin_game.world.tick(),
+                BrainScaleTier::Standard2048,
+                builtin_sensor,
+                swapped_inputs,
+            )
+            .unwrap_err(),
+            ScaffoldContractError::PhenotypeCompile
+        );
+
+        // Same-individual live-policy successor must fall through to slow-path adoption
+        // and preserve biological authority.
+        let candidate_record = candidate_game.world.organism_registry().iter().next().unwrap();
+        let mut successor_weights: Vec<_> =
+            candidate_baseline.phenotype.synapses().iter().map(|s| s.genetic_weight()).collect();
+        successor_weights[0] += if successor_weights[0] < 0.0 { -0.001 } else { 0.001 };
+        let trained = FoundationWeightAsset::from_trained_weights(
+            &candidate_baseline.phenotype,
+            successor_weights,
+            alife_core::TrainingStageManifest::new(1, 1, 1),
+        )
+        .unwrap();
+        let transition =
+            alife_core::N2048LivePolicyTransition::prepare(&candidate_baseline.compiler_inputs, 7, trained).unwrap();
+        let live_policy_meta = ResidentCheckpointMetadata {
+            organism_id: candidate_record.organism_id(),
+            phenotype_hash: transition.next_phenotype().phenotype_hash(),
+            capacity_class_id: transition.next_phenotype().brain_class_id(),
+            checkpoint_tick: candidate_game.world.tick(),
+            phenotype: transition.next_phenotype(),
+            compiler_inputs: transition.next_inputs(),
+            legacy_nano512_compatibility_receipt: None,
+        };
+        assert!(try_fast_verified_n2048_resident_authority(
+            candidate_record,
+            candidate_record.organism_id(),
+            candidate_record.world_entity_id(),
+            candidate_game.world.tick(),
+            BrainScaleTier::Standard2048,
+            candidate_sensor,
+            live_policy_meta,
+        )
+        .unwrap()
+        .is_none());
+        let live_fast_fallback = restore_verified_resident_authority_from_record(
+            candidate_record,
+            candidate_record.organism_id(),
+            candidate_record.world_entity_id(),
+            candidate_game.world.tick(),
+            BrainScaleTier::Standard2048,
+            candidate_sensor,
+            live_policy_meta,
+        )
+        .unwrap();
+        let live_slow = restore_resident_authority_from_record(
+            candidate_record,
+            candidate_record.organism_id(),
+            candidate_record.world_entity_id(),
+            candidate_game.world.tick(),
+            BrainScaleTier::Standard2048,
+            candidate_sensor,
+            Some(live_policy_meta),
+        )
+        .unwrap();
+        assert_plans_eq(&live_fast_fallback, &live_slow);
+        assert_eq!(&live_fast_fallback.phenotype, transition.next_phenotype());
+        assert_eq!(&live_fast_fallback.compiler_inputs, transition.next_inputs());
+        assert_eq!(live_fast_fallback.genome, candidate_baseline.genome);
+        assert_eq!(live_fast_fallback.development, candidate_baseline.development);
+        assert_eq!(live_fast_fallback.biochemistry, candidate_baseline.biochemistry);
+
+        // Non-N2048 (Nano512) must bypass the N2048 fast path and match the slow path.
+        let nano_foundation = FoundationWeightAsset::builtin_nano512_v1(builtin_sensor).unwrap();
+        let nano_config = alife_world::CanonicalNewGameConfig {
+            sensor_profile: builtin_sensor,
+            ..alife_world::CanonicalNewGameConfig::phase3(77_204, 1).unwrap()
+        };
+        let nano_game = alife_world::create_canonical_new_game(&nano_config, &nano_foundation).unwrap();
+        let nano_record = nano_game.world.organism_registry().iter().next().unwrap();
+        let nano_baseline = restore_resident_authority_from_record(
+            nano_record,
+            nano_record.organism_id(),
+            nano_record.world_entity_id(),
+            nano_game.world.tick(),
+            BrainScaleTier::Nano512,
+            builtin_sensor,
+            None,
+        )
+        .unwrap();
+        let nano_meta = ResidentCheckpointMetadata {
+            organism_id: nano_record.organism_id(),
+            phenotype_hash: nano_baseline.phenotype.phenotype_hash(),
+            capacity_class_id: nano_baseline.phenotype.brain_class_id(),
+            checkpoint_tick: nano_game.world.tick(),
+            phenotype: &nano_baseline.phenotype,
+            compiler_inputs: &nano_baseline.compiler_inputs,
+            legacy_nano512_compatibility_receipt: nano_baseline.legacy_nano512_compatibility_receipt.as_ref(),
+        };
+        assert!(try_fast_verified_n2048_resident_authority(
+            nano_record,
+            nano_record.organism_id(),
+            nano_record.world_entity_id(),
+            nano_game.world.tick(),
+            BrainScaleTier::Nano512,
+            builtin_sensor,
+            nano_meta,
+        )
+        .unwrap()
+        .is_none());
+        let nano_restored = restore_verified_resident_authority_from_record(
+            nano_record,
+            nano_record.organism_id(),
+            nano_record.world_entity_id(),
+            nano_game.world.tick(),
+            BrainScaleTier::Nano512,
+            builtin_sensor,
+            nano_meta,
+        )
+        .unwrap();
+        assert_plans_eq(&nano_restored, &nano_baseline);
     }
 
     fn finish_failed_checkpoint_worker_join(

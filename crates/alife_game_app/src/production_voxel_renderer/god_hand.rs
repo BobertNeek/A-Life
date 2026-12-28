@@ -833,10 +833,7 @@ enum CancelForMenuOutcome {
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn cancel_for_menu_with_port(
-    hand: &mut HandInteraction,
-    runtime: &mut impl HandRuntimePort,
-) -> CancelForMenuOutcome {
+fn cancel_for_menu_with_port(hand: &mut HandInteraction, runtime: &mut impl HandRuntimePort) -> CancelForMenuOutcome {
     clear_transient_gestures(hand);
     hand.pending_menu_cancel = false;
     runtime.stop_leading();
@@ -1402,8 +1399,9 @@ pub(super) fn input(
         advance_restored_hold(&mut hand, window.focused, window.cursor_position());
         let preserve_unentered_hold =
             !window.focused && !esc && hand.held.is_some_and(|id| hand.is_unentered_restored_hold(id));
-        let cancel =
-            (!window.focused && !preserve_unentered_hold) || esc || hand.carry.released(&mouse, window.cursor_position());
+        let cancel = (!window.focused && !preserve_unentered_hold)
+            || esc
+            || hand.carry.released(&mouse, window.cursor_position());
         if !cancel {
             adopt_reopened_chime(
                 &mut hand,
@@ -1625,9 +1623,10 @@ pub(super) fn input(
                     } else if runtime.runtime.world().island_dressing_state().is_some() {
                         let accepted = runtime.runtime.move_player_hold(desired).is_ok();
                         hand.placement_valid = Some(accepted);
-                        hand.direct_prey_aim = terrain_prey_hold(hand.held, runtime.runtime.world()).and_then(
-                            |(id, pose)| DirectPreyAim::observe(id, desired, accepted.then_some(desired), pose),
-                        );
+                        hand.direct_prey_aim =
+                            terrain_prey_hold(hand.held, runtime.runtime.world()).and_then(|(id, pose)| {
+                                DirectPreyAim::observe(id, desired, accepted.then_some(desired), pose)
+                            });
                         if accepted {
                             if let Some(prev) = current {
                                 let delta = Vec2::new(desired.x - prev.x, desired.z - prev.z);
@@ -2652,15 +2651,22 @@ mod tests {
         };
 
         const START_X: f32 = f32::from_bits(0x4295_2847);
-        const DEST_X: f32 = f32::from_bits(0x42932d66);
+        // Same baked-rock boundary as default_world_keeps_stock_chime_ineligible_and_prey_setdown:
+        // UNWALKABLE_X is rejected by island terrain, while UNWALKABLE_X + 0.45 is clear ground.
+        const UNWALKABLE_X: f32 = f32::from_bits(0x42932d66);
         const Z: f32 = f32::from_bits(0x4345_e09a);
         let terrain = alife_world::island_terrain();
+        let dest_x = UNWALKABLE_X + 0.45;
+        assert!(terrain.walkable(START_X, Z));
+        assert!(!terrain.walkable(UNWALKABLE_X, Z));
+        assert!(terrain.walkable(dest_x, Z));
         let floor = |x, z| Vec3f::new(x, terrain.surface().height(x, z).unwrap(), z);
 
         let verify_round_trip = |save: &PortableSaveFile,
                                  id: WorldEntityId,
                                  org_id: Option<OrganismId>,
                                  expected_digest: alife_world::HeadlessWorldSignatureDigest,
+                                 blocked_dest: Option<Vec3f>,
                                  dest: Vec3f,
                                  birth_digest: Option<alife_core::Blake3Digest>| {
             let mut restored = save.restore_headless_world().unwrap();
@@ -2676,7 +2682,10 @@ mod tests {
             assert_eq!(hand.carry_hint(), Some("Click clear ground to set down."));
 
             // Frame-1 opening menu cancel_for_menu preserves the saved hold with zero hidden world actions.
-            assert_eq!(cancel_for_menu_with_port(&mut hand, &mut restored), CancelForMenuOutcome::PreservedRestoredHold);
+            assert_eq!(
+                cancel_for_menu_with_port(&mut hand, &mut restored),
+                CancelForMenuOutcome::PreservedRestoredHold
+            );
             assert_eq!(restored.player_held_object(), Some(id));
             assert_eq!(restored.canonical_signature_digest().unwrap(), expected_digest);
 
@@ -2704,10 +2713,16 @@ mod tests {
             let saved_ground = saved_hold_ground(&restored, id).unwrap();
             assert_eq!(hand.carry_ground(Some(cursor)), Some(saved_ground));
 
-            // Moving cursor >= 5px unlocks live pinned tracking; clicking sets creature/newborn down cleanly.
+            // Moving cursor >= 5px unlocks live pinned tracking; invalid ground rejects without losing
+            // the hold, and clicking clear ground sets the creature/newborn down cleanly.
             let moved_cursor = cursor + Vec2::new(12.0, 0.0);
             advance_restored_hold(&mut hand, true, Some(moved_cursor));
             assert!(hand.restored_hold.is_none());
+            if let Some(blocked) = blocked_dest {
+                assert!(restored.move_player_hold(blocked).is_err());
+                assert_eq!(restored.player_held_object(), Some(id));
+                assert_eq!(restored.canonical_signature_digest().unwrap(), expected_digest);
+            }
             assert!(restored.move_player_hold(dest).is_ok());
             mouse.press(MouseButton::Left);
             assert!(hand.carry.released(&mouse, Some(moved_cursor)));
@@ -2753,6 +2768,7 @@ mod tests {
             newborn_id,
             Some(newborn_org),
             newborn_digest,
+            None,
             Vec3f::new(newborn_start.x + 0.75, newborn_start.y, 0.0),
             Some(birth_digest),
         );
@@ -2782,7 +2798,15 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        verify_round_trip(&island_save, island_id, None, island_digest, floor(DEST_X, Z), None);
+        verify_round_trip(
+            &island_save,
+            island_id,
+            None,
+            island_digest,
+            Some(floor(UNWALKABLE_X, Z)),
+            floor(dest_x, Z),
+            None,
+        );
     }
 
     #[cfg(feature = "gpu-runtime")]
@@ -2841,7 +2865,8 @@ mod tests {
 
         // Once the runtime returns, pending_menu_cancel completes against the authoritative world.
         let mut resumed_hand = ecs.remove_resource::<HandInteraction>().unwrap();
-        let (released, err) = release_interrupted_lead_with_port(&mut resumed_hand, &mut world, false, true, false, 1.0);
+        let (released, err) =
+            release_interrupted_lead_with_port(&mut resumed_hand, &mut world, false, true, false, 1.0);
         assert!(released && err.is_none());
         assert_eq!(world.player_held_object(), None);
         assert_eq!(resumed_hand.held, None);
