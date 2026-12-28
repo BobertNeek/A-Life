@@ -1567,11 +1567,19 @@ impl PlayerSettings {
         fallback_profile: ProductionFrontendProfileId,
     ) -> (Self, Option<String>) {
         let hardware_default = Self::with_hardware(adapter_name, backend_api, adapter_type, fallback_profile);
-        if !path.exists() {
-            return (hardware_default, None);
-        }
-        let Ok(raw) = fs::read_to_string(path) else {
-            return (hardware_default, Some("Settings file unreadable; restored safe defaults".to_string()));
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling symlink still exists on disk and must not silently look absent.
+                return match fs::symlink_metadata(path) {
+                    Ok(_) => (hardware_default, Some("Settings file unreadable; restored safe defaults".to_string())),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => (hardware_default, None),
+                    Err(_) => (hardware_default, Some("Settings file unreadable; restored safe defaults".to_string())),
+                };
+            }
+            Err(_) => {
+                return (hardware_default, Some("Settings file unreadable; restored safe defaults".to_string()));
+            }
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
             return (hardware_default, Some("Settings file corrupted; restored safe defaults".to_string()));
@@ -1672,23 +1680,7 @@ pub(crate) fn write_settings_atomic(path: &Path, json: &str) -> Result<(), GameA
             fs::create_dir_all(parent)?;
         }
     }
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("player_settings.json"),
-        std::process::id(),
-        NEXT_SAVE.fetch_add(1, Ordering::Relaxed)
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let mut file = fs::File::create_new(&tmp_path)?;
-    let written = file.write_all(json.as_bytes());
-    drop(file);
-    if let Err(err) = written.and_then(|()| fs::rename(&tmp_path, path)) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
+    alife_storage::write_atomic(path, json.as_bytes())?;
     Ok(())
 }
 
@@ -1855,5 +1847,55 @@ mod tests {
         assert_eq!(StickResponseCurve::Standard.shape_axis(0.05, 0.12, 0.95), 0.0);
         assert!((StickResponseCurve::Linear.shape_axis(0.95, 0.12, 0.95) - 1.0).abs() < 1e-5);
         assert!((StickResponseCurve::Dynamic.shape_axis(-0.99, 0.12, 0.95) + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn unreadable_settings_report_recovery_and_atomic_save_respects_budget() {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let profile = ProductionFrontendProfileId::Balanced1080p;
+
+        let missing = scratch.path().join("missing.json");
+        assert!(PlayerSettings::load_or_recover(&missing, None, None, None, profile).1.is_none());
+
+        // A directory or inaccessible/dangling target must never silently return None.
+        let as_dir = scratch.path().join("dir_settings.json");
+        fs::create_dir(&as_dir).unwrap();
+        let (_, dir_notice) = PlayerSettings::load_or_recover(&as_dir, None, None, None, profile);
+        assert!(dir_notice.as_deref().is_some_and(|n| n.contains("unreadable") && n.contains("restored safe defaults")));
+
+        #[cfg(unix)]
+        {
+            let dangling = scratch.path().join("dangling.json");
+            std::os::unix::fs::symlink(scratch.path().join("absent.json"), &dangling).unwrap();
+            let (_, link_notice) = PlayerSettings::load_or_recover(&dangling, None, None, None, profile);
+            assert!(link_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("unreadable") && n.contains("restored safe defaults")));
+        }
+
+        let budgeted_dir = alife_storage::TemporaryDirectory::new().unwrap();
+        let path = budgeted_dir.path().join("player_settings.json");
+        let mut settings = PlayerSettings::default();
+        settings.save_atomic(&path).unwrap();
+        let saved = fs::read(&path).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            let (_, lock_notice) = PlayerSettings::load_or_recover(&path, None, None, None, profile);
+            assert!(lock_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("unreadable") && n.contains("restored safe defaults")));
+            drop(lock);
+        }
+
+        let budget = alife_storage::OutputBudget::register(budgeted_dir.path(), saved.len() as u64 + 32).unwrap();
+        settings.audio.master_volume = 37;
+        let err = settings.save_atomic(&path).unwrap_err();
+        assert!(matches!(err, GameAppShellError::Io(ref io) if io.kind() == std::io::ErrorKind::StorageFull));
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(budget.usage().unwrap().used, saved.len() as u64);
+        assert_eq!(fs::read_dir(budgeted_dir.path()).unwrap().count(), 1);
     }
 }

@@ -138,3 +138,117 @@ fn windows_verbatim_and_case_variants_resolve_to_same_scope() {
     assert_eq!(b.usage().unwrap().used, 4);
     assert!(write(canonical.join("other"), b"x").is_err());
 }
+
+#[test]
+fn write_atomic_preserves_prior_file_on_budget_error_and_skips_stale_pid_staging() {
+    let f = TemporaryDirectory::new().unwrap();
+    let dest = f.path().join("sanctuary.json");
+    let b = OutputBudget::register(f.path(), 12).unwrap();
+    write_atomic(&dest, b"saved").unwrap();
+    assert_eq!((fs::read(&dest).unwrap(), b.usage().unwrap().used), (b"saved".to_vec(), 5));
+
+    // Oversize replacement fails during staging, cleans up its temp sibling,
+    // releases quota, and leaves the acknowledged file untouched.
+    assert_eq!(write_atomic(&dest, b"0123456789").unwrap_err().kind(), io::ErrorKind::StorageFull);
+    assert_eq!((fs::read(&dest).unwrap(), b.usage().unwrap().used), (b"saved".to_vec(), 5));
+    assert_eq!(fs::read_dir(f.path()).unwrap().count(), 1);
+
+    write_atomic(&dest, b"updated").unwrap();
+    assert_eq!((fs::read(&dest).unwrap(), b.usage().unwrap().used), (b"updated".to_vec(), 7));
+    assert_eq!(fs::read_dir(f.path()).unwrap().count(), 1);
+
+    // Pre-existing staging siblings from a reused PID must stay intact and not
+    // block the next atomic write.
+    let reused = TemporaryDirectory::new().unwrap();
+    let target = reused.path().join("profile.json");
+    let pid = std::process::id();
+    let sentinels: Vec<_> = (0..16)
+        .map(|seq| {
+            let stale = reused.path().join(format!(".profile.json.alife-atomic-{pid}-{seq}.tmp"));
+            fs::write(&stale, format!("stale-{seq}")).unwrap();
+            stale
+        })
+        .collect();
+    write_atomic(&target, b"fresh").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"fresh");
+    for (seq, stale) in sentinels.iter().enumerate() {
+        assert_eq!(fs::read(stale).unwrap(), format!("stale-{seq}").as_bytes());
+    }
+}
+
+#[test]
+fn write_new_atomic_refuses_overwrite_and_leaves_no_partial_file_on_error() {
+    let f = TemporaryDirectory::new().unwrap();
+    let target = f.path().join("backup.invalid");
+    let b = OutputBudget::register(f.path(), 8).unwrap();
+    assert_eq!(write_new_atomic(&target, b"123456789").unwrap_err().kind(), io::ErrorKind::StorageFull);
+    assert!(!target.exists());
+    assert_eq!((b.usage().unwrap().used, fs::read_dir(f.path()).unwrap().count()), (0, 0));
+
+    write_new_atomic(&target, b"orig").unwrap();
+    assert_eq!((fs::read(&target).unwrap(), b.usage().unwrap().used), (b"orig".to_vec(), 4));
+
+    assert_eq!(write_new_atomic(&target, b"diff").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(write_new_atomic(&target, b"oversize-replacement").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!((fs::read(&target).unwrap(), b.usage().unwrap().used), (b"orig".to_vec(), 4));
+    assert_eq!(fs::read_dir(f.path()).unwrap().count(), 1);
+
+    let unbudgeted = TemporaryDirectory::new().unwrap();
+    let other = unbudgeted.path().join("evidence");
+    write_new_atomic(&other, b"first").unwrap();
+    assert_eq!(write_new_atomic(&other, b"second").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&other).unwrap(), b"first");
+    assert_eq!(fs::read_dir(unbudgeted.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn write_and_copy_refuse_oversize_before_truncating_existing_mutable_file() {
+    let f = TemporaryDirectory::new().unwrap();
+    let b = OutputBudget::register(f.path(), 8).unwrap();
+    let target = f.path().join("mutable");
+    write(&target, b"keep").unwrap();
+    assert_eq!(b.usage().unwrap().used, 4);
+    assert_eq!(write(&target, b"123456789").unwrap_err().kind(), io::ErrorKind::StorageFull);
+    assert_eq!((fs::read(&target).unwrap(), b.usage().unwrap().used), (b"keep".to_vec(), 4));
+
+    let src_dir = TemporaryDirectory::new().unwrap();
+    let big_src = src_dir.path().join("big");
+    fs::write(&big_src, b"123456789").unwrap();
+    assert_eq!(copy(&big_src, &target).unwrap_err().kind(), io::ErrorKind::StorageFull);
+    assert_eq!((fs::read(&target).unwrap(), b.usage().unwrap().used), (b"keep".to_vec(), 4));
+}
+
+#[test]
+fn replace_with_poisons_budget_if_destination_is_missing_after_move() {
+    let f = TemporaryDirectory::new().unwrap();
+    let b = OutputBudget::register(f.path(), 16).unwrap();
+    let (src, dst) = (f.path().join("staged"), f.path().join("dest"));
+    write(&src, b"1234").unwrap();
+    let err = replace_with(&src, &dst, || fs::remove_file(&src)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert_eq!(write(f.path().join("after"), b"x").unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_case_changing_rename_and_replace_keep_budget_accounting_exact() {
+    let f = TemporaryDirectory::new().unwrap();
+    let b = OutputBudget::register(f.path(), 16).unwrap();
+    let lower = f.path().join("dest.json");
+    let upper = f.path().join("DEST.json");
+    let staged = f.path().join("staged.tmp");
+    write(&lower, b"1234").unwrap();
+    write(&staged, b"12345").unwrap();
+    rename(&staged, &upper).unwrap();
+    assert_eq!((fs::read(&upper).unwrap(), b.usage().unwrap().used), (b"12345".to_vec(), 5));
+    remove_file(&upper).unwrap();
+    assert_eq!(b.usage().unwrap().used, 0);
+
+    let foo = f.path().join("foo.json");
+    let foo_upper = f.path().join("FOO.json");
+    write(&foo, b"abcd").unwrap();
+    rename(&foo, &foo_upper).unwrap();
+    assert_eq!(b.usage().unwrap().used, 4);
+    remove_file(&foo_upper).unwrap();
+    assert_eq!(b.usage().unwrap().used, 0);
+}
