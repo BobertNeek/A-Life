@@ -75,11 +75,12 @@ fn compose_shot(loaded: Vec3, t: f32, center: Vec3, half: Vec2, height: f32) -> 
     ShotFrame { oven_transform, oven_hidden: vanish >= 1., disk_transform, camera_transform }
 }
 
-fn watch_wait_limit(world: &World, id: OrganismId) -> f32 {
-    let awaiting_publication = world
-        .get_resource::<LiveBrainPresentationFrameResource>()
-        .is_some_and(|frame| !frame.current.organisms().any(|row| row.organism_id == id))
-        && world
+fn watch_wait_limit(world: &World, firing: Firing) -> f32 {
+    let awaiting_publication =
+        world.get_resource::<LiveBrainPresentationFrameResource>().is_some_and(|frame| match firing {
+            Firing::Waiting(_) => true,
+            Firing::Watching(id) => !frame.current.organisms().any(|row| row.organism_id == id),
+        }) && world
             .get_resource::<ProductionGpuBrainAuthorityResource>()
             .is_none_or(|a| a.telemetry.unavailable_reason.is_none());
     if awaiting_publication {
@@ -103,8 +104,8 @@ impl View {
         let _ = world.despawn(self.ui);
     }
 
-    pub(super) fn watch(&mut self, world: &mut World, id: OrganismId) -> bool {
-        if self.shot.subject.is_none() {
+    pub(super) fn watch(&mut self, world: &mut World, firing: Firing) -> bool {
+        if let (None, Firing::Watching(id)) = (self.shot.subject, firing) {
             self.shot.subject = world
                 .query_filtered::<(Entity, &Fvr04ProductionCreatureVisualMarker), With<birth::Birth>>()
                 .iter(world)
@@ -115,7 +116,7 @@ impl View {
             // Give an unpublished newborn time for its hatch + publication
             // ticks, then release the screen if no visual rig is admitted.
             self.shot.wait += world.resource::<Time<Real>>().delta_secs().min(0.25);
-            return self.shot.wait < watch_wait_limit(world, id);
+            return self.shot.wait < watch_wait_limit(world, firing);
         };
         let Some(birth) = world.get::<birth::Birth>(subject) else { return false };
         let (t, center, half, height) = birth.framing();
@@ -202,13 +203,15 @@ mod tests {
         let config = CanonicalNewGameConfig::phase3(20261227, 4).unwrap();
         let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
         let world_sim = create_canonical_new_game(&config, &foundation).unwrap().world;
-        let present = world_sim.organism_registry().iter().next().unwrap().organism_id();
-        let upcoming = world_sim.next_organism_id();
+        let founder = world_sim.organism_registry().iter().next().unwrap();
+        let present = Firing::Watching(founder.organism_id());
+        let upcoming = Firing::Waiting(founder.genome().id);
 
         let mut ecs = World::new();
         assert_eq!(watch_wait_limit(&ecs, upcoming), 3.);
         ecs.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&world_sim).unwrap());
         assert_eq!(watch_wait_limit(&ecs, upcoming), 30.);
+        assert_eq!(watch_wait_limit(&ecs, Firing::Watching(world_sim.next_organism_id())), 30.);
         assert_eq!(watch_wait_limit(&ecs, present), 3.);
         let mut telemetry = crate::GpuBrainAuthorityTelemetry::pending("N2048");
         telemetry.unavailable_reason = Some("failed".into());

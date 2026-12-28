@@ -387,7 +387,19 @@ impl HeadlessWorld {
             return Err(ScaffoldContractError::InvalidId);
         }
         let living = self.organism_registry.iter().filter(|r| r.lifecycle().is_alive()).count();
-        if living >= usize::from(self.island_hatch_limit().unwrap()) {
+        // Releasing a fired ball frees the editor, not its hatch slot. Count
+        // other ready firings even when this ball sorts ahead of them. A held
+        // or obstructed ball cannot be admitted on the upcoming tick.
+        let pending = self
+            .island_dressing_state()
+            .unwrap()
+            .eggs
+            .iter()
+            .filter(|(raw, egg)| {
+                egg.hatch_at == Tick::ZERO && self.ready_egg_position(WorldEntityId(**raw), egg).is_some()
+            })
+            .count();
+        if living + pending >= usize::from(self.island_hatch_limit().unwrap()) {
             return Ok(false);
         }
         // Natural deadlines are always positive. Zero gives the fired ball
@@ -497,6 +509,35 @@ mod tests {
         w.hatch_island_eggs().unwrap();
         assert!(!w.dressing_mut().eggs.contains_key(&selected.raw()));
         assert!(w.dressing_mut().eggs.contains_key(&first.raw()));
+    }
+
+    #[test]
+    fn second_kiln_fire_at_hatch_limit_keeps_deadline_when_prior_fire_pending() {
+        let config = CanonicalNewGameConfig::phase3(20261228, 4).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut w = create_canonical_new_game(&config, &foundation).unwrap().world;
+        w.enable_island_v2_for_new_game().unwrap();
+        w.set_island_hatch_limit(5);
+        let studio = studio_id_of(&w);
+        let kiln = kiln_id_of(&w);
+        let form = custom_studio_blueprint("Two balls", [80, 120, 40], [60, 80, 40]);
+        // The second request has the lower ID and would steal the last slot.
+        let second = w.create_studio_ball(studio, form.clone()).unwrap();
+        let first = w.create_studio_ball(studio, form).unwrap();
+        let deadline = w.island_dressing_state().unwrap().eggs[&second.raw()].hatch_at;
+        assert!(deadline > Tick::ZERO);
+        assert!(w.load_station_ball(first, kiln));
+        assert!(w.fire_clay_ball(first).unwrap());
+        assert!(w.reserve_clay_ball(None));
+        assert!(w.load_station_ball(second, kiln));
+        assert!(!w.fire_clay_ball(second).unwrap());
+        assert_eq!(w.island_dressing_state().unwrap().eggs[&second.raw()].hatch_at, deadline);
+        assert!(w.reserve_clay_ball(None));
+        w.advance_tick();
+        assert!(w.entity(first).is_none());
+        w.set_island_hatch_limit(6);
+        w.advance_tick();
+        assert_eq!(w.island_dressing_state().unwrap().eggs[&second.raw()].hatch_at, deadline);
     }
 
     #[test]

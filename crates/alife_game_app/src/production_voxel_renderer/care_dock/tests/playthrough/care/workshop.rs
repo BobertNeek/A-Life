@@ -236,7 +236,9 @@ impl Walk {
                 if dressing.editing_ball != self.ball || self.frames < 3 {
                     return wait;
                 }
-                self.birth = Some(scene(w).next_organism_id());
+                let ball = self.ball.unwrap();
+                assert!(scene(w).ball_at_kiln(ball));
+                regressions::check_ball_position(w, ball);
                 c.at = button(w, "Fire");
                 if self.frames == 3 {
                     return wait;
@@ -261,10 +263,17 @@ impl Walk {
                 }
                 assert_eq!(self.shots, markers.len());
                 assert!(paused(w));
+                assert_eq!(tick, self.entered + 2, "expected one hatch and one publication tick");
                 let dressing = scene(w).island_dressing_state().unwrap();
                 assert!(dressing.eggs.is_empty() && dressing.editing_ball.is_none());
-                let child = self.birth.unwrap();
+                let newborn =
+                    scene(w).organism_registry().iter().find(|r| r.birth_tick().raw() > self.entered).unwrap();
+                let child = newborn.organism_id();
+                self.birth = Some(child);
                 assert_eq!(dressing.clay_forms.get(&child.raw()), self.design.as_ref());
+                let frame = &w.resource::<LiveBrainPresentationFrameResource>().current;
+                assert!(frame.object(self.ball.unwrap()).is_none());
+                assert!(frame.organism(newborn.world_entity_id()).is_some());
                 assert_eq!(runtime(w).residency_summary().resident_count, 5);
                 eprintln!("fired {:?}, admitted GPU resident {child:?} with matching Studio form", self.ball);
                 let entity = scene(w).organism_entity_ids().into_iter().find(|(o, _)| *o == child).unwrap().1;
@@ -307,3 +316,5 @@ pub(super) fn verify_rendered_card(w: &mut World, child: OrganismId) {
         skin.blueprint.digest_hex()
     );
 }
+
+mod regressions;

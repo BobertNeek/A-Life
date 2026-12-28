@@ -30,10 +30,17 @@ pub(super) struct Screen {
     form: Option<Arc<CreatureBlueprint>>,
     count: usize,
     index: usize,
-    message: &'static str,
+    pub(super) message: &'static str,
     insertion: f32,
-    firing: Option<OrganismId>,
+    firing: Option<Firing>,
 }
+
+#[derive(Clone, Copy)]
+enum Firing {
+    Waiting(alife_core::GenomeId),
+    Watching(OrganismId),
+}
+
 impl Screen {
     pub(super) fn new(piece: u64, id: Option<WorldEntityId>) -> Self {
         Self {
@@ -83,24 +90,81 @@ impl Screen {
     }
 }
 
-fn needs_birth_publication_step(
-    world: &alife_world::HeadlessWorld,
-    frame: &LiveBrainPresentationFrame,
-    id: OrganismId,
-) -> bool {
-    world
+// Multiple firings are admitted in ball-ID order. Match the genome actually
+// transferred from this ball, never a guessed next organism or a lookalike.
+fn newborn(
+    world: &HeadlessWorld,
+    ball: WorldEntityId,
+    genome: alife_core::GenomeId,
+    fired_at: Tick,
+) -> Option<OrganismId> {
+    let island = world.island_dressing_state()?;
+    if world.entity(ball).is_some() || island.eggs.contains_key(&ball.raw()) || island.satchel.contains_key(&ball.raw())
+    {
+        return None;
+    }
+    let mut matches = world
         .organism_registry()
-        .get(id)
-        .is_some_and(|record| record.lifecycle().is_alive() && frame.organism(record.world_entity_id()).is_none())
+        .iter()
+        .filter(|r| r.birth_tick().raw() == fired_at.raw().saturating_add(1) && r.genome().id == genome);
+    let child = matches.next()?;
+    (matches.next().is_none() && child.lifecycle().is_alive()).then_some(child.organism_id())
 }
 
+fn needs_birth_publication_step(world: &HeadlessWorld, frame: &LiveBrainPresentationFrame, fired_at: Tick) -> bool {
+    world.tick() > fired_at
+        && frame.authoritative_world_tick <= fired_at
+        && world.organism_registry().iter().any(|record| {
+            record.birth_tick() == world.tick()
+                && record.lifecycle().is_alive()
+                && frame.organism(record.world_entity_id()).is_none()
+        })
+}
+
+// Eggs hatch after decisions. The shell retains the last complete cohort
+// until the newborn gets a decision too, even if the turntable was skipped.
+pub(super) fn publish_birth(
+    mut commands: Commands,
+    mut kiln: ResMut<Kiln>,
+    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
+    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+) {
+    let (Some(fired_at), Some(r)) = (kiln.fired_at, runtime) else { return };
+    let world = r.runtime.world();
+    if world.tick() == fired_at {
+        return;
+    }
+    if let Some(screen) = kiln.screen.as_mut() {
+        if let Some(Firing::Waiting(genome)) = screen.firing {
+            if let Some(child) = screen.loaded.and_then(|ball| newborn(world, ball, genome, fired_at)) {
+                screen.firing = Some(Firing::Watching(child));
+            } else {
+                kiln.screen = None;
+                shaper::notice::show(&mut commands, "No newborn found for this clay ball");
+            }
+        }
+    }
+    // A second cohort can hatch during the publication step. Only another
+    // actual birth can require another decision, never a missing visual rig.
+    if frame.is_some_and(|f| needs_birth_publication_step(world, &f.current, fired_at)) {
+        if let Some(mut schedule) = schedule.filter(|s| s.is_paused()) {
+            schedule.queue_step();
+        }
+    } else {
+        kiln.fired_at = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn operate(
+    mut commands: Commands,
     mut kiln: ResMut<Kiln>,
     keys: Res<ButtonInput<KeyCode>>,
     controls: Query<(&Control, Ref<UiPointer>)>,
     runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
     schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
     library: Res<Wardrobe>,
 ) {
     let Some(screen) = kiln.screen.as_mut() else { return };
@@ -116,21 +180,9 @@ pub(super) fn operate(
         controls.iter().find_map(|(c, b)| (b.is_changed() && *b == UiPointer::Pressed).then_some(*c))
     };
     // The GPU worker temporarily owns the world between ticks.
-    if let Some(id) = screen.firing {
-        // The world already accepted the firing. Leaving the view never
-        // undoes the birth or takes a second simulation step.
+    if screen.firing.is_some() {
         if action == Some(Control::Close) || keys.just_pressed(KeyCode::Enter) {
             kiln.screen = None;
-            return;
-        }
-        // Eggs hatch during world advance after that tick's decisions, so the
-        // shell retains the pre-hatch presentation frame until the newborn
-        // completes its first tick. When paused, step once more so the
-        // published frame includes the newborn and starts its awakening.
-        if let (Some(r), Some(mut schedule), Some(frame)) = (runtime, schedule, frame) {
-            if schedule.is_paused() && needs_birth_publication_step(r.runtime.world(), &frame.current, id) {
-                schedule.queue_step();
-            }
         }
         return;
     }
@@ -138,7 +190,7 @@ pub(super) fn operate(
         screen.pending = action;
     }
     let Some(mut r) = runtime else { return };
-    let action = screen.pending.take();
+    let mut action = screen.pending.take();
     let w = r.runtime.world();
     let v = w.village_snapshot();
     let Some(state) = w.island_dressing_state() else {
@@ -148,14 +200,24 @@ pub(super) fn operate(
     if action == Some(Control::Close)
         || !v.pieces.get(&screen.piece).is_some_and(|p| p.kind == KILN && v.progress(screen.piece) >= 1.)
     {
-        if screen.loaded.is_some() {
+        if screen.loaded.is_some() && state.editing_ball == screen.loaded {
             r.runtime.reserve_clay_ball(None);
+        }
+        if action != Some(Control::Close) {
+            shaper::notice::show(&mut commands, "Kiln unavailable");
         }
         kiln.screen = None;
         return;
     }
-    if screen.loaded.is_some() && state.editing_ball != screen.loaded {
+    if let Some(id) = screen
+        .loaded
+        .filter(|&id| state.editing_ball != Some(id) || !available(w, id) || !state.eggs.contains_key(&id.raw()))
+    {
+        if state.editing_ball == Some(id) {
+            r.runtime.reserve_clay_ball(None);
+        }
         kiln.screen = None;
+        shaper::notice::show(&mut commands, "Clay ball unavailable");
         return;
     }
     if screen.loaded.is_none() {
@@ -171,7 +233,8 @@ pub(super) fn operate(
         let previous = screen.selected;
         screen.choose(&options, step);
         if action == Some(Control::Load) && previous != screen.selected {
-            return;
+            screen.message = "Selected ball unavailable";
+            action = None;
         }
     }
     screen.form = screen
@@ -181,7 +244,7 @@ pub(super) fn operate(
     match action.filter(|c| screen.enabled(*c)) {
         Some(Control::Load) => {
             let Some(id) = screen.selected else { return };
-            if r.runtime.load_station_ball(id, screen.piece) {
+            if load_ball(&mut r.runtime, frame.as_deref_mut(), id, screen.piece) {
                 screen.loaded = Some(id);
                 screen.message = "";
             } else {
@@ -190,10 +253,12 @@ pub(super) fn operate(
         }
         Some(Control::Fire) => {
             let Some(id) = screen.loaded else { return };
+            let genome = state.eggs[&id.raw()].genome.id;
+            let fired_at = w.tick();
             match r.runtime.fire_clay_ball(id) {
                 Ok(true) => {
-                    // Fired balls are admitted first, ahead of natural deadlines.
-                    screen.firing = Some(r.runtime.world().next_organism_id());
+                    screen.firing = Some(Firing::Waiting(genome));
+                    kiln.fired_at = Some(fired_at);
                     r.runtime.reserve_clay_ball(None);
                     if let Some(mut schedule) = schedule {
                         if schedule.is_paused() {
@@ -455,8 +520,8 @@ fn present(world: &mut World) {
         *world.get_mut::<Transform>(*e).unwrap() =
             Transform::from_translation(pos).with_scale(Vec3::new(0.8, 2., 0.8) * (1. - q));
     }
-    if let Some(id) = screen.firing {
-        if !view.watch(world, id) {
+    if let Some(firing) = screen.firing {
+        if !view.watch(world, firing) {
             view.dismiss(world);
             kiln.screen = None;
             world.insert_resource(kiln);
@@ -506,6 +571,44 @@ mod tests {
         assert_eq!(screen.selected, None);
     }
     #[test]
+    fn kiln_follows_the_selected_genome_when_two_balls_hatch_together() {
+        use alife_core::FoundationWeightAsset;
+        use alife_world::{create_canonical_new_game, CanonicalNewGameConfig};
+
+        let config = CanonicalNewGameConfig::phase3(20261228, 4).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut world = create_canonical_new_game(&config, &foundation).unwrap().world;
+        world.enable_island_v2_for_new_game().unwrap();
+        world.set_island_hatch_limit(6);
+        let village = world.village_snapshot();
+        let piece = |kind: &str| village.pieces.iter().find_map(|(&id, p)| (p.kind == kind).then_some(id)).unwrap();
+        let mut form = CreatureBlueprint::preset_biped();
+        form.auto_generate_variants();
+        let first = world.create_studio_ball(piece("studio"), Arc::new(form.clone())).unwrap();
+        let selected = world.create_studio_ball(piece("studio"), Arc::new(form)).unwrap();
+        let genome = world.island_dressing_state().unwrap().eggs[&selected.raw()].genome.id;
+        let fired_at = world.tick();
+        let earlier = world.next_organism_id();
+        for ball in [first, selected] {
+            assert!(world.load_station_ball(ball, piece(KILN)));
+            assert!(world.fire_clay_ball(ball).unwrap());
+            assert!(world.reserve_clay_ball(None));
+        }
+        assert_eq!(newborn(&world, selected, genome, fired_at), None);
+        let mut blocked = world.clone();
+        blocked.set_island_hatch_limit(5);
+        blocked.advance_tick();
+        assert!(blocked.organism_registry().get(earlier).is_some());
+        assert_eq!(newborn(&blocked, selected, genome, fired_at), None);
+
+        world.advance_tick();
+        let child = newborn(&world, selected, genome, fired_at).unwrap();
+        assert_ne!(child, earlier);
+        assert_eq!(world.organism_registry().get(child).unwrap().genome().id, genome);
+        assert_eq!(newborn(&world, selected, genome, world.tick()), None);
+    }
+
+    #[test]
     fn paused_kiln_firing_requests_publication_step_until_newborn_is_published() {
         use alife_core::{BrainTickStatus, FoundationWeightAsset};
         use alife_world::{create_canonical_new_game, CanonicalNewGameConfig};
@@ -527,13 +630,13 @@ mod tests {
 
         let mut frames = LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap();
         // Before the hatch tick executes, the newborn does not exist yet.
-        assert!(!needs_birth_publication_step(&world, &frames.current, child));
+        let before_tick = world.tick();
+        assert!(!needs_birth_publication_step(&world, &frames.current, before_tick));
 
         // Simulate the hatch tick: founders already produced summaries, then
         // the fired clay ball hatches during world advance. The shell retains
         // the complete pre-hatch frame because the newborn has no summary yet.
         let pre_hatch_founders: Vec<_> = world.organism_registry().iter().map(|r| r.organism_id()).collect();
-        let before_tick = world.tick();
         let hatch_tick = world.advance_tick();
         let summary = |organism_id, before, after| crate::LiveBrainTickSummary {
             schema: crate::G03_LIVE_BRAIN_LOOP_SCHEMA,
@@ -567,7 +670,7 @@ mod tests {
         frames.try_publish_successful_tick(pre_hatch_summaries, &world).unwrap();
         assert_eq!(frames.current.authoritative_world_tick, before_tick);
         assert!(
-            needs_birth_publication_step(&world, &frames.current, child),
+            needs_birth_publication_step(&world, &frames.current, before_tick),
             "paused kiln must queue the post-hatch publication tick while the newborn is absent from the frame"
         );
 
@@ -580,7 +683,7 @@ mod tests {
         frames.try_publish_successful_tick(full_summaries, &world).unwrap();
         assert_eq!(frames.current.authoritative_world_tick, publish_tick);
         assert!(frames.current.organisms().any(|row| row.organism_id == child));
-        assert!(!needs_birth_publication_step(&world, &frames.current, child));
+        assert!(!needs_birth_publication_step(&world, &frames.current, before_tick));
     }
 
     #[test]

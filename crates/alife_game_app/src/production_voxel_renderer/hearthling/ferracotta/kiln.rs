@@ -1,5 +1,6 @@
 //! The Studio edits a disposable copy. Only a loaded kiln can fire a ball.
 use super::*;
+use alife_core::Tick;
 use alife_world::{HeadlessWorld, Piece};
 use bevy_ferracotta::{StudioOutcome, StudioSession, StudioTemplate};
 mod furnace;
@@ -12,6 +13,8 @@ pub(in crate::production_voxel_renderer) struct Kiln {
     studio_piece: u64,
     draft: Option<Box<CreatureBlueprint>>,
     screen: Option<furnace::Screen>,
+    // Closing the turntable never cancels an accepted birth.
+    fired_at: Option<Tick>,
 }
 
 const KILN: &str = "egg_incubator_cradle";
@@ -120,7 +123,7 @@ pub(super) fn install(app: &mut App) {
         .add_systems(Update, (finish, seed).chain().before(ProductionVoxelPresentationSet::Input))
         .add_systems(
             Update,
-            (furnace::operate, open)
+            (furnace::publish_birth, furnace::operate, open)
                 .chain()
                 .after(ProductionVoxelPresentationSet::Input)
                 .before(ProductionVoxelPresentationSet::LiveGpuTick),
@@ -134,8 +137,26 @@ fn seed(library: Res<Wardrobe>, runtime: Option<NonSendMut<ProductionGpuBrainRun
     }
 }
 
+// Loading physically moves the ball even if the player subsequently cancels
+// the edit. Publish that move independently of time and of the Studio outcome.
+fn load_ball(
+    runtime: &mut crate::GpuLiveBrainRuntime,
+    frame: Option<&mut LiveBrainPresentationFrameResource>,
+    id: WorldEntityId,
+    piece: u64,
+) -> bool {
+    if !runtime.load_station_ball(id, piece) {
+        return false;
+    }
+    if let Some(frame) = frame {
+        frame.refresh_world_objects(runtime.world());
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open(
+    mut commands: Commands,
     mut kiln: ResMut<Kiln>,
     mut studio: ResMut<StudioSession>,
     runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
@@ -143,6 +164,7 @@ fn open(
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
     schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
     ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
+    mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
 ) {
     let (Some(mut r), Some(mut schedule), Some(mut ux)) = (runtime, schedule, ux) else { return };
     if kiln.active() || studio.is_open() {
@@ -156,22 +178,33 @@ fn open(
     }
     let Some((piece, dropped)) = kiln.request.take() else { return };
     let v = w.village_snapshot();
-    let Some(p) = v.pieces.get(&piece).filter(|p| station(p) && v.progress(piece) >= 1.) else { return };
+    let Some(p) = v.pieces.get(&piece).filter(|p| station(p) && v.progress(piece) >= 1.) else {
+        shaper::notice::show(&mut commands, "Station unavailable");
+        return;
+    };
     let Some(s) = w.island_dressing_state() else { return };
+    if dropped.is_some_and(|id| !s.eggs.contains_key(&id.raw()) || !available(w, id)) {
+        shaper::notice::show(&mut commands, "Clay ball unavailable");
+        return;
+    }
     let id = dropped.or_else(|| {
         s.eggs.keys().copied().map(WorldEntityId).find(|&id| available(w, id) && nearest_station(w, id) == Some(piece))
     });
     if p.kind == KILN {
-        let loaded = dropped.filter(|&b| r.runtime.load_station_ball(b, piece));
+        let loaded = dropped.filter(|&b| load_ball(&mut r.runtime, frame.as_deref_mut(), b, piece));
         let mut screen = furnace::Screen::new(piece, loaded);
         screen.selected = id;
+        if dropped.is_some() && loaded.is_none() {
+            screen.message = "Could not load this ball";
+        }
         kiln.screen = Some(screen);
         return;
     }
     let design = if let Some(id) = id {
         let Some(egg) = s.eggs.get(&id.raw()) else { return };
         let bp = egg.form.as_ref().unwrap_or(&library.0[0].adult).as_ref().clone();
-        if !r.runtime.load_station_ball(id, piece) {
+        if !load_ball(&mut r.runtime, frame.as_deref_mut(), id, piece) {
+            shaper::notice::show(&mut commands, "Could not load this ball at the Studio");
             return;
         }
         bp
@@ -180,6 +213,7 @@ fn open(
     };
     if let Err(e) = studio.edit(design) {
         ux.last_error = Some(e);
+        shaper::notice::show(&mut commands, "Could not open the Studio");
         if id.is_some() {
             r.runtime.reserve_clay_ball(None);
         }
@@ -217,7 +251,11 @@ fn finish(
             }
         } else {
             kiln.draft = Some(form);
-            message = Some("Design saved in the Studio");
+            message = Some(if id.is_some() {
+                "Ball unavailable. Design saved in the Studio."
+            } else {
+                "Design saved in the Studio"
+            });
         }
     } else if let StudioOutcome::AcceptedAlternate(form) = result {
         // Copying an existing design makes an independent ball. It must not
