@@ -184,7 +184,18 @@ mod tests {
                 token_id: None,
             })
             .unwrap();
+        let position = w.entity(stone).unwrap().position;
         assert!(!w.solid_segment_clear(at, position));
+        // The nursery ball starts on the plate side of the divider. It can
+        // sound the stone while the resident cannot press through the wall.
+        let ball = w.entity_id("meadow-ball").unwrap();
+        let near = w.entity(ball).unwrap().position;
+        assert!(distance(near, position) < 0.85 && w.solid_segment_clear(near, position));
+        let mut rolling = w.clone();
+        rolling.advance_island_dressing().unwrap();
+        let sounded = rolling.island_care(stone).unwrap();
+        assert!(sounded.pressed && sounded.struck_at == Some(rolling.tick()));
+        w.editor_remove_object(ball).unwrap();
         w.advance_island_dressing().unwrap();
         let blocked = w.island_care(stone).unwrap();
         assert!(!blocked.pressed && blocked.struck_at.is_none());
