@@ -24,6 +24,41 @@ mod tests {
     }
 
     #[test]
+    fn player_lift_and_release_refresh_cover_without_advancing_biology() {
+        let mut world = nursery();
+        let org = OrganismId(1);
+        let id = world.agent_for(org).unwrap().id;
+        let initial = world.entity(id).unwrap().position;
+        let before = world.island_vitals(org).unwrap();
+        let bio = *world.organism_registry().get(org).unwrap().biochemistry();
+        let tick = world.tick();
+        assert_eq!(before.shelter, Some(IslandShelter::Pavilion));
+        let check = |w: &HeadlessWorld, expected_at: Vec3f, cover: Option<IslandShelter>| {
+            assert_eq!(w.entity(id).unwrap().position, expected_at);
+            assert_eq!(w.village_shelter(expected_at), cover);
+            assert_eq!(
+                w.island_vitals(org),
+                Some(IslandVitals { last_position: expected_at, shelter: cover, ..before })
+            );
+            assert_eq!(w.organism_registry().get(org).unwrap().biochemistry(), &bio);
+            assert_eq!(w.tick(), tick);
+        };
+        let meadow = terrain_pos(&world, -48.0, 180.0);
+        let lifted = world.begin_player_hold(id).unwrap();
+        check(&world, lifted, None);
+        let carried = world.move_player_hold(meadow).unwrap();
+        check(&world, carried, None);
+        let mut restored = via_json(&world);
+        assert_eq!(restored.release_player_hold().unwrap(), Some(id));
+        check(&restored, meadow, None);
+        restored.begin_player_hold(id).unwrap();
+        restored.move_player_hold(initial).unwrap();
+        assert_eq!(restored.release_player_hold().unwrap(), Some(id));
+        check(&restored, initial, Some(IslandShelter::Pavilion));
+        check(&via_json(&restored), initial, Some(IslandShelter::Pavilion));
+    }
+
+    #[test]
     fn fourteen_foods_and_every_spoilage_stage_restore_and_regrow() {
         // Island Life is hashed as JSON by the exact-world signature.
         let pre_dressing = r#"{"foods":{},"bodies":{}}"#;
