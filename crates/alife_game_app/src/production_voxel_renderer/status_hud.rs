@@ -341,6 +341,8 @@ pub(crate) enum Control {
     Guide(guide::Page),
     #[cfg(feature = "gpu-runtime")]
     FindGift,
+    #[cfg(feature = "gpu-runtime")]
+    FindOffer(WorldEntityId),
     #[cfg(feature = "production-voxel-frontend")]
     FindStation(workshop::Station),
     CloseGuide,
@@ -866,6 +868,15 @@ pub(crate) fn collect_input(world: &mut World) {
         }
         input.held = down && (input.held || (!blocked && fresh && pointer));
         input.pointer = !blocked && (pointer || action.is_some()) || input.held;
+        #[cfg(feature = "gpu-runtime")]
+        if let Some(Control::FindOffer(id)) = action {
+            // Capture even a stale press, but never let it find a different gift.
+            let current = world.get_resource::<care_dock::State>().and_then(|dock| dock.active_offer(world));
+            action = (current == Some(id)
+                && ordinary_world_input(world)
+                && world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|ux| !ux.show_help))
+            .then_some(Control::FindGift);
+        }
         #[cfg(feature = "production-voxel-frontend")]
         if let Some(Control::FindStation(station)) = action {
             input.action = None;

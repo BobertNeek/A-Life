@@ -265,8 +265,7 @@ pub(super) fn drive_with_shortcut(
             };
             match runtime.offer_orchard_fruit(id, tile) {
                 Ok(id) => {
-                    dock.last_gift = Some(id);
-                    dock.garden_note("Harvested fruit placed nearby. Watch who takes a bite.");
+                    dock.pear_offered(id);
                     frame.refresh_world_objects(runtime.world());
                     ux.last_error = None;
                 }

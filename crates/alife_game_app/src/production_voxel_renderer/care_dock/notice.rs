@@ -1,4 +1,4 @@
-//! Short, non-interactive captions. A request, a placement and a response are different events.
+//! Short care captions. A request, a placement and a response are different events.
 use super::*;
 
 #[derive(Component)]
@@ -25,6 +25,28 @@ pub(super) struct AwaitingCare {
 }
 
 impl State {
+    #[cfg(feature = "gpu-runtime")]
+    pub(in super::super) fn pear_offered(&mut self, id: WorldEntityId) {
+        self.last_gift = Some(id);
+        self.notice.show("Pear placed nearby. Watch who takes a bite.");
+        self.notice.when_paused = Some("Pear placed nearby. Resume to watch.");
+        self.notice.offer = Some((id, "Find pear"));
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    pub(in super::super) fn active_offer(&self, world: &World) -> Option<WorldEntityId> {
+        let (id, _) = self.notice.offer?;
+        if self.notice.seconds <= 0. || self.last_gift != Some(id) || self.drawer.open || self.feed_open {
+            return None;
+        }
+        let item = world.get_resource::<LiveBrainPresentationFrameResource>()?.current.object(id)?;
+        (id.is_valid()
+            && item.id == id
+            && matches!(item.kind, WorldObjectKind::Food | WorldObjectKind::Ball | WorldObjectKind::ActivityToy)
+            && !item.consumed)
+            .then_some(id)
+    }
+
     #[cfg(any(feature = "gpu-runtime", test))]
     pub(in super::super) fn record_targeted(
         &mut self,
@@ -89,6 +111,8 @@ impl State {
 #[derive(Default)]
 pub(super) struct Feedback {
     confirming: Option<Action>,
+    #[cfg(feature = "gpu-runtime")]
+    offer: Option<(WorldEntityId, &'static str)>,
     suggested_food: bool,
     text: std::sync::Arc<str>,
     when_paused: Option<&'static str>,
@@ -102,6 +126,10 @@ pub(super) struct Feedback {
 impl Feedback {
     pub(super) fn show(&mut self, text: impl Into<std::sync::Arc<str>>) {
         self.confirming = None;
+        #[cfg(feature = "gpu-runtime")]
+        {
+            self.offer = None;
+        }
         self.text = text.into();
         self.when_paused = None;
         self.seconds = 4.5;
@@ -135,6 +163,10 @@ impl Feedback {
             (_, Evidence::Queued) => "Touch offered.",
         };
         self.show(msg);
+        #[cfg(feature = "gpu-runtime")]
+        if let Evidence::Placed(id) = result {
+            self.offer = Some((id, if action == Action::Food { "Find food" } else { "Find ball" }));
+        }
         self.confirming = (result == Evidence::Queued).then_some(action);
         self.when_paused = match (action, result) {
             (Action::Food, Evidence::Placed(_)) => Some("Food placed. Resume time to watch the creatures."),
@@ -202,6 +234,42 @@ pub(super) fn spawn(world: &mut World) {
         bevy::picking::Pickable::IGNORE,
         ChildOf(banner),
     ));
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[derive(Component)]
+struct OfferButton(&'static str);
+
+// Give a new offer a fresh AccessKit target so a delayed click can't follow the next gift.
+#[cfg(feature = "gpu-runtime")]
+fn sync_offer_button(world: &mut World, offer: Option<(WorldEntityId, &'static str)>) {
+    use status_hud::Control;
+    if let Ok((entity, control, label)) = world.query::<(Entity, &Control, &OfferButton)>().single(world) {
+        if Some((*control, label.0)) == offer.map(|(id, name)| (Control::FindOffer(id), name)) {
+            return;
+        }
+        world.despawn(entity);
+    }
+    let Some((id, label)) = offer else { return };
+    let Ok(banner) = world.query_filtered::<Entity, With<Banner>>().single(world) else { return };
+    let button = world
+        .spawn((
+            OfferButton(label),
+            Control::FindOffer(id),
+            UiPointer::None,
+            FocusPolicy::Block,
+            skin::label(Role::Button, label),
+            Node {
+                align_self: AlignSelf::Center,
+                margin: UiRect { left: px(6.), ..default() },
+                ..skin::button(112., 38.)
+            },
+            BackgroundColor(skin::WELL),
+            BorderColor::all(skin::SEAM),
+            ChildOf(banner),
+        ))
+        .id();
+    world.spawn((skin::text(label, 15.), ChildOf(button)));
 }
 
 pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
@@ -278,8 +346,15 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
             let tick = frame.authoritative_world_tick.raw();
             (dock.notice.checked_tick != Some(tick)).then(|| (tick, bite(frame, gift)))
         });
+        #[cfg(feature = "gpu-runtime")]
+        let stale_offer = dock.notice.offer.is_some() && dock.active_offer(world).is_none();
         let mut dock = world.resource_mut::<State>();
         let feedback = &mut dock.notice;
+        #[cfg(feature = "gpu-runtime")]
+        if stale_offer {
+            feedback.offer = None;
+            feedback.seconds = 0.;
+        }
         if let Some((tick, result)) = check {
             feedback.checked_tick = Some(tick);
             if let Some(text) = result {
@@ -317,6 +392,12 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
                 message = feedback.when_paused.filter(|_| paused).unwrap_or(&shown);
             }
         }
+    }
+    #[cfg(feature = "gpu-runtime")]
+    {
+        let feedback = &world.resource::<State>().notice;
+        let offer = feedback.offer.filter(|_| !message.is_empty() && feedback.seconds > 0.);
+        sync_offer_button(world, offer);
     }
     let display = if message.is_empty() { Display::None } else { Display::Flex };
     for mut node in world.query_filtered::<&mut Node, With<Banner>>().iter_mut(world) {
@@ -527,6 +608,118 @@ mod tests {
         assert!(w.query::<&Text>().iter(w).any(|t| t.0.contains("Load ball")));
     }
 
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn paused_offer_waits_for_one_captured_click_and_finds_the_same_pear() {
+        use status_hud::{Control, HudInput};
+        let size = Vec2::new(1280., 720.);
+        let mut app = super::super::tests::layout_app(size);
+        let scene = super::super::tests::authoritative_world();
+        let pear = scene.entity_id("food").unwrap();
+        let selected = Some(StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: scene.entity_id("agent"),
+            chunk: VoxelChunkCoord { x: 0, z: 0 },
+            tile: Some(VoxelTileCoord::new(0, 0)),
+        });
+        let w = app.world_mut();
+        w.init_resource::<HudInput>();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+        w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = selected;
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        w.resource_mut::<State>().pear_offered(pear);
+        sync(w, size, false);
+        assert!(caption(w).contains("Resume"));
+        assert!(w.resource::<State>().hand_focus.is_none());
+        app.update();
+        let w = app.world_mut();
+        let (button, node, label) =
+            w.query_filtered::<(Entity, &ComputedNode, &AccessibilityNode), With<OfferButton>>().single(w).unwrap();
+        assert_eq!(label.label(), Some("Find pear"));
+        assert!(!label.is_hidden() && node.size().x >= 100. && node.size().y >= 30.);
+        w.entity_mut(button).insert((InheritedVisibility::VISIBLE, UiPointer::Pressed));
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        status_hud::collect_input(w);
+        collect_input(w);
+        assert!(w.resource::<State>().captured);
+        assert_eq!(w.resource::<HudInput>().action, Some(Control::FindGift));
+
+        let mut follow =
+            Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: scene.entity_id("agent") };
+        w.resource_mut::<State>().put_away();
+        field_signs::glass::look(&scene, selected, &mut w.resource_mut::<State>(), &mut follow);
+        let focus = w.resource::<State>().hand_focus.unwrap();
+        assert_eq!((focus.gift, focus.guard), (Some(pear), selected));
+        assert!(w.resource::<Fvr05ProductionUxStateResource>().settings.paused);
+        sync(w, size, false);
+        assert!(w.get::<OfferButton>(button).is_none());
+        assert!(!caption(w).contains("eaten"));
+        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        status_hud::collect_input(w);
+        collect_input(w);
+        assert!(w.resource::<State>().captured && w.resource::<HudInput>().action.is_none());
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn offer_click_requires_current_feedback_live_food_and_free_hud() {
+        use status_hud::{Control, HudInput};
+        let size = Vec2::new(1280., 720.);
+        let mut app = super::super::tests::layout_app(size);
+        let w = app.world_mut();
+        w.init_resource::<HudInput>();
+        w.init_resource::<Messages<ActionRequest>>();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        let scene = super::super::tests::authoritative_world();
+        let pear = scene.entity_id("food").unwrap();
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+        w.resource_mut::<State>().pear_offered(pear);
+        sync(w, size, false);
+        let button = w.query_filtered::<Entity, With<OfferButton>>().single(w).unwrap();
+        w.entity_mut(button).insert(InheritedVisibility::VISIBLE);
+        let click = |w: &mut World| {
+            w.write_message(ActionRequest(accesskit::ActionRequest {
+                action: AccessibleAction::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: accesskit::NodeId(button.to_bits()),
+                data: None,
+            }));
+            status_hud::collect_input(w);
+            w.resource::<HudInput>().action
+        };
+        w.init_resource::<ProductionConversationLineageUiState>();
+        w.resource_mut::<ProductionConversationLineageUiState>().open_player_speech_input();
+        assert_eq!(click(w), None);
+        w.remove_resource::<ProductionConversationLineageUiState>();
+        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
+        assert_eq!(click(w), None);
+        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
+        assert_eq!(click(w), Some(Control::FindGift));
+        w.resource_mut::<State>().notice.seconds = 0.;
+        assert_eq!(click(w), None);
+        w.resource_mut::<State>().pear_offered(pear);
+        w.resource_mut::<State>().last_gift = None;
+        assert_eq!(click(w), None);
+        w.resource_mut::<State>().pear_offered(pear);
+        w.resource_mut::<State>().garden_note("Couldn’t offer the fruit.");
+        assert_eq!(click(w), None);
+        sync(w, size, false);
+        assert!(w.get::<OfferButton>(button).is_none());
+        w.resource_mut::<State>().pear_offered(pear);
+        sync(w, size, false);
+        let replacement = w.query_filtered::<Entity, With<OfferButton>>().single(w).unwrap();
+        w.entity_mut(replacement).insert(InheritedVisibility::VISIBLE);
+        assert_eq!(click(w), None, "a delayed click must not activate a replacement button");
+        let mut gone = scene.entity(pear).unwrap().clone();
+        gone.consumed = true;
+        w.resource_mut::<LiveBrainPresentationFrameResource>().current =
+            LiveBrainPresentationFrame::try_new(vec![], scene.tick(), vec![gone]).unwrap();
+        sync(w, size, false);
+        assert_eq!(caption(w), "");
+        assert_eq!(w.query_filtered::<Entity, With<OfferButton>>().iter(w).count(), 0);
+    }
+
     #[test]
     fn captions_are_optional_and_distinguish_placement_from_an_animal_response() {
         let size = Vec2::new(1280., 720.);
@@ -536,9 +729,12 @@ mod tests {
         w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
         sync(w, size, false);
         assert!(caption(w).contains("Click"));
-        w.resource_mut::<State>().record(Action::Food, Evidence::Placed(WorldEntityId(9)));
+        let food = scene.entity_id("food").unwrap();
+        w.resource_mut::<State>().record(Action::Food, Evidence::Placed(food));
         sync(w, size, false);
         assert!(caption(w).starts_with("Food placed."));
+        #[cfg(feature = "gpu-runtime")]
+        assert_eq!(w.query::<&OfferButton>().single(w).unwrap().0, "Find food");
         w.resource_mut::<State>().record(Action::Food, Evidence::Rejected);
         sync(w, size, false);
         assert!(caption(w).contains("clear patch"));

@@ -299,9 +299,11 @@ impl Walk {
                 assert_eq!(food.kind, WorldObjectKind::Food);
                 self.food_spawn = food.tracking_provenance.spawn_sequence;
                 eprintln!("placed food {gift:?} spawn={} at {:?}", self.food_spawn, food.position);
-                if self.frames == 0 {
+                if self.frames < 3 {
                     return wait;
                 }
+                assert!(button(w, "Find food").is_finite());
+                shot(w, "03b-placed");
                 c.tap(KeyCode::Enter);
                 Type
             }

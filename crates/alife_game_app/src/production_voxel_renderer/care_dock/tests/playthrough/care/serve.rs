@@ -11,7 +11,6 @@ pub(super) enum Step {
     SetDown(VoxelTileCoord),
     Offer,
     Check(VoxelTileCoord),
-    Guide,
     Fieldglass,
 }
 
@@ -130,24 +129,12 @@ impl Walk {
                 }
                 eprintln!("offered recovered harvest {pear:?} to {:?} at {target:?}", self.who.unwrap().1);
                 shot(w, "24-offer");
-                Guide
-            }
-            Guide => {
-                c.button = None;
-                match self.frames {
-                    1 => c.click(button(w, "?")),
-                    4 => c.click(button(w, "Care")),
-                    7 => {
-                        c.click(button(w, "Find last gift"));
-                        return Stage::Serve(Fieldglass);
-                    }
-                    _ => {}
-                }
-                return wait;
+                c.click(button(w, "Find pear"));
+                Fieldglass
             }
             Fieldglass => {
                 c.button = None;
-                // PostUpdate turns the guide request into a camera move.
+                // PostUpdate turns the offer button press into a camera move.
                 if self.frames == 0 {
                     return wait;
                 }
