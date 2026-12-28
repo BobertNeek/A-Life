@@ -93,6 +93,24 @@ pub fn solve_two_bone_ik(root: [f32; 3], target: [f32; 3], len1: f32, len2: f32,
     [root, mid, end]
 }
 
+// Procedural cage anchors can end up fully inside a widened torso. Fit the
+// shoulder into the surface and wrap the palm around the flank. Project
+// horizontally so the arm still follows its usual reach, gait and sleep pose.
+fn fit_mitten(body: &SpineSdf, joints: &mut [[f32; 3]], lengths: &[f32], pole: [f32; 3], radius: f32, side: f32) {
+    let mut shoulder = joints[0];
+    let mut wrist = joints[2];
+    let outward = [side, 0., 0.];
+    let socket = normalize_or([side, 0., -0.6], outward);
+    let palm = normalize_or([side * wrist[0].abs(), 0., (wrist[2] - shoulder[2]) * 0.7], outward);
+    // Two steps approximate the curved surface. Leave a third of the
+    // shoulder radius embedded to avoid exposing the seam.
+    for _ in 0..2 {
+        shoulder = add(shoulder, scale(socket, (-radius / 3. - body.eval(shoulder)).clamp(0., radius)));
+        wrist = add(wrist, scale(palm, (radius / 3. - body.eval(wrist)).clamp(0., lengths[0] + lengths[1])));
+    }
+    joints.copy_from_slice(&solve_two_bone_ik(shoulder, wrist, lengths[0], lengths[1], pole));
+}
+
 /// General N-segment FABRIK inverse kinematics solver with optional pole guidance.
 pub fn solve_fabrik(
     root: [f32; 3],
@@ -559,6 +577,7 @@ pub fn solve_with_skin(
 
     // Rest the pelvis or belly on the ground, independent of attachment order.
     let bed = lowest_point_y;
+    let mut posed_torso = None;
     for att in &blueprint.attachments {
         let Some(chain) = &att.limb_chain else {
             if let Some(source) = att.design.source.as_ref().filter(|s| !s.contacts.is_empty()) {
@@ -799,6 +818,28 @@ pub fn solve_with_skin(
                 };
                 if !folded.is_empty() {
                     sleep::blend(&mut joints, &folded, sleep);
+                }
+            }
+            if att.role == PartRole::ManipulatorLimb
+                && att.part_id == "arm-mitten"
+                && att.symmetry == SymmetryMode::BilateralX
+                && matches!(att.anchor, AttachmentAnchor::Cage { .. })
+                && blueprint.design.rig.is_none()
+                && att.design.is_empty()
+                && att.rotation_xyz == [0.; 3]
+                && seg_lengths.len() == 2
+            {
+                let radius = chain.segments[0].start_radius * mean_scale;
+                if sample.distance < -radius {
+                    let body = posed_torso.get_or_insert_with(|| {
+                        let mut posed = nodes.to_vec();
+                        for (node, position) in posed.iter_mut().zip(&spine_positions) {
+                            node.position = *position;
+                        }
+                        SpineSdf::new(posed, sdf.smooth_k())
+                    });
+                    let side = if pt.position[0] < 0. { -1. } else { 1. };
+                    fit_mitten(body, &mut joints, &seg_lengths, pole, radius, side);
                 }
             }
             // A bent ankle, elbow or tail can be lower than the final

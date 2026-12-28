@@ -387,6 +387,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pregnant_kilnkin_hands_clear_the_body_without_stretching_or_changing_the_sculpt() {
+        use bevy_ferracotta::ferracotta_core::{math::distance, solve_creature_pose, PartRole};
+        let family = Family::new(kilnkin().clone()).unwrap();
+        let bp = family.form(Form::Pregnant);
+        let original = bp.digest_hex();
+        let body = SpineSdf::from_blueprint_spine_only(&bp);
+        use AnimationActivity::*;
+        for activity in [Idle, Moving, Inspecting, Interacting, Resting, Sleeping, Signaling, Afraid, Curious, Hurt] {
+            for step in 0..32 {
+                let speed = if activity == Moving { 1. } else { 0. };
+                let pose = solve_creature_pose(&bp, activity, step as f32 / 16., speed, 0.);
+                let mut nodes = body.nodes().to_vec();
+                for (node, position) in nodes.iter_mut().zip(&pose.spine_positions) {
+                    node.position = *position;
+                }
+                let surface = SpineSdf::new(nodes, body.smooth_k());
+                let mut arms = 0;
+                for limb in pose.limbs.iter().filter(|l| l.role == PartRole::ManipulatorLimb) {
+                    arms += 1;
+                    let part = bp.attachments.iter().find(|x| x.id == limb.attachment_id).unwrap();
+                    let chain = part.limb_chain.as_ref().unwrap();
+                    let scale = part.scale.iter().sum::<f32>() / 3.;
+                    assert_eq!(limb.joints.len(), 3);
+                    assert!(surface.eval(limb.joints[0]) < 0., "loose shoulder at {activity:?} {step}");
+                    assert!(surface.eval(limb.joints[2]) > 0., "hidden hand at {activity:?} {step}");
+                    for (pair, segment) in limb.joints.windows(2).zip(&chain.segments) {
+                        assert!((distance(pair[0], pair[1]) - segment.length * scale).abs() < 1e-5);
+                    }
+                }
+                assert_eq!(arms, 2);
+            }
+        }
+        assert_eq!(bp.digest_hex(), original);
+    }
+
+    #[test]
     fn captured_legs_and_live_legs_each_complete_one_stride() {
         use bevy_ferracotta::ferracotta_core::rig::{self, Change};
         let mut bp = CreatureBlueprint::preset_kilnivore();
