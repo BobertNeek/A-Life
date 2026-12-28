@@ -1184,7 +1184,10 @@ pub(super) fn input(
     mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
     #[cfg(feature = "gpu-runtime")] mut runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
     mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
-    #[cfg(feature = "gpu-runtime")] mut ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
+    #[cfg(feature = "gpu-runtime")] care_ui: (
+        Option<ResMut<Fvr05ProductionUxStateResource>>,
+        Option<ResMut<care_dock::State>>,
+    ),
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     #[cfg(feature = "gpu-runtime")] picking: picking::HandPicking,
@@ -1194,6 +1197,8 @@ pub(super) fn input(
     >,
     mut cameras: Query<&mut Transform, With<Fvr03ProductionVoxelCamera>>,
 ) {
+    #[cfg(feature = "gpu-runtime")]
+    let (mut ux, mut dock) = care_ui;
     let Ok(window) = windows.single() else { return };
     let now = time.elapsed_secs_f64();
     #[cfg(feature = "gpu-runtime")]
@@ -1352,14 +1357,17 @@ pub(super) fn input(
                 hand.rub = Some(rub);
                 if done {
                     if let (Some(ux), Some(frame)) = (ux.as_deref_mut(), frame.as_deref_mut()) {
-                        if care_dock::dispatch(
+                        let outcome = care_dock::dispatch(
                             care_dock::Action::Pet,
                             Some(rub.target),
                             ux,
                             Some(&mut runtime.runtime),
                             frame,
-                        ) == care_dock::Evidence::Queued
-                        {
+                        );
+                        if let Some(dock) = dock.as_deref_mut() {
+                            dock.record(care_dock::Action::Pet, outcome);
+                        }
+                        if outcome == care_dock::Evidence::Queued {
                             if let Some(p) = runtime.runtime.world().entity(rub.id).map(|o| o.position) {
                                 hand.stroke = Some((rub.id, now));
                                 hand.purr_cue = Some(Vec3::new(p.x, p.y, p.z));

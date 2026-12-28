@@ -3,6 +3,9 @@
 use super::super::*;
 use bevy::prelude::*;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Component)]
 struct OpticalMark;
 #[derive(Resource)]
@@ -21,52 +24,80 @@ struct Sighting {
     condition: Condition,
 }
 
-fn sighting(world: &alife_world::HeadlessWorld, last: Option<WorldEntityId>) -> Option<Sighting> {
+impl Sighting {
+    fn note(&self, world: &alife_world::HeadlessWorld) -> String {
+        match self.condition {
+            Condition::Food => match world.island_food(self.gift) {
+                Some(f) if f.stage == alife_world::FoodStage::Spoiled => "The food has spoiled.".into(),
+                Some(f) => format!("Food · {}", care_dock::food_detail(f.visible_variety(), f.stage, f.bites_left)),
+                None => "Your food is here.".into(),
+            },
+            Condition::Toy => "Your toy is here.".into(),
+            Condition::Carried => "A creature is carrying your gift.".into(),
+            // Spoilage also sets consumed, but leaves the last bite intact.
+            Condition::Consumed if world.island_food(self.gift).is_some_and(|f| f.bites_left == 0) => {
+                "Food eaten. This was its last spot.".into()
+            }
+            Condition::Consumed => "Food gone. This was its last spot.".into(),
+        }
+    }
+}
+
+fn sighting(world: &alife_world::HeadlessWorld, last: Option<WorldEntityId>) -> Result<Sighting, &'static str> {
+    const MISSING: &str = "Can’t find your last gift.";
     // Re-open the actual last harvested ID from a saved bed. If an explicitly
     // watched object disappeared, do not retarget the player to someone else's gift.
-    let id = last.or_else(|| {
-        world
-            .ecology()
-            .orchard_beds
-            .iter()
-            .filter(|b| b.last_fruit.is_some())
-            .max_by_key(|b| (b.cycle_started.raw(), b.tile))?
-            .last_fruit
-    })?;
-    let object = world.entity(id)?;
+    let id = last
+        .or_else(|| {
+            world
+                .ecology()
+                .orchard_beds
+                .iter()
+                .filter(|b| b.last_fruit.is_some())
+                .max_by_key(|b| (b.cycle_started.raw(), b.tile))?
+                .last_fruit
+        })
+        .ok_or("No gift yet. Place food or offer a toy.")?;
+    let Some(object) = world.entity(id) else {
+        return Err(if world.island_dressing_state().is_some_and(|s| s.satchel.contains_key(&id.raw())) {
+            "Your gift is in the satchel."
+        } else {
+            MISSING
+        });
+    };
     let loose = match object.kind {
         WorldObjectKind::Food => Condition::Food,
         WorldObjectKind::Ball | WorldObjectKind::ActivityToy => Condition::Toy,
-        _ => return None,
+        _ => return Err(MISSING),
     };
     let (pos, condition) = if object.consumed {
         if loose != Condition::Food {
-            return None;
+            return Err(MISSING);
         }
         (object.position, Condition::Consumed)
     } else if let Some(by) = object.carried_by {
-        let record = world.organism_registry().get(by)?;
-        let carrier = world.entity(record.world_entity_id())?;
+        let record = world.organism_registry().get(by).ok_or(MISSING)?;
+        let carrier = world.entity(record.world_entity_id()).ok_or(MISSING)?;
         if carrier.organism_id != Some(by) || carrier.consumed || !record.lifecycle().is_alive() {
-            return None;
+            return Err(MISSING);
         }
         (carrier.position, Condition::Carried)
     } else {
         // The god Hand can be transporting this object independently of a resident.
         if world.player_held_object() == Some(id) {
-            return None;
+            return Err("You’re already holding your gift.");
         }
         (object.position, loose)
     };
     let point = Vec2::new(pos.x, if world.terrain().is_some() { pos.z } else { pos.y });
-    point.is_finite().then_some(Sighting { gift: id, point, condition })
+    point.is_finite().then_some(Sighting { gift: id, point, condition }).ok_or(MISSING)
 }
 
 pub(in crate::production_voxel_renderer) fn current_point(
     world: &alife_world::HeadlessWorld,
     gift: WorldEntityId,
 ) -> Option<Vec2> {
-    sighting(world, Some(gift)).map(|s| s.point)
+    sighting(world, Some(gift)).ok().map(|s| s.point)
 }
 pub(in crate::production_voxel_renderer) fn look(
     world: &alife_world::HeadlessWorld,
@@ -74,10 +105,14 @@ pub(in crate::production_voxel_renderer) fn look(
     dock: &mut care_dock::State,
     follow: &mut Fvr04ProductionCreatureFollowResource,
 ) {
-    if let Some(s) = sighting(world, dock.last_gift) {
-        dock.garden_armed = false;
-        dock.hand_focus = Some(care_dock::HandFocus { guard: selected, gift: Some(s.gift), point: s.point });
-        follow.enabled = false;
+    match sighting(world, dock.last_gift) {
+        Ok(s) => {
+            dock.garden_note(s.note(world));
+            dock.garden_armed = false;
+            dock.hand_focus = Some(care_dock::HandFocus { guard: selected, gift: Some(s.gift), point: s.point });
+            follow.enabled = false;
+        }
+        Err(note) => dock.garden_note(note),
     }
 }
 
@@ -107,7 +142,9 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World, debug: bool)
         || world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.blocks_world_shortcuts());
     let seen = (!blocked)
         .then(|| {
-            world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|r| sighting(r.runtime.world(), last))
+            world
+                .get_non_send::<ProductionGpuBrainRuntimeResource>()
+                .and_then(|r| sighting(r.runtime.world(), last).ok())
         })
         .flatten();
     sync_mark(world, seen.as_ref());

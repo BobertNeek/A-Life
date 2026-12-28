@@ -15,6 +15,8 @@ use bevy::ui::{BorderColor, FocusPolicy, UiRect};
 
 mod notice;
 mod satchel;
+#[cfg(feature = "gpu-runtime")]
+pub(super) use satchel::food_detail;
 
 /// Full-colour reliefs are independent of the small, tintable feedback marks
 /// projected above a creature. Upload the baked meshes once per scene.
@@ -93,6 +95,8 @@ pub(super) enum Evidence {
     Queued,
     Placed(WorldEntityId),
     Rolled(WorldEntityId),
+    Asleep,
+    Unnoticed,
     Rejected,
     Unavailable,
 }
@@ -102,6 +106,8 @@ impl Evidence {
             Self::Queued => Some("Queued"),
             Self::Placed(_) => Some("Placed"),
             Self::Rolled(_) => Some("Rolled"),
+            Self::Asleep => Some("Asleep"),
+            Self::Unnoticed => Some("Not sensed"),
             Self::Rejected => Some("Rejected"),
             Self::Unavailable => Some("Unavailable"),
             Self::None => None,
@@ -209,6 +215,10 @@ impl State {
     pub(super) fn take_garden(&mut self) -> bool {
         std::mem::take(&mut self.garden_pending)
     }
+    pub(super) fn found_creature(&mut self) {
+        self.notice.found();
+    }
+
     pub(super) fn take_pending(&mut self) -> Option<Action> {
         self.pending.take()
     }
@@ -229,8 +239,8 @@ impl State {
         self.notice.care(action, evidence);
     }
     #[cfg(feature = "gpu-runtime")]
-    pub(super) fn garden_note(&mut self, text: &'static str) {
-        self.notice.show(text);
+    pub(super) fn garden_note(&mut self, text: impl Into<String>) {
+        self.notice.show(text.into());
     }
 
     #[cfg(feature = "gpu-runtime")]
@@ -989,7 +999,10 @@ fn dispatch_core_with_feed_and_source(
     let source = source_override.unwrap_or(fallback_source);
     match port.care(organism, source, kind)? {
         alife_world::PlayerInteractionQueueOutcomeV1::Queued => Ok(Evidence::Queued),
-        alife_world::PlayerInteractionQueueOutcomeV1::NoReceivedDose => Ok(Evidence::None),
+        alife_world::PlayerInteractionQueueOutcomeV1::NoReceivedDose => {
+            let asleep = port.world().organism_registry().get(organism).is_some_and(|r| r.biochemistry().body.sleeping);
+            Ok(if asleep { Evidence::Asleep } else { Evidence::Unnoticed })
+        }
     }
 }
 
@@ -1051,7 +1064,8 @@ pub(super) fn dispatch_with_feed_and_source(
                     (Action::Food, _) => "Food placed".into(),
                     (Action::Toy, Evidence::Rolled(_)) => "Ball nudged; no creature action inferred".into(),
                     (Action::Toy, _) => "Plaything offered; physical ball placed, creature response unconfirmed".into(),
-                    (_, Evidence::None) => format!("{} offered; no dose received", action.label()),
+                    (_, Evidence::Asleep) => "The creature was asleep".into(),
+                    (_, Evidence::None | Evidence::Unnoticed) => format!("{} was not sensed", action.label()),
                     _ => action.queued_status(),
                 };
                 evidence
@@ -1316,7 +1330,7 @@ fn apply_feedback(world: &mut World, availability: [bool; 7], evidence: [Evidenc
         for (marker, mut img, mut vis) in world.query::<(&Marker, &mut ImageNode, &mut Visibility)>().iter_mut(world) {
             let cue = match evidence[marker.0.index()] {
                 Evidence::Rejected => Some(("failed", skin::CORAL)),
-                Evidence::Unavailable => Some(("unavailable", skin::IVORY)),
+                Evidence::Unavailable | Evidence::Asleep | Evidence::Unnoticed => Some(("unavailable", skin::IVORY)),
                 Evidence::Queued => Some(("pending", skin::AMBER)),
                 Evidence::Placed(_) | Evidence::Rolled(_) => Some(("placement", skin::SAGE)),
                 Evidence::None => None,

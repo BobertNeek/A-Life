@@ -42,21 +42,10 @@ pub(super) fn spawn(world: &mut World) {
         (Control::Guide(Page::Keys), "Keys", "Keyboard shortcuts"),
         (Control::CloseGuide, "×", "Close field guide"),
     ] {
-        let close = action == Control::CloseGuide;
-        let button = world
-            .spawn((
-                action,
-                UiPointer::None,
-                FocusPolicy::Block,
-                skin::label(Role::Button, label),
-                Node { flex_grow: if close { 0. } else { 1. }, ..skin::button(if close { 30. } else { 0. }, 30.) },
-                BackgroundColor(skin::WELL),
-                BorderColor::all(skin::SEAM),
-                ChildOf(row),
-            ))
-            .id();
-        world.spawn((skin::text(text, if close { 18. } else { 14. }), ChildOf(button)));
+        button(world, row, action, text, label);
     }
+    #[cfg(feature = "production-voxel-frontend")]
+    workshop::spawn(world, panel);
     world.spawn((
         Body,
         Text::default(),
@@ -70,31 +59,47 @@ pub(super) fn spawn(world: &mut World) {
     ));
 }
 
+pub(super) fn button(world: &mut World, row: Entity, action: Control, text: &str, label: &str) {
+    let close = action == Control::CloseGuide;
+    let button = world
+        .spawn((
+            action,
+            UiPointer::None,
+            FocusPolicy::Block,
+            skin::label(Role::Button, label),
+            Node { flex_grow: if close { 0. } else { 1. }, ..skin::button(if close { 30. } else { 0. }, 30.) },
+            BackgroundColor(skin::WELL),
+            BorderColor::all(skin::SEAM),
+            ChildOf(row),
+        ))
+        .id();
+    world.spawn((skin::text(text, if close { 18. } else { 14. }), ChildOf(button)));
+}
+
 fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
     use GameAction::*;
     match page {
         Page::Hand => format!(
             "Click a creature to see its needs. Click its portrait or press {} to find it. Use {} to visit the next one.\n\n\
              Drag empty ground to pan. Right-drag to orbit. Scroll to zoom. {} resets the view.\n\n\
-             Stroke a creature with the left button. Hold the right button to lead it. Release to let go.\n\n\
+             Hold the left button and rub side to side for a second to pet. Hold the right button to lead. Release to let go.\n\n\
              Shift + right-click lifts a creature. Click open ground to set it down. Hold left to carry loose items.",
             key(FindCreature), key(NextCreature), key(CameraReset)),
         Page::Care => format!(
-            "Select a creature or a patch of ground. Open the apple and pick a food. Watch what the creature chooses.\n\n\
+            "Select a creature or the ground. Open the apple and pick a food. {} finds the last food or toy you gave.\n\n\
              Select soil and use the garden tool to plant, water sprouts and pick pears. Select a nearby creature to offer a pear. {} finds beds.\n\n\
              Open the speech bubble to type or pick words. Enter sends from the selected spot. Nearby creatures can hear you.\n\n\
              {} pauses or resumes life on the island.",
-            key(GardenSurvey), key(PlayPause)),
+            key(Fieldglass), key(GardenSurvey), key(PlayPause)),
         Page::Island => format!(
-            "Open Shaper with F9. Choose a building and click to place it. Drag to lay a path or shape terrain. Middle-drag pans.\n\n\
-             R turns a building. Right-click cancels. Ctrl+Z undoes an edit and Ctrl+Y redoes it.\n\n\
-             In Studio, choose Create ball. Carry the clay ball to the Kiln or select it there. Load it, then fire to awaken a creature.\n\n\
-             Drag items to the satchel to store them. {} opens it. A stored ball waits for you.",
+            "In Studio, choose Create ball. Carry it to the Kiln or select it there. Load it, then fire to awaken a creature.\n\n\
+             Drag items to the satchel. {} opens it. Stored balls wait for you.\n\n\
+             F9 opens Shaper. Click to build or drag to lay paths and shape land. Middle-drag pans. R turns a building. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
             key(Inventory)),
         Page::Keys => format!(
             "{} Pause    {} 1x    {} 2x    {} 4x    {} Max\n{} Save    {} Load    Esc Menu\n\n\
              {} Find    {} Follow    {} Urgent\n{} Previous    {} Next    F2 Rename\n{} Isometric    {} Orbit    {} Reset\n\n\
-             {} Feed    {} Move food    {} Pet    {} Play\n{} Praise    {} Scold    {} Slap    {} Talk\n{} Plant    {} Satchel    {} Inspect\n\n\
+             {} Feed    {} Move food    {} Pet    {} Play\n{} Praise    {} Scold    {} Slap    {} Talk\n{} Plant    {} Satchel    {} Find gift\n\n\
              {} Map    {} Family    {} Garden    F9 Shaper\n{} Photo    F12 Screenshot    {} Guide\n{} Narration    {} Translation",
             key(PlayPause), key(Speed1x), key(Speed2x), key(Speed4x), key(SpeedMax), key(QuickSave), key(QuickLoad),
             key(FindCreature), key(FollowToggle), key(UrgentCreature), key(PrevCreature), key(NextCreature),
@@ -119,14 +124,17 @@ pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> bool {
     let inset =
         settings.map_or(0., |s| f32::from(100 - s.live_preview().display.safe_area_percent.clamp(85, 100)) * 0.005);
     let margin = Vec2::splat(12.) + size * inset;
+    let page = world.resource::<HudInput>().page;
     let text = open.then(|| {
-        contents(world.resource::<HudInput>().page, |a| {
+        contents(page, |a| {
             settings.map_or_else(
                 || a.default_slot().primary.map_or("Unbound", crate::player_settings::BindableKey::label),
                 |s| s.first_key_label(a),
             )
         })
     });
+    #[cfg(feature = "production-voxel-frontend")]
+    workshop::sync(world, open && page == Page::Island);
     for (mut n, mut v, mut a) in
         world.query_filtered::<(&mut Node, &mut Visibility, &mut AccessibilityNode), With<Panel>>().iter_mut(world)
     {
@@ -193,6 +201,18 @@ mod tests {
                     buttons.iter().all(|(_, n)| n.size().min_element() >= 28.),
                     "unusable pointer target at {size:?}"
                 );
+                let finders: Vec<_> = w
+                    .query::<(&AccessibilityNode, &ComputedNode)>()
+                    .iter(w)
+                    .filter(|(a, _)| matches!(a.label(), Some("Find Studio" | "Find Kiln")))
+                    .collect();
+                assert_eq!(finders.len(), if cfg!(feature = "production-voxel-frontend") { 2 } else { 0 });
+                for (a, n) in finders {
+                    assert_eq!(a.is_hidden(), page != Page::Island);
+                    if page == Page::Island {
+                        assert!(n.size().x >= 100. && n.size().y >= 28., "unusable finder at {size:?}");
+                    }
+                }
                 let text = w.query_filtered::<&Text, With<Body>>().single(w).unwrap();
                 assert!(!text.0.is_empty());
             }

@@ -62,7 +62,11 @@ struct Entry {
     colours: Option<[[u8; 3]; 3]>,
 }
 
-fn food_detail(variety: alife_world::FoodVariety, stage: alife_world::FoodStage, bites: u8) -> String {
+pub(in crate::production_voxel_renderer) fn food_detail(
+    variety: alife_world::FoodVariety,
+    stage: alife_world::FoodStage,
+    bites: u8,
+) -> String {
     use alife_world::{FoodStage, FoodVariety};
     if matches!(variety, FoodVariety::VenomPuffShroom | FoodVariety::SpoiledFood) {
         return "Causes discomfort".into();

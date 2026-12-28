@@ -13,6 +13,8 @@ pub(super) enum Step {
     Release,
     Pet,
     Praise,
+    WakeForPet,
+    WakeForPraise,
     Offer,
     Basket,
     Composer,
@@ -224,19 +226,51 @@ impl Walk {
                 c.tap(KeyCode::Space);
                 Pet
             }
-            Pet => {
-                let Some(receipt) = scene(w).last_player_care(organism) else { return wait };
-                assert_eq!(receipt.display_kind(), Some(PlayerCareKind::Pet));
-                eprintln!("applied {receipt:?}");
-                shot(w, "02-stroke");
-                c.at = position(w, p + Vec3::Y * 0.38);
-                c.tap(KeyCode::KeyK);
-                Praise
-            }
-            Praise => {
-                let care = scene(w).last_player_care(organism).unwrap();
-                if care.display_kind() != Some(PlayerCareKind::Praise) {
+            WakeForPet | WakeForPraise => {
+                // A gesture ignored in sleep is discarded. Wait for a real wake
+                // and make a new, visible player request through the keyboard.
+                if self.frames < 2 || scene(w).organism_registry().get(organism).unwrap().biochemistry().body.sleeping {
                     return wait;
+                }
+                c.at = position(w, p + Vec3::Y * 0.38);
+                eprintln!("awake again at tick {tick}, retrying {step:?}");
+                if step == WakeForPet {
+                    c.tap(KeyCode::KeyC);
+                    Pet
+                } else {
+                    c.tap(KeyCode::KeyK);
+                    Praise
+                }
+            }
+            Pet | Praise => {
+                let (kind, action, on_wake) = if step == Pet {
+                    (PlayerCareKind::Pet, Action::Pet, WakeForPet)
+                } else {
+                    (PlayerCareKind::Praise, Action::Praise, WakeForPraise)
+                };
+                let receipt = scene(w).last_player_care(organism).filter(|r| r.display_kind() == Some(kind));
+                let Some(care) = receipt else {
+                    let evidence = w.resource::<State>().evidence[action.index()];
+                    let sleeping = scene(w).organism_registry().get(organism).unwrap().biochemistry().body.sleeping;
+                    if self.frames > 0 && (evidence == Evidence::Asleep || (tick > self.entered + 1 && sleeping)) {
+                        eprintln!("{step:?} interrupted in sleep at {tick}, dock={evidence:?}");
+                        if evidence == Evidence::Asleep {
+                            shot(w, if step == Pet { "01c-pet-asleep" } else { "02b-praise-asleep" });
+                        }
+                        return Stage::Player(on_wake);
+                    }
+                    assert!(
+                        elapsed < 12.,
+                        "{step:?} did not reach {organism:?} at {tick}, dock={evidence:?} sleeping={sleeping}"
+                    );
+                    return wait;
+                };
+                if step == Pet {
+                    eprintln!("applied {care:?}");
+                    shot(w, "02-stroke");
+                    c.at = position(w, p + Vec3::Y * 0.38);
+                    c.tap(KeyCode::KeyK);
+                    return Stage::Player(Praise);
                 }
                 let affinity = scene(w).last_player_familiarity(organism).unwrap();
                 assert_eq!(affinity.interactions, 2);

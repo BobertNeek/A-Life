@@ -6,26 +6,47 @@ struct Banner;
 #[derive(Component)]
 struct Caption;
 
+#[derive(Default, PartialEq, Eq)]
+enum Intro {
+    #[default]
+    New,
+    Find,
+    Done,
+}
+
 #[derive(Default)]
 pub(super) struct Feedback {
-    text: &'static str,
+    text: std::sync::Arc<str>,
+    when_paused: Option<&'static str>,
+    checked_tick: Option<u64>,
     seconds: f32,
-    introduced: bool,
+    intro: Intro,
     #[cfg(feature = "gpu-runtime")]
     utterance: Option<u64>,
 }
 
 impl Feedback {
-    pub(super) fn show(&mut self, text: &'static str) {
-        self.text = text;
+    pub(super) fn show(&mut self, text: impl Into<std::sync::Arc<str>>) {
+        self.text = text.into();
+        self.when_paused = None;
         self.seconds = 4.5;
-        self.introduced = true;
+        self.intro = Intro::Done;
+    }
+
+    pub(super) fn found(&mut self) {
+        if self.intro == Intro::Find && self.seconds > 0. {
+            self.show("Hold the left button and rub side to side for a second to pet.");
+            self.seconds = 8.;
+        }
     }
 
     pub(super) fn care(&mut self, action: Action, result: Evidence) {
         let msg = match (action, result) {
             (Action::Speech, Evidence::None) => return, // Opening the composer isn't speaking.
             (_, Evidence::Unavailable) => "This action is unavailable right now.",
+            (_, Evidence::Asleep) => "The creature was asleep. Try again when it wakes.",
+            (Action::Praise | Action::Scold, Evidence::Unnoticed) => "The creature didn’t hear you.",
+            (_, Evidence::Unnoticed) => "The creature didn’t feel that touch.",
             (Action::Food, Evidence::Rejected) => "Couldn’t place food. Try a clear patch of ground.",
             (_, Evidence::Rejected) => "Couldn’t reach a creature. Select one and try again.",
             (_, Evidence::None) => "Out of reach. Move the hand closer and try again.",
@@ -38,7 +59,38 @@ impl Feedback {
             (_, Evidence::Queued) => "Touch offered.",
         };
         self.show(msg);
+        self.when_paused = match (action, result) {
+            (Action::Food, Evidence::Placed(_)) => Some("Food placed. Resume time to watch the creatures."),
+            (_, Evidence::Queued) => Some("Care queued. Resume time to let the creature respond."),
+            _ => None,
+        };
     }
+}
+
+// Name the animal only when a sealed, completed bite identifies this very gift.
+// A food mesh disappearing, a grasp or a choice of Eat alone is not a bite.
+fn bite(frame: &LiveBrainPresentationFrame, gift: WorldEntityId) -> Option<String> {
+    if frame.object(gift).is_some_and(|o| o.kind != WorldObjectKind::Food) {
+        return None;
+    }
+    frame.tick_summaries.iter().find_map(|s| {
+        if !s.patch_sealed || s.world_tick_after != frame.authoritative_world_tick {
+            return None;
+        }
+        let took_bite = s.motor_execution.as_ref()?.channel_receipts.iter().any(|r| {
+            r.command.channel == alife_core::MotorChannel::Manipulation
+                && r.command.primitive == alife_world::HeadlessActionIds::EAT
+                && r.phase == alife_world::ActionPhase::Completed
+                && r.physical.contact == alife_core::PhysicalContactKind::Consumed
+                && r.command.target.and_then(|t| t.entity) == Some(gift)
+                && r.physical.target_entity == Some(gift)
+        });
+        if !took_bite {
+            return None;
+        }
+        let row = frame.organisms().find(|row| status_hud::valid_row(row.world_entity_id, s.organism_id, row))?;
+        Some(format!("{} took a bite of your food.", row.object.label))
+    })
 }
 
 pub(super) fn spawn(world: &mut World) {
@@ -89,6 +141,8 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     let hidden = hidden || speech.is_some_and(|s| s.blocks_world_shortcuts());
     let dock = world.resource::<State>();
     let hidden = hidden || dock.drawer.open;
+    let paused = ux.settings.paused;
+    let shown;
     let mut message = "";
     let mut food_move = None;
     let inset = live.map_or(0., |l| (100 - l.display.safe_area_percent.clamp(85, 100)) as f32 * 0.005);
@@ -125,8 +179,19 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
         let dt = world.get_resource::<Time<Real>>().map_or(0., |t| t.delta_secs().min(0.25));
         #[cfg(feature = "gpu-runtime")]
         let spoken = speech.and_then(|s| s.last_player_emission.map(|(id, _)| id));
+        let check = dock.last_gift.and_then(|gift| {
+            let frame = &world.get_resource::<LiveBrainPresentationFrameResource>()?.current;
+            let tick = frame.authoritative_world_tick.raw();
+            (dock.notice.checked_tick != Some(tick)).then(|| (tick, bite(frame, gift)))
+        });
         let mut dock = world.resource_mut::<State>();
         let feedback = &mut dock.notice;
+        if let Some((tick, result)) = check {
+            feedback.checked_tick = Some(tick);
+            if let Some(text) = result {
+                feedback.show(text);
+            }
+        }
         #[cfg(feature = "gpu-runtime")]
         if feedback.utterance != spoken {
             feedback.utterance = spoken;
@@ -135,22 +200,26 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
             }
         }
         if let Some(tip) = active.or(food_move.as_deref()) {
-            feedback.introduced = true;
+            feedback.intro = Intro::Done;
             feedback.seconds = 0.;
             message = tip;
         } else {
-            if !feedback.introduced && first {
+            if feedback.intro == Intro::New && first {
                 let tip = match (card, toolbar) {
                     (true, true) => "Click the portrait to find your creature. Open ? for the field guide.",
                     (true, false) => "Click the portrait to find your creature. Use the apple to offer food.",
                     _ => "Click a creature to select it. Use the apple to offer food.",
                 };
                 feedback.show(tip);
+                if card {
+                    feedback.intro = Intro::Find;
+                }
                 feedback.seconds = 14.;
             }
             if feedback.seconds > 0. {
                 feedback.seconds -= dt;
-                message = feedback.text;
+                shown = feedback.text.clone();
+                message = feedback.when_paused.filter(|_| paused).unwrap_or(&shown);
             }
         }
     }
@@ -191,6 +260,119 @@ mod tests {
     }
 
     #[test]
+    fn finding_a_creature_advances_the_first_hint_but_never_overwrites_a_result() {
+        let mut feedback = Feedback { intro: Intro::Find, seconds: 8., ..Default::default() };
+        feedback.found();
+        assert!(feedback.text.contains("rub side to side"));
+        feedback.care(Action::Pet, Evidence::Asleep);
+        feedback.found();
+        assert!(feedback.text.contains("asleep"));
+        feedback.intro = Intro::Find;
+        feedback.seconds = 0.;
+        feedback.found();
+        assert_eq!(feedback.seconds, 0.);
+    }
+
+    #[test]
+    fn only_a_matching_sealed_bite_can_name_the_eater_once() {
+        use alife_core::{
+            ActionTarget, BrainTickStatus, ChannelCommand, Confidence, DurationTicks, Intensity, MotorChannel,
+            NormalizedScalar, PhysicalActionOutcome, PhysicalContactKind,
+        };
+        use alife_world::{ActionPhase, HeadlessActionIds, HeadlessMotorChannelReceipt, MotorIntensityAdjustment};
+        let mut scene = super::super::tests::authoritative_world();
+        let gift = scene.entity_id("food").unwrap();
+        let before = scene.tick();
+        let tick = scene.try_advance_tick().unwrap();
+        let command = ChannelCommand::new(
+            MotorChannel::Manipulation,
+            HeadlessActionIds::EAT,
+            Some(ActionTarget::new(Some(gift), None)),
+            Vec3f::ZERO,
+            Intensity::new(1.).unwrap(),
+            DurationTicks::new(1),
+            0.,
+            Confidence::new(1.).unwrap(),
+            0,
+        )
+        .unwrap();
+        let receipt = HeadlessMotorChannelReceipt {
+            adjustment: MotorIntensityAdjustment::unscaled(command.intensity),
+            command,
+            phase: ActionPhase::Completed,
+            grip_transfers: Vec::new(),
+            play_stimulation: 0.,
+            investigation: 0.,
+            observation: None,
+            eat_failure: None,
+            physical: PhysicalActionOutcome {
+                contact: PhysicalContactKind::Consumed,
+                target_entity: Some(gift),
+                displacement: Vec3f::ZERO,
+                collision_normal: None,
+                energy_cost: NormalizedScalar::new(0.04).unwrap(),
+            },
+        };
+        let summary = LiveBrainTickSummary {
+            schema: crate::G03_LIVE_BRAIN_LOOP_SCHEMA,
+            schema_version: crate::G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
+            organism_id: OrganismId(1),
+            tick_before: before,
+            tick_after: tick,
+            world_tick_before: before,
+            world_tick_after: tick,
+            status: BrainTickStatus::Normal,
+            selected_action_kind: None,
+            selected_action_id: None,
+            target_entity: None,
+            patch_sealed: true,
+            patch_sequence_id: Some(1),
+            patch_success: Some(true),
+            physical_contact: None,
+            action_failure: None,
+            motor_execution: Some(crate::LiveMotorExecutionTrace {
+                requested_channels: vec![],
+                channel_receipts: vec![receipt],
+            }),
+            sealed_patch_count: 1,
+            packed_record_count: 1,
+            memory_updates: 0,
+            topology_updates: 0,
+            learning_updates: 0,
+            invalid_or_rejected_action_count: 0,
+            last_diagnostic: None,
+            causal_stages: Vec::new(),
+        };
+        let mut frame = LiveBrainPresentationFrame::from_authoritative_world(vec![summary], &scene).unwrap();
+        assert_eq!(bite(&frame, gift).as_deref(), Some("agent took a bite of your food."));
+        assert!(bite(&frame, WorldEntityId(500)).is_none());
+        frame.tick_summaries[0].patch_sealed = false;
+        assert!(bite(&frame, gift).is_none());
+        frame.tick_summaries[0].patch_sealed = true;
+        frame.tick_summaries[0].world_tick_after = before;
+        assert!(bite(&frame, gift).is_none());
+        frame.tick_summaries[0].world_tick_after = tick;
+        frame.tick_summaries[0].motor_execution.as_mut().unwrap().channel_receipts[0].phase = ActionPhase::Attempt;
+        assert!(bite(&frame, gift).is_none());
+        let r = &mut frame.tick_summaries[0].motor_execution.as_mut().unwrap().channel_receipts[0];
+        r.phase = ActionPhase::Completed;
+        r.physical.target_entity = None;
+        assert!(bite(&frame, gift).is_none());
+        frame.tick_summaries[0].motor_execution.as_mut().unwrap().channel_receipts[0].physical.target_entity =
+            Some(gift);
+        let size = Vec2::new(1280., 720.);
+        let mut app = super::super::tests::layout_app(size);
+        let w = app.world_mut();
+        w.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
+        w.resource_mut::<State>().record(Action::Food, Evidence::Placed(gift));
+        sync(w, size, false);
+        assert_eq!(caption(w), "agent took a bite of your food.");
+        w.resource_mut::<State>().record(Action::Praise, Evidence::Queued);
+        sync(w, size, false);
+        assert_eq!(caption(w), "Praise offered.");
+    }
+
+    #[test]
     fn captions_are_optional_and_distinguish_placement_from_an_animal_response() {
         let size = Vec2::new(1280., 720.);
         let mut app = super::super::tests::layout_app(size);
@@ -212,6 +394,16 @@ mod tests {
         w.resource_mut::<State>().record(Action::Praise, Evidence::None);
         sync(w, size, false);
         assert!(caption(w).contains("reach"));
+        w.resource_mut::<State>().record(Action::Praise, Evidence::Asleep);
+        sync(w, size, false);
+        assert!(caption(w).contains("asleep") && !caption(w).contains("reach"));
+        w.resource_mut::<State>().record(Action::Praise, Evidence::Unnoticed);
+        sync(w, size, false);
+        assert!(caption(w).contains("hear"));
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        w.resource_mut::<State>().record(Action::Praise, Evidence::Queued);
+        sync(w, size, false);
+        assert!(caption(w).contains("Resume"));
         let mut settings = settings_runtime::tests::test_state(&std::env::temp_dir());
         settings.draft.gameplay.contextual_hints = false;
         settings.applied.gameplay.contextual_hints = false;

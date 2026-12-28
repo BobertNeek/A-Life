@@ -4968,6 +4968,7 @@ fn handle_fvr04_camera_follow_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut cameras: bevy::prelude::Query<&mut Projection, With<Fvr03ProductionVoxelCamera>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
+    dock: Option<ResMut<care_dock::State>>,
     mut selection: ResMut<Fvr03ProductionVoxelSelectionResource>,
     mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
     roots: bevy::prelude::Query<(&ProductionCreatureAssemblyRoot, &Fvr03ProductionVoxelCreatureMarker)>,
@@ -5069,6 +5070,9 @@ fn handle_fvr04_camera_follow_input(
         if recover && terrain.is_some_and(|t| island::is_v2(&t.0)) {
             for mut projection in &mut cameras {
                 camera_navigation::frame_creature(&mut projection);
+            }
+            if let Some(mut dock) = dock {
+                dock.found_creature();
             }
         }
         follow.enabled = if follow_toggle {

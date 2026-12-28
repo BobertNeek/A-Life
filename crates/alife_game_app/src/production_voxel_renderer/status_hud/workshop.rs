@@ -1,0 +1,314 @@
+//! An explicit camera command. Station entry still belongs to the island picker.
+use super::*;
+use alife_world::{Piece, Village};
+use bevy::camera::ScalingMode;
+
+const FOV: f32 = 0.68;
+
+struct View {
+    pose: Transform,
+    span: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Station {
+    Studio,
+    Kiln,
+}
+
+#[derive(Component)]
+struct Tools;
+#[derive(Component)]
+struct Hint;
+
+const INSTRUCTION: &str = "Find a building, then click it to open it.";
+const RETRY: &str = "Island view unavailable. Try again in a moment.";
+
+pub(super) fn spawn(world: &mut World, panel: Entity) {
+    let tools = world
+        .spawn((
+            Tools,
+            Node { display: Display::None, flex_direction: FlexDirection::Column, row_gap: px(5.), ..default() },
+            Visibility::Hidden,
+            ChildOf(panel),
+        ))
+        .id();
+    let row = world.spawn((Node { column_gap: px(6.), ..default() }, ChildOf(tools))).id();
+    for (station, label) in [(Station::Studio, "Find Studio"), (Station::Kiln, "Find Kiln")] {
+        guide::button(world, row, Control::FindStation(station), label, label);
+    }
+    let mut status = skin::label(Role::Status, INSTRUCTION);
+    status.set_live(accesskit::Live::Polite);
+    world.spawn((
+        Hint,
+        Text::new(INSTRUCTION),
+        TextFont::from_font_size(14.),
+        TextColor(skin::AMBER),
+        status,
+        FocusPolicy::Pass,
+        Pickable::IGNORE,
+        ChildOf(tools),
+    ));
+}
+
+pub(super) fn sync(world: &mut World, visible: bool) {
+    for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<Tools>>().iter_mut(world) {
+        set_display_if_changed(&mut node, if visible { Display::Flex } else { Display::None });
+        vis.set_if_neq(if visible { Visibility::Inherited } else { Visibility::Hidden });
+    }
+    for (mut text, mut a11y) in
+        world.query_filtered::<(&mut Text, &mut AccessibilityNode), With<Hint>>().iter_mut(world)
+    {
+        if !visible && set_text_if_changed(&mut text, INSTRUCTION) {
+            a11y.set_label(INSTRUCTION);
+        }
+        if visible == a11y.is_hidden() {
+            if visible {
+                a11y.clear_hidden();
+            } else {
+                a11y.set_hidden();
+            }
+        }
+    }
+}
+
+fn hint(world: &mut World, message: &str) {
+    for (mut text, mut a11y) in
+        world.query_filtered::<(&mut Text, &mut AccessibilityNode), With<Hint>>().iter_mut(world)
+    {
+        if set_text_if_changed(&mut text, message) {
+            a11y.set_label(message);
+        }
+    }
+}
+
+impl Station {
+    fn nearest(self, village: &Village, from: Vec2) -> Result<&Piece, &'static str> {
+        let (kind, missing, forming) = match self {
+            Self::Studio => (
+                "studio",
+                "No Studio. Place one in Shaper (F9).",
+                "Studio under construction. Try again after it finishes.",
+            ),
+            Self::Kiln => (
+                "egg_incubator_cradle",
+                "No Kiln. Place one in Shaper (F9).",
+                "Kiln under construction. Try again after it finishes.",
+            ),
+        };
+        let mut reason = missing;
+        let mut found = None;
+        let mut best = f32::INFINITY;
+        for (&id, p) in &village.pieces {
+            if p.kind != kind {
+                continue;
+            }
+            if village.progress(id) >= 1. {
+                let distance = p.distance(from.x, from.y);
+                if distance < best {
+                    best = distance;
+                    found = Some(p);
+                }
+            } else {
+                reason = forming;
+            }
+        }
+        found.ok_or(reason)
+    }
+
+    fn view(self, p: &Piece, ground: f32, aspect: f32) -> View {
+        // The starting pavilion stands between the two entrances. See the
+        // Studio past the corner post and look under the beam at the Kiln.
+        let (height, offset) = match self {
+            Self::Studio => (1.4, Vec3::new(7., 4.6, 4.3)),
+            Self::Kiln => (0.7, Vec3::new(0.12, 1., 3.65)),
+        };
+        let center = Vec3::new(p.x, ground + height * p.scale, p.z);
+        let eye = center + Quat::from_rotation_y(p.yaw) * offset * (p.scale / aspect.clamp(0.25, 1.));
+        View {
+            pose: Transform::from_translation(eye).looking_at(center, Vec3::Y),
+            span: 2. * eye.distance(center) * (FOV * 0.5).tan(),
+        }
+    }
+}
+
+fn locate(world: &mut World, station: Station) -> Result<View, &'static str> {
+    if world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() || h.leading.is_some()) {
+        return Err("Free your hand before finding a building.");
+    }
+    if world.resource::<Fvr05ProductionUxStateResource>().pending_food_move.is_some() {
+        return Err("Finish moving food first.");
+    }
+    if world.get_resource::<care_dock::State>().is_some_and(|d| d.garden_armed || !d.camera_keys_allowed()) {
+        return Err("Press Esc to put the current tool away first.");
+    }
+    let (pose, cam) = world
+        .query_filtered::<(&Transform, &Camera), With<Fvr03ProductionVoxelCamera>>()
+        .single(world)
+        .map_err(|_| RETRY)?;
+    let size = cam.logical_viewport_size().unwrap_or(Vec2::ONE);
+    // This click requires a full Update. Never cache a village or replay an
+    // old request after a camera input if the tick worker owns the runtime.
+    let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>().ok_or(RETRY)?.runtime.world();
+    let village = live.island_dressing_state().and_then(|d| d.village.as_deref()).ok_or(RETRY)?;
+    let surface = live.terrain().ok_or(RETRY)?.surface();
+    let p = station.nearest(village, island::focus_on_surface(pose, surface).xz())?;
+    let ground = surface.bed_height(p.x, p.z).ok_or(RETRY)?;
+    Ok(station.view(p, ground, size.x / size.y.max(1.)))
+}
+
+// One cut, including in reduced motion. Leave projection mode and selection
+// alone, and yield immediately to the next camera gesture.
+fn frame(
+    In(view): In<View>,
+    mut travel: camera_navigation::CameraTravel,
+    mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
+    mut camera: Query<(&mut Transform, &mut Projection), With<Fvr03ProductionVoxelCamera>>,
+) -> bool {
+    let Ok((mut pose, mut projection)) = camera.single_mut() else { return false };
+    match &mut *projection {
+        Projection::Perspective(lens) => lens.fov = FOV,
+        Projection::Orthographic(lens) => {
+            let ScalingMode::FixedVertical { viewport_height } = lens.scaling_mode else { return false };
+            lens.scale = view.span.max(camera_navigation::ENCOUNTER_HEIGHT) / viewport_height;
+        }
+        _ => return false,
+    }
+    travel.interrupt();
+    follow.enabled = false;
+    *pose = view.pose;
+    true
+}
+
+pub(super) fn find(world: &mut World, station: Station) {
+    let view = match locate(world, station) {
+        Ok(view) => view,
+        Err(message) => return hint(world, message),
+    };
+    if !world.run_system_cached_with(frame, view).unwrap_or(false) {
+        return hint(world, RETRY);
+    }
+    world.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
+    world.resource_mut::<care_dock::State>().garden_note(match station {
+        Station::Studio => "Click the Studio to open it.",
+        Station::Kiln => "Click the Kiln to open it.",
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn studio(x: f32) -> Piece {
+        Piece { kind: "studio".into(), x, z: 12., yaw: 0., scale: 1., born: 0 }
+    }
+
+    #[test]
+    fn nearest_finished_station_tracks_moves_removal_and_construction() {
+        let mut village = Village::default();
+        let from = Vec2::new(15., 12.);
+        let find = |v: &Village| Station::Studio.nearest(v, from).map(|p| p.x);
+        village.pieces.insert(1, Piece { kind: "egg_incubator_cradle".into(), ..studio(15.) });
+        assert!(find(&village).unwrap_err().contains("Shaper"));
+        assert_eq!(Station::Kiln.nearest(&village, from).unwrap().x, 15.);
+        village.pieces.insert(2, studio(20.));
+        village.forming.insert(2, 0.99);
+        assert!(find(&village).unwrap_err().contains("construction"));
+        village.pieces.insert(3, studio(40.));
+        village.pieces.insert(4, studio(32.));
+        assert_eq!(find(&village), Ok(32.));
+        village.pieces.get_mut(&4).unwrap().x = 60.;
+        assert_eq!(find(&village), Ok(40.));
+        village.forming.remove(&2);
+        assert_eq!(find(&village), Ok(20.));
+        village.pieces.remove(&2);
+        assert_eq!(find(&village), Ok(40.));
+    }
+
+    #[test]
+    fn kiln_sightline_clears_the_pavilion_beam() {
+        let p = Piece { kind: "egg_incubator_cradle".into(), ..studio(0.) };
+        let view = Station::Kiln.view(&p, 0., 16. / 9.);
+        let forward = view.pose.forward();
+        // The front beam extends to 3.53 m beyond the Kiln, with its
+        // underside about 2.85 m above the floor. Check the far top edge
+        // even in parallel projection, where all rays have the same slope.
+        assert!(forward.z < 0.);
+        assert!(1.43 + (3.53 + p.radius()) * forward.y / forward.z < 2.8);
+        assert!(view.pose.translation.y < 2.);
+        assert!((2.5..3.2).contains(&view.span));
+    }
+
+    #[test]
+    fn station_view_scales_and_turns_with_the_building_and_interrupts_travel() {
+        let mut world = World::new();
+        let id = WorldEntityId(9);
+        world.insert_resource(Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: Some(id) });
+        let focus = care_dock::HandFocus::bed(VoxelTileCoord::new(3, 4));
+        let mut dock = care_dock::State::default();
+        dock.hand_focus = Some(focus);
+        dock.framing = Some((focus, 0.2));
+        world.insert_resource(dock);
+        let camera = world
+            .spawn((
+                Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::OrthographicIsometric },
+                Transform::default(),
+                Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: ScalingMode::FixedVertical { viewport_height: 100. },
+                    ..OrthographicProjection::default_3d()
+                }),
+            ))
+            .id();
+        let p = Piece { yaw: std::f32::consts::FRAC_PI_2, scale: 1.5, ..studio(30.) };
+        let view = Station::Studio.view(&p, 8., 1.6);
+        let center = Vec3::new(30., 8. + 1.4 * p.scale, 12.);
+        let offset = view.pose.translation - center;
+        assert!(offset.distance(Vec3::new(4.3, 4.6, -7.) * p.scale) < 1e-4);
+        assert!(view.pose.forward().dot(-offset.normalize()) > 0.9999);
+        let span = view.span;
+        assert!(Station::Studio.view(&p, 8., 0.6).span > span);
+        assert!(world.run_system_cached_with(frame, view).unwrap());
+        assert!((island::view_height(world.get::<Projection>(camera).unwrap()) - span).abs() < 1e-4);
+        let follow = world.resource::<Fvr04ProductionCreatureFollowResource>();
+        assert!(!follow.enabled && follow.target_stable_id == Some(id));
+        let dock = world.resource::<care_dock::State>();
+        assert!(dock.hand_focus.is_none() && dock.framing.is_none());
+    }
+
+    #[test]
+    fn accessible_find_requires_island_page_and_never_queues_a_stale_camera_move() {
+        let mut app = care_dock::tests::layout_app(Vec2::new(800., 600.));
+        let w = app.world_mut();
+        super::super::spawn(w);
+        w.init_resource::<Messages<ActionRequest>>();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
+        let target = w
+            .query::<(Entity, &Control)>()
+            .iter(w)
+            .find(|(_, c)| **c == Control::FindStation(Station::Kiln))
+            .unwrap()
+            .0;
+        // Simulate a delayed accessibility event with stale inherited visibility.
+        w.entity_mut(target).insert(InheritedVisibility::VISIBLE);
+        let click = |w: &mut World| {
+            w.write_message(ActionRequest(accesskit::ActionRequest {
+                action: AccessibleAction::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: accesskit::NodeId(target.to_bits()),
+                data: None,
+            }));
+            collect_input(w);
+        };
+        let mut hint = w.query_filtered::<&AccessibilityNode, With<Hint>>();
+        click(w);
+        assert_eq!(hint.single(w).unwrap().label(), Some(INSTRUCTION));
+        w.resource_mut::<HudInput>().page = guide::Page::Island;
+        w.spawn((Camera3d::default(), Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit }));
+        click(w);
+        assert_eq!(hint.single(w).unwrap().label(), Some(RETRY));
+        assert!(w.resource::<Fvr05ProductionUxStateResource>().show_help);
+        let input = w.resource::<HudInput>();
+        assert!(input.pointer && input.action.is_none() && input.deferred_panel.is_none());
+    }
+}

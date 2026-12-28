@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum Step {
     Studio,
     OpenStudio,
+    OpenKiln,
     Design,
     CardReady,
     Create,
@@ -47,23 +48,49 @@ impl Walk {
         let studio = w.resource::<bevy_ferracotta::StudioSession>().is_open();
         let wait = self.stage;
         let next = match step {
-            Studio => {
+            Studio | Kiln => {
                 assert!(!w.resource::<shaper::Tray>().active());
                 assert!(!menu::is_open(w.resource::<menu::MenuState>()));
-                let here = station(w, "studio") + Vec3::Y * 1.1;
-                aim(w, here, Vec3::new(0.4, 5.1, 7.5));
-                OpenStudio
+                assert!(paused(w) && !studio && !kiln);
+                // Release each press and give the next page a layout pass.
+                c.button = None;
+                match self.frames {
+                    1 => c.click(button(w, "?")),
+                    4 => c.click(button(w, "Island")),
+                    7 => {
+                        if step == Studio {
+                            shot(w, "12-workshop-guide");
+                        }
+                        c.click(control(w, if step == Studio { "Find Studio" } else { "Find Kiln" }));
+                        return Stage::Workshop(if step == Studio { OpenStudio } else { OpenKiln });
+                    }
+                    _ => {}
+                }
+                return wait;
             }
-            OpenStudio => {
+            OpenStudio | OpenKiln => {
+                c.button = None;
+                assert!(paused(w) && !studio && !kiln, "finding a station must only frame it");
+                assert_eq!(tick, self.entered);
                 if self.frames < 4 {
                     return wait;
                 }
-                c.at = position(w, station(w, "studio") + Vec3::Y * 1.1);
+                assert!(!w.resource::<Fvr05ProductionUxStateResource>().show_help);
+                let (kind, height) = if step == OpenStudio { ("studio", 1.4) } else { ("egg_incubator_cradle", 0.7) };
+                let target = position(w, station(w, kind) + Vec3::Y * height);
+                let window = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap();
+                c.at = window.size() * 0.5;
+                assert!(target.distance(c.at) < window.height() * 0.04, "{kind} off center at {target:?}");
                 if self.frames == 4 {
                     return wait;
                 }
+                shot(w, if step == OpenKiln { "16-kiln" } else { "12-studio-found" });
                 c.click(c.at);
-                Design
+                if step == OpenStudio {
+                    Design
+                } else {
+                    Load
+                }
             }
             Design => {
                 c.button = None;
@@ -202,21 +229,7 @@ impl Walk {
                 let p = feet(w, self.ball.unwrap());
                 assert!(p.xz().distance(Vec2::new(94., 194.)) < 0.25);
                 eprintln!("retrieved and placed clay ball at {p:.3?}");
-                let here = station(w, "egg_incubator_cradle") + Vec3::Y * 0.7;
-                aim(w, here, Vec3::new(0.2, 3., 5.1));
                 Kiln
-            }
-            Kiln => {
-                if self.frames < 5 {
-                    return wait;
-                }
-                c.at = position(w, station(w, "egg_incubator_cradle") + Vec3::Y * 0.7);
-                if self.frames == 5 {
-                    return wait;
-                }
-                shot(w, "16-kiln");
-                c.click(c.at);
-                Load
             }
             Load => {
                 c.button = None;

@@ -10,6 +10,7 @@ pub(super) enum Step {
     SetDown(VoxelTileCoord),
     Offer,
     Check(VoxelTileCoord),
+    Fieldglass,
 }
 
 fn clear_patch(world: &HeadlessWorld, at: Vec3) -> VoxelTileCoord {
@@ -112,6 +113,31 @@ impl Walk {
                 }
                 eprintln!("offered recovered harvest {pear:?} to {:?} at {target:?}", self.who.unwrap().1);
                 shot(w, "24-offer");
+                c.tap(KeyCode::KeyZ);
+                Fieldglass
+            }
+            Fieldglass => {
+                // PostUpdate turns the current keyboard request into a camera move.
+                if self.frames == 0 {
+                    return wait;
+                }
+                let pear = self.fruit.unwrap();
+                let (target, age) = w.resource::<State>().framing.expect("Fieldglass follows the last offered pear");
+                assert_eq!(target.gift, Some(pear));
+                if age < 0.85 || self.frames < 3 {
+                    return wait;
+                }
+                assert!(
+                    w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(text, visible)| visible.get()
+                        && text.0.starts_with("Food · ")
+                        && text.0.contains("bite")),
+                    "Fieldglass did not report the remaining pear"
+                );
+                let p = feet(w, pear);
+                let at = position(w, p);
+                let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+                assert!(at.distance(size * 0.5) < size.y * 0.16, "pear off center: {at:?}");
+                shot(w, "25-fieldglass");
                 return Stage::Done;
             }
         };

@@ -169,7 +169,8 @@ impl CarePort for TestPort {
         k: alife_world::PlayerInteractionV1,
     ) -> Result<alife_world::PlayerInteractionQueueOutcomeV1, GameAppShellError> {
         self.calls.push(Call::Care(o, p, k));
-        self.res().map(|_| alife_world::PlayerInteractionQueueOutcomeV1::Queued)
+        self.res()?;
+        Ok(self.world.queue_player_interaction_v1(o, p, k)?)
     }
 }
 
@@ -439,6 +440,23 @@ fn escape_cancels_food_move_and_menu_captures_until_release() {
     app.update();
     assert!(!menu::is_captured(app.world().resource::<menu::MenuState>()));
     assert_eq!(app.world().resource::<WorldReaderRuns>().0, before + 1);
+}
+
+#[test]
+fn care_while_asleep_explains_the_interruption_and_queues_nothing() {
+    use alife_core::BodyEventDelta;
+    let mut port = TestPort::new();
+    let stable = port.world.entity_id("agent").unwrap();
+    let selected = Some(reference(StableVoxelRefKind::Creature, Some(stable)));
+    let events = BTreeMap::from([(1, BodyEventDelta { sleep_recovery: 1., ..BodyEventDelta::zero() })]);
+    port.world.try_advance_tick_with_body_events(&events).unwrap();
+    assert!(port.world.organism_registry().get(OrganismId(1)).unwrap().biochemistry().body.sleeping);
+    let before = port.world.canonical_signature_digest().unwrap();
+    for action in [Action::Praise, Action::Scold, Action::Pet] {
+        assert_eq!(dispatch_core_with_feed(&mut port, action, selected, None).unwrap(), Evidence::Asleep);
+    }
+    assert_eq!(port.world.canonical_signature_digest().unwrap(), before);
+    assert!(port.world.last_player_care(OrganismId(1)).is_none());
 }
 
 #[test]

@@ -20,6 +20,8 @@ mod guide;
 mod locator;
 #[cfg(feature = "production-voxel-frontend")]
 mod portrait;
+#[cfg(feature = "production-voxel-frontend")]
+mod workshop;
 const CARD_WIDTH: f32 = 262.0;
 const CARD_HEIGHT: f32 = 166.0;
 
@@ -129,7 +131,7 @@ pub(super) fn debug_familiarity_line(f: &PresentationEvidence<PlayerFamiliarity>
     }
 }
 
-fn valid_row(stable_id: WorldEntityId, organism_id: OrganismId, row: &WorldOrganismPresentationRow) -> bool {
+pub(super) fn valid_row(stable_id: WorldEntityId, organism_id: OrganismId, row: &WorldOrganismPresentationRow) -> bool {
     stable_id.is_valid()
         && organism_id.is_valid()
         && row.world_entity_id == stable_id
@@ -335,6 +337,8 @@ pub(crate) enum Control {
     Photos,
     Help,
     Guide(guide::Page),
+    #[cfg(feature = "production-voxel-frontend")]
+    FindStation(workshop::Station),
     CloseGuide,
     Menu,
 }
@@ -573,7 +577,7 @@ pub(super) fn spawn(world: &mut World) {
         ))
         .id();
     world.spawn((Portrait, skin::icon(icons.0["Portrait"].clone(), 33.0), ChildOf(find)));
-    skin::tooltip(world, find, "Find", true);
+    skin::tooltip(world, find, "Find", false);
     let rename = world
         .spawn((
             RenameButton,
@@ -597,7 +601,7 @@ pub(super) fn spawn(world: &mut World) {
         Node { max_width: Val::Percent(100.0), overflow: Overflow::clip_x(), ..default() },
         ChildOf(rename),
     ));
-    skin::tooltip(world, rename, "Rename", true);
+    skin::tooltip(world, rename, "Rename", false);
     // A pregnancy countdown used to squeeze even a default founder name
     // down to its first five letters. Stack the stage and time in one column.
     let life = world
@@ -858,6 +862,17 @@ pub(crate) fn collect_input(world: &mut World) {
         }
         input.held = down && (input.held || (!blocked && fresh && pointer));
         input.pointer = !blocked && (pointer || action.is_some()) || input.held;
+        #[cfg(feature = "production-voxel-frontend")]
+        if let Some(Control::FindStation(station)) = action {
+            input.action = None;
+            if input.page == guide::Page::Island
+                && world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|ux| ux.show_help)
+                && ordinary_world_input(world)
+            {
+                workshop::find(world, station);
+            }
+            return;
+        }
         if action == Some(Control::BioLens) {
             input.bio_lens_open = !input.bio_lens_open;
             input.action = None;
@@ -1294,6 +1309,8 @@ pub(super) fn sync(world: &mut World) {
         let visible = match ctrl {
             Control::Find | Control::Follow | Control::Talk | Control::Next | Control::BioLens => card_visible,
             Control::Guide(_) | Control::CloseGuide => guide_open,
+            #[cfg(feature = "production-voxel-frontend")]
+            Control::FindStation(_) => guide_open && guide_page == guide::Page::Island,
             Control::Family => parent.is_some_and(|p| Some(p.parent()) == strip && !debug || card_visible),
             Control::Urgent => true,
             _ => !debug,
