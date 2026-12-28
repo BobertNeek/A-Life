@@ -56,14 +56,19 @@ impl HeadlessWorld {
             moved.x = x;
             moved.z = z;
             moved.yaw = 0.;
-            if v.pieces.iter().any(|(&other_id, other)| other_id != id && !other.plant() && moved.overlaps(other)) {
+            if self.overlaps_orchard(&moved)
+                || v.pieces.iter().any(|(&other_id, other)| other_id != id && !other.plant() && moved.overlaps(other))
+            {
                 return Err(deny);
             }
             Some((id, moved))
         } else {
-            if Building::ALL
-                .into_iter()
-                .any(|other| other != building && overlaps(self.building_position(other), other.radius()))
+            let site = building.site();
+            let moved = Piece { kind: site.kind.clone(), x, z, yaw: 0., scale: site.scale, born: 0 };
+            if self.overlaps_orchard(&moved)
+                || Building::ALL
+                    .into_iter()
+                    .any(|other| other != building && overlaps(self.building_position(other), other.radius()))
             {
                 return Err(deny);
             }

@@ -280,8 +280,10 @@ impl HeadlessWorld {
                     g
                 })
             }
+            // A new frame needs room. Existing beds keep their ordinary tending
+            // and harvest rules even if a previous design overlaps them.
             Err(_) if beds.len() < MAX_ORCHARD_BEDS && court.is_none_or(|c| !c.reserves(tile)) => {
-                Some(OrchardGesture::Sow)
+                self.orchard_frame_fits(tile, None).then_some(OrchardGesture::Sow)
             }
             _ => None,
         }
@@ -347,6 +349,7 @@ impl HeadlessWorld {
             || !valid_coordinate(target)
             || ((target.x - source.tile.x) as f32).hypot((target.z - source.tile.z) as f32) > MAX_REACH
             || !self.orchard_crop_clears_planter(source, target)
+            || !self.orchard_frame_fits(target, Some(source.tile))
         {
             return None;
         }

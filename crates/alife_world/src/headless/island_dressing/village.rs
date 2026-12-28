@@ -122,15 +122,18 @@ impl Piece {
         ) {
             return false;
         }
-        let extent = |p: &Piece, a: f32| {
-            let [w, h] = p.extent();
-            let (s, c) = (p.yaw - a).sin_cos();
+        self.overlaps_rect([other.x, other.z], other.yaw, other.extent())
+    }
+    fn overlaps_rect(&self, [x, z]: [f32; 2], yaw: f32, half: [f32; 2]) -> bool {
+        let extent = |[w, h]: [f32; 2], angle: f32| {
+            let (s, c) = angle.sin_cos();
             w * c.abs() + h * s.abs()
         };
-        [self.yaw, other.yaw].into_iter().all(|a| {
+        let own = self.extent();
+        [self.yaw, yaw].into_iter().all(|a| {
             [a, a + std::f32::consts::FRAC_PI_2].into_iter().all(|b| {
                 let (s, c) = b.sin_cos();
-                ((self.x - other.x) * c - (self.z - other.z) * s).abs() + 0.015 < extent(self, b) + extent(other, b)
+                ((self.x - x) * c - (self.z - z) * s).abs() + 0.015 < extent(own, self.yaw - b) + extent(half, yaw - b)
             })
         })
     }
@@ -208,7 +211,45 @@ fn initial_studio_piece() -> Piece {
     Piece { kind: "studio".into(), x: INITIAL_STUDIO_XZ[0], z: INITIAL_STUDIO_XZ[1], yaw: 0., scale: 1., born: 0 }
 }
 
+// Raised timber rails span 2.18 x 1.50. Allow for the dowels and a little
+// lean on slopes. Both orientations of the frame have the same footprint.
+const BED_HALF: [f32; 2] = [1.15, 0.80];
+
+fn bed_center(tile: VoxelTileCoord) -> [f32; 2] {
+    // Authored beds sit at their exact site, even when off the tile center.
+    static SITES: std::sync::OnceLock<BTreeMap<VoxelTileCoord, [f32; 2]>> = std::sync::OnceLock::new();
+    let sites = SITES.get_or_init(|| {
+        island_dressing()
+            .iter()
+            .filter(|r| r.kind == "garden_bed_wood")
+            .map(|r| {
+                let [x, _, z] = r.position;
+                (VoxelTileCoord::new(x.floor() as i32, z.floor() as i32), [x, z])
+            })
+            .collect()
+    });
+    sites.get(&tile).copied().unwrap_or([tile.x as f32 + 0.5, tile.z as f32 + 0.5])
+}
+
 impl HeadlessWorld {
+    pub(in crate::headless) fn orchard_frame_fits(&self, tile: VoxelTileCoord, moving: Option<VoxelTileCoord>) -> bool {
+        if self.island_dressing_state().is_none() {
+            return true;
+        }
+        let [x, z] = bed_center(tile);
+        // Forming pieces already own their foundations. Use the current design
+        // so moving or removing a structure releases its previous site.
+        !self.village_snapshot().pieces.values().any(|p| !p.plant() && p.overlaps_rect([x, z], 0., BED_HALF))
+            && !self.ecology.orchard_beds.iter().any(|bed| {
+                let [bx, bz] = bed_center(bed.tile);
+                Some(bed.tile) != moving && (x - bx).abs() < 2. * BED_HALF[0] && (z - bz).abs() < 2. * BED_HALF[1]
+            })
+    }
+
+    pub(super) fn overlaps_orchard(&self, p: &Piece) -> bool {
+        self.ecology.orchard_beds.iter().any(|bed| p.overlaps_rect(bed_center(bed.tile), 0., BED_HALF))
+    }
+
     pub fn village_snapshot(&self) -> Arc<Village> {
         if let Some(v) = self.island_dressing_state().and_then(|s| s.village.as_ref()) {
             return v.clone();
@@ -273,7 +314,7 @@ impl HeadlessWorld {
             return Err("Overlaps another structure");
         }
         let [ex, ez] = crate::sanctuary::EMBERSTONE_XZ;
-        if p.distance(ex, ez) <= 0.45 {
+        if p.distance(ex, ez) <= 0.45 || self.overlaps_orchard(p) {
             return Err("Protected landmark or garden");
         }
         let mut count = 0;
@@ -284,7 +325,7 @@ impl HeadlessWorld {
             if clearable(&row.kind) {
                 count += 1;
             }
-            if matches!(row.kind.as_str(), "ancient_mother_tree" | "garden_bed_wood" | "volcanic_emberstone") {
+            if matches!(row.kind.as_str(), "ancient_mother_tree" | "volcanic_emberstone") {
                 return Err("Protected landmark or garden");
             }
         }
@@ -562,6 +603,10 @@ impl HeadlessWorld {
                         }
                     }
                 }
+            } else if !p.plant() && self.overlaps_orchard(p) {
+                // Undo/redo can restore a structure over a newer bed. Unchanged
+                // pieces, including old overlaps, never block unrelated edits.
+                return Err("Protected landmark or garden");
             }
         }
         v.sync_spans();
@@ -1129,6 +1174,93 @@ mod tests {
     fn brush(tool: Brush, p: &Piece) -> Shape {
         Shape::Paint { tool, center: [p.x, p.z], radius: 3., strength: 0.8, softness: 0.7, target: 0. }
     }
+    #[test]
+    fn orchard_rejects_pavilion_post_and_frame_overlap_but_keeps_old_beds_tendable() {
+        use crate::orchard::{OrchardGesture, OrchardReceipt};
+        let mut w = HeadlessWorld::new(26);
+        w.enable_island_v2_for_new_game().unwrap();
+        let post = VoxelTileCoord::new(98, 182);
+        let before = w.ecology.orchard_beds.clone();
+        for tile in [post, VoxelTileCoord::new(99, 182), VoxelTileCoord::new(97, 179)] {
+            assert_eq!(w.orchard_gesture(tile), None);
+            assert!(w.tend_orchard(tile).is_err());
+        }
+        assert_eq!(w.ecology.orchard_beds, before);
+        let clear = VoxelTileCoord::new(100, 182);
+        assert_eq!(w.orchard_gesture(clear), Some(OrchardGesture::Sow));
+        assert_eq!(w.tend_orchard(clear), Ok(OrchardReceipt::Sown));
+        assert_eq!(w.orchard_gesture(VoxelTileCoord::new(102, 182)), None);
+        assert!(w.move_building(Building::Chimes, 100.5, 182.5).is_err());
+
+        // Recreate a save with a pre-fix bed at the captured corner.
+        let bed = w.ecology.orchard_beds.iter_mut().find(|b| b.tile == clear).unwrap();
+        bed.tile = post;
+        bed.watered = false;
+        w.ecology.orchard_beds.sort_by_key(|b| b.tile);
+        let mut w = reload(&w);
+        w.tick = Tick::new(80);
+        assert_eq!(w.tend_orchard(post), Ok(OrchardReceipt::Watered));
+        w.tick = Tick::new(440);
+        for tile in [post, VoxelTileCoord::new(101, 187), VoxelTileCoord::new(116, 83)] {
+            assert!(matches!(w.tend_orchard(tile), Ok(OrchardReceipt::Picked(_))), "{tile:?}");
+        }
+    }
+
+    #[cfg(feature = "qualia-village-review")]
+    #[test]
+    fn orchard_move_releases_the_authored_frame_and_keeps_the_crop() {
+        use crate::orchard::OrchardReceipt;
+        let mut w = HeadlessWorld::new(26);
+        w.enable_island_v2_for_new_game().unwrap();
+        let nursery = w.movable_orchard_planter(VoxelTileCoord::new(101, 187)).unwrap();
+        assert!(w.reseat_orchard_planter(nursery, VoxelTileCoord::new(98, 182)).is_err());
+
+        let source = w.movable_orchard_planter(VoxelTileCoord::new(116, 83)).unwrap();
+        // Hits the off-center authored rail, but misses a tile-centered frame.
+        let lamp = Piece { kind: "camp_lantern".into(), x: 118.2, z: 83.775, yaw: 0., scale: 1., born: 0 };
+        assert_eq!(w.preview_piece(&lamp, None), Err("Protected landmark or garden"));
+        let target = VoxelTileCoord::new(113, 83);
+        let moved = w.reseat_orchard_planter(source, target).unwrap();
+        assert_eq!(moved, crate::orchard::OrchardBed { tile: target, ..source });
+        assert!(w.preview_piece(&lamp, None).is_ok());
+        assert!(w.preview_piece(&Piece { x: 113.5, ..lamp }, None).is_err());
+        w.tick = Tick::new(440);
+        assert!(matches!(w.tend_orchard(target), Ok(OrchardReceipt::Picked(_))));
+    }
+
+    #[test]
+    fn orchard_and_shaper_reserve_the_same_ground_through_move_and_undo() {
+        use crate::orchard::OrchardReceipt;
+        let mut w = HeadlessWorld::new(26);
+        w.enable_island_v2_for_new_game().unwrap();
+        let tile = VoxelTileCoord::new(95, 190);
+        // Only the rotated corner crosses the bed rail.
+        let lamp = Piece {
+            kind: "camp_lantern".into(),
+            x: 97.,
+            z: 190.5,
+            yaw: std::f32::consts::FRAC_PI_4,
+            scale: 1.,
+            born: 0,
+        };
+        w.shape_island(Shape::Place(lamp.clone(), None)).unwrap();
+        let id = w.village_snapshot().latest();
+        assert_eq!(w.orchard_gesture(tile), None);
+        w.advance_shaping(3., Some(id), None).unwrap();
+        assert_eq!(w.orchard_gesture(tile), None);
+        let away = free(&w, "camp_lantern");
+        let old = w.shape_island(Shape::Place(away, Some(id))).unwrap();
+        assert_eq!(w.tend_orchard(tile), Ok(OrchardReceipt::Sown));
+        let current = w.village_snapshot();
+        for moving in [None, Some(id)] {
+            assert_eq!(w.preview_piece(&lamp, moving), Err("Protected landmark or garden"));
+            assert!(w.shape_island(Shape::Place(lamp.clone(), moving)).is_err());
+        }
+        assert!(w.restore_village(old).is_err());
+        assert_eq!(w.village_snapshot(), current);
+        assert!(w.preview_piece(&Piece { yaw: 0., ..lamp }, None).is_ok());
+    }
+
     #[test]
     fn village_kilns_relocate_occupants_and_fire_independently() {
         let mut w = world();
