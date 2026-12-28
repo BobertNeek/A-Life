@@ -2,7 +2,7 @@
 use super::*;
 use alife_world::{shaping::Brush, Piece, Shape, Village, FLORA, STRUCTURES};
 use bevy::{picking::Pickable, prelude::*, window::PrimaryWindow};
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 mod icons;
 #[cfg(test)]
 mod input_tests;
@@ -62,6 +62,13 @@ enum Action {
     Repeat,
     Cancel,
 }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum HistoryRequest {
+    Undo,
+    Redo,
+    CancelPreview,
+}
+
 #[derive(Resource)]
 pub(super) struct Tray {
     open: bool,
@@ -91,7 +98,7 @@ pub(super) struct Tray {
     hold: f32,
     undo: Vec<Arc<Village>>,
     redo: Vec<Arc<Village>>,
-    history: Option<bool>,
+    history: VecDeque<HistoryRequest>,
     pending: Option<Shape>,
     growth: Option<([f32; 2], f32)>,
     elapsed: f32,
@@ -131,7 +138,7 @@ impl Default for Tray {
             hold: 0.,
             undo: vec![],
             redo: vec![],
-            history: None,
+            history: VecDeque::new(),
             pending: None,
             growth: None,
             elapsed: 0.,
@@ -246,7 +253,7 @@ impl Tray {
         self.queued = None;
         self.release = None;
         self.pending = None;
-        self.history = None;
+        self.history.clear();
         self.preview = None;
         self.pointer = None;
         self.alternate = false;
@@ -263,6 +270,10 @@ impl Tray {
         true
     }
     fn act(&mut self, a: Action) {
+        // A press awaiting the world has no snapshot on the undo stack yet.
+        // Cancelling that edit must not ALSO undo the previous stroke.
+        let unfinished = self.queued.is_some()
+            || (!self.stroke && (self.pending.is_some() || self.picked.is_some() || self.ramp.is_some()));
         self.reset();
         self.queued = None;
         self.release = None;
@@ -270,7 +281,7 @@ impl Tray {
         self.pointer = None;
         self.status.clear();
         if matches!(a, Action::Toggle | Action::Cancel) {
-            self.history = None;
+            self.history.clear();
             self.pending = None;
             self.alternate = false;
             self.erase = false;
@@ -325,12 +336,39 @@ impl Tray {
             Action::Previous => self.page = (self.page + tray::pages(self.tab) - 1) % tray::pages(self.tab),
             Action::Page => self.page = (self.page + 1) % tray::pages(self.tab),
             Action::Undo | Action::Redo => {
-                self.history = Some(a == Action::Redo);
+                self.pending = None;
+                self.history.push_back(if a == Action::Redo {
+                    HistoryRequest::Redo
+                } else if unfinished {
+                    HistoryRequest::CancelPreview
+                } else {
+                    HistoryRequest::Undo
+                });
                 self.cancel_move();
                 self.ramp = None;
             }
         }
     }
+    fn step_history(
+        &mut self,
+        request: HistoryRequest,
+        current: Arc<Village>,
+        restore: impl FnOnce(Arc<Village>) -> Result<(), &'static str>,
+    ) -> &'static str {
+        let (from, to, empty, done) = match request {
+            HistoryRequest::CancelPreview => return "Unfinished edit cancelled.",
+            HistoryRequest::Undo => (&mut self.undo, &mut self.redo, "Nothing to undo.", "Last edit undone."),
+            HistoryRequest::Redo => (&mut self.redo, &mut self.undo, "Nothing to redo.", "Edit restored."),
+        };
+        let Some(next) = from.last() else { return empty };
+        if let Err(reason) = restore(next.clone()) {
+            return reason;
+        }
+        from.pop();
+        to.push(current);
+        done
+    }
+
     fn record(&mut self, old: Arc<Village>) {
         if !self.stroke {
             if self.undo.len() >= 48 {
@@ -469,18 +507,29 @@ fn interrupt(mut tray: ResMut<Tray>) {
     tray.block = false;
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct StationPointer<'w, 's> {
+    events: MessageReader<'w, 's, bevy::window::WindowEvent>,
+    view: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
+    frame: Option<Res<'w, LiveBrainPresentationFrameResource>>,
+    surface: Res<'w, creature_grounding::RenderedTerrainSurface>,
+    review: Option<Res<'w, graphics_capture::ReviewPointer>>,
+    conversation: Option<Res<'w, ProductionConversationLineageUiState>>,
+    ux: Option<Res<'w, Fvr05ProductionUxStateResource>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn input(
     mut t: ResMut<Tray>,
     mut workshop: ResMut<hearthling::ferracotta::kiln::Kiln>,
-    selection: Option<Res<Fvr03ProductionVoxelSelectionResource>>,
+    mut pointer: StationPointer,
     controls: Query<&UiPointer>,
     time: Res<Time<Real>>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
     mouse: Res<ButtonInput<MouseButton>>,
     ui: Option<Res<bevy::ui::UiScale>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
@@ -488,11 +537,16 @@ fn input(
     hand: Option<Res<god_hand::HandInteraction>>,
     mut travel: camera_navigation::CameraTravel,
 ) {
-    let Ok(win) = windows.single() else {
+    let Ok((window, win)) = windows.single() else {
         t.interrupt();
         t.block = false;
         return;
     };
+    // Shaper runs before mouse selection. Use the same button-down sample as the
+    // hand even when a press and a drag arrive in one batch.
+    let pressed = mouse.just_pressed(MouseButton::Left);
+    let press_at = if !t.open && pressed { left_press_position(pointer.events.read(), window) } else { None };
+    pointer.events.clear();
     t.block = false;
     t.growth = None;
     if runtime.is_some() {
@@ -511,7 +565,9 @@ fn input(
         && matches!(t.tool, Tool::Brush(_) | Tool::Grow(_))
         && t.tool != Tool::Brush(Brush::Ramp)
         && (t.last.is_some() || t.queued.is_some());
-    if !win.focused || !terrain.as_ref().is_some_and(|s| island::is_v2(&s.0)) || hand.is_some_and(|h| h.held.is_some())
+    if !win.focused
+        || !terrain.as_ref().is_some_and(|s| island::is_v2(&s.0))
+        || hand.as_ref().is_some_and(|h| h.held.is_some())
     {
         t.interrupt();
         return;
@@ -573,7 +629,7 @@ fn input(
             t.act(Action::Redo)
         }
     }
-    let Some(cursor) = win.cursor_position() else {
+    let Some(cursor) = press_at.or_else(|| win.cursor_position()) else {
         if t.down || finishing {
             t.interrupt();
         }
@@ -581,7 +637,6 @@ fn input(
     };
     let scale = ui.map_or(1., |s| s.0);
     let size = Vec2::new(win.width(), win.height()) / scale;
-    let pressed = mouse.just_pressed(MouseButton::Left);
     let layout = tray::layout(&t, size);
     let hit = layout.iter().rev().find(|b| b.rect.contains(cursor / scale));
     if hit.is_some() || (t.open && controls.iter().any(|p| *p != UiPointer::None)) {
@@ -604,26 +659,27 @@ fn input(
         return;
     }
     if !t.open {
-        if pressed && controls.iter().all(|p| *p == UiPointer::None) {
-            if let Some(runtime) = runtime.as_ref() {
-                let w = runtime.runtime.world();
-                let target = selection.as_ref().and_then(|v| v.hovered);
-                if target.is_some_and(|v| {
-                    v.kind == StableVoxelRefKind::Creature
-                        || v.stable_id
-                            .is_some_and(|id| w.island_dressing_state().is_some_and(|d| d.eggs.contains_key(&id.raw())))
-                }) {
-                    return;
-                }
-                if let Some(ray) =
-                    cameras.iter().filter(|(c, _)| c.is_active).find_map(|(c, g)| c.viewport_to_world(g, cursor).ok())
-                {
-                    t.block = workshop.pick(w, ray);
-                }
-            } else {
-                workshop.pending_pick =
-                    cameras.iter().filter(|(c, _)| c.is_active).find_map(|(c, g)| c.viewport_to_world(g, cursor).ok());
-            }
+        if !pressed
+            // The press may be dismissing a drawer or aiming a tool.
+            // These readers run after Shaper, so leave the press for them.
+            || travel.dock.as_deref().is_some_and(care_dock::State::owns_ground_press)
+            || pointer.ux.as_ref().is_some_and(|u| u.pending_food_move.is_some())
+            || hand.as_ref().is_some_and(|h| h.leading.is_some())
+            || pointer.review.is_some()
+            || pointer.conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts())
+            || controls.iter().any(|p| *p != UiPointer::None)
+        {
+            return;
+        }
+        let Ok((camera, pose)) = pointer.view.single() else { return };
+        if !camera.is_active || !camera_navigation::game_viewport(win, Some(camera)).contains(cursor) {
+            return;
+        }
+        let Ok(ray) = camera.viewport_to_world(pose, cursor) else { return };
+        if let Some(runtime) = runtime.as_ref() {
+            t.block = workshop.pick(runtime.runtime.world(), ray, pointer.frame.as_deref(), &pointer.surface);
+        } else {
+            workshop.pending_pick = Some(ray);
         }
         return;
     }
@@ -661,7 +717,7 @@ fn input(
         }
         return;
     }
-    if t.release.is_some() || t.queued.is_some() || t.history.is_some() {
+    if t.release.is_some() || t.queued.is_some() || !t.history.is_empty() {
         return;
     }
     if pressed {
@@ -733,6 +789,7 @@ impl Tray {
 }
 
 fn edit(
+    mut commands: Commands,
     mut t: ResMut<Tray>,
     runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
     mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
@@ -743,28 +800,12 @@ fn edit(
         return;
     }
     let before = rt.world().island_dressing_state().and_then(|s| s.village.as_ref()).map(|v| v.revision);
-    if let Some(redo) = t.history.take() {
-        let saved = if redo { t.redo.pop() } else { t.undo.pop() };
-        if let Some(v) = saved {
-            let current = rt.world().village_snapshot();
-            match rt.restore_village(v.clone()) {
-                Ok(()) => {
-                    if redo {
-                        t.undo.push(current)
-                    } else {
-                        t.redo.push(current)
-                    }
-                }
-                Err(e) => {
-                    t.status = e.into();
-                    if redo {
-                        t.redo.push(v)
-                    } else {
-                        t.undo.push(v)
-                    }
-                }
-            }
-        }
+    // Keep successive key presses in order across a worker frame. Apply at
+    // most one restore per frame so a burst doesn't stall the pointer.
+    if let Some(request) = t.history.pop_front() {
+        let current = rt.world().village_snapshot();
+        let caption = t.step_history(request, current, |entry| rt.restore_village(entry));
+        notice::show(&mut commands, caption);
     }
     for a in t.actions(rt.world()) {
         let place = matches!(&a, Shape::Place(_, None));

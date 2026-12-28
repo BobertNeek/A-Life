@@ -2,7 +2,9 @@ use super::*;
 
 fn app() -> App {
     let mut app = App::new();
-    app.init_resource::<Tray>()
+    app.add_message::<bevy::window::WindowEvent>()
+        .insert_resource(creature_grounding::RenderedTerrainSurface::from_meshes([], 0.))
+        .init_resource::<Tray>()
         .init_resource::<hearthling::ferracotta::kiln::Kiln>()
         .init_resource::<Time<Real>>()
         .init_resource::<ButtonInput<KeyCode>>()
@@ -105,6 +107,65 @@ fn path_app(x: f32, focused: bool) -> App {
     tray.act(Action::Toggle);
     tray.act(Action::Tab(Tab::Paths));
     app
+}
+
+#[test]
+fn closed_shaper_queues_the_button_down_ray_even_with_stale_creature_hover() {
+    use bevy::window::WindowEvent;
+    let mut app = path_app(92., true);
+    let w = app.world_mut();
+    w.resource_mut::<Tray>().act(Action::Toggle);
+    let camera = w.query_filtered::<Entity, With<Camera3d>>().single(w).unwrap();
+    w.entity_mut(camera).insert(Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit });
+    let (window, mut win) = w.query::<(Entity, &mut Window)>().single_mut(w).unwrap();
+    let start = win.cursor_position().unwrap();
+    let end = start + Vec2::X * 260.;
+    win.set_cursor_position(Some(end));
+    w.insert_resource(Fvr03ProductionVoxelSelectionResource {
+        hovered: Some(StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(WorldEntityId(77)),
+            chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(0, 0)),
+            tile: None,
+        }),
+        selected: None,
+    });
+    w.write_message(WindowEvent::MouseButtonInput(bevy::input::mouse::MouseButtonInput {
+        button: MouseButton::Left,
+        state: bevy::input::ButtonState::Pressed,
+        window,
+    }));
+    w.write_message(WindowEvent::CursorMoved(bevy::window::CursorMoved {
+        position: end,
+        delta: Some(end - start),
+        window,
+    }));
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    app.update();
+    let ray = app.world().resource::<hearthling::ferracotta::kiln::Kiln>().pending_pick.unwrap();
+    assert!(ray.direction.y < -0.9999, "station sampled the end of the drag: {ray:?}");
+}
+
+#[test]
+fn station_pick_yields_to_planting_and_leading() {
+    for gardening in [false, true] {
+        let mut app = path_app(92., true);
+        let w = app.world_mut();
+        w.resource_mut::<Tray>().act(Action::Toggle);
+        let camera = w.query_filtered::<Entity, With<Camera3d>>().single(w).unwrap();
+        w.entity_mut(camera).insert(Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit });
+        if gardening {
+            w.init_resource::<care_dock::State>();
+            w.resource_mut::<care_dock::State>().garden_armed = true;
+        } else {
+            w.init_resource::<god_hand::HandInteraction>();
+            w.resource_mut::<god_hand::HandInteraction>().leading = Some(WorldEntityId(6));
+        }
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        app.update();
+        assert!(app.world().resource::<hearthling::ferracotta::kiln::Kiln>().pending_pick.is_none());
+        assert!(!app.world().resource::<Tray>().captured());
+    }
 }
 
 fn release_at(x: f32, focused: bool) -> App {
@@ -223,6 +284,54 @@ fn crossing_the_tray_stops_paint_until_a_new_press() {
 }
 
 #[test]
+fn undo_while_the_worker_owns_the_world_cancels_the_new_path_only() {
+    let mut app = path_app(86., true);
+    let mut world = island_world();
+    let before = world.village_snapshot();
+    {
+        let mut tray = app.world_mut().resource_mut::<Tray>();
+        tray.queued = Some((Vec3::new(92., 0., 195.), false));
+        for action in tray.actions(&world) {
+            tray.record(world.shape_island(action).unwrap());
+        }
+    }
+    let first = world.village_snapshot();
+    assert_ne!(first.terrain.finish, before.terrain.finish);
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    app.update();
+    assert!(app.world().resource::<Tray>().queued.is_some());
+    let w = app.world_mut();
+    w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+    let mut keys = w.resource_mut::<ButtonInput<KeyCode>>();
+    keys.press(KeyCode::ControlLeft);
+    keys.press(KeyCode::KeyZ);
+    app.update();
+    let mut tray = app.world_mut().resource_mut::<Tray>();
+    assert!(tray.actions(&world).is_empty());
+    let request = tray.history.pop_front().unwrap();
+    assert_eq!(
+        tray.step_history(request, world.village_snapshot(), |v| world.restore_village(v)),
+        "Unfinished edit cancelled."
+    );
+    assert_eq!(world.village_snapshot().terrain.finish, first.terrain.finish);
+    assert_eq!((tray.undo.len(), tray.redo.len()), (1, 0));
+
+    // Delayed presses don't overwrite one another. A blocked restore consumes
+    // neither the old village nor the player's chance to try again.
+    tray.act(Action::Undo);
+    tray.act(Action::Undo);
+    tray.act(Action::Redo);
+    let request = tray.history.pop_front().unwrap();
+    assert_eq!(tray.step_history(request, world.village_snapshot(), |_| Err("blocked")), "blocked");
+    for expected in [before, first] {
+        let request = tray.history.pop_front().unwrap();
+        tray.step_history(request, world.village_snapshot(), |v| world.restore_village(v));
+        assert_eq!(world.village_snapshot().terrain.finish, expected.terrain.finish);
+    }
+    assert!(tray.history.is_empty());
+}
+
+#[test]
 fn focus_loss_discards_delayed_edits_and_ramp_anchor() {
     let mut app = path_app(92., false);
     let mut tray = app.world_mut().resource_mut::<Tray>();
@@ -230,10 +339,10 @@ fn focus_loss_discards_delayed_edits_and_ramp_anchor() {
     tray.queued = Some((Vec3::ONE, false));
     tray.release = Some(Vec3::X);
     tray.ramp = Some(Vec3::ZERO);
-    tray.history = Some(false);
+    tray.history.push_back(HistoryRequest::Undo);
     app.update();
     let tray = app.world().resource::<Tray>();
-    assert!(tray.open && !tray.down && tray.ramp.is_none() && tray.history.is_none());
+    assert!(tray.open && !tray.down && tray.ramp.is_none() && tray.history.is_empty());
     assert!(tray.queued.is_none() && tray.release.is_none());
 }
 

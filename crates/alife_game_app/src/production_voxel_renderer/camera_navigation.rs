@@ -78,7 +78,7 @@ pub(super) fn frame_creature(projection: &mut Projection) {
 pub(super) struct CameraTravel<'w> {
     map: Option<ResMut<'w, menu::island_map::Glide>>,
     #[cfg(feature = "gpu-runtime")]
-    dock: Option<ResMut<'w, care_dock::State>>,
+    pub(super) dock: Option<ResMut<'w, care_dock::State>>,
 }
 
 impl CameraTravel<'_> {

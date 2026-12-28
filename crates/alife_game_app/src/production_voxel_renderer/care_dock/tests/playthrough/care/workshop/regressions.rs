@@ -36,7 +36,9 @@ struct Trial {
 
 fn pick_station(w: &mut World, kind: &str) {
     let ray = Ray3d::new(station(w, kind) + 10. * Vec3::Y, Dir3::NEG_Y);
-    w.resource_scope(|w, mut kiln: Mut<Kiln>| assert!(kiln.pick(scene(w), ray)));
+    w.resource_scope(|w, mut kiln: Mut<Kiln>| {
+        assert!(kiln.pick(scene(w), ray, w.get_resource::<LiveBrainPresentationFrameResource>(), w.resource()));
+    });
 }
 
 pub(super) fn check_ball_position(w: &mut World, ball: WorldEntityId) {

@@ -64,7 +64,16 @@ impl Kiln {
     pub(in crate::production_voxel_renderer) fn active(&self) -> bool {
         self.screen.is_some() || self.editing.is_some()
     }
-    pub(in crate::production_voxel_renderer) fn pick(&mut self, w: &HeadlessWorld, ray: Ray3d) -> bool {
+    pub(in crate::production_voxel_renderer) fn pick(
+        &mut self,
+        w: &HeadlessWorld,
+        ray: Ray3d,
+        frame: Option<&LiveBrainPresentationFrameResource>,
+        surface: &creature_grounding::RenderedTerrainSurface,
+    ) -> bool {
+        if w.player_held_object().is_some() {
+            return false;
+        }
         let Some(terrain) = w.terrain() else { return false };
         let v = w.village_snapshot();
         let Some((i, t)) = v
@@ -83,6 +92,23 @@ impl Kiln {
             .is_some()
         {
             return false;
+        }
+        // Only a visible station hit needs a body query. Use the hand's entry
+        // distance, including silhouettes with no ground behind the station.
+        // The Kiln's own fixed incubator token must not steal its clicks.
+        if let Some((entry, id, kind, _)) = frame.and_then(|f| {
+            pick_live_object_body_with_chime(
+                &f.current,
+                true,
+                surface,
+                &ray,
+                ray.get_point(t),
+                god_hand::chime_body_pick_id(w),
+            )
+        }) {
+            if entry < f64::from(t) && (kind == WorldObjectKind::Agent || w.can_begin_player_hold(id)) {
+                return false;
+            }
         }
         self.request = Some((i, None));
         true
@@ -165,6 +191,7 @@ fn open(
     schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
     ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
     mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
+    surface: Res<creature_grounding::RenderedTerrainSurface>,
 ) {
     let (Some(mut r), Some(mut schedule), Some(mut ux)) = (runtime, schedule, ux) else { return };
     if kiln.active() || studio.is_open() {
@@ -172,8 +199,8 @@ fn open(
     }
     let w = r.runtime.world();
     if let Some(ray) = kiln.pending_pick.take() {
-        if kiln.request.is_none() && w.player_held_object().is_none() {
-            kiln.pick(w, ray);
+        if kiln.request.is_none() {
+            kiln.pick(w, ray, frame.as_deref(), &surface);
         }
     }
     let Some((piece, dropped)) = kiln.request.take() else { return };
@@ -321,5 +348,85 @@ fn rotated_studio_and_exterior_kiln_have_independent_targets() {
         let ray = Ray3d::new(Vec3::new(x, 8., 0.), Dir3::NEG_Y);
         assert_eq!(hit(&p, 0., ray).is_some(), studio);
         assert_eq!(hit(&k, 0., ray).is_some(), !studio);
+    }
+}
+
+#[test]
+fn station_press_respects_the_front_of_the_body_on_both_sides_of_the_wall() {
+    let config = alife_world::CanonicalNewGameConfig::phase3(20261222, 2).unwrap();
+    let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+    let mut world = alife_world::create_canonical_new_game(&config, &foundation).unwrap().world;
+    world.enable_island_v2_for_new_game().unwrap();
+    let village = world.village_snapshot();
+    let (&studio, p) = village.pieces.iter().find(|(_, p)| p.kind == "studio").unwrap();
+    let mut design = CreatureBlueprint::preset_biped();
+    design.auto_generate_variants();
+    let ball = world.create_studio_ball(studio, Arc::new(design)).unwrap();
+    let surface = creature_grounding::RenderedTerrainSurface::from_meshes([], 0.);
+    let frame = LiveBrainPresentationFrameResource::from_current_frame(
+        LiveBrainPresentationFrame::try_new(vec![], world.tick(), vec![world.entity(ball).unwrap().clone()]).unwrap(),
+    );
+    let pos = world.entity(ball).unwrap().position;
+    let center = Vec3::new(pos.x, pos.y + 0.30, pos.z);
+    let outward = Vec3::new(pos.x - p.x, 0., pos.z - p.z).normalize();
+    for side in [-1., 1.] {
+        // Aim at the same actual doorstep ball from opposite sides of the Studio.
+        let eye = center + outward * (side * 7.) + Vec3::Y * 2.;
+        let ray = Ray3d::new(eye, Dir3::new(center - eye).unwrap());
+        let wall = hit(p, world.terrain().unwrap().surface().bed_height(p.x, p.z).unwrap(), ray).unwrap();
+        let (entry, id, _, _) =
+            pick_live_object_body_with_chime(&frame.current, true, &surface, &ray, ray.get_point(10.), None).unwrap();
+        assert_eq!(id, ball);
+        assert_eq!(entry < f64::from(wall), side > 0.);
+        let mut kiln = Kiln::default();
+        assert_eq!(kiln.pick(&world, ray, Some(&frame), &surface), side < 0.);
+        assert_eq!(kiln.request, (side < 0.).then_some((studio, None)));
+    }
+}
+
+#[test]
+fn station_press_shares_creature_food_and_toy_hits_with_the_hand() {
+    let mut world = alife_world::HeadlessScenarioBuilder::new(17)
+        .agent("walker", OrganismId(1), Vec3f::ZERO)
+        .food("fruit", Vec3f::new(1., 0., 0.), 0.25)
+        .toy("ball", Vec3f::new(2., 0., 0.), true)
+        .build()
+        .unwrap();
+    world.enable_island_v2_for_new_game().unwrap();
+    let surface = creature_grounding::RenderedTerrainSurface::from_meshes([], 0.);
+    let village = world.village_snapshot();
+    for kind in ["studio", KILN] {
+        let (&piece, p) = village.pieces.iter().find(|(_, p)| p.kind == kind).unwrap();
+        let y = world.terrain().unwrap().surface().bed_height(p.x, p.z).unwrap();
+        let ray = Ray3d::new(Vec3::new(p.x, y + 8., p.z), Dir3::NEG_Y);
+        let wall = hit(p, y, ray).unwrap();
+        for label in ["walker", "fruit", "ball"] {
+            let id = world.entity_id(label).unwrap();
+            let mut body = world.entity(id).unwrap().clone();
+            let lift =
+                if body.kind == WorldObjectKind::Agent { 1.35 } else { live_food_projection::keepsake_lift(&body) };
+            for (depth, station_wins) in [(0.1, false), (0.46, true)] {
+                // The center is behind the boundary in both cases. Only the
+                // first body's near surface protrudes through the station.
+                body.position = Vec3f::new(p.x, ray.get_point(wall + depth).y - lift, p.z);
+                let frame = LiveBrainPresentationFrameResource::from_current_frame(
+                    LiveBrainPresentationFrame::try_new(vec![], world.tick(), vec![body.clone()]).unwrap(),
+                );
+                // Both centers lie within the hand picker's 0.5 m allowance.
+                // The station must compare entry distances even on the far hit.
+                let (entry, picked, _, _) =
+                    pick_live_object_body_with_chime(&frame.current, true, &surface, &ray, ray.get_point(wall), None)
+                        .unwrap();
+                assert_eq!(picked, id);
+                assert_eq!(entry > f64::from(wall), station_wins);
+                let mut kiln = Kiln::default();
+                assert_eq!(
+                    kiln.pick(&world, ray, Some(&frame), &surface),
+                    station_wins,
+                    "{kind} {label} depth {depth}"
+                );
+                assert_eq!(kiln.request, station_wins.then_some((piece, None)));
+            }
+        }
     }
 }
