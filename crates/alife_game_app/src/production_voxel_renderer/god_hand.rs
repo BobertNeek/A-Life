@@ -9,7 +9,7 @@ use bevy::{
 };
 
 #[cfg(feature = "gpu-runtime")]
-mod picking;
+pub(super) mod picking;
 mod rig;
 pub(super) use rig::{inspect_skeleton, HandPlayer};
 
@@ -439,6 +439,11 @@ impl HandInteraction {
 
     fn dragged_ground(&self) -> Option<Vec3> {
         self.ground_drag.as_ref().filter(|d| d.active).map(|d| d.point)
+    }
+
+    #[cfg(all(test, feature = "gpu-runtime"))]
+    pub(super) fn rub_origin(&self) -> Option<(WorldEntityId, f32)> {
+        self.rub.map(|rub| (rub.id, rub.anchor_x))
     }
 
     pub(super) fn stroke_target(&self) -> Option<WorldEntityId> {
@@ -1202,7 +1207,7 @@ pub(super) fn input(
     ),
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
-    #[cfg(feature = "gpu-runtime")] picking: picking::HandPicking,
+    #[cfg(feature = "gpu-runtime")] surface: Res<creature_grounding::RenderedTerrainSurface>,
     #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_variables))] creatures: Query<
         (&Fvr04ProductionCreatureVisualMarker, &Transform),
         Without<Fvr03ProductionVoxelCamera>,
@@ -1232,18 +1237,6 @@ pub(super) fn input(
             }
         }
         adopt_restored_hold(&mut hand, runtime.runtime.world());
-    }
-    #[cfg(feature = "gpu-runtime")]
-    let surface = &*picking.surface;
-    #[cfg(feature = "gpu-runtime")]
-    if terrain.is_some() && hand.ground.is_none() && selection.hovered.is_none() && hand.held.is_none() {
-        if let Some(frame) = frame.as_deref() {
-            let target = picking.silhouette(window, &frame.current, || {
-                runtime.as_deref().and_then(|r| chime_body_pick_id(r.runtime.world()))
-            });
-            let press = window.cursor_position().filter(|_| mouse.just_pressed(MouseButton::Left));
-            apply_fvr03_pointer_sample(&mut selection, &mut hand, target, press);
-        }
     }
     hand.right_claimed = mouse.just_pressed(MouseButton::Right) && hand.held.is_some();
     #[cfg(feature = "gpu-runtime")]
@@ -1688,7 +1681,7 @@ pub(super) fn input(
         hand.position = if let Some(id) = contact {
             runtime.runtime.world().entity(id).map(|object| {
                 let scale = creatures.iter().find(|(v, _)| v.stable_id == id).map_or(Vec3::ONE, |(_, tf)| tf.scale);
-                object_contact_position(object, runtime.runtime.world().terrain().is_some(), surface, scale)
+                object_contact_position(object, runtime.runtime.world().terrain().is_some(), &surface, scale)
             })
         } else {
             hand.ground
@@ -1706,7 +1699,7 @@ pub(super) fn input(
             .and_then(|id| runtime.runtime.world().entity(id))
         {
             let center =
-                live_food_projection::care_object_center(ball, runtime.runtime.world().terrain().is_some(), surface);
+                live_food_projection::care_object_center(ball, runtime.runtime.world().terrain().is_some(), &surface);
             hand.position = Some(center + Vec3::Y * live_food_projection::CLAY_OFFSET);
             hand.grip_radius = live_food_projection::CLAY_RADIUS;
             hand.round_carry = true;

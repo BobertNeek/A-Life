@@ -4306,7 +4306,7 @@ fn handle_fvr03_mouse_selection(
     review: Option<Res<graphics_capture::ReviewPointer>>,
     dock: Option<Res<care_dock::State>>,
     windows: bevy::prelude::Query<(Entity, &Window), With<PrimaryWindow>>,
-    cameras: bevy::prelude::Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
+    cameras: bevy::prelude::Query<(&Camera, &GlobalTransform, Option<&Projection>), With<Fvr03ProductionVoxelCamera>>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     mut selection: ResMut<Fvr03ProductionVoxelSelectionResource>,
     highland: Option<Res<creature_grounding::SelectedTerrain>>,
@@ -4324,12 +4324,17 @@ fn handle_fvr03_mouse_selection(
     let press_at =
         if press { windows.single().ok().and_then(|(id, _)| left_press_position(events.read(), id)) } else { None };
     events.clear();
+    // Garden tools need ground hover, but own the click. A restored hold
+    // can also own it before the hand adopts it later this frame.
+    let ordinary = orchard::ordinary_hand(dock);
+    #[cfg(feature = "gpu-runtime")]
+    let ordinary = ordinary && runtime.as_ref().is_none_or(|r| r.runtime.world().player_held_object().is_none());
     let sample = (|| {
         let (_, window) = windows.single().ok()?;
         if blocked {
             return None;
         }
-        let (camera, cam_tf) = cameras.single().ok()?;
+        let (camera, cam_tf, _projection) = cameras.single().ok()?;
         #[cfg(feature = "gpu-runtime")]
         let chime = || runtime.as_ref().and_then(|l| god_hand::chime_body_pick_id(l.runtime.world()));
         #[cfg(not(feature = "gpu-runtime"))]
@@ -4337,51 +4342,51 @@ fn handle_fvr03_mouse_selection(
         let vp = camera_navigation::game_viewport(window, Some(camera));
         let cursor = match &review {
             Some(p) => vp.min + p.0 * vp.size(),
-            None if window.focused => press_at.or_else(|| camera_navigation::viewport_cursor(window, vp))?,
+            None if window.focused => press_at.or_else(|| window.cursor_position())?,
             None => return None,
         };
-        if !vp.contains(cursor) {
+        if !cursor.cmpge(vp.min).all() || !cursor.cmplt(vp.max).all() {
             return None;
         }
-        sample_fvr03_world_pointer(
-            cursor,
-            camera,
-            cam_tf,
+        let ray = camera.viewport_to_world(cam_tf, cursor).ok()?;
+        if let Some((point, target)) = sample_fvr03_world_pointer(
+            &ray,
             Some(&*scene),
             highland.as_ref().map(|t| &t.0),
             frame.as_ref().map(|f| &f.current),
             &surface,
             chime,
-        )
-        .map(|(p, target)| (p, target, cursor))
+        ) {
+            return Some((Some(point), target, cursor));
+        }
+        // Only a real terrain miss can expose a silhouette. Reuse the
+        // admitted ray and leave the hand without a walk or drop point.
+        #[cfg(feature = "gpu-runtime")]
+        if highland.is_some() && ordinary && review.is_none() && hand.held.is_none() {
+            let Projection::Perspective(lens) = _projection? else { return None };
+            let target =
+                god_hand::picking::body_before_far_plane(&frame.as_ref()?.current, &surface, &ray, lens.far, chime())?;
+            return Some((None, target, cursor));
+        }
+        None
     })();
-    hand.ground = sample.map(|(p, _, _)| p);
-    // Armed garden clicks use this hover immediately. Never leave a
-    // deferred pan/selection behind for the next ordinary mouse release.
-    let press = press && dock.is_none_or(|d| !d.garden_armed);
-    // The world may have restored a hold before the hand adopts it this frame.
-    #[cfg(feature = "gpu-runtime")]
-    let press = press && runtime.as_ref().is_none_or(|r| r.runtime.world().player_held_object().is_none());
+    hand.ground = sample.and_then(|(p, _, _)| p);
     apply_fvr03_pointer_sample(
         &mut selection,
         &mut hand,
         sample.map(|(_, target, _)| target),
-        sample.filter(|_| press).map(|(_, _, cursor)| cursor),
+        sample.filter(|_| press && ordinary).map(|(_, _, cursor)| cursor),
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sample_fvr03_world_pointer(
-    cursor: Vec2,
-    camera: &Camera,
-    camera_transform: &GlobalTransform,
+    ray: &bevy::shape::Ray3d,
     scene: Option<&Fvr03ProductionVoxelSceneResource>,
     terrain: Option<&alife_world::WorldTerrain>,
     frame: Option<&LiveBrainPresentationFrame>,
     surface: &creature_grounding::RenderedTerrainSurface,
     chime: impl FnOnce() -> Option<WorldEntityId>,
 ) -> Option<(Vec3, StableVoxelObjectRef)> {
-    let ray = camera.viewport_to_world(camera_transform, cursor).ok()?;
     let position = if let Some(terrain) = terrain {
         let h = terrain.surface().ray_hit(
             Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z),
@@ -4409,7 +4414,7 @@ fn sample_fvr03_world_pointer(
     };
     let chime = chime();
     if let Some((_, id, kind, p)) =
-        frame.and_then(|f| pick_live_object_body_with_chime(f, terrain.is_some(), surface, &ray, position, chime))
+        frame.and_then(|f| pick_live_object_body_with_chime(f, terrain.is_some(), surface, ray, position, chime))
     {
         let t = VoxelTileCoord::new(p.x.floor() as i32, p.z.floor() as i32);
         return Some((
@@ -4429,7 +4434,7 @@ fn sample_fvr03_world_pointer(
     if selected.kind == StableVoxelRefKind::Creature {
         return Some((position, selected));
     }
-    let food = frame.and_then(|f| pick_live_food(f, terrain.is_some(), surface, &ray, position));
+    let food = frame.and_then(|f| pick_live_food(f, terrain.is_some(), surface, ray, position));
     let target = food.map_or(selected, |(_, id, ground)| {
         let t = VoxelTileCoord::new(ground.x.floor() as i32, ground.z.floor() as i32);
         StableVoxelObjectRef {

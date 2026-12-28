@@ -2,44 +2,7 @@
 //! Pick the body without inventing a ground point for walking or dropping.
 use super::*;
 
-#[derive(bevy::ecs::system::SystemParam)]
-pub(in crate::production_voxel_renderer) struct HandPicking<'w, 's> {
-    pub(super) surface: Res<'w, creature_grounding::RenderedTerrainSurface>,
-    views: Query<
-        'w,
-        's,
-        (&'static Camera, &'static GlobalTransform, &'static Projection),
-        With<Fvr03ProductionVoxelCamera>,
-    >,
-    ui: Query<'w, 's, &'static UiPointer>,
-    conversation: Option<Res<'w, ProductionConversationLineageUiState>>,
-    review: Option<Res<'w, graphics_capture::ReviewPointer>>,
-}
-
-impl HandPicking<'_, '_> {
-    pub(super) fn silhouette(
-        &self,
-        window: &Window,
-        frame: &LiveBrainPresentationFrame,
-        chime: impl FnOnce() -> Option<WorldEntityId>,
-    ) -> Option<StableVoxelObjectRef> {
-        if self.review.is_some()
-            || self.ui.iter().any(|i| *i != UiPointer::None)
-            || self.conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts())
-        {
-            return None;
-        }
-        let (camera, pose, Projection::Perspective(lens)) = self.views.single().ok()? else {
-            return None;
-        };
-        let cursor =
-            camera_navigation::viewport_cursor(window, camera_navigation::game_viewport(window, Some(camera)))?;
-        let ray = camera.viewport_to_world(pose, cursor).ok()?;
-        body_before_far_plane(frame, &self.surface, &ray, lens.far, chime())
-    }
-}
-
-fn body_before_far_plane(
+pub(in crate::production_voxel_renderer) fn body_before_far_plane(
     frame: &LiveBrainPresentationFrame,
     surface: &creature_grounding::RenderedTerrainSurface,
     ray: &bevy::shape::Ray3d,

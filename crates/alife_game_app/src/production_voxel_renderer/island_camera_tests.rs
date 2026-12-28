@@ -475,6 +475,126 @@ fn placing_a_gift_keeps_the_recipient_selected_through_obstacles_and_setdown() {
     assert_eq!(selection.selected, Some(creature(2)));
 }
 
+#[cfg(feature = "gpu-runtime")]
+fn portrait_press(start: Vec2) -> (App, Entity, WorldEntityId, WorldEntityId) {
+    use bevy::camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo};
+    use bevy::window::WindowEvent;
+
+    let world = alife_world::HeadlessScenarioBuilder::new(17)
+        .agent("pressed", OrganismId(1), Vec3f::ZERO)
+        .agent("end", OrganismId(2), Vec3f::new(1.5, 0., 0.))
+        .build()
+        .unwrap();
+    let mut app = App::new();
+    app.add_message::<WindowEvent>()
+        .init_resource::<Time<bevy::time::Real>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<god_hand::HandInteraction>()
+        .insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap())
+        .insert_resource(creature_grounding::RenderedTerrainSurface::from_meshes([], 0.))
+        .insert_resource(creature_grounding::SelectedTerrain(flat_terrain(0.)))
+        .insert_resource(camera_scene(ProductionFrontendProfileId::MinimumSettings30x30))
+        .insert_resource(Fvr03ProductionVoxelSelectionResource { selected: None, hovered: None })
+        .insert_resource(Fvr04ProductionCreatureFollowResource { enabled: false, target_stable_id: None })
+        .add_systems(Update, (handle_fvr03_mouse_selection, god_hand::input.run_if(orchard::ordinary_hand)).chain());
+    let w = app.world_mut();
+    let lens = PerspectiveProjection { fov: std::f32::consts::FRAC_PI_2, aspect_ratio: 2., ..default() };
+    let pose = GlobalTransform::from(Transform::from_xyz(0., 1.35, 3.));
+    let camera = Camera {
+        computed: ComputedCameraValues {
+            target_info: Some(RenderTargetInfo { physical_size: UVec2::new(800, 400), scale_factor: 1. }),
+            clip_from_view: lens.get_clip_from_view(),
+            ..default()
+        },
+        ..default()
+    };
+    let end = camera.world_to_viewport(&pose, Vec3::new(1.5, 1.35, 0.)).unwrap();
+    w.spawn((
+        camera,
+        pose,
+        Projection::Perspective(lens),
+        Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit },
+    ));
+    let mut win = Window { focused: true, resolution: (800, 400).into(), ..default() };
+    win.set_cursor_position(Some(end));
+    let window = w.spawn((win, PrimaryWindow)).id();
+    w.write_message(WindowEvent::MouseButtonInput(bevy::input::mouse::MouseButtonInput {
+        button: MouseButton::Left,
+        state: bevy::input::ButtonState::Pressed,
+        window,
+    }));
+    w.write_message(WindowEvent::CursorMoved(bevy::window::CursorMoved {
+        position: end,
+        delta: Some(end - start),
+        window,
+    }));
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    w.resource_mut::<god_hand::HandInteraction>().ground = Some(Vec3::ZERO);
+    (app, window, world.entity_id("pressed").unwrap(), world.entity_id("end").unwrap())
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn portrait_press_keeps_the_first_head_and_stroke_origin_without_ground() {
+    let start = Vec2::new(400., 200.);
+    let (mut app, _, pressed, end) = portrait_press(start);
+    app.update();
+    let hand = app.world().resource::<god_hand::HandInteraction>();
+    assert_eq!(hand.rub_origin(), Some((pressed, start.x)));
+    assert_eq!(hand.ground, None);
+    let selection = app.world().resource::<Fvr03ProductionVoxelSelectionResource>();
+    assert_eq!(selection.selected.unwrap().stable_id, Some(pressed));
+    assert_eq!(selection.hovered, selection.selected);
+    assert_eq!(app.world().resource::<Fvr04ProductionCreatureFollowResource>().target_stable_id, Some(pressed));
+
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().clear();
+    app.update();
+    let selection = app.world().resource::<Fvr03ProductionVoxelSelectionResource>();
+    assert_eq!(selection.hovered.unwrap().stable_id, Some(end));
+    assert_eq!(selection.selected.unwrap().stable_id, Some(pressed));
+    assert!(app.world().resource::<god_hand::HandInteraction>().ground.is_none());
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn portrait_press_cannot_reenter_through_a_blocked_or_missed_ray() {
+    for case in ["outside", "sky", "ui", "speech", "focus", "garden", "held", "review"] {
+        let x = match case {
+            "outside" => 810.,
+            "sky" => 200.,
+            _ => 400.,
+        };
+        let (mut app, window, pressed, _) = portrait_press(Vec2::new(x, 200.));
+        let w = app.world_mut();
+        match case {
+            "ui" => {
+                w.spawn(UiPointer::Pressed);
+            }
+            "speech" => {
+                let mut conversation = ProductionConversationLineageUiState::default();
+                conversation.open_player_speech_input();
+                w.insert_resource(conversation);
+            }
+            "focus" => w.get_mut::<Window>(window).unwrap().focused = false,
+            "garden" => {
+                w.init_resource::<care_dock::State>();
+                w.resource_mut::<care_dock::State>().garden_armed = true;
+            }
+            "held" => w.resource_mut::<god_hand::HandInteraction>().held = Some(pressed),
+            "review" => w.insert_resource(graphics_capture::ReviewPointer(Vec2::splat(0.5))),
+            _ => {}
+        }
+        app.update();
+        let selection = app.world().resource::<Fvr03ProductionVoxelSelectionResource>();
+        assert_eq!(selection.hovered, None, "{case}");
+        assert_eq!(selection.selected, None, "{case}");
+        let hand = app.world().resource::<god_hand::HandInteraction>();
+        assert_eq!(hand.rub_origin(), None, "{case}");
+        assert_eq!(hand.ground, None, "{case}");
+    }
+}
+
 #[test]
 fn left_drag_grips_only_ground_and_releases_without_selecting_the_tile() {
     use god_hand::HandInteraction;
