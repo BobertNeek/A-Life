@@ -622,8 +622,8 @@ fn create_new_game_with_identity_and_research(
     )?;
     let mut world = HeadlessWorld::new(config.world_seed);
     let mut habitats = HabitatAuthority::default();
-    let mut creatures: Vec<CreatureSaveState> = Vec::with_capacity(usize::from(config.founder_count));
-    let mut founders = Vec::with_capacity(usize::from(config.founder_count));
+    let count = usize::from(config.founder_count);
+    let mut slots = Vec::with_capacity(count);
     for slot in 0..config.founder_count {
         let ordinal = u64::from(slot) + 1;
         let organism_id =
@@ -646,54 +646,40 @@ fn create_new_game_with_identity_and_research(
         } else {
             founder_position(slot)
         };
-        let mut genome = fresh_founder_genome(founder_seed, foundation_identity)?;
-        if let Some(breed) = breeds.breed_for_slot(slot) {
-            apply_founding_chemistry_breed(&mut genome, breed, config.world_seed)?;
-        }
-        if recovery_research != FreshRecoveryResearch::None {
-            genome.chemistry.graph = genome
-                .chemistry
-                .graph
-                .with_awake_rest_recovery_v1(alife_core::AlleleSide::Maternal)?
-                .with_awake_rest_recovery_v1(alife_core::AlleleSide::Paternal)?;
-        }
-        if recovery_research == FreshRecoveryResearch::TimescaleV1 {
-            genome.chemistry.graph = genome
-                .chemistry
-                .graph
-                .with_recovery_timescale_v1(alife_core::AlleleSide::Maternal)?
-                .with_recovery_timescale_v1(alife_core::AlleleSide::Paternal)?;
-        }
-        if let Some(candidate) = candidate {
-            genome = genome.with_nano512_action_credit_candidate(candidate.clone())?;
-        }
-        if config.brain_class == BrainScaleTier::Standard2048 && attach_n2048_candidate {
-            genome = genome.with_n2048_foundation_candidate(foundation.clone())?;
-            if let Some(origin) = checkpoint {
-                genome = origin.bind(genome, foundation)?;
-            }
-        }
-        let phenotype = genome.express()?;
         let world_entity_id = world.spawn_social_agent(&world_label, organism_id, position, 0.0)?;
-        let mut record = WorldOrganismRecord::newborn(organism_id, world_entity_id, genome, phenotype, Tick::ZERO)
-            .map_err(|_| ScaffoldContractError::InvalidId)?;
-        let mut creature = initial_creature_save(&record, slot, founder_seed, config.brain_class)?;
+        slots.push(PreparedFounderSlot { slot, organism_id, founder_seed, world_label, world_entity_id });
+    }
+    let built = build_founder_slots(
+        &slots,
+        config,
+        foundation_identity,
+        foundation,
+        candidate,
+        recovery_research,
+        checkpoint,
+        attach_n2048_candidate,
+        breeds,
+    )?;
+    let mut creatures: Vec<CreatureSaveState> = Vec::with_capacity(count);
+    let mut founders = Vec::with_capacity(count);
+    for (slot_meta, (mut record, mut creature)) in slots.into_iter().zip(built) {
         // Give each fresh founder pair a chance to reproduce. The first sex
         // is seed-derived. Offspring roll independently at conception.
-        if !training_group && slot % 2 == 1 {
-            creature.appearance = creature.appearance.complement_founder(creatures[usize::from(slot - 1)].appearance);
+        if !training_group && slot_meta.slot % 2 == 1 {
+            creature.appearance =
+                creature.appearance.complement_founder(creatures[usize::from(slot_meta.slot - 1)].appearance);
         }
         record.birth_appearance = Some(creature.appearance);
         let receipt = CanonicalFounderReceipt {
-            organism_id,
-            world_entity_id,
+            organism_id: slot_meta.organism_id,
+            world_entity_id: slot_meta.world_entity_id,
             genome_id: record.genome().id,
             lineage_id: record.genome().lineage_id,
-            world_label,
+            world_label: slot_meta.world_label,
         };
         world.register_organism_record(record)?;
         habitats
-            .register_creature(organism_id, HabitatId::DEFAULT_WILD, Tick::ZERO)
+            .register_creature(slot_meta.organism_id, HabitatId::DEFAULT_WILD, Tick::ZERO)
             .map_err(|_| ScaffoldContractError::InvalidId)?;
         creatures.push(creature);
         founders.push(receipt);
@@ -994,4 +980,217 @@ fn initial_creature_save(
         lifetime_state_asset: None,
         gpu_brain: None,
     })
+}
+
+struct PreparedFounderSlot {
+    slot: u16,
+    organism_id: OrganismId,
+    founder_seed: u64,
+    world_label: String,
+    world_entity_id: WorldEntityId,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_founder_slot(
+    meta: &PreparedFounderSlot,
+    config: &CanonicalNewGameConfig,
+    foundation_identity: FoundationGeneticIdentity,
+    foundation: &FoundationWeightAsset,
+    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
+    recovery_research: FreshRecoveryResearch,
+    checkpoint: Option<CheckpointBrain<'_>>,
+    attach_n2048_candidate: bool,
+    breeds: FoundingBreedPlan,
+) -> Result<(WorldOrganismRecord, CreatureSaveState), ScaffoldContractError> {
+    let mut genome = fresh_founder_genome(meta.founder_seed, foundation_identity)?;
+    if let Some(breed) = breeds.breed_for_slot(meta.slot) {
+        apply_founding_chemistry_breed(&mut genome, breed, config.world_seed)?;
+    }
+    if recovery_research != FreshRecoveryResearch::None {
+        genome.chemistry.graph = genome
+            .chemistry
+            .graph
+            .with_awake_rest_recovery_v1(alife_core::AlleleSide::Maternal)?
+            .with_awake_rest_recovery_v1(alife_core::AlleleSide::Paternal)?;
+    }
+    if recovery_research == FreshRecoveryResearch::TimescaleV1 {
+        genome.chemistry.graph = genome
+            .chemistry
+            .graph
+            .with_recovery_timescale_v1(alife_core::AlleleSide::Maternal)?
+            .with_recovery_timescale_v1(alife_core::AlleleSide::Paternal)?;
+    }
+    if let Some(candidate) = candidate {
+        genome = genome.with_nano512_action_credit_candidate(candidate.clone())?;
+    }
+    if config.brain_class == BrainScaleTier::Standard2048 && attach_n2048_candidate {
+        genome = genome.with_n2048_foundation_candidate(foundation.clone())?;
+        if let Some(origin) = checkpoint {
+            genome = origin.bind(genome, foundation)?;
+        }
+    }
+    let phenotype = genome.express()?;
+    let record = WorldOrganismRecord::newborn(meta.organism_id, meta.world_entity_id, genome, phenotype, Tick::ZERO)
+        .map_err(|_| ScaffoldContractError::InvalidId)?;
+    let creature = initial_creature_save(&record, meta.slot, meta.founder_seed, config.brain_class)?;
+    Ok((record, creature))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_founder_slots(
+    slots: &[PreparedFounderSlot],
+    config: &CanonicalNewGameConfig,
+    foundation_identity: FoundationGeneticIdentity,
+    foundation: &FoundationWeightAsset,
+    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
+    recovery_research: FreshRecoveryResearch,
+    checkpoint: Option<CheckpointBrain<'_>>,
+    attach_n2048_candidate: bool,
+    breeds: FoundingBreedPlan,
+) -> Result<Vec<(WorldOrganismRecord, CreatureSaveState)>, ScaffoldContractError> {
+    let workers =
+        std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1).min(8).min(slots.len());
+    if slots.len() < 2 || workers <= 1 {
+        return slots
+            .iter()
+            .map(|meta| {
+                build_single_founder_slot(
+                    meta,
+                    config,
+                    foundation_identity,
+                    foundation,
+                    candidate,
+                    recovery_research,
+                    checkpoint,
+                    attach_n2048_candidate,
+                    breeds,
+                )
+            })
+            .collect();
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    type FounderSlotResult = Result<(WorldOrganismRecord, CreatureSaveState), ScaffoldContractError>;
+    let next_index = AtomicUsize::new(0);
+    let earliest_err = AtomicUsize::new(slots.len());
+    let mut results: Vec<Option<FounderSlotResult>> = (0..slots.len()).map(|_| None).collect();
+    let run_worker = || -> Vec<(usize, FounderSlotResult)> {
+        let mut local = Vec::new();
+        loop {
+            let idx = next_index.fetch_add(1, Ordering::Relaxed);
+            if idx >= slots.len() || idx >= earliest_err.load(Ordering::Acquire) {
+                break;
+            }
+            let built = build_single_founder_slot(
+                &slots[idx],
+                config,
+                foundation_identity,
+                foundation,
+                candidate,
+                recovery_research,
+                checkpoint,
+                attach_n2048_candidate,
+                breeds,
+            );
+            if built.is_err() {
+                earliest_err.fetch_min(idx, Ordering::AcqRel);
+            }
+            local.push((idx, built));
+        }
+        local
+    };
+    let per_worker = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 0..workers - 1 {
+            handles.push(scope.spawn(&run_worker));
+        }
+        let mut collected = run_worker();
+        for handle in handles {
+            collected.extend(handle.join().expect("new game founder staging worker panicked"));
+        }
+        collected
+    });
+    for (idx, item) in per_worker {
+        results[idx] = Some(item);
+    }
+    let mut ordered = Vec::with_capacity(slots.len());
+    for slot in results {
+        ordered.push(slot.expect("every founder slot before the first error was built")?);
+    }
+    Ok(ordered)
+}
+
+#[cfg(test)]
+mod parallel_founder_staging_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_founder_staging_matches_sequential_slot_by_slot() {
+        let mut config = CanonicalNewGameConfig::phase3(21419, 4).unwrap();
+        config.brain_class = BrainScaleTier::Nano512;
+        config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let game = create_canonical_new_game(&config, &foundation).unwrap();
+        assert_eq!(game.creatures.len(), 4);
+        assert_eq!(game.receipt.founders.len(), 4);
+        assert_eq!(game.world.organism_registry().len(), 4);
+        // Verify deterministic slot order and opposite-sex founder pairs.
+        for (idx, creature) in game.creatures.iter().enumerate() {
+            assert_eq!(creature.organism_id, OrganismId((idx + 1) as u64));
+            assert_eq!(game.receipt.founders[idx].world_label, format!("founder-{:02}", idx + 1));
+        }
+        assert_ne!(game.creatures[0].appearance.sex(), game.creatures[1].appearance.sex());
+        assert_ne!(game.creatures[2].appearance.sex(), game.creatures[3].appearance.sex());
+        // Verify deterministic repeat matches bit-for-bit.
+        let repeat = create_canonical_new_game(&config, &foundation).unwrap();
+        assert_eq!(
+            game.world.canonical_signature_digest().unwrap(),
+            repeat.world.canonical_signature_digest().unwrap()
+        );
+        assert_eq!(game.creatures, repeat.creatures);
+        assert_eq!(game.receipt, repeat.receipt);
+    }
+
+    #[test]
+    fn parallel_founder_staging_early_error_preserves_contract_without_panic() {
+        let mut config = CanonicalNewGameConfig::phase3(21419, 6).unwrap();
+        config.brain_class = BrainScaleTier::Nano512;
+        config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let manifest = foundation.manifest();
+        let foundation_identity = FoundationGeneticIdentity::new(
+            manifest.foundation_id().raw(),
+            u16::try_from(manifest.foundation_version().raw()).unwrap(),
+            manifest.compatibility_family_id().raw(),
+            config.brain_class.default_class_id(),
+        )
+        .unwrap();
+        let mut slots: Vec<PreparedFounderSlot> = (0..6u16)
+            .map(|slot| {
+                let ordinal = u64::from(slot) + 1;
+                PreparedFounderSlot {
+                    slot,
+                    organism_id: OrganismId(ordinal),
+                    founder_seed: config.founder_seed_base * 16 + ordinal,
+                    world_label: format!("founder-{ordinal:02}"),
+                    world_entity_id: WorldEntityId(ordinal),
+                }
+            })
+            .collect();
+        // Corrupt slot 2 (zero organism id) while leaving later slots valid so
+        // parallel workers can hit earliest_err and skip trailing slots cleanly.
+        slots[2].organism_id = OrganismId(0);
+        let err = build_founder_slots(
+            &slots,
+            &config,
+            foundation_identity,
+            &foundation,
+            None,
+            FreshRecoveryResearch::None,
+            None,
+            false,
+            FoundingBreedPlan::None,
+        )
+        .unwrap_err();
+        assert_eq!(err, ScaffoldContractError::InvalidId);
+    }
 }

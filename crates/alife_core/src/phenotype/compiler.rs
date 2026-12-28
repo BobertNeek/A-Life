@@ -281,6 +281,47 @@ impl PhenotypeCompiler {
     ) -> Result<BrainPhenotype, ScaffoldContractError> {
         Self::compile(genome, capacity, development, sensor_profile)
     }
+    /// Builds the exact validated compiler inputs that `compile_from_foundation_asset`
+    /// uses without compiling synapses.
+    pub fn compiler_inputs_for_foundation_asset(
+        genome: &BrainGenome,
+        capacity: &BrainCapacityClass,
+        development: &DevelopmentState,
+        sensor_profile: SensorProfile,
+        foundation: &FoundationWeightAsset,
+    ) -> Result<PhenotypeCompilerInputs, ScaffoldContractError> {
+        // Archived motion founders have no corresponding built-in to migrate.
+        // Reconstruct the exact candidate binding, including its profile and bytes.
+        if sensor_profile.uses_gaze_motion() || foundation.manifest().sensor_profile().uses_gaze_motion() {
+            return PhenotypeCompilerInputs::try_new_with_n2048_candidate(
+                genome.clone(),
+                capacity,
+                development.clone(),
+                sensor_profile,
+                foundation.clone(),
+            );
+        }
+        if capacity.id() == BrainCapacityClass::N2048_ID
+            && MigratedN2048FoundationV1Descriptor::recognizes_source_asset(sensor_profile, foundation)?
+        {
+            let descriptor = MigratedN2048FoundationV1Descriptor::for_asset(capacity, sensor_profile, foundation)?;
+            return PhenotypeCompilerInputs::try_new_with_migrated_n2048_foundation_v1(
+                genome.clone(),
+                capacity,
+                development.clone(),
+                sensor_profile,
+                descriptor,
+            );
+        }
+        let foundation_abi = FoundationAbiBinding::canonical_for_foundation_asset(capacity, foundation)?;
+        PhenotypeCompilerInputs::try_new_with_foundation_abi(
+            genome.clone(),
+            capacity,
+            development.clone(),
+            sensor_profile,
+            foundation_abi,
+        )
+    }
     pub fn compile_from_foundation_asset(
         genome: &BrainGenome,
         capacity: &BrainCapacityClass,
@@ -288,39 +329,11 @@ impl PhenotypeCompiler {
         sensor_profile: SensorProfile,
         foundation: &FoundationWeightAsset,
     ) -> Result<BrainPhenotype, ScaffoldContractError> {
-        // Archived motion founders have no corresponding built-in to migrate.
-        // Reconstruct the exact candidate binding, including its profile and bytes.
+        let inputs =
+            Self::compiler_inputs_for_foundation_asset(genome, capacity, development, sensor_profile, foundation)?;
         if sensor_profile.uses_gaze_motion() || foundation.manifest().sensor_profile().uses_gaze_motion() {
-            let inputs = PhenotypeCompilerInputs::try_new_with_n2048_candidate(
-                genome.clone(),
-                capacity,
-                development.clone(),
-                sensor_profile,
-                foundation.clone(),
-            )?;
             return Self::compile_validated(&inputs, capacity);
         }
-        if capacity.id() == BrainCapacityClass::N2048_ID
-            && MigratedN2048FoundationV1Descriptor::recognizes_source_asset(sensor_profile, foundation)?
-        {
-            let descriptor = MigratedN2048FoundationV1Descriptor::for_asset(capacity, sensor_profile, foundation)?;
-            let inputs = PhenotypeCompilerInputs::try_new_with_migrated_n2048_foundation_v1(
-                genome.clone(),
-                capacity,
-                development.clone(),
-                sensor_profile,
-                descriptor,
-            )?;
-            return super::construction::compile_with_foundation_asset(&inputs, capacity, foundation);
-        }
-        let foundation_abi = FoundationAbiBinding::canonical_for_foundation_asset(capacity, foundation)?;
-        let inputs = PhenotypeCompilerInputs::try_new_with_foundation_abi(
-            genome.clone(),
-            capacity,
-            development.clone(),
-            sensor_profile,
-            foundation_abi,
-        )?;
         super::construction::compile_with_foundation_asset(&inputs, capacity, foundation)
     }
     pub fn compile_from_legacy_nano512_compatibility_asset(

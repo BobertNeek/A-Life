@@ -144,7 +144,17 @@ fn compile_inner(
         }
         compose_weights(inputs, asset, overlay_seed, &projections, &mut synapses)?;
     }
-    let plan = BrainPhenotype::try_new(
+    // When non-legacy foundation weights will immediately overwrite the
+    // procedural synapses, defer the full phenotype hash and validation pass
+    // until `with_foundation_weights` authenticates the final weighted plan.
+    // Nano512 readout/action-credit assets validate against the full pre-weight
+    // phenotype value, so they keep the immediate finalization path.
+    let defer_final_validation = foundation.is_some_and(|asset| {
+        legacy.is_none()
+            && !matches!(inputs.foundation_abi(), crate::FoundationAbiSelection::Nano512ActionCreditCandidateV2(_))
+            && !asset.is_nano512_readout_candidate()
+    });
+    let mut plan = BrainPhenotype::try_new_assembled(
         inputs,
         capacity,
         execution.max_neurons(),
@@ -164,6 +174,9 @@ fn compile_inner(
         budgets,
         None,
     )?;
+    if !defer_final_validation {
+        plan.finalize_and_validate(capacity)?;
+    }
     if let Some(asset) = foundation.filter(|_| legacy.is_none()) {
         if let Some(descriptor) = migrated {
             descriptor.validate_source_asset(asset)?;

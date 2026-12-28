@@ -92,11 +92,11 @@ impl GpuCheckpointAssetStore {
         Ok((asset_ref, entry))
     }
 
-    pub(crate) fn read_json<T: DeserializeOwned>(
+    pub(crate) fn read_verified_bytes(
         &self,
         manifest: &AssetManifest,
         asset_ref: &GpuBrainAssetRef,
-    ) -> Result<(T, Vec<u8>), GameAppShellError> {
+    ) -> Result<Vec<u8>, GameAppShellError> {
         asset_ref.validate()?;
         let entry = manifest
             .entries
@@ -130,6 +130,15 @@ impl GpuCheckpointAssetStore {
             }
             .into());
         }
+        Ok(bytes)
+    }
+
+    pub(crate) fn read_json<T: DeserializeOwned>(
+        &self,
+        manifest: &AssetManifest,
+        asset_ref: &GpuBrainAssetRef,
+    ) -> Result<(T, Vec<u8>), GameAppShellError> {
+        let bytes = self.read_verified_bytes(manifest, asset_ref)?;
         Ok((serde_json::from_slice(&bytes)?, bytes))
     }
 }

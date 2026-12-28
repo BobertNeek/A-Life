@@ -246,7 +246,7 @@ impl AssetManifest {
         let manifest: Self = serde_json::from_str(&text)?;
         Ok(manifest)
     }
-    pub fn validate_with_root(&self, root: impl AsRef<Path>) -> Result<(), PersistenceError> {
+    pub fn validate_in_memory(&self) -> Result<(), PersistenceError> {
         require_named_schema(
             &self.schema,
             P34_ASSET_MANIFEST_SCHEMA,
@@ -255,13 +255,92 @@ impl AssetManifest {
         )?;
         let mut ids = BTreeSet::new();
         for entry in &self.entries {
-            entry.validate(root.as_ref())?;
-            if !ids.insert(entry.asset_id.clone()) {
+            entry.validate_in_memory()?;
+            if !ids.insert(entry.asset_id.as_str()) {
                 return Err(PersistenceError::InvalidAssetManifest {
                     asset_id: entry.asset_id.clone(),
                     message: "duplicate asset id",
                 });
             }
+        }
+        Ok(())
+    }
+    pub fn validate_with_root(&self, root: impl AsRef<Path>) -> Result<(), PersistenceError> {
+        require_named_schema(
+            &self.schema,
+            P34_ASSET_MANIFEST_SCHEMA,
+            self.schema_version,
+            P34_ASSET_MANIFEST_SCHEMA_VERSION,
+        )?;
+        let root = root.as_ref();
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(8)
+            .min(self.entries.len());
+        if self.entries.len() < 4 || workers <= 1 {
+            let mut ids = BTreeSet::new();
+            for entry in &self.entries {
+                entry.validate(root)?;
+                if !ids.insert(entry.asset_id.as_str()) {
+                    return Err(PersistenceError::InvalidAssetManifest {
+                        asset_id: entry.asset_id.clone(),
+                        message: "duplicate asset id",
+                    });
+                }
+            }
+            return Ok(());
+        }
+        self.validate_entries_parallel(root, workers)
+    }
+    fn validate_entries_parallel(&self, root: &Path, workers: usize) -> Result<(), PersistenceError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let entries = &self.entries;
+        let next_index = AtomicUsize::new(0);
+        let earliest_err = AtomicUsize::new(entries.len());
+        let worker_body = || -> Option<(usize, PersistenceError)> {
+            let mut local_first: Option<(usize, PersistenceError)> = None;
+            loop {
+                let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                if idx >= entries.len() || idx >= earliest_err.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Err(err) = entries[idx].validate(root) {
+                    earliest_err.fetch_min(idx, Ordering::AcqRel);
+                    if local_first.as_ref().is_none_or(|(best, _)| idx < *best) {
+                        local_first = Some((idx, err));
+                    }
+                }
+            }
+            local_first
+        };
+        let first_err = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for _ in 0..workers.saturating_sub(1) {
+                handles.push(scope.spawn(&worker_body));
+            }
+            let mut best = worker_body();
+            for handle in handles {
+                if let Some((idx, err)) = handle.join().expect("asset manifest validation worker panicked") {
+                    if best.as_ref().is_none_or(|(b, _)| idx < *b) {
+                        best = Some((idx, err));
+                    }
+                }
+            }
+            best
+        });
+        let stop_at = first_err.as_ref().map_or(entries.len(), |(idx, _)| *idx);
+        let mut ids = BTreeSet::new();
+        for entry in &entries[..stop_at] {
+            if !ids.insert(entry.asset_id.as_str()) {
+                return Err(PersistenceError::InvalidAssetManifest {
+                    asset_id: entry.asset_id.clone(),
+                    message: "duplicate asset id",
+                });
+            }
+        }
+        if let Some((_, err)) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -277,7 +356,7 @@ impl AssetManifest {
 }
 
 impl AssetManifestEntry {
-    fn validate(&self, root: &Path) -> Result<(), PersistenceError> {
+    fn validate_in_memory(&self) -> Result<(), PersistenceError> {
         if self.asset_id.is_empty() || self.schema_version == 0 {
             return Err(PersistenceError::InvalidAssetManifest {
                 asset_id: self.asset_id.clone(),
@@ -287,6 +366,11 @@ impl AssetManifestEntry {
         self.digest.validate_format()?;
         let relative = Path::new(&self.relative_path);
         validate_relative_path(&self.asset_id, relative)?;
+        Ok(())
+    }
+    fn validate(&self, root: &Path) -> Result<(), PersistenceError> {
+        self.validate_in_memory()?;
+        let relative = Path::new(&self.relative_path);
         let path = root.join(relative);
         // Size and contents must come from the same open file. Only a missing
         // file permits an optional entry to skip validation.
@@ -1481,6 +1565,16 @@ impl PortableSaveFile {
         atomic_save::write(path.as_ref(), self)
     }
     pub fn validate_with_asset_root(&self, root: impl AsRef<Path>) -> Result<(), PersistenceError> {
+        self.validate_inner(Some(root.as_ref()))
+    }
+    /// Validate every in-memory save, world, creature, habitat, and reference
+    /// invariant without re-hashing unchanged asset files on disk. Callers must
+    /// only use this when `self.assets` has already been verified against the
+    /// same asset root for this save generation.
+    pub fn validate_in_memory_contract(&self) -> Result<(), PersistenceError> {
+        self.validate_inner(None)
+    }
+    fn validate_inner(&self, root: Option<&Path>) -> Result<(), PersistenceError> {
         require_named_schema(&self.schema, P34_SAVE_FILE_SCHEMA, self.schema_version, P34_SAVE_FILE_SCHEMA_VERSION)?;
         if self.save_id.is_empty() || self.deterministic_seed == 0 {
             return Err(PersistenceError::InvalidConfig {
@@ -1506,18 +1600,24 @@ impl PortableSaveFile {
                 });
             }
         }
-        self.assets.validate_with_root(root.as_ref())?;
+        if let Some(root) = root {
+            self.assets.validate_with_root(root)?;
+        } else {
+            self.assets.validate_in_memory()?;
+        }
         self.world.validate()?;
         self.adapter_remap.validate()?;
         self.school.validate()?;
         require_version(SchemaKind::PackedLog, PACKED_EXPERIENCE_SCHEMA_VERSION, self.packed_log_schema_version)?;
         for creature in &self.creatures {
             creature.validate(&self.assets, self.world.seed)?;
-            if creature.composite_genetics.is_some() {
-                self.load_composite_genetic_birth(creature.organism_id, root.as_ref())?;
-            }
-            if creature.lifetime_state_asset.is_some() {
-                self.load_creature_lifetime_state(creature.organism_id, root.as_ref())?;
+            if let Some(root) = root {
+                if creature.composite_genetics.is_some() {
+                    self.load_composite_genetic_birth(creature.organism_id, root)?;
+                }
+                if creature.lifetime_state_asset.is_some() {
+                    self.load_creature_lifetime_state(creature.organism_id, root)?;
+                }
             }
         }
         self.validate_creature_summaries_against_organism_records()?;
@@ -1720,16 +1820,31 @@ impl PortableSaveFile {
         }
     }
     pub fn with_migrated_voxel_backend(&self, profile_id: PersistentVoxelProfileId) -> Result<Self, PersistenceError> {
-        let mut migrated = self.clone();
-        let regenerate = migrated.world.voxel_backend.as_ref().is_none_or(|backend| backend.profile_id != profile_id);
+        self.clone().into_migrated_voxel_backend(profile_id)
+    }
+    pub fn into_migrated_voxel_backend(
+        mut self,
+        profile_id: PersistentVoxelProfileId,
+    ) -> Result<Self, PersistenceError> {
+        let regenerate = self.world.voxel_backend.as_ref().is_none_or(|backend| backend.profile_id != profile_id);
         if regenerate {
-            migrated.world.voxel_backend = Some(
-                migrated_voxel_backend_for_world(&migrated.world, profile_id).map_err(PersistenceError::Contract)?,
-            );
+            self.world.voxel_backend =
+                Some(migrated_voxel_backend_for_world(&self.world, profile_id).map_err(PersistenceError::Contract)?);
         }
-        Ok(migrated)
+        Ok(self)
     }
     pub fn with_gpu_runtime_state(&self, gpu_runtime: GpuRuntimeSaveState) -> Result<Self, PersistenceError> {
+        self.validate_gpu_runtime_state(&gpu_runtime)?;
+        let mut save = self.clone();
+        save.gpu_runtime = Some(gpu_runtime);
+        Ok(save)
+    }
+    pub fn into_gpu_runtime_state(mut self, gpu_runtime: GpuRuntimeSaveState) -> Result<Self, PersistenceError> {
+        self.validate_gpu_runtime_state(&gpu_runtime)?;
+        self.gpu_runtime = Some(gpu_runtime);
+        Ok(self)
+    }
+    fn validate_gpu_runtime_state(&self, gpu_runtime: &GpuRuntimeSaveState) -> Result<(), PersistenceError> {
         gpu_runtime.validate()?;
         if gpu_runtime.last_safe_checkpoint.save_id != self.save_id
             || gpu_runtime.last_safe_checkpoint.world_tick != self.world.tick
@@ -1739,9 +1854,7 @@ impl PortableSaveFile {
                 message: "GPU runtime checkpoint must match save id and world tick",
             });
         }
-        let mut save = self.clone();
-        save.gpu_runtime = Some(gpu_runtime);
-        Ok(save)
+        Ok(())
     }
 }
 
@@ -2550,5 +2663,148 @@ mod terrain_persistence_tests {
         legacy.as_object_mut().unwrap().remove("player_hold");
         let legacy: WorldSaveState = serde_json::from_value(legacy).unwrap();
         assert_eq!(legacy.restore().unwrap().player_held_object(), None);
+    }
+}
+
+#[cfg(test)]
+mod manifest_validation_tests {
+    use super::*;
+
+    fn write_entry(root: &Path, id: &str, rel: &str, body: &[u8]) -> AssetManifestEntry {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+        AssetManifestEntry {
+            asset_id: id.to_string(),
+            kind: AssetKind::Other,
+            relative_path: rel.to_string(),
+            digest: PortableAssetDigest::for_file(&path).unwrap(),
+            presence: AssetPresence::Required,
+            schema_version: 1,
+            size_bytes: Some(body.len() as u64),
+            provenance: None,
+        }
+    }
+
+    #[test]
+    fn parallel_manifest_validation_preserves_exact_error_and_duplicate_precedence() {
+        let dir = alife_storage::TemporaryDirectory::new().unwrap();
+        let root = dir.path();
+        let mut manifest = AssetManifest::empty();
+        for i in 0..16 {
+            let body = format!("{{\"index\":{i}}}\n");
+            manifest.entries.push(write_entry(
+                root,
+                &format!("asset-{i:02}"),
+                &format!("bank/item-{i:02}.json"),
+                body.as_bytes(),
+            ));
+        }
+        manifest.entries.push(AssetManifestEntry {
+            asset_id: "optional-absent".to_string(),
+            kind: AssetKind::Other,
+            relative_path: "bank/optional-missing.json".to_string(),
+            digest: PortableAssetDigest::for_bytes(b"{}"),
+            presence: AssetPresence::Optional,
+            schema_version: 1,
+            size_bytes: Some(2),
+            provenance: None,
+        });
+        manifest.validate_with_root(root).unwrap();
+        manifest.validate_entries_parallel(root, 4).unwrap();
+
+        // An earlier duplicate ID beats a later missing required file.
+        let mut dup_before_missing = manifest.clone();
+        dup_before_missing.entries[3].asset_id = dup_before_missing.entries[1].asset_id.clone();
+        dup_before_missing.entries[12].relative_path = "bank/does-not-exist.json".to_string();
+        assert!(matches!(
+            dup_before_missing.validate_entries_parallel(root, 4),
+            Err(PersistenceError::InvalidAssetManifest { ref asset_id, message: "duplicate asset id" })
+                if asset_id == "asset-01"
+        ));
+
+        // An earlier digest mismatch beats both a later missing file and a later duplicate ID.
+        let mut digest_before_dup = manifest.clone();
+        digest_before_dup.entries[2].digest = PortableAssetDigest::for_bytes(b"different");
+        digest_before_dup.entries[6].asset_id = digest_before_dup.entries[0].asset_id.clone();
+        digest_before_dup.entries[10].relative_path = "bank/missing.json".to_string();
+        assert!(matches!(
+            digest_before_dup.validate_entries_parallel(root, 4),
+            Err(PersistenceError::DigestMismatch { ref asset_id, .. }) if asset_id == "asset-02"
+        ));
+
+        // Same-index entry error beats duplicate ID at the same index (matching sequential check order).
+        let mut same_index_missing_and_dup = manifest.clone();
+        same_index_missing_and_dup.entries[3].asset_id = same_index_missing_and_dup.entries[1].asset_id.clone();
+        same_index_missing_and_dup.entries[3].relative_path = "bank/same-index-missing.json".to_string();
+        assert!(matches!(
+            same_index_missing_and_dup.validate_entries_parallel(root, 4),
+            Err(PersistenceError::MissingRequiredAsset { ref asset_id, .. }) if asset_id == "asset-01"
+        ));
+
+        // A required missing asset still fails with MissingRequiredAsset.
+        let mut required_missing = manifest;
+        required_missing.entries[11].relative_path = "bank/missing-required.json".to_string();
+        assert!(matches!(
+            required_missing.validate_entries_parallel(root, 4),
+            Err(PersistenceError::MissingRequiredAsset { ref asset_id, .. }) if asset_id == "asset-11"
+        ));
+    }
+
+    #[test]
+    fn in_memory_save_validation_and_into_migrations_preserve_contract() {
+        let world = crate::HeadlessScenarioBuilder::new(91).food("berry", Vec3f::ZERO, 0.5).build().unwrap();
+        let save = PortableSaveFile::from_headless_world(
+            "save-91",
+            &world,
+            RuntimeConfig::deterministic_default(91, BrainScaleTier::Nano512),
+            AssetManifest::empty(),
+            Vec::new(),
+        )
+        .unwrap();
+        let cloned = save.with_migrated_voxel_backend(PersistentVoxelProfileId::Balanced1080p).unwrap();
+        let moved = save.clone().into_migrated_voxel_backend(PersistentVoxelProfileId::Balanced1080p).unwrap();
+        assert_eq!(moved, cloned);
+        moved.validate_in_memory_contract().unwrap();
+
+        let valid_entry = AssetManifestEntry {
+            asset_id: "asset-a".to_string(),
+            kind: AssetKind::Other,
+            relative_path: "bank/a.json".to_string(),
+            digest: PortableAssetDigest::for_bytes(b"{}"),
+            presence: AssetPresence::Required,
+            schema_version: 1,
+            size_bytes: Some(2),
+            provenance: None,
+        };
+        let mut dup_assets = moved.clone();
+        dup_assets.assets.entries = vec![valid_entry.clone(), valid_entry.clone()];
+        assert!(matches!(
+            dup_assets.validate_in_memory_contract(),
+            Err(PersistenceError::InvalidAssetManifest { ref asset_id, message: "duplicate asset id" })
+                if asset_id == "asset-a"
+        ));
+
+        let mut traversal_assets = moved.clone();
+        let mut traversal = valid_entry.clone();
+        traversal.relative_path = "../escape.json".to_string();
+        traversal_assets.assets.entries = vec![traversal];
+        assert!(matches!(
+            traversal_assets.validate_in_memory_contract(),
+            Err(PersistenceError::InvalidAssetManifest { ref asset_id, .. }) if asset_id == "asset-a"
+        ));
+
+        let mut bad_digest_assets = moved.clone();
+        let mut bad_digest = valid_entry;
+        bad_digest.digest = PortableAssetDigest("not-a-digest".to_string());
+        bad_digest_assets.assets.entries = vec![bad_digest];
+        assert!(matches!(
+            bad_digest_assets.validate_in_memory_contract(),
+            Err(PersistenceError::InvalidAssetManifest { .. })
+        ));
+
+        let mut broken = moved;
+        broken.deterministic_seed = 92;
+        assert!(broken.validate_in_memory_contract().is_err());
     }
 }

@@ -451,6 +451,50 @@ impl BrainPhenotype {
         budgets: CompiledBudgets,
         growth_source: Option<(&BrainPhenotype, &PhenotypeCompilerInputs)>,
     ) -> Result<Self, ScaffoldContractError> {
+        let mut value = Self::try_new_assembled(
+            inputs,
+            capacity,
+            neuron_count,
+            microstep_count,
+            lobe_layout,
+            projections,
+            synapses,
+            neuron_dynamics,
+            sensor_encoder,
+            decoder,
+            speech_decoder,
+            memory_decoder,
+            plasticity_receptors,
+            replay_capture_plan,
+            sleep_consolidation_plan,
+            plasticity_plan_digest,
+            budgets,
+            growth_source,
+        )?;
+        value.finalize_and_validate(capacity)?;
+        Ok(value)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_new_assembled(
+        inputs: &PhenotypeCompilerInputs,
+        capacity: &BrainCapacityClass,
+        neuron_count: u32,
+        microstep_count: u8,
+        lobe_layout: LobeLayout,
+        projections: Vec<CompiledProjection>,
+        synapses: Vec<CompiledSynapse>,
+        neuron_dynamics: Vec<NeuronDynamics>,
+        sensor_encoder: SensorEncoderPlan,
+        decoder: CandidateDecoderPlan,
+        speech_decoder: Option<AuxiliaryDecoderPlan>,
+        memory_decoder: Option<AuxiliaryDecoderPlan>,
+        plasticity_receptors: Vec<PlasticityReceptorPlan>,
+        replay_capture_plan: ReplayCapturePlan,
+        sleep_consolidation_plan: SleepConsolidationPlan,
+        plasticity_plan_digest: [u64; 4],
+        budgets: CompiledBudgets,
+        growth_source: Option<(&BrainPhenotype, &PhenotypeCompilerInputs)>,
+    ) -> Result<Self, ScaffoldContractError> {
         inputs.validate_against(capacity)?;
         let persistent_address_map = PersistentAddressMap::compile(&lobe_layout, &projections, &synapses)?;
         let (route_abi_digest, plasticity_abi_digest) =
@@ -484,7 +528,7 @@ impl BrainPhenotype {
             .transpose()?;
         let language_codebook = foundation_abi_selection.language_codebook();
         let cognitive_architecture = CognitiveArchitecturePlan::compile(inputs.genome(), capacity)?;
-        let mut value = Self {
+        let value = Self {
             schema_version: PHENOTYPE_SCHEMA_VERSION,
             compiler_inputs_digest: inputs.canonical_digest(),
             brain_class_id: capacity.id(),
@@ -520,9 +564,11 @@ impl BrainPhenotype {
             }
             None => value.sensor_encoder.validate_against_inputs(&value, inputs)?,
         }
-        value.phenotype_hash = value.recompute_phenotype_hash()?;
-        value.validate_against(capacity)?;
         Ok(value)
+    }
+    pub(super) fn finalize_and_validate(&mut self, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
+        self.phenotype_hash = self.recompute_phenotype_hash()?;
+        self.validate_against(capacity)
     }
     // Weight replacement leaves the validated coordinates, persistent addresses
     // and ABI digests intact. Reuse their storage, then authenticate the new plan.
@@ -1081,5 +1127,43 @@ mod tests {
             let forged_wire = serde_json::to_value(&phenotype).unwrap();
             assert!(serde_json::from_value::<BrainPhenotype>(forged_wire).is_err());
         }
+    }
+
+    #[test]
+    fn foundation_weight_compile_validates_final_plan_and_rejects_mismatched_assets() {
+        let capacity = BrainCapacityClass::n2048();
+        let genome = BrainGenome::scaffold(47_509, capacity.id());
+        let development = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+        let baseline = PhenotypeCompiler::compile_testing_procedural_baseline(
+            &genome,
+            &capacity,
+            &development,
+            SensorProfile::GroundedTerrainVisionV1,
+        )
+        .unwrap();
+        let foundation = crate::FoundationWeightAsset::from_phenotype_for_genetic_birth(&baseline).unwrap();
+        let (compiled, inputs) = PhenotypeCompiler::compile_n2048_foundation_candidate(
+            genome.clone(),
+            development.clone(),
+            foundation.clone(),
+        )
+        .unwrap();
+        compiled.validate_against(&capacity).unwrap();
+        assert_eq!(compiled.phenotype_hash(), compiled.recompute_phenotype_hash().unwrap());
+        assert_eq!(PhenotypeCompiler::compile_validated(&inputs, &capacity).unwrap(), compiled);
+
+        let privileged_baseline = PhenotypeCompiler::compile_testing_procedural_baseline(
+            &genome,
+            &capacity,
+            &development,
+            SensorProfile::PrivilegedAffordanceV1,
+        )
+        .unwrap();
+        let other_foundation =
+            crate::FoundationWeightAsset::from_phenotype_for_genetic_birth(&privileged_baseline).unwrap();
+        let (other, _) =
+            PhenotypeCompiler::compile_n2048_foundation_candidate(genome, development, other_foundation).unwrap();
+        assert_ne!(compiled.phenotype_hash(), other.phenotype_hash());
+        assert!(foundation.validate_against(&other).is_err());
     }
 }

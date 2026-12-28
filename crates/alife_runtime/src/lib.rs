@@ -13,8 +13,9 @@ pub use checkpoint_assets::{
     GpuCheckpointAssetStore, GpuCheckpointRestore, GpuDurableFounderWrite, GpuDurableSaveManifest,
     GpuExactCheckpointTransactionContextV1, GpuExactSave, GpuLoadedSaveManifest, GpuSaveManifestCasOutcome,
     GpuSaveManifestDigest, GpuSleepJournalPublicationReceipt, GpuSleepJournalPublicationTiming,
-    GpuSleepTransactionJournalEntryV2, GpuSleepTransactionJournalV2, RestoredGpuBrainCheckpoint,
-    RestoredRetainedLearning, RetainedLearningCapture, GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
+    GpuSleepTransactionJournalEntryV2, GpuSleepTransactionJournalV2, PreparedExactBrainRestore,
+    RestoredGpuBrainCheckpoint, RestoredRetainedLearning, RetainedLearningCapture,
+    GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
 };
 pub use session::*;
 pub use sleep_scheduler::*;

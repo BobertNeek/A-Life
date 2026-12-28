@@ -1,6 +1,9 @@
 //! Exact portable checkpoint construction and validated GPU restore.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 
 use alife_core::{
     BoundedReplayBatch, BrainActivityPolicyV1, BrainCapacityClass, BrainPhenotype, ConsolidationState, ExperiencePatch,
@@ -351,6 +354,29 @@ impl GpuBrainCheckpointWrite {
 pub struct GpuCheckpointRestore<'a> {
     store: &'a GpuCheckpointAssetStore,
     manifest: &'a AssetManifest,
+}
+
+/// CPU-verified restore payload ready for sequential GPU installation.
+pub struct PreparedExactBrainRestore {
+    organism_id: OrganismId,
+    phenotype_hash: PhenotypeHash,
+    checkpoint_tick: Tick,
+    state_digest: [u64; 4],
+    provenance: GpuBackendProvenanceSave,
+    runtime_profile: GpuRuntimeProfile,
+    activity_policy: BrainActivityPolicyV1,
+    store_root: std::path::PathBuf,
+    closure: PortableRestoreClosure,
+}
+
+impl std::fmt::Debug for PreparedExactBrainRestore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedExactBrainRestore")
+            .field("organism_id", &self.organism_id)
+            .field("phenotype_hash", &self.phenotype_hash)
+            .field("checkpoint_tick", &self.checkpoint_tick)
+            .finish_non_exhaustive()
+    }
 }
 
 struct PortableRestoreClosure {
@@ -1341,13 +1367,27 @@ impl GpuCheckpointAssetStore {
     }
 }
 
+fn prepared_state_digest(state: &GpuBrainSaveState) -> Result<[u64; 4], GameAppShellError> {
+    let mut builder = alife_core::CanonicalDigestBuilder::new(b"alife.gpu.prepared-exact-restore-state.v1");
+    builder.write_bytes(&serde_json::to_vec(state)?);
+    Ok(builder.finish256())
+}
+
 // On the single-brain API, reject bad state before opening any manifest files.
 fn validate_restore_inputs(
     backend: &GpuAuthoritativeSession,
     state: &GpuBrainSaveState,
 ) -> Result<GpuBackendProvenanceSave, GameAppShellError> {
+    validate_restore_inputs_with_meta(backend.hardware_receipt(), backend.runtime_budget(), state)
+}
+
+fn validate_restore_inputs_with_meta(
+    hardware: &alife_gpu_backend::GpuHardwareReceipt,
+    budget: &alife_gpu_backend::GpuRuntimeBudget,
+    state: &GpuBrainSaveState,
+) -> Result<GpuBackendProvenanceSave, GameAppShellError> {
     let capacity = BrainCapacityClass::production_for_id(state.capacity_class_id)?;
-    let provenance = current_backend_provenance(backend, &capacity)?;
+    let provenance = backend_provenance_from_receipt_and_budget(hardware, budget, &capacity)?;
     state.validate()?;
     Ok(provenance)
 }
@@ -1363,19 +1403,156 @@ impl GpuCheckpointRestore<'_> {
         self.restore_brain(backend, state, &provenance)
     }
 
+    /// Prepares a batch of exact-brain restore closures on CPU workers without
+    /// touching GPU state, preserving exact input-order error precedence.
+    pub fn prepare_exact_brains(
+        &self,
+        backend: &GpuAuthoritativeSession,
+        states: &[&GpuBrainSaveState],
+    ) -> Result<Vec<PreparedExactBrainRestore>, GameAppShellError> {
+        let slots = self.prepare_exact_brains_ordered(backend, states);
+        let mut prepared = Vec::with_capacity(states.len());
+        for slot in slots {
+            match slot {
+                Some(Ok(item)) => prepared.push(item),
+                Some(Err(err)) => return Err(err),
+                None => unreachable!("worker exited before completing earlier restore slot"),
+            }
+        }
+        Ok(prepared)
+    }
+
+    /// Prepares a batch of exact-brain restore closures on CPU workers and
+    /// returns per-slot outcomes in input order so callers can interleave
+    /// earlier residents' binding and installation errors before later slots.
+    pub fn prepare_exact_brains_ordered(
+        &self,
+        backend: &GpuAuthoritativeSession,
+        states: &[&GpuBrainSaveState],
+    ) -> Vec<Option<Result<PreparedExactBrainRestore, GameAppShellError>>> {
+        self.prepare_exact_brains_slots_with_meta(
+            backend.hardware_receipt(),
+            backend.runtime_budget(),
+            backend.runtime_profile(),
+            backend.activity_policy(),
+            states,
+        )
+    }
+
+    fn prepare_exact_brains_slots_with_meta(
+        &self,
+        hardware: &alife_gpu_backend::GpuHardwareReceipt,
+        budget: &alife_gpu_backend::GpuRuntimeBudget,
+        runtime_profile: &GpuRuntimeProfile,
+        activity_policy: &BrainActivityPolicyV1,
+        states: &[&GpuBrainSaveState],
+    ) -> Vec<Option<Result<PreparedExactBrainRestore, GameAppShellError>>> {
+        let prepare_one = |state: &GpuBrainSaveState| -> Result<PreparedExactBrainRestore, GameAppShellError> {
+            fail_if!(state.exact_cognitive_state.is_none(), ScaffoldContractError::MissingPhaseData);
+            let provenance = validate_restore_inputs_with_meta(hardware, budget, state)?;
+            let state_digest = prepared_state_digest(state)?;
+            let closure =
+                self.prepare_portable_restore_closure(state, &provenance, runtime_profile, activity_policy)?;
+            Ok(PreparedExactBrainRestore {
+                organism_id: state.organism_id,
+                phenotype_hash: state.phenotype_hash,
+                checkpoint_tick: state.checkpoint_tick,
+                state_digest,
+                provenance,
+                runtime_profile: *runtime_profile,
+                activity_policy: *activity_policy,
+                store_root: self.store.root().to_path_buf(),
+                closure,
+            })
+        };
+        type PreparedRestoreResult = Result<PreparedExactBrainRestore, GameAppShellError>;
+        let worker_count = std::thread::available_parallelism().map(usize::from).unwrap_or(1).min(8).min(states.len());
+        if states.len() <= 1 || worker_count <= 1 {
+            let mut out = Vec::with_capacity(states.len());
+            for &state in states {
+                let outcome = prepare_one(state);
+                let is_err = outcome.is_err();
+                out.push(Some(outcome));
+                if is_err {
+                    out.resize_with(states.len(), || None);
+                    break;
+                }
+            }
+            return out;
+        }
+        let next_index = AtomicUsize::new(0);
+        let earliest_err = AtomicUsize::new(usize::MAX);
+        let slots: Vec<Mutex<Option<PreparedRestoreResult>>> = (0..states.len()).map(|_| Mutex::new(None)).collect();
+        {
+            let run_worker = || loop {
+                let index = next_index.fetch_add(1, Ordering::Relaxed);
+                if index >= states.len() || index >= earliest_err.load(Ordering::Acquire) {
+                    break;
+                }
+                let outcome = prepare_one(states[index]);
+                let is_err = outcome.is_err();
+                *slots[index].lock().expect("prepare exact brain slot mutex poisoned") = Some(outcome);
+                if is_err {
+                    earliest_err.fetch_min(index, Ordering::Release);
+                }
+            };
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count - 1 {
+                    scope.spawn(&run_worker);
+                }
+                run_worker();
+            });
+        }
+        slots.into_iter().map(|slot| slot.into_inner().expect("prepare exact brain slot mutex poisoned")).collect()
+    }
+
+    pub fn install_prepared_exact_brain(
+        &self,
+        backend: &mut GpuAuthoritativeSession,
+        state: &GpuBrainSaveState,
+        prepared: PreparedExactBrainRestore,
+    ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
+        fail_if!(state.exact_cognitive_state.is_none(), ScaffoldContractError::MissingPhaseData);
+        let provenance = validate_restore_inputs(backend, state)?;
+        fail_if!(
+            (prepared.organism_id, prepared.phenotype_hash, prepared.checkpoint_tick)
+                != (state.organism_id, state.phenotype_hash, state.checkpoint_tick)
+                || prepared.state_digest != prepared_state_digest(state)?
+                || prepared.store_root.as_path() != self.store.root(),
+            ScaffoldContractError::BrainOwnershipMismatch
+        );
+        fail_if!(
+            prepared.provenance != provenance
+                || prepared.runtime_profile != *backend.runtime_profile()
+                || prepared.activity_policy != *backend.activity_policy(),
+            ScaffoldContractError::NeuralBackendUnavailable
+        );
+        state.validate_asset_manifest(self.manifest)?;
+        self.install_portable_restore_closure(backend, state, prepared.closure)
+    }
+
     fn restore_brain(
         &self,
         backend: &mut GpuAuthoritativeSession,
         state: &GpuBrainSaveState,
         provenance: &GpuBackendProvenanceSave,
     ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
-        let Self { store, manifest } = *self;
-        let c = self.prepare_portable_restore_closure(
+        let closure = self.prepare_portable_restore_closure(
             state,
             provenance,
             backend.runtime_profile(),
             backend.activity_policy(),
         )?;
+        self.install_portable_restore_closure(backend, state, closure)
+    }
+
+    fn install_portable_restore_closure(
+        &self,
+        backend: &mut GpuAuthoritativeSession,
+        state: &GpuBrainSaveState,
+        c: PortableRestoreClosure,
+    ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
+        let Self { store, manifest } = *self;
         let request = GpuBrainRestoreRequest::try_new(c.checkpoint)?;
         let receipt = match c.live_topology {
             Some(topo) => {
@@ -1505,18 +1682,13 @@ impl GpuCheckpointRestore<'_> {
         );
         let compiler_inputs: PhenotypeCompilerInputs = store.read_val(manifest, &state.phenotype_compiler_inputs)?;
         compiler_inputs.validate_against(&capacity)?;
-        let (phenotype, phenotype_bytes): (BrainPhenotype, Vec<u8>) =
-            store.read_json(manifest, &state.immutable_phenotype)?;
-        phenotype.validate_against(&capacity)?;
-        let recompiled = PhenotypeCompiler::compile_validated(&compiler_inputs, &capacity)?;
-        fail_if!(
-            phenotype.phenotype_hash() != state.phenotype_hash
-                || phenotype.brain_class_id() != state.capacity_class_id
-                || phenotype.compiler_inputs_digest() != compiler_inputs.canonical_digest()
-                || recompiled != phenotype
-                || !serialized_json_equals(&recompiled, &phenotype_bytes)?,
-            ScaffoldContractError::PhenotypeCompile
-        );
+        let phenotype = self.verify_compiled_phenotype_asset(
+            &state.immutable_phenotype,
+            &compiler_inputs,
+            &capacity,
+            state.phenotype_hash,
+            state.capacity_class_id,
+        )?;
         validate_nano512_foundation_authority(
             &phenotype,
             &compiler_inputs,
@@ -1682,6 +1854,45 @@ impl GpuCheckpointRestore<'_> {
             live_decoder_synapse_count,
             checkpoint,
         })
+    }
+
+    fn verify_compiled_phenotype_asset(
+        &self,
+        asset_ref: &GpuBrainAssetRef,
+        compiler_inputs: &PhenotypeCompilerInputs,
+        capacity: &BrainCapacityClass,
+        expected_hash: PhenotypeHash,
+        expected_class_id: alife_core::BrainClassId,
+    ) -> Result<BrainPhenotype, GameAppShellError> {
+        let phenotype_bytes = self.store.read_verified_bytes(self.manifest, asset_ref)?;
+        // Compile once and stream-compare against the verified disk bytes to avoid
+        // a redundant full JSON deserialization + validation walk on valid checkpoints.
+        let recompiled = match PhenotypeCompiler::compile_validated(compiler_inputs, capacity) {
+            Ok(recompiled) => {
+                if recompiled.phenotype_hash() == expected_hash
+                    && recompiled.brain_class_id() == expected_class_id
+                    && recompiled.compiler_inputs_digest() == compiler_inputs.canonical_digest()
+                    && matches!(serialized_json_equals(&recompiled, &phenotype_bytes), Ok(true))
+                {
+                    return Ok(recompiled);
+                }
+                Ok(recompiled)
+            }
+            Err(err) => Err(err),
+        };
+        // Slow path: preserve exact deserialize / validate / compile error precedence on any mismatch.
+        let phenotype: BrainPhenotype = serde_json::from_slice(&phenotype_bytes)?;
+        phenotype.validate_against(capacity)?;
+        let recompiled = recompiled?;
+        fail_if!(
+            phenotype.phenotype_hash() != expected_hash
+                || phenotype.brain_class_id() != expected_class_id
+                || phenotype.compiler_inputs_digest() != compiler_inputs.canonical_digest()
+                || recompiled != phenotype
+                || !serialized_json_equals(&recompiled, &phenotype_bytes)?,
+            ScaffoldContractError::PhenotypeCompile
+        );
+        Ok(phenotype)
     }
 }
 
@@ -2260,4 +2471,83 @@ fn restore_checks_the_full_inventory_and_rechecks_each_asset_as_read() {
     assert!(store.begin_restore(&manifest).is_ok());
     let other = alife_storage::TemporaryDirectory::new().unwrap();
     assert!(GpuCheckpointAssetStore::new(other.path()).unwrap().begin_restore(&manifest).is_err());
+}
+
+#[test]
+fn verify_compiled_phenotype_asset_matches_and_preserves_error_precedence() {
+    use alife_core::{BrainGenome, DevelopmentState, NormalizedScalar, SensorProfile};
+    use alife_world::persistence::PersistenceError;
+
+    let root = alife_storage::TemporaryDirectory::new().unwrap();
+    let store = GpuCheckpointAssetStore::new(root.path()).unwrap();
+    let capacity = BrainCapacityClass::production_for_id(BrainCapacityClass::N512_ID).unwrap();
+    let genome = BrainGenome::scaffold(51_009, capacity.id());
+    let development = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
+    let inputs =
+        PhenotypeCompilerInputs::try_new(genome, &capacity, development, SensorProfile::PrivilegedAffordanceV1)
+            .unwrap();
+    let phenotype = PhenotypeCompiler::compile_validated(&inputs, &capacity).unwrap();
+    let canonical_bytes = serde_json::to_vec(&phenotype).unwrap();
+
+    let (valid_ref, valid_entry) = store.write_serialized_json("phenotype", &canonical_bytes).unwrap();
+    let mut padded_bytes = canonical_bytes.clone();
+    padded_bytes.push(b' ');
+    let (padded_ref, padded_entry) = store.write_serialized_json("phenotype-padded", &padded_bytes).unwrap();
+    let (corrupt_ref, corrupt_entry) = store.write_serialized_json("phenotype-corrupt", b"{not-json").unwrap();
+
+    let mut manifest = AssetManifest::empty();
+    manifest.entries = vec![valid_entry.clone(), padded_entry, corrupt_entry];
+    manifest.entries.sort_by(|a, b| a.asset_id.cmp(&b.asset_id));
+    let session = store.begin_restore(&manifest).unwrap();
+
+    let verified = session
+        .verify_compiled_phenotype_asset(&valid_ref, &inputs, &capacity, phenotype.phenotype_hash(), capacity.id())
+        .unwrap();
+    assert_eq!(verified, phenotype);
+
+    // Canonical byte mismatch (even valid trailing JSON whitespace) must still fail with PhenotypeCompile.
+    assert!(matches!(
+        session.verify_compiled_phenotype_asset(
+            &padded_ref,
+            &inputs,
+            &capacity,
+            phenotype.phenotype_hash(),
+            capacity.id(),
+        ),
+        Err(GameAppShellError::Core(ScaffoldContractError::PhenotypeCompile))
+    ));
+
+    // Wrong expected phenotype hash must fail with PhenotypeCompile.
+    assert!(matches!(
+        session.verify_compiled_phenotype_asset(&valid_ref, &inputs, &capacity, PhenotypeHash([0; 4]), capacity.id()),
+        Err(GameAppShellError::Core(ScaffoldContractError::PhenotypeCompile))
+    ));
+
+    // Invalid JSON bytes with a matching manifest digest must preserve the Serde error variant.
+    assert!(matches!(
+        session.verify_compiled_phenotype_asset(
+            &corrupt_ref,
+            &inputs,
+            &capacity,
+            phenotype.phenotype_hash(),
+            capacity.id(),
+        ),
+        Err(GameAppShellError::Serde(_))
+    ));
+
+    // Post-admission disk tampering must still fail on per-read digest verification.
+    let valid_path = root.path().join(&valid_entry.relative_path);
+    let mut tampered = canonical_bytes;
+    tampered[0] ^= 1;
+    alife_storage::write(&valid_path, &tampered).unwrap();
+    assert!(matches!(
+        session.verify_compiled_phenotype_asset(
+            &valid_ref,
+            &inputs,
+            &capacity,
+            phenotype.phenotype_hash(),
+            capacity.id(),
+        ),
+        Err(GameAppShellError::Persistence(PersistenceError::DigestMismatch { .. }))
+    ));
 }
