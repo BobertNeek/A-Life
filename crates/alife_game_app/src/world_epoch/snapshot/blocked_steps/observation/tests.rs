@@ -202,6 +202,7 @@ fn eating(id: u64, phase: ActionPhase, bitter: bool, matched: bool) -> Result<Ch
         energy_cost: NormalizedScalar::new(0.04)?,
     };
     let receipt = HeadlessMotorChannelReceipt {
+        adjustment: alife_world::MotorIntensityAdjustment::unscaled(command.intensity),
         command,
         phase,
         grip_transfers: Vec::new(),

@@ -171,11 +171,12 @@ fn channels(row: &LiveBrainTickSummary, patch: &ExperiencePatch, behavior: &mut 
         "Incomplete joint-channel history",
     )?;
     behavior.update(&(motor.channel_receipts.len() as u64).to_le_bytes());
-    for (r, outcome) in motor.channel_receipts.iter().zip(&joint.channel_outcomes) {
+    for (index, (r, outcome)) in motor.channel_receipts.iter().zip(&joint.channel_outcomes).enumerate() {
         let c = &r.command;
         let evidence = outcome.execution_evidence.ok_or("Missing physical evidence")?;
         check(
-            motor.requested_channels.contains(c)
+            !motor.channel_receipts[..index].iter().any(|prior| prior.command.channel == c.channel)
+                && motor.requested_channels.iter().any(|request| r.matches_request(request))
                 && outcome.channel == c.channel
                 && outcome.physical == r.physical
                 && evidence.primitive == c.primitive

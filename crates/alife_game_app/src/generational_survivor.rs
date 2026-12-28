@@ -2386,6 +2386,7 @@ mod tests {
                        grip_transfers: Vec<alife_world::GripTransfer>,
                        eat_failure: Option<EatFailureReason>| {
             alife_world::HeadlessMotorChannelReceipt {
+                adjustment: alife_world::MotorIntensityAdjustment::unscaled(cmd.intensity),
                 command: cmd,
                 phase,
                 grip_transfers,

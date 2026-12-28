@@ -5006,8 +5006,9 @@ impl GpuLiveBrainRuntime {
         let (durable_manifest, loaded_save) =
             GpuDurableSaveManifest::open_loaded(&launch.save_path, &launch.asset_root)?;
         Self::verify_load_generation(&loaded_save, expected)?;
-        let save = loaded_save.save.clone();
-        save.validate_with_asset_root(&launch.asset_root)?;
+        // open_loaded has already validated this exact generation under the
+        // canonical asset root, including the direct-save compatibility path.
+        let save = &loaded_save.save;
         if launch.brain_policy != alife_core::PolicyBackend::NeuralClosedLoopGpu
             || config.brain_policy.policy != alife_core::PolicyBackend::NeuralClosedLoopGpu
             || save.config.brain_policy.policy != alife_core::PolicyBackend::NeuralClosedLoopGpu
@@ -5017,13 +5018,8 @@ impl GpuLiveBrainRuntime {
                 message: "GPU neural runtime requires matching persisted neural policy and seed",
             });
         }
-        Self::restore_loaded_save(
-            backend,
-            durable_manifest,
-            loaded_save,
-            save.deterministic_seed,
-            save.config.brain_class,
-        )
+        let (seed, class) = (save.deterministic_seed, save.config.brain_class);
+        Self::restore_loaded_save(backend, durable_manifest, loaded_save, seed, class)
     }
 
     fn restore_loaded_save(
@@ -6372,7 +6368,7 @@ impl GpuLiveBrainRuntime {
         if deterministic_seed == 0 || brain_class.neuron_count().is_none() {
             return Err(ScaffoldContractError::PhenotypeCompile.into());
         }
-        manifest.validate_with_root(store.root())?;
+        let restore = store.begin_restore(manifest)?;
         let checkpoint_index =
             checkpoints.iter().map(|state| (state.organism_id.raw(), state)).collect::<BTreeMap<_, _>>();
         if checkpoint_index.len() != checkpoints.len() {
@@ -6434,12 +6430,7 @@ impl GpuLiveBrainRuntime {
                 .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
             runtime.appearances.admit(&record)?;
             if let Some(state) = checkpoint_index.get(&raw).copied() {
-                let checkpoint = GpuBrainCheckpointWrite {
-                    save_state: state.clone(),
-                    manifest_entries: Vec::new(),
-                    checkpoint_digest: [0; 4],
-                };
-                let restored = store.restore_brain_checkpoint(&mut runtime.backend, manifest, &checkpoint)?;
+                let restored = restore.restore_exact_brain(&mut runtime.backend, state)?;
                 let handle = restored.receipt.handle;
                 let mut pending_eligibility_for_cleanup = restored.receipt.pending_eligibility;
                 let install_result: Result<_, GameAppShellError> = (|| {

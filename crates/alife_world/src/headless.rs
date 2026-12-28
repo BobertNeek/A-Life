@@ -609,8 +609,32 @@ const FAMILIARITY_PRAISE_DELTA: f32 = 0.04;
 const FAMILIARITY_SCOLD_DELTA: f32 = -0.10;
 const FAMILIARITY_SLAP_DELTA: f32 = -0.15;
 
+/// The factors actually used between neural selection and physical execution.
+/// They are transient, like the rest of the motor receipt.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotorIntensityAdjustment {
+    requested: Intensity,
+    gain: f32,
+    capacity: f32,
+    speed_scale: f32,
+    turn_limit: f32,
+}
+
+impl MotorIntensityAdjustment {
+    pub fn unscaled(requested: Intensity) -> Self {
+        Self { requested, gain: 1., capacity: 1., speed_scale: 1., turn_limit: 1. }
+    }
+
+    fn applied(self) -> Result<Intensity, ScaffoldContractError> {
+        let effort = (self.requested.raw() * self.gain).clamp(0.0, 1.0);
+        let scaled = Intensity::new(effort * self.capacity * self.speed_scale)?;
+        Intensity::new(scaled.raw().min(self.turn_limit))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadlessMotorChannelReceipt {
+    pub adjustment: MotorIntensityAdjustment,
     pub command: ChannelCommand,
     pub phase: ActionPhase,
     pub grip_transfers: Vec<GripTransfer>,
@@ -622,6 +646,22 @@ pub struct HeadlessMotorChannelReceipt {
     /// Ephemeral diagnostic cause when a failed `Eat` channel attempt occurs;
     /// never persisted, hashed, or fed back to cognition.
     pub eat_failure: Option<EatFailureReason>,
+}
+
+impl HeadlessMotorChannelReceipt {
+    /// Check every selected field and reproduce the body's allowed intensity
+    /// change. Never substitute the executed command for the neural decision.
+    pub fn matches_request(&self, request: &ChannelCommand) -> bool {
+        if request.intensity != self.adjustment.requested {
+            return false;
+        }
+        let Ok(intensity) = self.adjustment.applied() else {
+            return false;
+        };
+        let mut expected = request.clone();
+        expected.intensity = intensity;
+        expected == self.command
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6377,7 +6417,8 @@ impl HeadlessWorld {
             .channels
             .iter()
             .map(|command| {
-                let mut adapted = adapt_motor_channel_to_embodiment(command, &embodiment, locomotor_capacity)?;
+                let (mut adapted, mut adjustment) =
+                    adapt_motor_channel_to_embodiment(command, &embodiment, locomotor_capacity)?;
                 if command.channel == MotorChannel::Locomotion && command.primitive != HeadlessActionIds::NO_LOCOMOTION
                 {
                     let stage = crate::presentation::life_stage(phenotype, record.birth_tick(), self.tick())
@@ -6393,28 +6434,30 @@ impl HeadlessWorld {
                         arousal = arousal.max(drives.curiosity).max(drives.extension[0]);
                     }
                     let speed = voluntary_speed(stage, carrying, arousal, command.primitive == HeadlessActionIds::FLEE);
-                    adapted.intensity = Intensity::new(adapted.intensity.raw() * (speed / 2.0))?;
+                    adjustment.speed_scale = speed / 2.0;
+                    adapted.intensity = Intensity::new(adapted.intensity.raw() * adjustment.speed_scale)?;
                 }
-                Ok::<_, HeadlessMotorTransactionError>(adapted)
+                Ok::<_, HeadlessMotorTransactionError>((adapted, adjustment))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        channels.sort_by_key(|command| motor_channel_order(command.channel));
+        channels.sort_by_key(|(command, _)| motor_channel_order(command.channel));
         if let Some(state) = translation.as_deref_mut() {
             state.begin(self, bundle.organism_id, world_entity_id, locomotor_capacity, &embodiment)?;
         }
         // Locomotion executes first. Charge only its accepted rotation, including
         // across the compass seam. Head swivel has its own independent allowance.
         let initial_yaw = self.objects[&world_entity_id.raw()].body_yaw;
-        let has_non_vocal_channel = channels.iter().any(|command| command.channel != MotorChannel::Vocal);
+        let has_non_vocal_channel = channels.iter().any(|(command, _)| command.channel != MotorChannel::Vocal);
         let mut same_tick_consumed: Vec<WorldEntityId> = Vec::new();
         let mut executed = Vec::with_capacity(channels.len());
         let mut channel_turned = Vec::with_capacity(channels.len());
-        for channel in &mut channels {
+        for (channel, adjustment) in &mut channels {
             let yaw_before = self.objects[&world_entity_id.raw()].body_yaw;
             if matches!(channel.primitive, HeadlessActionIds::TURN_LEFT | HeadlessActionIds::TURN_RIGHT) {
                 let used = signed_turn(initial_yaw, yaw_before).abs();
                 let remaining =
                     if used + 1e-5 >= BODY_TURN_STEP { 0.0 } else { (1.0 - used / BODY_TURN_STEP).max(0.0) };
+                adjustment.turn_limit = remaining;
                 channel.intensity = Intensity::new(channel.intensity.raw().min(remaining))?;
             }
             let command = legacy_action_for_motor_channel(bundle.organism_id, channel)?;
@@ -6655,8 +6698,8 @@ impl HeadlessWorld {
             let dose = if stationary && quiet {
                 channels
                     .iter()
-                    .find(|channel| channel.channel == MotorChannel::Posture)
-                    .map_or(0.0, |channel| channel.intensity.raw())
+                    .find(|(channel, _)| channel.channel == MotorChannel::Posture)
+                    .map_or(0.0, |(channel, _)| channel.intensity.raw())
             } else {
                 0.0
             };
@@ -6702,7 +6745,7 @@ impl HeadlessWorld {
         let mut channel_observations = Vec::new();
         let mut channel_outcomes = Vec::new();
         let mut channel_receipts = Vec::new();
-        for (channel, result, _) in &executed {
+        for ((channel, result, _), (_, adjustment)) in executed.iter().zip(&channels) {
             for entity in &result.touched_entities {
                 touched.insert(entity.raw());
             }
@@ -6720,6 +6763,7 @@ impl HeadlessWorld {
                 )?,
             )?);
             channel_receipts.push(HeadlessMotorChannelReceipt {
+                adjustment: *adjustment,
                 command: channel.clone(),
                 phase: result.phase,
                 grip_transfers: result.grip_transfers.clone(),
@@ -9721,7 +9765,7 @@ fn adapt_motor_channel_to_embodiment(
     command: &ChannelCommand,
     embodiment: &EmbodimentState,
     locomotor_capacity: Option<f32>,
-) -> Result<ChannelCommand, HeadlessMotorTransactionError> {
+) -> Result<(ChannelCommand, MotorIntensityAdjustment), HeadlessMotorTransactionError> {
     let capability = effector_capability_for_motor_channel(command);
     let mut gain = embodiment.effector_gain(capability);
     if gain == 0.0 {
@@ -9731,14 +9775,14 @@ fn adapt_motor_channel_to_embodiment(
         gain *= embodiment.proprioceptive_gain();
     }
     let mut adapted = command.clone();
-    let intensity = (adapted.intensity.raw() * gain).clamp(0.0, 1.0);
-    adapted.intensity = Intensity::new(if capability == EffectorCapability::Translation {
-        intensity * locomotor_capacity.unwrap_or(1.0)
-    } else {
-        intensity
-    })?;
+    let mut adjustment = MotorIntensityAdjustment::unscaled(command.intensity);
+    adjustment.gain = gain;
+    if capability == EffectorCapability::Translation {
+        adjustment.capacity = locomotor_capacity.unwrap_or(1.0);
+    }
+    adapted.intensity = Intensity::new((command.intensity.raw() * gain).clamp(0.0, 1.0) * adjustment.capacity)?;
     adapted.validate_contract()?;
-    Ok(adapted)
+    Ok((adapted, adjustment))
 }
 
 struct DecodedVocalChannelPayload {
@@ -11016,6 +11060,39 @@ mod task_6_factorized_motor_tests {
         assert_eq!(receipt.responses[0].applied_body_event.sleep_recovery, 0.0);
         assert!(receipt.responses[0].applied_body_event.damage > 0.0);
         assert!(!island.organism_registry().get(founder).unwrap().biochemistry().body.sleeping);
+    }
+
+    #[test]
+    fn scaled_motor_receipt_binds_both_intensities_and_every_selected_field() {
+        let (mut world, agent, _, bundle) = prepared_world();
+        let receipt = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
+        let step = &receipt.channel_receipts[0];
+        let request = bundle.channels.iter().find(|c| c.channel == MotorChannel::Locomotion).unwrap();
+        assert_ne!(request.intensity, step.command.intensity);
+        assert!(!bundle.channels.contains(&step.command));
+        assert!(step.matches_request(request));
+        assert!(!step.matches_request(&step.command));
+        for r in &receipt.channel_receipts {
+            assert_eq!(bundle.channels.iter().filter(|c| r.matches_request(c)).count(), 1);
+        }
+        let mut changed = step.clone();
+        changed.command.intensity = request.intensity;
+        assert!(!changed.matches_request(request));
+        let mut changed = step.clone();
+        changed.command.target = None;
+        assert!(!changed.matches_request(request));
+        let mut changed = step.clone();
+        changed.command.primitive = HeadlessActionIds::FLEE;
+        assert!(!changed.matches_request(request));
+        let mut changed = step.clone();
+        changed.command.direction = Vec3f::ZERO;
+        assert!(!changed.matches_request(request));
+        let mut changed = step.clone();
+        changed.command.payload.values.push(1);
+        assert!(!changed.matches_request(request));
+        let mut changed = step.clone();
+        changed.adjustment.speed_scale = 0.;
+        assert!(!changed.matches_request(request));
     }
 
     #[test]
