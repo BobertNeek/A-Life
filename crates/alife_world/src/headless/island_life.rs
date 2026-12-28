@@ -164,6 +164,40 @@ mod tests {
     }
 
     #[test]
+    fn instrument_pressure_requires_an_unobstructed_contact() {
+        use crate::island_dressing::IslandCareKind;
+        let mut w = nursery();
+        let org = OrganismId(1);
+        let at = w.agent_for(org).unwrap().position;
+        let position = Vec3f::new(at.x + 0.72, at.y, at.z);
+        let stone =
+            w.spawn_island_care("test-plate".into(), IslandCareKind::SingingStone, position, 0., 1., 2).unwrap();
+        let wall = w
+            .editor_spawn_object(WorldEditorSpawnSpec {
+                label: "test-divider".into(),
+                kind: WorldObjectKind::Obstacle,
+                organism_id: None,
+                position: Vec3f::new(at.x + 0.36, at.y, at.z),
+                nutrition: 0.,
+                hazard_pain: 0.,
+                radius: 0.1,
+                token_id: None,
+            })
+            .unwrap();
+        assert!(!w.solid_segment_clear(at, position));
+        w.advance_island_dressing().unwrap();
+        let blocked = w.island_care(stone).unwrap();
+        assert!(!blocked.pressed && blocked.struck_at.is_none());
+        assert_eq!(perceive_island_pair(&w, org).sensory().channels.auditory_acoustic[0], 0.);
+        w.editor_remove_object(wall).unwrap();
+        assert!(w.solid_segment_clear(at, position));
+        w.advance_island_dressing().unwrap();
+        let clear = w.island_care(stone).unwrap();
+        assert!(clear.pressed && clear.struck_at == Some(w.tick()));
+        assert!(perceive_island_pair(&w, org).sensory().channels.auditory_acoustic[0] > 0.);
+    }
+
+    #[test]
     fn shaper_instrument_strikes_are_local_transient_and_nonverbal() {
         use crate::island_dressing::IslandCareKind;
         let mut w = nursery();
