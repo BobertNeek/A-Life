@@ -5,6 +5,8 @@ use alife_world::orchard::{OrchardBed, OrchardGesture};
 pub(super) enum Step {
     SelectSoil,
     Pouch,
+    Retry,
+    ClearGround,
     Plant,
     Leaves,
     Water,
@@ -104,10 +106,9 @@ impl Walk {
         let next = match step {
             SelectSoil => {
                 assert!(paused(w));
-                let tile = *self.bed.get_or_insert_with(|| {
-                    self.beds_before = scene(w).ecology().orchard_beds.len();
-                    sowable_plot(scene(w), feet(w, self.who.unwrap().1))
-                });
+                // This click used to build a raised bed right through a post.
+                let tile = VoxelTileCoord::new(98, 182);
+                self.beds_before = scene(w).ecology().orchard_beds.len();
                 let soil = ground(w, tile.x as f32 + 0.5, tile.z as f32 + 0.5);
                 if self.frames == 0 {
                     aim(w, soil, Vec3::new(0.3, 4.5, 5.0));
@@ -132,18 +133,59 @@ impl Walk {
                 Pouch
             }
             Pouch => {
-                let tile = self.bed.unwrap();
                 let selected = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected;
-                assert_eq!(selected, Some(orchard::selected_soil(tile)));
-                assert!(matches!(
-                    orchard::plan(scene(w), selected),
-                    orchard::Plan::Soil(t, OrchardGesture::Sow) if t == tile
-                ));
+                assert_eq!(selected, Some(orchard::selected_soil(VoxelTileCoord::new(98, 182))));
+                assert!(matches!(orchard::plan(scene(w), selected), orchard::Plan::Choose));
                 c.tap(KeyCode::KeyU);
+                Retry
+            }
+            Retry => {
+                let dock = w.resource::<State>();
+                assert!(dock.garden_armed && dock.hand_focus.is_none() && dock.framing.is_none());
+                assert_eq!(scene(w).ecology().orchard_beds.len(), self.beds_before);
+                if self.frames == 0 {
+                    c.click(c.at);
+                    return wait;
+                }
+                c.button = None;
+                ClearGround
+            }
+            ClearGround => {
+                assert!(w.resource::<State>().garden_armed);
+                assert_eq!(scene(w).ecology().orchard_beds.len(), self.beds_before);
+                let tile = *self.bed.get_or_insert_with(|| sowable_plot(scene(w), feet(w, self.who.unwrap().1)));
+                let soil = ground(w, tile.x as f32 + 0.5, tile.z as f32 + 0.5);
+                if self.frames == 0 {
+                    aim(w, soil, Vec3::new(0.3, 4.5, 5.0));
+                    return wait;
+                }
+                if self.frames < 3 {
+                    return wait;
+                }
+                if self.frames == 3 {
+                    c.at = position(w, soil);
+                    return wait;
+                }
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().hovered,
+                    Some(orchard::selected_soil(tile))
+                );
+                if self.frames < 6 {
+                    return wait;
+                }
+                assert_eq!(w.query_filtered::<Entity, With<orchard::fx::SoilPreview>>().iter(w).count(), 1);
+                shot(w, "07b-planting");
+                c.click(c.at);
                 Plant
             }
             Plant => {
+                c.button = None;
                 let tile = self.bed.unwrap();
+                assert!(!w.resource::<State>().garden_armed);
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().selected,
+                    Some(orchard::selected_soil(tile))
+                );
                 let beds = &scene(w).ecology().orchard_beds;
                 assert_eq!(beds.len(), self.beds_before + 1);
                 let bed = planted_bed(w, tile);
@@ -359,6 +401,10 @@ impl Walk {
                     scene(w).village_snapshot().terrain.finish,
                     "one undo should restore the entire stroke"
                 );
+                if self.frames < 5 {
+                    return wait;
+                }
+                shot(w, "11b-path-undo");
                 c.tap(KeyCode::ControlLeft);
                 c.tap(KeyCode::KeyY);
                 Sculpt
@@ -434,6 +480,20 @@ fn starter_island_selects_clear_nursery_soil_outside_shaper_zone() {
     };
     assert!(matches!(orchard::plan(&world, Some(creature_ref)), orchard::Plan::Return(_)));
 
+    let post = orchard::selected_soil(VoxelTileCoord::new(98, 182));
+    assert!(matches!(orchard::plan(&world, Some(post)), orchard::Plan::Choose));
+    let cursor = orchard::starting_soil(&world, Some(post));
+    assert!(cursor.is_some());
+    assert_eq!(orchard::marker_tile(&world, false, Some(post), cursor), cursor);
+    for miss in [Some(post), None, Some(creature_ref)] {
+        assert_eq!(orchard::marker_tile(&world, true, miss, cursor), None);
+    }
+    let mut aiming = false;
+    assert_eq!(orchard::aim(&mut aiming, true, false, None), None);
+    assert!(aiming);
+    assert_eq!(orchard::aim(&mut aiming, false, true, None), None);
+    assert!(aiming, "a miss should allow a retry");
+
     // Selecting clear unplanted nursery soil yields Plan::Soil(tile, Sow) and
     // sows a new bed without colliding with the Shaper zone (z >= 189).
     let tile = sowable_plot(&world, released);
@@ -442,6 +502,9 @@ fn starter_island_selects_clear_nursery_soil_outside_shaper_zone() {
         orchard::plan(&world, Some(orchard::selected_soil(tile))),
         orchard::Plan::Soil(t, OrchardGesture::Sow) if t == tile
     ));
+    let actual = orchard::marker_tile(&world, true, Some(orchard::selected_soil(tile)), cursor);
+    assert_eq!(orchard::aim(&mut aiming, false, true, actual), Some(tile));
+    assert!(!aiming);
     let mut armed = false;
     assert_eq!(orchard::aim(&mut armed, true, false, Some(tile)), Some(tile));
     assert!(!armed);

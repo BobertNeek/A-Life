@@ -4295,6 +4295,7 @@ fn handle_fvr03_mouse_selection(
     mouse: Res<ButtonInput<MouseButton>>,
     mut events: bevy::prelude::MessageReader<bevy::window::WindowEvent>,
     review: Option<Res<graphics_capture::ReviewPointer>>,
+    dock: Option<Res<care_dock::State>>,
     windows: bevy::prelude::Query<(Entity, &Window), With<PrimaryWindow>>,
     cameras: bevy::prelude::Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
     scene: Res<Fvr03ProductionVoxelSceneResource>,
@@ -4346,6 +4347,9 @@ fn handle_fvr03_mouse_selection(
         .map(|(p, target)| (p, target, cursor))
     })();
     hand.ground = sample.map(|(p, _, _)| p);
+    // Armed garden clicks use this hover immediately. Never leave a
+    // deferred pan/selection behind for the next ordinary mouse release.
+    let press = press && dock.is_none_or(|d| !d.garden_armed);
     // The world may have restored a hold before the hand adopts it this frame.
     #[cfg(feature = "gpu-runtime")]
     let press = press && runtime.as_ref().is_none_or(|r| r.runtime.world().player_held_object().is_none());

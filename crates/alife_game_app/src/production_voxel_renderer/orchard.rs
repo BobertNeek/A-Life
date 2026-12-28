@@ -44,10 +44,25 @@ pub(super) fn starting_soil(
             if world.terrain().is_some() { pos.z } else { pos.y }.floor() as i32,
         ))
     })?;
-    [(1, 1), (-1, 1), (1, -1), (-1, -1), (2, 0), (0, 2), (-2, 0), (0, -2)]
-        .into_iter()
-        .map(|(x, z)| VoxelTileCoord::new(center.x + x, center.z + z))
+    // Prefer the familiar diagonal sites, then search out past buildings
+    // so a keyboard user can start on a clear tile even beside the hearth.
+    let near = [(1, 1), (-1, 1), (1, -1), (-1, -1), (2, 0), (0, 2), (-2, 0), (0, -2)];
+    let rings = (1..=6i32).flat_map(|r| (-r..r).flat_map(move |d| [(d, -r), (r, d), (-d, r), (-r, -d)]));
+    near.into_iter()
+        .chain(rings.filter(|p| !near.contains(p)))
+        .map(|(x, z)| VoxelTileCoord::new(center.x.saturating_add(x), center.z.saturating_add(z)))
         .find(|t| world.orchard_gesture(*t) == Some(OrchardGesture::Sow))
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn marker_tile(
+    world: &alife_world::HeadlessWorld,
+    pointer: bool,
+    hovered: Option<StableVoxelObjectRef>,
+    cursor: Option<VoxelTileCoord>,
+) -> Option<VoxelTileCoord> {
+    let tile = if pointer { soil_tile(hovered) } else { cursor }?;
+    world.orchard_gesture(tile).map(|_| tile)
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -64,6 +79,7 @@ pub(super) fn selected_soil(tile: VoxelTileCoord) -> StableVoxelObjectRef {
 #[derive(Clone, Copy)]
 pub(super) enum Plan {
     Choose,
+    Full,
     Return(VoxelTileCoord),
     Soil(VoxelTileCoord, OrchardGesture),
     Offer(WorldEntityId),
@@ -74,8 +90,14 @@ pub(super) fn plan(world: &alife_world::HeadlessWorld, selected: Option<StableVo
     if let Some(c) = soil_tile(selected).and_then(|t| world.orchard_court().filter(|c| c.reserves(t))) {
         return Plan::Return(c.bed);
     }
-    if let Some((t, g)) = soil_tile(selected).and_then(|t| world.orchard_gesture(t).map(|g| (t, g))) {
-        return Plan::Soil(t, g);
+    if let Some(tile) = soil_tile(selected) {
+        // A click on unsuitable ground is still a choice of location.
+        // Leave the camera there and let the player correct the aim.
+        return match world.orchard_gesture(tile) {
+            Some(gesture) => Plan::Soil(tile, gesture),
+            None if world.ecology().orchard_beds.len() >= alife_world::orchard::MAX_ORCHARD_BEDS => Plan::Full,
+            None => Plan::Choose,
+        };
     }
     if let Some(id) = selected.filter(|s| s.kind == StableVoxelRefKind::Creature).and_then(|s| s.stable_id) {
         if world.orchard_offering(id).is_some() {
@@ -117,6 +139,7 @@ pub(super) fn spawn_tool(world: &mut World, parent: Entity) {
 }
 
 pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef>, debug: bool) {
+    #[cfg(feature = "gpu-runtime")]
     let armed = world.resource::<care_dock::State>().garden_armed;
     #[cfg(feature = "gpu-runtime")]
     let art = {
@@ -133,7 +156,8 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
                     Plan::Soil(_, g) => gesture_art(g),
                     Plan::Offer(_) => (4, "Offer a harvested pear"),
                     Plan::Return(_) => (5, "Return to your pear garden"),
-                    Plan::Choose => (0, "Choose soil for a lantern pear"),
+                    Plan::Choose => (0, "Choose open soil for a lantern pear"),
+                    Plan::Full => (0, "Garden full. Tend an existing bed."),
                 }
             })
         } else if world.contains_resource::<crate::bevy_shell::LastCommittedIslandClimate>() {
@@ -199,7 +223,9 @@ pub(super) fn drive_with_shortcut(
     if wick_pot::drive(keyboard, hand_ground, shortcut, pointer_tool, selection, follow, dock, runtime.as_deref_mut()) {
         return;
     }
-    let (tool, mut ground, mut commit_marker) = (pointer_tool || shortcut, dock.garden_ground_click, false);
+    let tool = pointer_tool || shortcut;
+    let ground = dock.garden_ground_click;
+    let mut commit_marker = false;
     if dock.garden_armed {
         let dx = i32::from(keyboard.just_pressed(KeyCode::ArrowRight))
             - i32::from(keyboard.just_pressed(KeyCode::ArrowLeft));
@@ -212,15 +238,24 @@ pub(super) fn drive_with_shortcut(
                 dock.garden_cursor = Some(next);
             }
         }
-        let cursor = if dock.garden_pointer { soil_tile(selection.hovered) } else { dock.garden_cursor };
-        if let Some(tile) = cursor.filter(|_| shortcut && !pointer_tool) {
+        // An armed click is handled on press, before an ordinary terrain
+        // selection would settle on release. Never plant on the last selection.
+        if !pointer_tool && (ground || shortcut) {
+            let Some(live) = runtime.as_deref().map(|r| r.world()) else { return };
+            let Some(tile) = marker_tile(live, ground || dock.garden_pointer, selection.hovered, dock.garden_cursor)
+            else {
+                return;
+            };
             selection.selected = Some(selected_soil(tile));
-            ground = true;
             commit_marker = true;
         }
     }
     if let Some(runtime) = runtime.filter(|_| tool || ground) {
         let (was_armed, p) = (dock.garden_armed, plan(runtime.world(), selection.selected));
+        if !was_armed && matches!(p, Plan::Full) {
+            dock.garden_note("Garden full. Open Garden in the menu to visit a bed.");
+            return;
+        }
         let soil = if let Plan::Soil(t, _) = p { Some(t) } else { None };
         if let (true, false, Plan::Offer(id)) = (tool, dock.garden_armed, p) {
             let Some(tile) = care_dock::harvest_tile(runtime.world(), id) else {
@@ -245,7 +280,7 @@ pub(super) fn drive_with_shortcut(
             dock.garden_note("Back at the garden. Use the garden tool to tend this bed.");
             follow.enabled = false;
             dock.hand_focus = Some(care_dock::HandFocus::bed(tile));
-        } else if let Some(tile) = aim(&mut dock.garden_armed, tool && !commit_marker, ground, soil) {
+        } else if let Some(tile) = aim(&mut dock.garden_armed, tool && !commit_marker, commit_marker, soil) {
             match runtime.tend_player_orchard(tile) {
                 Ok(receipt) => {
                     if let alife_world::orchard::OrchardReceipt::Picked(id) = receipt {
@@ -313,12 +348,7 @@ pub(super) fn ordinary_hand(dock: Option<Res<care_dock::State>>) -> bool {
 }
 
 #[cfg(feature = "gpu-runtime")]
-pub(super) fn aim(
-    armed: &mut bool,
-    tool: bool,
-    ground_click: bool,
-    tile: Option<VoxelTileCoord>,
-) -> Option<VoxelTileCoord> {
+pub(super) fn aim(armed: &mut bool, tool: bool, confirm: bool, tile: Option<VoxelTileCoord>) -> Option<VoxelTileCoord> {
     if tool {
         if *armed {
             *armed = false;
@@ -328,7 +358,7 @@ pub(super) fn aim(
             return tile;
         }
         *armed = true;
-    } else if *armed && ground_click {
+    } else if *armed && confirm && tile.is_some() {
         *armed = false;
         return tile;
     }

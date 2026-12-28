@@ -85,7 +85,7 @@ impl Action {
 }
 
 #[cfg_attr(
-    not(feature = "gpu-runtime"),
+    not(any(feature = "gpu-runtime", test)),
     expect(dead_code, reason = "The dock displays all outcomes, but only a live runtime can submit interactions.")
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

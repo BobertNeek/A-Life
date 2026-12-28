@@ -912,6 +912,7 @@ pub(crate) fn quit_captures_input(state: &MenuState) -> bool {
 pub(super) fn settings_open(state: &MenuState) -> bool {
     state.screen == Screen::Settings
 }
+#[cfg(feature = "gpu-runtime")]
 pub(crate) fn captures_input(state: Option<Res<MenuState>>) -> bool {
     state.is_some_and(|s| captures_input_state(&s))
 }

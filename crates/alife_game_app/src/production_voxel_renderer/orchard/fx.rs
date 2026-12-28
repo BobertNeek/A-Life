@@ -45,8 +45,9 @@ pub(in crate::production_voxel_renderer) fn project(
     mut preview: Query<(Entity, &mut Transform), With<SoilPreview>>,
 ) {
     let target = if dock.garden_armed {
-        (if dock.garden_pointer { soil_tile(selection.hovered) } else { dock.garden_cursor })
-            .filter(|t| runtime.as_ref().is_some_and(|r| r.runtime.world().orchard_gesture(*t).is_some()))
+        runtime
+            .as_ref()
+            .and_then(|r| marker_tile(r.runtime.world(), dock.garden_pointer, selection.hovered, dock.garden_cursor))
     } else {
         None
     };

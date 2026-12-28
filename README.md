@@ -34,7 +34,7 @@ Choose **Play** to start the island in front of you. Click a creature, then clic
 
 - Hold the left mouse button over a creature and rub side to side for a second. Watch the needs panel and the creature itself. Click its name to rename it.
 - Choose the apple and pick a food. You can also select ground first to choose where to leave it. Each creature decides whether to eat. To find an offering again, open **? → Care → Find last gift** or press **Z**.
-- Select open soil and click the seedling to plant a lantern pear. Use the same tool to water a sprout, then pick the ripe fruit. Select a nearby creature and use the garden tool again to offer the harvest.
+- Select open soil and click the seedling to plant a lantern pear. If the spot is blocked, click where the green ring appears or press **Escape** to cancel. Use the same tool to water a sprout, then pick the ripe fruit. Select a nearby creature and use the garden tool again to offer the harvest.
 - Click the speech bubble, then type or choose words. **Enter** speaks from the selected spot. The expanding ring shows the range of your voice.
 
 ## Clay families and buildings

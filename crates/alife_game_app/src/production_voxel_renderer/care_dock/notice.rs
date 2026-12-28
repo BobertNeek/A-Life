@@ -245,7 +245,7 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
         let active = if hand.is_some_and(|h| h.leading.is_some()) {
             Some("Release the right button to let go.")
         } else if dock.garden_armed {
-            Some("Click open soil to plant. Esc puts the tool away.")
+            Some("Click open soil where the green ring appears. Esc cancels.")
         } else if dock.feed_open {
             Some("Choose a food to place it. Esc closes the basket.")
         } else {
