@@ -7325,7 +7325,8 @@ impl HeadlessWorld {
                         false,
                         Some(ReferenceActionFailure::Blocked),
                         physical(PhysicalContactKind::Blocked, None, Vec3f::ZERO, 0.0)?,
-                        OutcomeProfile::blocked(),
+                        // The hand stopped this turn before the body exerted any effort.
+                        OutcomeProfile::blocked_turn(0.0),
                         Vec::new(),
                     );
                 }
