@@ -22,6 +22,8 @@ mod locator;
 mod portrait;
 #[cfg(feature = "production-voxel-frontend")]
 mod workshop;
+#[cfg(feature = "production-voxel-frontend")]
+pub(super) use workshop::show_studio_ball;
 const CARD_WIDTH: f32 = 262.0;
 const CARD_HEIGHT: f32 = 166.0;
 

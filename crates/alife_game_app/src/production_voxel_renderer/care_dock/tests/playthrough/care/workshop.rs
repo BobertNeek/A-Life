@@ -115,16 +115,26 @@ impl Walk {
                     if bank.pack_for_save() != card.family {
                         return wait;
                     }
-                    eprintln!("Studio loaded editable family {}", card.family.digest_hex());
+                    let family_digest = card.family.digest_hex();
+                    let current = bank.get_form(bank.active_form);
+                    let preview = w.query_filtered::<&CreatureBlueprintComponent, (With<bevy_ferracotta::StudioCreatureRoot>, With<CreatureVisualRig>)>().single(w);
+                    if !preview.is_ok_and(|bp| !bp.dirty && bp.blueprint == current) {
+                        return wait;
+                    }
+                    eprintln!("Studio loaded editable family {family_digest}");
                 }
                 // The card-enabled toolbar reserves the former location for
                 // file controls. Use the layout that actually reached the screen.
                 c.at = button(w, "Create ball");
-                shot(w, "13-studio");
                 Create
             }
             Create => {
-                if self.frames < 3 {
+                // The form bank changes before the new rig reaches the screen.
+                if self.frames < 6 {
+                    return wait;
+                }
+                if self.frames == 6 {
+                    shot(w, "13-studio");
                     return wait;
                 }
                 c.click(c.at);
@@ -149,7 +159,6 @@ impl Walk {
                     feet(w, WorldEntityId(key)),
                     self.remaining
                 );
-                focus(w, WorldEntityId(key));
                 GrabBall
             }
             GrabBall => {
@@ -157,7 +166,15 @@ impl Walk {
                     return wait;
                 }
                 let ball = self.ball.unwrap();
-                c.at = position(w, feet(w, ball) + Vec3::Y * 0.30);
+                let body = scene(w).entity(ball).unwrap();
+                let center = feet(w, ball) + Vec3::Y * body.radius;
+                let projected = position(w, center);
+                let window = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap();
+                c.at = window.size() * 0.5;
+                assert!(projected.distance(c.at) < window.height() * 0.04, "created ball off center at {projected:?}");
+                let camera = w.query_filtered::<&Transform, With<Fvr03ProductionVoxelCamera>>().single(w).unwrap();
+                let away = center - station(w, "studio");
+                assert!((camera.translation - center).xz().dot(away.xz()) > 0., "Studio blocks the new ball");
                 if self.frames == 4 {
                     return wait;
                 }
@@ -263,7 +280,7 @@ impl Walk {
             }
             Awaken => {
                 c.button = None;
-                let markers = [(0.28, "18-lit"), (2.8, "19-form"), (5.8, "20-awake")];
+                let markers = [(0.28, "18-lit"), (2.8, "19-form"), (5.8, "19b-breath"), (7.04, "20-awake")];
                 if let (Some(&(at, name)), Some(clock)) =
                     (markers.get(self.shots), hearthling::ferracotta::birth::review_clock(w))
                 {

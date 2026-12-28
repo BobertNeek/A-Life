@@ -107,11 +107,6 @@ fn ground(w: &World, x: f32, z: f32) -> Vec3 {
     Vec3::new(x, scene(w).terrain().unwrap().surface().height(x, z).unwrap(), z)
 }
 
-fn focus(w: &mut World, id: WorldEntityId) {
-    let p = feet(w, id) + Vec3::Y * 0.42;
-    aim(w, p, Vec3::new(0.3, 1.9, 4.3));
-}
-
 fn paused(w: &World) -> bool {
     w.resource::<ProductionGpuBrainTickScheduleResource>().is_paused()
 }

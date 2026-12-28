@@ -132,6 +132,37 @@ impl Station {
     }
 }
 
+// Find the nearest face in the building's own coordinates. When the front
+// step is occupied, a new ball may be beside or behind the Studio instead.
+fn ball_view(studio: &Piece, center: Vec3) -> Option<View> {
+    let turn = Quat::from_rotation_y(studio.yaw);
+    let local = (turn.inverse() * (center - Vec3::new(studio.x, center.y, studio.z))).xz();
+    let half = Vec2::from_array(studio.extent());
+    let normal = (local - local.clamp(-half, half)).try_normalize()?;
+    let outside = turn * Vec3::new(normal.x, 0., normal.y);
+    let eye = center + outside * 3.85 + Vec3::Y * 2.7;
+    Some(View {
+        pose: Transform::from_translation(eye).looking_at(center, Vec3::Y),
+        span: 2. * eye.distance(center) * (FOV * 0.5).tan(),
+    })
+}
+
+pub(in crate::production_voxel_renderer) fn show_studio_ball(
+    commands: &mut Commands,
+    scene: &alife_world::HeadlessWorld,
+    studio: u64,
+    ball: WorldEntityId,
+) {
+    let village = scene.village_snapshot();
+    let Some(piece) = village.pieces.get(&studio).filter(|p| p.kind == "studio") else { return };
+    let Some(body) = scene.entity(ball) else { return };
+    let p = body.position;
+    let Some(view) = ball_view(piece, Vec3::new(p.x, p.y + body.radius, p.z)) else { return };
+    commands.queue(move |world: &mut World| {
+        let _ = world.run_system_cached_with(frame, view);
+    });
+}
+
 fn locate(world: &mut World, station: Station) -> Result<View, &'static str> {
     if world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() || h.leading.is_some()) {
         return Err("Free your hand before finding a building.");
@@ -223,6 +254,25 @@ mod tests {
         assert_eq!(find(&village), Ok(20.));
         village.pieces.remove(&2);
         assert_eq!(find(&village), Ok(40.));
+    }
+
+    #[test]
+    fn studio_ball_is_framed_from_its_own_side_of_every_wall() {
+        for yaw in [0., 0.45, std::f32::consts::FRAC_PI_2] {
+            let studio = Piece { yaw, ..studio(97.07) };
+            let [w, d] = studio.extent();
+            let center = Vec3::new(studio.x, 10.54, studio.z);
+            let turn = Quat::from_rotation_y(yaw);
+            for side in [Vec3::X * w, Vec3::NEG_X * w, Vec3::Z * d, Vec3::NEG_Z * d] {
+                let normal = turn * side.normalize();
+                let at = center + turn * side + normal * 0.46;
+                let view = ball_view(&studio, at).unwrap();
+                assert!((view.pose.translation - at).dot(normal) > 3.);
+                assert!(view.pose.forward().dot((at - view.pose.translation).normalize()) > 0.999);
+                assert!((3.0..3.6).contains(&view.span));
+            }
+            assert!(ball_view(&studio, center).is_none());
+        }
     }
 
     #[test]

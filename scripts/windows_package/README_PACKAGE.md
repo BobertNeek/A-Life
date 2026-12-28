@@ -22,10 +22,25 @@ Microsoft. The ZIP does not include it. Startup may take a while as shaders
 compile. The game runs without Rust, Git, Python, Blender or a separate
 Ferracotta install.
 
-Press **Esc** for Save, Load, Settings and Quit. Use **Load** for worlds in the
-in-game save slots. Save before quitting and wait for the game to finish.
-Press **F9** to place a Studio and a Kiln. Open the Studio and select **Create
-ball**, then choose the ball in the Kiln, **Load ball** and **Fire**.
+Choose **Play** to enter the island. Click a creature, then click its portrait
+to get closer. Hold the left button and rub side to side to pet it. Hold the
+right button to lead it and release to let go. **Space** pauses and resumes
+play. Open **?** for the field guide and your current keys.
+
+- Open the apple to offer food. The creature decides whether to eat. Use
+  **? → Care → Find last gift** to check where an offering went.
+- Click open soil, then the garden tool. Use it again to water the sprout
+  and harvest a ripe pear. Select a nearby creature to offer the harvest.
+- Use **? → Island → Find Studio**, click the building, then choose **Create
+  ball**. Use **Find Kiln** on the same guide page and click the Kiln.
+  Choose the ball, **Load ball** and **Fire**. Click the newborn’s portrait
+  after the close-up.
+- Open **Shaper** (**F9** by default) to build, lay paths or reshape terrain.
+  Use the curved arrows to undo and redo a change.
+
+Press **Esc** for **Save**, **Worlds**, **Settings** and **Quit**. **Worlds**
+lists your saves. **Load** reloads the current island. Save before quitting
+and wait for the game to finish.
 
 ## Choose a world
 

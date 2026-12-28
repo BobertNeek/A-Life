@@ -247,6 +247,7 @@ fn finish(
             match r.runtime.accept_clay_form(ball, (*form).clone()) {
                 Ok(()) => {
                     ux.last_error = None;
+                    status_hud::show_studio_ball(&mut commands, r.runtime.world(), kiln.studio_piece, ball);
                     message = Some("Clay ball updated");
                 }
                 Err(e) => {
@@ -268,7 +269,8 @@ fn finish(
         // also overwrite the ball the player brought to the Studio.
         let form = Arc::<CreatureBlueprint>::from(form);
         match r.runtime.create_studio_ball(kiln.studio_piece, form.clone()) {
-            Ok(_) => {
+            Ok(ball) => {
+                status_hud::show_studio_ball(&mut commands, r.runtime.world(), kiln.studio_piece, ball);
                 message = Some("Clay ball created. Choose Load ball at the Kiln.");
                 ux.last_error = None;
             }
