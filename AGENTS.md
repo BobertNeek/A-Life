@@ -4,6 +4,8 @@ Follow the requested behavior across the simulation, creature brain and evaluato
 
 For behavior, consult relevant sections of [organism and gameplay design](docs/architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md). For current code use [architecture](docs/ARCHITECTURE.md) and the touched crate's AGENTS.md. Check [status](docs/STATUS.md) for current repo-wide TODOs and open limits. On open gameplay questions consider Creatures 3 / Docking Station and the effects on creature and player.
 
+[Build on inherited instincts](docs/architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md#build-on-inherited-instincts). Design the world around the animal's senses and survival skills. Measure learning through later unaided choices and real consequences. Keep arbitrary preference reversal secondary to survival and useful learning.
+
 Gameplay cognition runs on GPU. The world validates actions and carries speech spatially. The local SLM supplies private context. External teachers use ordinary perception. Offline CPU training is opt-in and must preserve neural and learning semantics.
 
 Protect acquired state, checkpoints and recovery. Remove obsolete disposable formats. For persistence changes verify current saves and new creatures.
