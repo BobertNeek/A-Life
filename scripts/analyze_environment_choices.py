@@ -10,7 +10,7 @@ from pathlib import Path
 
 from analyze_environment_learning import SITES, audit, exposed, isolated, summarize, trace
 from run_environment_learning import check, digest, plan, read
-from run_environment_transfer import MODES, review
+from run_environment_transfer import MODES, regrounded, review
 
 
 def goal(phase, focus):
@@ -127,8 +127,13 @@ def score(report, design, folder, transfer, phases, binary):
                                   exact=bool(life.get("committed") and life.get("drained")
                                              and life.get("replay_differences") == []),
                                   openings={}, responses={})
+        baseline = None
         for phase in phases:
             data = life["phases"].get(phase)
+            if phase in life.get("excluded", {}):
+                check(data is None and phase not in life["blocked"], "duplicate classification")
+                row.setdefault("excluded", {})[phase] = life["excluded"][phase]
+                continue
             if data is None:
                 check("learn" in life["blocked"] or phase in life["blocked"], "unaccounted trial")
                 continue
@@ -137,8 +142,17 @@ def score(report, design, folder, transfer, phases, binary):
             _, samples = trace(root / f"{i:03}", mode)
             window = [r for r in samples if r["phase"] == phase]
             check(len(window) == spec["probe"], "truncated comparison")
+            outcome = response(phase, life["focus"], window, data)
+            if phase == "retained":
+                baseline = window[0]["before"]
+            elif phase != "immediate":
+                check(baseline is not None, "missing comparison start")
+                moved = regrounded(baseline, window[0]["before"], changed_shelter=phase in ("heat_swap", "extinguished"))
+                if moved:
+                    row.setdefault("excluded", {})[phase] = dict(regrounded=moved, observations=data)
+                    continue
             row["openings"][phase] = data["opening"]
-            row["responses"][phase] = response(phase, life["focus"], window, data)
+            row["responses"][phase] = outcome
     totals = {p: Counter() for p in phases}
     comparisons = []
     records = []
@@ -149,6 +163,10 @@ def score(report, design, folder, transfer, phases, binary):
             item = panel[phase] = contrast(group, phase)
             comparisons.append(dict(seed=seed, side=side, arm=arm, **item))
             totals[phase]["planned"] += 1
+            for index in item["unavailable"]:
+                subject = next(r for r in group.values() if r["index"] == index)
+                if phase in subject.get("excluded", {}):
+                    totals[phase]["regrounded_probes_in_contrasts"] += 1
             totals[phase]["available"] += not item["unavailable"]
             for metric in ("all_four_offered", "controlled", "switched_over_control", "switched_with_relief"):
                 totals[phase][metric] += bool(item.get(metric))

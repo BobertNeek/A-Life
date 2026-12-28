@@ -1,10 +1,13 @@
 """Reopen a Standard2048 ridge cohort for independent transfer probes.
 
 The parent stays immutable. Use the original executable and the driver's
-ordinary copied-save procedure. A blocked edit remains a reported outcome.
+ordinary copied-save procedure. Report blocked edits separately from completed
+probes where the real terrain change altered a participant's elevation. Neither
+can enter a matched-position comparison.
 """
 import argparse
 import json
+from math import isfinite
 from pathlib import Path
 import shutil
 import tempfile
@@ -78,30 +81,60 @@ def run(source, target, exe, stop):
     check(binding(source) == protocol, "source changed during measurements")
 
 
-def adjudicate(mode, spec, original, meta, rows):
+def regrounded(original, first, *, changed_shelter=False):
+    """Return only vertical reseating caused by a changed floor. No positional tolerance."""
+    shifts = {}
+    for role in ("learner", "peer"):
+        before, after = original[role], first[role]
+        check((before is None) == (after is None), "participant changed")
+        if before is None:
+            continue
+        a, b = before["pos"], after["pos"]
+        check(len(a) == len(b) == 3 and all(isfinite(x) for pos in (a, b) for x in pos), "invalid position")
+        check(before["entity"] == after["entity"] and a[::2] == b[::2], "Shaper displaced participant")
+        va, vb = before["vitals"].copy(), after["vitals"].copy()
+        if changed_shelter:
+            # Moving or removing the heat source can change the shelter in the same spot.
+            va.pop("shelter", None)
+            vb.pop("shelter", None)
+        if a != b:
+            for pos, vitals in ((a, va), (b, vb)):
+                check(vitals.pop("last_position", None) == dict(zip("xyz", pos)), "unverified floor change")
+            shifts[role] = dict(entity=before["entity"], before=a, after=b)
+        check(dict(before, pos=b, vitals=va) == dict(after, vitals=vb), "participant state changed")
+    return shifts
+
+
+def adjudicate(mode, spec, original, meta, rows, *, excluded=None):
     check(mode in MODES and len(rows) == spec["probe"], "wrong transfer length")
     check(all(row["phase"] == mode and row["lead"] is None for row in rows), "guided probe")
     first = rows[0]["before"]
     analysis.validate_layout(original, first, mode, meta["pieces"])
     check(first["fire"] == original["fire"], "hearth moved")
-    for role in ("learner", "peer"):
-        before, after = original[role], first[role]
-        check((before is None) == (after is None), "participant changed")
-        if before is not None:
-            check(before["entity"] == after["entity"] and before["pos"] == after["pos"],
-                  "Shaper displaced participant")
+    changed = regrounded(original, first)
     for row in rows:
         analysis.validate_ridge_heat(row["before"], spec["focus"])
     result = analysis.summarize(rows)
     if mode == "appearance":
         check(any(original["toy"]["physical"][k] != first["toy"]["physical"][k]
                   for k in ("color", "material", "shape")), "unchanged instrument")
+    if changed:
+        check(excluded is not None, "Shaper displaced participant vertically")
+        excluded[mode] = dict(regrounded=changed, observations=result)
+        return None
     return result
+
+
+def verify_binding(actual, expected):
+    # The original ridge recording used identical launches and a stricter
+    # all-or-nothing reader. Only that pinned prior recorder is also readable.
+    prior = dict(expected, transfer="f6d5d312f2e0c9d918128542c3748b5dc11bc1b218f3e47ca699fdffdf8f825a")
+    check(actual == expected or actual == prior, "transfer binding changed")
 
 
 def review(source, target):
     distinct(source, target)
-    check(read(target / "protocol.json") == binding(source), "transfer binding changed")
+    verify_binding(read(target / "protocol.json"), binding(source))
     report = analysis.audit(source)
     check(report == read(source / "report.json"), "parent no longer verifies")
     design = plan("ridge")
@@ -125,8 +158,21 @@ def review(source, target):
                 check(not rows and meta["end"] == boundary["tick"], "partial blocked edit")
                 entry["blocked"][mode] = meta["blocked"]
             else:
-                entry["phases"][mode] = adjudicate(mode, spec, baseline[0]["before"], meta, rows)
-    return analysis.compare(report["lives"], [*design["modes"], *MODES])
+                excluded = {}
+                summary = adjudicate(mode, spec, baseline[0]["before"], meta, rows, excluded=excluded)
+                if excluded:
+                    entry.setdefault("excluded", {}).update(excluded)
+                else:
+                    entry["phases"][mode] = summary
+    result = analysis.compare(report["lives"], [*design["modes"], *MODES])
+    for entry in result["lives"]:
+        if "excluded" in entry:
+            counts = result["counts"][entry["arm"] + "/" + entry["exposure"]]
+            counts["regrounded_probes"] += len(entry["excluded"])
+            # compare() counts all unblocked lives. Do not report these as complete.
+            if not entry["blocked"]:
+                counts["complete"] -= 1
+    return result
 
 
 if __name__ == "__main__":
