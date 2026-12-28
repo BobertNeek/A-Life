@@ -8,6 +8,46 @@ use bevy::math::{Rect, Vec2};
 pub(super) const ENCOUNTER_HEIGHT: f32 = 4.8;
 pub(super) const FIELD_HEIGHT: f32 = 9.8;
 
+// Continue can reopen a free camera. The static scene origin is on the coast,
+// nowhere near most creatures. Frame the hand or the opening portrait once,
+// without turning on follow or carrying the previous world's selection across.
+pub(super) fn carried_position(save: &PortableSaveFile) -> Option<Vec3> {
+    let held = save.world.player_hold.as_ref()?.object_id;
+    let obj = save.world.objects.iter().find(|o| o.id == held && !o.consumed)?;
+    Some(world_position_for_render(obj.position, save.world.terrain.is_some()))
+}
+
+pub(super) fn arrival_target(prepared: &Fvr04PreparedRuntimeScene, held: Option<Vec3>) -> Option<Vec3> {
+    let terrain = prepared.candidate.runtime_state.terrain.as_ref().filter(|t| island::is_v2(t))?;
+    let p = held.or_else(|| prepared.creatures.creatures.first().map(|c| c.root_transform.translation))?;
+    let floor = terrain.surface().height(p.x, p.z).unwrap_or(p.y);
+    Some(Vec3::new(p.x, floor, p.z))
+}
+
+pub(super) fn arrival_view(
+    pose: &mut Transform,
+    projection: &mut Projection,
+    mode: Fvr03ProductionVoxelCameraMode,
+    extent: f32,
+    distance: f32,
+    target: Vec3,
+) {
+    match projection {
+        Projection::Perspective(p) => {
+            let focus = target + Vec3::Y * 0.70;
+            *pose = island::field_view(target);
+            pose.translation = focus + (pose.translation - focus) * distance;
+            p.fov = island::FIELD_FOV;
+        }
+        Projection::Orthographic(p) => {
+            *pose = production_follow_camera_transform(mode, extent, target);
+            p.scaling_mode = ScalingMode::FixedVertical { viewport_height: extent };
+            p.scale = distance;
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn frame_creature(projection: &mut Projection) {
     match projection {
         Projection::Perspective(camera) => camera.fov = 0.55,

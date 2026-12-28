@@ -1683,8 +1683,11 @@ fn despawn_fvr04_runtime_scene(world: &mut World) {
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn clear_production_load_focus(world: &mut World) {
+fn clear_production_load_focus(world: &mut World, arrival: Option<Vec3>) {
     spatial_audio::reset_after_load(world);
+    if let Some(mut glide) = world.get_resource_mut::<menu::island_map::Glide>() {
+        glide.cancel();
+    }
     god_hand::clear_chime_hand_on_load(world);
     #[cfg(feature = "production-voxel-frontend")]
     if world.contains_resource::<shaper::Tray>() {
@@ -1705,8 +1708,15 @@ fn clear_production_load_focus(world: &mut World) {
     }
     if let Some(profile_id) = world.get_resource::<Fvr03ProductionVoxelSceneResource>().map(|s| s.profile_id) {
         let extent = production_camera_extent(profile_id);
+        let distance = world
+            .get_resource::<settings_runtime::PlayerSettingsState>()
+            .map_or(1.0, |state| state.live_preview().gameplay.default_camera_distance.scale_factor());
         let mut cams = world.query_filtered::<(&mut Transform, &mut Projection, &Fvr03ProductionVoxelCamera), Without<ProductionCreatureAssemblyRoot>>();
         for (mut tf, mut proj, cam) in cams.iter_mut(world) {
+            if let Some(target) = arrival {
+                camera_navigation::arrival_view(&mut tf, &mut proj, cam.mode, extent, distance, target);
+                continue;
+            }
             *tf = production_camera_transform(cam.mode, extent);
             if let Projection::Orthographic(o) = &mut *proj {
                 o.scaling_mode = ScalingMode::FixedVertical { viewport_height: extent };
@@ -1835,6 +1845,8 @@ fn apply_production_runtime_load(world: &mut World) {
             prepare_fvr04_runtime_scene_candidate(candidate_runtime_state, renderer_settings, &candidate_settings)?;
         let prepared_scene =
             world.resource_scope(|world, mut ctx| prepare_fvr04_runtime_scene(world, candidate_scene, &mut ctx))?;
+        let arrival =
+            camera_navigation::arrival_target(&prepared_scene, camera_navigation::carried_position(&loaded.save));
         let menu_open = world.get_resource::<menu::MenuState>().is_some_and(menu::is_open);
         let playback = if menu_open || candidate_settings.paused {
             RuntimePlaybackState::Paused
@@ -1952,7 +1964,7 @@ fn apply_production_runtime_load(world: &mut World) {
         world.insert_resource(assets);
         world.insert_resource(scene);
         world.insert_resource(creature_scene);
-        clear_production_load_focus(world);
+        clear_production_load_focus(world, arrival);
         if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
             ux.last_action = format!("Loaded authoritative production runtime: {}", save_path.display());
             if let Some(notice) = settings_notice {
@@ -2036,6 +2048,7 @@ fn spawn_production_scene_from_save_inner(
     let settings = Fvr03ProductionVoxelRendererSettings::for_profile(summary.profile_id);
     let creature_settings =
         Fvr04ProductionCreatureRendererSettings::for_profile(summary.profile_id, summary.effective_population);
+    let held = camera_navigation::carried_position(&save);
     let runtime_state = load_fvr04_runtime_state_from_save_inner(
         save,
         validate_assets.then_some(summary.asset_root.as_path()),
@@ -2047,6 +2060,7 @@ fn spawn_production_scene_from_save_inner(
     let candidate = prepare_fvr04_runtime_scene_candidate(runtime_state, settings.clone(), &summary.ui_settings)?;
     let selected = fvr04_runtime_scene_selection(&candidate.runtime_state, &candidate.visible_tiles);
     let prepared = prepare_fvr04_runtime_scene(app.world_mut(), candidate, &mut creature_spawn_context)?;
+    let arrival = camera_navigation::arrival_target(&prepared, held);
     let (mut scene, creature_scene) = spawn_fvr04_runtime_scene_candidate(app.world_mut(), prepared, &scene_assets);
     spawn_production_terrain_camera(app, &settings);
     {
@@ -2074,6 +2088,9 @@ fn spawn_production_scene_from_save_inner(
                 extent,
                 is_v2.as_ref(),
             );
+            if let Some(target) = arrival {
+                camera_navigation::arrival_view(&mut tf, &mut proj, mode, extent, dist_scale, target);
+            }
         }
     }
     graphics_capture::frame_review_camera(app.world_mut());

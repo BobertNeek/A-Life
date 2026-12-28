@@ -338,6 +338,18 @@ impl Walk {
                 }
                 eprintln!("fresh-process reload matched {current}");
                 authority(w);
+                let selected = w
+                    .resource::<Fvr03ProductionVoxelSelectionResource>()
+                    .selected
+                    .and_then(|r| r.stable_id)
+                    .expect("resident in the portrait on Continue");
+                let p = feet(w, selected) + Vec3::Y * 0.45;
+                let at = position(w, p);
+                let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+                assert!(
+                    at.distance(size * 0.5) < size.y * 0.25,
+                    "Continue placed the opening resident at {at:?} for a {size:?} viewport"
+                );
                 shot(w, "22-restored");
                 c.tap(KeyCode::Space);
                 Resume

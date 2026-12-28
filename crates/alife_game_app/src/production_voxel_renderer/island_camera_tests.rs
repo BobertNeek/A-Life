@@ -34,6 +34,27 @@ fn orthographic(viewport_height: f32) -> Projection {
     })
 }
 
+#[test]
+fn arrival_frames_a_resident_away_from_the_coast_without_inheriting_portrait_zoom() {
+    use Fvr03ProductionVoxelCameraMode::{Orbit, OrthographicIsometric};
+    let target = Vec3::new(76.2, 9.8, -30.1);
+    let focus = target + Vec3::Y * 0.70;
+    for scale in [0.75, 1.0, 1.25] {
+        let mut pose = down_camera(Vec3::new(-100., 10., 3.));
+        let mut lens = orthographic(1.2);
+        camera_navigation::arrival_view(&mut pose, &mut lens, OrthographicIsometric, 32., scale, target);
+        assert!(pose.forward().dot((focus - pose.translation).normalize()) > 0.99999);
+        assert!((view_height(&lens) - 32. * scale).abs() < 1e-4);
+        let mut lens = Projection::Perspective(PerspectiveProjection { fov: 0.25, ..default() });
+        camera_navigation::arrival_view(&mut pose, &mut lens, Orbit, 32., scale, target);
+        assert!(pose.forward().dot((focus - pose.translation).normalize()) > 0.99999);
+        assert!(
+            (pose.translation.distance(focus) - field_view(target).translation.distance(focus) * scale).abs() < 1e-4
+        );
+        assert!(matches!(lens, Projection::Perspective(p) if p.fov == FIELD_FOV));
+    }
+}
+
 fn fixture(active: bool) -> App {
     let mut app = App::new();
     app.add_systems(Update, constrain_camera);
