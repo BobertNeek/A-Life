@@ -546,6 +546,71 @@ fn harvest_tries_the_next_clear_tile_when_the_first_is_too_close_to_rock() {
 }
 
 #[test]
+fn basket_skips_the_kiln_but_keeps_explicit_aim_and_dispatches_the_preview() {
+    let mut port = TestPort::new();
+    port.world.enable_island_v2_for_new_game().unwrap();
+    let id = port.world.entity_id("agent").unwrap();
+    // Reproduce the recorded forward tile inside the nursery Kiln.
+    port.world.editor_move_object(id, Vec3f::new(95.08, 0., 184.92)).unwrap();
+    let start = port.world.entity(id).unwrap().position;
+    let selected = Some(reference(StableVoxelRefKind::Creature, Some(id)));
+    let first = near_creature(start.x, start.z, 0.).next().unwrap();
+    assert_eq!(first, VoxelTileCoord::new(96, 184));
+    let fixture = alife_world::sanctuary::Building::Kiln;
+    let kiln = port.world.building_position(fixture);
+    assert!((kiln.x - 96.5).hypot(kiln.z - 184.5) < 0.6);
+    let ground = StableVoxelObjectRef {
+        tile: Some(first),
+        chunk: VoxelChunkCoord::for_tile(16, first),
+        ..reference(StableVoxelRefKind::Tile, None)
+    };
+    assert_eq!(contextual_target(Action::Food, selected, Some(ground), None, &port.world), Some(ground));
+
+    let dock = State { feed_open: true, ..default() };
+    let preview = food_destination(&dock, selected, None, &port.world).unwrap();
+    assert_eq!(preview, VoxelTileCoord::new(95, 185));
+    let target = contextual_target(Action::Food, selected, None, None, &port.world);
+    dispatch_core_with_feed(&mut port, Action::Food, target, Some(BASKET[0].1)).unwrap();
+    let [Call::Food(at)] = port.calls.as_slice() else { panic!() };
+    let gift = port.world.spawn_player_food(*at, BASKET[0].1).unwrap();
+    let placed = port.world.entity(gift).unwrap().position;
+    assert_eq!((placed.x, placed.z), (95.5, 185.5));
+    assert_eq!(port.world.grounded_unladen_endpoint(start, placed), Some(placed));
+
+    // Use the production encounter view to check lateral separation as well
+    // as physical clearance. Neither the marker nor the fruit needs a lift.
+    let body = world_position_for_render(start, true);
+    let view = encounter_camera(island::field_view(body), body, 0., 1.);
+    let right = *view.right();
+    let offset = world_position_for_render(placed, true) - world_position_for_render(kiln, true);
+    assert!(offset.dot(right).abs() > fixture.radius() + port.world.entity(gift).unwrap().radius);
+}
+
+#[test]
+fn basket_skips_a_clear_endpoint_across_a_rock() {
+    let world = HeadlessScenarioBuilder::new(21).obstacle("rock", Vec3f::new(0.75, 0.25, 0.), 0.2).build().unwrap();
+    let first = VoxelTileCoord::new(1, 0);
+    assert!(tile_accepts_offering(&world, first));
+    assert!(!clear_basket_spot(&world, Vec3f::ZERO, first));
+    assert!(clear_basket_spot(&world, Vec3f::ZERO, VoxelTileCoord::new(-1, 0)));
+}
+
+#[test]
+fn basket_refuses_when_the_studio_covers_every_nearby_tile() {
+    let mut port = TestPort::new();
+    port.world.enable_island_v2_for_new_game().unwrap();
+    let village = port.world.village_snapshot();
+    let studio = village.pieces.values().find(|p| p.kind == "studio").unwrap();
+    let id = port.world.entity_id("agent").unwrap();
+    port.world.editor_move_object(id, Vec3f::new(studio.x, 0., studio.z)).unwrap();
+    let dock = State { feed_open: true, ..default() };
+    assert_eq!(food_destination(&dock, None, Some(id), &port.world), None);
+    let target = contextual_target(Action::Food, None, None, Some(id), &port.world);
+    assert!(dispatch_core_with_feed(&mut port, Action::Food, target, Some(BASKET[0].1)).is_err());
+    assert!(port.calls.is_empty());
+}
+
+#[test]
 fn basket_previews_the_saved_key_aim_or_mouse_selection_and_dispatch_rechecks_it() {
     let mut app = input_app();
     let w = app.world_mut();

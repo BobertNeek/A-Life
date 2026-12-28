@@ -396,6 +396,9 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     }
     #[cfg(feature = "gpu-runtime")]
     {
+        if message.is_empty() && !hidden && !world.resource::<State>().captured {
+            message = orchard::bed_hint(world).unwrap_or("");
+        }
         let feedback = &world.resource::<State>().notice;
         let offer = feedback.offer.filter(|_| !message.is_empty() && feedback.seconds > 0.);
         sync_offer_button(world, offer);

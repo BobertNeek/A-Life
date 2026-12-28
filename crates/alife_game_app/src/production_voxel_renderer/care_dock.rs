@@ -907,7 +907,8 @@ pub(super) fn contextual_target(
     }
     let z = if world.terrain_binding().is_some() { obj.position.z } else { obj.position.y };
     let tile = if action == Action::Food {
-        near_creature(obj.position.x, z, obj.body_yaw + obj.head_yaw).find(|&t| tile_accepts_offering(world, t))?
+        near_creature(obj.position.x, z, obj.body_yaw + obj.head_yaw)
+            .find(|&t| clear_basket_spot(world, obj.position, t))?
     } else {
         VoxelTileCoord::new(obj.position.x.floor() as i32, z.floor() as i32)
     };
@@ -946,6 +947,32 @@ pub(super) fn harvest_tile(world: &alife_world::HeadlessWorld, id: WorldEntityId
     let z = if world.terrain().is_some() { obj.position.z } else { obj.position.y };
     near_creature(obj.position.x, z, obj.body_yaw + obj.head_yaw)
         .find(|&t| world.orchard_fruit_landing(id, t).is_some())
+}
+
+// Only suggest ground a creature can approach. Explicit aims still use
+// tile_accepts_offering directly, and the world owns placement in both cases.
+#[cfg(any(feature = "gpu-runtime", test))]
+fn clear_basket_spot(world: &alife_world::HeadlessWorld, start: Vec3f, tile: VoxelTileCoord) -> bool {
+    if !tile_accepts_offering(world, tile) {
+        return false;
+    }
+    let (x, z) = (tile.x as f32 + 0.5, tile.z as f32 + 0.5);
+    if world.terrain().is_none() {
+        return world.route_segment_is_clear(start, Vec3f::new(x, z, 0.));
+    }
+    // The Kiln's token permits movement. Leave room for the basket food
+    // outside rotated fixtures while keeping open floors usable.
+    let village = world.island_dressing_state().and_then(|s| s.village.as_deref());
+    if village.is_some_and(|v| {
+        v.pieces.values().any(|p| {
+            !p.plant()
+                && !matches!(p.kind.as_str(), "hearth_pavilion" | "wooden_bridge" | "stepping_stones")
+                && p.distance(x, z) < 0.5
+        })
+    }) {
+        return false;
+    }
+    world.grounded_unladen_endpoint(start, Vec3f::new(x, start.y, z)).is_some()
 }
 
 #[cfg(any(feature = "gpu-runtime", test))]
@@ -1316,6 +1343,7 @@ pub(super) fn sync(world: &mut World) {
         }
     }
     let suppress_prompt = world.resource::<State>().feed_open && (!show_aim || destination.is_none());
+    super::orchard::sync_tool(world, selected, debug);
     notice::sync(world, size, hidden || suppress_prompt);
 
     #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_mut))]
@@ -1381,7 +1409,6 @@ pub(super) fn sync(world: &mut World) {
     });
 
     apply_feedback(world, availability, evidence, error);
-    super::orchard::sync_tool(world, selected, debug);
     #[cfg(feature = "gpu-runtime")]
     super::field_signs::glass::sync(world, debug);
 }

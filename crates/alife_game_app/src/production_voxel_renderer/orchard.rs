@@ -21,11 +21,51 @@ struct ToolIcon;
 #[derive(Component)]
 struct ToolTip;
 #[derive(Resource)]
-struct Signs([Handle<Image>; 6]);
+struct Signs {
+    icons: [Handle<Image>; 6],
+    #[cfg(feature = "gpu-runtime")]
+    bed: Option<(VoxelTileCoord, OrchardGesture)>,
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn bed_hint(world: &World) -> Option<&'static str> {
+    // Match the published tool, including while the worker owns the world.
+    // Looking away, choosing another tile or moving onto UI dismisses the cue.
+    let (tile, gesture) = world.get_resource::<Signs>()?.bed?;
+    let selection = world.get_resource::<Fvr03ProductionVoxelSelectionResource>()?;
+    if soil_tile(selection.selected)? != tile || soil_tile(selection.hovered)? != tile {
+        return None;
+    }
+    match gesture {
+        OrchardGesture::Water => Some("The pear has sprouted. Click the water drop on the toolbar."),
+        OrchardGesture::Pick => Some("The pear is ripe. Click the pear on the toolbar to pick it."),
+        _ => None,
+    }
+}
 
 #[cfg(feature = "gpu-runtime")]
 pub(super) fn soil_tile(s: Option<StableVoxelObjectRef>) -> Option<VoxelTileCoord> {
     s.filter(|r| r.kind == StableVoxelRefKind::Tile && r.is_stable())?.tile
+}
+
+#[cfg(all(test, feature = "gpu-runtime"))]
+#[test]
+fn next_garden_step_matches_the_tool_for_the_selected_bed_under_the_hand() {
+    let mut world = World::new();
+    let soil = VoxelTileCoord::new(93, 179);
+    let here = Some(selected_soil(soil));
+    let away = Some(selected_soil(VoxelTileCoord::new(94, 179)));
+    world.insert_resource(Signs { icons: default(), bed: Some((soil, OrchardGesture::Water)) });
+    world.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: here, selected: here });
+    assert!(bed_hint(&world).unwrap().contains("water drop"));
+    world.resource_mut::<Signs>().bed = Some((soil, OrchardGesture::Watch));
+    assert_eq!(bed_hint(&world), None);
+    world.resource_mut::<Signs>().bed = Some((soil, OrchardGesture::Pick));
+    assert!(bed_hint(&world).unwrap().contains("pick it"));
+    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = away;
+    assert_eq!(bed_hint(&world), None);
+    world.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: here, selected: away });
+    assert_eq!(bed_hint(&world), None);
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -135,12 +175,18 @@ pub(super) fn spawn_tool(world: &mut World, parent: Entity) {
     world.entity_mut(tip).insert(ToolTip);
     world.entity_mut(root).insert(GardenTool);
     world.entity_mut(icon).insert(ToolIcon);
-    world.insert_resource(Signs(handles));
+    world.insert_resource(Signs {
+        icons: handles,
+        #[cfg(feature = "gpu-runtime")]
+        bed: None,
+    });
 }
 
 pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef>, debug: bool) {
     #[cfg(feature = "gpu-runtime")]
     let armed = world.resource::<care_dock::State>().garden_armed;
+    #[cfg(feature = "gpu-runtime")]
+    let mut bed = None;
     #[cfg(feature = "gpu-runtime")]
     let art = {
         let blocked = debug
@@ -153,7 +199,10 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
                 (0, "Cancel soil selection")
             } else {
                 match plan(r.runtime.world(), selected) {
-                    Plan::Soil(_, g) => gesture_art(g),
+                    Plan::Soil(tile, g) => {
+                        bed = Some((tile, g));
+                        gesture_art(g)
+                    }
                     Plan::Offer(_) => (4, "Offer a harvested pear"),
                     Plan::Return(_) => (5, "Return to your pear garden"),
                     Plan::Choose => (0, "Choose open soil for a lantern pear"),
@@ -172,11 +221,17 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
         let _ = (selected, debug);
         None
     };
+    #[cfg(feature = "gpu-runtime")]
+    if let Some(mut signs) = world.get_resource_mut::<Signs>() {
+        if signs.bed != bed {
+            signs.bed = bed;
+        }
+    }
     if let Some((slot, label)) = art {
         for mut tip in world.query_filtered::<&mut Text, With<ToolTip>>().iter_mut(world) {
             ui_kit::set_text_if_changed(&mut tip, label);
         }
-        let img = world.resource::<Signs>().0[slot].clone();
+        let img = world.resource::<Signs>().icons[slot].clone();
         for mut icon in world.query_filtered::<&mut ImageNode, With<ToolIcon>>().iter_mut(world) {
             if icon.image != img {
                 icon.image = img.clone();
@@ -292,10 +347,10 @@ pub(super) fn drive_with_shortcut(
                             {
                                 "Pear planted. The rain has watered it."
                             } else {
-                                "Pear planted. Use the garden tool to water it once it sprouts."
+                                "Pear planted. Click the water drop once it sprouts."
                             }
                         }
-                        OrchardReceipt::Watered => "Watered. Watch for blossom, then pick the ripe pear.",
+                        OrchardReceipt::Watered => "Watered. When it ripens, click the pear on the toolbar.",
                         OrchardReceipt::Watching => {
                             let live = runtime.world();
                             if live.ecology().orchard_beds.iter().any(|bed| {

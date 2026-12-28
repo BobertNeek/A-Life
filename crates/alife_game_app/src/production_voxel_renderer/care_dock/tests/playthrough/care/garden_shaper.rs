@@ -230,12 +230,26 @@ impl Walk {
                 let height = center.distance(position(w, soil + Vec3::Y * 1.44));
                 assert!(center.distance(size * 0.5) < size.y * 0.20, "bed off center {center:?}");
                 assert!(height > size.y * 0.08, "ripe bed too small to tend ({height} px/m)");
+                if !w
+                    .query::<(&Text, &InheritedVisibility)>()
+                    .iter(w)
+                    .any(|(t, v)| v.get() && t.0.contains("Click the pear on the toolbar"))
+                {
+                    self.missed_cues.push("no harvest hint over the ripe bed");
+                }
                 shot(w, "09-ripe");
-                c.tap(KeyCode::KeyU);
+                let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+                let (pose, visible) = w
+                    .query_filtered::<(&bevy::ui::UiGlobalTransform, &InheritedVisibility), With<orchard::GardenTool>>()
+                    .single(w)
+                    .unwrap();
+                assert!(visible.get());
+                c.click(pose.affine().transform_point2(Vec2::ZERO) / scale);
                 PickUp
             }
             PickUp => {
-                let fruit = planted_bed(w, self.bed.unwrap()).last_fruit.unwrap();
+                c.button = None;
+                let fruit = planted_bed(w, self.bed.unwrap()).last_fruit.expect("clicking the ripe pear harvests it");
                 assert_eq!(scene(w).entity(fruit).unwrap().kind, WorldObjectKind::Food);
                 self.fruit = Some(fruit);
                 // The camera used for tending should already frame the harvest.

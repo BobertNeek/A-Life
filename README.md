@@ -33,13 +33,15 @@ Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is t
 Choose **Play** to start the island in front of you. Click a creature, then click its portrait to bring it closer. The **?** button opens the field guide, including your current keys. **Space** pauses or resumes play.
 
 - Hold the left mouse button over a creature and rub side to side for a second. Watch the needs panel and the creature itself. Click its name to rename it.
-- Choose the apple and pick a food. You can also select ground first to choose where to leave it. Each creature decides whether to eat. To find an offering again, open **? → Care → Find last gift** or press **Z**.
-- Select open soil and click the seedling to plant a lantern pear. If the spot is blocked, click where the green ring appears or press **Escape** to cancel. Use the same tool to water a sprout, then pick the ripe fruit. Select a nearby creature and use the garden tool again to offer the harvest.
-- Click the speech bubble, then type or choose words. **Enter** speaks from the selected spot. The expanding ring shows the range of your voice.
+- Select a creature or a patch of ground and open the apple. The teal ring shows where the food will land. Pick a food, then click **Find food** to watch. Each creature decides whether to eat. Later, use **? → Care → Find last gift** or press **Z**.
+- Select open soil and click the seedling to plant a lantern pear. If the spot is blocked, click where the green ring appears or press **Escape** to cancel. Click the water drop when the plant sprouts. When the tool changes to a pear, click it to harvest. Select a nearby creature and use the same tool to offer the fruit.
+- Click the speech bubble and type or choose words. **Enter** speaks from the selected spot. The ring shows how far your voice travels. A “heard you” caption names a listener. If you have nowhere to speak from, choose **Keep draft**, select a spot and reopen the bubble.
 
 ## Clay families and buildings
 
-Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta forms. It can awaken naturally. Edits to its appearance can pass to descendants without changing their biology.
+Open **? → Island** and choose **Find Studio** or **Find Kiln**. Click the building in the middle of the view to open it.
+
+A clay ball can awaken naturally. For a ball with two parents, the baby’s coat blends their Ferracotta forms. Appearance edits can pass to descendants without changing their biology.
 
 - **Studio** opens the in-game Ferracotta editor. Select **Create ball** to bring the design into the world as a new clay ball at this Studio. Drop an existing ball here to edit its appearance at each life stage. The checkmark updates that ball. In an empty Studio it keeps a draft until you quit. Use the export button to save an editable PNG card with all five forms. **Create ball** always makes a separate ball and leaves the original unchanged.
 - **Kiln** opens a separate firing screen. Choose a loose clay ball with the arrows and select **Load ball**, or drop one directly on the Kiln. If a ball is in your satchel, take it out and set it down first. You can leave with **Escape** before firing. **Fire** awakens the creature on the next simulation tick. A paused island advances just enough for the hatch and the newborn’s first decision, then stays paused. If the island is full, the ball keeps its original deadline.
