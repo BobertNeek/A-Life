@@ -124,13 +124,16 @@ fn native_close_saves_and_reopens_live_gpu_world() {
 }
 
 #[test]
-#[ignore = "Requires Vulkan and a desktop. Runs two separate, silent game processes."]
+#[ignore = "Requires Vulkan and a desktop. Runs three separate, silent game processes."]
 fn paused_quicksave_held_newborn_recovers_in_fresh_gpu_process_without_opening_drop() {
     held_recovery::run();
 }
 
 mod held_recovery {
-    use super::super::{captures_input_state, is_open, island_map, MenuState};
+    use super::super::{
+        captures_input_state, handle_fvr05_production_ux_input, is_open, island_map, native_close, poll_quit,
+        MenuState, QuitRequest, Screen,
+    };
     use crate::bevy_shell::{
         build_production_voxel_frontend_app_shell, LiveBrainPresentationFrameResource,
         ProductionGpuBrainAuthorityResource, ProductionGpuBrainRuntimeResource, ProductionGpuBrainTickScheduleResource,
@@ -153,10 +156,10 @@ mod held_recovery {
         picking::PickingSystems,
         prelude::{
             default, Camera, DetectChangesMut, Entity, GlobalTransform, ImageNode, KeyCode, Local, MessageWriter,
-            MouseButton, Mut, Name, PerspectiveProjection, Projection, Query, ResMut, Resource, Transform, Update,
-            Vec2, Vec3, Window, With, World,
+            MouseButton, Mut, Name, PerspectiveProjection, PreUpdate, Projection, Query, ResMut, Resource, Single,
+            Transform, Update, Vec2, Vec3, Window, With, World,
         },
-        window::{CursorMoved, PrimaryWindow, WindowEvent, WindowMode},
+        window::{CursorMoved, PrimaryWindow, WindowCloseRequested, WindowEvent, WindowMode},
     };
     use bevy_ferracotta::ferracotta_core::CreatureBlueprint;
     use serde::{Deserialize, Serialize};
@@ -164,7 +167,7 @@ mod held_recovery {
         path::{Path, PathBuf},
         sync::{
             atomic::{AtomicBool, Ordering},
-            Arc,
+            Arc, Mutex,
         },
         time::{Duration, Instant},
     };
@@ -185,6 +188,7 @@ mod held_recovery {
         at: Vec2,
         button: Option<MouseButton>,
         keys: Vec<KeyCode>,
+        request_native_close: bool,
     }
 
     impl Controls {
@@ -221,6 +225,29 @@ mod held_recovery {
         assets_digest: String,
     }
 
+    #[derive(Serialize, Deserialize)]
+    struct NativeCloseReceipt {
+        checkpoint: HeldReceipt,
+        pre_close_quicksave_generation: u64,
+        final_authority_generation: u64,
+        expected_learning_tx: u64,
+    }
+
+    #[derive(Default)]
+    struct NativeCloseOutcome {
+        pre_close_tick: Option<Tick>,
+        pre_close_quicksave_gen: Option<u64>,
+        pre_close_learning_tx: Option<u64>,
+        expected_ground_bits: Option<[u32; 3]>,
+        pre_close_raised_bits: Option<[u32; 3]>,
+        saw_quit_checkpoint: bool,
+        post_release_canonical_digest: Option<HeadlessWorldSignatureDigest>,
+        quit_completed_cleanly: bool,
+    }
+
+    #[derive(Resource, Clone, Default)]
+    struct NativeCloseTracker(Arc<Mutex<NativeCloseOutcome>>);
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum SaveStage {
         Unpause,
@@ -256,19 +283,44 @@ mod held_recovery {
         TickAfterRelease,
         WaitPauseForMenuTest,
         OpenMenuInterrupt,
+        CloseMenuForNativeClose,
+        WaitPreCloseQuickSave,
+        WaitNativeClose,
     }
 
     #[derive(Resource)]
     struct ReloadDriver {
         session: PathBuf,
+        save_path: PathBuf,
+        asset_root: PathBuf,
         receipt: HeldReceipt,
         initial_cursor: Vec2,
         opening_frames: u32,
         gameplay_frames: u32,
         drop_target: Option<Vec3>,
         drop_cursor: Option<Vec2>,
+        native_close_tick: Option<Tick>,
+        native_close_raised_bits: Option<[u32; 3]>,
+        native_close_ground_bits: Option<[u32; 3]>,
         stage: ReloadStage,
         frames: u32,
+        started: Instant,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ReopenStage {
+        OpeningMenu,
+        EnterGameplay,
+        TickAfterReopen,
+    }
+
+    #[derive(Resource)]
+    struct NativeCloseReopenDriver {
+        session: PathBuf,
+        receipt: NativeCloseReceipt,
+        opening_frames: u32,
+        gameplay_frames: u32,
+        stage: ReopenStage,
         started: Instant,
     }
 
@@ -363,6 +415,17 @@ mod held_recovery {
         for code in controls.keys.drain(..) {
             send(code, ButtonState::Pressed);
             last.1.push(code);
+        }
+    }
+
+    fn send_held_native_close(
+        mut controls: ResMut<Controls>,
+        primary: Single<Entity, With<PrimaryWindow>>,
+        mut messages: MessageWriter<WindowCloseRequested>,
+    ) {
+        if controls.request_native_close {
+            controls.request_native_close = false;
+            messages.write(WindowCloseRequested { window: *primary });
         }
     }
 
@@ -500,7 +563,35 @@ mod held_recovery {
         );
     }
 
-    fn verify_restored_checkpoint(w: &mut World, receipt: &HeldReceipt) {
+    fn assert_released_native_close_state(w: &World, receipt: &HeldReceipt, phase: &str) {
+        assert!(paused(w), "{phase}: reopened native-close save should stay paused");
+        let live = runtime(w).world();
+        assert_eq!(live.tick(), receipt.saved_tick, "{phase}: tick advanced unexpectedly");
+        assert_eq!(live.player_held_object(), None, "{phase}: native-close save retained a stuck hold");
+        let hand = w.resource::<god_hand::HandInteraction>();
+        assert_eq!(hand.held, None, "{phase}: hand retained ghost hold after native close");
+        assert_eq!(hand.placement_valid, None, "{phase}: placement ring should be clear after native close");
+        assert_eq!(hand.carry_hint(), None, "{phase}: carry hint should be clear after native close");
+        let pos = live.entity(receipt.entity_id).expect("reopened newborn entity").position;
+        assert_eq!(
+            vec3f_bits(pos),
+            receipt.saved_ground_bits,
+            "{phase}: reopened newborn placement diverged from native-close ground"
+        );
+        assert_ne!(
+            vec3f_bits(pos),
+            receipt.raised_position_bits,
+            "{phase}: reopened newborn stayed airborne after native close"
+        );
+        let terrain = live.terrain().expect("island terrain");
+        let ground_y = terrain.surface().height(pos.x, pos.z).expect("reopened ground height");
+        assert!(
+            terrain.walkable(pos.x, pos.z) && (pos.y - ground_y).abs() <= 0.001,
+            "{phase}: reopened newborn is not grounded on walkable terrain"
+        );
+    }
+
+    fn verify_restored_checkpoint(w: &mut World, receipt: &HeldReceipt) -> u64 {
         let restored =
             w.non_send_mut::<ProductionGpuBrainRuntimeResource>().runtime.capture_portable_checkpoint().unwrap();
         assert_eq!(restored.world.tick, receipt.saved_tick);
@@ -532,6 +623,7 @@ mod held_recovery {
             .as_ref()
             .unwrap();
         assert!(nb_brain.learning_transaction_generation > 0 && nb_brain.exact_cognitive_state.is_some());
+        nb_brain.learning_transaction_generation
     }
 
     fn drive_save(w: &mut World) {
@@ -686,8 +778,59 @@ mod held_recovery {
                 }
             };
             state.stage = next;
-            state.frames = 0;
         });
+    }
+
+    fn observe_held_native_close(w: &mut World) {
+        let (stage, save_path, entity_id, close_tick, expected_ground_bits) = {
+            let state = w.resource::<ReloadDriver>();
+            (
+                state.stage,
+                state.save_path.clone(),
+                state.receipt.entity_id,
+                state.native_close_tick,
+                state.native_close_ground_bits,
+            )
+        };
+        if stage != ReloadStage::WaitNativeClose {
+            return;
+        }
+        let menu = w.resource::<MenuState>();
+        if matches!(menu.screen, Screen::QuitFailed | Screen::QuitStopped) {
+            let ux = w.resource::<Fvr05ProductionUxStateResource>();
+            panic!(
+                "held newborn native close entered {:?} (action={}, error={:?})",
+                menu.screen, ux.last_action, ux.last_error
+            );
+        }
+        let Some(QuitRequest::Checkpoint { destination, tick }) = &menu.quit else {
+            return;
+        };
+        let close_tick = close_tick.expect("pre-close tick");
+        let expected_ground_bits = expected_ground_bits.expect("pre-close ground");
+        assert_eq!(menu.screen, Screen::QuitSaving, "native close must enter QuitSaving while checkpoint runs");
+        assert!(same_path(destination, &save_path), "native close targeted unexpected save path");
+        assert_eq!(*tick, close_tick, "native close queued checkpoint at unexpected tick");
+        assert!(
+            w.resource::<Fvr05ProductionUxStateResource>().last_error.is_none(),
+            "native close reported UX error: {:?}",
+            w.resource::<Fvr05ProductionUxStateResource>().last_error
+        );
+        let live = runtime(w).world();
+        assert_eq!(live.player_held_object(), None, "native close must release active held newborn before saving");
+        let hand = w.resource::<god_hand::HandInteraction>();
+        assert_eq!(hand.held, None, "hand must clear released newborn hold on native close");
+        assert_eq!(hand.carry_hint(), None, "carry hint must clear after native close release");
+        assert_eq!(
+            vec3f_bits(live.entity(entity_id).unwrap().position),
+            expected_ground_bits,
+            "native close must place released newborn at hold.last_ground"
+        );
+        let canonical = live.canonical_signature_digest().unwrap();
+        let tracker = w.resource::<NativeCloseTracker>().clone();
+        let mut out = tracker.0.lock().unwrap();
+        out.saw_quit_checkpoint = true;
+        out.post_release_canonical_digest = Some(canonical);
     }
 
     fn drive_reload(w: &mut World) {
@@ -841,13 +984,248 @@ mod held_recovery {
                         state.receipt.organism_id, state.receipt.entity_id
                     );
                     std::fs::write(state.session.join("reload-passed"), b"passed").unwrap();
+                    ReloadStage::CloseMenuForNativeClose
+                }
+                ReloadStage::CloseMenuForNativeClose => {
+                    assert!(paused(w), "menu reopen before native close should stay paused");
+                    if state.frames == 1 {
+                        return;
+                    }
+                    if state.frames == 2 {
+                        assert!(is_open(w.resource::<MenuState>()), "menu should stay open before closing");
+                        w.resource_mut::<Controls>().tap(KeyCode::Escape);
+                        return;
+                    }
+                    if captures_input_state(w.resource::<MenuState>()) {
+                        return;
+                    }
+                    assert!(!is_open(w.resource::<MenuState>()));
+                    let (raised, close_tick) = lift_resident(w, state.receipt.entity_id);
+                    assert_eq!(runtime(w).world().player_held_object(), Some(state.receipt.entity_id));
+                    assert_eq!(runtime(w).world().entity(state.receipt.entity_id).unwrap().position, raised);
+                    assert_eq!(w.resource::<god_hand::HandInteraction>().held, Some(state.receipt.entity_id));
+                    state.native_close_tick = Some(close_tick);
+                    state.native_close_raised_bits = Some(vec3f_bits(raised));
+                    let mut controls = w.resource_mut::<Controls>();
+                    controls.at = OFF_VIEWPORT;
+                    controls.tap(KeyCode::KeyS);
+                    ReloadStage::WaitPreCloseQuickSave
+                }
+                ReloadStage::WaitPreCloseQuickSave => {
+                    use crate::GpuManualCheckpointStatus::*;
+                    let close_tick = state.native_close_tick.unwrap();
+                    let raised_bits = state.native_close_raised_bits.unwrap();
+                    assert!(paused(w) && runtime(w).world().tick() == close_tick && !is_open(w.resource::<MenuState>()));
+                    assert_eq!(runtime(w).world().player_held_object(), Some(state.receipt.entity_id));
+                    assert_eq!(w.resource::<god_hand::HandInteraction>().held, Some(state.receipt.entity_id));
+                    assert_eq!(
+                        vec3f_bits(runtime(w).world().entity(state.receipt.entity_id).unwrap().position),
+                        raised_bits
+                    );
+                    assert!(
+                        w.resource::<Fvr05ProductionUxStateResource>().last_error.is_none(),
+                        "pre-close held QuickSave reported UX error: {:?}",
+                        w.resource::<Fvr05ProductionUxStateResource>().last_error
+                    );
+                    let (destination, checkpoint_tick) = match runtime(w).manual_checkpoint_status() {
+                        Idle | Queued { .. } => return,
+                        Failed { message, .. } => panic!("pre-close held QuickSave failed: {message}"),
+                        Complete { destination, checkpoint_tick } => {
+                            if !runtime(w).persistence_idle_for_shutdown() {
+                                return;
+                            }
+                            (destination.clone(), *checkpoint_tick)
+                        }
+                    };
+                    assert!(same_path(&destination, &state.save_path));
+                    assert_eq!(checkpoint_tick, close_tick);
+                    let (_, verified) =
+                        crate::GpuDurableSaveManifest::open_loaded(&destination, &state.asset_root).unwrap();
+                    let pre_close_gen = verified.authority_generation().expect("pre-close quicksave generation");
+                    let saved = &verified.save;
+                    assert_eq!(saved.world.tick, close_tick);
+                    assert_eq!(saved.creatures.len(), 5);
+                    assert_eq!(saved.config.brain_class, BrainScaleTier::Standard2048);
+                    let hold = saved.world.player_hold.as_ref().expect("pre-close QuickSave must persist held newborn");
+                    assert_eq!(hold.object_id, state.receipt.entity_id);
+                    let ground_bits = vec3f_bits(hold.last_ground);
+                    assert_ne!(ground_bits, raised_bits);
+                    let nb_brain = saved
+                        .creatures
+                        .iter()
+                        .find(|c| c.organism_id == state.receipt.organism_id)
+                        .unwrap()
+                        .gpu_brain
+                        .as_ref()
+                        .unwrap();
+                    assert!(nb_brain.learning_transaction_generation > 0 && nb_brain.exact_cognitive_state.is_some());
+                    state.native_close_ground_bits = Some(ground_bits);
+                    {
+                        let tracker = w.resource::<NativeCloseTracker>().clone();
+                        let mut out = tracker.0.lock().unwrap();
+                        out.pre_close_tick = Some(close_tick);
+                        out.pre_close_quicksave_gen = Some(pre_close_gen);
+                        out.pre_close_learning_tx = Some(nb_brain.learning_transaction_generation);
+                        out.expected_ground_bits = Some(ground_bits);
+                        out.pre_close_raised_bits = Some(raised_bits);
+                    }
+                    // Trigger the real WindowCloseRequested flow while the newborn is still held.
+                    w.resource_mut::<Controls>().request_native_close = true;
+                    ReloadStage::WaitNativeClose
+                }
+                ReloadStage::WaitNativeClose => {
+                    let close_tick = state.native_close_tick.unwrap();
+                    let ground_bits = state.native_close_ground_bits.unwrap();
+                    assert!(paused(w) && runtime(w).world().tick() == close_tick);
+                    let menu = w.resource::<MenuState>();
+                    assert!(
+                        !matches!(menu.screen, Screen::QuitFailed | Screen::QuitStopped),
+                        "held newborn native close failed on {:?}",
+                        menu.screen
+                    );
+                    assert!(
+                        w.resource::<Fvr05ProductionUxStateResource>().last_error.is_none(),
+                        "held newborn native close reported UX error: {:?}",
+                        w.resource::<Fvr05ProductionUxStateResource>().last_error
+                    );
+                    let saw_checkpoint = w.resource::<NativeCloseTracker>().0.lock().unwrap().saw_quit_checkpoint;
+                    if saw_checkpoint {
+                        assert_eq!(menu.screen, Screen::QuitSaving);
+                        assert_eq!(runtime(w).world().player_held_object(), None);
+                        assert_eq!(w.resource::<god_hand::HandInteraction>().held, None);
+                        assert_eq!(
+                            vec3f_bits(runtime(w).world().entity(state.receipt.entity_id).unwrap().position),
+                            ground_bits
+                        );
+                        if runtime(w).persistence_idle_for_shutdown()
+                            && matches!(
+                                runtime(w).manual_checkpoint_status(),
+                                crate::GpuManualCheckpointStatus::Complete { destination, checkpoint_tick }
+                                    if same_path(destination, &state.save_path) && *checkpoint_tick == close_tick
+                            )
+                        {
+                            w.resource::<NativeCloseTracker>().0.lock().unwrap().quit_completed_cleanly = true;
+                            w.resource::<Finished>().0.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    return;
+                }
+            };
+            state.stage = next;
+            state.frames = 0;
+        });
+    }
+
+    fn drive_native_close_reopen(w: &mut World) {
+        assert_gpu_authority(w);
+        w.resource_scope(|w, mut state: Mut<NativeCloseReopenDriver>| {
+            assert!(
+                state.started.elapsed() < TIMEOUT,
+                "held native-close reopen stuck in {:?} at tick {} (action={}, error={:?})",
+                state.stage,
+                runtime(w).world().tick().raw(),
+                w.resource::<Fvr05ProductionUxStateResource>().last_action,
+                w.resource::<Fvr05ProductionUxStateResource>().last_error,
+            );
+            let saved_tick = state.receipt.checkpoint.saved_tick;
+            let next = match state.stage {
+                ReopenStage::OpeningMenu => {
+                    assert!(is_open(w.resource::<MenuState>()), "opening menu must remain open until dismissed");
+                    assert_released_native_close_state(w, &state.receipt.checkpoint, "unfocused opening menu");
+                    assert_eq!(
+                        runtime(w).world().canonical_signature_digest().unwrap(),
+                        state.receipt.checkpoint.canonical_digest
+                    );
+                    let island_ready = w.get_resource::<island::IslandAssets>().is_some_and(|a| a.spawned);
+                    let first_light =
+                        w.query_filtered::<&Name, With<ImageNode>>().iter(w).any(|n| n.as_str() == "First light");
+                    if !island_ready || first_light || !runtime(w).persistence_idle_for_shutdown() {
+                        return;
+                    }
+                    state.opening_frames += 1;
+                    if state.opening_frames < 3 {
+                        return;
+                    }
+                    let restored_tx = verify_restored_checkpoint(w, &state.receipt.checkpoint);
+                    assert!(
+                        restored_tx >= state.receipt.expected_learning_tx,
+                        "reopened newborn learning_tx regressed: {restored_tx} < {}",
+                        state.receipt.expected_learning_tx
+                    );
+                    let mut controls = w.resource_mut::<Controls>();
+                    controls.focused = true;
+                    controls.at = OFF_VIEWPORT;
+                    controls.tap(KeyCode::Escape);
+                    ReopenStage::EnterGameplay
+                }
+                ReopenStage::EnterGameplay => {
+                    assert_released_native_close_state(w, &state.receipt.checkpoint, "entering focused gameplay");
+                    if captures_input_state(w.resource::<MenuState>()) {
+                        return;
+                    }
+                    state.gameplay_frames += 1;
+                    if state.gameplay_frames < 2 {
+                        return;
+                    }
+                    w.resource_mut::<Controls>().tap(KeyCode::Space);
+                    ReopenStage::TickAfterReopen
+                }
+                ReopenStage::TickAfterReopen => {
+                    if paused(w) || runtime(w).world().tick().raw() < saved_tick.raw() + 2 {
+                        return;
+                    }
+                    let rt = runtime(w);
+                    let live = rt.world();
+                    assert_eq!(live.player_held_object(), None);
+                    assert_eq!(w.resource::<god_hand::HandInteraction>().held, None);
+                    assert!(
+                        w.resource::<Fvr05ProductionUxStateResource>().last_error.is_none(),
+                        "reopen after native close reported UX error: {:?}",
+                        w.resource::<Fvr05ProductionUxStateResource>().last_error
+                    );
+                    let record = live
+                        .organism_registry()
+                        .get(state.receipt.checkpoint.organism_id)
+                        .expect("reopened newborn record");
+                    assert!(record.lifecycle().is_alive());
+                    assert_eq!(
+                        record.archive().birth_manifest_digest(),
+                        Some(state.receipt.checkpoint.birth_manifest_digest)
+                    );
+                    assert_eq!(
+                        rt.archive_birth_manifest(state.receipt.checkpoint.organism_id),
+                        Some(state.receipt.checkpoint.birth_manifest_digest)
+                    );
+                    assert_eq!(live.entity(state.receipt.checkpoint.entity_id).unwrap().label, NEWBORN_NAME);
+                    assert!(live.last_player_care(state.receipt.checkpoint.organism_id).is_some());
+                    assert!(live.last_player_familiarity(state.receipt.checkpoint.organism_id).is_some());
+                    assert!(live
+                        .island_dressing_state()
+                        .unwrap()
+                        .clay_forms
+                        .contains_key(&state.receipt.checkpoint.organism_id.raw()));
+                    let patch = rt
+                        .last_sealed_patches()
+                        .iter()
+                        .find(|p| p.header().organism_id == state.receipt.checkpoint.organism_id)
+                        .expect("sealed GPU patch for reopened newborn after native close");
+                    assert!(patch.header().world_tick > saved_tick && patch.decision().neural_evidence().is_ok());
+                    let post_reopen_tick = live.tick().raw();
+                    eprintln!(
+                        "Verified fresh-process GPU reopen after held newborn native close {:?} ({:?}) at tick {} (final_gen={}, grounded_release=true, post_reopen_tick={}).",
+                        state.receipt.checkpoint.organism_id,
+                        state.receipt.checkpoint.entity_id,
+                        saved_tick.raw(),
+                        state.receipt.final_authority_generation,
+                        post_reopen_tick
+                    );
+                    std::fs::write(state.session.join("native-close-reopen-passed"), b"passed").unwrap();
                     w.resource::<Finished>().0.store(true, Ordering::Relaxed);
                     w.write_message(AppExit::Success);
                     return;
                 }
             };
             state.stage = next;
-            state.frames = 0;
         });
     }
 
@@ -908,9 +1286,12 @@ mod held_recovery {
     fn run_reload_process(session: &Path) {
         let receipt: HeldReceipt =
             serde_json::from_slice(&std::fs::read(session.join("held-receipt.json")).unwrap()).unwrap();
-        let (mut app, summary, _) = open_hidden_app(session, true);
+        let (organism_id, entity_id, birth_manifest_digest) =
+            (receipt.organism_id, receipt.entity_id, receipt.birth_manifest_digest);
+        let (mut app, summary, save_path) = open_hidden_app(session, true);
         assert!(summary.diagnostics.authoritative && summary.real_save_loaded && !summary.mock_data_source);
         assert!(summary.ui_settings.paused, "paused QuickSave must persist paused launch settings");
+        let asset_root = summary.asset_root.clone();
         let world = app.world_mut();
         assert!(is_open(world.resource::<MenuState>()), "fresh launch must keep the normal opening menu");
         assert_preserved_restored_hold(world, &receipt, "post-load before first frame");
@@ -918,21 +1299,36 @@ mod held_recovery {
         let initial_cursor = world.query_filtered::<&Window, With<PrimaryWindow>>().single(world).unwrap().size() * 0.5
             + Vec2::new(80.0, 0.0);
         let done = Finished::default();
+        let tracker = NativeCloseTracker::default();
         app.insert_resource(done.clone())
+            .insert_resource(tracker.clone())
             .insert_resource(Controls { focused: false, at: initial_cursor, ..default() })
             .insert_resource(ReloadDriver {
                 session: session.to_path_buf(),
+                save_path: save_path.clone(),
+                asset_root: asset_root.clone(),
                 receipt,
                 initial_cursor,
                 opening_frames: 0,
                 gameplay_frames: 0,
                 drop_target: None,
                 drop_cursor: None,
+                native_close_tick: None,
+                native_close_raised_bits: None,
+                native_close_ground_bits: None,
                 stage: ReloadStage::OpeningMenu,
                 frames: 0,
                 started: Instant::now(),
             })
             .add_systems(First, send_input.before(PickingSystems::Input))
+            .add_systems(PreUpdate, send_held_native_close.before(native_close::collect_requests))
+            .add_systems(
+                Update,
+                observe_held_native_close
+                    .in_set(ProductionVoxelPresentationSet::Input)
+                    .after(handle_fvr05_production_ux_input)
+                    .before(poll_quit),
+            )
             .add_systems(
                 Update,
                 drive_reload
@@ -942,12 +1338,138 @@ mod held_recovery {
             .add_systems(Last, clear_virtual_focus);
         assert!(app.run().is_success());
         assert!(done.0.load(Ordering::Relaxed), "held newborn reload process exited before finishing verification");
+
+        let (
+            close_tick,
+            pre_close_gen,
+            pre_close_tx,
+            expected_ground_bits,
+            pre_close_raised_bits,
+            post_release_canonical,
+        ) = {
+            let outcome = tracker.0.lock().unwrap();
+            assert!(
+                outcome.saw_quit_checkpoint && outcome.quit_completed_cleanly,
+                "native close exited without completing held-newborn quit checkpoint"
+            );
+            (
+                outcome.pre_close_tick.unwrap(),
+                outcome.pre_close_quicksave_gen.unwrap(),
+                outcome.pre_close_learning_tx.unwrap(),
+                outcome.expected_ground_bits.unwrap(),
+                outcome.pre_close_raised_bits.unwrap(),
+                outcome.post_release_canonical_digest.unwrap(),
+            )
+        };
+        let (_, verified) = crate::GpuDurableSaveManifest::open_loaded(&save_path, &asset_root).unwrap();
+        let final_gen = verified.authority_generation().expect("native close final authority generation");
+        assert!(
+            final_gen > pre_close_gen,
+            "native close did not publish a newer durable generation ({final_gen} <= {pre_close_gen})"
+        );
+        let saved = &verified.save;
+        assert_eq!(saved.world.tick, close_tick);
+        assert_eq!(saved.creatures.len(), 5);
+        assert_eq!(saved.config.brain_class, BrainScaleTier::Standard2048);
+        assert!(
+            saved.world.player_hold.is_none(),
+            "native close must persist safely released newborn, not an active hold"
+        );
+        let saved_obj =
+            saved.world.objects.iter().find(|o| o.id == entity_id).expect("newborn object in native-close save");
+        assert_eq!(
+            vec3f_bits(saved_obj.position),
+            expected_ground_bits,
+            "native-close save newborn position diverged from released ground"
+        );
+        assert_ne!(vec3f_bits(saved_obj.position), pre_close_raised_bits);
+        let restored_world = saved.restore_headless_world().unwrap();
+        assert_eq!(restored_world.player_held_object(), None);
+        assert_eq!(vec3f_bits(restored_world.entity(entity_id).unwrap().position), expected_ground_bits);
+        assert_eq!(restored_world.canonical_signature_digest().unwrap(), post_release_canonical);
+        assert!(saved.creatures.iter().all(|c| {
+            c.gpu_brain.as_ref().is_some_and(|b| b.exact_cognitive_state.is_some() && b.checkpoint_tick == close_tick)
+        }));
+        let nb_brain =
+            saved.creatures.iter().find(|c| c.organism_id == organism_id).unwrap().gpu_brain.as_ref().unwrap();
+        assert!(nb_brain.learning_transaction_generation >= pre_close_tx && nb_brain.life_statistics.is_some());
+        let close_receipt = NativeCloseReceipt {
+            checkpoint: HeldReceipt {
+                organism_id,
+                entity_id,
+                birth_manifest_digest,
+                saved_tick: saved.world.tick,
+                saved_ground_bits: expected_ground_bits,
+                raised_position_bits: pre_close_raised_bits,
+                canonical_digest: post_release_canonical,
+                world_digest: digest(&saved.world),
+                creature_digests: saved.creatures.iter().map(|c| (c.organism_id, digest(c))).collect(),
+                assets_digest: digest(&saved.assets),
+            },
+            pre_close_quicksave_generation: pre_close_gen,
+            final_authority_generation: final_gen,
+            expected_learning_tx: nb_brain.learning_transaction_generation,
+        };
+        std::fs::write(session.join("native-close-receipt.json"), serde_json::to_vec_pretty(&close_receipt).unwrap())
+            .unwrap();
+        eprintln!(
+            "Closed held newborn {:?} ({:?}) via native close at tick {} (pre_close_quicksave_gen={}, final_gen={}, learning_tx={}, released_to_ground=true).",
+            organism_id,
+            entity_id,
+            close_tick.raw(),
+            pre_close_gen,
+            final_gen,
+            nb_brain.learning_transaction_generation
+        );
+    }
+
+    fn run_native_close_reopen_process(session: &Path) {
+        let receipt: NativeCloseReceipt =
+            serde_json::from_slice(&std::fs::read(session.join("native-close-receipt.json")).unwrap()).unwrap();
+        assert!(receipt.final_authority_generation > receipt.pre_close_quicksave_generation);
+        assert_ne!(receipt.checkpoint.saved_ground_bits, receipt.checkpoint.raised_position_bits);
+        let (mut app, summary, _) = open_hidden_app(session, true);
+        assert!(summary.diagnostics.authoritative && summary.real_save_loaded && !summary.mock_data_source);
+        assert!(summary.ui_settings.paused, "native close must persist paused launch settings");
+        let world = app.world_mut();
+        assert!(
+            is_open(world.resource::<MenuState>()),
+            "fresh launch after native close must keep the normal opening menu"
+        );
+        assert_released_native_close_state(world, &receipt.checkpoint, "post-load before first frame");
+        assert_eq!(runtime(world).world().canonical_signature_digest().unwrap(), receipt.checkpoint.canonical_digest);
+        let done = Finished::default();
+        app.insert_resource(done.clone())
+            .insert_resource(Controls { focused: false, at: OFF_VIEWPORT, ..default() })
+            .insert_resource(NativeCloseReopenDriver {
+                session: session.to_path_buf(),
+                receipt,
+                opening_frames: 0,
+                gameplay_frames: 0,
+                stage: ReopenStage::OpeningMenu,
+                started: Instant::now(),
+            })
+            .add_systems(First, send_input.before(PickingSystems::Input))
+            .add_systems(
+                Update,
+                drive_native_close_reopen
+                    .after(ProductionVoxelPresentationSet::Input)
+                    .before(ProductionVoxelPresentationSet::LiveGpuTick),
+            )
+            .add_systems(Last, clear_virtual_focus);
+        assert!(app.run().is_success());
+        assert!(
+            done.0.load(Ordering::Relaxed),
+            "held newborn native-close reopen process exited before finishing verification"
+        );
     }
 
     pub(super) fn run() {
         if let Some(session) = std::env::var_os(HELD_SESSION) {
             let session = PathBuf::from(session);
-            if session.join("held-receipt.json").exists() {
+            if session.join("native-close-receipt.json").exists() {
+                run_native_close_reopen_process(&session);
+            } else if session.join("held-receipt.json").exists() {
                 run_reload_process(&session);
             } else {
                 run_save_process(&session);
@@ -959,7 +1481,7 @@ mod held_recovery {
         std::fs::create_dir_all(session.join("config")).unwrap();
         std::fs::write(session.join("config/player_settings.json"), r#"{"gameplay":{"pause_on_focus_loss":false}}"#)
             .unwrap();
-        for phase in ["save", "reload"] {
+        for phase in ["save", "reload", "native-close-reopen"] {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "paused_quicksave_held_newborn_recovers_in_fresh_gpu_process_without_opening_drop",
@@ -981,6 +1503,16 @@ mod held_recovery {
             assert!(session.join("held-receipt.json").is_file(), "missing held receipt after {phase}");
             if phase == "reload" {
                 assert!(session.join("reload-passed").is_file(), "reload process exited without completion marker");
+                assert!(
+                    session.join("native-close-receipt.json").is_file(),
+                    "missing native-close receipt after {phase}"
+                );
+            }
+            if phase == "native-close-reopen" {
+                assert!(
+                    session.join("native-close-reopen-passed").is_file(),
+                    "native-close reopen process exited without completion marker"
+                );
             }
         }
     }

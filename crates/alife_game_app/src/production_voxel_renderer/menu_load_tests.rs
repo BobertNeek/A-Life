@@ -387,6 +387,35 @@ fn native_close_pauses_the_primary_window_and_retries_safely_even_without_focus(
 
 #[cfg(feature = "gpu-runtime")]
 #[test]
+fn native_close_while_holding_clears_hand_and_queues_paused_quit_even_without_focus() {
+    use bevy::window::WindowCloseRequested;
+    for focused in [true, false] {
+        let mut app = input_app();
+        app.add_plugins(crate::bevy_shell::production_window_plugin(Window { focused, ..default() }))
+            .add_systems(PreUpdate, native_close::collect_requests);
+        app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = false;
+        let mut hand = god_hand::HandInteraction::default();
+        hand.pin(alife_core::WorldEntityId(9));
+        hand.placement_valid = Some(false);
+        app.world_mut().insert_resource(hand);
+        let window = app.world_mut().query_filtered::<Entity, With<PrimaryWindow>>().single(app.world()).unwrap();
+        app.world_mut().write_message(WindowCloseRequested { window });
+        frame(&mut app, &[], false);
+        let hand = app.world().resource::<god_hand::HandInteraction>();
+        assert_eq!(hand.held, None);
+        assert_eq!(hand.placement_valid, None);
+        assert_eq!(hand.carry_hint(), None);
+        assert_eq!(app.world().resource::<ReaderRuns>().0, 0);
+        assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused);
+        let state = app.world().resource::<MenuState>();
+        assert_eq!(state.screen, Screen::Main);
+        assert_eq!(state.pending, Some(Action::Quit));
+        assert!(app.should_exit().is_none());
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
 fn native_close_waits_for_load_and_never_confirms_a_destructive_prompt() {
     let mut state = prompt(Screen::Main, false);
     release(&mut state);
