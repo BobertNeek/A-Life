@@ -21,6 +21,7 @@ pub use durable_manifest::{
 pub use state_codec::WorkbenchPortableRestoreClosure;
 pub use state_codec::{backend_provenance_from_receipt_and_budget, current_backend_provenance};
 pub use state_codec::{
-    GpuBrainCheckpointWrite, GpuBrainSidecarCapture, GpuDurableFounderWrite, GpuExactCheckpointTransactionContextV1,
-    RestoredGpuBrainCheckpoint, RestoredRetainedLearning, RetainedLearningCapture,
+    GpuBrainCheckpointWrite, GpuBrainSidecarCapture, GpuCheckpointRestore, GpuDurableFounderWrite,
+    GpuExactCheckpointTransactionContextV1, RestoredGpuBrainCheckpoint, RestoredRetainedLearning,
+    RetainedLearningCapture,
 };

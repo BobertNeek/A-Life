@@ -345,6 +345,14 @@ impl GpuBrainCheckpointWrite {
     }
 }
 
+/// An immutable pairing of one asset store and one fully checked manifest.
+/// Each asset read still checks the bytes it decodes. A later restore starts
+/// a new session and checks the complete manifest again.
+pub struct GpuCheckpointRestore<'a> {
+    store: &'a GpuCheckpointAssetStore,
+    manifest: &'a AssetManifest,
+}
+
 struct PortableRestoreClosure {
     exact_cognitive_state: Option<ExactCognitiveCheckpointState>,
     phenotype: BrainPhenotype,
@@ -582,8 +590,7 @@ impl GpuCheckpointAssetStore {
         manifest: &AssetManifest,
         checkpoint: &GpuBrainCheckpointWrite,
     ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
-        fail_if!(checkpoint.save_state.exact_cognitive_state.is_none(), ScaffoldContractError::MissingPhaseData);
-        self.restore_brain(backend, manifest, &checkpoint.save_state)
+        self.begin_restore(manifest)?.restore_exact_brain(backend, &checkpoint.save_state)
     }
 
     pub fn read_exact_cognitive_state(
@@ -1319,10 +1326,38 @@ impl GpuCheckpointAssetStore {
         manifest: &AssetManifest,
         state: &GpuBrainSaveState,
     ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
+        self.begin_restore(manifest)?.restore_brain(backend, state)
+    }
+
+    /// Validate the whole asset inventory once before installing any resident.
+    pub fn begin_restore<'a>(
+        &'a self,
+        manifest: &'a AssetManifest,
+    ) -> Result<GpuCheckpointRestore<'a>, GameAppShellError> {
+        manifest.validate_with_root(self.root())?;
+        Ok(GpuCheckpointRestore { store: self, manifest })
+    }
+}
+
+impl GpuCheckpointRestore<'_> {
+    pub fn restore_exact_brain(
+        &self,
+        backend: &mut GpuAuthoritativeSession,
+        state: &GpuBrainSaveState,
+    ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
+        fail_if!(state.exact_cognitive_state.is_none(), ScaffoldContractError::MissingPhaseData);
+        self.restore_brain(backend, state)
+    }
+
+    fn restore_brain(
+        &self,
+        backend: &mut GpuAuthoritativeSession,
+        state: &GpuBrainSaveState,
+    ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
+        let Self { store, manifest } = *self;
         let capacity = BrainCapacityClass::production_for_id(state.capacity_class_id)?;
         let provenance = current_backend_provenance(backend, &capacity)?;
         let c = self.prepare_portable_restore_closure(
-            manifest,
             state,
             &provenance,
             backend.runtime_profile(),
@@ -1339,7 +1374,7 @@ impl GpuCheckpointAssetStore {
             backend.restore_activity_state(receipt.handle, portable_activity_restore_input(state))?;
             let pending_transaction = match &state.pending_experience_transaction {
                 Some(asset_ref) => {
-                    let pending: PendingExperienceTransactionV1 = self.read_val(manifest, asset_ref)?;
+                    let pending: PendingExperienceTransactionV1 = store.read_val(manifest, asset_ref)?;
                     fail_if!(
                         pending.schema_version != PENDING_TRANSACTION_SCHEMA_VERSION,
                         ScaffoldContractError::LearningEvidenceMismatch
@@ -1356,7 +1391,7 @@ impl GpuCheckpointAssetStore {
                 pending_transaction.is_some() == receipt.pending_eligibility.is_some()
             };
             fail_if!(!shape_ok, ScaffoldContractError::LearningEvidenceMismatch);
-            self.restore_sleep_assets(
+            store.restore_sleep_assets(
                 backend,
                 manifest,
                 state,
@@ -1401,17 +1436,16 @@ impl GpuCheckpointAssetStore {
 
     fn prepare_portable_restore_closure(
         &self,
-        manifest: &AssetManifest,
         state: &GpuBrainSaveState,
         current_provenance: &GpuBackendProvenanceSave,
         runtime_profile: &GpuRuntimeProfile,
         activity_policy: &BrainActivityPolicyV1,
     ) -> Result<PortableRestoreClosure, GameAppShellError> {
+        let Self { store, manifest } = *self;
         state.validate()?;
-        manifest.validate_with_root(self.root())?;
         state.validate_asset_manifest(manifest)?;
         let exact_cognitive_state =
-            state.exact_cognitive_state.as_ref().map(|a| self.read_exact_cognitive_state(manifest, a)).transpose()?;
+            state.exact_cognitive_state.as_ref().map(|a| store.read_exact_cognitive_state(manifest, a)).transpose()?;
         fail_if!(
             exact_cognitive_state
                 .as_ref()
@@ -1438,7 +1472,7 @@ impl GpuCheckpointAssetStore {
             ScaffoldContractError::NeuralBackendUnavailable
         );
         let throttle_seq: Vec<PortableThrottleCheckpoint> =
-            self.read_val(manifest, &state.throttle_replay.sequence_asset)?;
+            store.read_val(manifest, &state.throttle_replay.sequence_asset)?;
         for cp in &throttle_seq {
             cp.validate()?;
             fail_if!(
@@ -1457,10 +1491,10 @@ impl GpuCheckpointAssetStore {
                 || throttle_seq.is_empty() != state.throttle_replay.last_checkpoint.is_none(),
             ScaffoldContractError::BrainActivitySequenceMismatch
         );
-        let compiler_inputs: PhenotypeCompilerInputs = self.read_val(manifest, &state.phenotype_compiler_inputs)?;
+        let compiler_inputs: PhenotypeCompilerInputs = store.read_val(manifest, &state.phenotype_compiler_inputs)?;
         compiler_inputs.validate_against(&capacity)?;
         let (phenotype, phenotype_bytes): (BrainPhenotype, Vec<u8>) =
-            self.read_json(manifest, &state.immutable_phenotype)?;
+            store.read_json(manifest, &state.immutable_phenotype)?;
         phenotype.validate_against(&capacity)?;
         let recompiled = PhenotypeCompiler::compile_validated(&compiler_inputs, &capacity)?;
         fail_if!(
@@ -1487,7 +1521,7 @@ impl GpuCheckpointAssetStore {
         );
         let live_topology = match &state.live_structural_topology {
             Some(asset_ref) => {
-                let topo: GpuLiveTopologyCheckpointV1 = self.read_val(manifest, asset_ref)?;
+                let topo: GpuLiveTopologyCheckpointV1 = store.read_val(manifest, asset_ref)?;
                 topo.validate_for_capacity(&capacity)?;
                 fail_if!(
                     topo.phenotype_hash != phenotype.phenotype_hash() || topo.neuron_count != phenotype.neuron_count(),
@@ -1524,9 +1558,9 @@ impl GpuCheckpointAssetStore {
             );
 
         let active_memory: PortableMemoryBankAssetV2 =
-            self.read_val(manifest, &state.memory.compaction.active_bank_asset)?;
+            store.read_val(manifest, &state.memory.compaction.active_bank_asset)?;
         let staged_memory: Option<PortableMemoryBankAssetV2> =
-            state.memory.compaction.staged_bank_asset.as_ref().map(|r| self.read_val(manifest, r)).transpose()?;
+            state.memory.compaction.staged_bank_asset.as_ref().map(|r| store.read_val(manifest, r)).transpose()?;
         validate_memory_assets(state, &active_memory, staged_memory.as_ref())?;
         let memory = MemorySidecarState::restore_portable(
             state.sensor_profile,
@@ -1536,7 +1570,7 @@ impl GpuCheckpointAssetStore {
         )?;
 
         let portable_topology: PortableTopologySidecarAssetV1 =
-            self.read_val(manifest, &state.topology.summary_asset)?;
+            store.read_val(manifest, &state.topology.summary_asset)?;
         fail_if!(
             TopologySidecarSaveSummary::from_asset(&portable_topology, state.topology.summary_asset.clone())?
                 != state.topology,
@@ -1546,8 +1580,8 @@ impl GpuCheckpointAssetStore {
 
         let retained_learning = match &state.memory.retained_learning {
             Some(r) => {
-                let sealed_patch: ExperiencePatch = self.read_val(manifest, &r.sealed_patch_asset)?;
-                let neural_receptors: NeuralReceptorFrame = self.read_val(manifest, &r.neural_receptor_frame_asset)?;
+                let sealed_patch: ExperiencePatch = store.read_val(manifest, &r.sealed_patch_asset)?;
+                let neural_receptors: NeuralReceptorFrame = store.read_val(manifest, &r.neural_receptor_frame_asset)?;
                 sealed_patch.validate_contract()?;
                 neural_receptors.validate_contract()?;
                 fail_if!(
@@ -1569,12 +1603,12 @@ impl GpuCheckpointAssetStore {
             None => None,
         };
 
-        let activation: PortableActivationBanksV1 = self.read_val(manifest, &state.activation_state)?;
-        let homeostasis: PortableNeuronHomeostasisV1 = self.read_val(manifest, &state.neuron_homeostasis)?;
-        let lifetime: PortableDualWeightBankV1 = self.read_val(manifest, &state.lifetime_weights)?;
-        let fast: PortableDualWeightBankV1 = self.read_val(manifest, &state.fast_weights)?;
-        let eligibility: PortableEligibilityBanksV1 = self.read_val(manifest, &state.eligibility)?;
-        let (replay, replay_patches) = self.read_runtime_replay(manifest, &state.replay_journal, state.organism_id)?;
+        let activation: PortableActivationBanksV1 = store.read_val(manifest, &state.activation_state)?;
+        let homeostasis: PortableNeuronHomeostasisV1 = store.read_val(manifest, &state.neuron_homeostasis)?;
+        let lifetime: PortableDualWeightBankV1 = store.read_val(manifest, &state.lifetime_weights)?;
+        let fast: PortableDualWeightBankV1 = store.read_val(manifest, &state.fast_weights)?;
+        let eligibility: PortableEligibilityBanksV1 = store.read_val(manifest, &state.eligibility)?;
+        let (replay, replay_patches) = store.read_runtime_replay(manifest, &state.replay_journal, state.organism_id)?;
         validate_main_assets(
             state,
             &phenotype,
@@ -1637,7 +1671,9 @@ impl GpuCheckpointAssetStore {
             checkpoint,
         })
     }
+}
 
+impl GpuCheckpointAssetStore {
     #[cfg(feature = "hot-weight-workbench")]
     pub fn validate_portable_restore_closure_device_free(
         &self,
@@ -1647,7 +1683,12 @@ impl GpuCheckpointAssetStore {
         profile: &GpuRuntimeProfile,
         activity_policy: &BrainActivityPolicyV1,
     ) -> Result<WorkbenchPortableRestoreClosure, GameAppShellError> {
-        let checked = self.prepare_portable_restore_closure(manifest, state, provenance, profile, activity_policy)?;
+        let checked = self.begin_restore(manifest)?.prepare_portable_restore_closure(
+            state,
+            provenance,
+            profile,
+            activity_policy,
+        )?;
         alife_gpu_backend::validate_activity_restore_device_free(
             activity_policy,
             state.organism_id,
@@ -2184,4 +2225,26 @@ fn validate_staging_assets(
         ScaffoldContractError::ConsolidationGenerationMismatch
     );
     Ok(())
+}
+
+#[test]
+fn restore_checks_the_full_inventory_and_rechecks_each_asset_as_read() {
+    let root = alife_storage::TemporaryDirectory::new().unwrap();
+    let store = GpuCheckpointAssetStore::new(root.path()).unwrap();
+    let (first, a) = store.write_json("first", &11_u32).unwrap();
+    let (second, b) = store.write_json("second", &22_u32).unwrap();
+    let path = root.path().join(&b.relative_path);
+    let mut manifest = AssetManifest::empty();
+    manifest.entries = vec![a, b];
+    manifest.entries.sort_by(|a, b| a.asset_id.cmp(&b.asset_id));
+    let session = store.begin_restore(&manifest).unwrap();
+    assert_eq!(session.store.read_val::<u32>(session.manifest, &first).unwrap(), 11);
+    // Even a same-length, valid JSON substitution must fail after admission.
+    alife_storage::write(&path, b"33").unwrap();
+    assert!(session.store.read_val::<u32>(session.manifest, &second).is_err());
+    assert!(store.begin_restore(&manifest).is_err());
+    alife_storage::write(&path, b"22").unwrap();
+    assert!(store.begin_restore(&manifest).is_ok());
+    let other = alife_storage::TemporaryDirectory::new().unwrap();
+    assert!(GpuCheckpointAssetStore::new(other.path()).unwrap().begin_restore(&manifest).is_err());
 }
