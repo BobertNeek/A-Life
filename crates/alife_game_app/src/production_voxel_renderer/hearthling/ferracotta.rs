@@ -2,6 +2,7 @@
 use std::sync::Arc;
 pub(in crate::production_voxel_renderer) mod birth;
 pub(in crate::production_voxel_renderer) mod kiln;
+mod muzzle;
 mod stride;
 #[cfg(all(test, feature = "production-voxel-frontend"))]
 mod studio_review;
@@ -111,13 +112,19 @@ fn load(path: &Path) -> Result<Wardrobe, String> {
     }
     Ok(Wardrobe(families))
 }
+fn kilnkin() -> &'static CreatureBlueprint {
+    static TEMPLATE: std::sync::OnceLock<CreatureBlueprint> = std::sync::OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| Skin::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json")).unwrap().blueprint)
+}
+
 pub(super) fn install(app: &mut App) {
     let source = std::env::var_os("ALIFE_FERRACOTTA_SKIN")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("ALIFE_FORGE_SKIN").filter(|v| !v.is_empty()));
     let library = source.and_then(|source| load(Path::new(&source)).map_err(|e| warn!("{e}")).ok());
     app.insert_resource(library.unwrap_or_else(|| {
-        let bp = Skin::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json")).unwrap().blueprint;
+        let bp = kilnkin();
         Wardrobe(
             [
                 ([202, 99, 53], [156, 73, 45], [255, 227, 179]),
@@ -137,6 +144,7 @@ pub(super) fn install(app: &mut App) {
     }));
     kiln::install(app);
     birth::install(app);
+    muzzle::install(app);
     app.add_systems(PostUpdate, project.after(super::animate).before(FerracottaPresentation)).add_systems(
         PostUpdate,
         hand_contact
