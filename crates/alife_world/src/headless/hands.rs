@@ -894,6 +894,7 @@ mod tests {
         // Find an open walkable spot away from pre-placed island props, terrain obstacles, and warmth sources.
         let quiet_spot = (-20..=20)
             .flat_map(|dx| (-20..=20).map(move |dz| Vec3f::new(115.0 + dx as f32, 0.0, 195.0 + dz as f32)))
+            .filter_map(|p| Some(Vec3f::new(p.x, world.terrain()?.surface().height(p.x, p.z)?, p.z)))
             .find(|&p| {
                 let terrain = world.terrain().unwrap();
                 terrain.walkable(p.x, p.z)

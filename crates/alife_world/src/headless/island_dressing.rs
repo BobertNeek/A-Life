@@ -185,6 +185,26 @@ pub struct Wildlife {
     pub victim: Option<OrganismId>,
 }
 
+#[test]
+fn shaper_strike_respects_distance_hearing_and_time() {
+    let at = Tick::new(8);
+    let level = |tick, range, gain| strike_intensity(Tick::new(tick), at, range, gain);
+    assert_eq!(level(8, 0., 0.), 0.);
+    assert_eq!(level(7, 0., 1.), 0.);
+    assert_eq!(level(8, DEFAULT_HEARING_RADIUS, 1.), 0.);
+    assert_eq!(level(8, DEFAULT_HEARING_RADIUS * 0.5, 0.5), 0.25);
+    assert!(level(12, 0., 1.) < level(9, 0., 1.));
+    assert_eq!(level(13, 0., 1.), 0.);
+}
+
+// A brief impact envelope on the existing acoustic intensity channel.
+// The persisted strike is shared with play, pressure and ball collisions.
+pub(super) fn strike_intensity(now: Tick, struck: Tick, range: f32, hearing: f32) -> f32 {
+    let Some(age @ 0..=4) = now.raw().checked_sub(struck.raw()) else { return 0. };
+    let envelope = 1. - age as f32 * 0.2;
+    (envelope * proximity_salience(range, DEFAULT_HEARING_RADIUS) * hearing).clamp(0., 1.)
+}
+
 impl HeadlessWorld {
     pub fn island_dressing_state(&self) -> Option<&IslandDressingState> {
         self.island_life.as_ref()?.dressing.as_ref()
@@ -272,6 +292,17 @@ impl HeadlessWorld {
                 physical.shape = ISLAND_NEST_SHAPE;
                 physical.chemical = [0.0; 3];
                 physical.surface_temperature = ISLAND_NEST_TEMPERATURE;
+            }
+            IslandCareKind::WindChimes | IslandCareKind::Swing | IslandCareKind::SingingStone => {
+                // Island V2 mesh extents divided by longest axis, and mean base
+                // paint RGB weighted by triangle area. No function or note code.
+                (physical.shape, physical.color) = match kind {
+                    IslandCareKind::WindChimes => ([1., 0.92, 0.13], [0.60, 0.38, 0.21]),
+                    IslandCareKind::Swing => ([1., 0.91, 0.15], [0.60, 0.38, 0.22]),
+                    _ => ([1., 0.13, 0.89], [0.39, 0.33, 0.21]),
+                };
+                physical.chemical = [0.; 3];
+                physical.surface_temperature = 0.;
             }
             IslandCareKind::Incubator => {
                 physical.chemical = [0.0; 3];

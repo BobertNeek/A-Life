@@ -164,6 +164,102 @@ mod tests {
     }
 
     #[test]
+    fn shaper_instrument_strikes_are_local_transient_and_nonverbal() {
+        use crate::island_dressing::IslandCareKind;
+        let mut w = nursery();
+        let org = OrganismId(1);
+        let at = w.agent_for(org).unwrap().position;
+        let stone = w.spawn_island_care("test-plate".into(), IslandCareKind::SingingStone, at, 0., 1., 2).unwrap();
+        let plate = w.entity(stone).unwrap().grounded_physical;
+        assert_eq!(plate.shape, [1., 0.13, 0.89]);
+        assert_eq!(plate.chemical, [0.; 3]);
+        assert_eq!(plate.surface_temperature, 0.);
+        let hear = |world: &HeadlessWorld| {
+            let frame = perceive_island_pair(world, org);
+            let sensory = frame.sensory();
+            assert!(sensory.language_context.heard_tokens.iter().all(Option::is_none));
+            assert_eq!(&sensory.channels.auditory_acoustic[1..], &[0.; 7]);
+            sensory.channels.auditory_acoustic[0]
+        };
+        assert_eq!(hear(&w), 0.);
+        w.advance_island_dressing().unwrap();
+        let struck = w.island_care(stone).unwrap();
+        assert!(struck.pressed);
+        assert_eq!(struck.struck_at, Some(w.tick()));
+        let peak = hear(&w);
+        assert!(peak > 0.);
+        let mut restored = via_json(&w);
+        assert_eq!(hear(&restored), peak);
+        // At age two even the largest permitted hearing gain is below saturation.
+        restored.advance_tick();
+        restored.advance_tick();
+        let fading = hear(&restored);
+        assert!(fading > 0. && fading < peak);
+        for _ in 0..3 {
+            restored.advance_tick();
+        }
+        assert_eq!(restored.island_care(stone).unwrap().struck_at, struck.struck_at);
+        assert_eq!(hear(&restored), 0.);
+        // Moving and removing a ringing prop cannot replay it at a new site.
+        w.editor_move_object(stone, Vec3f::new(at.x + 1., at.y, at.z)).unwrap();
+        assert!(!w.island_care(stone).unwrap().pressed);
+        assert_eq!(hear(&w), 0.);
+        w.editor_move_object(stone, at).unwrap();
+        let played = w.apply_command(&HeadlessWorldCommand::push(org, stone).unwrap()).unwrap();
+        assert!(played.execution.succeeded && played.body_event.play_stimulation > 0.);
+        assert_eq!(played.body_event.player_reward, 0.);
+        assert_eq!(hear(&w), peak);
+        w.editor_remove_object(stone).unwrap();
+        assert_eq!(w.last_chime_strike(), None);
+        assert_eq!(hear(&w), 0.);
+    }
+
+    #[test]
+    fn shaper_rain_and_heat_follow_the_occupied_floor_and_finished_roof() {
+        let mut w = nursery();
+        w.island_climate.as_mut().unwrap().weather = IslandWeather::Rain;
+        let org = OrganismId(1);
+        let [x, z] = w.pavilion_xz();
+        let inside = terrain_pos(&w, x, z);
+        let above = Vec3f::new(x, inside.y + 9., z);
+        let roof = w.island_thermal_site(inside).unwrap();
+        assert_eq!(roof.shelter, Some(IslandShelter::Pavilion));
+        assert!(roof.near_hearth && roof.grounded && roof.rainy && !roof.outside);
+        assert_eq!(roof.wind, 0.);
+        let air = w.island_thermal_site(above).unwrap();
+        assert!(air.outside && !air.grounded && !air.near_hearth && !air.cozy_nest);
+        assert_eq!(w.initial_island_vitals(above).shelter, None);
+        w.island_body_interval_with_sync(org, inside, BodyEventDelta::zero(), true);
+        assert_eq!(w.island_vitals(org).unwrap().wetness, 0.);
+        let id = w
+            .village_snapshot()
+            .pieces
+            .iter()
+            .find_map(|(&id, p)| (p.kind == "hearth_pavilion").then_some(id))
+            .unwrap();
+        let before = w.shape_island(Shape::Remove(id)).unwrap();
+        let exposed = w.island_thermal_site(inside).unwrap();
+        assert!(exposed.outside && !exposed.near_hearth && exposed.wind > 0.);
+        w.island_body_interval_with_sync(org, inside, BodyEventDelta::zero(), true);
+        assert!(w.island_vitals(org).unwrap().wetness > 0.);
+        w.restore_village(before).unwrap();
+        w.island_body_interval_with_sync(org, inside, BodyEventDelta::zero(), true);
+        assert_eq!(w.island_vitals(org).unwrap().wetness, 0.);
+    }
+
+    #[test]
+    fn shaper_nest_only_supports_a_grounded_resting_body() {
+        use crate::island_dressing::IslandCareKind;
+        let w = nursery();
+        let nest =
+            w.island_dressing_state().unwrap().care.iter().find(|(_, c)| c.kind == IslandCareKind::Nest).unwrap().0;
+        let at = w.objects[nest].position;
+        assert!(w.island_thermal_site(at).unwrap().cozy_nest);
+        let lifted = Vec3f::new(at.x, at.y + 0.75, at.z);
+        assert!(!w.island_thermal_site(lifted).unwrap().cozy_nest);
+    }
+
+    #[test]
     fn island_thermal_discomfort_feeds_temperature_stress_respects_tolerance_and_recovers_by_hearth() {
         let foundation =
             alife_core::FoundationWeightAsset::builtin_nano512_v1(alife_core::SensorProfile::GroundedObjectSlotsV1)
@@ -1176,6 +1272,21 @@ impl HeadlessWorld {
     pub(super) fn island_thermal_site(&self, position: Vec3f) -> Option<IslandThermalSite> {
         self.island_thermal_site_cached(position, None)
     }
+    pub(super) fn island_floor_contact(&self, position: Vec3f) -> Option<f32> {
+        self.terrain
+            .as_ref()?
+            .surface()
+            .height(position.x, position.z)
+            .filter(|floor| (position.y - floor).abs() < 0.52)
+    }
+    pub(super) fn near_ground_source(&self, position: Vec3f, [x, z]: [f32; 2], radius: f32) -> bool {
+        sanctuary::within(position, [x, z], radius)
+            && self
+                .terrain
+                .as_ref()
+                .and_then(|t| t.surface().height(x, z))
+                .is_some_and(|y| distance(position, Vec3f::new(x, y, z)) < radius)
+    }
     pub(super) fn island_thermal_site_cached(
         &self,
         position: Vec3f,
@@ -1187,7 +1298,9 @@ impl HeadlessWorld {
         use crate::island_dressing::IslandCareKind;
         let x = position.x;
         let z = position.z;
-        let shelter = self.village_shelter(position);
+        let floor = self.island_floor_contact(position);
+        let grounded = floor.is_some();
+        let shelter = floor.and_then(|_| self.village_cover(position));
         let outside = shelter.is_none();
         let rainy = climate.weather == IslandWeather::Rain;
         let zone = self.island_microclimate_at(x, z);
@@ -1203,10 +1316,16 @@ impl HeadlessWorld {
         } else {
             0.
         };
-        let roof_height = terrain.surface().height(x, z).unwrap_or(position.y);
-        let grounded = (position.y - roof_height).abs() < 0.52;
-        let under_bridge = (roof_height - terrain.surface().bed_height(x, z).unwrap_or(roof_height)) > 0.30;
-        let water = (grounded && !under_bridge && outside).then(|| self.island_water_at(x, z)).flatten();
+        // A roof intercepts precipitation, not flooding. A dry deck
+        // separates the occupant from water regardless of its arch height.
+        let water = floor.and_then(|height| match crate::island_climate::water_column(terrain, x, z) {
+            Some((kind, level)) => (level > height).then_some(kind),
+            None => (outside
+                && rainy
+                && sanctuary::rain_puddle(x, z)
+                && terrain.surface().bed_height(x, z).is_some_and(|bed| height <= bed))
+            .then_some(IslandWater::Fresh),
+        });
         let hot_spring =
             water == Some(IslandWater::Fresh) && (96. ..=193.).contains(&x) && (-249. ..=-163.).contains(&z);
         let near_hearth = self.village_warmth(position, PAVILION_HEARTH_WARMTH_RADIUS);
@@ -1216,11 +1335,12 @@ impl HeadlessWorld {
                 object.label.starts_with("island-landmark-volcanic_emberstone-")
                     && distance(position, object.position) < EMBERSTONE_WARMTH_RADIUS
             }),
-        } || sanctuary::within(position, sanctuary::EMBERSTONE_XZ, EMBERSTONE_WARMTH_RADIUS);
-        let cozy_nest = self.island_care_at(position, IslandCareKind::Nest, 0.95).is_some();
+        } || self.near_ground_source(position, sanctuary::EMBERSTONE_XZ, EMBERSTONE_WARMTH_RADIUS);
+        let cozy_nest = grounded && self.island_care_at(position, IslandCareKind::Nest, 0.95).is_some();
         let lantern = self.island_care_at(position, IslandCareKind::Lantern, LANTERN_WARMTH_RADIUS).is_some()
             && matches!(climate.phase(), DayPhase::Dusk | DayPhase::Night);
-        let shade = outside
+        let shade = grounded
+            && outside
             && match thermal_index {
                 Some(index) => index.shade_obstacles.iter().any(|&xz| sanctuary::within(position, xz, 3.1)),
                 None => self.objects.values().any(|object| {
