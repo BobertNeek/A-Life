@@ -122,3 +122,866 @@ fn native_close_saves_and_reopens_live_gpu_world() {
         assert!(session.join("closing-tick").is_file());
     }
 }
+
+#[test]
+#[ignore = "Requires Vulkan and a desktop. Runs two separate, silent game processes."]
+fn paused_quicksave_held_newborn_recovers_in_fresh_gpu_process_without_opening_drop() {
+    held_recovery::run();
+}
+
+mod held_recovery {
+    use super::super::{captures_input_state, is_open, island_map, MenuState};
+    use crate::bevy_shell::{
+        build_production_voxel_frontend_app_shell, LiveBrainPresentationFrameResource,
+        ProductionGpuBrainAuthorityResource, ProductionGpuBrainRuntimeResource, ProductionGpuBrainTickScheduleResource,
+    };
+    use crate::production_voxel_renderer::{
+        care_dock, god_hand, island, Fvr03ProductionVoxelCamera, Fvr03ProductionVoxelCameraMode,
+        Fvr03ProductionVoxelSelectionResource, Fvr04ProductionCreatureFollowResource, Fvr05ProductionUxStateResource,
+        ProductionVoxelPresentationSet,
+    };
+    use alife_core::{Blake3Digest, BrainScaleTier, OrganismId, Tick, Vec3f, WorldEntityId};
+    use alife_world::{HeadlessWorld, HeadlessWorldSignatureDigest};
+    use bevy::{
+        app::{App, AppExit, First, Last},
+        ecs::schedule::IntoScheduleConfigs,
+        input::{
+            keyboard::{Key, KeyboardInput, NativeKey},
+            mouse::MouseButtonInput,
+            ButtonState,
+        },
+        picking::PickingSystems,
+        prelude::{
+            default, Camera, DetectChangesMut, Entity, GlobalTransform, ImageNode, KeyCode, Local, MessageWriter,
+            MouseButton, Mut, Name, PerspectiveProjection, Projection, Query, ResMut, Resource, Transform, Update,
+            Vec2, Vec3, Window, With, World,
+        },
+        window::{CursorMoved, PrimaryWindow, WindowEvent, WindowMode},
+    };
+    use bevy_ferracotta::ferracotta_core::CreatureBlueprint;
+    use serde::{Deserialize, Serialize};
+    use std::{
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+
+    const HELD_SESSION: &str = "ALIFE_HELD_NEWBORN_TEST_SESSION";
+    const HELD_SEED: u64 = 26_122_804;
+    const NEWBORN_NAME: &str = "Pebble";
+    const DROP_CAMERA_OFFSET: Vec3 = Vec3::new(0.3, 4.0, 3.0);
+    const OFF_VIEWPORT: Vec2 = Vec2::new(-10.0, -10.0);
+    const TIMEOUT: Duration = Duration::from_secs(180);
+
+    #[derive(Resource, Default, Clone)]
+    struct Finished(Arc<AtomicBool>);
+
+    #[derive(Resource, Default)]
+    struct Controls {
+        focused: bool,
+        at: Vec2,
+        button: Option<MouseButton>,
+        keys: Vec<KeyCode>,
+    }
+
+    impl Controls {
+        fn tap(&mut self, code: KeyCode) {
+            self.keys.push(code);
+        }
+
+        fn click(&mut self, at: Vec2) {
+            self.at = at;
+            self.button = Some(MouseButton::Left);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct NewbornMeta {
+        org: OrganismId,
+        entity: WorldEntityId,
+        birth_tick: Tick,
+        birth_digest: Blake3Digest,
+        care_queued_tick: u64,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct HeldReceipt {
+        organism_id: OrganismId,
+        entity_id: WorldEntityId,
+        birth_manifest_digest: Blake3Digest,
+        saved_tick: Tick,
+        saved_ground_bits: [u32; 3],
+        raised_position_bits: [u32; 3],
+        canonical_digest: HeadlessWorldSignatureDigest,
+        world_digest: String,
+        creature_digests: Vec<(OrganismId, String)>,
+        assets_digest: String,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SaveStage {
+        Unpause,
+        HatchAndLearn,
+        WaitPause,
+        WaitSave,
+    }
+
+    #[derive(Resource)]
+    struct SaveDriver {
+        session: PathBuf,
+        save_path: PathBuf,
+        asset_root: PathBuf,
+        ball: WorldEntityId,
+        design: Arc<CreatureBlueprint>,
+        newborn: Option<NewbornMeta>,
+        learned: bool,
+        care_retried: bool,
+        hold_tick: Option<Tick>,
+        stage: SaveStage,
+        frames: u32,
+        started: Instant,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ReloadStage {
+        OpeningMenu,
+        EnterGameplay,
+        AimDrop,
+        MoveToDrop,
+        Release,
+        UnpauseAfterRelease,
+        TickAfterRelease,
+        WaitPauseForMenuTest,
+        OpenMenuInterrupt,
+    }
+
+    #[derive(Resource)]
+    struct ReloadDriver {
+        session: PathBuf,
+        receipt: HeldReceipt,
+        initial_cursor: Vec2,
+        opening_frames: u32,
+        gameplay_frames: u32,
+        drop_target: Option<Vec3>,
+        drop_cursor: Option<Vec2>,
+        stage: ReloadStage,
+        frames: u32,
+        started: Instant,
+    }
+
+    fn digest(value: &impl Serialize) -> String {
+        blake3::hash(&serde_json::to_vec(value).unwrap()).to_hex().to_string()
+    }
+
+    fn same_path(a: &Path, b: &Path) -> bool {
+        a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(x, y)| x == y)
+    }
+
+    fn is_within(path: &Path, root: &Path) -> bool {
+        let norm = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let root = norm(root);
+        norm(path).starts_with(&root) || path.parent().is_some_and(|p| norm(p).starts_with(&root))
+    }
+
+    fn vec3f_bits(v: Vec3f) -> [u32; 3] {
+        [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+    }
+
+    fn vec3f_from_bits(bits: [u32; 3]) -> Vec3f {
+        Vec3f::new(f32::from_bits(bits[0]), f32::from_bits(bits[1]), f32::from_bits(bits[2]))
+    }
+
+    fn runtime(w: &World) -> &crate::GpuLiveBrainRuntime {
+        &w.non_send::<ProductionGpuBrainRuntimeResource>().runtime
+    }
+
+    fn paused(w: &World) -> bool {
+        w.resource::<ProductionGpuBrainTickScheduleResource>().is_paused()
+    }
+
+    fn assert_gpu_authority(w: &World) {
+        let live = runtime(w).authority_telemetry();
+        assert!(live.authoritative && live.unavailable_reason.is_none(), "GPU authority lost: {live:?}");
+        assert_eq!(live.capacity_class, "N2048");
+        assert_eq!(live.finite_rejections, 0);
+        let shell = &w.resource::<ProductionGpuBrainAuthorityResource>().telemetry;
+        assert!(shell.authoritative && shell.unavailable_reason.is_none(), "shell authority lost: {shell:?}");
+        assert!(runtime(w).last_post_seal_learning_failures().is_empty());
+    }
+
+    fn send_input(
+        mut controls: ResMut<Controls>,
+        mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
+        mut last: Local<(Option<MouseButton>, Vec<KeyCode>, Option<Vec2>)>,
+        mut events: MessageWriter<WindowEvent>,
+        mut mouse: MessageWriter<MouseButtonInput>,
+        mut keys: MessageWriter<KeyboardInput>,
+    ) {
+        let (window, mut primary) = windows.single_mut().unwrap();
+        let w = primary.bypass_change_detection();
+        assert!(!w.visible);
+        if !controls.focused {
+            w.focused = false;
+            w.set_cursor_position(None);
+            last.2 = None;
+            return;
+        }
+        w.focused = true;
+        w.set_cursor_position(Some(controls.at));
+        if last.2 != Some(controls.at) {
+            let delta = last.2.replace(controls.at).map(|p| controls.at - p);
+            events.write(WindowEvent::CursorMoved(CursorMoved { window, position: controls.at, delta }));
+        }
+        if last.0 != controls.button {
+            for (button, state) in [(last.0, ButtonState::Released), (controls.button, ButtonState::Pressed)] {
+                if let Some(button) = button {
+                    let msg = MouseButtonInput { button, state, window };
+                    events.write(WindowEvent::MouseButtonInput(msg));
+                    mouse.write(msg);
+                }
+            }
+            last.0 = controls.button;
+        }
+        let mut send = |key_code, state| {
+            let msg = KeyboardInput {
+                key_code,
+                state,
+                window,
+                repeat: false,
+                logical_key: Key::Unidentified(NativeKey::Unidentified),
+                text: None,
+            };
+            events.write(WindowEvent::KeyboardInput(msg.clone()));
+            keys.write(msg);
+        };
+        for code in last.1.drain(..) {
+            send(code, ButtonState::Released);
+        }
+        for code in controls.keys.drain(..) {
+            send(code, ButtonState::Pressed);
+            last.1.push(code);
+        }
+    }
+
+    fn clear_virtual_focus(mut windows: Query<&mut Window, With<PrimaryWindow>>) {
+        let mut primary = windows.single_mut().unwrap();
+        let w = primary.bypass_change_detection();
+        assert!(!w.visible);
+        w.focused = false;
+        w.set_cursor_position(None);
+    }
+
+    fn lift_resident(w: &mut World, entity: WorldEntityId) -> (Vec3f, Tick) {
+        let out = w.resource_scope(|w, mut frame: Mut<LiveBrainPresentationFrameResource>| {
+            let mut owner = w.non_send_mut::<ProductionGpuBrainRuntimeResource>();
+            let raised = owner.runtime.begin_player_hold(entity).unwrap();
+            let tick = owner.runtime.world().tick();
+            frame.refresh_world_objects(owner.runtime.world());
+            (raised, tick)
+        });
+        w.resource_mut::<Fvr04ProductionCreatureFollowResource>().enabled = false;
+        w.resource_mut::<god_hand::HandInteraction>().pin(entity);
+        out
+    }
+
+    fn aim(world: &mut World, at: Vec3, offset: Vec3) {
+        world.resource_mut::<Fvr04ProductionCreatureFollowResource>().enabled = false;
+        if let Some(mut dock) = world.get_resource_mut::<care_dock::State>() {
+            dock.hand_focus = None;
+            dock.framing = None;
+        }
+        if let Some(mut glide) = world.get_resource_mut::<island_map::Glide>() {
+            glide.cancel();
+        }
+        let (mut tf, mut projection, mut view) = world
+            .query::<(&mut Transform, &mut Projection, &mut Fvr03ProductionVoxelCamera)>()
+            .single_mut(world)
+            .unwrap();
+        *tf = Transform::from_translation(at + offset).looking_at(at, Vec3::Y);
+        *projection =
+            Projection::Perspective(PerspectiveProjection { fov: 0.68, near: 0.08, far: 2600.0, ..default() });
+        view.mode = Fvr03ProductionVoxelCameraMode::Orbit;
+    }
+
+    fn find_drop_target(world: &HeadlessWorld, saved_ground: Vec3f) -> Vec3 {
+        let terrain = world.terrain().expect("island terrain");
+        let surface = terrain.surface();
+        let valid_site = |x: f32, z: f32| -> Option<Vec3f> {
+            if !terrain.walkable(x, z) || world.island_water_at(x, z).is_some() {
+                return None;
+            }
+            let cand = Vec3f::new(x, surface.height(x, z)?, z);
+            world.clone().move_player_hold(cand).is_ok().then_some(cand)
+        };
+        for radius in [1.5_f32, 2.2, 3.0, 4.0, 5.5] {
+            for step in 0..24 {
+                let angle = step as f32 * std::f32::consts::TAU / 24.0;
+                let (x, z) = (saved_ground.x + radius * angle.cos(), saved_ground.z + radius * angle.sin());
+                let Some(center) = valid_site(x, z) else { continue };
+                if ![(0.25, 0.0), (-0.25, 0.0), (0.0, 0.25), (0.0, -0.25)]
+                    .into_iter()
+                    .all(|(dx, dz)| valid_site(x + dx, z + dz).is_some())
+                {
+                    continue;
+                }
+                let dest = Vec3::new(center.x, center.y, center.z);
+                let eye = dest + DROP_CAMERA_OFFSET;
+                let dir = (dest - eye).normalize();
+                if surface
+                    .ray_hit(Vec3f::new(eye.x, eye.y, eye.z), Vec3f::new(dir.x, dir.y, dir.z), 100.0)
+                    .is_some_and(|h| Vec3::new(h.x, h.y, h.z).distance(dest) <= 0.05)
+                {
+                    return dest;
+                }
+            }
+        }
+        panic!("no unobstructed walkable landing spot near {saved_ground:?}");
+    }
+
+    fn open_hidden_app(session: &Path, reload: bool) -> (App, crate::ProductionVoxelLaunchSummary, PathBuf) {
+        let mut launch =
+            crate::ProductionVoxelLaunchConfig::default_from_manifest(crate::default_environment_manifest_path())
+                .unwrap();
+        launch.app_launch.start_paused = !reload;
+        launch.world_source = crate::ProductionWorldSource::NewGame { seed: HELD_SEED };
+        launch.require_gpu = true;
+        launch.ui_settings_path = Some(session.join("ui.json"));
+        launch.smoke_seconds = Some(600);
+        launch.run_mode = Some(crate::ProductionRunMode::OneX);
+        let save_path = launch.canonical_new_game_save_path().unwrap();
+        let assets = session.join("assets");
+        if reload {
+            launch.world_source = crate::ProductionWorldSource::LoadExisting;
+            launch.resume_island(HELD_SEED).unwrap();
+            assert!(same_path(&launch.app_launch.save_path, &save_path));
+        } else {
+            let manifest = alife_world::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path).unwrap();
+            manifest.validate_with_root(&launch.app_launch.asset_root).unwrap();
+            for entry in manifest.entries {
+                let source = launch.app_launch.asset_root.join(&entry.relative_path);
+                if source.is_file() {
+                    let dest = assets.join(&entry.relative_path);
+                    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                    std::fs::copy(source, dest).unwrap();
+                }
+            }
+        }
+        launch.app_launch.asset_root = assets;
+        let (mut app, summary) = build_production_voxel_frontend_app_shell(&launch).unwrap();
+        assert!(same_path(&summary.save_path, &save_path));
+        assert!(is_within(&summary.save_path, session) && is_within(&summary.asset_root, session));
+        assert!(is_within(&summary.ui_settings_path, session) && is_within(&summary.player_settings_path, session));
+        {
+            let world = app.world_mut();
+            let mut win = world.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(world).unwrap();
+            win.visible = false;
+            win.focused = false;
+            win.mode = WindowMode::Windowed;
+        }
+        (app, summary, save_path)
+    }
+
+    fn assert_preserved_restored_hold(w: &World, receipt: &HeldReceipt, phase: &str) {
+        assert!(paused(w), "{phase}: restored paused save should stay paused");
+        let live = runtime(w).world();
+        assert_eq!(live.tick(), receipt.saved_tick, "{phase}: tick advanced unexpectedly");
+        assert_eq!(live.player_held_object(), Some(receipt.entity_id), "{phase}: hidden drop of held newborn");
+        let hand = w.resource::<god_hand::HandInteraction>();
+        assert_eq!(hand.held, Some(receipt.entity_id), "{phase}: hand lost restored hold");
+        assert_eq!(hand.placement_valid, None, "{phase}: restored hold should stay stationary");
+        assert_eq!(hand.carry_hint(), Some("Click clear ground to set down."));
+        assert_eq!(
+            vec3f_bits(live.entity(receipt.entity_id).unwrap().position),
+            receipt.raised_position_bits,
+            "{phase}: restored hold position shifted before drag"
+        );
+    }
+
+    fn verify_restored_checkpoint(w: &mut World, receipt: &HeldReceipt) {
+        let restored =
+            w.non_send_mut::<ProductionGpuBrainRuntimeResource>().runtime.capture_portable_checkpoint().unwrap();
+        assert_eq!(restored.world.tick, receipt.saved_tick);
+        assert_eq!(digest(&restored.world), receipt.world_digest, "restored world diverged from QuickSave");
+        assert_eq!(restored.creatures.len(), receipt.creature_digests.len());
+        for ((expected_id, expected_digest), actual) in receipt.creature_digests.iter().zip(&restored.creatures) {
+            assert_eq!(actual.organism_id, *expected_id);
+            assert_eq!(digest(actual), *expected_digest, "restored GPU creature {expected_id:?} diverged");
+        }
+        assert_eq!(digest(&restored.assets), receipt.assets_digest, "restored GPU checkpoint assets diverged");
+
+        let rt = runtime(w);
+        let live = rt.world();
+        let record = live.organism_registry().get(receipt.organism_id).expect("restored newborn");
+        assert!(record.lifecycle().is_alive() && record.birth_tick() > Tick::ZERO);
+        assert_eq!(record.world_entity_id(), receipt.entity_id);
+        assert_eq!(record.archive().birth_manifest_digest(), Some(receipt.birth_manifest_digest));
+        assert_eq!(rt.archive_birth_manifest(receipt.organism_id), Some(receipt.birth_manifest_digest));
+        assert_eq!(live.entity(receipt.entity_id).unwrap().label, NEWBORN_NAME);
+        assert!(live.last_player_care(receipt.organism_id).is_some());
+        assert!(live.last_player_familiarity(receipt.organism_id).is_some());
+        assert!(live.island_dressing_state().unwrap().clay_forms.contains_key(&receipt.organism_id.raw()));
+        let nb_brain = restored
+            .creatures
+            .iter()
+            .find(|c| c.organism_id == receipt.organism_id)
+            .unwrap()
+            .gpu_brain
+            .as_ref()
+            .unwrap();
+        assert!(nb_brain.learning_transaction_generation > 0 && nb_brain.exact_cognitive_state.is_some());
+    }
+
+    fn drive_save(w: &mut World) {
+        assert_gpu_authority(w);
+        w.resource_scope(|w, mut state: Mut<SaveDriver>| {
+            state.frames += 1;
+            assert!(
+                state.started.elapsed() < TIMEOUT,
+                "held save stuck in {:?} at tick {} (action={}, error={:?})",
+                state.stage,
+                runtime(w).world().tick().raw(),
+                w.resource::<Fvr05ProductionUxStateResource>().last_action,
+                w.resource::<Fvr05ProductionUxStateResource>().last_error,
+            );
+            let next = match state.stage {
+                SaveStage::Unpause => {
+                    if state.frames < 2 {
+                        return;
+                    }
+                    w.resource_mut::<Controls>().tap(KeyCode::Space);
+                    SaveStage::HatchAndLearn
+                }
+                SaveStage::HatchAndLearn => {
+                    if state.newborn.is_none() {
+                        let born =
+                            runtime(w).world().organism_registry().iter().find(|r| r.birth_tick() > Tick::ZERO).map(
+                                |r| {
+                                    (
+                                        r.organism_id(),
+                                        r.world_entity_id(),
+                                        r.birth_tick(),
+                                        r.archive().birth_manifest_digest().expect("newborn birth manifest"),
+                                    )
+                                },
+                            );
+                        let Some((org, entity, birth_tick, birth_digest)) = born else { return };
+                        assert_eq!(runtime(w).archive_birth_manifest(org), Some(birth_digest));
+                        assert_eq!(runtime(w).residency_summary().resident_count, 5);
+                        let dressing = runtime(w).world().island_dressing_state().unwrap();
+                        assert!(!dressing.eggs.contains_key(&state.ball.raw()));
+                        assert_eq!(dressing.clay_forms.get(&org.raw()), Some(&state.design));
+                        let (pos, now_tick) =
+                            (runtime(w).world().entity(entity).unwrap().position, runtime(w).world().tick().raw());
+                        let mut owner = w.non_send_mut::<ProductionGpuBrainRuntimeResource>();
+                        owner.runtime.rename_player_creature(entity, NEWBORN_NAME).unwrap();
+                        owner.runtime.provide_player_care(org, pos, true).unwrap();
+                        state.newborn =
+                            Some(NewbornMeta { org, entity, birth_tick, birth_digest, care_queued_tick: now_tick });
+                    }
+                    let nb = state.newborn.unwrap();
+                    let rt = runtime(w);
+                    state.learned |= rt.last_learning_receipts().iter().any(|r| r.handle.organism_id() == nb.org);
+                    let tick = rt.world().tick().raw();
+                    let has_care = rt.world().last_player_care(nb.org).is_some()
+                        && rt.world().last_player_familiarity(nb.org).is_some();
+                    if !has_care && tick >= nb.care_queued_tick + 2 && !state.care_retried {
+                        let pos = rt.world().entity(nb.entity).unwrap().position;
+                        w.non_send_mut::<ProductionGpuBrainRuntimeResource>()
+                            .runtime
+                            .provide_player_care(nb.org, pos, false)
+                            .unwrap();
+                        state.care_retried = true;
+                    }
+                    if tick < nb.birth_tick.raw() + 3 || tick < nb.care_queued_tick + 2 || !state.learned || !has_care {
+                        return;
+                    }
+                    w.resource_mut::<Controls>().tap(KeyCode::Space);
+                    SaveStage::WaitPause
+                }
+                SaveStage::WaitPause => {
+                    if !paused(w) {
+                        return;
+                    }
+                    assert!(!is_open(w.resource::<MenuState>()));
+                    let nb = state.newborn.unwrap();
+                    let (raised, hold_tick) = lift_resident(w, nb.entity);
+                    assert_eq!(runtime(w).world().player_held_object(), Some(nb.entity));
+                    assert_eq!(runtime(w).world().entity(nb.entity).unwrap().position, raised);
+                    state.hold_tick = Some(hold_tick);
+                    // Trigger real QuickSave (KeyS) while paused and holding without opening the menu.
+                    w.resource_mut::<Controls>().tap(KeyCode::KeyS);
+                    SaveStage::WaitSave
+                }
+                SaveStage::WaitSave => {
+                    use crate::GpuManualCheckpointStatus::*;
+                    let (nb, hold_tick) = (state.newborn.unwrap(), state.hold_tick.unwrap());
+                    assert!(paused(w) && runtime(w).world().tick() == hold_tick && !is_open(w.resource::<MenuState>()));
+                    assert_eq!(runtime(w).world().player_held_object(), Some(nb.entity));
+                    assert_eq!(w.resource::<god_hand::HandInteraction>().held, Some(nb.entity));
+                    assert!(
+                        w.resource::<Fvr05ProductionUxStateResource>().last_error.is_none(),
+                        "paused held QuickSave reported UX error: {:?}",
+                        w.resource::<Fvr05ProductionUxStateResource>().last_error
+                    );
+                    let (destination, checkpoint_tick) = match runtime(w).manual_checkpoint_status() {
+                        Idle | Queued { .. } => return,
+                        Failed { message, .. } => panic!("paused held QuickSave failed: {message}"),
+                        Complete { destination, checkpoint_tick } => {
+                            if !runtime(w).persistence_idle_for_shutdown() {
+                                return;
+                            }
+                            (destination.clone(), *checkpoint_tick)
+                        }
+                    };
+                    assert!(same_path(&destination, &state.save_path));
+                    assert_eq!(checkpoint_tick, hold_tick);
+                    let (_, verified) =
+                        crate::GpuDurableSaveManifest::open_loaded(&destination, &state.asset_root).unwrap();
+                    assert!(verified.authority_generation().is_some());
+                    let saved = &verified.save;
+                    assert_eq!(saved.world.tick, hold_tick);
+                    assert_eq!(saved.creatures.len(), 5);
+                    assert_eq!(saved.config.brain_class, BrainScaleTier::Standard2048);
+                    let hold = saved.world.player_hold.as_ref().expect("saved player_hold for newborn");
+                    assert_eq!(hold.object_id, nb.entity);
+                    assert!(saved.creatures.iter().all(|c| {
+                        c.gpu_brain
+                            .as_ref()
+                            .is_some_and(|b| b.exact_cognitive_state.is_some() && b.checkpoint_tick == hold_tick)
+                    }));
+                    let nb_brain =
+                        saved.creatures.iter().find(|c| c.organism_id == nb.org).unwrap().gpu_brain.as_ref().unwrap();
+                    assert!(nb_brain.learning_transaction_generation > 0 && nb_brain.life_statistics.is_some());
+                    let live = runtime(w).world();
+                    let receipt = HeldReceipt {
+                        organism_id: nb.org,
+                        entity_id: nb.entity,
+                        birth_manifest_digest: nb.birth_digest,
+                        saved_tick: saved.world.tick,
+                        saved_ground_bits: vec3f_bits(hold.last_ground),
+                        raised_position_bits: vec3f_bits(live.entity(nb.entity).unwrap().position),
+                        canonical_digest: live.canonical_signature_digest().unwrap(),
+                        world_digest: digest(&saved.world),
+                        creature_digests: saved.creatures.iter().map(|c| (c.organism_id, digest(c))).collect(),
+                        assets_digest: digest(&saved.assets),
+                    };
+                    std::fs::write(
+                        state.session.join("held-receipt.json"),
+                        serde_json::to_vec_pretty(&receipt).unwrap(),
+                    )
+                    .unwrap();
+                    eprintln!(
+                        "Saved paused GPU QuickSave holding newborn {:?} ({:?}) at tick {} (learning_tx={}).",
+                        nb.org,
+                        nb.entity,
+                        hold_tick.raw(),
+                        nb_brain.learning_transaction_generation
+                    );
+                    w.resource::<Finished>().0.store(true, Ordering::Relaxed);
+                    w.write_message(AppExit::Success);
+                    return;
+                }
+            };
+            state.stage = next;
+            state.frames = 0;
+        });
+    }
+
+    fn drive_reload(w: &mut World) {
+        assert_gpu_authority(w);
+        w.resource_scope(|w, mut state: Mut<ReloadDriver>| {
+            state.frames += 1;
+            assert!(
+                state.started.elapsed() < TIMEOUT,
+                "held reload stuck in {:?} at tick {} (action={}, error={:?})",
+                state.stage,
+                runtime(w).world().tick().raw(),
+                w.resource::<Fvr05ProductionUxStateResource>().last_action,
+                w.resource::<Fvr05ProductionUxStateResource>().last_error,
+            );
+            let saved_tick = state.receipt.saved_tick;
+            let next = match state.stage {
+                ReloadStage::OpeningMenu => {
+                    assert!(is_open(w.resource::<MenuState>()), "opening menu must remain open until dismissed");
+                    assert_preserved_restored_hold(w, &state.receipt, "unfocused opening menu");
+                    assert_eq!(runtime(w).world().canonical_signature_digest().unwrap(), state.receipt.canonical_digest);
+                    let island_ready = w.get_resource::<island::IslandAssets>().is_some_and(|a| a.spawned);
+                    let first_light =
+                        w.query_filtered::<&Name, With<ImageNode>>().iter(w).any(|n| n.as_str() == "First light");
+                    if !island_ready || first_light || !runtime(w).persistence_idle_for_shutdown() {
+                        return;
+                    }
+                    state.opening_frames += 1;
+                    if state.opening_frames < 3 {
+                        return;
+                    }
+                    verify_restored_checkpoint(w, &state.receipt);
+                    let mut controls = w.resource_mut::<Controls>();
+                    controls.focused = true;
+                    controls.at = state.initial_cursor;
+                    controls.tap(KeyCode::Escape);
+                    ReloadStage::EnterGameplay
+                }
+                ReloadStage::EnterGameplay => {
+                    assert_preserved_restored_hold(w, &state.receipt, "entering focused gameplay");
+                    if captures_input_state(w.resource::<MenuState>()) {
+                        return;
+                    }
+                    state.gameplay_frames += 1;
+                    if state.gameplay_frames < 2 {
+                        return;
+                    }
+                    let target = find_drop_target(runtime(w).world(), vec3f_from_bits(state.receipt.saved_ground_bits));
+                    aim(w, target, DROP_CAMERA_OFFSET);
+                    state.drop_target = Some(target);
+                    ReloadStage::AimDrop
+                }
+                ReloadStage::AimDrop => {
+                    assert_preserved_restored_hold(w, &state.receipt, "settling camera before drag");
+                    if state.frames < 3 {
+                        return;
+                    }
+                    let (cam, tf) = w
+                        .query_filtered::<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>()
+                        .single(w)
+                        .unwrap();
+                    let drop_cursor = cam.world_to_viewport(tf, state.drop_target.unwrap()).unwrap();
+                    assert!(drop_cursor.distance(state.initial_cursor) >= 12.0);
+                    state.drop_cursor = Some(drop_cursor);
+                    w.resource_mut::<Controls>().at = drop_cursor;
+                    ReloadStage::MoveToDrop
+                }
+                ReloadStage::MoveToDrop => {
+                    assert!(paused(w) && runtime(w).world().player_held_object() == Some(state.receipt.entity_id));
+                    let hand = w.resource::<god_hand::HandInteraction>();
+                    assert_eq!(hand.held, Some(state.receipt.entity_id));
+                    if hand.placement_valid != Some(true) {
+                        return;
+                    }
+                    let live = runtime(w).world();
+                    let (pos, drop) =
+                        (live.entity(state.receipt.entity_id).unwrap().position, state.drop_target.unwrap());
+                    let ground_y = live.terrain().unwrap().surface().height(pos.x, pos.z).unwrap();
+                    assert!(
+                        Vec2::new(pos.x - drop.x, pos.z - drop.z).length() < 0.25
+                            && (pos.y - (ground_y + 1.3)).abs() < 0.02
+                            && (pos.y - (drop.y + 1.3)).abs() < 0.15
+                    );
+                    w.resource_mut::<Controls>().click(state.drop_cursor.unwrap());
+                    ReloadStage::Release
+                }
+                ReloadStage::Release => {
+                    if runtime(w).world().player_held_object().is_some() {
+                        return;
+                    }
+                    w.resource_mut::<Controls>().button = None;
+                    assert_eq!(w.resource::<god_hand::HandInteraction>().held, None);
+                    let live = runtime(w).world();
+                    let (pos, drop) =
+                        (live.entity(state.receipt.entity_id).unwrap().position, state.drop_target.unwrap());
+                    let ground_y = live.terrain().unwrap().surface().height(pos.x, pos.z).unwrap();
+                    assert!(Vec2::new(pos.x - drop.x, pos.z - drop.z).length() < 0.25 && (pos.y - ground_y).abs() < 0.02);
+                    assert_eq!(
+                        w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id),
+                        Some(state.receipt.entity_id)
+                    );
+                    let record = live.organism_registry().get(state.receipt.organism_id).unwrap();
+                    assert!(record.lifecycle().is_alive());
+                    assert_eq!(record.archive().birth_manifest_digest(), Some(state.receipt.birth_manifest_digest));
+                    ReloadStage::UnpauseAfterRelease
+                }
+                ReloadStage::UnpauseAfterRelease => {
+                    if state.frames < 2 {
+                        return;
+                    }
+                    w.resource_mut::<Controls>().tap(KeyCode::Space);
+                    ReloadStage::TickAfterRelease
+                }
+                ReloadStage::TickAfterRelease => {
+                    if paused(w) || runtime(w).world().tick().raw() < saved_tick.raw() + 2 {
+                        return;
+                    }
+                    let patch = runtime(w)
+                        .last_sealed_patches()
+                        .iter()
+                        .find(|p| p.header().organism_id == state.receipt.organism_id)
+                        .expect("sealed GPU patch for released newborn");
+                    assert!(patch.header().world_tick > saved_tick && patch.decision().neural_evidence().is_ok());
+                    w.resource_mut::<Controls>().tap(KeyCode::Space);
+                    ReloadStage::WaitPauseForMenuTest
+                }
+                ReloadStage::WaitPauseForMenuTest => {
+                    if !paused(w) {
+                        return;
+                    }
+                    assert!(!is_open(w.resource::<MenuState>()));
+                    lift_resident(w, state.receipt.entity_id);
+                    w.resource_mut::<Controls>().at = OFF_VIEWPORT;
+                    ReloadStage::OpenMenuInterrupt
+                }
+                ReloadStage::OpenMenuInterrupt => {
+                    if state.frames == 1 {
+                        assert!(!is_open(w.resource::<MenuState>()));
+                        assert_eq!(runtime(w).world().player_held_object(), Some(state.receipt.entity_id));
+                        assert_eq!(w.resource::<god_hand::HandInteraction>().held, Some(state.receipt.entity_id));
+                        // Menu interruption after entering gameplay intentionally releases an active hold.
+                        w.resource_mut::<Controls>().tap(KeyCode::Escape);
+                        return;
+                    }
+                    if !is_open(w.resource::<MenuState>()) {
+                        return;
+                    }
+                    assert_eq!(runtime(w).world().player_held_object(), None);
+                    assert_eq!(w.resource::<god_hand::HandInteraction>().held, None);
+                    eprintln!(
+                        "Verified fresh-process GPU held newborn {:?} ({:?}) recovery, no opening drop, valid release, post-release GPU ticks, and post-gameplay menu release.",
+                        state.receipt.organism_id, state.receipt.entity_id
+                    );
+                    std::fs::write(state.session.join("reload-passed"), b"passed").unwrap();
+                    w.resource::<Finished>().0.store(true, Ordering::Relaxed);
+                    w.write_message(AppExit::Success);
+                    return;
+                }
+            };
+            state.stage = next;
+            state.frames = 0;
+        });
+    }
+
+    fn run_save_process(session: &Path) {
+        let (mut app, summary, save_path) = open_hidden_app(session, false);
+        let (ball, design) =
+            app.world_mut().resource_scope(|world, mut frame: Mut<LiveBrainPresentationFrameResource>| {
+                let mut owner = world.non_send_mut::<ProductionGpuBrainRuntimeResource>();
+                let runtime = &mut owner.runtime;
+                assert_eq!(runtime.world().tick(), Tick::ZERO);
+                let village = runtime.world().village_snapshot();
+                let studio = village.pieces.iter().find_map(|(&id, p)| (p.kind == "studio").then_some(id)).unwrap();
+                let kiln = village
+                    .pieces
+                    .iter()
+                    .find_map(|(&id, p)| (p.kind == "egg_incubator_cradle").then_some(id))
+                    .unwrap();
+                let mut design = CreatureBlueprint::preset_biped();
+                design.auto_generate_variants();
+                let design = Arc::new(design);
+                let ball = runtime.create_studio_ball(studio, design.clone()).unwrap();
+                assert!(runtime.load_station_ball(ball, kiln));
+                assert!(runtime.fire_clay_ball(ball).unwrap());
+                assert!(runtime.reserve_clay_ball(None));
+                frame.refresh_world_objects(runtime.world());
+                (ball, design)
+            });
+        let done = Finished::default();
+        app.insert_resource(done.clone())
+            .insert_resource(MenuState::default())
+            .insert_resource(Controls { focused: true, at: OFF_VIEWPORT, ..default() })
+            .insert_resource(SaveDriver {
+                session: session.to_path_buf(),
+                save_path,
+                asset_root: summary.asset_root,
+                ball,
+                design,
+                newborn: None,
+                learned: false,
+                care_retried: false,
+                hold_tick: None,
+                stage: SaveStage::Unpause,
+                frames: 0,
+                started: Instant::now(),
+            })
+            .add_systems(First, send_input.before(PickingSystems::Input))
+            .add_systems(
+                Update,
+                drive_save
+                    .after(ProductionVoxelPresentationSet::Input)
+                    .before(ProductionVoxelPresentationSet::LiveGpuTick),
+            )
+            .add_systems(Last, clear_virtual_focus);
+        assert!(app.run().is_success());
+        assert!(done.0.load(Ordering::Relaxed), "held newborn save process exited before completing checkpoint");
+    }
+
+    fn run_reload_process(session: &Path) {
+        let receipt: HeldReceipt =
+            serde_json::from_slice(&std::fs::read(session.join("held-receipt.json")).unwrap()).unwrap();
+        let (mut app, summary, _) = open_hidden_app(session, true);
+        assert!(summary.diagnostics.authoritative && summary.real_save_loaded && !summary.mock_data_source);
+        assert!(summary.ui_settings.paused, "paused QuickSave must persist paused launch settings");
+        let world = app.world_mut();
+        assert!(is_open(world.resource::<MenuState>()), "fresh launch must keep the normal opening menu");
+        assert_preserved_restored_hold(world, &receipt, "post-load before first frame");
+        assert_eq!(runtime(world).world().canonical_signature_digest().unwrap(), receipt.canonical_digest);
+        let initial_cursor = world.query_filtered::<&Window, With<PrimaryWindow>>().single(world).unwrap().size() * 0.5
+            + Vec2::new(80.0, 0.0);
+        let done = Finished::default();
+        app.insert_resource(done.clone())
+            .insert_resource(Controls { focused: false, at: initial_cursor, ..default() })
+            .insert_resource(ReloadDriver {
+                session: session.to_path_buf(),
+                receipt,
+                initial_cursor,
+                opening_frames: 0,
+                gameplay_frames: 0,
+                drop_target: None,
+                drop_cursor: None,
+                stage: ReloadStage::OpeningMenu,
+                frames: 0,
+                started: Instant::now(),
+            })
+            .add_systems(First, send_input.before(PickingSystems::Input))
+            .add_systems(
+                Update,
+                drive_reload
+                    .after(ProductionVoxelPresentationSet::Input)
+                    .before(ProductionVoxelPresentationSet::LiveGpuTick),
+            )
+            .add_systems(Last, clear_virtual_focus);
+        assert!(app.run().is_success());
+        assert!(done.0.load(Ordering::Relaxed), "held newborn reload process exited before finishing verification");
+    }
+
+    pub(super) fn run() {
+        if let Some(session) = std::env::var_os(HELD_SESSION) {
+            let session = PathBuf::from(session);
+            if session.join("held-receipt.json").exists() {
+                run_reload_process(&session);
+            } else {
+                run_save_process(&session);
+            }
+            return;
+        }
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let session = scratch.path().to_path_buf();
+        std::fs::create_dir_all(session.join("config")).unwrap();
+        std::fs::write(session.join("config/player_settings.json"), r#"{"gameplay":{"pause_on_focus_loss":false}}"#)
+            .unwrap();
+        for phase in ["save", "reload"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "paused_quicksave_held_newborn_recovers_in_fresh_gpu_process_without_opening_drop",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(HELD_SESSION, &session)
+                .env("LOCALAPPDATA", session.join("local"))
+                .env("APPDATA", session.join("roaming"))
+                .env("ALIFE_SLM_PRIOR", "off")
+                .env("ALIFE_NO_AUDIO", "1")
+                .env_remove("ALIFE_GRAPHICS_CAPTURE_DIR")
+                .env_remove("ALIFE_RENDER_BENCHMARK_PATH")
+                .env_remove("ALIFE_ACTION_TRACE_PATH")
+                .status()
+                .unwrap();
+            assert!(status.success(), "held newborn {phase} process failed at {}", session.display());
+            assert!(session.join("held-receipt.json").is_file(), "missing held receipt after {phase}");
+            if phase == "reload" {
+                assert!(session.join("reload-passed").is_file(), "reload process exited without completion marker");
+            }
+        }
+    }
+}
