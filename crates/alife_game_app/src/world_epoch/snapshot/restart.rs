@@ -9,6 +9,34 @@ use std::{env, process::Command};
 const CHILD: &str = "QUALIA_TEST_CONTINUATION_DIR";
 const CASE: &str = "world_epoch::snapshot::restart::r86_replays_across_refreshes_in_a_new_process";
 
+// Preserve every bit of the native relationship. A JSON Value widens
+// f32 to f64, then parsing the child's decimal can move that f64 by one
+// unit even if the simulated f32 was identical in both processes.
+fn relationship_bits(entry: alife_world::headless::PeerScentFamiliarity) -> (u32, u64, u32) {
+    let alife_world::headless::PeerScentFamiliarity { familiarity, last_interaction_tick, encounters } = entry;
+    (familiarity.to_bits(), last_interaction_tick.raw(), encounters)
+}
+
+#[test]
+fn relationship_comparison_preserves_every_bit_after_transport() -> Result<()> {
+    let entry = alife_world::headless::PeerScentFamiliarity {
+        familiarity: f32::from_bits(0x3db9_fd05),
+        last_interaction_tick: alife_core::Tick(31),
+        encounters: 31,
+    };
+    let original = json!(relationship_bits(entry));
+    let decoded: Value = serde_json::from_slice(&serde_json::to_vec(&original)?)?;
+    assert_eq!(original, decoded);
+    for changed in [
+        alife_world::headless::PeerScentFamiliarity { familiarity: f32::from_bits(0x3db9_fd06), ..entry },
+        alife_world::headless::PeerScentFamiliarity { last_interaction_tick: alife_core::Tick(30), ..entry },
+        alife_world::headless::PeerScentFamiliarity { encounters: 30, ..entry },
+    ] {
+        assert_ne!(decoded, json!(relationship_bits(changed)));
+    }
+    Ok(())
+}
+
 fn observe(runtime: &mut GpuLiveBrainRuntime) -> Result<Value> {
     let before = runtime.world().tick();
     let mut last_log = std::time::Instant::now();
@@ -61,7 +89,7 @@ fn observe(runtime: &mut GpuLiveBrainRuntime) -> Result<Value> {
         ));
         for other in &residents {
             let peer = other.organism_id();
-            familiarity.push((id, peer, world.peer_scent_familiarity(id, peer)));
+            familiarity.push((id, peer, world.peer_scent_familiarity(id, peer).map(relationship_bits)));
         }
     }
     Ok(json!({
