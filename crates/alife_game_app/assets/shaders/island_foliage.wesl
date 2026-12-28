@@ -15,6 +15,7 @@ struct WindUniform {
     settings: vec4<f32>,
     sunlight: vec4<f32>,
     garden: vec4<f32>,
+    edits: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> wind: WindUniform;
@@ -24,6 +25,7 @@ struct WindUniform {
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var pigment_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var garden_cover: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(106) var garden_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(107) var edit_mask: texture_2d<f32>;
 
 // Both representations use the planted root, even for an overhanging crown.
 // Finish before the 158 m scene cut so the two culling clocks can differ.
@@ -122,6 +124,13 @@ fn vertex(raw: Vertex) -> VertexOutput {
             let cover_uv = (root - wind.garden.xy) * wind.garden.z;
             let cover = textureSampleLevel(garden_cover, garden_sampler, cover_uv, 0.0).r;
             openness = min(openness, 1.0 - smoothstep(0.04,0.58,cover));
+        }
+        if wind.edits.z > 0.0 {
+            // Sample the shared root, never individual blades or flower parts.
+            // Taper the verge before the opaque part of the mottled paving.
+            let edit_uv = (root - wind.edits.xy) * wind.edits.z;
+            let edit = textureSampleLevel(edit_mask, garden_sampler, edit_uv, 0.0).rg;
+            openness *= (1.0 - smoothstep(0.12,0.39,edit.r)) * (1.0 - smoothstep(0.0,0.04,edit.g));
         }
         let tuft = sin(dot(root, vec2(1.68, 0.74))) * sin(dot(root, vec2(-0.54, 2.34)));
         let density = smoothstep(0.65, 0.98, bed.b) * growth * smoothstep(0.06, 0.64, openness);

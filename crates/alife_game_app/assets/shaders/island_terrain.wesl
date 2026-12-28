@@ -28,8 +28,10 @@ import package::shaders::island_sky_light::{sky_noise, sky_hash};
 struct MeadowCover {
     focus: vec4<f32>,
     rows: array<vec4<u32>,11>,
+    edits: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(116) var<uniform> meadow: MeadowCover;
+@group(constants::MATERIAL_BIND_GROUP) @binding(117) var edit_mask: texture_2d<f32>;
 
 // Undo the exact quarter turn of the live cell. The two extra grass tiers
 // disappear inside their mesh cutoffs, so their contact must fade there too.
@@ -52,13 +54,19 @@ fn root_contact(pos: vec2<f32>, footprint: f32) -> f32 {
     let local = select(offset,vec2(-offset.y,offset.x),(turn & 1u) != 0u)
         * select(1.0,-1.0,(turn & 2u) != 0u);
     let sample_uv = local / (size + 1.0) + 0.5;
+    var growth = 1.0;
+    if meadow.edits.z > 0.0 {
+        let edit_uv = (pos - meadow.edits.xy) * meadow.edits.z;
+        let edit = textureSampleLevel(edit_mask, garden_sampler, edit_uv, 0.0).rg;
+        growth = (1.0 - smoothstep(0.12,0.39,edit.r)) * (1.0 - smoothstep(0.0,0.04,edit.g));
+    }
     let shade = textureSampleLevel(root_map,root_sampler,sample_uv,0.0).rgb;
     let ends = min(vec3(reach,13.0,7.0),vec3(reach));
     let layers = 1.0 - smoothstep(0.61*ends,ends,vec3(range));
     let edge = max(abs(local.x),abs(local.y));
     let feather = 1.0 - smoothstep(0.5*size-0.066,0.5*size,edge);
     return min(0.76,dot(shade*layers,vec3(0.61,0.62,0.24)))
-        * feather * (1.0 - smoothstep(0.018,0.057,footprint));
+        * growth * feather * (1.0 - smoothstep(0.018,0.057,footprint));
 }
 
 const TURN: mat2x2<f32> = mat2x2<f32>(
