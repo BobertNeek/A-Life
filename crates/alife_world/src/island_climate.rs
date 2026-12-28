@@ -187,7 +187,9 @@ pub(crate) fn water_at(terrain: &WorldTerrain, x: f32, z: f32) -> Option<IslandW
 pub(crate) fn water_column(terrain: &WorldTerrain, x: f32, z: f32) -> Option<(IslandWater, f32)> {
     let ground = terrain.surface().bed_height(x, z)?;
     if let Some(sea) = terrain.surface().water_level.filter(|&sea| ground < sea) {
-        return Some((IslandWater::Salt, sea));
+        // A shaped flood can overtop a deck even where the bed is below sea level.
+        let level = terrain.surface().water_height_at(x, z).map_or(sea, |flood| sea.max(flood));
+        return Some((IslandWater::Salt, level));
     }
     let stage = if terrain.surface().flood().depth.contains_key(&crate::shaping::at(x, z)) {
         terrain.surface().water_height_at(x, z).filter(|y| *y > ground)?

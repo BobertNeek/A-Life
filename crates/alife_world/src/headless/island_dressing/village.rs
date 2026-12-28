@@ -1601,6 +1601,17 @@ mod tests {
             let roof = w.island_thermal_site(floor).unwrap();
             assert!(!roof.outside && roof.water.is_some());
         }
+        // Lower only the bed, leaving the banks and deck in place.
+        let relief = Arc::make_mut(&mut Arc::make_mut(&mut v).terrain);
+        relief.heights.extend(land::disk([x, z], 2.).map(|(k, _)| (k, -1.)));
+        for offset in [-0.08, 0.08] {
+            let water = Arc::make_mut(&mut Arc::make_mut(&mut v).water);
+            water.depth.insert(land::at(x, z), deck.y + offset + 1.);
+            w.dressing_mut().village = Some(v.clone());
+            w.restore_relief().unwrap();
+            assert_eq!(w.island_water_at(x, z), Some(crate::IslandWater::Salt));
+            assert_eq!(w.island_thermal_site(deck).unwrap().water.is_some(), offset > 0.);
+        }
     }
 
     #[test]
