@@ -42,7 +42,7 @@ fn observe(runtime: &mut GpuLiveBrainRuntime) -> Result<Value> {
         rows.iter().map(|r| (r.organism_id, r.memory_updates, r.topology_updates, r.learning_updates)).collect();
     let world = runtime.world();
     let mut residents = world.organism_registry().iter().collect::<Vec<_>>();
-    residents.sort_by_key(|r| r.organism_id());
+    residents.sort_by_key(|r| r.organism_id().raw());
     let mut biology = Vec::new();
     let mut familiarity = Vec::new();
     for resident in &residents {

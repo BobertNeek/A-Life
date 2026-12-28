@@ -110,10 +110,12 @@ fn bind(
 }
 
 // Coat layers can be replaced independently when the viewing distance changes.
+type LayerChange = (Changed<Mesh3d>, Without<CreatureAttachmentMesh>);
+
 fn layers(
     mut commands: Commands,
     jaws: Query<(&Jaw, &SkinnedMesh)>,
-    changed: Query<(Entity, &ChildOf, &Mesh3d, Has<JawLayer>), (Changed<Mesh3d>, Without<CreatureAttachmentMesh>)>,
+    changed: Query<(Entity, &ChildOf, &Mesh3d, Has<JawLayer>), LayerChange>,
 ) {
     for (entity, parent, mesh, was_bound) in &changed {
         if let Ok((jaw, skin)) = jaws.get(parent.parent()) {

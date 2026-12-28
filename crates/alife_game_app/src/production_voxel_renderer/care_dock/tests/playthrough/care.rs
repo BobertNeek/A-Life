@@ -300,7 +300,15 @@ impl Walk {
                 let current = checkpoint(w);
                 assert_eq!(saved, serde_json::to_string_pretty(&current).unwrap());
                 if w.contains_resource::<WorkshopCard>() {
-                    let child = scene(w).organism_entity_ids().into_iter().map(|(id, _)| id).max().unwrap();
+                    let world = scene(w);
+                    let forms = &world.island_dressing_state().unwrap().clay_forms;
+                    let mut children = world
+                        .organism_entity_ids()
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .filter(|id| forms.contains_key(&id.raw()));
+                    let child = children.next().expect("resident from the kiln");
+                    assert!(children.next().is_none(), "expected exactly one fired resident");
                     workshop::verify_rendered_card(w, child);
                 }
                 eprintln!("fresh-process reload matched {current}");
