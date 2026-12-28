@@ -60,7 +60,11 @@ python -B scripts/run_environment_transfer.py $ridge $transfer --exe $exe --stop
 python -B scripts/run_environment_transfer.py $ridge $transfer > $review
 ~~~
 
-The appearance probe replaces the stone with a wind chime in place. This changes the instrument and its sensory features together. The relocation probe moves the nest more than 1.5 m while the hearth stays put. Both preserve the heated side and reject a Shaper edit that moves a participant. Compare shifts in unaided approach, voluntary Play and measured relief with the delayed group. Record whether the brain received both offers. An occupied site, unavailable choice, or failed restart cannot establish a preference.
+The appearance probe replaces the stone with a wind chime in place. This changes the instrument and its sensory features together. The relocation probe moves the nest more than 1.5 m while the hearth stays put. Both must preserve the heated side. The Shaper can level the ground under a learner or peer. A horizontal move fails validation. If only the height changes, the reader checks both positions against the physical record and saves the affected probe under `excluded`. Its observations remain available for inspection. That probe cannot support a matched comparison. A blocked edit has no probe and remains under `blocked`.
+
+The reader also accepts the original transfer recorder with the same verified parent and executable. A run that stopped at "Shaper displaced participant" during analysis can be checked again with the review command above. Preserve the recording and its protocol. No new animal actions are required for this check.
+
+Compare shifts in unaided approach, voluntary Play and measured relief with the delayed group. Record whether the brain received both offers. An occupied site, unavailable choice, or failed restart cannot establish a preference.
 
 ## Paired choice and transfer
 
