@@ -813,7 +813,7 @@ mod tests {
         // Replace a single file after inventory validation and a successful
         // resident restore, without changing its length or manifest entry.
         fs::write(&file, corrupt).unwrap();
-        let rejected = restore.restore_exact_brain(&mut staging, second).err().expect("accepted corrupted state");
+        let rejected = restore.restore_exact_brain(&mut staging, second).expect_err("accepted corrupted state");
         assert!(
             matches!(
                 rejected, GpuRuntimeError::Persistence(PersistenceError::DigestMismatch { ref asset_id, .. })
