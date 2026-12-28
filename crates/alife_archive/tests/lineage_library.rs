@@ -2,20 +2,21 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use alife_archive::{
-    CompositeGeneticArchiveBatchInput, CompositeGeneticArchiveInput, GeneticArchiveInput, LifeArchiveInput,
-    LineageGenomeDisplayAbi, LineageLibrary, LineageLibraryConfig, ARCHIVE_PAGE_BYTES,
+    ArchiveError, CompositeGeneticArchiveBatchInput, CompositeGeneticArchiveInput, GeneticArchiveInput,
+    LifeArchiveInput, LineageGenomeDisplayAbi, LineageLibrary, LineageLibraryConfig, ARCHIVE_PAGE_BYTES,
 };
 use alife_core::{
     ArchiveCheckpointDisposition, ArchiveCheckpointRetention, ArchiveLearnedCapturePolicy, Blake3Digest,
     BrainCapacityClass, BrainGenome, BrainPhenotype, CreatureArchiveManifest, CreatureGenome, DevelopmentState,
-    FoundationGeneticIdentity, FoundationWeightAsset, N512FounderProjectionReceipt, NormalizedScalar, OrganismId,
-    PassiveLifeEvent, PassiveLifeStatistics, PhenotypeCompiler, SensorProfile, Tick,
+    EnvironmentalRegime, ExperienceSequenceId, FoundationGeneticIdentity, FoundationWeightAsset,
+    N512FounderProjectionReceipt, NormalizedScalar, OrganismId, PassiveLifeEvent, PassiveLifeStatistics,
+    PhenotypeCompiler, SensorProfile, Tick,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 
 struct CompositeFixture {
     creature_genome: CreatureGenome,
@@ -601,4 +602,624 @@ fn reused_checkpoint_must_retain_every_original_page() {
         drop(library);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+fn assert_sqlite_integrity_ok(root: &Path) {
+    let connection = Connection::open(root.join("lineage.db")).unwrap();
+    let status: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
+    assert_eq!(status, "ok");
+}
+
+fn capture_stale_wal_and_shm(root: &Path) -> (Vec<u8>, Vec<u8>) {
+    let conn = Connection::open(root.join("lineage.db")).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         INSERT OR REPLACE INTO manifests(digest,source_run_id,organism_id,genome_id,is_life,death_tick)
+         VALUES('ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff','stale-wal-run','999999','999999',0,NULL);",
+    )
+    .unwrap();
+    let wal_bytes = fs::read(root.join("lineage.db-wal")).unwrap();
+    let shm_bytes = fs::read(root.join("lineage.db-shm")).unwrap();
+    assert!(!wal_bytes.is_empty(), "expected non-empty WAL frames for stale WAL fixture");
+    assert!(!shm_bytes.is_empty(), "expected non-empty SHM header for stale SHM fixture");
+    drop(conn);
+    (wal_bytes, shm_bytes)
+}
+
+#[test]
+fn corrupt_and_missing_index_with_stale_wal_shm_reconstruct_full_ageing_and_death_history() {
+    let root = temp_root("recover-index-history");
+    let legacy_digest = install_checked_player_legacy_nano512_v1_archive(&root);
+
+    let mut config = LineageLibraryConfig::profile_default(&root);
+    config.max_temporary_per_run = 1;
+    let mut library = LineageLibrary::open(config.clone()).unwrap();
+
+    // Organism 11: genetic birth -> multi-tick ageing -> death with multi-page TemporaryPeak checkpoint.
+    let (genome_1, phenotype_1) = fixture(711, 11);
+    let birth_1 = library
+        .archive_birth(GeneticArchiveInput {
+            source_run_id: "run-history",
+            organism_id: OrganismId(11),
+            birth_tick: Tick(4),
+            genome: &genome_1,
+            phenotype: &phenotype_1,
+            foundation_asset_bytes: None,
+        })
+        .unwrap();
+    let mut stats_1 = PassiveLifeStatistics::new(OrganismId(11), Tick(4)).unwrap();
+    for step in 5..=20 {
+        stats_1
+            .observe(PassiveLifeEvent::SurvivalTick {
+                tick: Tick(step),
+                regime: EnvironmentalRegime::Temperate,
+                energy_q16: 48_000,
+                movement_distance_q16: 12_000,
+                gpu_dispatched: true,
+                gpu_throttled: false,
+            })
+            .unwrap();
+    }
+    stats_1.observe(PassiveLifeEvent::FoodOutcome { beneficial: true }).unwrap();
+    stats_1.observe(PassiveLifeEvent::FoodOutcome { beneficial: false }).unwrap();
+    stats_1.finalize(Tick(88), "old age retirement").unwrap();
+    let stats_1_bytes = serde_json::to_vec(&stats_1).unwrap();
+    let cp_1_bytes = (0..(ARCHIVE_PAGE_BYTES * 2 + 97)).map(|i| ((i * 31) % 251) as u8).collect::<Vec<_>>();
+    let receipt_1 = library
+        .archive_life(LifeArchiveInput {
+            birth_manifest_digest: birth_1,
+            death_tick: Tick(88),
+            final_experience_sequence: Some(ExperienceSequenceId(42)),
+            statistics_bytes: &stats_1_bytes,
+            learned_checkpoint_bytes: Some(&cp_1_bytes),
+            checkpoint_retention: ArchiveCheckpointRetention::TemporaryPeak,
+        })
+        .unwrap();
+
+    // Organism 12: composite birth -> ageing -> death with Pinned checkpoint.
+    let composite_2 = generic_composite_fixture(1102, SensorProfile::GroundedObjectSlotsV1);
+    let birth_2 = library
+        .archive_composite_birth(CompositeGeneticArchiveInput {
+            source_run_id: "run-history",
+            organism_id: OrganismId(12),
+            birth_tick: Tick(10),
+            creature_genome: &composite_2.creature_genome,
+            phenotype: &composite_2.phenotype,
+            foundation_asset_bytes: &composite_2.foundation_asset_bytes,
+        })
+        .unwrap();
+    let mut stats_2 = PassiveLifeStatistics::new(OrganismId(12), Tick(10)).unwrap();
+    for step in 11..=18 {
+        stats_2
+            .observe(PassiveLifeEvent::SurvivalTick {
+                tick: Tick(step),
+                regime: EnvironmentalRegime::Social,
+                energy_q16: 52_000,
+                movement_distance_q16: 16_000,
+                gpu_dispatched: true,
+                gpu_throttled: false,
+            })
+            .unwrap();
+    }
+    stats_2.finalize(Tick(140), "composite retirement").unwrap();
+    let stats_2_bytes = serde_json::to_vec(&stats_2).unwrap();
+    let cp_2_bytes = (0..(ARCHIVE_PAGE_BYTES + 73)).map(|i| ((i * 17) % 239) as u8).collect::<Vec<_>>();
+    let receipt_2 = library
+        .archive_life(LifeArchiveInput {
+            birth_manifest_digest: birth_2,
+            death_tick: Tick(140),
+            final_experience_sequence: Some(ExperienceSequenceId(99)),
+            statistics_bytes: &stats_2_bytes,
+            learned_checkpoint_bytes: Some(&cp_2_bytes),
+            checkpoint_retention: ArchiveCheckpointRetention::Pinned,
+        })
+        .unwrap();
+
+    // Organism 13: living composite creature (birth manifest only).
+    let composite_3 = generic_composite_fixture(1103, SensorProfile::GroundedObjectSlotsV1);
+    let birth_3 = library
+        .archive_composite_birth(CompositeGeneticArchiveInput {
+            source_run_id: "run-history",
+            organism_id: OrganismId(13),
+            birth_tick: Tick(20),
+            creature_genome: &composite_3.creature_genome,
+            phenotype: &composite_3.phenotype,
+            foundation_asset_bytes: &composite_3.foundation_asset_bytes,
+        })
+        .unwrap();
+
+    // Organism 14: dual history after rewind (two distinct deaths for the same birth).
+    let (genome_4, phenotype_4) = fixture(714, 14);
+    let birth_4 = library
+        .archive_birth(GeneticArchiveInput {
+            source_run_id: "run-rewind",
+            organism_id: OrganismId(14),
+            birth_tick: Tick(5),
+            genome: &genome_4,
+            phenotype: &phenotype_4,
+            foundation_asset_bytes: None,
+        })
+        .unwrap();
+    let mut stats_4_early = PassiveLifeStatistics::new(OrganismId(14), Tick(5)).unwrap();
+    stats_4_early.finalize(Tick(50), "first timeline").unwrap();
+    let receipt_4_early = library
+        .archive_life(LifeArchiveInput {
+            birth_manifest_digest: birth_4,
+            death_tick: Tick(50),
+            final_experience_sequence: None,
+            statistics_bytes: &serde_json::to_vec(&stats_4_early).unwrap(),
+            learned_checkpoint_bytes: None,
+            checkpoint_retention: ArchiveCheckpointRetention::TemporaryPeak,
+        })
+        .unwrap();
+    let mut stats_4_late = PassiveLifeStatistics::new(OrganismId(14), Tick(5)).unwrap();
+    stats_4_late.finalize(Tick(75), "rewound timeline").unwrap();
+    let receipt_4_late = library
+        .archive_life(LifeArchiveInput {
+            birth_manifest_digest: birth_4,
+            death_tick: Tick(75),
+            final_experience_sequence: None,
+            statistics_bytes: &serde_json::to_vec(&stats_4_late).unwrap(),
+            learned_checkpoint_bytes: None,
+            checkpoint_retention: ArchiveCheckpointRetention::TemporaryPeak,
+        })
+        .unwrap();
+    drop(library);
+
+    // Baseline healthy reopen captures canonical post-rebuild index order and authoritative files.
+    let healthy = LineageLibrary::open(config.clone()).unwrap();
+    let expected_snapshot = snapshot_archive_state(&healthy, &root);
+    let expected_latest = healthy.latest_manifest_digests().unwrap();
+    let expected_lives = healthy.life_manifest_digests().unwrap();
+    assert_eq!(healthy.manifest_count().unwrap(), 9);
+    assert_eq!(expected_lives.len(), 4);
+    assert_eq!(expected_latest.len(), 5);
+    drop(healthy);
+
+    let db = root.join("lineage.db");
+    let healthy_db_bytes = fs::read(&db).unwrap();
+    assert!(healthy_db_bytes.len() >= 8192, "expected multi-page SQLite index");
+    let (stale_wal, stale_shm) = capture_stale_wal_and_shm(&root);
+
+    let assert_full_history = |rebuilt: &LineageLibrary, label: &str| {
+        assert!(!root.join("lineage.db-journal").exists(), "{label}: stale rollback journal remained");
+        assert_eq!(
+            rebuilt.load_manifest_if_present(Blake3Digest::from_bytes([0xFF; 32])).unwrap(),
+            None,
+            "{label}: stale WAL phantom manifest leaked into rebuilt index"
+        );
+        assert_eq!(snapshot_archive_state(rebuilt, &root), expected_snapshot, "{label}: snapshot drifted");
+        assert_eq!(rebuilt.manifest_count().unwrap(), 9, "{label}: manifest_count mismatch");
+        assert_eq!(rebuilt.latest_manifest_digests().unwrap(), expected_latest, "{label}: latest digests mismatch");
+        assert_eq!(rebuilt.life_manifest_digests().unwrap(), expected_lives, "{label}: life digests mismatch");
+
+        assert_eq!(
+            rebuilt.latest_manifest_for("run-history", OrganismId(11)).unwrap(),
+            Some(receipt_1.committed_manifest_digest),
+            "{label}: organism 11 latest"
+        );
+        assert_eq!(
+            rebuilt.unique_life_for("run-history", OrganismId(11)).unwrap(),
+            Some(receipt_1.committed_manifest_digest),
+            "{label}: organism 11 unique life"
+        );
+        let life_1 = rebuilt.load_manifest(receipt_1.committed_manifest_digest).unwrap();
+        assert_eq!(life_1.previous_manifest_digest, Some(birth_1));
+        assert_eq!(life_1.life.as_ref().unwrap().final_experience_sequence, Some(ExperienceSequenceId(42)));
+        assert_eq!(rebuilt.load_life_statistics(&life_1).unwrap(), stats_1);
+        assert_eq!(rebuilt.load_brain_genome(&life_1).unwrap(), genome_1);
+        let cp_1 = match &life_1.life.as_ref().unwrap().checkpoint {
+            ArchiveCheckpointDisposition::Stored(r) => r,
+            other => panic!("{label}: expected stored checkpoint for organism 11, got {other:?}"),
+        };
+        assert_eq!(rebuilt.read_checkpoint(cp_1).unwrap(), cp_1_bytes);
+
+        assert_eq!(
+            rebuilt.latest_manifest_for("run-history", OrganismId(12)).unwrap(),
+            Some(receipt_2.committed_manifest_digest)
+        );
+        assert_eq!(
+            rebuilt.unique_life_for("run-history", OrganismId(12)).unwrap(),
+            Some(receipt_2.committed_manifest_digest)
+        );
+        let life_2 = rebuilt.load_manifest(receipt_2.committed_manifest_digest).unwrap();
+        assert_eq!(life_2.previous_manifest_digest, Some(birth_2));
+        assert_eq!(rebuilt.load_creature_genome(&life_2).unwrap(), composite_2.creature_genome);
+        assert_eq!(rebuilt.load_life_statistics(&life_2).unwrap(), stats_2);
+        let cp_2 = match &life_2.life.as_ref().unwrap().checkpoint {
+            ArchiveCheckpointDisposition::Stored(r) => r,
+            other => panic!("{label}: expected stored checkpoint for organism 12, got {other:?}"),
+        };
+        assert_eq!(rebuilt.read_checkpoint(cp_2).unwrap(), cp_2_bytes);
+
+        assert_eq!(rebuilt.latest_manifest_for("run-history", OrganismId(13)).unwrap(), Some(birth_3));
+        assert_eq!(rebuilt.unique_life_for("run-history", OrganismId(13)).unwrap(), None);
+        let living_3 = rebuilt.load_manifest(birth_3).unwrap();
+        assert_eq!(rebuilt.load_creature_genome(&living_3).unwrap(), composite_3.creature_genome);
+
+        assert_eq!(
+            rebuilt.latest_manifest_for("run-rewind", OrganismId(14)).unwrap(),
+            Some(receipt_4_late.committed_manifest_digest)
+        );
+        assert_eq!(rebuilt.unique_life_for("run-rewind", OrganismId(14)).unwrap(), None);
+        let life_4_early = rebuilt.load_manifest(receipt_4_early.committed_manifest_digest).unwrap();
+        let life_4_late = rebuilt.load_manifest(receipt_4_late.committed_manifest_digest).unwrap();
+        assert_eq!(life_4_early.previous_manifest_digest, Some(birth_4));
+        assert_eq!(life_4_late.previous_manifest_digest, Some(birth_4));
+        assert_eq!(rebuilt.load_life_statistics(&life_4_early).unwrap(), stats_4_early);
+        assert_eq!(rebuilt.load_life_statistics(&life_4_late).unwrap(), stats_4_late);
+
+        let legacy = rebuilt.load_manifest_if_present(legacy_digest).unwrap().unwrap();
+        assert_eq!(
+            rebuilt.lineage_genome_display_abi(&legacy).unwrap(),
+            LineageGenomeDisplayAbi::LegacyNano512FounderV1
+        );
+    };
+
+    for scenario in ["missing", "garbage", "truncated", "corrupt-page-2", "wrong-schema", "wrong-checkpoint-schema"] {
+        match scenario {
+            "missing" => {
+                fs::remove_file(&db).unwrap();
+                fs::write(root.join("lineage.db-wal"), &stale_wal).unwrap();
+                fs::write(root.join("lineage.db-shm"), &stale_shm).unwrap();
+                fs::write(root.join("lineage.db-journal"), b"stale rollback journal").unwrap();
+            }
+            "garbage" => {
+                fs::write(&db, b"bad derived index").unwrap();
+                fs::write(root.join("lineage.db-wal"), &stale_wal).unwrap();
+                fs::write(root.join("lineage.db-shm"), &stale_shm).unwrap();
+                fs::write(root.join("lineage.db-journal"), b"stale rollback journal").unwrap();
+            }
+            "truncated" => {
+                fs::write(&db, &healthy_db_bytes[..64]).unwrap();
+                fs::write(root.join("lineage.db-wal"), &stale_wal).unwrap();
+                fs::write(root.join("lineage.db-shm"), &stale_shm).unwrap();
+            }
+            "corrupt-page-2" => {
+                let mut damaged = healthy_db_bytes.clone();
+                damaged[4096..8192].fill(0xFF);
+                fs::write(&db, &damaged).unwrap();
+                fs::write(root.join("lineage.db-wal"), b"corrupt wal sidecar").unwrap();
+                fs::write(root.join("lineage.db-shm"), b"corrupt shm sidecar").unwrap();
+            }
+            "wrong-schema" => {
+                fs::remove_file(&db).unwrap();
+                let bad_schema = Connection::open(&db).unwrap();
+                bad_schema.execute_batch("CREATE TABLE manifests(broken INTEGER);").unwrap();
+                drop(bad_schema);
+                fs::write(root.join("lineage.db-wal"), b"corrupt wal sidecar").unwrap();
+                fs::write(root.join("lineage.db-shm"), b"corrupt shm sidecar").unwrap();
+            }
+            "wrong-checkpoint-schema" => {
+                fs::remove_file(&db).unwrap();
+                let bad_schema = Connection::open(&db).unwrap();
+                bad_schema.execute_batch("CREATE TABLE checkpoint_manifests(broken INTEGER);").unwrap();
+                drop(bad_schema);
+                fs::write(root.join("lineage.db-wal"), b"corrupt wal sidecar").unwrap();
+                fs::write(root.join("lineage.db-shm"), b"corrupt shm sidecar").unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let rebuilt = LineageLibrary::open(config.clone()).unwrap();
+        assert_full_history(&rebuilt, scenario);
+        drop(rebuilt);
+        assert_sqlite_integrity_ok(&root);
+    }
+
+    // Verify reconstructed checkpoint_manifests still enforces per-run temporary checkpoint limits on later deaths.
+    let mut after_recovery = LineageLibrary::open(config.clone()).unwrap();
+    let mut stats_3 = PassiveLifeStatistics::new(OrganismId(13), Tick(20)).unwrap();
+    stats_3.finalize(Tick(210), "post-recovery retirement").unwrap();
+    let stats_3_bytes = serde_json::to_vec(&stats_3).unwrap();
+    let receipt_3 = after_recovery
+        .archive_life(LifeArchiveInput {
+            birth_manifest_digest: birth_3,
+            death_tick: Tick(210),
+            final_experience_sequence: None,
+            statistics_bytes: &stats_3_bytes,
+            learned_checkpoint_bytes: Some(&[0x55; 1024]),
+            checkpoint_retention: ArchiveCheckpointRetention::TemporaryPeak,
+        })
+        .unwrap();
+    let life_3 = after_recovery.load_manifest(receipt_3.committed_manifest_digest).unwrap();
+    assert!(matches!(
+        life_3.life.as_ref().unwrap().checkpoint,
+        ArchiveCheckpointDisposition::DowngradedToGeneticOnly { .. }
+    ));
+    drop(after_recovery);
+
+    let final_open = LineageLibrary::open(config).unwrap();
+    assert_eq!(final_open.manifest_count().unwrap(), 10);
+    assert_eq!(final_open.life_manifest_digests().unwrap().len(), 5);
+    assert_eq!(
+        final_open
+            .load_life_statistics(&final_open.load_manifest(receipt_3.committed_manifest_digest).unwrap())
+            .unwrap(),
+        stats_3
+    );
+    drop(final_open);
+    assert_sqlite_integrity_ok(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn locked_index_is_not_treated_as_corruption_and_fails_boundedly() {
+    let root = temp_root("locked-index");
+    let config = LineageLibraryConfig::profile_default(&root);
+    let mut library = LineageLibrary::open(config.clone()).unwrap();
+    let (genome, phenotype) = fixture(601, 61);
+    let birth = library
+        .archive_birth(GeneticArchiveInput {
+            source_run_id: "run-locked",
+            organism_id: OrganismId(61),
+            birth_tick: Tick(3),
+            genome: &genome,
+            phenotype: &phenotype,
+            foundation_asset_bytes: None,
+        })
+        .unwrap();
+    let mut stats = PassiveLifeStatistics::new(OrganismId(61), Tick(3)).unwrap();
+    stats.finalize(Tick(33), "locked retirement").unwrap();
+    let stats_bytes = serde_json::to_vec(&stats).unwrap();
+    let checkpoint_bytes = vec![0xA5_u8; ARCHIVE_PAGE_BYTES + 19];
+    let receipt = library
+        .archive_life(LifeArchiveInput {
+            birth_manifest_digest: birth,
+            death_tick: Tick(33),
+            final_experience_sequence: Some(ExperienceSequenceId(9)),
+            statistics_bytes: &stats_bytes,
+            learned_checkpoint_bytes: Some(&checkpoint_bytes),
+            checkpoint_retention: ArchiveCheckpointRetention::Pinned,
+        })
+        .unwrap();
+    drop(library);
+
+    let db = root.join("lineage.db");
+    let staging_marker = root.join("staging").join("in-flight.tmp");
+    fs::write(&staging_marker, b"active-writer").unwrap();
+
+    // Case 1: EXCLUSIVE lock blocks open_index itself.
+    let exclusive_locker = Connection::open(&db).unwrap();
+    exclusive_locker
+        .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM manifests WHERE 0;")
+        .unwrap();
+    let started = Instant::now();
+    let err = LineageLibrary::open(config.clone()).err().expect("exclusive lock must fail open");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(&err, ArchiveError::Sqlite(sql) if sql.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)),
+        "expected SQLite busy error under exclusive lock, got {err:?}"
+    );
+    assert!(elapsed < Duration::from_secs(3), "busy open took too long: {elapsed:?}");
+    assert!(db.is_file(), "exclusive lock must not delete lineage.db");
+    assert!(staging_marker.is_file(), "failed locked open must not wipe active staging files");
+    exclusive_locker.execute_batch("ROLLBACK;").unwrap();
+    drop(exclusive_locker);
+
+    // Case 2: WAL write lock (BEGIN IMMEDIATE) blocks index rebuild without treating the DB as corrupt.
+    let mut wal_locker = Connection::open(&db).unwrap();
+    let tx = wal_locker.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+    tx.execute("DELETE FROM manifests WHERE 0", []).unwrap();
+    let started = Instant::now();
+    let err = LineageLibrary::open(config.clone()).err().expect("WAL write lock must fail open");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(&err, ArchiveError::Sqlite(sql) if sql.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)),
+        "expected SQLite busy error under WAL write lock, got {err:?}"
+    );
+    assert!(elapsed < Duration::from_secs(3), "busy WAL open took too long: {elapsed:?}");
+    assert!(db.is_file(), "WAL write lock must not delete lineage.db");
+    assert!(staging_marker.is_file(), "failed WAL-locked open must not wipe active staging files");
+    tx.commit().unwrap();
+    drop(wal_locker);
+
+    let reopened = LineageLibrary::open(config).unwrap();
+    assert!(!staging_marker.exists(), "successful reopen should clear stale staging files");
+    assert_eq!(reopened.manifest_count().unwrap(), 2);
+    assert_eq!(
+        reopened.latest_manifest_for("run-locked", OrganismId(61)).unwrap(),
+        Some(receipt.committed_manifest_digest)
+    );
+    let life = reopened.load_manifest(receipt.committed_manifest_digest).unwrap();
+    assert_eq!(reopened.load_life_statistics(&life).unwrap(), stats);
+    let checkpoint = match &life.life.as_ref().unwrap().checkpoint {
+        ArchiveCheckpointDisposition::Stored(r) => r,
+        other => panic!("expected stored checkpoint, got {other:?}"),
+    };
+    assert_eq!(reopened.read_checkpoint(checkpoint).unwrap(), checkpoint_bytes);
+    drop(reopened);
+    assert_sqlite_integrity_ok(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn permission_and_unopenable_index_failures_preserve_existing_index_and_archive() {
+    let root = temp_root("permission-index");
+    let config = LineageLibraryConfig::profile_default(&root);
+    let mut library = LineageLibrary::open(config.clone()).unwrap();
+    let (genome, phenotype) = fixture(602, 62);
+    let birth = library
+        .archive_birth(GeneticArchiveInput {
+            source_run_id: "run-perm",
+            organism_id: OrganismId(62),
+            birth_tick: Tick(1),
+            genome: &genome,
+            phenotype: &phenotype,
+            foundation_asset_bytes: None,
+        })
+        .unwrap();
+    let mut stats = PassiveLifeStatistics::new(OrganismId(62), Tick(1)).unwrap();
+    stats.finalize(Tick(21), "permission fixture").unwrap();
+    let stats_bytes = serde_json::to_vec(&stats).unwrap();
+    let receipt = library
+        .archive_life(LifeArchiveInput {
+            birth_manifest_digest: birth,
+            death_tick: Tick(21),
+            final_experience_sequence: None,
+            statistics_bytes: &stats_bytes,
+            learned_checkpoint_bytes: None,
+            checkpoint_retention: ArchiveCheckpointRetention::TemporaryPeak,
+        })
+        .unwrap();
+    drop(library);
+
+    let db = root.join("lineage.db");
+    let original_db_bytes = fs::read(&db).unwrap();
+    let original_perms = fs::metadata(&db).unwrap().permissions();
+    let staging_marker = root.join("staging").join("preserve.tmp");
+    fs::write(&staging_marker, b"keep-staging").unwrap();
+
+    // Case 1: Read-only lineage.db must fail cleanly without deleting or replacing the file.
+    // On Unix running as root (CAP_DAC_OVERRIDE), chmod 0444 does not block writes; probe enforcement first.
+    let mut readonly_perms = original_perms.clone();
+    readonly_perms.set_readonly(true);
+    fs::set_permissions(&db, readonly_perms).unwrap();
+    let readonly_enforced = fs::OpenOptions::new().write(true).open(&db).is_err();
+    #[cfg(windows)]
+    assert!(readonly_enforced, "Windows must enforce read-only attribute on lineage.db");
+    if readonly_enforced {
+        let readonly_err = LineageLibrary::open(config.clone()).err().expect("read-only index must fail open");
+        assert!(
+            matches!(
+                &readonly_err,
+                ArchiveError::Sqlite(sql)
+                    if matches!(
+                        sql.sqlite_error_code(),
+                        Some(ErrorCode::ReadOnly | ErrorCode::PermissionDenied | ErrorCode::CannotOpen)
+                    )
+            ),
+            "expected SQLite read-only/permission error, got {readonly_err:?}"
+        );
+        assert!(db.is_file(), "read-only lineage.db must not be deleted");
+        assert_eq!(fs::read(&db).unwrap(), original_db_bytes, "read-only lineage.db bytes must stay intact");
+        assert!(staging_marker.is_file(), "failed permission open must not wipe staging");
+    }
+
+    fs::set_permissions(&db, original_perms).unwrap();
+
+    // Case 2: Unopenable non-file path (directory at lineage.db) must fail without deleting it.
+    fs::remove_file(&db).unwrap();
+    fs::create_dir(&db).unwrap();
+    let dir_sentinel = db.join("keep.txt");
+    fs::write(&dir_sentinel, b"do-not-delete").unwrap();
+
+    let dir_err = LineageLibrary::open(config.clone()).err().expect("directory at lineage.db must fail open");
+    assert!(
+        matches!(&dir_err, ArchiveError::Sqlite(sql) if sql.sqlite_error_code() == Some(ErrorCode::CannotOpen)),
+        "expected SQLite CannotOpen when lineage.db is a directory, got {dir_err:?}"
+    );
+    assert!(dir_sentinel.is_file(), "directory at lineage.db must not be removed");
+    assert!(staging_marker.is_file(), "failed unopenable open must not wipe staging");
+
+    fs::remove_dir_all(db).unwrap();
+
+    let reopened = LineageLibrary::open(config).unwrap();
+    assert!(!staging_marker.exists());
+    assert_eq!(reopened.manifest_count().unwrap(), 2);
+    assert_eq!(
+        reopened.latest_manifest_for("run-perm", OrganismId(62)).unwrap(),
+        Some(receipt.committed_manifest_digest)
+    );
+    assert_eq!(reopened.unique_life_for("run-perm", OrganismId(62)).unwrap(), Some(receipt.committed_manifest_digest));
+    let life = reopened.load_manifest(receipt.committed_manifest_digest).unwrap();
+    assert_eq!(reopened.load_life_statistics(&life).unwrap(), stats);
+    drop(reopened);
+    assert_sqlite_integrity_ok(&root);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn healthy_archive_reopen_and_concurrent_reader_preserve_history() {
+    let root = temp_root("healthy-concurrent");
+    let config = LineageLibraryConfig::profile_default(&root);
+    let mut primary = LineageLibrary::open(config.clone()).unwrap();
+
+    let (genome_1, phenotype_1) = fixture(603, 71);
+    let birth_1 = primary
+        .archive_birth(GeneticArchiveInput {
+            source_run_id: "run-healthy",
+            organism_id: OrganismId(71),
+            birth_tick: Tick(2),
+            genome: &genome_1,
+            phenotype: &phenotype_1,
+            foundation_asset_bytes: None,
+        })
+        .unwrap();
+    let mut stats_1 = PassiveLifeStatistics::new(OrganismId(71), Tick(2)).unwrap();
+    stats_1.observe(PassiveLifeEvent::FoodOutcome { beneficial: true }).unwrap();
+    stats_1.finalize(Tick(40), "healthy retirement 1").unwrap();
+    let cp_1_bytes = vec![0x3C_u8; ARCHIVE_PAGE_BYTES + 11];
+    let receipt_1 = primary
+        .archive_life(LifeArchiveInput {
+            birth_manifest_digest: birth_1,
+            death_tick: Tick(40),
+            final_experience_sequence: Some(ExperienceSequenceId(15)),
+            statistics_bytes: &serde_json::to_vec(&stats_1).unwrap(),
+            learned_checkpoint_bytes: Some(&cp_1_bytes),
+            checkpoint_retention: ArchiveCheckpointRetention::AutomaticPermanent,
+        })
+        .unwrap();
+
+    // Opening a second handle while the primary handle stays open (as the lineage UI panel does) must succeed cleanly.
+    let secondary = LineageLibrary::open(config.clone()).unwrap();
+    assert_eq!(secondary.manifest_count().unwrap(), 2);
+    assert_eq!(
+        secondary.latest_manifest_for("run-healthy", OrganismId(71)).unwrap(),
+        Some(receipt_1.committed_manifest_digest)
+    );
+    let life_1_view = secondary.load_manifest(receipt_1.committed_manifest_digest).unwrap();
+    assert_eq!(secondary.load_life_statistics(&life_1_view).unwrap(), stats_1);
+    let cp_1_ref = match &life_1_view.life.as_ref().unwrap().checkpoint {
+        ArchiveCheckpointDisposition::Stored(r) => r,
+        other => panic!("expected stored checkpoint, got {other:?}"),
+    };
+    assert_eq!(secondary.read_checkpoint(cp_1_ref).unwrap(), cp_1_bytes);
+    drop(secondary);
+
+    // Primary handle remains fully usable for subsequent ageing and death archiving.
+    let (genome_2, phenotype_2) = fixture(604, 72);
+    let birth_2 = primary
+        .archive_birth(GeneticArchiveInput {
+            source_run_id: "run-healthy",
+            organism_id: OrganismId(72),
+            birth_tick: Tick(41),
+            genome: &genome_2,
+            phenotype: &phenotype_2,
+            foundation_asset_bytes: None,
+        })
+        .unwrap();
+    let mut stats_2 = PassiveLifeStatistics::new(OrganismId(72), Tick(41)).unwrap();
+    stats_2.finalize(Tick(95), "healthy retirement 2").unwrap();
+    let receipt_2 = primary
+        .archive_life(LifeArchiveInput {
+            birth_manifest_digest: birth_2,
+            death_tick: Tick(95),
+            final_experience_sequence: None,
+            statistics_bytes: &serde_json::to_vec(&stats_2).unwrap(),
+            learned_checkpoint_bytes: None,
+            checkpoint_retention: ArchiveCheckpointRetention::TemporaryPeak,
+        })
+        .unwrap();
+    drop(primary);
+
+    let reopened = LineageLibrary::open(config).unwrap();
+    assert_eq!(reopened.manifest_count().unwrap(), 4);
+    assert_eq!(reopened.life_manifest_digests().unwrap().len(), 2);
+    assert_eq!(
+        reopened.unique_life_for("run-healthy", OrganismId(71)).unwrap(),
+        Some(receipt_1.committed_manifest_digest)
+    );
+    assert_eq!(
+        reopened.unique_life_for("run-healthy", OrganismId(72)).unwrap(),
+        Some(receipt_2.committed_manifest_digest)
+    );
+    let life_1 = reopened.load_manifest(receipt_1.committed_manifest_digest).unwrap();
+    let life_2 = reopened.load_manifest(receipt_2.committed_manifest_digest).unwrap();
+    assert_eq!(reopened.load_life_statistics(&life_1).unwrap(), stats_1);
+    assert_eq!(reopened.load_life_statistics(&life_2).unwrap(), stats_2);
+    drop(reopened);
+    assert_sqlite_integrity_ok(&root);
+    fs::remove_dir_all(root).unwrap();
 }

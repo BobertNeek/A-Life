@@ -27,7 +27,7 @@ use alife_core::{
     PhenotypeCompiler, PhenotypeHash, ScaffoldContractError, SensorProfile, Tick, Validate,
     CREATURE_ARCHIVE_SCHEMA_VERSION,
 };
-use rusqlite::{params, Connection, DropBehavior, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, DropBehavior, ErrorCode, Transaction, TransactionBehavior};
 
 pub const ARCHIVE_PAGE_BYTES: usize = 65_536;
 pub const DEFAULT_FULL_STATE_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -42,6 +42,12 @@ pub const MAX_CHECKPOINT_PAGE_COMPRESSED_BYTES: u64 = 256 * 1024;
 const CHECKPOINT_ZSTD_WINDOW_LOG_MAX: u32 = 21;
 const COMPOSITE_BIRTH_STAGE_LEASE_FILE: &str = ".composite-birth-stage-lease";
 const COMPOSITE_BIRTH_PUBLICATION_LEASE_FILE: &str = ".composite-birth-publication-lease";
+const INDEX_FILE_NAME: &str = "lineage.db";
+const INDEX_SIDECAR_NAMES: [&str; 3] = ["lineage.db-wal", "lineage.db-shm", "lineage.db-journal"];
+const INDEX_ALL_FILE_NAMES: [&str; 4] = [INDEX_FILE_NAME, "lineage.db-wal", "lineage.db-shm", "lineage.db-journal"];
+const INDEX_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_REBUILD_MANIFEST_COUNT: usize = 262_144;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -451,24 +457,32 @@ impl LineageLibrary {
             fs::create_dir_all(config.root.join(dir))?;
         }
         let archive_root = canonical_archive_root(&config.root)?;
-        clear_archive_staging_for_open(&archive_root)?;
-        fs::create_dir_all(archive_root.join("staging"))?;
-
         let output_budget = alife_storage::budget_for(&config.root)?;
-        let db = config.root.join("lineage.db");
+        let db = config.root.join(INDEX_FILE_NAME);
         let connection = if output_budget.is_some() {
-            open_index(&db, true)?
+            let mut conn = open_index_connection(&db, true)?;
+            ensure_index_schema(&conn)?;
+            apply_index_rebuild(&mut conn, &archive_root, true)?;
+            conn
         } else {
-            open_index(&db, false).or_else(|_| {
-                if db.exists() {
-                    alife_storage::remove_file(&db)?;
+            let checked_db = checked_archive_path(&archive_root, &archive_root.join(INDEX_FILE_NAME))?;
+            for sidecar in INDEX_SIDECAR_NAMES {
+                let _ = checked_archive_path(&archive_root, &archive_root.join(sidecar))?;
+            }
+            let verify_existing =
+                if checked_db.existed { true } else { remove_index_sidecars_if_db_absent(&archive_root)? };
+            match try_open_and_populate_index(&db, &archive_root, verify_existing) {
+                Ok(conn) => conn,
+                Err(IndexOpenAttemptError::Fatal(err)) => return Err(err),
+                Err(IndexOpenAttemptError::Corrupt(_)) => {
+                    remove_corrupt_index_files(&archive_root)?;
+                    try_open_and_populate_index(&db, &archive_root, false).map_err(|err| match err {
+                        IndexOpenAttemptError::Corrupt(inner) | IndexOpenAttemptError::Fatal(inner) => inner,
+                    })?
                 }
-                open_index(&db, false)
-            })?
+            }
         };
-        let mut library = Self { config, connection, _output_budget: output_budget };
-        library.rebuild_index()?;
-        Ok(library)
+        Ok(Self { config, connection, _output_budget: output_budget })
     }
 
     pub fn root(&self) -> &Path {
@@ -924,7 +938,7 @@ impl LineageLibrary {
                 return Err(integrity("manifest path does not use canonical digest spelling"));
             }
             let checked = checked_archive_path(archive_root, &path)?;
-            let bytes = read_regular_archive_file(&checked.canonical_path)?;
+            let bytes = read_regular_archive_file_bounded(&checked.canonical_path, MAX_MANIFEST_BYTES)?;
             if digest_bytes(&bytes) != digest {
                 return Err(integrity(format!("manifest file digest mismatch at {}", path.display())));
             }
@@ -1090,7 +1104,8 @@ impl LineageLibrary {
         digest: Blake3Digest,
     ) -> Result<(Vec<u8>, CreatureArchiveManifest), ArchiveError> {
         let path = archive_root.join("manifests").join(format!("{digest}.json"));
-        let bytes = fs::read(&checked_archive_path(archive_root, &path)?.canonical_path)?;
+        let checked = checked_archive_path(archive_root, &path)?;
+        let bytes = read_regular_archive_file_bounded(&checked.canonical_path, MAX_MANIFEST_BYTES)?;
         if digest_bytes(&bytes) != digest {
             return Err(integrity("creature manifest digest mismatch"));
         }
@@ -1261,31 +1276,8 @@ impl LineageLibrary {
     }
 
     pub fn rebuild_index(&mut self) -> Result<(), ArchiveError> {
-        let mut manifests: Vec<_> = fs::read_dir(self.config.root.join("manifests"))?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
-            .collect();
-        manifests.sort_by_key(|e| e.file_name());
-        let tx = self.connection.transaction()?;
-        tx.execute("DELETE FROM checkpoint_manifests", [])?;
-        tx.execute("DELETE FROM manifests", [])?;
-        for entry in manifests {
-            let path = entry.path();
-            let bytes = fs::read(&path)?;
-            let digest = digest_bytes(&bytes);
-            let stem =
-                path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| integrity("invalid manifest file name"))?;
-            if stem != digest.to_string() {
-                return Err(integrity("manifest path does not match content digest"));
-            }
-            let manifest: CreatureArchiveManifest = serde_json::from_slice(&bytes)?;
-            manifest.validate_contract()?;
-            validate_run_id(&manifest.genetic.source_run_id)?;
-            index_manifest_transaction(&tx, digest, &manifest)?;
-        }
-        tx.commit()?;
-        Ok(())
+        let archive_root = canonical_archive_root(&self.config.root)?;
+        apply_index_rebuild(&mut self.connection, &archive_root, false)
     }
 
     pub fn manifest_count(&self) -> Result<u64, ArchiveError> {
@@ -1447,7 +1439,7 @@ impl LineageLibrary {
     }
 
     fn index_manifest(&mut self, digest: Blake3Digest, manifest: &CreatureArchiveManifest) -> Result<(), ArchiveError> {
-        let tx = self.connection.transaction()?;
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         index_manifest_transaction(&tx, digest, manifest)?;
         tx.commit()?;
         Ok(())
@@ -2402,19 +2394,324 @@ fn observe_prepared_final_file(
     })
 }
 
-fn open_index(path: &Path, memory_only: bool) -> Result<Connection, ArchiveError> {
+struct IndexedManifestEntry {
+    digest: Blake3Digest,
+    source_run_id: String,
+    organism_id: OrganismId,
+    genome_id: GenomeId,
+    is_life: bool,
+    death_tick: Option<Tick>,
+    checkpoint: Option<(Blake3Digest, ArchiveCheckpointRetention, u64)>,
+}
+
+enum IndexOpenAttemptError {
+    Corrupt(ArchiveError),
+    Fatal(ArchiveError),
+}
+
+fn is_sqlite_index_corruption(error: &ArchiveError) -> bool {
+    matches!(
+        error,
+        ArchiveError::Sqlite(sql_err)
+            if matches!(
+                sql_err.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            )
+    )
+}
+
+fn classify_index_error(error: ArchiveError) -> IndexOpenAttemptError {
+    if is_sqlite_index_corruption(&error) {
+        IndexOpenAttemptError::Corrupt(error)
+    } else {
+        IndexOpenAttemptError::Fatal(error)
+    }
+}
+
+fn read_regular_archive_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ArchiveError> {
+    let meta = fs::symlink_metadata(path)?;
+    if archive_metadata_is_reparse_point(&meta) || !meta.is_file() {
+        return Err(integrity(format!("archive final destination is not a regular file at {}", path.display())));
+    }
+    if meta.len() > max_bytes {
+        return Err(integrity(format!("archive file exceeds {max_bytes} byte limit at {}", path.display())));
+    }
+    let read_limit = max_bytes.checked_add(1).ok_or_else(|| integrity("archive byte limit overflow"))?;
+    let file = OpenOptions::new().read(true).open(path)?;
+    let mut bytes = Vec::new();
+    file.take(read_limit).read_to_end(&mut bytes)?;
+    if checked_byte_len(bytes.len())? > max_bytes {
+        return Err(integrity(format!("archive file exceeds {max_bytes} byte limit at {}", path.display())));
+    }
+    Ok(bytes)
+}
+
+fn scan_manifests_for_index(archive_root: &Path) -> Result<Vec<IndexedManifestEntry>, ArchiveError> {
+    let manifests_dir = checked_archive_path(archive_root, &archive_root.join("manifests"))?;
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(manifests_dir.canonical_path)? {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("json") {
+            if paths.len() >= MAX_REBUILD_MANIFEST_COUNT {
+                return Err(integrity(format!(
+                    "archive manifest count exceeds rebuild limit of {MAX_REBUILD_MANIFEST_COUNT}"
+                )));
+            }
+            paths.push(path);
+        }
+    }
+    paths.sort_by_key(|p| p.file_name().map(ToOwned::to_owned));
+
+    let mut rows = Vec::with_capacity(paths.len());
+    for path in paths {
+        let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| integrity("invalid manifest file name"))?;
+        let checked = checked_archive_path(archive_root, &path)?;
+        let bytes = read_regular_archive_file_bounded(&checked.canonical_path, MAX_MANIFEST_BYTES)?;
+        let digest = digest_bytes(&bytes);
+        if stem != digest.to_string() {
+            return Err(integrity("manifest path does not match content digest"));
+        }
+        let manifest: CreatureArchiveManifest = serde_json::from_slice(&bytes)?;
+        manifest.validate_contract()?;
+        validate_run_id(&manifest.genetic.source_run_id)?;
+        let checkpoint = match &manifest.life {
+            Some(CreatureLifeArchiveRecord { checkpoint: ArchiveCheckpointDisposition::Stored(r), .. }) => {
+                Some((r.digest, r.retention, r.total_compressed_bytes))
+            }
+            _ => None,
+        };
+        rows.push(IndexedManifestEntry {
+            digest,
+            source_run_id: manifest.genetic.source_run_id,
+            organism_id: manifest.genetic.organism_id,
+            genome_id: manifest.genetic.genome_id,
+            is_life: manifest.life.is_some(),
+            death_tick: manifest.life.as_ref().map(|l| l.death_tick),
+            checkpoint,
+        });
+    }
+    Ok(rows)
+}
+
+fn collect_removable_index_files(archive_root: &Path, file_names: &[&str]) -> Result<Vec<PathBuf>, ArchiveError> {
+    let mut removable = Vec::with_capacity(file_names.len());
+    for &file_name in file_names {
+        let candidate = archive_root.join(file_name);
+        let Some(path) = revalidate_archive_deletion_target(archive_root, &candidate)? else {
+            continue;
+        };
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if archive_metadata_is_reparse_point(&meta) || !meta.is_file() {
+            return Err(integrity(format!("archive index path is not a regular file at {}", path.display())));
+        }
+        if meta.permissions().readonly() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to remove read-only archive index file {}", path.display()),
+            )
+            .into());
+        }
+        removable.push(path);
+    }
+    Ok(removable)
+}
+
+fn remove_index_sidecars_if_db_absent(archive_root: &Path) -> Result<bool, ArchiveError> {
+    let removable = collect_removable_index_files(archive_root, &INDEX_SIDECAR_NAMES)?;
+    if checked_archive_path(archive_root, &archive_root.join(INDEX_FILE_NAME))?.existed {
+        return Ok(true);
+    }
+    for path in removable {
+        if checked_archive_path(archive_root, &archive_root.join(INDEX_FILE_NAME))?.existed {
+            return Ok(true);
+        }
+        let Some(del) = revalidate_archive_deletion_target(archive_root, &path)? else {
+            continue;
+        };
+        match alife_storage::remove_file(del) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(false)
+}
+
+fn remove_corrupt_index_files(archive_root: &Path) -> Result<(), ArchiveError> {
+    let removable = collect_removable_index_files(archive_root, &INDEX_ALL_FILE_NAMES)?;
+    for path in removable {
+        let Some(del) = revalidate_archive_deletion_target(archive_root, &path)? else {
+            continue;
+        };
+        match alife_storage::remove_file(del) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn index_quick_check_ok(conn: &Connection) -> Result<bool, ArchiveError> {
+    let mut stmt = conn.prepare("PRAGMA quick_check(1)")?;
+    let mut rows = stmt.query([])?;
+    let status = rows.next()?.map(|row| row.get::<_, String>(0)).transpose()?;
+    let Some(status) = status else {
+        return Ok(false);
+    };
+    Ok(status.eq_ignore_ascii_case("ok") && rows.next()?.is_none())
+}
+
+fn index_table_schema_matches(
+    conn: &Connection,
+    table_name: &str,
+    pragma_sql: &str,
+    expected_columns: &[(&str, i64)],
+) -> Result<bool, ArchiveError> {
+    let mut type_stmt = conn.prepare("SELECT type FROM sqlite_master WHERE lower(name)=?1")?;
+    let mut type_rows = type_stmt.query([table_name])?;
+    let object_type = type_rows.next()?.map(|row| row.get::<_, String>(0)).transpose()?;
+    if object_type.as_deref() != Some("table") || type_rows.next()?.is_some() {
+        return Ok(false);
+    }
+    let mut info_stmt = conn.prepare(pragma_sql)?;
+    let cols = info_stmt
+        .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cols.len() == expected_columns.len()
+        && cols.iter().zip(expected_columns).all(|((col, pk), &(exp_col, exp_pk))| col == exp_col && *pk == exp_pk))
+}
+
+fn verify_index_integrity_and_schema(conn: &Connection) -> Result<bool, ArchiveError> {
+    if !index_quick_check_ok(conn)? {
+        return Ok(false);
+    }
+    if !index_table_schema_matches(
+        conn,
+        "manifests",
+        "PRAGMA table_info(manifests)",
+        &[("digest", 1), ("source_run_id", 0), ("organism_id", 0), ("genome_id", 0), ("is_life", 0), ("death_tick", 0)],
+    )? {
+        return Ok(false);
+    }
+    if !index_table_schema_matches(
+        conn,
+        "checkpoint_manifests",
+        "PRAGMA table_info(checkpoint_manifests)",
+        &[("digest", 1), ("source_run_id", 0), ("retention", 0), ("compressed_bytes", 0), ("manifest_digest", 2)],
+    )? {
+        return Ok(false);
+    }
+    let mut idx_stmt = conn.prepare("SELECT type, tbl_name FROM sqlite_master WHERE lower(name)=?1")?;
+    let mut idx_rows = idx_stmt.query(["checkpoint_manifests_by_run_retention"])?;
+    if let Some(row) = idx_rows.next()? {
+        let object_type: String = row.get(0)?;
+        let tbl_name: String = row.get(1)?;
+        if object_type != "index"
+            || !tbl_name.eq_ignore_ascii_case("checkpoint_manifests")
+            || idx_rows.next()?.is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn populate_index_transaction(tx: &Transaction<'_>, entries: &[IndexedManifestEntry]) -> Result<(), ArchiveError> {
+    tx.execute("DELETE FROM checkpoint_manifests", [])?;
+    tx.execute("DELETE FROM manifests", [])?;
+    let mut insert_manifest = tx.prepare(
+        "INSERT OR REPLACE INTO manifests(digest,source_run_id,organism_id,genome_id,is_life,death_tick) VALUES(?1,?2,?3,?4,?5,?6)",
+    )?;
+    let mut insert_checkpoint = tx.prepare(
+        "INSERT OR REPLACE INTO checkpoint_manifests(digest,source_run_id,retention,compressed_bytes,manifest_digest) VALUES(?1,?2,?3,?4,?5)",
+    )?;
+    for entry in entries {
+        let hex = entry.digest.to_string();
+        insert_manifest.execute(params![
+            hex,
+            entry.source_run_id,
+            entry.organism_id.raw().to_string(),
+            entry.genome_id.raw().to_string(),
+            i64::from(entry.is_life),
+            entry.death_tick.map(|t| t.raw().to_string()),
+        ])?;
+        if let Some((cp_digest, retention, compressed_bytes)) = entry.checkpoint {
+            insert_checkpoint.execute(params![
+                cp_digest.to_string(),
+                entry.source_run_id,
+                retention_slug(retention),
+                compressed_bytes,
+                hex,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_index_rebuild(conn: &mut Connection, archive_root: &Path, clear_staging: bool) -> Result<(), ArchiveError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let entries = scan_manifests_for_index(archive_root)?;
+    populate_index_transaction(&tx, &entries)?;
+    if clear_staging {
+        clear_archive_staging_for_open(archive_root)?;
+        fs::create_dir_all(archive_root.join("staging"))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn try_open_and_populate_index(
+    db_path: &Path,
+    archive_root: &Path,
+    verify_existing: bool,
+) -> Result<Connection, IndexOpenAttemptError> {
+    let mut conn = open_index_connection(db_path, false).map_err(classify_index_error)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| classify_index_error(ArchiveError::from(e)))?;
+    if verify_existing {
+        match verify_index_integrity_and_schema(&tx) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(IndexOpenAttemptError::Corrupt(integrity(
+                    "archive SQLite index failed integrity or schema check",
+                )));
+            }
+            Err(err) => return Err(classify_index_error(err)),
+        }
+    }
+    ensure_index_schema(&tx).map_err(classify_index_error)?;
+    let entries = scan_manifests_for_index(archive_root).map_err(IndexOpenAttemptError::Fatal)?;
+    populate_index_transaction(&tx, &entries).map_err(classify_index_error)?;
+    clear_archive_staging_for_open(archive_root).map_err(IndexOpenAttemptError::Fatal)?;
+    fs::create_dir_all(archive_root.join("staging")).map_err(|e| IndexOpenAttemptError::Fatal(e.into()))?;
+    tx.commit().map_err(|e| classify_index_error(ArchiveError::from(e)))?;
+    Ok(conn)
+}
+
+fn open_index_connection(path: &Path, memory_only: bool) -> Result<Connection, ArchiveError> {
     let conn = if memory_only { Connection::open_in_memory()? } else { Connection::open(path)? };
+    conn.busy_timeout(INDEX_BUSY_TIMEOUT)?;
     conn.execute_batch(if memory_only {
         "PRAGMA temp_store=MEMORY; PRAGMA journal_mode=MEMORY;"
     } else {
         "PRAGMA journal_mode=WAL;"
     })?;
+    Ok(conn)
+}
+
+fn ensure_index_schema(conn: &Connection) -> Result<(), ArchiveError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS manifests(digest TEXT PRIMARY KEY,source_run_id TEXT NOT NULL,organism_id TEXT NOT NULL,genome_id TEXT NOT NULL,is_life INTEGER NOT NULL,death_tick TEXT);\
          CREATE TABLE IF NOT EXISTS checkpoint_manifests(digest TEXT NOT NULL,source_run_id TEXT NOT NULL,retention TEXT NOT NULL,compressed_bytes INTEGER NOT NULL,manifest_digest TEXT NOT NULL,PRIMARY KEY(digest,manifest_digest));\
          CREATE INDEX IF NOT EXISTS checkpoint_manifests_by_run_retention ON checkpoint_manifests(source_run_id,retention);",
     )?;
-    Ok(conn)
+    Ok(())
 }
 
 fn index_manifest_transaction(
