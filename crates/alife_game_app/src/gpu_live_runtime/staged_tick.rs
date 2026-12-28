@@ -801,6 +801,7 @@ impl GpuLiveBrainRuntime {
                 (Vec::new(), Vec::new())
             };
             let inf_t0 = measure.then(Instant::now);
+            let submit_before = measure.then(|| self.backend.inference_submit_wall_ns());
             #[cfg(all(test, not(feature = "foundation-training")))]
             let gpu_ticks = locomotion_trace::infer(self, &batch, &memory_batch, trace_inputs)?;
             #[cfg(not(any(test, feature = "foundation-training")))]
@@ -849,6 +850,10 @@ impl GpuLiveBrainRuntime {
             self.performance_metrics.inference_rows =
                 self.performance_metrics.inference_rows.saturating_add(inference_rows);
             add_ns(&mut self.performance_metrics.inference_transaction_wall_ns, inf_t0.map_or(0, elapsed_ns));
+            if let Some(before) = submit_before {
+                let elapsed = self.backend.inference_submit_wall_ns().saturating_sub(before);
+                add_ns(&mut self.performance_metrics.inference_submit_wall_ns, elapsed);
+            }
             if gpu_ticks.len() != batch.len() {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
             }

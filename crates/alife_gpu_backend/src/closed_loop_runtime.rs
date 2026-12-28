@@ -2751,6 +2751,8 @@ pub struct GpuClosedLoopBackend {
     perception_upload_count: u64,
     completed_selection_count: u64,
     last_compact_readback_bytes: usize,
+    inference_submit_wall_ns: u64,
+    learning_submit_wall_ns: u64,
     pending_inference_timing: Option<PendingInferenceTiming>,
     completed_neural_timing: Option<GpuNeuralTimingSample>,
     pub(crate) mutable_slot_readback_counters: GpuMutableSlotReadbackCounters,
@@ -2947,6 +2949,8 @@ impl GpuClosedLoopBackend {
             perception_upload_count: 0,
             completed_selection_count: 0,
             last_compact_readback_bytes: 0,
+            inference_submit_wall_ns: 0,
+            learning_submit_wall_ns: 0,
             pending_inference_timing: None,
             completed_neural_timing: None,
             mutable_slot_readback_counters: GpuMutableSlotReadbackCounters::default(),
@@ -3101,6 +3105,17 @@ impl GpuClosedLoopBackend {
 
     pub fn take_completed_neural_timing_sample(&mut self) -> Option<GpuNeuralTimingSample> {
         self.completed_neural_timing.take()
+    }
+
+    /// Cumulative host time from priority admission through queue submission and
+    /// device polling. This is inside the inference transaction, not GPU timestamps.
+    pub const fn inference_submit_wall_ns(&self) -> u64 {
+        self.inference_submit_wall_ns
+    }
+
+    /// As above for learning, including work overlapped between submit and poll.
+    pub const fn learning_submit_wall_ns(&self) -> u64 {
+        self.learning_submit_wall_ns
     }
 
     pub fn mutable_slot_readback_metrics(&self) -> GpuMutableSlotReadbackMetrics {
@@ -4260,7 +4275,10 @@ impl GpuClosedLoopBackend {
         let poll_err =
             self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err();
         drop(_compute_gate);
-        self.priority_gate.observe_submit_elapsed(submit_started.elapsed());
+        let submit_elapsed = submit_started.elapsed();
+        self.priority_gate.observe_submit_elapsed(submit_elapsed);
+        self.learning_submit_wall_ns =
+            self.learning_submit_wall_ns.saturating_add(u64::try_from(submit_elapsed.as_nanos()).unwrap_or(u64::MAX));
         if poll_err
             || !mappings.into_iter().all(GpuCompactMapTicket::wait_for_mapping)
             || !timestamp_map.wait_for_mapping()

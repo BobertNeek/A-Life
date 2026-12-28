@@ -3319,10 +3319,10 @@ define_perf_metrics! {
         preparation_routed_validate_task_ns, preparation_attention_context_task_ns,
         preparation_topology_concept_task_ns, preparation_gpu_upload_task_ns,
         preparation_checkpoint_publication_wall_ns, sleep_promotion_wall_ns,
-        inference_batches, inference_rows, inference_transaction_wall_ns,
+        inference_batches, inference_rows, inference_transaction_wall_ns, inference_submit_wall_ns,
         neural_input_rows_wall_ns, neural_input_batch_validation_wall_ns,
         selection_readback_calls, selection_readback_bytes,
-        learning_batches, learning_rows, learning_transaction_wall_ns,
+        learning_batches, learning_rows, learning_transaction_wall_ns, learning_submit_wall_ns,
         learning_readback_calls, learning_readback_bytes,
         selection_prepare_wall_ns, seal_world_body_biochemistry_wall_ns,
         sealed_commit_total_wall_ns, sidecar_memory_wall_ns, sidecar_topology_wall_ns,
@@ -9615,6 +9615,7 @@ impl GpuLiveBrainRuntime {
             1
         };
         let learning_started = measure.then(Instant::now);
+        let submit_before = measure.then(|| self.backend.learning_submit_wall_ns());
         // Developmental binding is part of the fallible learning attempt:
         // failures must retain eligibility and still reach both post-seal
         // sidecars, just like a rejected GPU learning dispatch.
@@ -9680,6 +9681,11 @@ impl GpuLiveBrainRuntime {
             .learning_rows
             .saturating_add(u64::try_from(learning_batch.len()).unwrap_or(u64::MAX));
         record_optional_elapsed_ns(&mut self.performance_metrics.learning_transaction_wall_ns, learning_started);
+        if let Some(before) = submit_before {
+            let elapsed = self.backend.learning_submit_wall_ns().saturating_sub(before);
+            let total = &mut self.performance_metrics.learning_submit_wall_ns;
+            *total = total.saturating_add(elapsed);
+        }
         let learning = match learning_result {
             Ok(receipts) if receipts.len() == sealed.len() => {
                 self.post_irreversible_gpu_commit_fail_stop_armed = true;

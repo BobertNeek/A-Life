@@ -119,6 +119,8 @@ impl GpuLivePerformanceMetrics {
             "nested_stages": {
                 "accounting": "Each interval is already included in a top-level stage.",
                 "perception_index_in_tick_preamble_ns": self.perception_index_wall_ns,
+                "inference_submit_through_poll_in_transaction_ns": self.inference_submit_wall_ns,
+                "learning_submit_through_poll_including_overlap_ns": self.learning_submit_wall_ns,
                 "learning_transaction_in_sealed_commit_ns": self.learning_transaction_wall_ns,
                 "sidecar_memory_in_sealed_commit_ns": self.sidecar_memory_wall_ns,
                 "sidecar_topology_in_sealed_commit_ns": self.sidecar_topology_wall_ns,
@@ -276,6 +278,8 @@ mod tests {
             neural_input_rows_wall_ns: 400_000,
             neural_input_batch_validation_wall_ns: 100_000,
             inference_transaction_wall_ns: 25_000_000,
+            inference_submit_wall_ns: 16_000_000,
+            learning_submit_wall_ns: 12_000_000,
             selection_prepare_wall_ns: 2_000_000,
             seal_world_body_biochemistry_wall_ns: 12_000_000,
             sealed_commit_total_wall_ns: 25_000_000,
@@ -311,6 +315,11 @@ mod tests {
         assert_eq!(metrics.measured_top_level_tick_wall_ns(), 98_500_000);
         assert_eq!(metrics.tick_residual_wall_ns(), 1_500_000);
 
+        let stages = metrics.internal_tick_stages_json();
+        assert_eq!(stages["nested_stages"]["inference_submit_through_poll_in_transaction_ns"], 16_000_000);
+        assert_eq!(stages["nested_stages"]["learning_submit_through_poll_including_overlap_ns"], 12_000_000);
+        assert_eq!(metrics.delta_from(metrics).inference_submit_wall_ns, 0);
+        assert_eq!(metrics.delta_from(metrics).learning_submit_wall_ns, 0);
         let summary = metrics.timing_summary_json();
         assert_eq!(summary["preparation_substages"]["cpu_preparation_wall_ns"], 7_500_000);
         assert_eq!(summary["preparation_substages"]["other_and_instrumentation_residual_wall_ns"], 2_000_000);
