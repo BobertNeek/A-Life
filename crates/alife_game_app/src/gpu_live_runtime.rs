@@ -5006,8 +5006,9 @@ impl GpuLiveBrainRuntime {
         let (durable_manifest, loaded_save) =
             GpuDurableSaveManifest::open_loaded(&launch.save_path, &launch.asset_root)?;
         Self::verify_load_generation(&loaded_save, expected)?;
-        let save = loaded_save.save.clone();
-        save.validate_with_asset_root(&launch.asset_root)?;
+        // open_loaded has already validated this exact generation under the
+        // canonical asset root, including the direct-save compatibility path.
+        let save = &loaded_save.save;
         if launch.brain_policy != alife_core::PolicyBackend::NeuralClosedLoopGpu
             || config.brain_policy.policy != alife_core::PolicyBackend::NeuralClosedLoopGpu
             || save.config.brain_policy.policy != alife_core::PolicyBackend::NeuralClosedLoopGpu
@@ -5017,13 +5018,8 @@ impl GpuLiveBrainRuntime {
                 message: "GPU neural runtime requires matching persisted neural policy and seed",
             });
         }
-        Self::restore_loaded_save(
-            backend,
-            durable_manifest,
-            loaded_save,
-            save.deterministic_seed,
-            save.config.brain_class,
-        )
+        let (seed, class) = (save.deterministic_seed, save.config.brain_class);
+        Self::restore_loaded_save(backend, durable_manifest, loaded_save, seed, class)
     }
 
     fn restore_loaded_save(

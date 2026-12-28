@@ -556,17 +556,15 @@ pub(crate) fn admit_staged_new_game(
         }
         fs::rename(&staging_path, &final_save_path)?;
         final_created = true;
+        // Rebinding reopens the final path, validates the assets and journal,
+        // and requires equality with this exact save before attaching it.
         runtime.rebind_durable_checkpoint_boundary(&final_save_path, &asset_root, &exact_save)?;
-        let (_, final_loaded) = GpuDurableSaveManifest::open_loaded(&final_save_path, &asset_root)?;
-        if final_loaded.save != exact_save {
-            return Err(invalid_launch("canonical New Game final reload differs from the exact checkpoint"));
-        }
         if force_late_failure_for_test {
             return Err(invalid_launch("test-forced late canonical New Game failure"));
         }
         Ok(CanonicalNewGameLaunchResult {
             runtime,
-            exact_save: final_loaded.into_save(),
+            exact_save,
             save_path: final_save_path.clone(),
             asset_root: asset_root.clone(),
             receipt: staged.receipt,
