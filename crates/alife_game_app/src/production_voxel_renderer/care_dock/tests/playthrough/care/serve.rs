@@ -101,6 +101,14 @@ impl Walk {
                 if self.frames < 6 {
                     return wait;
                 }
+                if !w
+                    .query::<(&Text, &InheritedVisibility)>()
+                    .iter(w)
+                    .any(|(text, visible)| visible.get() && text.0.contains("garden tool"))
+                {
+                    self.missed_cues.push("no serving hint for a retrieved pear");
+                }
+                shot(w, "23b-pear");
                 c.click(c.at);
                 Offer
             }

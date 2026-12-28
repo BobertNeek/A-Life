@@ -191,6 +191,7 @@ struct Walk {
     who: Option<(OrganismId, WorldEntityId)>,
     utterance: Option<alife_world::AudibleUtterance>,
     food_spawn: u64,
+    food_preview: Option<Vec2>,
     route: player::Route,
     corner: usize,
     bed: Option<VoxelTileCoord>,
@@ -204,6 +205,9 @@ struct Walk {
     design: Option<Arc<bevy_ferracotta::ferracotta_core::CreatureBlueprint>>,
     remaining: u64,
     shots: usize,
+    // Collect independent visual failures through the last capture. Actions,
+    // authority and save checks still fail immediately on an invalid state.
+    missed_cues: Vec<&'static str>,
 }
 
 fn walk(w: &mut World, mut s: Local<Walk>) {
@@ -288,8 +292,13 @@ impl Walk {
                 let window = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
                 let center = position(w, at + Vec3::Y * 0.7);
                 let height = position(w, at).distance(position(w, at + Vec3::Y));
-                assert!(center.distance(window * 0.5) < window.y * 0.2, "first founder out of sight {center:?}");
-                assert!(height > window.y * 0.05, "Play left the nursery in overview at {height} px per metre");
+                eprintln!("first Play at {center:?} in {window:?}: {height:.2} px per metre");
+                if !center.is_finite() || center.distance(window * 0.5) >= window.y * 0.2 {
+                    self.missed_cues.push("first founder out of sight");
+                }
+                if !height.is_finite() || height <= window.y * 0.05 {
+                    self.missed_cues.push("Play left the nursery in overview");
+                }
                 shot(w, "01-island");
                 Player(player::Step::Guide)
             }
@@ -392,6 +401,7 @@ impl Walk {
                     return wait;
                 }
                 eprintln!("verified {} capture files", captures.len());
+                assert!(self.missed_cues.is_empty(), "missing player feedback: {:?}", self.missed_cues);
                 w.resource::<Finished>().0.store(true, Ordering::Relaxed);
                 w.write_message(AppExit::Success);
                 Done

@@ -16,11 +16,15 @@ pub(super) enum Step {
     WakeForPet,
     WakeForPraise,
     Offer,
+    KeyBasket,
+    OpenByMouse,
     Basket,
     Composer,
     Type,
     Send,
     Listen,
+    Spoken,
+    CheckHearing,
     Lift,
     Grab,
     Carry,
@@ -131,6 +135,15 @@ fn route(w: &World, origin: Vec3) -> Route {
         }
     }
     panic!("no clear route around an island obstacle");
+}
+
+fn basket_marker(w: &mut World) -> Option<Vec2> {
+    use bevy::mesh::VertexAttributeValues;
+    let (_, mesh) = w.query::<(&Name, &Mesh3d)>().iter(w).find(|(name, _)| name.as_str() == "Basket destination")?;
+    let mesh = w.resource::<Assets<Mesh>>().get(&mesh.0)?;
+    let VertexAttributeValues::Float32x3(points) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else { return None };
+    let pair = Vec3::from_array(points[0]) + Vec3::from_array(points[points.len() / 2 - 1]);
+    Some(pair.xz() * 0.5)
 }
 
 impl Walk {
@@ -282,13 +295,47 @@ impl Walk {
             Offer => {
                 assert!(paused(w));
                 c.tap(KeyCode::KeyE);
+                KeyBasket
+            }
+            KeyBasket => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(w.resource::<State>().feed_open);
+                if basket_marker(w).is_none() {
+                    self.missed_cues.push("no marker on keyboard basket");
+                }
+                c.tap(KeyCode::Escape);
+                OpenByMouse
+            }
+            OpenByMouse => {
+                if self.frames < 2 {
+                    return wait;
+                }
+                assert!(paused(w) && !menu::is_open(w.resource::<menu::MenuState>()));
+                assert!(!w.resource::<State>().feed_open && w.resource::<State>().last_gift.is_none());
+                assert!(basket_marker(w).is_none());
+                let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+                let (_, pose, _) = w
+                    .query::<(&care_dock::Action, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
+                    .iter(w)
+                    .find(|(a, _, v)| **a == care_dock::Action::Food && v.get())
+                    .expect("apple button");
+                c.at = pose.affine().transform_point2(Vec2::ZERO) / scale;
+                if self.frames < 4 {
+                    return wait;
+                }
+                c.click(c.at);
                 Basket
             }
             Basket => {
+                c.button = None;
                 assert!(w.resource::<State>().feed_open);
                 if self.frames < 2 {
                     return wait;
                 }
+                self.food_preview = basket_marker(w);
+                eprintln!("basket destination {:?}", self.food_preview);
                 shot(w, "03-food");
                 c.tap(KeyCode::Enter);
                 Composer
@@ -302,6 +349,10 @@ impl Walk {
                 if self.frames < 3 {
                     return wait;
                 }
+                if !self.food_preview.is_some_and(|p| p.distance(Vec2::new(food.position.x, food.position.z)) < 0.02) {
+                    self.missed_cues.push("mouse basket marker and actual food landing disagree");
+                }
+                assert!(basket_marker(w).is_none());
                 assert!(button(w, "Find food").is_finite());
                 shot(w, "03b-placed");
                 c.tap(KeyCode::Enter);
@@ -362,8 +413,7 @@ impl Walk {
                     assert!(event.teacher_channel.is_none() && !event.tokens.is_empty());
                     eprintln!("emitted {event:?}");
                     self.utterance = Some(event);
-                    c.tap(KeyCode::Space);
-                    return wait;
+                    return Stage::Player(Spoken);
                 };
                 if tick == self.entered {
                     return wait;
@@ -425,6 +475,59 @@ impl Walk {
                 );
                 authority(w);
                 c.tap(KeyCode::Space);
+                CheckHearing
+            }
+            Spoken => {
+                assert!(paused(w));
+                if self.frames < 3 {
+                    return wait;
+                }
+                if !w
+                    .query::<(&Text, &InheritedVisibility)>()
+                    .iter(w)
+                    .any(|(t, v)| v.get() && t.0.starts_with("Words spoken. Resume"))
+                {
+                    self.missed_cues.push("no pause prompt after speech");
+                }
+                shot(w, "04b-spoken");
+                c.tap(KeyCode::Space);
+                Listen
+            }
+            CheckHearing => {
+                assert!(paused(w));
+                if self.frames < 3 {
+                    return wait;
+                }
+                let named = w
+                    .query::<(&Text, &InheritedVisibility)>()
+                    .iter(w)
+                    .filter(|(_, v)| v.get())
+                    .find_map(|(t, _)| t.0.strip_suffix(" heard you."));
+                if let Some(name) = named {
+                    let emission = self.utterance.as_ref().unwrap();
+                    let rt = runtime(w);
+                    assert!(
+                        rt.last_sealed_patches().iter().chain(rt.sealed_patches()).any(|patch| {
+                            let Some(body) = scene(w).organism_registry().get(patch.header().organism_id) else {
+                                return false;
+                            };
+                            scene(w).entity(body.world_entity_id()).is_some_and(|o| o.label == name)
+                                && patch.pre_action().sensory().language_context.heard_tokens.iter().flatten().any(
+                                    |token| {
+                                        token.utterance_id == emission.utterance_id
+                                            && token.source_position == emission.source_position
+                                            && token.source_kind == alife_core::UtteranceSourceKind::Player
+                                            && token.confidence.raw() > 0.
+                                    },
+                                )
+                        }),
+                        "caption named an unverified listener"
+                    );
+                    eprintln!("listener {name} matched the recorded utterance");
+                } else {
+                    self.missed_cues.push("no named listener for the confirmed utterance");
+                }
+                shot(w, "04c-listener");
                 Lift
             }
             Lift => {

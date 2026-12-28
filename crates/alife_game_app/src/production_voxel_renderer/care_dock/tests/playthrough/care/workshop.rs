@@ -16,6 +16,9 @@ pub(super) enum Step {
     GrabBall,
     BagBall,
     WaitBag,
+    SpeakAfterStorage,
+    KeepDraft,
+    ReopenSpeech,
     Retrieve,
     Pin,
     PlaceBall,
@@ -256,15 +259,90 @@ impl Walk {
                 assert!(!paused(w));
                 c.tap(KeyCode::Space);
                 shot(w, "15-paused-ball");
-                Retrieve
+                SpeakAfterStorage
+            }
+            SpeakAfterStorage => {
+                // Storing the selected object removes the speaking spot too.
+                // Do this entirely through ordinary input while the clock is stopped.
+                assert!(paused(w));
+                assert!(w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.is_none());
+                match self.frames {
+                    0 => c.tap(KeyCode::Escape),
+                    2 => {
+                        assert!(!w.resource::<State>().drawer.open);
+                        c.tap(KeyCode::Enter);
+                    }
+                    4 => {
+                        assert!(w.resource::<ProductionConversationLineageUiState>().blocks_world_shortcuts());
+                        c.keys.extend([(KeyCode::KeyH, Some('h')), (KeyCode::KeyI, Some('i'))]);
+                    }
+                    6 => {
+                        c.tap(KeyCode::Enter);
+                        return Stage::Workshop(KeepDraft);
+                    }
+                    _ => {}
+                }
+                return wait;
+            }
+            KeepDraft => {
+                use crate::production_conversation_lineage_ui::{speech_entry_text, SpeechInputCue};
+                if self.frames < 3 {
+                    return wait;
+                }
+                let state = w.resource::<ProductionConversationLineageUiState>();
+                assert_eq!(state.speech_input_cue(), SpeechInputCue::MissingSpot);
+                assert!(speech_entry_text(state).starts_with("hi|"));
+                c.at = button(w, "Keep draft");
+                if self.frames == 3 {
+                    return wait;
+                }
+                shot(w, "15a-missing-spot");
+                c.click(c.at);
+                ReopenSpeech
+            }
+            ReopenSpeech => {
+                c.button = None;
+                let speech = w.resource::<ProductionConversationLineageUiState>();
+                assert!(paused(w));
+                if let Some((id, _)) = speech.last_player_emission {
+                    assert_eq!(Some(id), self.utterance.as_ref().map(|u| u.utterance_id.raw()), "draft spoke itself");
+                }
+                match self.frames {
+                    3 => {
+                        assert!(!speech.blocks_world_shortcuts());
+                        c.tap(KeyCode::Home);
+                    }
+                    5 => {
+                        assert_eq!(
+                            w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap().kind,
+                            StableVoxelRefKind::Creature
+                        );
+                        c.tap(KeyCode::Enter);
+                    }
+                    8 => {
+                        assert!(speech.blocks_world_shortcuts());
+                        assert_eq!(crate::production_conversation_lineage_ui::speech_entry_text(speech), "hi|");
+                        c.tap(KeyCode::Escape);
+                    }
+                    11 => {
+                        assert!(!speech.blocks_world_shortcuts());
+                        c.tap(KeyCode::KeyX);
+                        return Stage::Workshop(Retrieve);
+                    }
+                    _ => {}
+                }
+                return wait;
             }
             Retrieve => {
+                if self.frames < 3 {
+                    return wait;
+                }
                 assert!(paused(w));
                 let ball = self.ball.unwrap();
                 assert_eq!(dressing.satchel[&ball.raw()].awakening_remaining(), Some(self.remaining));
                 eprintln!("stored ball {ball:?} still has {} ticks at tick {tick}", self.remaining);
                 c.at = control(w, "Awakening paused");
-                if self.frames == 0 {
+                if self.frames == 3 {
                     return wait;
                 }
                 c.click(c.at);
@@ -288,6 +366,14 @@ impl Walk {
                 if self.frames < 6 {
                     return wait;
                 }
+                if !w
+                    .query::<(&Text, &InheritedVisibility)>()
+                    .iter(w)
+                    .any(|(text, visible)| visible.get() && text.0.contains("Load ball") && text.0.contains("Kiln"))
+                {
+                    self.missed_cues.push("no next step for the retrieved ball");
+                }
+                shot(w, "15b-retrieved");
                 c.click(c.at);
                 PlaceBall
             }
