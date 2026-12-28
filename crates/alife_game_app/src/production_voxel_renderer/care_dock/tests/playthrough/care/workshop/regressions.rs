@@ -169,6 +169,10 @@ fn check_paused_workshop(w: &mut World) {
                 let frame = &w.resource::<LiveBrainPresentationFrameResource>().current;
                 assert_eq!(frame.authoritative_world_tick, world.tick());
                 assert!(frame.organism(child.world_entity_id()).is_some());
+                let subject = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.expect("newborn portrait after Escape");
+                assert_eq!(subject.stable_id, Some(child.world_entity_id()), "skipping the reveal lost the newborn");
+                assert_eq!(subject.kind, StableVoxelRefKind::Creature);
+                eprintln!("Early Kiln close returned to the published newborn {id:?}");
                 assert!(frame.object(trial.first).is_none());
                 assert!(!w.query::<&LiveCareObject>().iter(w).any(|o| o.0 == trial.first));
                 let mut rigs = w.query_filtered::<(&Fvr04ProductionCreatureVisualMarker, &CreatureBlueprintComponent), With<CreatureVisualRig>>();

@@ -406,6 +406,17 @@ impl Walk {
                 let ball = self.ball.unwrap();
                 assert!(scene(w).ball_at_kiln(ball));
                 regressions::check_ball_position(w, ball);
+                if let Some(card) = w.get_resource::<WorkshopCard>() {
+                    let name = card.family.name.trim().chars().take(30).collect::<String>();
+                    let mut nodes = w.query::<&AccessibilityNode>();
+                    assert!(nodes.iter(w).any(|a| a
+                        .label()
+                        .is_some_and(|s| s.starts_with(&name) && s.ends_with("loaded. Fire to awaken."))));
+                    assert!(nodes.iter(w).any(|a| a.label() == Some("Load selected clay ball") && a.is_disabled()));
+                    assert!(nodes
+                        .iter(w)
+                        .any(|a| a.label() == Some("Fire the Kiln to awaken the creature") && !a.is_disabled()));
+                }
                 c.at = button(w, "Fire");
                 if self.frames == 3 {
                     return wait;

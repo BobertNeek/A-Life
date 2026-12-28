@@ -78,7 +78,7 @@ fn compose_shot(loaded: Vec3, t: f32, center: Vec3, half: Vec2, height: f32) -> 
 fn watch_wait_limit(world: &World, firing: Firing) -> f32 {
     let awaiting_publication =
         world.get_resource::<LiveBrainPresentationFrameResource>().is_some_and(|frame| match firing {
-            Firing::Waiting(_) => true,
+            Firing::Waiting => true,
             Firing::Watching(id) => !frame.current.organisms().any(|row| row.organism_id == id),
         }) && world
             .get_resource::<ProductionGpuBrainAuthorityResource>()
@@ -90,21 +90,27 @@ fn watch_wait_limit(world: &World, firing: Firing) -> f32 {
     }
 }
 
-// Return the portrait to the animal we actually showed. The player can
-// choose to zoom in without losing the view they had before opening the Kiln.
-fn select_newborn(world: &mut World, subject: Entity, child: OrganismId) {
-    let Some(marker) = world.get::<Fvr04ProductionCreatureVisualMarker>(subject) else { return };
-    let id = marker.stable_id;
-    let tile = marker.tile;
-    if marker.organism_id != child
-        || !world
-            .get_resource::<LiveBrainPresentationFrameResource>()
-            .and_then(|f| f.current.organism(id))
-            .is_some_and(|row| status_hud::valid_row(id, child, row))
-    {
+// A skipped reveal might never acquire a visual rig. Greet the exact newborn
+// once its living row has been published, without taking over a newer selection.
+pub(super) fn welcome(world: &mut World) {
+    let mut kiln = world.resource_mut::<Kiln>();
+    if kiln.screen.is_some() {
         return;
     }
+    let Some(Arrival { child, body: id, selected }) = kiln.arrival.take() else { return };
+    let Some(row) = world
+        .get_resource::<LiveBrainPresentationFrameResource>()
+        .and_then(|f| f.current.organism(id))
+        .filter(|row| status_hud::valid_row(id, child, row))
+    else {
+        return;
+    };
+    let p = row.object.position;
+    let tile = VoxelTileCoord::new(p.x.floor() as i32, p.z.floor() as i32);
     let Some(mut selection) = world.get_resource_mut::<Fvr03ProductionVoxelSelectionResource>() else { return };
+    if selection.selected.is_some() && selection.selected != selected {
+        return;
+    }
     selection.selected = Some(StableVoxelObjectRef {
         kind: StableVoxelRefKind::Creature,
         stable_id: Some(id),
@@ -128,9 +134,6 @@ fn select_newborn(world: &mut World, subject: Entity, child: OrganismId) {
 
 impl View {
     pub(super) fn dismiss(self, world: &mut World) {
-        if let Some((entity, child)) = self.shot.subject {
-            select_newborn(world, entity, child);
-        }
         for (entity, original) in self.shot.original_layers {
             let Ok(mut e) = world.get_entity_mut(entity) else { continue };
             if let Some(layers) = original {
@@ -244,7 +247,7 @@ mod tests {
         let world_sim = create_canonical_new_game(&config, &foundation).unwrap().world;
         let founder = world_sim.organism_registry().iter().next().unwrap();
         let present = Firing::Watching(founder.organism_id());
-        let upcoming = Firing::Waiting(founder.genome().id);
+        let upcoming = Firing::Waiting;
 
         let mut ecs = World::new();
         assert_eq!(watch_wait_limit(&ecs, upcoming), 3.);

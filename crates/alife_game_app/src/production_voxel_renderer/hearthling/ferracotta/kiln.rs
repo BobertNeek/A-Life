@@ -14,7 +14,9 @@ pub(in crate::production_voxel_renderer) struct Kiln {
     draft: Option<Box<CreatureBlueprint>>,
     screen: Option<furnace::Screen>,
     // Closing the turntable never cancels an accepted birth.
-    fired_at: Option<Tick>,
+    fired: Option<furnace::FiredBall>,
+    // The player may leave the turntable before the new rig has appeared.
+    arrival: Option<furnace::Arrival>,
 }
 
 const KILN: &str = "egg_incubator_cradle";
