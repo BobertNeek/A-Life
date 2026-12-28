@@ -11,8 +11,8 @@ use bevy::{
     },
 };
 use std::sync::{
-    atomic::{AtomicU8, AtomicUsize, Ordering},
-    Arc,
+    atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering},
+    Arc, OnceLock,
 };
 
 const STREAMING: u8 = 0;
@@ -24,6 +24,164 @@ const WARM_OTHER_HIGH: u8 = 5;
 const CHECK_FINAL: u8 = 6;
 const FADE: f32 = 0.45;
 const STALL_TIMEOUT: f32 = 45.;
+const UNSET_MS: u32 = u32::MAX;
+
+fn check_mode_label(stage: u8) -> &'static str {
+    match stage {
+        CHECK_HIGH_SHADOWS => "high_shadows",
+        CHECK_DRAWS => "draws",
+        CHECK_FINAL => "direct_final",
+        _ => "streaming",
+    }
+}
+
+fn fmt_opt_seconds(seconds: Option<f32>) -> String {
+    seconds.map_or_else(|| "na".to_owned(), |s| format!("{s:.3}"))
+}
+
+struct RenderStages {
+    started: OnceLock<std::time::Instant>,
+    primary_done_ms: AtomicU32,
+    primary_frames: AtomicU32,
+    primary_peak_wait: AtomicUsize,
+    primary_compiled: AtomicUsize,
+    final_done_ms: AtomicU32,
+    final_frames: AtomicU32,
+    final_peak_wait: AtomicUsize,
+    final_compiled: AtomicUsize,
+}
+
+impl RenderStages {
+    fn new() -> Self {
+        Self {
+            started: OnceLock::new(),
+            primary_done_ms: AtomicU32::new(UNSET_MS),
+            primary_frames: AtomicU32::new(0),
+            primary_peak_wait: AtomicUsize::new(0),
+            primary_compiled: AtomicUsize::new(0),
+            final_done_ms: AtomicU32::new(UNSET_MS),
+            final_frames: AtomicU32::new(0),
+            final_peak_wait: AtomicUsize::new(0),
+            final_compiled: AtomicUsize::new(0),
+        }
+    }
+
+    fn mark_started(&self) {
+        let _ = self.started.set(std::time::Instant::now());
+    }
+
+    fn elapsed_ms(&self) -> u32 {
+        self.started.get().map_or(UNSET_MS, |t| {
+            u32::try_from(t.elapsed().as_millis()).map_or(UNSET_MS - 1, |ms| ms.min(UNSET_MS - 1))
+        })
+    }
+
+    fn record_frame(&self, stage: u8, waiting: usize) {
+        let (frames, peak) = if stage == CHECK_FINAL {
+            (&self.final_frames, &self.final_peak_wait)
+        } else {
+            (&self.primary_frames, &self.primary_peak_wait)
+        };
+        frames.fetch_add(1, Ordering::Relaxed);
+        peak.fetch_max(waiting, Ordering::Relaxed);
+    }
+
+    fn record_complete(&self, stage: u8, compiled: usize) {
+        let ms = self.elapsed_ms();
+        if stage == CHECK_FINAL {
+            self.final_compiled.store(compiled, Ordering::Relaxed);
+            self.final_done_ms.store(ms, Ordering::Release);
+        } else {
+            self.primary_compiled.store(compiled, Ordering::Relaxed);
+            self.primary_done_ms.store(ms, Ordering::Release);
+        }
+    }
+
+    fn done_seconds(slot: &AtomicU32) -> Option<f32> {
+        let ms = slot.load(Ordering::Acquire);
+        (ms != UNSET_MS).then_some(ms as f32 / 1000.)
+    }
+}
+
+#[derive(Default)]
+struct StageTimings {
+    first_frame_s: Option<f32>,
+    terrain_s: Option<f32>,
+    water_s: Option<f32>,
+    dressing_s: Option<f32>,
+    streaming_s: Option<f32>,
+    streaming_frames: u32,
+    streaming_compiled: usize,
+    check_mode: &'static str,
+}
+
+impl StageTimings {
+    fn observe_frame(&mut self, elapsed: f32, terrain_ready: bool, water_ready: bool, dressing_ready: bool) {
+        self.first_frame_s.get_or_insert(elapsed);
+        if terrain_ready {
+            self.terrain_s.get_or_insert(elapsed);
+        }
+        if water_ready {
+            self.water_s.get_or_insert(elapsed);
+        }
+        if dressing_ready {
+            self.dressing_s.get_or_insert(elapsed);
+        }
+    }
+
+    fn observe_streaming(&mut self, elapsed: f32, next_stage: u8, compiled: usize) {
+        self.streaming_frames = self.streaming_frames.saturating_add(1);
+        if next_stage != STREAMING && self.streaming_s.is_none() {
+            self.streaming_s = Some(elapsed);
+            self.streaming_compiled = compiled;
+            self.check_mode = check_mode_label(next_stage);
+        }
+    }
+
+    fn format_line(&self, fade_s: Option<f32>, render: Option<&RenderStages>) -> String {
+        let mode = if self.check_mode.is_empty() { "streaming" } else { self.check_mode };
+        let (
+            primary_s,
+            primary_frames,
+            primary_peak_wait,
+            primary_compiled,
+            final_s,
+            final_frames,
+            final_peak_wait,
+            final_compiled,
+        ) = match render {
+            Some(r) => (
+                RenderStages::done_seconds(&r.primary_done_ms),
+                r.primary_frames.load(Ordering::Relaxed),
+                r.primary_peak_wait.load(Ordering::Relaxed),
+                r.primary_compiled.load(Ordering::Relaxed),
+                RenderStages::done_seconds(&r.final_done_ms),
+                r.final_frames.load(Ordering::Relaxed),
+                r.final_peak_wait.load(Ordering::Relaxed),
+                r.final_compiled.load(Ordering::Relaxed),
+            ),
+            None => (None, 0, 0, 0, None, 0, 0, 0),
+        };
+        let first_frame = fmt_opt_seconds(self.first_frame_s);
+        let terrain = fmt_opt_seconds(self.terrain_s);
+        let water = fmt_opt_seconds(self.water_s);
+        let dressing = fmt_opt_seconds(self.dressing_s);
+        let streaming = fmt_opt_seconds(self.streaming_s);
+        let streaming_frames = self.streaming_frames;
+        let streaming_compiled = self.streaming_compiled;
+        let primary = fmt_opt_seconds(primary_s);
+        let final_done = fmt_opt_seconds(final_s);
+        let fade = fmt_opt_seconds(fade_s);
+        format!(
+            "island_opening_stages mode={mode} first_frame_s={first_frame} terrain_s={terrain} water_s={water} \
+             dressing_s={dressing} streaming_s={streaming} streaming_frames={streaming_frames} \
+             streaming_compiled={streaming_compiled} primary_s={primary} primary_frames={primary_frames} \
+             primary_peak_wait={primary_peak_wait} primary_compiled={primary_compiled} final_s={final_done} \
+             final_frames={final_frames} final_peak_wait={final_peak_wait} final_compiled={final_compiled} \
+             fade_s={fade}"
+        )
+    }
+}
 
 #[derive(Clone, Resource, Deref)]
 pub(in crate::production_voxel_renderer) struct Opening(Arc<OpeningState>);
@@ -31,6 +189,7 @@ pub(in crate::production_voxel_renderer) struct Opening(Arc<OpeningState>);
 pub(in crate::production_voxel_renderer) struct OpeningState {
     stage: AtomicU8,
     compiled: AtomicUsize,
+    render_stages: Option<RenderStages>,
     illustration: Handle<Image>,
     _blit: Handle<bevy::shader::Shader>,
 }
@@ -48,6 +207,7 @@ pub(super) fn install(app: &mut App) {
     let state = Opening(Arc::new(OpeningState {
         stage: AtomicU8::new(STREAMING),
         compiled: AtomicUsize::new(0),
+        render_stages: renderer_benchmark::enabled().then(RenderStages::new),
         illustration: server.load("landscape/island-v2/first-light.png"),
         _blit: server.load("embedded://bevy_core_pipeline/blit/blit.wesl"),
     }));
@@ -115,8 +275,18 @@ fn check_draws(
             let queued = opaque.values().any(|p| {
                 !p.multidrawable_meshes.is_empty() || !p.batchable_meshes.is_empty() || !p.unbatchable_meshes.is_empty()
             });
-            if !quiet.ready(queued, cache.waiting_pipelines().next().is_some()) {
+            let compiling = if let Some(stages) = state.render_stages.as_ref() {
+                let waiting = cache.waiting_pipelines().count();
+                stages.record_frame(stage, waiting);
+                waiting > 0
+            } else {
+                cache.waiting_pipelines().next().is_some()
+            };
+            if !quiet.ready(queued, compiling) {
                 return;
+            }
+            if let Some(stages) = state.render_stages.as_ref() {
+                stages.record_complete(stage, compiled);
             }
             if stage != CHECK_FINAL {
                 quiet.0 = 0;
@@ -147,6 +317,7 @@ struct Transition {
     last_progress: f32,
     compiled: usize,
     warm_chunks: [Option<Entity>; 3],
+    stages: StageTimings,
 }
 
 impl Transition {
@@ -207,6 +378,9 @@ fn reveal(
     let rect = window.single().ok().map(|w| cover(w.size()));
     if transition.start.is_none() && !skip {
         transition.start = Some(now);
+        if let Some(stages) = state.render_stages.as_ref() {
+            stages.mark_started();
+        }
         if renderer_benchmark::enabled() && std::env::var("ALIFE_RENDER_SCENERY_TRACE").as_deref() == Ok("observe") {
             return;
         }
@@ -241,6 +415,14 @@ fn reveal(
         return;
     }
     let elapsed = now - transition.start.unwrap_or(now);
+    if state.render_stages.is_some() {
+        transition.stages.observe_frame(
+            elapsed,
+            island.as_ref().is_some_and(|i| i.spawned),
+            water.is_some(),
+            dressing.as_ref().is_some_and(|d| d.initial_scenes_attached()),
+        );
+    }
     if !skip && island.as_ref().is_some_and(|i| i.v2 && i.spawned) && transition.fade.is_none() {
         for (entity, lod) in &chunks {
             if transition.warm_chunks[lod.current].is_none() {
@@ -251,6 +433,9 @@ fn reveal(
     }
     if state.stage.load(Ordering::Acquire) == STREAMING {
         let check = initial_draw_check(island.as_deref(), water.as_deref(), dressing.as_deref(), settings.as_deref());
+        if state.render_stages.is_some() {
+            transition.stages.observe_streaming(elapsed, check, state.compiled.load(Ordering::Relaxed));
+        }
         state.stage.store(check, Ordering::Release);
     }
     let ready = state.stage.load(Ordering::Acquire) == FINISHED;
@@ -273,8 +458,10 @@ fn reveal(
             commands.entity(e).despawn();
         }
         if renderer_benchmark::enabled() {
+            let fade_s = transition.fade.map(|start| (now - start).max(0.));
             commands.insert_resource(renderer_benchmark::WorldVisible);
             eprintln!("island_opening seconds={elapsed:.3} ready={ready} skip={skip}");
+            eprintln!("{}", transition.stages.format_line(fade_s, state.render_stages.as_ref()));
         }
         state.stage.store(FINISHED, Ordering::Release);
         commands.remove_resource::<Opening>();
@@ -324,5 +511,44 @@ mod tests {
             }
             assert!(quiet.ready(true, false));
         }
+    }
+
+    #[test]
+    fn stage_timings_record_streaming_and_render_phases_without_matching_opening_prefix() {
+        let mut stages = StageTimings::default();
+        let render = RenderStages::new();
+        assert_eq!(RenderStages::done_seconds(&render.primary_done_ms), None);
+        assert_eq!(render.elapsed_ms(), UNSET_MS);
+
+        stages.observe_frame(0.125, false, true, false);
+        stages.observe_streaming(0.125, STREAMING, 3);
+        stages.observe_frame(1.250, true, true, false);
+        stages.observe_streaming(1.250, STREAMING, 9);
+        stages.observe_frame(2.400, true, true, true);
+        stages.observe_streaming(2.400, CHECK_HIGH_SHADOWS, 14);
+        stages.observe_frame(5.000, true, true, true);
+
+        render.mark_started();
+        render.record_frame(CHECK_HIGH_SHADOWS, 24);
+        render.record_frame(CHECK_HIGH_SHADOWS, 7);
+        render.record_complete(CHECK_HIGH_SHADOWS, 48);
+        render.record_frame(CHECK_FINAL, 19);
+        render.record_complete(CHECK_FINAL, 82);
+
+        let line = stages.format_line(Some(0.45), Some(&render));
+        assert!(line.starts_with("island_opening_stages "));
+        assert!(!line.contains("island_opening "));
+        assert!(line.contains(
+            "mode=high_shadows first_frame_s=0.125 terrain_s=1.250 water_s=0.125 dressing_s=2.400 \
+             streaming_s=2.400 streaming_frames=3 streaming_compiled=14 "
+        ));
+        assert!(line.contains(" primary_frames=2 primary_peak_wait=24 primary_compiled=48 "));
+        assert!(line.contains(" final_frames=1 final_peak_wait=19 final_compiled=82 fade_s=0.450"));
+        assert!(RenderStages::done_seconds(&render.primary_done_ms).is_some());
+        assert!(RenderStages::done_seconds(&render.final_done_ms).is_some());
+        assert_eq!(
+            (check_mode_label(CHECK_DRAWS), check_mode_label(CHECK_FINAL), check_mode_label(STREAMING)),
+            ("draws", "direct_final", "streaming")
+        );
     }
 }
