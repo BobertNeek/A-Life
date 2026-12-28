@@ -1,13 +1,19 @@
 //! Finish the pavilion's existing timber and close-range thatch once, before extraction.
 use super::*;
 use bevy::{
-    camera::visibility::VisibilityRange,
+    camera::visibility::{VisibilityClass, VisibilityRange},
     mesh::{
         Indices,
         VertexAttributeValues::{Float32x2, Float32x3, Float32x4},
     },
 };
 use foliage::scatter;
+use std::any::TypeId;
+
+const BEAM: usize = 8 * 4 + 2 * 8;
+
+#[derive(Component)]
+pub(super) struct Rafters(pub Entity);
 
 #[derive(Component)]
 pub(super) struct Thatch(pub Entity);
@@ -17,16 +23,44 @@ fn obscures(pose: &Transform, point: Vec3, margin: f32) -> bool {
     local.x.abs() < 3.8 + margin && local.z.abs() < 3.1 + margin
 }
 
-/// Remove just the eaves and reeds of the pavilion under inspection. Test the
-/// floor and the sloping roof so both high and grazing camera angles work.
+fn crosses_eaves(pose: &Transform, camera: &Transform, lens: &Projection, point: Vec3, margin: f32) -> bool {
+    let ray = if matches!(lens, Projection::Perspective(_)) {
+        (camera.translation - point).normalize_or_zero()
+    } else {
+        -*camera.forward()
+    };
+    let roof_y = pose.translation.y + 2.65 * pose.scale.y;
+    ray.y > 0.08 && point.y < roof_y && obscures(pose, point + ray * ((roof_y - point.y) / ray.y), margin)
+}
+
+fn cut_rafters(
+    pose: &Transform,
+    camera: &Transform,
+    lens: &Projection,
+    focus: Vec3,
+    ground: Option<Vec3>,
+    close: f32,
+    shown: bool,
+) -> bool {
+    // Keep the open frame in the island overview and when looking in
+    // through the sides. Only cut it for close views through the roof.
+    let margin = if shown { 0. } else { 0.5 };
+    let crosses = |point| crosses_eaves(pose, camera, lens, point, margin);
+    close < 10. + margin * 3.
+        && camera.translation.y > pose.translation.y + 2.9 * pose.scale.y
+        && (crosses(focus) || ground.is_some_and(crosses))
+}
+
+/// Test the floor and the sloping roof so both high and grazing camera angles work.
 pub(super) fn cutaway(
     cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     hand: Option<Res<god_hand::HandInteraction>>,
     roots: Query<&Transform>,
     mut roofs: Query<(&Thatch, &mut Visibility)>,
+    mut frames: Query<(&Rafters, &mut VisibilityClass)>,
 ) {
-    if roofs.is_empty() {
+    if roofs.is_empty() && frames.is_empty() {
         return;
     }
     let (Ok((camera, lens)), Some(terrain)) = (cameras.single(), terrain) else { return };
@@ -35,33 +69,76 @@ pub(super) fn cutaway(
         Projection::Perspective(p) => camera.translation.distance(focus) * (0.5 * p.fov).tan() * 2.,
         _ => super::super::view_height(lens),
     };
+    let ground = hand.as_ref().and_then(|h| h.ground);
     for (roof, mut visibility) in &mut roofs {
         let Ok(pose) = roots.get(roof.0) else { continue };
         let was_hidden = *visibility == Visibility::Hidden;
         let margin = if was_hidden { 0.5 } else { 0. };
-        let inside = |point: Vec3| {
-            if obscures(pose, point, margin) {
-                return true;
-            }
-            let ray = if matches!(lens, Projection::Perspective(_)) {
-                (camera.translation - point).normalize_or_zero()
-            } else {
-                -*camera.forward()
-            };
-            let roof_y = pose.translation.y + 2.65 * pose.scale.y;
-            ray.y > 0.08 && point.y < roof_y && obscures(pose, point + ray * ((roof_y - point.y) / ray.y), margin)
-        };
-        let see_in = close < 20. + margin * 3. && inside(focus)
-            || close < 42. && hand.as_ref().and_then(|h| h.ground).is_some_and(inside);
+        let inside = |point| obscures(pose, point, margin) || crosses_eaves(pose, camera, lens, point, margin);
+        let see_in = close < 20. + margin * 3. && inside(focus) || close < 42. && ground.is_some_and(inside);
         visibility.set_if_neq(if see_in { Visibility::Hidden } else { Visibility::Inherited });
     }
+    // Bevy queues Mesh3d for cameras by visibility class. Lights collect shadow
+    // casters separately by inherited visibility, which stays intact here.
+    let mesh = TypeId::of::<Mesh3d>();
+    for (frame, mut classes) in &mut frames {
+        let Ok(pose) = roots.get(frame.0) else { continue };
+        let shown = classes.contains(&mesh);
+        let cut = cut_rafters(pose, camera, lens, focus, ground, close, shown);
+        if cut && shown {
+            classes.retain(|id| *id != mesh);
+        } else if !cut && !shown {
+            classes.push(mesh);
+        }
+    }
+}
+
+// The GLB batches posts, trim, benches and rafters in one timber primitive.
+// Partition whole timbers after UV dressing, retaining every vertex attribute
+// and the original triangle winding. Leave unfamiliar layouts intact.
+pub(super) fn split_rafters(frame: &mut Mesh) -> Option<Mesh> {
+    let Float32x3(pts) = frame.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()? else { return None };
+    let (beams, tail) = pts.as_chunks::<BEAM>();
+    if !tail.is_empty() || frame.primitive_topology() != bevy::mesh::PrimitiveTopology::TriangleList {
+        return None;
+    }
+    let overhead: Vec<_> = beams
+        .iter()
+        .map(|beam| {
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            for &p in beam {
+                min = min.min(Vec3::from_array(p));
+                max = max.max(Vec3::from_array(p));
+            }
+            min.y > 2.9 && (max - min).xz().max_element() > 1.
+        })
+        .collect();
+    let mut lower = Indices::U16(Vec::new());
+    let mut upper = Indices::U16(Vec::new());
+    {
+        let mut indices = frame.try_indices().ok()?.iter();
+        while let Some(a) = indices.next() {
+            let (b, c) = (indices.next()?, indices.next()?);
+            if a / BEAM != b / BEAM || a / BEAM != c / BEAM {
+                return None;
+            }
+            let target = if *overhead.get(a / BEAM)? { &mut upper } else { &mut lower };
+            target.extend([a as u32, b as u32, c as u32]);
+        }
+    }
+    if lower.is_empty() || upper.is_empty() {
+        return None;
+    }
+    let rafters = frame.clone().with_inserted_indices(upper);
+    frame.insert_indices(lower);
+    Some(rafters)
 }
 
 pub(super) fn grain(source: &Mesh) -> Option<Mesh> {
     let Float32x3(pts) = source.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()? else { return None };
     let mut mesh = source.clone();
     let Float32x2(uv) = mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0)? else { return None };
-    const BEAM: usize = 8 * 4 + 2 * 8;
     if pts.len() != uv.len() || !pts.len().is_multiple_of(BEAM) {
         return None;
     }
@@ -131,5 +208,69 @@ pub(super) fn finish_reeds(roof: EntityWorldMut) {
             p[i] = (Vec3::from_array(p[i]) + off).to_array();
             c[i] = (Vec4::from_array(c[i]).truncate() * tint * light).extend(c[i][3]).to_array();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::mesh::PrimitiveTopology;
+
+    #[test]
+    fn pavilion_split_keeps_every_post_collar_and_bench_triangle() {
+        let glb = bevy::gltf::gltf::Gltf::from_slice(include_bytes!(
+            "../../../../assets/landscape/island-v2/sanctuary/hearth_pavilion.glb"
+        ))
+        .unwrap();
+        let timber = glb.meshes().find(|m| m.name() == Some("Frame_Timber_L0")).unwrap();
+        let primitive = timber.primitives().next().unwrap();
+        let reader = primitive.reader(|_| glb.blob.as_deref());
+        let positions: Vec<_> = reader.read_positions().unwrap().collect();
+        let uv: Vec<_> = reader.read_tex_coords(0).unwrap().into_f32().collect();
+        let original: Vec<_> = reader.read_indices().unwrap().into_u32().collect();
+        let source = Mesh::new(PrimitiveTopology::TriangleList, default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+            .with_inserted_indices(Indices::U32(original.clone()));
+        let mut lower = grain(&source).unwrap();
+        let upper = split_rafters(&mut lower).unwrap();
+        // Timbers 24..35 are the four wall plates, six slopes and ridge.
+        for (mesh, high) in [(&lower, false), (&upper, true)] {
+            let expected = original.iter().copied().filter(|i| (24..35).contains(&(*i as usize / BEAM)) == high);
+            assert!(mesh.indices().unwrap().iter().map(|i| i as u32).eq(expected));
+        }
+    }
+
+    #[test]
+    fn close_lead_and_release_cut_the_frame_but_side_and_overview_keep_it() {
+        let lens = Projection::Perspective(PerspectiveProjection::default());
+        let pose = Transform::from_xyz(95., 9.93, 185.);
+        let focus = pose.translation - Vec3::Z * 2.01;
+        let eye = Transform::from_translation(focus + Vec3::new(0., 8.25, 3.3));
+        let hand = focus + Vec3::X * 1.65;
+        let cut = |height, shown, ground| cut_rafters(&pose, &eye, &lens, focus, ground, height, shown);
+        assert!(cut(6.3, true, Some(hand)));
+        assert!(cut(6.3, false, None));
+        assert!(cut(10.5, false, None));
+        assert!(!cut(10.5, true, None));
+        assert!(!cut(30., false, Some(hand)));
+        let side = Transform::from_translation(focus + Vec3::new(0., 4., 14.));
+        assert!(!cut_rafters(&pose, &side, &lens, focus, None, 6.3, true));
+    }
+
+    #[test]
+    fn hand_ray_uses_current_building_pose_and_orthographic_direction() {
+        let pose = Transform::from_xyz(-20., 3., 40.)
+            .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
+            .with_scale(Vec3::splat(1.5));
+        let hand = pose.transform_point(Vec3::X * 3.6);
+        let focus = pose.translation + Vec3::X * 7.;
+        let eye = Transform::from_translation(focus + Vec3::Y * 50.).looking_at(focus, Vec3::Z);
+        let lens = Projection::Orthographic(OrthographicProjection::default_3d());
+        let cut = |p: &Transform, ground| cut_rafters(p, &eye, &lens, focus, ground, 7., true);
+        assert!(!cut(&pose, None));
+        assert!(cut(&pose, Some(hand)));
+        assert!(!cut(&Transform::IDENTITY, Some(hand)));
+        assert!(!cut(&pose.with_rotation(Quat::IDENTITY), Some(hand)));
     }
 }

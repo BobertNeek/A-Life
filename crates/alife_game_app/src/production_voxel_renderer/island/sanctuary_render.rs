@@ -348,7 +348,23 @@ fn configure_scene(
                     craft::dress(&mut e, mesh, mat, &mut shapes, &mut materials);
                     e.queue(roof::finish_reeds);
                 } else if part("Frame_Timber_") {
-                    if let Some(f) = shapes.get(&mesh.0).and_then(roof::grain) {
+                    if let Some(mut f) = shapes.get(&mesh.0).and_then(roof::grain) {
+                        if let Some(rafters) = roof::split_rafters(&mut f) {
+                            e.with_children(|children| {
+                                let mut beams = children.spawn((
+                                    Name::new("Pavilion rafters and wall plates"),
+                                    roof::Rafters(ready.entity),
+                                    Mesh3d(shapes.add(rafters)),
+                                    mat.clone(),
+                                    PortraitObstacle,
+                                    DressingShadow(ready.entity),
+                                    bevy::picking::Pickable::IGNORE,
+                                ));
+                                if distant {
+                                    beams.insert(NotShadowCaster);
+                                }
+                            });
+                        }
                         e.insert(Mesh3d(shapes.add(f)));
                     }
                 }
