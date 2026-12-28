@@ -7,6 +7,10 @@ pub(super) enum Step {
     OpenKiln,
     Design,
     CardReady,
+    Preview,
+    Joints,
+    Clips,
+    Keyframe,
     Create,
     Ball,
     GrabBall,
@@ -123,21 +127,67 @@ impl Walk {
                     }
                     eprintln!("Studio loaded editable family {family_digest}");
                 }
-                // The card-enabled toolbar reserves the former location for
-                // file controls. Use the layout that actually reached the screen.
-                c.at = button(w, "Create ball");
-                Create
+                Preview
             }
-            Create => {
-                // The form bank changes before the new rig reaches the screen.
+            Preview => {
+                // A Studio card can take another frame to replace the old mesh.
                 if self.frames < 6 {
                     return wait;
                 }
-                if self.frames == 6 {
-                    shot(w, "13-studio");
+                shot(w, "13-studio");
+                let bank = w.resource::<bevy_ferracotta::StudioFormBank>();
+                let form = bank.get_form(bank.active_form);
+                if w.contains_resource::<WorkshopCard>()
+                    && form.design.rig.as_ref().is_some_and(|r| !r.animations.is_empty())
+                {
+                    c.click(button(w, "Rig"));
+                    Joints
+                } else {
+                    Create
+                }
+            }
+            Joints | Clips | Keyframe => {
+                c.button = None;
+                assert!(studio && paused(w) && dressing.eggs.is_empty());
+                if self.frames < 5 {
                     return wait;
                 }
-                c.click(c.at);
+                match step {
+                    Joints => {
+                        c.click(button(w, "Clips"));
+                        Clips
+                    }
+                    Clips => {
+                        let bank = w.resource::<bevy_ferracotta::StudioFormBank>();
+                        let form = bank.get_form(bank.active_form);
+                        let clip = &form.design.rig.as_ref().unwrap().animations[0];
+                        assert!(!clip.keys.is_empty());
+                        if clip.name.chars().count() <= 18 {
+                            assert!(button(w, &clip.name).is_finite());
+                        }
+                        eprintln!("previewing {} ({} keys) through the Rig tray", clip.name, clip.keys.len());
+                        c.click(button(w, "Next key"));
+                        Keyframe
+                    }
+                    Keyframe => {
+                        assert!(button(w, "Show working pose").is_finite());
+                        shot(w, "13b-rig-clip");
+                        c.click(button(w, "Build"));
+                        Create
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Create => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                if let Some(card) = w.get_resource::<WorkshopCard>() {
+                    let bank = w.resource::<bevy_ferracotta::StudioFormBank>();
+                    assert!(bank.pack_for_save() == card.family, "previewing a clip changed the editable card");
+                }
+                c.click(button(w, "Create ball"));
                 Ball
             }
             Ball => {
