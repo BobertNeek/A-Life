@@ -772,6 +772,58 @@ mod tests {
     use super::*;
     use alife_core::Tick;
     #[test]
+    #[ignore = "requires a production Vulkan GPU and disk space for 50 exact resident brains"]
+    fn certified_fifty_resident_creation_rollback_and_clean_retry() {
+        const SEED: u64 = 21419;
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let root = scratch.path();
+        let request = CanonicalNewGameLaunchRequest {
+            world_seed: SEED,
+            population: 50,
+            disable_age_death: false,
+            save_path: root.join("new-game.json"),
+            asset_root: root.to_owned(),
+            config: gpu_new_game_config(SEED),
+            assets: AssetManifest::empty(),
+        };
+        let gpu = root.join("gpu-brain");
+        fs::create_dir(&gpu).unwrap();
+        let sentinel = gpu.join("existing-asset.bin");
+        fs::write(&sentinel, b"preserve").unwrap();
+        // Use the same large-cohort path as the 1080p renderer. A failure
+        // earlier in creation is not evidence that late rollback worked.
+        let failure = create_canonical_new_game_runtime_inner(
+            request.clone(),
+            NewGameFounderSelection::CertifiedStandard2048,
+            true,
+            true,
+        )
+        .err()
+        .expect("late failure was not triggered");
+        assert!(failure.to_string().contains("test-forced late canonical New Game failure"), "{failure}");
+        validate_new_game_destination(&request.save_path).unwrap();
+        assert_eq!(collect_tree_paths(&gpu).unwrap(), BTreeSet::from([sentinel.clone()]));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"preserve");
+        eprintln!("Rolled back a 50-resident certified launch after final publication on seed {SEED}");
+        let launch =
+            create_rendered_performance_cohort_runtime(request.clone(), NewGameFounderSelection::CertifiedStandard2048)
+                .unwrap();
+        assert_eq!(launch.runtime.residency_summary().resident_count, 50);
+        assert_eq!(launch.runtime.world_tick_for_test(), Tick(0));
+        assert_eq!(launch.exact_save.creatures.len(), 50);
+        assert!(launch
+            .exact_save
+            .creatures
+            .iter()
+            .all(|c| c.brain_class == BrainScaleTier::Standard2048 && c.gpu_brain.is_some()));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"preserve");
+        let reopened = PortableSaveFile::from_json_file(&request.save_path).unwrap();
+        reopened.validate_with_asset_root(root).unwrap();
+        assert!(reopened == launch.exact_save, "independent tick-zero read changed the saved cohort");
+        eprintln!("Created and validated the exact 50 residents on a fresh retry, seed {SEED}");
+    }
+
+    #[test]
     fn anchored_v2_founder_runs_and_restores_on_offline_software_vulkan() {
         let seed = 246_810;
         let candidate = FoundationWeightAsset::decode_canonical(include_bytes!(concat!(
