@@ -616,12 +616,18 @@ impl HeadlessWorld {
                 | IslandCareKind::Drum
                 | IslandCareKind::WindChimes
                 | IslandCareKind::Swing => {
-                    care.pressed = self.objects.values().any(|object| {
-                        !object.consumed
-                            && object.carried_by.is_none()
-                            && matches!(object.kind, WorldObjectKind::Agent | WorldObjectKind::Ball)
-                            && distance(object.position, position) < 0.85
-                    });
+                    // Check pressure at the instrument, independently of whether
+                    // a listener on the other side of a wall can hear it.
+                    let held = self.player_held_object();
+                    care.pressed = held != Some(id)
+                        && self.objects.values().any(|object| {
+                            !object.consumed
+                                && object.carried_by.is_none()
+                                && matches!(object.kind, WorldObjectKind::Agent | WorldObjectKind::Ball)
+                                && distance(object.position, position) < 0.85
+                                && held != Some(object.id)
+                                && self.solid_segment_clear(object.position, position)
+                        });
                     if care.pressed && !previous.pressed || self.last_chime_strike == Some((tick, id)) {
                         care.struck_at = Some(tick);
                     }
