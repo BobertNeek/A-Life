@@ -19,6 +19,7 @@ thread_local! {
 #[derive(Default)]
 pub(crate) struct Capture {
     detailed: bool,
+    environment: bool,
     pub(crate) rows: BTreeMap<u64, Value>,
     pub(crate) capacity_failure: Option<Value>,
 }
@@ -33,6 +34,15 @@ impl GpuLiveBrainRuntime {
         CAPTURE.set(Some(Capture { detailed, ..Capture::default() }));
         let result = run(self);
         (result, CAPTURE.take().unwrap())
+    }
+
+    // Observe a single production dispatch with readback of pre- and post-context
+    // candidate scores. This is used only by the ignored environmental trial.
+    pub(crate) fn capture_environment_choices<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> (T, Capture) {
+        self.capture_step_choices(true, |rt| {
+            CAPTURE.with_borrow_mut(|c| c.as_mut().unwrap().environment = true);
+            run(rt)
+        })
     }
 }
 
@@ -109,6 +119,42 @@ fn terrain_request(frame: &PerceptionFrame, probe: &Value) -> Option<alife_gpu_b
     Some(request)
 }
 
+// Keep all candidates, including invalid ones. Exploration is reconstructed
+// from the same selector receipt. Neither score is fed back into selection.
+// The observed motor bundle is authoritative even when host ranking disagrees.
+fn environment_scores(d: &GpuSelectorDiagnosticReceipt, frame: &PerceptionFrame, tick: &GpuClosedLoopTick) -> Value {
+    assert_eq!(frame.candidates().len(), d.candidates.len());
+    let scores: Vec<_> = d
+        .candidates
+        .iter()
+        .zip(frame.candidates())
+        .enumerate()
+        .map(|(i, (c, offer))| {
+            assert_eq!(usize::from(c.candidate_index), i);
+            assert_eq!(c.action_id, offer.action_id);
+            assert_eq!(c.target.entity, offer.target.entity);
+            let e = d.adaptive_exploration.as_ref();
+            let score = |v| e.map_or(v, |exploration| exploration.score(c, v));
+            let p = e.and_then(|x| x.blockage_support.get(i)).copied().unwrap_or(0.0);
+            // Preserve f32 exactly so ties and sub-ULP margins are reproducible.
+            json!([
+                i,
+                c.action_id.raw(),
+                c.target.entity.map(|id| id.raw()),
+                format!("{:?}", offer.kind),
+                c.pre_context_logit.map(f32::to_bits),
+                c.final_logit.map(f32::to_bits),
+                c.pre_context_logit.map(score).map(f32::to_bits),
+                c.final_logit.map(score).map(f32::to_bits),
+                p.to_bits()
+            ])
+        })
+        .collect();
+    json!({"tick":frame.tick().raw(),"id":frame.organism_id().raw(),"frame":d.frame_digest,
+        "generation":d.dispatch_generation,"phenotype":d.phenotype_hash,"global":d.chosen_candidate_index,
+        "slots":tick.factorized_motor_candidates.map(|i| i.checked_sub(1)),"scores":scores})
+}
+
 pub(super) fn infer(
     runtime: &mut GpuLiveBrainRuntime,
     batch: &[InferenceRow],
@@ -120,30 +166,36 @@ pub(super) fn infer(
         batch.iter().map(|(row, _)| (row.memory_recall.terrain_recall_probe(), Value::Null)).collect::<Vec<_>>();
     let ticks =
         if detailed {
-            // One sparse detail request enables all admitted logits. If it will
-            // not fit, discard this process, never subdivide or retry a live tick.
+            let logits_only = CAPTURE.with_borrow(|c| c.as_ref().unwrap().environment);
             #[cfg(all(feature = "terrain-blockage-recall", not(feature = "bevy-app")))]
             let result = {
                 let requests =
                     batch.iter().zip(&terrain).map(|((row, _), (host, _))| terrain_request(&row.frame, host)).collect();
-                runtime.backend.tick_memory_batch_with_selector_memory_probe(memory_batch, &[0], requests).map(
-                    |(ticks, probes)| {
-                        for ((host, gpu), probe) in terrain.iter_mut().zip(probes) {
-                            if let Some(probe) = probe {
-                                *gpu = json!(probe);
-                                // A valid readback on a control frame is useful for
-                                // replay parity, but is not a treatment exposure.
-                                (*gpu)["exposed"] = json!(probe
-                                    .after_matches_gpu
-                                    .then(|| host["eligible"] == true && host["input_changed"] == true));
-                            }
+                let captured = if logits_only {
+                    runtime.backend.tick_memory_batch_with_selector_logits(memory_batch, Some(requests))
+                } else {
+                    runtime.backend.tick_memory_batch_with_selector_memory_probe(memory_batch, &[0], requests)
+                };
+                captured.map(|(ticks, probes)| {
+                    for ((host, gpu), probe) in terrain.iter_mut().zip(probes) {
+                        if let Some(probe) = probe {
+                            *gpu = json!(probe);
+                            // A valid readback on a control frame is useful for
+                            // replay parity, but is not a treatment exposure.
+                            (*gpu)["exposed"] = json!(probe
+                                .after_matches_gpu
+                                .then(|| host["eligible"] == true && host["input_changed"] == true));
                         }
-                        ticks
-                    },
-                )
+                    }
+                    ticks
+                })
             };
             #[cfg(any(not(feature = "terrain-blockage-recall"), feature = "bevy-app"))]
-            let result = runtime.backend.tick_memory_batch_with_selector_diagnostics(memory_batch, &[0]);
+            let result = if logits_only {
+                runtime.backend.tick_memory_batch_with_selector_logits(memory_batch, None).map(|(ticks, _)| ticks)
+            } else {
+                runtime.backend.tick_memory_batch_with_selector_diagnostics(memory_batch, &[0])
+            };
             result.map_err(|e| {
                 let capacity = GpuRuntimeSelectorDiagnosticFailureClass::CapacityExceeded;
                 let unavailable = match &e {
@@ -206,7 +258,7 @@ pub(super) fn infer(
                 "scalar":recall.context().candidates[i],
             })
         });
-        let row = json!({
+        let mut row = json!({
             "tick": frame.tick().raw(), "id":id, "frame":tick.frame_digest, "batch":batch.len(),
             "global":global, "global_logit":tick.selection.logit, "move_slot":slot,
             "slot_action":slot.map(|i|frame.candidates()[usize::from(i)].action_id.raw()),
@@ -215,12 +267,13 @@ pub(super) fn infer(
             "all":diag.map(|d| ranking(d, frame, false, Some(global))),
             "moves":diag.map(|d| ranking(d, frame, true, slot)),
         });
+        if CAPTURE.with_borrow(|c| c.as_ref().is_some_and(|x| x.environment)) {
+            row["environment"] = environment_scores(diag.unwrap(), frame, tick);
+        }
         #[cfg(all(feature = "terrain-blockage-recall", not(feature = "bevy-app")))]
-        let row = {
-            let mut row = row;
+        {
             row["terrain_gpu_probe"] = terrain_gpu_probe;
-            row
-        };
+        }
         CAPTURE.with_borrow_mut(|c| assert!(c.as_mut().unwrap().rows.insert(id, row).is_none()));
     }
     Ok(ticks)

@@ -13,6 +13,8 @@ mod checkpoint_poll;
 mod checkpoint_runtime;
 mod cpu_preparation;
 mod durability_hold;
+#[cfg(all(test, feature = "gpu-tests", feature = "world-epoch"))]
+mod environment_learning;
 mod exact_population_checkpoint;
 #[cfg(feature = "foundation-training")]
 mod foundation_worlds;
