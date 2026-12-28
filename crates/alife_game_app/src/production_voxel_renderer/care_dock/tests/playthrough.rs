@@ -4,8 +4,9 @@ use super::super::*;
 use crate::{ProductionFrontendProfileId, ProductionVoxelLaunchConfig, ProductionWorldSource};
 use bevy::{
     render::view::screenshot::{save_to_disk, Screenshot},
-    window::PrimaryWindow,
+    window::{FileDragAndDrop, PrimaryWindow},
 };
+use bevy_ferracotta::{CreatureBlueprintComponent, CreatureVisualRig};
 use std::{
     path::PathBuf,
     sync::{
@@ -17,8 +18,21 @@ use std::{
 #[derive(Resource, Default, Clone)]
 struct Finished(Arc<AtomicBool>);
 
+// The desktop worker can skip Update while PostUpdate still animates the
+// hand. Restore the last in-game pointer on those renders, after Last cleared
+// the hidden window's input to keep the OS cursor out of the test.
+#[derive(Resource, Default)]
+struct IslandCursor(Option<Vec2>);
+
 fn folder() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shaper-playthrough")
+    // A packaged test must not overwrite the checkout's images or settings.
+    crate::ca12_workspace_root().join("target/shaper-playthrough")
+}
+
+#[derive(Resource)]
+struct WorkshopCard {
+    path: PathBuf,
+    family: bevy_ferracotta::ferracotta_core::CreatureBlueprint,
 }
 
 fn aim(world: &mut World, at: Vec3, offset: Vec3) {
@@ -30,19 +44,79 @@ fn aim(world: &mut World, at: Vec3, offset: Vec3) {
     view.mode = Fvr03ProductionVoxelCameraMode::Orbit;
 }
 
-fn position(world: &mut World, p: Vec3) -> Vec2 {
+fn position(world: &mut World, p: Vec3) -> Option<Vec2> {
     let (cam, tf) =
         world.query_filtered::<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>().single(world).unwrap();
-    cam.world_to_viewport(tf, p).unwrap()
+    cam.world_to_viewport(tf, p).ok()
 }
 
 fn shot(world: &mut World, name: &str) {
     world.spawn(Screenshot::primary_window()).observe(save_to_disk(folder().join(format!("{name}.png"))));
 }
 
+// Use the propagated skin and the actual ball in the frame before release.
+// A creature with its own terracotta surface must not satisfy the hand check.
+fn record_carry(world: &mut World, id: WorldEntityId, design: &bevy_ferracotta::ferracotta_core::CreatureBlueprint) {
+    use bevy::mesh::skinning::SkinnedMesh;
+    use live_food_projection::LiveCareObject;
+    let (root, pose, rig, visibility) = world
+        .query::<(Entity, &Transform, &god_hand::HandPlayer, &Visibility)>()
+        .single(world)
+        .expect("one bound Shaper hand");
+    assert_ne!(*visibility, Visibility::Hidden);
+    let (anchor, scale) = (rig.anchor(pose), pose.scale.x);
+    let mut parts = vec![root];
+    let mut clay = None;
+    while let Some(part) = parts.pop() {
+        if let Some(children) = world.get::<Children>(part) {
+            parts.extend(children.iter());
+        }
+        let Some(label) = world.get::<bevy::gltf::GltfMaterialName>(part) else { continue };
+        if matches!(&**label, "Kiln red | burnished slip" | "Body • Terracotta")
+            && world.get::<MeshMaterial3d<bevy_ferracotta::CreatureSurfaceMaterial>>(part).is_some()
+        {
+            clay = Some((part, label.0.clone()));
+            break;
+        }
+    }
+    let (part, material) = clay.expect("the hand is missing its Ferracotta clay material");
+    let mut joints = std::collections::BTreeMap::new();
+    for &bone in &world.get::<SkinnedMesh>(part).expect("skinned clay").joints {
+        let name = world.get::<Name>(bone).unwrap().as_str().to_owned();
+        let matrix = world.get::<GlobalTransform>(bone).unwrap().to_matrix();
+        assert!(joints.insert(name, matrix.to_cols_array()).is_none());
+    }
+    let (_, ball_pose, mesh) = world
+        .query_filtered::<(&ChildOf, &GlobalTransform, &Mesh3d), With<hearthling::ferracotta::birth::Ball>>()
+        .iter(world)
+        .find(|(parent, ..)| world.get::<LiveCareObject>(parent.parent()).is_some_and(|obj| obj.0 == id))
+        .expect("the held ball has a visible mesh");
+    let center = ball_pose.translation();
+    // The nominal grip radius does not include the ripples in the wet clay.
+    let mesh = world.resource::<Assets<Mesh>>().get(&mesh.0).expect("held clay mesh");
+    hearthling::ferracotta::birth::check_held_clay(design, mesh);
+    let Some(bevy::mesh::VertexAttributeValues::Float32x3(vertices)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+        panic!("missing clay positions");
+    };
+    let indices: Vec<_> = mesh.indices().expect("indexed clay").iter().collect();
+    let hand = world.resource::<god_hand::HandInteraction>();
+    assert_eq!(hand.held, Some(id));
+    assert_eq!(hand.grip_radius, live_food_projection::CLAY_RADIUS);
+    let contact = hand.position.expect("contact with the clay ball");
+    let report = serde_json::json!({
+        "ball": id.raw(), "center": center.to_array(), "radius": hand.grip_radius,
+        "contact": contact.to_array(), "hand_scale": scale, "anchor": anchor.to_array(),
+        "material": material, "joints": joints, "clay": {
+            "transform": ball_pose.to_matrix().to_cols_array(), "vertices": vertices, "indices": indices
+        }
+    });
+    std::fs::write(folder().join("carry-ball.json"), serde_json::to_vec(&report).unwrap()).unwrap();
+}
+
 #[derive(Default)]
 struct Playback {
     frame: u32,
+    founder: Option<WorldEntityId>,
     start: Option<Vec3>,
     walking: bool,
     before: Option<Quat>,
@@ -50,11 +124,23 @@ struct Playback {
     previous_balls: usize,
     pickup_cursor: Option<Vec2>,
     pickup_at: Option<Vec2>,
+    refocus: u32,
+    drop_site: usize,
     ball: Option<WorldEntityId>,
     show_grip_at: f64,
+    grip_wait: u32,
+    grip_frames: u32,
     design: Option<Arc<bevy_ferracotta::ferracotta_core::CreatureBlueprint>>,
     kiln: Option<Vec3>,
     shots: usize,
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct StudioInput<'w, 's> {
+    card: Option<Res<'w, WorkshopCard>>,
+    bank: Option<Res<'w, bevy_ferracotta::StudioFormBank>>,
+    drops: MessageWriter<'w, FileDragAndDrop>,
+    labels: Query<'w, 's, (&'static Text, &'static ComputedNode, &'static bevy::ui::UiGlobalTransform)>,
 }
 
 // The real desktop runner hands its runtime to a worker between updates.
@@ -63,27 +149,47 @@ struct Playback {
 // simulation ticks. Keep all test focus and input inside this hidden window.
 fn virtual_window(
     mut commands: Commands,
-    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     studio: Res<bevy_ferracotta::StudioSession>,
+    cursor: Res<IslandCursor>,
     mut count: Local<usize>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
+    mut editor: StudioInput,
 ) {
-    let mut primary = windows.single_mut().unwrap();
+    let (window, mut primary) = windows.single_mut().unwrap();
     let w = primary.bypass_change_detection();
     w.focused = true;
     if studio.is_open() {
         *count += 1;
-        let size = w.size();
+        if let Some(card) = editor.card.as_deref() {
+            if *count == 8 {
+                editor.drops.write(FileDragAndDrop::DroppedFile { window, path_buf: card.path.clone() });
+            }
+            if *count == 45 {
+                let bank = editor.bank.as_deref().expect("Studio form bank");
+                assert!(bank.pack_for_save() == card.family, "Studio did not import the dropped family");
+            }
+        }
         if *count == 45 {
             commands.spawn(Screenshot::primary_window()).observe(save_to_disk(folder().join("studio.png")));
         }
-        if *count >= 50 {
-            w.set_cursor_position(Some(Vec2::new(229., 45.) * (size.x / 1280.).min(size.y / 760.)));
+        if (50..=55).contains(&*count) {
+            // File buttons in a card-enabled session change the toolbar width.
+            // Point at the actual label in physical pixels, then convert to the window's logical units.
+            let (_, _, button) = editor
+                .labels
+                .iter()
+                .find(|(text, node, _)| text.as_str() == "Create ball" && node.size().min_element() > 0.)
+                .expect("visible Create ball button");
+            let cursor = button.translation / w.scale_factor();
+            w.set_cursor_position(Some(cursor));
         }
         if *count == 55 {
             mouse.press(MouseButton::Left);
         }
         assert!(*count < 100, "Studio did not respond to Create ball");
+    } else {
+        w.set_cursor_position(cursor.0);
     }
     if *count == 55 && !studio.is_open() || *count == 56 {
         mouse.release(MouseButton::Left);
@@ -123,6 +229,7 @@ fn input(world: &mut World, mut state: Local<Playback>) {
     let scene = world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world();
     let lead = scene.led_creature();
     let held = scene.player_held_object();
+    let feet = scene.entity(id).map(|o| Vec2::new(o.position.x, o.position.z));
     let eggs = scene.island_dressing_state().unwrap().eggs.len();
     let stored = scene.island_dressing_state().unwrap().satchel.len();
     let frame = state.frame;
@@ -130,23 +237,50 @@ fn input(world: &mut World, mut state: Local<Playback>) {
     let window = world.query_filtered::<&Window, With<PrimaryWindow>>().single(world).unwrap();
     let size = window.size();
     let cursor = match frame {
-        34..=39 | 64..=65 => position(world, p + Vec3::Y * 0.35),
+        34..=37 | 63..=65 => {
+            // A running founder can move out of the close-up while the camera settles.
+            // Reframe it and wait for a real hover before starting either gesture.
+            let at = p + Vec3::Y * 0.35;
+            let hit = world.resource::<Fvr03ProductionVoxelSelectionResource>().hovered;
+            let poised = !matches!(frame, 37 | 65) || hit.is_some_and(|h| h.stable_id == Some(id));
+            let Some(cursor) =
+                position(world, at).filter(|c| poised && (*c / size - Vec2::splat(0.5)).abs().max_element() < 0.36)
+            else {
+                state.refocus += 1;
+                assert!(state.refocus <= 12, "could not point at the founder, hovered {hit:?}");
+                aim(world, at, Vec3::new(0.4, 2.6, 4.5));
+                state.frame = if frame < 40 { 34 } else { 63 };
+                return;
+            };
+            cursor
+        }
+        38..=39 => position(world, p + Vec3::Y * 0.35).unwrap_or(size * 0.5),
         66..=68 => state.pickup_cursor.unwrap(),
         40..=59 => size * Vec2::new(0.82, 0.58),
-        69..=80 => size * Vec2::new(0.63, 0.54),
+        69..=72 => size * Vec2::new(0.63, 0.54),
+        73..=80 => {
+            // The Kiln can lie under the pointer after leading the founder.
+            // Move to open ground before clicking, as the red placement ring requires.
+            let sites = [[0.48, 0.71], [0.32, 0.57], [0.58, 0.73], [0.27, 0.66], [0.77, 0.69]];
+            size * Vec2::from(*sites.get(state.drop_site).expect("no clear place to release the founder"))
+        }
         84..=88 => size * Vec2::new(0.76, 0.39),
         89..=92 => size * Vec2::new(0.44, 0.61),
-        110..=113 => Vec2::new(229., 45.) * (size.x / 1280.).min(size.y / 760.),
-        129..=135 => size * Vec2::new(0.48, 0.59),
+        129..=135 => {
+            let sites = [[0.48, 0.76], [0.38, 0.72], [0.62, 0.76], [0.42, 0.74], [0.68, 0.69]];
+            size * Vec2::from(*sites.get(state.drop_site).expect("no clear place for the ball"))
+        }
         _ => size * Vec2::new(0.66, 0.48),
     };
     // Feed only Bevy's virtual input state. Winit never receives focus or
     // position requests. The OS cursor remains on the user's own desktop.
+    world.resource_mut::<IslandCursor>().0 = Some(cursor);
     let mut primary = world.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(world).unwrap();
     let w = primary.bypass_change_detection();
     w.focused = true;
     w.set_cursor_position(Some(cursor));
     if frame == 0 {
+        state.founder = Some(id);
         let mut clock = world.resource_mut::<ProductionGpuBrainTickScheduleResource>();
         if clock.is_paused() {
             clock.toggle_playback();
@@ -209,10 +343,6 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             if world.query::<&god_hand::HandPlayer>().iter(world).next().is_none() {
                 state.errors.push("hand skeleton missing");
             }
-            if !world.query_filtered::<&bevy::gltf::GltfMaterialName, With<MeshMaterial3d<bevy_ferracotta::CreatureSurfaceMaterial>>>()
-                .iter(world).any(|n| &**n=="Kiln red | burnished slip") {
-                state.errors.push("the hand is missing its Ferracotta clay material");
-            }
             shot(world, "hover");
         }
         37 => {
@@ -254,7 +384,7 @@ fn input(world: &mut World, mut state: Local<Playback>) {
         }
         65 => {
             state.pickup_cursor = Some(cursor);
-            state.pickup_at = Some(p.xz());
+            state.pickup_at = feet;
             world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
             world.resource_mut::<ButtonInput<MouseButton>>().press(right);
         }
@@ -266,7 +396,7 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             world.resource_mut::<ButtonInput<MouseButton>>().release(right);
         }
         68 => {
-            if state.pickup_at.unwrap().distance(p.xz()) > 0.15 {
+            if state.pickup_at.unwrap().distance(feet.unwrap()) > 0.15 {
                 state.errors.push("the initial lift jumped to a tile behind the creature");
             }
             shot(world, "lift");
@@ -276,6 +406,10 @@ fn input(world: &mut World, mut state: Local<Playback>) {
                 state.errors.push("a stationary Shift + right-click did not keep the creature in hand");
             }
             shot(world, "carry");
+        }
+        75 if world.resource::<god_hand::HandInteraction>().placement_valid == Some(false) => {
+            state.drop_site += 1;
+            state.frame = 73;
         }
         75 => world.resource_mut::<ButtonInput<MouseButton>>().press(left),
         76 => world.resource_mut::<ButtonInput<MouseButton>>().release(left),
@@ -329,10 +463,15 @@ fn input(world: &mut World, mut state: Local<Playback>) {
                 live.runtime.begin_player_hold(ball).unwrap();
                 world.resource_mut::<god_hand::HandInteraction>().pin(ball);
             }
+            if let Some(card) = world.get_resource::<WorkshopCard>() {
+                assert!(state.design.as_deref() == Some(&card.family), "Create ball changed the family");
+                eprintln!("Studio ball family {}", state.design.as_deref().unwrap().digest_hex());
+            }
             world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
         }
         122 => world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyX),
         128 => {
+            state.drop_site = 0;
             if stored != 1 {
                 state.errors.push("ball did not reach inventory");
             }
@@ -341,7 +480,7 @@ fn input(world: &mut World, mut state: Local<Playback>) {
         129 => {
             let scene = world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world();
             let ground = scene.terrain().unwrap().surface().bed_height(94., 194.).unwrap();
-            aim(world, Vec3::new(94., ground, 194.), Vec3::new(0.3, 2.9, 3.7));
+            aim(world, Vec3::new(94., ground, 194.), Vec3::new(0.3, 4.1, 4.6));
         }
         131 => {
             let slot = world
@@ -358,15 +497,42 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             assert_eq!(held, state.ball);
             assert_eq!(stored, 0);
             world.resource_mut::<ButtonInput<MouseButton>>().release(left);
-            state.show_grip_at = world.resource::<Time<Real>>().elapsed_secs_f64() + 0.6;
         }
         133 => {
-            // Settle the live fingers around the actual Studio ball, including
-            // the close-zoom offset, before dropping it for Kiln selection.
+            // The satchel captures the pointer through the release. A slow
+            // frame can span the whole grip animation while the hand is hidden.
             assert_eq!(held, state.ball);
-            if world.resource::<Time<Real>>().elapsed_secs_f64() < state.show_grip_at {
+            let visible = *world.query_filtered::<&Visibility, With<god_hand::HandPlayer>>().single(world).unwrap()
+                != Visibility::Hidden;
+            let grip = world.resource::<god_hand::HandInteraction>();
+            let now = world.resource::<Time<Real>>().elapsed_secs_f64();
+            state.grip_wait += 1;
+            if state.grip_wait == 1 || state.grip_wait % 12 == 0 {
+                eprintln!(
+                    "Satchel grip: visible {visible}, contact {:?}, placement {:?}, radius {}",
+                    grip.position, grip.placement_valid, grip.grip_radius
+                );
+            }
+            assert!(state.grip_wait < 90, "the satchel did not return the ball to the visible hand");
+            if visible && grip.placement_valid == Some(false) {
+                state.drop_site += 1;
+            }
+            if visible
+                && grip.placement_valid == Some(true)
+                && grip.position.is_some()
+                && grip.grip_radius == live_food_projection::CLAY_RADIUS
+            {
+                if state.grip_frames == 0 {
+                    state.show_grip_at = now + 0.6;
+                }
+                state.grip_frames += 1;
+            } else {
+                state.grip_frames = 0;
+            }
+            if state.grip_frames < 10 || now < state.show_grip_at {
                 state.frame = 133;
             } else {
+                record_carry(world, held.expect("ball in the Shaper's hand"), state.design.as_deref().unwrap());
                 shot(world, "carry-ball");
             }
         }
@@ -404,12 +570,36 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             );
             aim(world, state.kiln.unwrap() + Vec3::Y * 0.35, Vec3::new(1.4, 1.6, 3.2));
         }
-        182 => shot(world, "awake"),
+        178..=182 => {
+            let (_, child) = world
+                .query::<(&Fvr04ProductionCreatureVisualMarker, &Transform)>()
+                .iter(world)
+                .find(|(m, _)| Some(m.stable_id) != state.founder)
+                .expect("newborn on the island");
+            let at = child.translation + Vec3::Y * 0.24;
+            let outward = (at - state.kiln.unwrap()).xz().normalize_or(Vec2::Y);
+            aim(world, at, Vec3::new(outward.x * 2.2, 1.4, outward.y * 2.2));
+            if frame == 182 {
+                shot(world, "awake");
+            }
+        }
         205 => {
             assert_eq!(eggs, state.previous_balls);
+            let (child, skin) = world
+                .query_filtered::<(&Fvr04ProductionCreatureVisualMarker, &CreatureBlueprintComponent), With<CreatureVisualRig>>()
+                .iter(world)
+                .find(|(m, _)| Some(m.stable_id) != state.founder)
+                .expect("a new creature with a rendered rig");
             let scene = world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world();
             let forms = &scene.island_dressing_state().unwrap().clay_forms;
-            assert!(forms.len() >= 2 && state.design.as_ref().is_some_and(|bp| forms.values().any(|v| v == bp)));
+            let saved = forms.get(&child.organism_id.raw()).expect("newborn has a saved Studio family");
+            assert!(forms.len() >= 2 && state.design.as_ref() == Some(saved));
+            if world.contains_resource::<WorkshopCard>() {
+                let baby = saved.variants.as_ref().unwrap().baby.as_ref();
+                assert!(baby == &skin.blueprint, "the rendered newborn differs from the card's baby");
+                eprintln!("Awakened family {}", saved.digest_hex());
+                eprintln!("Rendered baby {} on organism {}", skin.blueprint.digest_hex(), child.organism_id.raw());
+            }
             assert!(world.query::<&Fvr04ProductionCreatureVisualMarker>().iter(world).count() >= 2);
             assert!(state.errors.is_empty(), "{:?}", state.errors);
             world.resource::<Finished>().0.store(true, Ordering::Relaxed);
@@ -442,6 +632,11 @@ fn workshop_playthrough() {
     launch.ui_settings_path = Some(session.join("settings.json"));
     launch.run_mode = Some(crate::ProductionRunMode::OneX);
     let (mut app, _) = crate::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
+    if let Some(path) = std::env::var_os("QUALIA_WORKSHOP_CARD").map(PathBuf::from) {
+        let family = bevy_ferracotta::decode_card(&std::fs::read(&path).unwrap()).expect("editable PNG family");
+        assert!(family.variants.is_some(), "provide a complete five-form family");
+        app.insert_resource(WorkshopCard { path, family });
+    }
     let world = app.world_mut();
     let mut win = world.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(world).unwrap();
     win.visible = false;
@@ -449,6 +644,7 @@ fn workshop_playthrough() {
     win.mode = bevy::window::WindowMode::Windowed;
     let done = Finished::default();
     app.insert_resource(done.clone())
+        .init_resource::<IslandCursor>()
         .insert_resource(menu::MenuState::default())
         .add_systems(PreUpdate, virtual_window.after(bevy::input::InputSystems))
         .add_systems(Update, input.before(ProductionVoxelPresentationSet::Input))
