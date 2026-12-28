@@ -164,6 +164,15 @@ fn mouse_grows_siblings_bends_by_wheel_and_ring_and_paints_without_changing_pigm
     let clip = &blueprint(w, actor).design.rig.as_ref().unwrap().animations[0];
     assert_eq!(clip.keys.len(), 2);
     assert!(!clip.eyelids);
+    for size in [Vec2::new(1280., 760.), Vec2::new(1920., 1080.)] {
+        let controls = items(w, actor, size);
+        let next = controls.iter().find(|c| c.action == Some(act(A::StepKey(true)))).unwrap();
+        let tooltip = Vec2::new(135., 34.) * scale(size);
+        let origin = tip_origin(size, next.rect.center(), tooltip, &controls);
+        let bounds = Rect::from_corners(origin, origin + tooltip);
+        assert!(origin.x > size.x * 0.5 && bounds.max.x < next.rect.min.x);
+        assert!(!controls.iter().any(|c| c.action.is_some() && !bounds.intersect(c.rect).is_empty()));
+    }
     click(w, act(A::Eyelids));
     assert!(blueprint(w, actor).design.rig.as_ref().unwrap().animations[0].eyelids);
     click(w, act(A::Eyelids));

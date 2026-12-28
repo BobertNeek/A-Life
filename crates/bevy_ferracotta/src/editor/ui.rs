@@ -398,6 +398,10 @@ fn tip_origin(size: Vec2, pos: Vec2, tip: Vec2, items: &[Cell]) -> Vec2 {
     let right = pos.x + 20.;
     let below = pos.y + 24.;
     let above = pos.y - tip.y - 22.;
+    // Wide rig panels can fill the first four choices. Try the inner
+    // edge of the same panel before jumping across the creature.
+    let inset = 310. * scale(size);
+    let rails = if pos.x > size.x * 0.5 { [size.x - inset - tip.x, inset] } else { [inset, size.x - inset - tip.x] };
     let mut best = (f32::INFINITY, Vec2::ZERO);
     for p in [
         at(right, below),
@@ -405,7 +409,8 @@ fn tip_origin(size: Vec2, pos: Vec2, tip: Vec2, items: &[Cell]) -> Vec2 {
         at(right, above),
         at(left, above),
         at(size.x - 180. * scale(size) - tip.x, below),
-        at(310. * scale(size), below),
+        at(rails[0], pos.y - tip.y * 0.5),
+        at(rails[1], pos.y - tip.y * 0.5),
         at(pos.x - tip.x * 0.5, 96. * scale(size)),
         at(pos.x - tip.x * 0.5, size.y - 96. * scale(size) - tip.y),
     ] {
