@@ -102,7 +102,7 @@ fn compare_tide_crabs_at_wildlife_scale() {
             }
             let index = state.ready.saturating_sub(12) / 3;
             let walk = state.ready >= 12 && index < STEPS;
-            if actor.joints.is_empty() || state.ready % 3 == 0 {
+            if actor.joints.is_empty() || state.ready.is_multiple_of(3) {
                 // Advance the live stride by distance, keeping the stage fixed.
                 let mut next = actor.target;
                 if walk {

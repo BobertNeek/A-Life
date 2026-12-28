@@ -299,6 +299,10 @@ impl Walk {
                 let saved = std::fs::read_to_string(folder.join("state.json")).unwrap();
                 let current = checkpoint(w);
                 assert_eq!(saved, serde_json::to_string_pretty(&current).unwrap());
+                if w.contains_resource::<WorkshopCard>() {
+                    let child = scene(w).organism_entity_ids().into_iter().map(|(id, _)| id).max().unwrap();
+                    workshop::verify_rendered_card(w, child);
+                }
                 eprintln!("fresh-process reload matched {current}");
                 authority(w);
                 shot(w, "22-restored");
@@ -409,6 +413,7 @@ fn care_walkthrough() {
     }
     launch.app_launch.asset_root = assets;
     let (mut app, _) = crate::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
+    load_workshop_card(&mut app);
     let world = app.world_mut();
     let mut win = world.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(world).unwrap();
     win.visible = false;

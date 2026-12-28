@@ -146,7 +146,7 @@ fn render_studio_family_stride_and_clip() {
             }
             let index = (tick - 12) / 3;
             if index < total {
-                if (tick - 12) % 3 == 0 {
+                if (tick - 12).is_multiple_of(3) {
                     let phase = (index % STEPS) as f32 / STEPS as f32;
                     for (id, skin, mut driver) in &mut drivers {
                         if index < STEPS {

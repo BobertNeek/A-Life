@@ -5,6 +5,7 @@ pub(super) enum Step {
     Studio,
     OpenStudio,
     Design,
+    CardReady,
     Create,
     Ball,
     GrabBall,
@@ -41,7 +42,6 @@ impl Walk {
         use Step::*;
         let hover = w.resource::<Fvr03ProductionVoxelSelectionResource>().hovered.and_then(|t| t.stable_id);
         let hand = scene(w).player_held_object();
-        let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
         let dressing = scene(w).island_dressing_state().unwrap();
         let kiln = w.resource::<hearthling::ferracotta::kiln::Kiln>().active();
         let studio = w.resource::<bevy_ferracotta::StudioSession>().is_open();
@@ -71,7 +71,27 @@ impl Walk {
                     return wait;
                 }
                 assert!(dressing.eggs.is_empty());
-                c.at = Vec2::new(229., 45.) * (size.x / 1280.).min(size.y / 760.);
+                if let Some(card) = w.get_resource::<WorkshopCard>() {
+                    let path_buf = card.path.clone();
+                    let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+                    w.write_message(FileDragAndDrop::DroppedFile { window, path_buf });
+                }
+                CardReady
+            }
+            CardReady => {
+                assert!(studio && dressing.eggs.is_empty());
+                if let Some(card) = w.get_resource::<WorkshopCard>() {
+                    // Decoding runs asynchronously. Click only after the full
+                    // family is installed, even when a card has a large mesh.
+                    let bank = w.resource::<bevy_ferracotta::StudioFormBank>();
+                    if bank.pack_for_save() != card.family {
+                        return wait;
+                    }
+                    eprintln!("Studio loaded editable family {}", card.family.digest_hex());
+                }
+                // The card-enabled toolbar reserves the former location for
+                // file controls. Use the layout that actually reached the screen.
+                c.at = button(w, "Create ball");
                 shot(w, "13-studio");
                 Create
             }
@@ -92,6 +112,9 @@ impl Walk {
                 self.ball = Some(WorldEntityId(key));
                 self.remaining = egg.hatch_at.raw() - tick;
                 self.design = Some(egg.form.clone().unwrap());
+                if let Some(card) = w.get_resource::<WorkshopCard>() {
+                    assert!(self.design.as_deref() == Some(&card.family), "created ball changed the editable family");
+                }
                 assert!(self.remaining > 8);
                 eprintln!(
                     "created clay ball {key} at {:?}, {} ticks to awakening",
@@ -253,6 +276,9 @@ impl Walk {
                     return wait;
                 }
                 assert_eq!(w.query::<&Fvr04ProductionCreatureVisualMarker>().iter(w).count(), 5);
+                if w.contains_resource::<WorkshopCard>() {
+                    verify_rendered_card(w, self.birth.unwrap());
+                }
                 shot(w, "21-newborn");
                 authority(w);
                 return Stage::Save;
@@ -260,4 +286,24 @@ impl Walk {
         };
         Stage::Workshop(next)
     }
+}
+
+pub(super) fn verify_rendered_card(w: &mut World, child: OrganismId) {
+    let mut query = w
+        .query_filtered::<(&Fvr04ProductionCreatureVisualMarker, &CreatureBlueprintComponent), With<CreatureVisualRig>>(
+        );
+    let (_, skin) = query.iter(w).find(|(m, _)| m.organism_id == child).expect("newborn rig");
+    let card = &w.resource::<WorkshopCard>().family;
+    let forms = &scene(w).island_dressing_state().unwrap().clay_forms;
+    assert!(
+        forms.get(&child.raw()).is_some_and(|family| family.as_ref() == card),
+        "saved family differs from the card"
+    );
+    assert!(card.variants.as_ref().unwrap().baby.as_ref() == &skin.blueprint, "rendered newborn differs from the card");
+    eprintln!(
+        "Verified organism {} family {} and rendered baby {}",
+        child.raw(),
+        card.digest_hex(),
+        skin.blueprint.digest_hex()
+    );
 }

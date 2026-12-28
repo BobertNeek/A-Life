@@ -34,6 +34,14 @@ struct WorkshopCard {
     family: bevy_ferracotta::ferracotta_core::CreatureBlueprint,
 }
 
+fn load_workshop_card(app: &mut App) {
+    if let Some(path) = std::env::var_os("QUALIA_WORKSHOP_CARD").map(PathBuf::from) {
+        let family = bevy_ferracotta::decode_card(&std::fs::read(&path).unwrap()).expect("editable PNG family");
+        assert!(family.variants.is_some(), "provide a complete five-form family");
+        app.insert_resource(WorkshopCard { path, family });
+    }
+}
+
 fn aim(world: &mut World, at: Vec3, offset: Vec3) {
     world.resource_mut::<Fvr04ProductionCreatureFollowResource>().enabled = false;
     // Match production CameraTravel::cancel so an in-flight orchard HandFocus or
@@ -691,11 +699,7 @@ fn workshop_playthrough() {
     launch.ui_settings_path = Some(session.join("settings.json"));
     launch.run_mode = Some(crate::ProductionRunMode::OneX);
     let (mut app, _) = crate::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
-    if let Some(path) = std::env::var_os("QUALIA_WORKSHOP_CARD").map(PathBuf::from) {
-        let family = bevy_ferracotta::decode_card(&std::fs::read(&path).unwrap()).expect("editable PNG family");
-        assert!(family.variants.is_some(), "provide a complete five-form family");
-        app.insert_resource(WorkshopCard { path, family });
-    }
+    load_workshop_card(&mut app);
     let world = app.world_mut();
     let mut win = world.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(world).unwrap();
     win.visible = false;

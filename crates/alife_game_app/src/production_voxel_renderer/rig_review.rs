@@ -9,7 +9,7 @@ pub(super) fn scene(width: u32, height: u32, aim: Vec3, view_height: f32) -> App
                 file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").to_owned(),
                 ..default()
             })
-            .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
+            .set(bevy::winit::WinitPlugin { run_on_any_thread: true })
             .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
             .set(WindowPlugin {
                 primary_window: Some(Window {
