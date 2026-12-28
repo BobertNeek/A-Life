@@ -483,6 +483,55 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn shaper_ball_play_requires_range_grip_visibility_and_free_ownership() {
+        let mut scene = HeadlessScenarioBuilder::new(191_020)
+            .agent("actor", ORGANISM, Vec3f::ZERO)
+            .agent("peer", OrganismId(2), Vec3f::new(-0.7, 0., 0.))
+            .build()
+            .unwrap();
+        let ball = scene.spawn_toy("ball", Vec3f::new(1., 0., 0.), true).unwrap();
+        let actor = scene.entity_id("actor").unwrap();
+        let before = scene.entity(actor).unwrap().position;
+        for (distance, usable) in [
+            (1.080887_f32, true),
+            (1.154269, true),
+            (1.221201, true),
+            (EAT_RADIUS, true),
+            (1.251142, false),
+            (1.70, false),
+        ] {
+            let mut w = scene.clone();
+            w.objects.get_mut(&ball.raw()).unwrap().position = Vec3f::new(distance, 0., 0.);
+            let play = w.apply_command(&command(HeadlessActionIds::PLAY, ball)).unwrap();
+            assert_eq!(play.phase == ActionPhase::Completed, usable);
+            assert_eq!(play.body_event.play_stimulation > 0., usable);
+            assert_eq!(w.entity(ball).unwrap().carried_by, usable.then_some(ORGANISM));
+            assert_eq!(w.entity(actor).unwrap().position, before);
+        }
+        let mut held = scene.clone();
+        held.objects.get_mut(&ball.raw()).unwrap().position = Vec3f::new(-0.3, 0., 0.);
+        let mut grasp = command(HeadlessActionIds::GRAB, ball);
+        grasp.organism_id = OrganismId(2);
+        assert_eq!(held.apply_command(&grasp).unwrap().phase, ActionPhase::Completed);
+        let ball_at = held.entity(ball).unwrap().position;
+        assert!(distance(before, ball_at) < EAT_RADIUS);
+        let play = held.apply_command(&command(HeadlessActionIds::PLAY, ball)).unwrap();
+        assert_ne!(play.phase, ActionPhase::Completed);
+        assert_eq!(held.entity(ball).unwrap().carried_by, Some(OrganismId(2)));
+        assert_eq!(held.entity(ball).unwrap().position, ball_at);
+        let mut occluded = HeadlessScenarioBuilder::new(191_021)
+            .agent("actor", ORGANISM, Vec3f::ZERO)
+            .obstacle("block", Vec3f::new(0.5, 0., 0.), 0.14)
+            .build()
+            .unwrap();
+        let other = occluded.spawn_toy("toy", Vec3f::new(1.1, 0., 0.), true).unwrap();
+        let play = occluded.apply_command(&command(HeadlessActionIds::PLAY, other)).unwrap();
+        assert_ne!(play.phase, ActionPhase::Completed);
+        assert_eq!(occluded.entity(other).unwrap().carried_by, None);
+        assert_eq!(play.body_event.play_stimulation, 0.);
+    }
+
+    #[test]
     fn switching_activity_places_acquires_and_takes_first_bite_atomically() {
         let (mut world, ball, food) = world();
         let food_before = world.entity(food).unwrap().position;
