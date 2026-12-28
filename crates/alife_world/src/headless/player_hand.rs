@@ -395,6 +395,14 @@ impl HeadlessWorld {
         object.grounded_physical.velocity = Vec3f::ZERO;
         if let Some(organism) = organism {
             self.sync_carried_pose(organism)?;
+            // Shelter describes the occupied floor, including while paused.
+            // A subsequent Shaper edit must not be the first thing to notice
+            // that the hand lifted a resident out from under a roof.
+            let shelter = self.village_shelter(position);
+            if let Some(body) = self.island_life.as_mut().and_then(|life| life.bodies.get_mut(&organism.raw())) {
+                body.last_position = position;
+                body.shelter = shelter;
+            }
         }
         self.rebuild_ecology_metrics();
         Ok(())
