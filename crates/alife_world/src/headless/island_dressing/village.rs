@@ -242,6 +242,13 @@ impl HeadlessWorld {
         {
             return Err("Unknown structure");
         }
+        if moving
+            .and_then(|id| self.entity_id(&piece_label(id, p)))
+            .and_then(|id| self.entity(id))
+            .is_some_and(|o| o.carried_by.is_some())
+        {
+            return Err("In a creature's hands");
+        }
         let [w, h] = p.extent();
         let (s, c) = p.yaw.sin_cos();
         for a in [-w, w] {
@@ -497,6 +504,10 @@ impl HeadlessWorld {
         Ok(())
     }
     pub(in crate::headless) fn village_shelter(&self, p: Vec3f) -> Option<crate::IslandShelter> {
+        self.island_floor_contact(p)?;
+        self.village_cover(p)
+    }
+    pub(in crate::headless) fn village_cover(&self, p: Vec3f) -> Option<crate::IslandShelter> {
         let Some(v) = self.village() else { return super::super::island_life::shelter_at(p, self.pavilion_xz()) };
         if v.pieces
             .iter()
@@ -518,12 +529,12 @@ impl HeadlessWorld {
     }
     pub(in crate::headless) fn village_warmth(&self, p: Vec3f, r: f32) -> bool {
         self.village().map_or_else(
-            || crate::sanctuary::within(p, self.hearth_xz(), r),
+            || self.near_ground_source(p, self.hearth_xz(), r),
             |v| {
                 v.pieces.iter().any(|(id, q)| {
                     q.kind == "hearth_pavilion"
                         && !v.forming.contains_key(id)
-                        && crate::sanctuary::within(p, q.hearth(), r)
+                        && self.near_ground_source(p, q.hearth(), r)
                 })
             },
         )
@@ -694,6 +705,11 @@ impl HeadlessWorld {
         let [x, z] = if fire { p.hearth() } else { [p.x, p.z] };
         let pos = Vec3f::new(x, self.terrain().unwrap().surface().height(x, z).unwrap_or(0.), z);
         if let Some(existing) = self.entity_id(&name) {
+            // Restoring a design bypasses preview. It must not teleport the
+            // physical source while its owner retains the same grip.
+            if self.entity(existing).is_some_and(|o| o.carried_by.is_some()) {
+                return Err(ScaffoldContractError::InvalidActionDecision);
+            }
             self.editor_move_object(existing, pos)?;
             if let Some(c) = self.dressing_mut().care.get_mut(&existing.raw()) {
                 c.yaw = p.yaw;
@@ -727,23 +743,38 @@ impl HeadlessWorld {
             let name = format!("village-fruit-{id}");
             if self.entity_id(&name).is_none() {
                 let terrain = self.terrain().unwrap();
+                // Terrain walkability alone misses trunks, rocks and hearths.
+                // Only test solids when fruit is due. An obstructed site can
+                // produce on the usual retry after the obstruction is removed.
+                const FRUIT_RADIUS: f32 = 0.2;
+                let open = |x, z| {
+                    terrain.walkable(x, z)
+                        && terrain.surface().height(x, z).is_some_and(|y| {
+                            let at = Vec3f::new(x, y, z);
+                            self.objects.values().all(|o| {
+                                o.kind != WorldObjectKind::Obstacle
+                                    || o.consumed
+                                    || distance(o.position, at) > o.radius + FRUIT_RADIUS
+                            })
+                        })
+                };
                 let mut site = None;
                 'search: for radius in [0.7_f32, 1.2] {
                     for step in 0..8 {
                         let angle = p.yaw + step as f32 * std::f32::consts::FRAC_PI_4;
                         let x = p.x + radius * angle.cos();
                         let z = p.z + radius * angle.sin();
-                        if terrain.walkable(x, z) {
+                        if open(x, z) {
                             site = Some((x, z));
                             break 'search;
                         }
                     }
                 }
-                if site.is_none() && !is_tree(&p.kind) && terrain.walkable(p.x, p.z) {
+                if site.is_none() && !is_tree(&p.kind) && open(p.x, p.z) {
                     site = Some((p.x, p.z));
                 }
                 if let Some((x, z)) = site {
-                    self.grow_fruit(name, Vec3f::new(x, 0., z), 0.2, variety)?;
+                    self.grow_fruit(name, Vec3f::new(x, 0., z), FRUIT_RADIUS, variety)?;
                 }
             }
         }
@@ -1513,6 +1544,86 @@ mod tests {
         assert_eq!(w.village_shelter(inside2), Some(crate::IslandShelter::Pavilion));
         let near_old = Vec3f::new(orig_hearth[0] + 0.9, 0., orig_hearth[1]);
         assert!(!w.village_warmth(near_old, crate::headless::island_life::PAVILION_HEARTH_WARMTH_RADIUS));
+    }
+
+    #[test]
+    fn shaper_move_and_undo_cannot_teleport_a_carried_lantern() {
+        let mut w = world();
+        let first = free(&w, "camp_lantern");
+        w.shape_island(Shape::Place(first.clone(), None)).unwrap();
+        let id = w.village_snapshot().latest();
+        w.advance_shaping(3., Some(id), None).unwrap();
+        let second = free(&w, "camp_lantern");
+        let undo = w.shape_island(Shape::Place(second.clone(), Some(id))).unwrap();
+        let lamp = w.entity_id(&piece_label(id, &second)).unwrap();
+        let org = OrganismId(1);
+        let agent = w.agent_for(org).unwrap().id;
+        w.editor_move_object(agent, w.entity(lamp).unwrap().position).unwrap();
+        let grab =
+            HeadlessWorldCommand::structured(org, HeadlessActionIds::GRAB, ActionKind::Interact, Some(lamp), None)
+                .unwrap();
+        assert!(w.apply_command(&grab).unwrap().execution.succeeded);
+        let held = w.entity(lamp).unwrap().position;
+        let design = w.village_snapshot();
+        assert!(w.preview_piece(&first, Some(id)).is_err());
+        assert!(w.restore_village(undo).is_err());
+        assert_eq!(w.village_snapshot(), design);
+        assert_eq!(w.entity(lamp).unwrap().carried_by, Some(org));
+        assert_eq!(w.entity(lamp).unwrap().position, held);
+    }
+
+    #[test]
+    fn shaper_water_contact_depends_on_deck_height_even_under_cover() {
+        let mut w = world();
+        let [x, z] = crate::sanctuary::BRIDGE_XZ;
+        let [px, pz] = w.pavilion_xz();
+        let mut v = w.village_snapshot();
+        Arc::make_mut(&mut v).sync_spans();
+        w.dressing_mut().village = Some(v.clone());
+        w.restore_relief().unwrap();
+        let surface = w.terrain().unwrap().surface().clone();
+        let deck = Vec3f::new(x, surface.height(x, z).unwrap(), z);
+        let floor = Vec3f::new(px, surface.height(px, pz).unwrap(), pz);
+        assert!(deck.y - surface.bed_height(x, z).unwrap() > 0.3);
+        let depth = |p: Vec3f, offset: f32| {
+            let k = land::at(p.x, p.z);
+            let [a, b] = land::point(k);
+            (k, p.y + offset - surface.bed_height(a, b).unwrap())
+        };
+        for offset in [-0.08, 0.08] {
+            let water = Arc::make_mut(&mut Arc::make_mut(&mut v).water);
+            water.depth.extend([depth(deck, offset), depth(floor, 0.12)]);
+            w.dressing_mut().village = Some(v.clone());
+            w.restore_relief().unwrap();
+            assert_eq!(w.island_water_at(x, z), Some(crate::IslandWater::Fresh));
+            let site = w.island_thermal_site(deck).unwrap();
+            assert_eq!(site.water.is_some(), offset > 0.);
+            let roof = w.island_thermal_site(floor).unwrap();
+            assert!(!roof.outside && roof.water.is_some());
+        }
+    }
+
+    #[test]
+    fn shaper_fruit_waits_for_physical_space_then_regrows_at_the_plant() {
+        let mut w = world();
+        let mut p = free(&w, "camp_lantern");
+        p.kind = "sunberry_bush".into();
+        let id = w.village_snapshot().latest() + 1;
+        let name = format!("village-fruit-{id}");
+        let pos = Vec3f::new(p.x, 0., p.z);
+        w.spawn_solid("fruit-blocker".into(), pos, 4., false).unwrap();
+        let blocker = w.entity_id("fruit-blocker").unwrap();
+        w.grow_produce(id, &p).unwrap();
+        assert!(w.entity_id(&name).is_none());
+        w.editor_remove_object(blocker).unwrap();
+        w.grow_produce(id, &p).unwrap();
+        let fruit = w.entity_id(&name).unwrap();
+        assert_eq!(w.island_food(fruit).unwrap().variety, FoodVariety::Sunberry);
+        let at = w.entity(fruit).unwrap().position;
+        assert!(w.terrain().unwrap().walkable(at.x, at.z));
+        assert!(w.objects.values().all(|o| !o.blocks_position(at)));
+        w.grow_produce(id, &p).unwrap();
+        assert_eq!(w.entity_id(&name), Some(fruit));
     }
 
     #[test]

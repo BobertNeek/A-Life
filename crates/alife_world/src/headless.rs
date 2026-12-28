@@ -1622,11 +1622,8 @@ impl HeadlessWorld {
         let climate = self.island_climate?;
         let terrain = self.terrain.as_ref()?;
         crate::island_climate::water_at(terrain, x, z).or_else(|| {
-            (climate.weather == crate::IslandWeather::Rain
-                && crate::sanctuary::RAIN_PUDDLES
-                    .iter()
-                    .any(|(center, radius)| crate::sanctuary::within(Vec3f::new(x, 0., z), *center, *radius)))
-            .then_some(crate::IslandWater::Fresh)
+            (climate.weather == crate::IslandWeather::Rain && crate::sanctuary::rain_puddle(x, z))
+                .then_some(crate::IslandWater::Fresh)
         })
     }
     pub fn island_microclimate_at(&self, x: f32, z: f32) -> Option<&crate::ZoneMicroclimate> {
@@ -3686,6 +3683,9 @@ impl HeadlessWorld {
         }
         let object = self.objects.remove(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
         self.clear_lead_if_creature(id);
+        if self.last_chime_strike.is_some_and(|(_, source)| source == id) {
+            self.last_chime_strike = None;
+        }
         self.toy_rolls.remove(&id.raw());
         self.detach_pressure_gate_for(id);
         self.remove_island_care(id);
@@ -3736,6 +3736,21 @@ impl HeadlessWorld {
         let object = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
         object.grounded_physical.velocity = displacement;
         object.position = position;
+        if object.kind == WorldObjectKind::ActivityToy && start != position {
+            // An editor move cannot transport a strike or a held pressure edge.
+            if let Some(care) = self
+                .island_life
+                .as_mut()
+                .and_then(|life| life.dressing.as_mut())
+                .and_then(|dressing| dressing.care.get_mut(&id.raw()))
+            {
+                care.struck_at = None;
+                care.pressed = false;
+            }
+            if self.last_chime_strike.is_some_and(|(_, source)| source == id) {
+                self.last_chime_strike = None;
+            }
+        }
         self.toy_rolls.remove(&id.raw());
         self.detach_pressure_gate_for(id);
         if let Some(carrier) = carrier {
@@ -5028,6 +5043,19 @@ impl HeadlessWorld {
             // contract as physical actions below.
             // The contacted object itself must not occlude its own surface.
             let object_distance = distance(observer.position, object.position);
+            // The existing nonvisual query covers the hearing radius even
+            // behind the observer. A sound is neither speech nor social care.
+            if object.kind == WorldObjectKind::ActivityToy && object_distance < DEFAULT_HEARING_RADIUS {
+                if let Some(at) = self.island_care(object.id).and_then(|care| care.struck_at) {
+                    let level = island_dressing::strike_intensity(
+                        sensory.tick,
+                        at,
+                        object_distance,
+                        gain(SensorCapability::Hearing),
+                    );
+                    sensory.channels.auditory_acoustic[0] = sensory.channels.auditory_acoustic[0].max(level);
+                }
+            }
             let mut segment_clear = None;
             let mut is_clear = || {
                 *segment_clear.get_or_insert_with(|| {
@@ -5047,7 +5075,10 @@ impl HeadlessWorld {
             }
             // Island radiant warmth from hearths, volcanic emberstones, and dusk/night lanterns.
             if let Some(climate) = self.island_climate {
-                let radiant_source = if self.is_pavilion_hearth_object(object) {
+                let radiant_source = if object.kind == WorldObjectKind::Obstacle
+                    && object.grounded_physical.surface_temperature > 0.
+                    && self.is_pavilion_hearth_object(object)
+                {
                     Some((
                         island_life::PAVILION_HEARTH_WARMTH_RADIUS,
                         object.grounded_physical.surface_temperature.max(0.0),
