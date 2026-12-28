@@ -436,7 +436,7 @@ impl Trial {
         let save = rt.capture_portable_checkpoint().unwrap();
         assert_eq!(save.world.tick, rt.world.tick());
         save.validate_with_asset_root(root).unwrap();
-        let published = GpuDurableSaveManifest::publish_snapshot(&root.join("awake.json"), root, &save).unwrap();
+        let published = GpuDurableSaveManifest::publish_snapshot(root.join("awake.json"), root, &save).unwrap();
         assert_eq!(published.save, save);
         for c in &save.creatures {
             assert_eq!(c.brain_class, BrainScaleTier::Standard2048);
