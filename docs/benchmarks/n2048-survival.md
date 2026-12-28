@@ -34,6 +34,18 @@ The two public seeds are 21419 and 53047. Qualification adds three fresh random 
 
 Read `score.json` for the checkpoint, binaries, points earned and available per skill, and blockers. The public `rooms-*.json` files separate the two orientations. The public `island-*.json` files show each animal's meals, development and survival. Runtime errors invalidate the run. Extinction is a legitimate outcome.
 
+## Testing what an animal learned
+
+Keep these comparisons separate from the survival score. A founder can solve a new room with [inherited skills](../architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md#build-on-inherited-instincts). To measure learning during its lifetime, vary the experience and observe a later choice.
+
+1. **Establish the starting response.** Compare animals with the same inherited brain, body and need. Check that each can sense, select and reach both options. Record blocked opportunities separately.
+2. **Test independent return.** Give one animal experience of relief at a site. Match or remove the immediate lure at the decision point, withdraw assistance and vary the starting side. Compare voluntary approaches, repeat use and actual relief with the inexperienced control. Separate discovery, player guidance and observation of peers.
+3. **Test what persists and transfers.** Repeat after sleep and a fresh process restart. Move the resource or change which site provides relief to test adaptation. Try a new layout or unfamiliar example to test transfer.
+
+For example, a cold animal may approach warmth on first contact. A stronger test is whether prior experience changes which shelter it visits before it can feel the heat. Record what happened during guidance as well as after release. A blocked movement can coincide with genuine relief.
+
+Praise and speech are part of play. Reversing praise for two otherwise equivalent food colours and amplifying learned signals are secondary diagnostics. A change in scores or weights alone cannot establish a learned skill. Preserve effective survival responses even when an arbitrary preference fails to reverse.
+
 ## Investigating population pressure
 
 For a survival investigation, run the same checkpoint, GPU, seed and observation horizon twice. This example uses eight young founders, natural supplies and ordinary mutations. It follows the population past a first third-generation hatch if time permits. Choose a horizon long enough to see those offspring feed, mature and reproduce. Extinction ends a run early.

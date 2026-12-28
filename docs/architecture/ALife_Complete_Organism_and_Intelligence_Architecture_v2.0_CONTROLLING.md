@@ -12,6 +12,7 @@ lang: en-CA
 - [**Part I - Design foundation**](#part-i-design-foundation)
   - [1. Design scope](#1-design-scope)
   - [2. Project objectives](#2-project-objectives)
+    - [Build on inherited instincts](#build-on-inherited-instincts)
   - [3. Ownership and continuity](#3-ownership-and-continuity)
   - [4. Whole-system authority model](#4-whole-system-authority-model)
   - [5. Time, cadence, and causal scheduling](#5-time-cadence-and-causal-scheduling)
@@ -189,6 +190,16 @@ When used, they still obey applicable identity, integrity, and authority boundar
 **AOA-GOAL-006 (research).** Support extraction, enlargement, transplantation, and reuse of mature cognitive cores in other games, software environments, and embodied robots as a long-term capability, not a playable-release prerequisite.
 
 **AOA-GOAL-007.** Keep the architecture inspectable and falsifiable so that apparent intelligence can be attributed to the creature rather than hidden host code, teachers, SLMs, or benchmark leakage.
+
+### Build on inherited instincts
+
+**AOA-GOAL-008.** Train Standard2048 founders to survive and reproduce independently. Train strong instincts as reusable skills. Chemistry determines how urgent a need feels. Experience teaches the animal where, when and how to use those skills to meet the need. Protect useful reflexes while investigating specific harmful responses against matched controls.
+
+Design the world and the player's tools around those skills. A hungry animal might follow the scent of ripe fruit to an orchard. Returning before the fruit ripens could show that it remembers where to forage. A hearth can relieve cold and make a hot animal less comfortable. The same place can be useful at one time and worth avoiding at another.
+
+Players can arrange paths, plants and shelters, lead a juvenile, demonstrate an action or give praise. Peers can provide examples too. The world supplies sensory cues and physical consequences. The creature's GPU brain chooses its own actions. Never supply a hidden route, a preferred building label, automatic rescue or a reward for reaching a designer's target. Each animal learns the locations and history of its own island during its lifetime. Offspring inherit general skills and dispositions. They must discover local details for themselves or learn them from others.
+
+Judge learning by what the animal later does unaided. Separate initial attraction, remembered benefit and use in unfamiliar situations. Check whether the animal could perceive and act on the alternatives, what its body experienced, and what it retained and recalled before changing the strength of an instinct. See the [learning comparisons](../benchmarks/n2048-survival.md#testing-what-an-animal-learned).
 
 ## 3. Ownership and continuity
 
