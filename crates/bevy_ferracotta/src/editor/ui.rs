@@ -368,6 +368,26 @@ fn trash_zone(items: &[Cell], cursor: Vec2) -> bool {
     tray && !items.iter().any(|c| c.action.is_some() && !part(c) && c.rect.contains(cursor))
 }
 
+// Opening a card and other confirmations describe the whole edit. Keep
+// them off the creature's face while the artist moves the pointer.
+fn notice_origin(size: Vec2, pos: Vec2, tip: Vec2, items: &[Cell]) -> Vec2 {
+    let pad = Vec2::splat(6.);
+    let x = (size.x - tip.x) * 0.5;
+    let inset = 86. * scale(size);
+    for y in [inset, size.y - inset - tip.y] {
+        let p = Vec2::new(x, y);
+        let bounds = Rect::from_corners(p - pad, p + tip + pad);
+        if bounds.min.min_element() >= 0.
+            && bounds.max.cmple(size).all()
+            && !bounds.contains(pos)
+            && !items.iter().any(|c| c.action.is_some() && !bounds.intersect(c.rect).is_empty())
+        {
+            return p;
+        }
+    }
+    tip_origin(size, pos, tip, items)
+}
+
 // Prefer the nearby clear space. Clamping a tooltip to the right edge
 // used to cover the very next tool in the column.
 fn tip_origin(size: Vec2, pos: Vec2, tip: Vec2, items: &[Cell]) -> Vec2 {
@@ -968,6 +988,7 @@ pub(super) fn render(
         hud.message = Some((message, now + 3.8));
     }
     let pinned = state.tools.quick_help && !state.tools.hidden;
+    let notice = hud.message.as_ref().filter(|(_, until)| now < *until);
     let text = if state.tools.hidden
         || state.dragging_limb_joint.is_some()
         || state.scale_drag.is_some()
@@ -985,7 +1006,7 @@ pub(super) fn render(
         shortcuts(state.active_tab, state.tools.shelf.game.as_deref())
     } else if state.tools.trash {
         "Release to remove this part".into()
-    } else if let Some((m, _)) = hud.message.as_ref().filter(|(_, until)| now < *until) {
+    } else if let Some((m, _)) = notice {
         m.clone()
     } else if now - hud.changed > 0.24 {
         hud.hover
@@ -1005,8 +1026,13 @@ pub(super) fn render(
         (text.chars().count() as f32 * f * 0.61 + 22.).clamp(88., (size.x * 0.52).max(88.).min(350. * s.max(1.)));
     let lines = (text.chars().count() as f32 * f * 0.58 / (width - 22.)).ceil().max(1.);
     let tip_size = Vec2::new(width, lines * f * 1.4 + 18.);
-    let Vec2 { x, y } =
-        if text.is_empty() || pinned { Vec2::ZERO } else { tip_origin(size, pos, tip_size, &hud.items) };
+    let Vec2 { x, y } = if text.is_empty() || pinned {
+        Vec2::ZERO
+    } else if notice.is_some() && !state.tools.trash {
+        notice_origin(size, pos, tip_size, &hud.items)
+    } else {
+        tip_origin(size, pos, tip_size, &hud.items)
+    };
     let (x, y, width, f) = if pinned {
         let (at, card, font) = help_box(&text, size, s);
         (at.x, at.y, card.x, font)
@@ -1070,6 +1096,24 @@ mod tests {
     fn cells(w: &World, size: Vec2) -> Vec<Cell> {
         let bank = w.resource::<StudioFormBank>();
         layout(size, w.resource::<StudioState>(), bank, w.resource::<CreaturePartRegistry>(), &bank.female, &default())
+    }
+
+    #[test]
+    fn opening_a_card_keeps_the_face_and_tools_clear_as_the_cursor_moves() {
+        let (app, _, _, _) = pointer_fixture();
+        for size in [Vec2::new(1920., 1080.), Vec2::new(1280., 760.), Vec2::new(960., 600.)] {
+            let items = cells(app.world(), size);
+            let tip = Vec2::new(190., 36.) * scale(size);
+            let center = size * 0.5;
+            let at = notice_origin(size, center, tip, &items);
+            assert_eq!(at, notice_origin(size, center + Vec2::new(27., 28.), tip, &items));
+            let rect = Rect::from_corners(at, at + tip);
+            assert!(rect.max.y < size.y * 0.25, "{size}: {rect:?}");
+            assert!(!items.iter().any(|c| c.action.is_some() && !rect.intersect(c.rect).is_empty()));
+            let cursor = rect.center();
+            let away = notice_origin(size, cursor, tip, &items);
+            assert!(!Rect::from_corners(away, away + tip).contains(cursor));
+        }
     }
 
     #[test]
