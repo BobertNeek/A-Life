@@ -1547,6 +1547,41 @@ mod tests {
     }
 
     #[test]
+    fn moved_shaper_piece_is_stationary_for_the_observer_and_after_reload_and_undo() {
+        for kind in ["woven_nest_bed", "singing_stone_plate"] {
+            let mut w = world();
+            let first = free(&w, kind);
+            w.shape_island(Shape::Place(first.clone(), None)).unwrap();
+            let id = w.village_snapshot().latest();
+            w.advance_shaping(3., Some(id), None).unwrap();
+            let entity = w.entity_id(&piece_label(id, &first)).unwrap();
+            let original = w.entity(entity).unwrap().position;
+            let next = free(&w, kind);
+            let undo = w.shape_island(Shape::Place(next.clone(), Some(id))).unwrap();
+            let placed = w.entity(entity).unwrap().position;
+            assert_ne!(placed, original);
+            assert_eq!((placed.x, placed.z), (next.x, next.z));
+
+            // Stand the test observer beside the piece. Inspect the observed
+            // world velocity, independent of the observer's own movement.
+            let observer = OrganismId(1);
+            let agent = w.agent_for(observer).unwrap().id;
+            w.editor_move_object(agent, placed).unwrap();
+            w.try_advance_tick().unwrap();
+            let snapshot = w.physical_observation_snapshot(observer, w.tick()).unwrap();
+            let seen = snapshot.visible.iter().find(|o| o.transport_entity == entity).unwrap();
+            assert_eq!(seen.position, placed);
+            assert_eq!(seen.properties.velocity, Vec3f::ZERO, "{kind}");
+            let mut loaded = reload(&w);
+            assert_eq!(loaded.entity(entity).unwrap().grounded_physical.velocity, Vec3f::ZERO);
+            loaded.restore_village(undo).unwrap();
+            let restored = loaded.entity(entity).unwrap();
+            assert_eq!((restored.position.x, restored.position.z), (original.x, original.z));
+            assert_eq!(restored.grounded_physical.velocity, Vec3f::ZERO);
+        }
+    }
+
+    #[test]
     fn shaper_move_and_undo_cannot_teleport_a_carried_lantern() {
         let mut w = world();
         let first = free(&w, "camp_lantern");
@@ -1690,6 +1725,7 @@ mod tests {
         assert_ne!(w.village_shelter(initial), Some(crate::IslandShelter::Pavilion));
         let fire = w.entity_id("island-landmark-pavilion_hearth").unwrap();
         let fire_pos = w.entity(fire).unwrap().position;
+        assert_eq!(w.entity(fire).unwrap().grounded_physical.velocity, Vec3f::ZERO);
         assert!((fire_pos.x - w.hearth_xz()[0]).abs() < 0.01 && (fire_pos.z - w.hearth_xz()[1]).abs() < 0.01);
         // A later Shaper edit must keep the moved pavilion where move_building put it.
         let other = free(&w, "trail_cairn");
