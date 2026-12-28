@@ -110,7 +110,7 @@ pub(super) fn install(app: &mut App) {
     template.rules.initial_form = Some(Form::Baby);
     template.rules.alternate_accept =
         Some(("Create ball".into(), "Make a new clay ball at this Studio. Keep the original unchanged.".into()));
-    template.install(app).expect("embedded Ferracotta Studio");
+    template.install_with_cards(app).expect("embedded Ferracotta Studio");
     app.init_resource::<Kiln>()
         .configure_sets(
             Update,

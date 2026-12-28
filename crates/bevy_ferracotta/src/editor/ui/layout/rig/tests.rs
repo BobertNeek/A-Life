@@ -30,10 +30,7 @@ fn items(w: &World, actor: Entity, size: Vec2) -> Vec<Cell> {
     )
 }
 
-#[test]
-fn mouse_grows_siblings_bends_by_wheel_and_ring_and_paints_without_changing_pigment() {
-    let (mut app, win, actor, _) = pointer_fixture();
-    let w = app.world_mut();
+fn mouse_driver(w: &mut World, win: Entity, actor: Entity) -> impl Fn(&mut World, Vec2, bool) {
     w.init_resource::<Time<Real>>();
     w.init_resource::<Messages<MouseMotion>>();
     w.init_resource::<Messages<MouseWheel>>();
@@ -41,23 +38,38 @@ fn mouse_grows_siblings_bends_by_wheel_and_ring_and_paints_without_changing_pigm
     let viewport = w.register_system(handle_viewport_sculpt_and_snap);
     let orbit = w.register_system(update_orbit_camera_and_wheel_sculpt);
     let update = w.register_system(rigging::update);
-    let step = |w: &mut World, p: Vec2, pressed: bool| {
+    move |w: &mut World, p: Vec2, pressed: bool| {
         let cells = items(w, actor, Vec2::new(1280., 760.));
         w.resource_mut::<Hud>().items = cells;
         pointer(w, win, p, pressed);
         w.run_system(input).unwrap();
         w.run_system(viewport).unwrap();
         w.run_system(orbit).unwrap();
-        w.run_system(update).unwrap();
-    };
+        // The test chooses exactly when a finished job can publish. This also
+        // lets a very small job finish on the worker before the Cancel click.
+        if !w.resource::<StudioState>().tools.rig.working() {
+            w.run_system(update).unwrap();
+        }
+    }
+}
+
+fn button(w: &World, actor: Entity, action: Act) -> Vec2 {
+    let cells = items(w, actor, Vec2::new(1280., 760.));
+    cells
+        .iter()
+        .find(|c| c.action.as_ref() == Some(&action))
+        .unwrap_or_else(|| panic!("missing {action:?}"))
+        .rect
+        .center()
+}
+
+#[test]
+fn mouse_grows_siblings_bends_by_wheel_and_ring_and_paints_without_changing_pigment() {
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let step = mouse_driver(w, win, actor);
     let click = |w: &mut World, action: Act| {
-        let cells = items(w, actor, Vec2::new(1280., 760.));
-        let at = cells
-            .iter()
-            .find(|c| c.action.as_ref() == Some(&action))
-            .unwrap_or_else(|| panic!("missing {action:?}"))
-            .rect
-            .center();
+        let at = button(w, actor, action);
         step(w, at, true);
         step(w, at, false);
     };
@@ -106,6 +118,15 @@ fn mouse_grows_siblings_bends_by_wheel_and_ring_and_paints_without_changing_pigm
     assert_eq!(w.resource::<StudioOrbitCamera>().distance, zoom);
     click(w, Act::UndoEdit);
     assert_eq!(*blueprint(w, actor), before);
+    click(w, act(A::Orient(true)));
+    w.write_message(wheel(win, MouseScrollUnit::Line, 1.));
+    step(w, q, false);
+    assert_eq!(blueprint(w, actor).design.rig.as_ref().unwrap().bones[1].axes, [0., 0., 5.]);
+    assert_eq!(bends(w), vec![[0.; 3]; 3]);
+    assert_eq!(w.get::<CreatureAnimationDriver>(actor).unwrap().grip, 0.);
+    click(w, Act::UndoEdit);
+    assert_eq!(*blueprint(w, actor), before);
+    click(w, act(A::Orient(false)));
     click(w, act(A::Axis(0)));
     drag(w, q + Vec2::X * 66., q - Vec2::Y * 66.);
     assert_eq!(bends(w), vec![[0.; 3], [90., 0., 0.], [0.; 3]]);
@@ -131,9 +152,509 @@ fn mouse_grows_siblings_bends_by_wheel_and_ring_and_paints_without_changing_pigm
     assert_ne!(after.design.rig.as_ref().unwrap().skin, skin);
     assert_eq!(after.design.source.as_ref().unwrap().colors, src.colors);
     after.validate().unwrap();
+    click(w, act(A::Mode(M::Finish)));
+    click(w, act(A::Mask(rigging::Scope::All)));
+    click(w, act(A::Material(Some(SurfaceTexture::Bark))));
+    click(w, act(A::Apply));
+    assert!(blueprint(w, actor).design.rig.as_ref().unwrap().surfaces.iter().all(|m| *m == Some(SurfaceTexture::Bark)));
+    click(w, act(A::Mode(M::Clips)));
+    click(w, act(A::Record));
+    click(w, act(A::Extend));
+    click(w, act(A::Record));
+    let clip = &blueprint(w, actor).design.rig.as_ref().unwrap().animations[0];
+    assert_eq!(clip.keys.len(), 2);
+    assert!(!clip.eyelids);
+    click(w, act(A::Eyelids));
+    assert!(blueprint(w, actor).design.rig.as_ref().unwrap().animations[0].eyelids);
+    click(w, act(A::Eyelids));
+    assert!(!blueprint(w, actor).design.rig.as_ref().unwrap().animations[0].eyelids);
+    click(w, act(A::Walk));
+    assert!(blueprint(w, actor).design.rig.as_ref().unwrap().animations[0].walk);
+    click(w, act(A::Greet));
+    let clip = &blueprint(w, actor).design.rig.as_ref().unwrap().animations[0];
+    assert!(clip.greet && !clip.walk && !clip.eyelids);
+    click(w, act(A::Greet));
+    assert!(!blueprint(w, actor).design.rig.as_ref().unwrap().animations[0].greet);
+    click(w, act(A::StepKey(false)));
+    assert_eq!(w.get::<crate::runtime::RigPlayback>(actor).unwrap().seconds, 0.);
+    click(w, act(A::LoadPose));
+    assert!(w.get::<crate::runtime::RigPlayback>(actor).is_none());
+    click(w, act(A::Mode(M::Mesh)));
+    click(w, act(A::Gesture(G::Place(Primitive::Rod))));
+    click(w, act(A::Transform(1)));
+    click(w, act(A::Slide(F::Stretch(0))));
+    click(w, act(A::Transform(2)));
+    click(w, act(A::Center));
+    let n = blueprint(w, actor).design.source.as_ref().unwrap().vertices.len();
+    click(w, act(A::Mode(M::Reduce)));
+    click(w, act(A::Apply));
+    click(w, act(A::Confirm));
+    let update = w.register_system(rigging::update);
+    finish_pending(w, update);
+    assert!(blueprint(w, actor).design.source.as_ref().unwrap().vertices.len() < n);
+    click(w, Act::UndoEdit);
+    assert_eq!(blueprint(w, actor).design.source.as_ref().unwrap().vertices.len(), n);
     click(w, act(A::Toggle));
     assert!(rigging::overlay(w.resource::<StudioState>()).is_none());
     assert_eq!(w.get::<CreatureAnimationDriver>(actor).unwrap().paused, paused);
+}
+
+#[test]
+fn a_fast_paint_stroke_covers_the_middle_but_one_point_and_lifting_off_the_clay_do_not() {
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let step = mouse_driver(w, win, actor);
+    let click = |w: &mut World, action| {
+        let at = button(w, actor, action);
+        step(w, at, true);
+        step(w, at, false);
+    };
+    click(w, act(A::Toggle));
+    click(w, act(A::New(Primitive::Ball)));
+    click(w, act(A::Confirm));
+    click(w, act(A::Mode(M::Finish)));
+    let center = joint_pixel(w, actor, 0);
+    step(w, center, false);
+    let middle = w.resource::<StudioState>().tools.rig.vertex.unwrap();
+    let before = blueprint(w, actor).clone();
+    let count = w.resource::<StudioHistory>().undo_stack.len();
+    for (one, air) in [(false, false), (false, true), (true, false)] {
+        if one {
+            click(w, act(A::Point));
+        }
+        step(w, center - Vec2::X * 95., true);
+        if air {
+            step(w, center - Vec2::Y * 210., true);
+            assert!(w.resource::<StudioState>().tools.rig.vertex.is_none());
+        }
+        step(w, center + Vec2::X * 95., true);
+        step(w, center + Vec2::X * 95., false);
+        let surfaces = &blueprint(w, actor).design.rig.as_ref().unwrap().surfaces;
+        assert_eq!(surfaces[middle] == Some(SurfaceTexture::Metal), !one && !air);
+        if one {
+            assert_eq!(surfaces.iter().flatten().count(), 2);
+        }
+        assert_eq!(w.resource::<StudioHistory>().undo_stack.len(), count + 1);
+        click(w, Act::UndoEdit);
+        assert_eq!(*blueprint(w, actor), before);
+    }
+}
+
+#[test]
+fn cancelling_a_rebuild_or_changing_the_form_discards_the_result() {
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let step = mouse_driver(w, win, actor);
+    let update = w.register_system(rigging::update);
+    // Route the actual buttons, then poll separately. Even a job which is
+    // already finished must not publish after Cancel or a document switch.
+    let click = |w: &mut World, action: A| {
+        let at = button(w, actor, act(action));
+        step(w, at, true);
+        step(w, at, false);
+    };
+    click(w, A::Toggle);
+    click(w, A::New(Primitive::Ball));
+    click(w, A::Confirm);
+    click(w, A::Mode(M::Mesh));
+    click(w, A::Mode(M::Reduce));
+    click(w, A::Fuse(false));
+    let original = blueprint(w, actor).clone();
+    let history_len = w.resource::<StudioHistory>().undo_stack.len();
+    for cancel in [true, false] {
+        click(w, A::Apply);
+        click(w, A::Confirm);
+        assert!(w.resource::<StudioState>().tools.rig.working());
+        assert_eq!(blueprint(w, actor), &original);
+        if cancel {
+            click(w, A::Cancel);
+        } else {
+            w.get_mut::<CreatureBlueprintComponent>(actor).unwrap().blueprint.name = "Changed".into();
+        }
+        finish_pending(w, update);
+        assert_eq!(w.resource::<StudioHistory>().undo_stack.len(), history_len);
+        assert_eq!(blueprint(w, actor).design, original.design);
+        if !cancel {
+            assert_eq!(blueprint(w, actor).name, "Changed");
+        }
+    }
+}
+
+fn finish_pending(w: &mut World, update: bevy::ecs::system::SystemId) {
+    let start = std::time::Instant::now();
+    while w.resource::<StudioState>().tools.rig.working() {
+        assert!(start.elapsed().as_secs() < 60, "the small rebuild did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        w.run_system(update).unwrap();
+    }
+}
+
+#[test]
+fn whole_piece_preview_and_click_rebind_a_small_ornament_without_painting_the_body() {
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let step = mouse_driver(w, win, actor);
+    let tap = |w: &mut World, p| {
+        step(w, p, true);
+        step(w, p, false);
+    };
+    let click = |w: &mut World, action| tap(w, button(w, actor, action));
+    click(w, act(A::Toggle));
+    click(w, act(A::New(Primitive::Ball)));
+    click(w, act(A::Confirm));
+    let p = joint_pixel(w, actor, 0);
+    let tip = p + Vec2::new(155., -94.);
+    click(w, act(A::Gesture(G::Grow)));
+    step(w, p, true);
+    step(w, tip, true);
+    step(w, tip, false);
+    click(w, act(A::Select(0)));
+    click(w, act(A::Mode(M::Mesh)));
+    let first = blueprint(w, actor).design.source.as_ref().unwrap().vertices.len();
+    click(w, act(A::Gesture(G::Place(Primitive::Ball))));
+    tap(w, p);
+    click(w, act(A::Mode(M::Weights)));
+    click(w, act(A::Select(1)));
+    click(w, act(A::WholePiece));
+    let old = blueprint(w, actor).clone();
+    step(w, p, false);
+    let state = w.resource::<StudioState>();
+    let (points, joints) = state.tools.rig.brush_area().unwrap();
+    assert_eq!(points, old.design.source.as_ref().unwrap().vertices.len() - first);
+    assert_eq!(joints, &[0]);
+    let preview = rigging::overlay(state).unwrap();
+    let colors = &preview.design.source.as_ref().unwrap().colors;
+    assert!(colors[..first].iter().all(|&c| c == [66, 73, 78]));
+    assert!(colors[first..].iter().all(|&c| c != [66, 73, 78]));
+    assert_eq!(blueprint(w, actor), &old);
+    // Dragging off the ornament must not start a second fill.
+    step(w, p, true);
+    step(w, p + Vec2::X * 49., true);
+    step(w, p + Vec2::X * 49., false);
+    let after = blueprint(w, actor).clone();
+    let skin = &after.design.rig.as_ref().unwrap().skin;
+    assert_eq!(skin[..first], old.design.rig.as_ref().unwrap().skin[..first]);
+    assert!(skin[first..].iter().all(|w| w.influence(1) == 1.));
+    assert_eq!(old.design.source, after.design.source);
+    click(w, Act::UndoEdit);
+    assert_eq!(blueprint(w, actor), &old);
+    click(w, Act::RedoEdit);
+    assert_eq!(blueprint(w, actor), &after);
+    click(w, act(A::Point));
+    step(w, p, false);
+    assert_eq!(w.resource::<StudioState>().tools.rig.brush_area().unwrap().0, 1);
+}
+
+#[test]
+fn mouse_previews_one_piece_then_fuses_and_undoes_it() {
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let step = mouse_driver(w, win, actor);
+    let tap = |w: &mut World, p| {
+        step(w, p, true);
+        step(w, p, false);
+    };
+    let click = |w: &mut World, action| tap(w, button(w, actor, action));
+    click(w, act(A::Toggle));
+    click(w, act(A::New(Primitive::Ball)));
+    click(w, act(A::Confirm));
+    click(w, act(A::Mode(M::Mesh)));
+    let at = joint_pixel(w, actor, 0);
+    let original = blueprint(w, actor).clone();
+    for keep in [false, true] {
+        click(w, act(A::Gesture(G::Reshape)));
+        tap(w, at);
+        click(w, act(A::Slide(F::Stretch(0))));
+        let preview = rigging::overlay(w.resource::<StudioState>()).unwrap().clone();
+        assert_ne!(preview.design.source, original.design.source);
+        assert_eq!(blueprint(w, actor), &original);
+        click(w, act(if keep { A::Apply } else { A::Cancel }));
+        assert!(rigging::overlay(w.resource::<StudioState>()).is_none());
+        let expected = if keep { &preview.design.source } else { &original.design.source };
+        assert_eq!(&blueprint(w, actor).design.source, expected);
+    }
+    click(w, act(A::Gesture(G::Place(Primitive::Ball))));
+    tap(w, at);
+    let separate = blueprint(w, actor).clone();
+    let vertices = separate.design.source.as_ref().unwrap().vertices.len();
+    assert!(vertices > original.design.source.as_ref().unwrap().vertices.len());
+    click(w, act(A::Gesture(G::Reshape)));
+    tap(w, at);
+    click(w, act(A::Fit));
+    assert!(w.resource::<StudioState>().tools.rig.fit);
+    assert!(w.resource::<StudioState>().tools.rig.preview_error().is_some());
+    click(w, act(A::Cancel));
+    assert_eq!(blueprint(w, actor), &separate);
+    click(w, act(A::Mode(M::Reduce)));
+    click(w, act(A::Fuse(true)));
+    tap(w, at);
+    assert_eq!(w.resource::<StudioState>().tools.rig.pieces.len(), 1);
+    assert!(rigging::overlay(w.resource::<StudioState>()).is_some());
+    assert_eq!(blueprint(w, actor), &separate);
+    tap(w, at);
+    assert!(w.resource::<StudioState>().tools.rig.pieces.is_empty());
+    tap(w, at);
+    click(w, act(A::ClearPieces));
+    assert!(rigging::overlay(w.resource::<StudioState>()).is_none());
+    tap(w, button(w, actor, act(A::Slide(F::Detail))) - Vec2::new(67., 0.));
+    click(w, act(A::Apply));
+    assert_eq!(blueprint(w, actor), &separate);
+    click(w, act(A::Confirm));
+    let update = w.register_system(rigging::update);
+    finish_pending(w, update);
+    let fused = blueprint(w, actor);
+    assert_ne!(fused.design.source.as_ref().unwrap().vertices.len(), vertices);
+    assert_eq!(fused.design.rig.as_ref().unwrap().bones, separate.design.rig.as_ref().unwrap().bones);
+    let joined = fused.clone();
+    let depth = act(A::Slide(F::Vertex(2)));
+    let can_move =
+        |w: &World| items(w, actor, Vec2::new(1280., 760.)).iter().any(|cell| cell.action.as_ref() == Some(&depth));
+    assert!(!can_move(w));
+    // This was a depth adjustment of point zero after Fuse returned to Mesh.
+    tap(w, Vec2::new(1126., 568.));
+    assert_eq!(blueprint(w, actor), &joined);
+    tap(w, at);
+    assert!(can_move(w));
+    assert_eq!(blueprint(w, actor), &joined);
+    click(w, Act::UndoEdit);
+    assert_eq!(blueprint(w, actor), &separate);
+    click(w, act(A::Gesture(G::Place(Primitive::Box))));
+    click(w, act(A::ReplaceClay));
+    assert_eq!(blueprint(w, actor), &separate);
+    click(w, act(A::Confirm));
+    let recast = blueprint(w, actor);
+    assert_eq!(recast.design.source.as_ref().unwrap().vertices.len(), 8);
+    assert_eq!(recast.design.rig.as_ref().unwrap().bones, separate.design.rig.as_ref().unwrap().bones);
+    click(w, Act::UndoEdit);
+    assert_eq!(blueprint(w, actor), &separate);
+}
+
+#[test]
+fn five_welded_fingers_can_be_picked_shaped_painted_keyed_and_reopened_by_mouse() {
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let step = mouse_driver(w, win, actor);
+    let tap = |w: &mut World, p| {
+        step(w, p, true);
+        step(w, p, false);
+    };
+    let click = |w: &mut World, action| tap(w, button(w, actor, action));
+    let drag = |w: &mut World, a, b| {
+        step(w, a, true);
+        step(w, b, true);
+        step(w, b, false);
+    };
+    click(w, act(A::Toggle));
+    click(w, act(A::New(Primitive::Ball)));
+    click(w, act(A::Confirm));
+    let palm = joint_pixel(w, actor, 0);
+    click(w, act(A::Gesture(G::Grow)));
+    assert!(w.resource::<StudioState>().tools.rig.weld);
+    tap(w, palm + Vec2::X * 225.);
+    assert_eq!(blueprint(w, actor).design.rig.as_ref().unwrap().bones.len(), 1);
+    for offset in [(-208., -75.), (-126., -186.), (-39., -231.), (56., -217.), (143., -163.)] {
+        drag(w, palm, palm + Vec2::from(offset));
+    }
+    let bp = blueprint(w, actor);
+    let fingers = &bp.design.rig.as_ref().unwrap().bones[1..];
+    assert_eq!(fingers.len(), 5);
+    assert!(fingers.iter().all(|b| b.parent == Some(0)));
+    let tip = joint_pixel(w, actor, 3);
+    drag(w, tip, tip - Vec2::Y * 51.);
+    assert_eq!(blueprint(w, actor).design.rig.as_ref().unwrap().bones[6].parent, Some(3));
+    // Return from the second page to the parent without looking up its index.
+    click(w, act(A::Select(3)));
+    assert_eq!(w.resource::<StudioState>().tools.rig.page, 0);
+    let q = joint_pixel(w, actor, 6);
+    let saved = blueprint(w, actor).clone();
+    click(w, act(A::Mode(M::Weights)));
+    click(w, act(A::Pick));
+    tap(w, q);
+    let tools = &w.resource::<StudioState>().tools.rig;
+    assert_eq!(tools.selected, 6);
+    assert_eq!(tools.page, 1);
+    assert!(!tools.picking);
+    assert_eq!(*blueprint(w, actor), saved);
+    click(w, act(A::Slide(F::Weight)));
+    tap(w, q);
+    let weighted = blueprint(w, actor).clone();
+    assert_ne!(weighted.design.rig, saved.design.rig);
+    assert_eq!(weighted.design.source, saved.design.source);
+    click(w, Act::UndoEdit);
+    assert_eq!(*blueprint(w, actor), saved);
+    click(w, Act::RedoEdit);
+    assert_eq!(*blueprint(w, actor), weighted);
+    click(w, act(A::Gesture(G::Smooth)));
+    click(w, act(A::Slide(F::Passes)));
+    assert!(w.resource::<StudioState>().tools.rig.passes > 4);
+    tap(w, q);
+    assert_ne!(blueprint(w, actor).design.rig, weighted.design.rig);
+    assert_eq!(blueprint(w, actor).design.source, weighted.design.source);
+    click(w, Act::UndoEdit);
+    assert_eq!(*blueprint(w, actor), weighted);
+    click(w, act(A::WholePiece));
+    step(w, q, false);
+    let (points, joints) = w.resource::<StudioState>().tools.rig.brush_area().unwrap();
+    assert_eq!(points, weighted.design.source.as_ref().unwrap().vertices.len());
+    assert!(joints.len() > 1);
+    tap(w, q);
+    assert_ne!(blueprint(w, actor).design.rig, weighted.design.rig);
+    click(w, Act::UndoEdit);
+    assert_eq!(*blueprint(w, actor), weighted);
+    // A wide brush on the palm reaches the welded fingers. Preview it
+    // without clicking, then narrow the same stroke to just the fingertip.
+    tap(w, button(w, actor, act(A::Slide(F::Radius))) + Vec2::X * 86.);
+    step(w, palm, false);
+    let (points, joints) = w.resource::<StudioState>().tools.rig.brush_area().unwrap();
+    assert!(points > 1 && joints.len() > 1);
+    let hud = items(w, actor, Vec2::new(1280., 760.));
+    assert!(hud.iter().any(|cell| matches!(&cell.art, Some(Art::Prompt { body, .. })
+        if body.contains(&format!("{points} points · {} joints", joints.len())))));
+    click(w, act(A::Point));
+    assert!(w.resource::<StudioState>().tools.rig.brush_area().is_none());
+    step(w, q, false);
+    let (points, joints) = w.resource::<StudioState>().tools.rig.brush_area().unwrap();
+    assert_eq!(points, 1);
+    assert_eq!(joints, [6]);
+    assert_eq!(*blueprint(w, actor), weighted);
+    click(w, act(A::Mode(M::Mesh)));
+    drag(w, q, q + Vec2::X * 10.);
+    assert_ne!(blueprint(w, actor).design.source, weighted.design.source);
+    click(w, act(A::Mode(M::Finish)));
+    click(w, act(A::Mask(rigging::Scope::Bone)));
+    click(w, act(A::Material(Some(SurfaceTexture::Metal))));
+    click(w, act(A::Apply));
+    let rig = blueprint(w, actor).design.rig.as_ref().unwrap();
+    assert!(rig.surfaces.contains(&Some(SurfaceTexture::Metal)));
+    for (surface, skin) in rig.surfaces.iter().zip(rig.skin.iter()) {
+        assert_eq!(surface.is_some(), skin.dominant().unwrap().0 == 6);
+    }
+    click(w, act(A::Mode(M::Clips)));
+    click(w, act(A::Record));
+    click(w, act(A::Extend));
+    click(w, act(A::Mode(M::Pose)));
+    for _ in 0..6 {
+        w.write_message(wheel(win, MouseScrollUnit::Line, 1.));
+        step(w, tip, false);
+    }
+    click(w, act(A::Record));
+    click(w, act(A::Mode(M::Clips)));
+    click(w, act(A::GoKey(0)));
+    assert_eq!(w.get::<crate::runtime::RigPlayback>(actor).unwrap().seconds, 0.);
+    click(w, act(A::GoKey(1)));
+    assert_eq!(w.get::<crate::runtime::RigPlayback>(actor).unwrap().seconds, 1.);
+    for (action, roles) in [(A::Eyelids, (true, false)), (A::Walk, (false, true)), (A::Walk, (false, false))] {
+        click(w, act(action));
+        let clip = &blueprint(w, actor).design.rig.as_ref().unwrap().animations[0];
+        assert_eq!((clip.eyelids, clip.walk), roles);
+        assert_eq!(clip.keys.len(), 2);
+    }
+    click(w, act(A::GoKey(1)));
+    click(w, act(A::LoadPose));
+    let bent = joint_pixel(w, actor, 6);
+    assert!(bent.distance(q) > 15.);
+    click(w, act(A::Pick));
+    tap(w, bent);
+    assert_eq!(w.resource::<StudioState>().tools.rig.selected, 6);
+    click(w, act(A::Focus));
+    assert!(w.resource::<StudioOrbitCamera>().distance < 1.1);
+    assert!(w.resource::<StudioState>().tools.manual_view);
+    click(w, tool(Cmd::Frame));
+    assert!(w.resource::<StudioState>().tools.frame);
+    click(w, tool(Cmd::PromptAutoGen));
+    click(w, Act::AutoGenAllForms);
+    click(w, file(FileAction::Card));
+    assert!(matches!(w.resource::<StudioState>().tools.pending, Some(FileAction::Card)));
+    let mut bank = w.resource::<StudioFormBank>().clone();
+    bank.store_current(blueprint(w, actor));
+    let family = bank.pack_for_save();
+    let card = crate::editor::files::encode_card(&family).unwrap();
+    let reopened = CreatureBlueprintComponent::from_bytes(&card).unwrap().blueprint;
+    assert_eq!(family, reopened);
+    for stage in CreatureFormId::ALL {
+        let form = bank.get_form(stage);
+        let rig = form.design.rig.as_ref().unwrap();
+        assert_eq!(rig.animations[0].keys[1].angles[3][2], 30.);
+    }
+}
+
+#[test]
+fn mouse_can_compare_a_held_finger_and_undo_the_whole_clip_in_one_step() {
+    use ferracotta_core::rig::apply;
+
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let mut bp = CreatureBlueprint::preset_blank();
+    apply(&mut bp, &Change::New { shape: Primitive::Ball }).unwrap();
+    for (name, parent, x) in [("Index", "Root", 0.2), ("Tip", "Index", 0.3), ("Thumb", "Root", -0.2)] {
+        apply(
+            &mut bp,
+            &Change::Add {
+                name: name.into(),
+                parent: parent.into(),
+                position: [x, 0.8, 0.],
+                radius: 0.,
+                grow: false,
+                weld: false,
+            },
+        )
+        .unwrap();
+    }
+    apply(&mut bp, &Change::Key { name: "Curl".into(), time: 0. }).unwrap();
+    for name in ["Index", "Tip", "Thumb"] {
+        apply(&mut bp, &Change::Flex { bone: name.into(), degrees: [35., 0., 0.] }).unwrap();
+    }
+    apply(&mut bp, &Change::Key { name: "Curl".into(), time: 1. }).unwrap();
+    w.get_mut::<CreatureBlueprintComponent>(actor).unwrap().blueprint = bp;
+    let step = mouse_driver(w, win, actor);
+    let click = |w: &mut World, a: Act| {
+        let p = button(w, actor, a);
+        step(w, p, true);
+        step(w, p, false);
+    };
+    for a in [A::Toggle, A::Mode(M::Clips), A::GoKey(0), A::LoadPose, A::Select(1), A::Hold(false)] {
+        click(w, act(a));
+    }
+    let original = blueprint(w, actor).clone();
+    let angles = |bp: &CreatureBlueprint| bp.design.rig.as_ref().unwrap().animations[0].keys[1].angles.clone();
+    let preview = |w: &World| angles(rigging::overlay(w.resource::<StudioState>()).unwrap());
+    let held = [0.; 3];
+    let curled = [35., 0., 0.];
+    assert_eq!(preview(w), [held, held, curled, curled]);
+    assert_eq!(w.get::<crate::runtime::RigPlayback>(actor).unwrap().seconds, 1.);
+    for size in [Vec2::new(480., 320.), Vec2::new(1280., 760.), Vec2::new(1920., 1080.)] {
+        let controls = items(w, actor, size);
+        for c in controls.iter().filter(|c| c.action.is_some()) {
+            assert!(c.rect.min.cmpge(Vec2::ZERO).all() && c.rect.max.cmple(size).all());
+            assert_eq!(
+                controls.iter().filter(|other| other.action.is_some() && other.rect.contains(c.rect.center())).count(),
+                1
+            );
+        }
+    }
+    click(w, act(A::Hold(true)));
+    assert_eq!(preview(w), [held, held, held, curled]);
+    click(w, act(A::Original(true)));
+    assert!(rigging::overlay(w.resource::<StudioState>()).is_none());
+    click(w, act(A::Original(false)));
+    click(w, act(A::StepKey(false)));
+    assert_eq!(w.get::<crate::runtime::RigPlayback>(actor).unwrap().seconds, 0.);
+    click(w, act(A::Play));
+    assert!(w.resource::<StudioState>().tools.rig.playing);
+    click(w, act(A::Cancel));
+    assert_eq!(w.resource::<StudioState>().tools.rig.mode, M::Pose);
+    assert_eq!(w.resource::<StudioState>().tools.rig.seconds, 0.);
+    assert!(w.get::<crate::runtime::RigPlayback>(actor).is_none());
+    assert!(rigging::overlay(w.resource::<StudioState>()).is_none());
+    assert_eq!(blueprint(w, actor), &original);
+    click(w, act(A::Hold(false)));
+    click(w, act(A::Hold(true)));
+    click(w, act(A::Confirm));
+    assert_eq!(angles(blueprint(w, actor)), [held, held, held, curled]);
+    click(w, Act::UndoEdit);
+    assert_eq!(blueprint(w, actor), &original);
+    click(w, Act::RedoEdit);
+    assert_eq!(angles(blueprint(w, actor)), [held, held, held, curled]);
 }
 
 #[test]
@@ -151,11 +672,17 @@ fn controls_are_visible_and_clickable_on_both_rails() {
             (M::Mesh, G::Smooth),
             (M::Mesh, G::Extrude),
             (M::Mesh, G::Place(Primitive::Rod)),
+            (M::Mesh, G::Reshape),
             (M::Weights, G::Move),
+            (M::Weights, G::Smooth),
             (M::Pose, G::Move),
+            (M::Finish, G::Move),
+            (M::Clips, G::Move),
+            (M::Reduce, G::Move),
         ] {
             let mut state = w.resource_mut::<StudioState>();
             state.tools.rig.mode = mode;
+            state.tools.rig.tint = true;
             state.tools.rig.gesture = gesture;
             let cells = items(w, actor, size);
             let mut count = 0;
@@ -182,6 +709,44 @@ fn controls_are_visible_and_clickable_on_both_rails() {
                 }
             }
             assert!(count >= 10);
+        }
+    }
+}
+
+#[test]
+fn game_card_buttons_stay_accessible_once_per_tab_and_outside_the_rig_controls() {
+    let (mut app, _, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let mut bp = w.get_mut::<CreatureBlueprintComponent>(actor).unwrap();
+    ferracotta_core::rig::apply(&mut bp.blueprint, &Change::New { shape: Primitive::Ball }).unwrap();
+    let mut menu =
+        game::Menu::new(StudioRules::default(), Vec::new(), Some(w.resource::<CreaturePartRegistry>())).unwrap();
+    menu.cards = true;
+    w.resource_mut::<StudioState>().tools.shelf.game = Some(Arc::new(menu));
+    for size in [Vec2::new(1280., 760.), Vec2::new(480., 320.), Vec2::new(1920., 1080.), Vec2::new(1024., 768.)] {
+        for (tab, rig) in [
+            (StudioTab::Sculpt, false),
+            (StudioTab::Sculpt, true),
+            (StudioTab::Paint, false),
+            (StudioTab::TestDrive, false),
+        ] {
+            let mut state = w.resource_mut::<StudioState>();
+            state.active_tab = tab;
+            state.tools.rig.open = rig;
+            let cells = items(w, actor, size);
+            for action in [file(FileAction::Open), file(FileAction::Card)] {
+                let mut matches = cells.iter().filter(|c| c.action.as_ref() == Some(&action));
+                let button = matches.next().expect("card action").rect;
+                assert!(matches.next().is_none(), "duplicate {action:?}");
+                assert!(button.min.cmpge(Vec2::ZERO).all() && button.max.cmple(size).all());
+                assert!(cells
+                    .iter()
+                    .filter(|c| c.action.is_some() && c.action.as_ref() != Some(&action))
+                    .all(|c| !c.rect.contains(button.center())));
+            }
+            if tab == StudioTab::Sculpt {
+                assert_eq!(cells.iter().filter(|c| c.action == Some(tool(Cmd::PromptAutoGen))).count(), 1);
+            }
         }
     }
 }

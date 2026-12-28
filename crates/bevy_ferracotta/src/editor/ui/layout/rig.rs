@@ -3,6 +3,7 @@ use super::*;
 use ferracotta_core::rig::{Change, Primitive};
 use rigging::{Action as A, Field as F, Gesture as G, Mode as M, Workspace, PAGE};
 
+mod detail;
 #[cfg(test)]
 mod tests;
 
@@ -88,8 +89,11 @@ impl Pane<'_> {
     fn meter(&mut self, y: f32, field: F, name: &str) {
         let v = self.w.field_value(self.bp, field).unwrap_or_default();
         let text = match field {
-            F::Bend(_) => format!("{name}   {v:.1}°"),
-            F::Grip | F::Weight | F::Strength => format!("{name}   {:.0}%", v * 100.),
+            F::Seconds => format!("{name}   {v:.3} s"),
+            F::Channel(_) | F::Detail | F::Passes => format!("{name}   {v:.0}"),
+            F::Stretch(_) => format!("{name}   {v:.2}×"),
+            F::Bend(_) | F::Turn(_) => format!("{name}   {v:.1}°"),
+            F::Retain | F::Softness | F::Grip | F::Weight | F::Strength => format!("{name}   {:.0}%", v * 100.),
             _ => format!("{name}   {v:.3} m"),
         };
         self.l.add(
@@ -98,7 +102,11 @@ impl Pane<'_> {
             184.,
             43.,
             Shape::Tile,
-            Art::Meter(text, (1000. * Workspace::fraction(field, v)) as u16),
+            Art::Meter(
+                text,
+                (1000. * if field == F::Seconds { v / self.w.timeline(self.bp) } else { Workspace::fraction(field, v) })
+                    as u16,
+            ),
             act(A::Slide(field)),
             format!("Drag to change {name}"),
             false,
@@ -117,17 +125,21 @@ impl Pane<'_> {
     }
     fn shapes(&mut self, y: f32, new: bool) {
         for (i, (label, shape)) in
-            [("Ball", Primitive::Ball), ("Box", Primitive::Box), ("Rod", Primitive::Rod)].into_iter().enumerate()
+            [("Ball", Primitive::Ball), ("Box", Primitive::Box), ("Rod", Primitive::Rod), ("Ring", Primitive::Ring)]
+                .into_iter()
+                .enumerate()
         {
             self.l.add(
-                self.x + i as f32 * 79.,
+                self.x + i as f32 * 59.,
                 self.y + y,
-                74.,
+                55.,
                 40.,
                 Shape::Tile,
                 Art::Label(label.into()),
                 act(if new { A::New(shape) } else { A::Gesture(G::Place(shape)) }),
-                if new {
+                if shape == Primitive::Ring {
+                    "Hollow band around Y. Scale its height to make a rim or a sleeve."
+                } else if new {
                     "Start a new rig with this shape"
                 } else {
                     "Choose a shape, then click the surface to place it"
@@ -137,11 +149,11 @@ impl Pane<'_> {
         }
     }
     fn id(&mut self, y: f32, face: bool) {
-        let idx = if face { self.w.last_face } else { self.w.last }.unwrap_or(0);
+        let idx = if face { self.w.last_face } else { self.w.last };
         let label = if face { "Face" } else { "Vertex" };
         self.row(
             y,
-            choice("target", format!("{label}  {idx}")),
+            choice("target", idx.map_or_else(|| format!("{label} number"), |i| format!("{label}  {i}"))),
             A::Edit(if face { F::FaceId } else { F::VertexId }),
             "Select by number, including points inside the surface",
             false,
@@ -151,10 +163,18 @@ impl Pane<'_> {
         let w = self.w;
         let Some(r) = self.bp.design.rig.as_ref() else { return };
         let b = &r.bones[w.current(self.bp).unwrap_or(0)];
-        let parent = b
-            .parent
-            .map_or("Root of this rig".into(), |p| format!("Under {}", joint_label(&r.bones[p as usize].name, 16)));
-        caption(self.l, self.x, self.y + 8., 232., 61., "Joint settings", parent);
+        if let Some(p) = b.parent.map(usize::from) {
+            let parent = &r.bones[p].name;
+            self.row(
+                20.,
+                choice("back", format!("To {}", joint_label(parent, 14))),
+                A::Select(p),
+                "Select the parent joint",
+                false,
+            );
+        } else {
+            caption(self.l, self.x, self.y + 8., 232., 61., "Joint settings", "Root of this rig");
+        }
         self.row(79., choice("rename", joint_label(&b.name, 17)), A::Edit(F::Name), "Rename this joint", false);
         self.pair(
             128.,
@@ -175,15 +195,16 @@ impl Pane<'_> {
         );
         if matches!(w.gesture, G::Grow | G::Branch) {
             self.meter(177., F::Radius, if w.gesture == G::Grow { "Thickness" } else { "Influence" });
-            caption(
-                self.l,
-                self.x,
-                self.y + 232.,
-                232.,
-                83.,
-                "Drag from a joint",
-                "Release at the new pivot. Drag from the same parent to start another branch.",
-            );
+            caption(self.l, self.x, self.y + 225., 232., 57., "Drag from a joint", "Release at the new pivot.");
+            if w.gesture == G::Grow {
+                self.pair(
+                    286.,
+                    [
+                        ("Weld", A::Weld(true), "Open the parent surface and stitch the new branch to it", w.weld),
+                        ("Separate", A::Weld(false), "Grow a separate rounded shell", !w.weld),
+                    ],
+                );
+            }
             self.row(334., choice("move", "Move joints"), A::Gesture(G::Move), "Finish adding branches", false);
         } else {
             for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
@@ -229,17 +250,28 @@ impl Pane<'_> {
             self.y + 408.,
             232.,
             95.,
-            if w.gesture == G::Reparent { "Choose a parent" } else { "Rest position" },
-            if w.gesture == G::Reparent {
-                "Pick a joint in the list or on the model."
-            } else {
-                "Drag a joint to move it. Switch to Pose to bend its branch."
+            match w.gesture {
+                G::Reparent => "Choose a parent",
+                G::Grow if w.weld => "Join the clay",
+                _ => "Add a branch",
+            },
+            match w.gesture {
+                G::Reparent => "Pick a joint in the list or on the model.",
+                G::Grow if w.weld => "Drag past the surface. Start again at the same joint to grow another finger.",
+                G::Grow => "Each drag adds a separate piece. Use Weld for a single surface.",
+                _ => "Drag inside the clay. Influence sets how much nearby clay follows the new joint.",
             },
         );
     }
     fn pose(&mut self) {
         let w = self.w;
-        caption(self.l, self.x, self.y + 8., 232., 62., "Bend joint", "Choose an axis to rotate.");
+        self.pair(
+            19.,
+            [
+                ("Bend", A::Orient(false), "Pose the selected joint", !w.orienting),
+                ("Set axes", A::Orient(true), "Turn this joint's local axes in the resting form", w.orienting),
+            ],
+        );
         for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
             self.l.add(
                 self.x + i as f32 * 79.,
@@ -254,21 +286,150 @@ impl Pane<'_> {
             );
             self.meter(131. + i as f32 * 51., F::Bend(i), axis);
         }
+        if w.orienting {
+            self.row(295., choice("undo", "Reset axes"), A::Reset, "Align this joint with the model again", false);
+            caption(self.l, self.x, self.y + 349., 232., 155., "Local axes",
+                "Turn the ring to change how this joint bends in every pose. Red is X, green is Y and blue is Z. Choose Bend to try it.");
+            return;
+        }
         self.row(295., choice("undo", "Clear bend"), A::Reset, "Reset this joint's three angles", false);
         self.meter(348., F::Grip, "Preview");
+        if w.clip_name.is_empty() {
+            caption(
+                self.l,
+                self.x,
+                self.y + 401.,
+                232.,
+                104.,
+                "Try the motion",
+                "Drag the ring or scroll over a joint. Open Clips to save a pose.",
+            );
+        } else {
+            let saved = w.clip(self.bp).is_some_and(|c| c.keys.iter().any(|k| (k.time - w.seconds).abs() < 0.0001));
+            self.row(
+                403.,
+                choice("check", format!("{} at {:.2} s", if saved { "Replace" } else { "Save" }, w.seconds)),
+                A::Record,
+                "Record this pose in the active clip",
+                false,
+            );
+            if w.clip(self.bp).is_some() {
+                self.pair(
+                    455.,
+                    [
+                        (&shorten(&w.clip_name, 11), A::Mode(M::Clips), "Return to this clip", false),
+                        ("Hold in clip", A::Hold(false), "Preview this bend on every key of the clip", false),
+                    ],
+                );
+            } else {
+                self.row(
+                    455.,
+                    choice("next", shorten(&w.clip_name, 18)),
+                    A::Mode(M::Clips),
+                    "Return to this clip",
+                    false,
+                );
+            }
+        }
+    }
+
+    fn hold_preview(&mut self, bone: &str, name: &str, branch: bool) {
+        let hold = &self.w.hold;
+        let count = if branch { hold.branch_len } else { 1 };
+        let changed = hold.changed_keys > 0 || hold.adds_start;
+        let error = self.w.preview_error();
+        let describe = if let Some(message) = error {
+            message.to_owned()
+        } else if changed {
+            let mut text = format!(
+                "Hold {count} joint{} across the clip. Update {} key{}.",
+                if count == 1 { "" } else { "s" },
+                hold.changed_keys,
+                if hold.changed_keys == 1 { "" } else { "s" }
+            );
+            if hold.adds_start {
+                text.push_str(" Add a key at zero.");
+            } else if self.bp.design.rig.as_ref().is_some_and(|rig| count == rig.bones.len()) {
+                text.push_str(" All joints will stay still.");
+            }
+            text
+        } else {
+            "Already held through the entire clip.".into()
+        };
         caption(
             self.l,
             self.x,
-            self.y + 401.,
+            self.y + 12.,
+            232.,
+            79.,
+            "Hold in clip",
+            format!("{}\n{}", shorten(name, 22), joint_label(bone, 22)),
+        );
+        if hold.branch_len > 1 {
+            self.pair(
+                99.,
+                [
+                    ("Joint only", A::Hold(false), "Keep this joint at its current bend", !branch),
+                    ("Branch", A::Hold(true), "Hold this joint and every joint below it", branch),
+                ],
+            );
+        } else {
+            self.row(99., Art::Label("Joint only".into()), A::Hold(false), "This joint has no children", true);
+        }
+        self.l.line(self.x, self.y + 151., 232.);
+        caption(
+            self.l,
+            self.x,
+            self.y + 164.,
             232.,
             104.,
-            "Try the motion",
-            "Drag the ring or scroll over a joint. Preview blends from rest to full grip.",
+            if error.is_some() { "Cannot apply hold".into() } else { format!("Preview   {:.2} s", hold.seconds) },
+            describe,
         );
+        self.pair(
+            274.,
+            [
+                ("Original", A::Original(true), "See this frame without the hold", hold.original),
+                ("With hold", A::Original(false), "See this frame with the hold", !hold.original),
+            ],
+        );
+        self.pair(
+            322.,
+            [
+                ("Prev key", A::StepKey(false), "See the previous key", false),
+                ("Next key", A::StepKey(true), "See the next key", false),
+            ],
+        );
+        self.row(
+            370.,
+            Art::Label(if self.w.playing { "Pause" } else { "Play" }.into()),
+            A::Play,
+            "Watch the clip with the chosen bends",
+            self.w.playing,
+        );
+        self.l.line(self.x, self.y + 435., 232.);
+        if changed && error.is_none() {
+            self.pair(
+                470.,
+                [
+                    ("Cancel", A::Cancel, "Return to Pose without changing any key", false),
+                    ("Apply hold", A::Confirm, "Apply the hold to this clip as one undoable edit", true),
+                ],
+            );
+        } else {
+            self.row(470., choice("back", "Back to Pose"), A::Cancel, "Keep the original clip", false);
+        }
     }
     fn weights(&mut self) {
         let w = self.w;
-        caption(self.l, self.x, self.y + 8., 232., 65., "Paint influence", "Drag on the mesh to paint.");
+        let soften = w.gesture == G::Smooth;
+        self.pair(
+            20.,
+            [
+                ("Paint", A::Gesture(G::Move), "Paint how much the clay follows the selected joint", !soften),
+                ("Soften", A::Gesture(G::Smooth), "Blend neighbouring weights across a stiff bend", soften),
+            ],
+        );
         self.pair(
             80.,
             [
@@ -276,8 +437,12 @@ impl Pane<'_> {
                 ("One point", A::Point, "Touch just the nearest vertex", w.point),
             ],
         );
-        self.meter(131., F::Weight, "Weight");
-        self.meter(182., F::Radius, if w.point { "Brush off" } else { "Radius" });
+        if soften {
+            self.meter(131., F::Passes, "Passes");
+        } else {
+            self.meter(131., F::Weight, "Weight");
+        }
+        self.meter(182., F::Radius, if w.point || w.whole_piece { "Brush off" } else { "Radius" });
         self.l.items.push(Cell {
             rect: self.l.rect(self.x + 2., self.y + 243., 228., 12.),
             shape: Shape::Divider,
@@ -287,22 +452,79 @@ impl Pane<'_> {
             active: false,
         });
         self.id(275., false);
-        self.row(322., choice("brush", "Apply weight"), A::Apply, "Paint the numbered vertex", false);
+        let apply_tip = match (soften, w.whole_piece) {
+            (false, false) => "Paint the numbered vertex",
+            (false, true) => "Set the weight on the whole piece containing this vertex",
+            (true, false) => "Soften at the numbered vertex",
+            (true, true) => "Soften the whole piece containing this vertex",
+        };
+        let piece_tip = if soften {
+            "Click once to soften an entire connected surface"
+        } else {
+            "Click once to set the weight on a connected piece, including its back"
+        };
+        self.pair(
+            322.,
+            [("Apply", A::Apply, apply_tip, false), ("Whole piece", A::WholePiece, piece_tip, w.whole_piece)],
+        );
         let value = self
             .bp
             .design
             .rig
             .as_ref()
-            .and_then(|r| r.skin.get(w.last.unwrap_or(0)))
-            .map_or(0., |v| v.influence(w.selected as u16));
+            .and_then(|r| r.skin.get(w.vertex.or(w.last)?))
+            .map(|v| v.influence(w.selected as u16));
+        let hint = if let Some(((points, joints), rig)) = w.brush_area().zip(self.bp.design.rig.as_ref()) {
+            let count = if points == 1 { "1 point".to_owned() } else { format!("{points} points") };
+            let name = |i: usize| joint_label(&rig.bones[i].name, 17);
+            match joints {
+                [] => count,
+                [i] => format!("{count} · 1 joint\n{}", name(*i)),
+                [i, j, rest @ ..] => {
+                    let (a, b) = (name(*i), name(*j));
+                    let names = if rest.is_empty() {
+                        format!("{a}\n{b}")
+                    } else if a.chars().count() + b.chars().count() <= 18 {
+                        let extra = if rest.len() == 1 { name(rest[0]) } else { format!("+ {} more", rest.len()) };
+                        format!("{a}, {b}\n{extra}")
+                    } else {
+                        format!("{a}\n{}  +{}", shorten(&b, 13), rest.len())
+                    };
+                    format!("{count} · {} joints\n{names}", joints.len())
+                }
+            }
+        } else if soften && w.whole_piece {
+            "Click a piece to blend its weights. Separate pieces stay as they are.".into()
+        } else if w.whole_piece {
+            "Click to set this weight on the entire piece. Welded clay counts as one piece.".into()
+        } else if soften {
+            "Brush over a stiff bend. More passes spread the bend across more clay.".into()
+        } else {
+            "Warm areas follow more. An amber ring spans several joints.".into()
+        };
         caption(
             self.l,
             self.x,
             self.y + 384.,
             232.,
             116.,
-            format!("Current   {:.1}%", 100. * value),
-            "Cool tones follow less. Warm tones follow more. The other joints share the remaining weight.",
+            value.map_or_else(
+                || "Hover over clay".to_string(),
+                |v| {
+                    format!(
+                        "{}   {:.1}%",
+                        if w.vertex.is_none() {
+                            "Selected"
+                        } else if w.whole_piece {
+                            "At pointer"
+                        } else {
+                            "Under brush"
+                        },
+                        100. * v
+                    )
+                },
+            ),
+            hint,
         );
     }
     fn mesh(&mut self) {
@@ -356,27 +578,79 @@ impl Pane<'_> {
                     },
                 );
             }
-            G::Place(_) => {
-                self.meter(178., F::Size, "Size");
-                for (axis, label) in ["X", "Y", "Z"].into_iter().enumerate() {
-                    self.meter(228. + axis as f32 * 50., F::Center(axis), label);
+            G::Place(_) | G::Reshape => {
+                let reshape = w.gesture == G::Reshape;
+                if reshape {
+                    self.row(
+                        169.,
+                        choice("target", w.last.map_or_else(|| "Click a piece".into(), |id| format!("Piece at {id}"))),
+                        A::Edit(F::VertexId),
+                        "Click the clay in the viewport or enter a vertex number here",
+                        w.last.is_some(),
+                    );
+                } else {
+                    self.meter(169., F::Size, "Size");
                 }
-                self.pair(
-                    382.,
-                    [
-                        ("Place here", A::Apply, "Use the coordinates above", false),
-                        ("On joint", A::Center, "Centre on the selected joint", false),
-                    ],
-                );
-                caption(
-                    self.l,
-                    self.x,
-                    self.y + 430.,
-                    232.,
-                    82.,
-                    "Add clay",
-                    "Or click the surface to place a shape that follows this joint.",
-                );
+                for (i, name) in [if reshape { "Move" } else { "Place" }, "Scale", "Turn"].into_iter().enumerate() {
+                    self.l.add(
+                        self.x + 79. * i as f32,
+                        self.y + 219.,
+                        74.,
+                        39.,
+                        Shape::Tile,
+                        Art::Label(name.into()),
+                        act(A::Transform(i)),
+                        ["Position in metres", "Stretch along each local axis", "Rotate around the centre in degrees"]
+                            [i],
+                        w.transform == i,
+                    );
+                }
+                for (i, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                    self.meter(
+                        265. + i as f32 * 48.,
+                        match w.transform {
+                            1 => F::Stretch(i),
+                            2 => F::Turn(i),
+                            _ => F::Center(i),
+                        },
+                        label,
+                    );
+                }
+                if reshape {
+                    self.pair(
+                        411.,
+                        [
+                            ("Apply", A::Apply, "Keep the previewed shape", w.last.is_some()),
+                            ("Cancel", A::Cancel, "Discard the preview", false),
+                        ],
+                    );
+                    self.row(
+                        467.,
+                        choice(
+                            "target",
+                            if w.fit && w.preview_error().is_some() { "Check fit" } else { "Fit to clay" },
+                        ),
+                        A::Fit,
+                        w.preview_error()
+                            .unwrap_or("Curve a thin piece over the nearest surface and follow its joints"),
+                        w.fit,
+                    );
+                } else {
+                    self.pair(
+                        411.,
+                        [
+                            ("Place here", A::Apply, "Use the coordinates above", false),
+                            ("On joint", A::Center, "Centre on the selected joint", false),
+                        ],
+                    );
+                    self.row(
+                        467.,
+                        choice("morph", "Replace clay"),
+                        A::ReplaceClay,
+                        "Start with just this shape at the chosen coordinates. Keep joints and clips.",
+                        false,
+                    );
+                }
             }
             _ => {
                 self.meter(172., F::Radius, if w.point { "Brush off" } else { "Radius" });
@@ -385,6 +659,16 @@ impl Pane<'_> {
                 if w.gesture == G::Smooth {
                     self.meter(327., F::Strength, "Strength");
                     self.row(382., choice("check", "Smooth"), A::Apply, "Smooth around the selected vertex", false);
+                } else if w.field_value(self.bp, F::Vertex(0)).is_none() {
+                    caption(
+                        self.l,
+                        self.x,
+                        self.y + 333.,
+                        232.,
+                        147.,
+                        "Pick a point",
+                        "Drag the clay to shape it. Click a point to adjust its X, Y and Z here.",
+                    );
                 } else {
                     for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
                         self.meter(323. + i as f32 * 50., F::Vertex(i), axis);
@@ -394,25 +678,46 @@ impl Pane<'_> {
         }
     }
 }
+pub(super) fn apply_to_ages(l: &mut Rail, x: f32) {
+    l.add(
+        x,
+        l.h - 79.,
+        220.,
+        51.,
+        Shape::Tile,
+        choice("dna", "Apply to all ages"),
+        tool(Cmd::PromptAutoGen),
+        "Regenerate all other life stages from the current one",
+        false,
+    );
+}
+
 pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
     let w = &state.tools.rig;
     let left = 16.;
     let right = l.w - 280.;
+    if let Some(Change::Hold { name, bone, branch }) = &w.prompt {
+        // The model stays visible during comparison. Hide controls that would
+        // change the draft while the player is choosing the extent of a hold.
+        l.items.clear();
+        l.panel(right, y, 264., 528.);
+        Pane { l, w, bp, x: right + 16., y }.hold_preview(bone, name, *branch);
+        return;
+    }
     let x = left + 16.;
     l.panel(left, y, 264., 528.);
     if let Some(rig) = bp.design.rig.as_ref() {
-        if state.tools.shelf.game.as_ref().is_none_or(|m| m.rules.forms) {
-            l.add(
-                x,
-                l.h - 79.,
-                220.,
-                51.,
-                Shape::Tile,
-                choice("dna", "Apply to all ages"),
-                tool(Cmd::PromptAutoGen),
-                "Regenerate all other life stages from the current one",
-                false,
+        if state.tools.shelf.game.is_none() {
+            l.circle(
+                l.w - 357.,
+                l.h - 80.,
+                "export",
+                file(FileAction::Card),
+                "Save an editable PNG card with all five forms",
             );
+        }
+        if state.tools.shelf.game.as_ref().is_none_or(|m| m.rules.forms) {
+            apply_to_ages(l, x);
         }
         l.panel(right, y, 264., 528.);
         for (i, (icon, title, m, tip)) in [
@@ -420,6 +725,8 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
             ("morph", "Mesh", M::Mesh, "Shape the surface"),
             ("brush", "Weights", M::Weights, "Control which joints move the clay"),
             ("rotate", "Pose", M::Pose, "Bend and test the joints"),
+            ("brush", "Finish", M::Finish, "Paint colour and material on the mesh"),
+            ("next", "Clips", M::Clips, "Record and play poses over time"),
         ]
         .into_iter()
         .enumerate()
@@ -436,14 +743,19 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
                 w.mode == m,
             );
         }
-        l.line(x, y + 119., 232.);
+        l.line(x, y + 163., 232.);
+        if w.mode == M::Clips {
+            Pane { l, w, bp, x, y }.key_list();
+            Pane { l, w, bp, x: right + 16., y }.clips();
+            return;
+        }
         let n = rig.bones.len();
         let pages = n.div_ceil(PAGE);
         let page = w.page.min(pages.saturating_sub(1));
         for (i, icon) in ["back", "next"].into_iter().enumerate() {
             l.add(
                 x + i as f32 * 194.,
-                y + 130.,
+                y + 170.,
                 38.,
                 36.,
                 Shape::Flat,
@@ -454,7 +766,7 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
             );
         }
         l.items.push(Cell {
-            rect: l.rect(x + 38., y + 130., 156., 36.),
+            rect: l.rect(x + 38., y + 170., 156., 36.),
             shape: Shape::Flat,
             art: Some(Art::Label(if pages > 1 {
                 format!("Joints   {} / {}", page + 1, pages)
@@ -465,6 +777,8 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
             tip: String::new(),
             active: false,
         });
+        let direct = w.mode != M::Reduce;
+        let pitch = if direct { 35. } else { 40. };
         for (i, bone) in rig.bones.iter().enumerate().skip(page * PAGE).take(PAGE) {
             let mut depth = 0;
             let mut p = bone.parent;
@@ -479,14 +793,29 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
                 .map_or_else(|| bone.name.clone(), |j| format!("{}  /  {}", rig.bones[j as usize].name, bone.name));
             l.add(
                 x + indent,
-                y + 174. + (i % PAGE) as f32 * 40.,
+                y + 209. + (i % PAGE) as f32 * pitch,
                 232. - indent,
-                36.,
+                pitch - 3.,
                 Shape::Flat,
                 choice(if bone.parent.is_none() { "target" } else { "chain" }, title),
                 act(A::Select(i)),
                 tip,
                 i == w.selected,
+            );
+        }
+        if direct {
+            let mut p = Pane { l, w, bp, x, y };
+            p.pair(
+                420.,
+                [
+                    (
+                        if w.picking { "Cancel" } else { "Pick joint" },
+                        A::Pick,
+                        "Select the strongest joint under the pointer without editing clay",
+                        w.picking,
+                    ),
+                    ("Focus", A::Focus, "Centre the camera on this joint. Frame shows the whole creature again", false),
+                ],
             );
         }
         l.line(x, y + 465., 232.);
@@ -512,6 +841,31 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
                     w.visibility == v,
                 );
             }
+        } else if w.mode == M::Finish && !w.flood {
+            l.add(
+                x,
+                y + 475.,
+                232.,
+                38.,
+                Shape::Tile,
+                choice("target", w.last.map_or_else(|| "Vertex number".to_string(), |i| format!("Vertex  {i}"))),
+                act(A::Edit(F::VertexId)),
+                "Set the brush centre by vertex number",
+                false,
+            );
+        } else if w.mode == M::Mesh {
+            Pane { l, w, bp, x, y }.pair(
+                475.,
+                [
+                    (
+                        "Reshape",
+                        A::Gesture(G::Reshape),
+                        "Move, scale or turn a connected piece of clay",
+                        w.gesture == G::Reshape,
+                    ),
+                    ("Rebuild", A::Mode(M::Reduce), "Fuse overlapping clay or simplify the mesh", false),
+                ],
+            );
         } else {
             l.add(
                 x,
@@ -526,11 +880,35 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
             );
         }
         let mut pane = Pane { l, w, bp, x: right + 16., y };
+        if w.picking {
+            caption(pane.l, pane.x, y + 16., 232., 145., "Pick a joint",
+                "Move over the clay to see which joint moves it most. Click to select that joint without changing the surface.");
+            let name = w.hover.and_then(|i| rig.bones.get(i)).map(|b| joint_label(&b.name, 16));
+            let share = w.vertex.and_then(|v| rig.skin.get(v)).and_then(|s| s.dominant());
+            pane.l.line(pane.x, y + 172., 232.);
+            caption(
+                pane.l,
+                pane.x,
+                y + 187.,
+                232.,
+                86.,
+                name.unwrap_or_else(|| "Under pointer".into()),
+                share.map_or_else(
+                    || "Point at the model".into(),
+                    |(_, share)| format!("{:.1}% influence", share * 100.),
+                ),
+            );
+            pane.row(280., choice("back", "Cancel pick"), A::Pick, "Return to editing", false);
+            return;
+        }
         match w.mode {
             M::Bones => pane.joint(),
             M::Mesh => pane.mesh(),
             M::Pose => pane.pose(),
             M::Weights => pane.weights(),
+            M::Clips => unreachable!(),
+            M::Finish => pane.finish(),
+            M::Reduce => pane.reduce(),
         }
     } else {
         let mut p = Pane { l, w, bp, x, y };
@@ -567,6 +945,35 @@ fn confirm(l: &mut Rail, w: &Workspace) {
         active: false,
     });
     l.panel(x, y, 498., 232.);
+    if w.working() {
+        let title = match w.prompt {
+            Some(Change::Soften { .. }) => "Softening joint weights…",
+            Some(Change::Reduce { .. }) => "Simplifying the mesh…",
+            _ => "Joining the clay…",
+        };
+        caption(
+            l,
+            x + 28.,
+            y + 18.,
+            442.,
+            111.,
+            title,
+            "This can take a moment on a detailed model. Cancel keeps the current form unchanged.",
+        );
+        l.line(x + 28., y + 138., 442.);
+        l.add(
+            x + 161.,
+            y + 158.,
+            176.,
+            50.,
+            Shape::Tile,
+            choice("close", "Cancel"),
+            act(A::Cancel),
+            "Keep the original form",
+            false,
+        );
+        return;
+    }
     let (title, body, ok) = match &w.prompt {
         Some(Change::Bind { body_only: false }) => (
             "Bind the whole form?",
@@ -578,6 +985,25 @@ fn confirm(l: &mut Rail, w: &Workspace) {
             "Bind just the body?",
             "The body becomes an editable mesh. Limbs and other attached parts keep their usual controls.".to_string(),
             "Bind",
+        ),
+        Some(Change::Fuse { detail, pieces, .. }) => (
+            "Fuse overlapping clay?",
+            format!("Rebuild {} at detail {detail}. Thin pieces and gaps can disappear. Point numbers change. Undo restores the original.",
+                if pieces.is_empty() {"the whole form".to_string()} else {format!("{} selected pieces",pieces.len())}),
+            "Fuse clay",
+        ),
+        Some(Change::Reduce { fraction }) => (
+            "Simplify this mesh?",
+            format!(
+                "Aim to keep {:.0}% of faces. Vertex and triangle numbers will change. Undo restores the original.",
+                fraction * 100.
+            ),
+            "Simplify",
+        ),
+        Some(Change::Shape { replace: true, .. }) => (
+            "Replace the clay?",
+            "Keep the joints and animations. This shape replaces the entire editable surface, including weights and paint. Undo restores it.".to_string(),
+            "Replace clay",
         ),
         Some(Change::New { .. }) => (
             "Replace this form?",
@@ -598,7 +1024,13 @@ fn confirm(l: &mut Rail, w: &Workspace) {
                     F::Name => "Joint name",
                     F::VertexId => "Vertex number",
                     F::FaceId => "Face number",
-                    F::Bend(_) => "Angle in degrees",
+                    F::ClipName => "Clip name",
+                    F::Seconds => "Time in seconds (0 to 60)",
+                    F::Stretch(_) => "Axis scale",
+                    F::Channel(_) => "Colour channel (0 to 255)",
+                    F::Passes => "Smoothing passes (1 to 96)",
+                    F::Retain => "Fraction to keep (0.05 to 0.95)",
+                    F::Bend(_) | F::Turn(_) => "Angle in degrees",
                     F::Grip | F::Weight | F::Strength => "Value from 0 to 1",
                     _ => "Position or distance in metres",
                 },

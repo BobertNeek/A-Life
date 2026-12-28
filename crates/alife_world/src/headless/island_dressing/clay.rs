@@ -1,26 +1,13 @@
 //! Island artwork is shared across world snapshots. It never enters the
 //! organism genome, phenotype, sensory channels or action validation.
 use super::*;
-use ferracotta_core::{crossover_and_mutate, CreatureBlueprint};
+use ferracotta_core::{genetics::crossover_family, CreatureBlueprint};
 use std::sync::Arc;
 
 fn blend(a: &CreatureBlueprint, b: &CreatureBlueprint, seed: u64) -> CreatureBlueprint {
-    let cross = |x, y| crossover_and_mutate(x, y, seed, Default::default());
-    let mut child = cross(a, b);
+    let mut child = crossover_family(a, b, seed, Default::default());
     if a.name == "Kilnkin" && b.name == "Kilnkin" {
         child.name = a.name.clone();
-    }
-    // Use the same random choices at each age. A sculpt made only on the
-    // baby, male or elder mesh can then pass on at that stage too.
-    if let (Some(a), Some(b)) = (&a.variants, &b.variants) {
-        child.variants = Some(ferracotta_core::CreatureVariantSet {
-            baby: Box::new(cross(&a.baby, &b.baby)),
-            male: Box::new(cross(&a.male, &b.male)),
-            elder: Box::new(cross(&a.elder, &b.elder)),
-            pregnant: Box::new(cross(&a.pregnant, &b.pregnant)),
-        });
-    } else {
-        child.auto_generate_variants();
     }
     child
 }

@@ -280,6 +280,10 @@ fn active(family: &CreatureBlueprint, form: CreatureFormId) -> &CreatureBlueprin
     }
 }
 
+pub(super) fn rig_summary(bp: &CreatureBlueprint) -> Value {
+    bp.design.rig.as_ref().map_or(Value::Null, |r|json!({"bones":r.bones,"vertices":r.skin.len(),
+"faces":bp.design.source.as_ref().map(|s|s.triangles.len()),"clips":r.animations.iter().map(|c|json!({"name":c.name,"keys":c.keys.iter().map(|k|k.time).collect::<Vec<_>>()})).collect::<Vec<_>>() }))
+}
 pub(super) fn inspect(family: &CreatureBlueprint, form: CreatureFormId) -> Value {
     let bp = active(family, form);
     let parts: Vec<_> = bp
@@ -299,8 +303,7 @@ pub(super) fn inspect(family: &CreatureBlueprint, form: CreatureFormId) -> Value
         })
         .collect();
     json!({"ok":true,"schema":bp.schema_version,"name":bp.name,"digest":family.digest_hex(),"form":form,"coat":bp.coat,
-        "rig":bp.design.rig.as_ref().map(|r|json!({"bones":r.bones,"vertices":r.skin.len(),
-            "faces":bp.design.source.as_ref().map(|s|s.triangles.len())})),
+        "rig":rig_summary(bp),
         "forms":if family.variants.is_some(){5}else{1},"core":bp.core,
         "body_vertices":bp.design.source.as_ref().map(|s|s.vertices.len()),"attachments":parts})
 }

@@ -110,6 +110,7 @@ enum Art {
     Part(String),
     Ball(usize),
     Surface(SurfaceTexture, [u8; 3]),
+    FinishSample(SurfaceTexture, [u8; 3]),
     Label(String),
     Meter(String, u16),
     Influence,
@@ -261,7 +262,7 @@ impl Artwork {
                         let bp = files::starter(*i);
                         thumbnail::portrait(&bp, 128, None)
                     }
-                    Art::Surface(surface, tint) => material::pixels(*surface, *tint),
+                    Art::Surface(surface, tint) | Art::FinishSample(surface, tint) => material::pixels(*surface, *tint),
                     _ => ball(key),
                 };
                 images.add(image(128, 128, rgba))
@@ -470,7 +471,11 @@ pub(super) fn input(
             state.tools.over_ui = true;
             let pad = 10. * scale(window.size());
             let frac = (cursor.x - rect.min.x - pad) / (rect.width() - 2. * pad);
-            let value = rigging::Workspace::measure(field, frac);
+            let value = if field == rigging::Field::Seconds {
+                (frac.clamp(0., 1.) * state.tools.rig.timeline(&bp.blueprint) * 1000.).round() / 1000.
+            } else {
+                rigging::Workspace::measure(field, frac)
+            };
             let changed = rigging::change_field(&mut state.tools, &mut history, &mut bp, field, value, first);
             if held && !released {
                 state.tools.rig.slider = Some((field, rect, first && !changed));

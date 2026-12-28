@@ -3,6 +3,12 @@
 
 use std::{collections::HashMap, sync::Arc};
 mod animation;
+/// Sample an authored clip at a specific time. Remove to restore activity motion.
+#[derive(Component, Clone, PartialEq, Debug)]
+pub struct RigPlayback {
+    pub name: String,
+    pub seconds: f32,
+}
 mod ground;
 pub use ground::{CreatureGround, GroundHit};
 mod rebuild;
@@ -239,6 +245,35 @@ type EyeAnimationRoot<'a> = (
     Option<&'a EyelidClosure>,
 );
 
+// Bound lids and catalog eyes take the same expression cues. An imported
+// pupil can only be replaced by a fully closed eye.
+fn eye_step(driver: &CreatureAnimationDriver, tier: RenderTier, imported: bool, closure: Option<&EyelidClosure>) -> u8 {
+    let mood = match driver.expression {
+        CreatureExpression::Pained => 4,
+        CreatureExpression::Tired => 3,
+        CreatureExpression::Happy => 2,
+        _ => 0,
+    };
+    if let Some(closure) = closure {
+        let amount = closure.0.clamp(0., 1.);
+        if imported {
+            10 * u8::from(amount >= 0.5)
+        } else {
+            (10. * amount).round() as u8
+        }
+    } else if imported {
+        if driver.activity == AnimationActivity::Sleeping {
+            10
+        } else {
+            0
+        }
+    } else if tier == RenderTier::Far && driver.activity != AnimationActivity::Sleeping {
+        0
+    } else {
+        lid_step(driver.activity, driver.time_sec).max(mood).max(drowsy_lid_step(driver))
+    }
+}
+
 fn animate_eyes(
     roots: Query<EyeAnimationRoot<'_>, Without<CreatureBuildError>>,
     mut cache: ResMut<CreatureMeshCache>,
@@ -250,32 +285,7 @@ fn animate_eyes(
         if bp.dirty {
             continue;
         }
-        let mood = match driver.expression {
-            CreatureExpression::Pained => 4,
-            CreatureExpression::Tired => 3,
-            CreatureExpression::Happy => 2,
-            _ => 0,
-        };
-        // Imported eyes have their own iris and pupil. Only substitute
-        // a fully closed lid, never a partially open catalog eye.
-        let step = if let Some(closure) = closure {
-            let amount = closure.0.clamp(0., 1.);
-            if lids.imported {
-                10 * u8::from(amount >= 0.5)
-            } else {
-                (10. * amount).round() as u8
-            }
-        } else if lids.imported {
-            if driver.activity == AnimationActivity::Sleeping {
-                10
-            } else {
-                0
-            }
-        } else if rig.tier == RenderTier::Far && driver.activity != AnimationActivity::Sleeping {
-            0
-        } else {
-            lid_step(driver.activity, driver.time_sec).max(mood).max(drowsy_lid_step(driver))
-        };
+        let step = eye_step(driver, rig.tier, lids.imported, closure);
         if step == lids.step {
             continue;
         }
@@ -357,6 +367,7 @@ pub struct CreatureVisualRig {
     instanced: bool,
     previewing: bool,
     last_driver: Option<CreatureAnimationDriver>,
+    last_eye_override: Option<f32>,
     had_ground: bool,
     since_pose: f32,
     sleep: f32,

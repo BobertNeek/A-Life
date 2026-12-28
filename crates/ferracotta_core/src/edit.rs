@@ -235,8 +235,9 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
     }
 
     fn run(&mut self, op: Edit) -> Result<(), String> {
+        let rig_edit = matches!(op, Edit::Rig { .. });
         match op {
-            Edit::Rig { edit } => crate::rig::apply(self.bp, &edit)?,
+            Edit::Rig { edit } => crate::rig::apply_to_validated(self.bp, &edit)?,
             Edit::Rename { name } => self.bp.name = name,
             Edit::Node { index, position, radius, stretch, roll } => {
                 let BodyCore::SdfSpine { nodes, .. } = &mut self.bp.core else {
@@ -344,6 +345,12 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
                     .find(|l| l.attachment_id == id && l.mirrored == mirrored)
                     .ok_or("No limb on that side")?;
                 let part = self.bp.attachments.iter_mut().find(|a| a.id == id).ok_or("Missing limb")?;
+                let count = limb.joints.len().saturating_sub(1);
+                if !(1..=count).contains(&index) {
+                    return Err(format!(
+                        "Attachment {id} has {count} segments. Expected joint 1 through {count}, got {index}"
+                    ));
+                }
                 *part = part.with_joint_offset(limb, index, delta)?;
                 if delta != [0.; 3] {
                     self.changed.insert(id);
@@ -351,14 +358,15 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
             }
             Edit::Segment { target, index, length, start_radius, end_radius } => {
                 let id = self.id(target)?;
-                let seg = self
+                let chain = self
                     .bp
                     .attachments
                     .iter_mut()
                     .find(|a| a.id == id)
                     .and_then(|a| a.limb_chain.as_mut())
-                    .and_then(|c| c.segments.get_mut(index))
-                    .ok_or("Missing limb segment")?;
+                    .ok_or_else(|| format!("Attachment {id} has no limb segments"))?;
+                let count = chain.segments.len();
+                let seg = chain.segments.get_mut(index).ok_or_else(||format!("Attachment {id} has {count} segments. Expected a zero-based segment index below {count}, got {index}"))?;
                 set(&mut seg.length, length);
                 set(&mut seg.start_radius, start_radius);
                 set(&mut seg.end_radius, end_radius);
@@ -422,7 +430,9 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
             Edit::Paint { stamp } => self.bp.design.paint.push(stamp),
             Edit::ClearPaint => self.bp.design.clear_paint(),
         }
-        self.bp.validate().map_err(|e| e.to_string())?;
+        if !rig_edit {
+            self.bp.validate().map_err(|e| e.to_string())?;
+        }
         self.aliases.retain(|_, id| self.bp.attachments.iter().any(|a| a.id == *id));
         Ok(())
     }

@@ -17,6 +17,66 @@ pub(crate) fn app() -> App {
 }
 
 #[test]
+fn a_bound_creature_keeps_its_lowest_clay_on_the_floor_when_it_leans() {
+    use bevy::mesh::VertexAttributeValues;
+    let mut bp = CreatureBlueprint::preset_biped();
+    ferracotta_core::rig::apply(&mut bp, &ferracotta_core::rig::Change::Bind { body_only: false }).unwrap();
+    assert!(bp.attachments.is_empty());
+    let mut app = app();
+    let actor = app
+        .world_mut()
+        .spawn((
+            CreatureBlueprintComponent::new(bp),
+            CreatureAnimationDriver::default(),
+            Transform::IDENTITY,
+            RenderTier::Near,
+        ))
+        .id();
+    for (turn, lift, clock) in [
+        (Quat::IDENTITY, 0., 0.),
+        (Quat::from_rotation_x(-0.22), 0., 0.33),
+        (Quat::from_rotation_z(0.17), 0.08, 0.57),
+        (Quat::from_euler(EulerRot::XYZ, 0.12, 0.03, -0.15), 0.24, 0.78),
+    ] {
+        let driver = CreatureAnimationDriver {
+            paused: true,
+            body_rotation: turn,
+            body_offset: Vec3::new(0.05, lift, -0.03),
+            visual_scale: 0.81,
+            ground_y: 0.13,
+            time_sec: clock,
+            turntable_yaw: 0.48,
+            activity: AnimationActivity::Moving,
+            ..default()
+        };
+        let expected = driver.ground_y * driver.visual_scale + lift;
+        app.world_mut().entity_mut(actor).insert(driver);
+        app.update();
+        app.update();
+        let world = app.world();
+        let body = world.get::<CreatureVisualRig>(actor).unwrap().body_entity;
+        let skin = world.get::<SkinnedMesh>(body).unwrap();
+        let mesh = world.resource::<Assets<Mesh>>().get(world.get::<Mesh3d>(body).unwrap()).unwrap();
+        let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
+        let Some(VertexAttributeValues::Uint16x4(ids)) = mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX) else { panic!() };
+        let Some(VertexAttributeValues::Float32x4(weights)) = mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT) else {
+            panic!()
+        };
+        let joints: Vec<_> = skin.joints.iter().map(|&id| world.get::<GlobalTransform>(id).unwrap()).collect();
+        let mut low = f32::INFINITY;
+        for ((p, ids), weights) in points.iter().zip(ids).zip(weights) {
+            let y = ids
+                .iter()
+                .zip(weights)
+                .map(|(&id, &weight)| joints[id as usize].transform_point(Vec3::from_array(*p)).y * weight)
+                .sum::<f32>();
+            low = low.min(y);
+        }
+        assert!((low - expected).abs() < 1e-5, "lean {turn:?}, lowest point {low}, expected {expected}");
+    }
+}
+
+#[test]
 fn ornaments_follow_both_flapping_wings_in_parent_space() {
     use ferracotta_core::{topology, AttachmentAnchor, SymmetryMode};
     let catalog = PartCatalog::starter_library();
@@ -514,6 +574,51 @@ fn eye_blink_and_expression_lid_step_respect_far_tier_and_sleep() {
         app.update();
         assert_eq!(eye_step(app.world_mut()), floor, "expression {expr:?} floor mismatch");
     }
+}
+
+#[test]
+fn host_can_open_or_close_bound_eyelids_even_while_the_pose_clock_is_paused() {
+    use ferracotta_core::rig::{apply, Change, Primitive};
+    let mut bp = CreatureBlueprint::preset_blank();
+    for action in [
+        Change::New { shape: Primitive::Ball },
+        Change::Add {
+            name: "Lid".into(),
+            parent: "Root".into(),
+            position: [0.3, 0.6, 0.],
+            radius: 0.08,
+            grow: true,
+            weld: false,
+        },
+        Change::Flex { bone: "Lid".into(), degrees: [80., 0., 0.] },
+        Change::Key { name: "Close".into(), time: 1. },
+        Change::Eyelids { name: Some("Close".into()) },
+    ] {
+        apply(&mut bp, &action).unwrap();
+    }
+    let mut app = app();
+    let owner = app
+        .world_mut()
+        .spawn((
+            CreatureBlueprintComponent::new(bp),
+            RenderTier::Near,
+            CreatureAnimationDriver { paused: true, time_sec: 2.39, ..default() },
+        ))
+        .id();
+    app.update();
+    let body = app.world().get::<CreatureVisualRig>(owner).unwrap().body_entity;
+    let lid = app.world().get::<SkinnedMesh>(body).unwrap().joints[1];
+    let bend =
+        |app: &App| app.world().get::<Transform>(lid).unwrap().rotation.angle_between(Quat::IDENTITY).to_degrees();
+    assert!((bend(&app) - 80.).abs() < 0.01);
+    for (amount, target) in [(0., 0.), (0.5, 40.), (0.2, 16.)] {
+        app.world_mut().entity_mut(owner).insert(EyelidClosure(amount));
+        app.update();
+        assert!((bend(&app) - target).abs() < 0.01);
+    }
+    app.world_mut().entity_mut(owner).remove::<EyelidClosure>();
+    app.update();
+    assert!((bend(&app) - 80.).abs() < 0.01);
 }
 
 #[test]

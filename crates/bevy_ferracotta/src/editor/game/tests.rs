@@ -18,6 +18,114 @@ fn start(world: &mut World) -> Entity {
 }
 
 #[test]
+fn card_io_requires_an_unrestricted_host_opt_in() {
+    let mut app = host(StudioTemplate::default());
+    assert!(!app.world_mut().run_system_once(file_access).unwrap());
+    let menu = &app.world().resource::<StudioSession>().menu;
+    for action in [FileAction::Open, FileAction::Card] {
+        assert!(!menu.allows(&StudioAction::Tool(C::File(action))));
+    }
+    let mut limited = StudioTemplate::default();
+    limited.rules.palette = Some(vec![[1, 2, 3]]);
+    assert!(limited.install_with_cards(&mut crate::editor::tests::test_app()).is_err());
+}
+
+#[test]
+fn dropped_creature_card_is_an_undoable_draft_and_cancel_discards_pending_reads() {
+    use bevy::window::FileDragAndDrop;
+    use ferracotta_core::rig::{apply, Change, Primitive};
+    let mut app = crate::editor::tests::test_app();
+    app.init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<Assets<Image>>()
+        .init_resource::<Messages<FileDragAndDrop>>();
+    StudioTemplate::default().install_with_cards(&mut app).unwrap();
+    let w = app.world_mut();
+    let actor = start(w);
+    w.entity_mut(actor).insert(CreatureAnimationDriver::default());
+    let menu = &w.resource::<StudioSession>().menu;
+    for action in [FileAction::Open, FileAction::Card] {
+        assert!(menu.allows(&StudioAction::Tool(C::File(action))));
+    }
+    for action in [C::Gallery, C::File(FileAction::Save), C::File(FileAction::Blend), C::File(FileAction::Stash)] {
+        assert!(!menu.allows(&StudioAction::Tool(action)));
+    }
+    assert!(w.run_system_once(file_access).unwrap());
+    let mut family = CreatureBlueprint::preset_blank();
+    apply(&mut family, &Change::New { shape: Primitive::Ball }).unwrap();
+    family.auto_generate_variants();
+    family.variants.as_mut().unwrap().baby.coat.iris_rgb = [7, 22, 43];
+    let dir = blender::Temp::new().unwrap();
+    let path = dir.0.join("editable.png");
+    files::write(&family, &path).unwrap();
+    let update = w.register_system(files::update);
+    let drop_file = |w: &mut World, path: PathBuf| {
+        w.write_message(FileDragAndDrop::DroppedFile { window: actor, path_buf: path });
+        w.run_system(update).unwrap();
+        w.resource_mut::<Messages<FileDragAndDrop>>().clear();
+        assert!(w.resource::<files::Io>().busy());
+    };
+    let drain = |w: &mut World| {
+        let start = std::time::Instant::now();
+        while w.resource::<files::Io>().busy() {
+            w.run_system(update).unwrap();
+            assert!(start.elapsed().as_secs() < 20);
+            std::thread::yield_now();
+        }
+    };
+    let edit = |w: &mut World, action| {
+        w.run_system_once(
+            move |mut ws: Workspace,
+                  mut subject: Query<
+                (&mut CreatureBlueprintComponent, &mut CreatureAnimationDriver),
+                With<StudioCreatureRoot>,
+            >| {
+                let (mut body, mut driver) = subject.single_mut().unwrap();
+                apply_studio_action(&action, &mut ws.state, &mut ws.bank, &mut ws.history, &mut body, &mut driver);
+            },
+        )
+        .unwrap();
+    };
+    edit(w, StudioAction::SwitchForm(CreatureFormId::Baby));
+    let prior = w.resource::<StudioFormBank>().clone();
+    drop_file(w, dir.0.join("unrelated.fedit"));
+    drain(w);
+    assert!(w.resource::<StudioState>().tools.notice.as_ref().unwrap().contains("PNG"));
+    assert_eq!(*w.resource::<StudioFormBank>(), prior);
+    drop_file(w, path.clone());
+    w.get_mut::<CreatureBlueprintComponent>(actor).unwrap().blueprint.name = "Keep my change".into();
+    drain(w);
+    assert_eq!(w.get::<CreatureBlueprintComponent>(actor).unwrap().blueprint.name, "Keep my change");
+    drop_file(w, path.clone());
+    drain(w);
+    let bank = w.resource::<StudioFormBank>();
+    assert_eq!(bank.active_form, CreatureFormId::Baby);
+    assert_eq!(bank.pack_for_save(), family);
+    assert_eq!(w.get::<CreatureBlueprintComponent>(actor).unwrap().blueprint, bank.baby);
+    edit(w, StudioAction::UndoEdit);
+    assert_eq!(w.get::<CreatureBlueprintComponent>(actor).unwrap().blueprint.name, "Keep my change");
+    assert_eq!(*w.resource::<StudioFormBank>(), prior);
+    edit(w, StudioAction::RedoEdit);
+    assert_eq!(w.resource::<StudioFormBank>().pack_for_save(), family);
+    w.resource_mut::<StudioSession>().accept();
+    w.run_system_once(finish).unwrap();
+    let Some(StudioOutcome::Accepted(bp)) = w.resource_mut::<StudioSession>().take_result() else {
+        panic!("missing edited family")
+    };
+    assert_eq!(*bp, family);
+    let next = start(w);
+    w.entity_mut(next).insert(CreatureAnimationDriver::default());
+    drop_file(w, path.clone());
+    w.resource_mut::<StudioSession>().cancel();
+    w.run_system_once(finish).unwrap();
+    assert!(matches!(w.resource_mut::<StudioSession>().take_result(), Some(StudioOutcome::Cancelled)));
+    assert!(!w.resource::<files::Io>().busy());
+    let last = start(w);
+    assert_ne!(w.get::<CreatureBlueprintComponent>(last).unwrap().blueprint, family);
+    assert!(!dir.0.join("Parts").exists() && !dir.0.join("Sculptiary").exists());
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn template_starts_with_kiln_and_unbranded_removes_its_starter_icons_and_parts() {
     let mut app = host(StudioTemplate::default());
     let w = app.world_mut();

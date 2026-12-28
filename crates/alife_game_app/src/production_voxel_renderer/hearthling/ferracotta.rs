@@ -2,6 +2,9 @@
 use std::sync::Arc;
 pub(in crate::production_voxel_renderer) mod birth;
 pub(in crate::production_voxel_renderer) mod kiln;
+mod stride;
+#[cfg(all(test, feature = "production-voxel-frontend"))]
+mod studio_review;
 use super::*;
 use bevy_ferracotta::{
     ferracotta_core::{AnimationActivity, CreatureBlueprint, CreatureFormId as Form, SpineSdf},
@@ -164,8 +167,10 @@ pub(super) fn attach(world: &mut World, root: Entity, appearance: CreatureAppear
     let yawn_seed = marker.map_or(u64::from(appearance.palette_family), |v| v.organism_id.raw());
     let driver =
         Driver { time_sec: phase, visual_scale: family.scale, turntable_yaw: std::f32::consts::PI, ..default() };
+    let mut visual = HearthlingVisual::with_yawn_seed(appearance, yawn_seed);
+    visual.motion.authored_stride = stride::authored_stride(&bp).map(|d| d * driver.visual_scale);
     world.entity_mut(root).insert((
-        HearthlingVisual::with_yawn_seed(appearance, yawn_seed),
+        visual,
         fur::CoatWetness::new(appearance),
         Dressed { family, form },
         Skin::new(bp),
@@ -276,7 +281,7 @@ fn hand_contact(
 
 type DressedActor<'a> = (
     &'a Fvr04ProductionCreatureVisualMarker,
-    &'a HearthlingVisual,
+    &'a mut HearthlingVisual,
     &'a mut Dressed,
     &'a mut Skin,
     &'a mut Driver,
@@ -290,7 +295,7 @@ fn project(
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
     mut actors: Query<DressedActor<'_>>,
 ) {
-    for (marker, v, mut selection, mut skin, mut driver, mut tier, rig) in &mut actors {
+    for (marker, mut v, mut selection, mut skin, mut driver, mut tier, rig) in &mut actors {
         // A loaded scene can be prepared before the new runtime is installed.
         // Resolve its visual identity again against the committed world.
         let saved = runtime
@@ -303,7 +308,8 @@ fn project(
         }
         let family = selection.family.clone();
         let form = choose(v.stage, v.gestation > 0., v.appearance.sex() == alife_world::AppearanceSex::Male);
-        if changed || selection.form != form {
+        let swapped = changed || selection.form != form;
+        if swapped {
             selection.form = form;
             *skin = Skin::new(family.form(form));
         }
@@ -315,6 +321,9 @@ fn project(
                 "Adolescent" => 0.88,
                 _ => 1.,
             };
+        if swapped || driver.visual_scale != next.visual_scale {
+            v.motion.authored_stride = stride::authored_stride(&skin.blueprint).map(|d| d * next.visual_scale);
+        }
         next.expression = expression(marker.expression);
         next.gaze = Vec2::new(v.motion.head_yaw().clamp(-1., 1.), 0.);
         let led = hand.as_ref().is_some_and(|h| h.leading == Some(marker.stable_id));
@@ -336,9 +345,7 @@ fn project(
         if next.activity == AnimationActivity::Moving {
             // Run the leg cycle at the distance already travelled by the
             // interpolated game root. Disable the independent preview clock.
-            next.speed = 0.75;
-            next.time_sec = v.motion.stride_phase() * std::f32::consts::TAU / (4.8 + next.speed * 2.4);
-            next.paused = true;
+            set_stride(&mut next, &skin.blueprint, v.motion.stride_phase());
         }
         let (body_offset, body_rotation) = v.body_language.terracotta_pose(
             marker.animation,
@@ -358,9 +365,36 @@ fn project(
     }
 }
 
+fn set_stride(driver: &mut Driver, bp: &CreatureBlueprint, phase: f32) {
+    // Bound legs were captured at unit speed. A procedural step at 0.75
+    // would replay the beginning of that clip before the phase wraps.
+    let period = bp.design.rig.as_ref().and_then(|rig| rig.walk_duration());
+    driver.speed = if period.is_some() { 1. } else { 0.75 };
+    driver.time_sec = phase * period.unwrap_or(std::f32::consts::TAU / (4.8 + driver.speed * 2.4));
+    driver.paused = true;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_legs_and_live_legs_each_complete_one_stride() {
+        use bevy_ferracotta::ferracotta_core::rig::{self, Change};
+        let mut bp = CreatureBlueprint::preset_kilnivore();
+        let mut driver = Driver::default();
+        set_stride(&mut driver, &bp, 0.5);
+        assert_eq!(driver.speed, 0.75);
+        assert!((driver.time_sec - std::f32::consts::PI / 6.6).abs() < 1e-6);
+        rig::apply(&mut bp, &Change::Bind { body_only: false }).unwrap();
+        let period = bp.design.rig.as_ref().unwrap().walk_duration().unwrap();
+        for step in 0..=24 {
+            let phase = step as f32 / 24.;
+            set_stride(&mut driver, &bp, phase);
+            assert!((driver.time_sec / period - phase).abs() < 1e-6);
+            assert!(driver.paused);
+        }
+    }
 
     #[test]
     fn studio_cards_preserve_forms_and_do_not_renumber_json_libraries() {
@@ -753,7 +787,9 @@ mod tests {
         let floor_mat = world.resource_mut::<Assets<StandardMaterial>>().add(Color::srgb(0.32, 0.36, 0.30));
         world.spawn((Mesh3d(floor_mesh), MeshMaterial3d(floor_mat), Transform::from_xyz(0., -0.04, 0.)));
 
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/artifacts/kilnkin-expressions");
+        let dir = std::env::var_os("QUALIA_KILNKIN_CAPTURE").map(std::path::PathBuf::from).unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/artifacts/kilnkin-expressions")
+        });
         std::fs::create_dir_all(&dir).unwrap();
 
         let slouch = BodyLanguage { fatigue_intensity: 0.90, ..default() };

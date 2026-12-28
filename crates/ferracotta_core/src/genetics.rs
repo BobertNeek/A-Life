@@ -28,6 +28,39 @@ impl Default for BreedingConfig {
     }
 }
 
+/// Breed all authored stages with the same seed. Only generate a missing
+/// parent's stages. A saved baby or elder may have its own rig and pigments.
+pub fn crossover_family(
+    a: &CreatureBlueprint,
+    b: &CreatureBlueprint,
+    seed: u64,
+    config: BreedingConfig,
+) -> CreatureBlueprint {
+    let cross = |x, y| crossover_and_mutate(x, y, seed, config);
+    let mut child = cross(a, b);
+    if a.variants.is_none() && b.variants.is_none() {
+        child.auto_generate_variants();
+        return child;
+    }
+    fn stages(p: &CreatureBlueprint) -> std::borrow::Cow<'_, crate::CreatureVariantSet> {
+        if let Some(v) = &p.variants {
+            std::borrow::Cow::Borrowed(v)
+        } else {
+            let mut base = p.clone();
+            base.auto_generate_variants();
+            std::borrow::Cow::Owned(base.variants.unwrap())
+        }
+    }
+    let (l, r) = (stages(a), stages(b));
+    child.variants = Some(crate::CreatureVariantSet {
+        baby: Box::new(cross(&l.baby, &r.baby)),
+        male: Box::new(cross(&l.male, &r.male)),
+        pregnant: Box::new(cross(&l.pregnant, &r.pregnant)),
+        elder: Box::new(cross(&l.elder, &r.elder)),
+    });
+    child
+}
+
 /// Deterministically breed two parent `CreatureBlueprint`s into a validated offspring blueprint.
 pub fn crossover_and_mutate(
     parent_a: &CreatureBlueprint,

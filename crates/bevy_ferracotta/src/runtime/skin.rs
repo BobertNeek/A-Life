@@ -14,6 +14,7 @@ pub(super) struct Bindings(HashMap<usize, Handle<SkinnedMeshInverseBindposes>>);
 #[derive(Clone)]
 pub(super) struct Skin {
     pub bones: SkinnedMesh,
+    pub ground: Option<Arc<ferracotta_core::rig::GroundSurface>>,
     pub bounds: Aabb,
     rest: Vec<Vec3>,
     pub sockets: Vec<Vec3>,
@@ -62,6 +63,7 @@ impl Skin {
         commands.entity(parent).insert((bones.clone(), NoAutoAabb, bounds));
         Self {
             bones,
+            ground: None,
             bounds,
             rest: points,
             tip,
@@ -72,15 +74,21 @@ impl Skin {
         }
     }
 
-    pub fn authored(
+    pub fn authored_palette(
         &self,
         rig: &ferracotta_core::rig::Rig,
         driver: &CreatureAnimationDriver,
-        transforms: &mut Query<&mut Transform>,
-    ) {
+        playback: Option<&super::RigPlayback>,
+        lid_step: u8,
+    ) -> Vec<ferracotta_core::rig::Transform> {
         let rest: Vec<_> = self.rest.iter().map(|p| p.to_array()).collect();
         let grip = if driver.activity == AnimationActivity::Interacting { driver.grip.max(0.8) } else { driver.grip };
-        let palette = rig.palette(&rest, driver.activity, driver.time_sec, grip);
+        playback.and_then(|p| rig.clip_palette(&rest, &p.name, p.seconds)).unwrap_or_else(|| {
+            let fit = self.ground.as_ref().map(|surface| surface.walk_fit()).unwrap_or_default();
+            rig.fitted_palette(&rest, driver.activity, driver.time_sec, grip, f32::from(lid_step) * 0.1, fit)
+        })
+    }
+    pub fn authored(&self, palette: &[ferracotta_core::rig::Transform], transforms: &mut Query<&mut Transform>) {
         for (joint, pose) in self.bones.joints.iter().zip(palette) {
             if let Ok(mut tf) = transforms.get_mut(*joint) {
                 tf.set_if_neq(
@@ -207,11 +215,20 @@ mod tests {
         ] {
             apply(
                 &mut bp,
-                &Change::Add { name: name.into(), parent: parent.into(), position, radius: 0.08, grow: true },
+                &Change::Add {
+                    name: name.into(),
+                    parent: parent.into(),
+                    position,
+                    radius: 0.08,
+                    grow: true,
+                    weld: false,
+                },
             )
             .unwrap();
         }
         apply(&mut bp, &Change::Flex { bone: "Elbow".into(), degrees: [0., 0., 90.] }).unwrap();
+        apply(&mut bp, &Change::Key { name: "Lift".into(), time: 1. }).unwrap();
+        apply(&mut bp, &Change::Eyelids { name: Some("Lift".into()) }).unwrap();
         let mut app = super::super::tests::app();
         let actor = app
             .world_mut()
@@ -237,6 +254,25 @@ mod tests {
         app.update();
         assert!(point(app.world(), 2).distance(bent) < 0.0001);
         assert!(point(app.world(), 3).distance(wrist) < 0.0001);
+        app.world_mut().entity_mut(actor).insert(crate::runtime::RigPlayback { name: "Lift".into(), seconds: 0. });
+        app.update();
+        assert!(point(app.world(), 2).distance(wrist) < 0.0001);
+        app.world_mut().get_mut::<crate::runtime::RigPlayback>(actor).unwrap().seconds = 0.5;
+        app.update();
+        let halfway = Vec3::new(0.7828427, 0.7828427, 0.);
+        assert!(point(app.world(), 2).distance(halfway) < 0.0001);
+        app.world_mut().entity_mut(actor).remove::<crate::runtime::RigPlayback>();
+        app.update();
+        assert!(point(app.world(), 2).distance(bent) < 0.0001);
+        // A bound joint can respond to an expression without a grip or clip preview.
+        let mut driver = app.world_mut().get_mut::<CreatureAnimationDriver>(actor).unwrap();
+        driver.grip = 0.;
+        driver.time_sec = 2.39;
+        app.update();
+        assert!(point(app.world(), 2).distance(bent) < 0.0001);
+        app.world_mut().get_mut::<CreatureAnimationDriver>(actor).unwrap().time_sec = 3.;
+        app.update();
+        assert!(point(app.world(), 2).distance(wrist) < 0.0001);
         assert_eq!(app.world().get::<SkinnedMesh>(body).unwrap().joints, joints);
     }
 }

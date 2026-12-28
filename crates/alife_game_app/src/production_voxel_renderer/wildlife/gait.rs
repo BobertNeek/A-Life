@@ -79,7 +79,7 @@ impl Track {
     }
 }
 
-fn stride(kind: WildlifeKind) -> f32 {
+pub(super) fn stride(kind: WildlifeKind) -> f32 {
     match kind {
         BristleBoar => 0.54,
         RiverOtter => 0.56,

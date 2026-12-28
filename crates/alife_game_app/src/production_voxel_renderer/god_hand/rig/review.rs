@@ -6,6 +6,8 @@ use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCapture
 
 #[derive(Resource, Default)]
 struct Review {
+    output: std::path::PathBuf,
+    skin: &'static str,
     ready_frames: u32,
     elapsed: u32,
     written: u32,
@@ -175,7 +177,7 @@ fn record(
     assert_eq!(index, *requested);
     *requested += 1;
     let (tf, hand) = hands.single().unwrap();
-    assert!(clay.iter().any(|name| &**name == "Kiln red | burnished slip"), "missing Ferracotta skin");
+    assert!(clay.iter().any(|name| &**name == review.skin), "missing skin material {}", review.skin);
     for digit in &hand.digits {
         for (i, &joint) in digit.bones.iter().enumerate() {
             let actual = bones.get(joint).unwrap().translation();
@@ -183,7 +185,7 @@ fn record(
             assert!(actual.distance(predicted) < 0.001, "frame {index}, bone {joint}, {actual:?} vs {predicted:?}");
         }
     }
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shaper-hand/live");
+    let path = &review.output;
     let file = if let Some(i) = index.checked_sub(MOTION).map(|n| n as usize) {
         format!("{}-{}.png", GRIPS[i / VIEWS.len()], VIEWS[i % VIEWS.len()])
     } else {
@@ -199,11 +201,29 @@ fn record(
 #[test]
 #[ignore = "Silent hidden-window GPU rig inspection. Run individually with --ignored."]
 fn render_hand_rig() {
-    std::fs::create_dir_all(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shaper-hand/live"))
-        .unwrap();
+    let output = std::env::var_os("QUALIA_HAND_REVIEW_OUTPUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shaper-hand/live"));
+    render(bevy::asset::AssetPlugin::default(), output, "Kiln red | burnished slip");
+}
+
+#[test]
+#[ignore = "Run alone with a separate QUALIA_HAND_REVIEW_ROOT and QUALIA_HAND_REVIEW_OUTPUT."]
+fn render_ferracotta_candidate() {
+    let file_path = std::env::var("QUALIA_HAND_REVIEW_ROOT").expect("directory containing hand/wizard-god-hand.glb");
+    let output =
+        std::path::PathBuf::from(std::env::var_os("QUALIA_HAND_REVIEW_OUTPUT").expect("fresh capture directory"));
+    assert!(std::path::Path::new(&file_path).join(PATH).is_file());
+    assert!(!output.exists() || output.read_dir().unwrap().next().is_none(), "use a new directory for this review");
+    render(bevy::asset::AssetPlugin { file_path, ..default() }, output, "Body • Terracotta");
+}
+
+fn render(assets: bevy::asset::AssetPlugin, output: std::path::PathBuf, skin: &'static str) {
+    std::fs::create_dir_all(&output).unwrap();
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
+            .set(assets)
             .set(bevy::winit::WinitPlugin { run_on_any_thread: true })
             .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
             .set(WindowPlugin {
@@ -219,7 +239,7 @@ fn render_hand_rig() {
     )
     .add_plugins(bevy_ferracotta::FerracottaRuntimePlugin::default())
     .insert_resource(ClearColor(Color::srgb(0.118, 0.081, 0.089)))
-    .init_resource::<Review>()
+    .insert_resource(Review { output, skin, ..default() })
     .add_systems(Update, pose)
     .add_systems(PostUpdate, record.after(bevy::transform::TransformSystems::Propagate));
     let world = app.world_mut();

@@ -54,8 +54,8 @@ use bevy::{
     prelude::*,
 };
 use ferracotta_core::{
-    crossover_and_mutate, math, resolve_attachment_points, solve_creature_pose, AnimationActivity, AttachmentAnchor,
-    BodyCore, BreedingConfig, CoatAppearance, CoatPattern, CreatureBlueprint, CreatureFormId, CreatureVariantSet,
+    math, resolve_attachment_points, solve_creature_pose, AnimationActivity, AttachmentAnchor, BodyCore,
+    BreedingConfig, CoatAppearance, CoatPattern, CreatureBlueprint, CreatureFormId, CreatureVariantSet,
     EndEffectorKind, ModularAttachment, PartCategory, SpineNode, SpineSdf, SurfaceTexture, SymmetryMode,
     STARTER_PART_CATEGORIES,
 };
@@ -127,7 +127,7 @@ impl Plugin for FerracottaEditorPlugin {
                     (ui::input, ui::scroll).chain().run_if(review::closed),
                     samples::prepare.run_if(game::standalone),
                     library::browse.run_if(game::standalone),
-                    files::update.run_if(game::standalone),
+                    files::update.run_if(game::file_access),
                     (
                         handle_keyboard_shortcuts,
                         tools::advance,
@@ -1430,10 +1430,13 @@ fn update_orbit_camera_and_wheel_sculpt(
         orbit.target.y = (orbit.target.y + delta.y * 0.003 * dist).clamp(-0.2, 2.0);
     }
 
+    // Keep detail work reachable after focusing a small joint. A wheel
+    // step must not jump back to the normal whole-body camera distance.
+    let near = if state.tools.rig.open { 0.3 } else { 1.1 };
     if state.tools.zoom != 0. {
         state.tools.manual_view = true;
         let zoom = std::mem::take(&mut state.tools.zoom);
-        orbit.distance = (orbit.distance * (-zoom * 0.1).exp()).clamp(1.1, framing::MAX_DISTANCE);
+        orbit.distance = (orbit.distance * (-zoom * 0.1).exp()).clamp(near, framing::MAX_DISTANCE);
         history.wheel = None;
     }
     if !placing && scroll.abs() > 1.0e-4 && !over_ui {
@@ -1455,7 +1458,7 @@ fn update_orbit_camera_and_wheel_sculpt(
         if !consumed {
             state.tools.manual_view = true;
             history.wheel = None;
-            orbit.distance = (orbit.distance * (-scroll * 0.1).exp()).clamp(1.1, framing::MAX_DISTANCE);
+            orbit.distance = (orbit.distance * (-scroll * 0.1).exp()).clamp(near, framing::MAX_DISTANCE);
         }
     }
 
