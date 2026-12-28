@@ -16,6 +16,14 @@ pub(super) const CLAY_RADIUS: f32 = 0.27;
 pub(super) struct CareArt {
     asset: &'static str,
 }
+
+// The hand can reframe the model after projection. Keep its unmodified
+// local pose available even when the world is paused.
+#[derive(Component, PartialEq)]
+pub(super) struct FoodArt {
+    pub(super) id: WorldEntityId,
+    pub(super) local: Transform,
+}
 #[cfg_attr(
     not(feature = "gpu-runtime"),
     expect(
@@ -91,7 +99,7 @@ fn care_point_light(intensity: f32, range: f32, color: Color, radius: f32) -> Po
     PointLight { intensity, range, color, radius, shadow_maps_enabled: false, ..default() }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn sync_care_objects(
     mut commands: Commands,
     highlands: Option<Res<creature_grounding::SelectedTerrain>>,
@@ -102,7 +110,10 @@ pub(super) fn sync_care_objects(
     #[cfg(feature = "production-voxel-frontend")] clay: Option<Res<hearthling::ferracotta::birth::Clay>>,
     #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
     mut object_entities: Query<(Entity, &LiveCareObject, &mut Transform, Option<&Children>)>,
-    mut art_entities: Query<(&mut CareArt, &mut WorldAssetRoot, &mut Transform), Without<LiveCareObject>>,
+    mut art_entities: Query<
+        (&mut CareArt, &mut WorldAssetRoot, &mut Transform, Option<&mut FoodArt>),
+        Without<LiveCareObject>,
+    >,
 ) {
     if let (Some(server), Some(mut harvest)) = (server.as_deref(), harvest) {
         harvest.finish_loaded(server, &mut commands);
@@ -206,7 +217,7 @@ pub(super) fn sync_care_objects(
             tf.scale = Vec3::splat(scale);
         }
         for child in children.into_iter().flatten() {
-            if let Ok((mut art, mut scene, mut pose)) = art_entities.get_mut(*child) {
+            if let Ok((mut art, mut scene, mut pose, model)) = art_entities.get_mut(*child) {
                 if art.asset != next_asset {
                     if let Some(s) = server.as_ref() {
                         scene.0 = load(s, next_asset);
@@ -214,7 +225,11 @@ pub(super) fn sync_care_objects(
                         resize |= food;
                     }
                 }
-                pose.set_if_neq(art_pose(o, next_asset, scale));
+                let local = art_pose(o, next_asset, scale);
+                if let Some(mut model) = model {
+                    model.set_if_neq(FoodArt { id: o.id, local });
+                }
+                pose.set_if_neq(local);
             }
         }
         if resize {
@@ -261,8 +276,12 @@ pub(super) fn sync_care_objects(
                         ));
                     return;
                 }
-                let art =
-                    parent.spawn((CareArt { asset: a }, WorldAssetRoot(load(server, a)), art_pose(o, a, scale))).id();
+                let local = art_pose(o, a, scale);
+                let mut model = parent.spawn((CareArt { asset: a }, WorldAssetRoot(load(server, a)), local));
+                if o.kind == WorldObjectKind::Food {
+                    model.insert(FoodArt { id: o.id, local });
+                }
+                let art = model.id();
                 if care(o.id).is_some_and(|c| c.kind == IslandCareKind::Lantern) {
                     parent.commands().spawn((
                         ChildOf(art),

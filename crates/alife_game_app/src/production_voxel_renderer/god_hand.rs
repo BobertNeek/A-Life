@@ -1786,6 +1786,62 @@ fn blend_seconds(state: usize) -> f32 {
     }
 }
 
+// A raised fruit can project into the eaves or out above the viewport while
+// the placement ring is still well inside it. Ease only that upper part of
+// the carry into the foreground. The pick ray, ring and physical root stay put.
+fn food_grip_view(camera: &Transform, projection: &Projection, center: Vec3, extent: f32) -> Option<(Vec3, f32)> {
+    let offset = center - camera.translation;
+    let depth = offset.dot(*camera.forward());
+    let height = offset.dot(*camera.up()) / extent;
+    if height <= 0.27 || depth <= 0. || !height.is_finite() {
+        return None;
+    }
+    // Keep some vertical travel even at the edge. Leave the top sixth clear
+    // for the wrist and captions, and clear nearby timbers along the sightline.
+    let excess = height - 0.27;
+    let lower = (0.8 * excess).max(height - 0.33) * extent;
+    let clearance = 3.5 * (excess / 0.15).min(1.);
+    let aim = center - *camera.up() * lower;
+    match projection {
+        Projection::Perspective(lens) if depth > lens.near => {
+            let scale = 1. - clearance.min((depth - lens.near) * 0.5) / depth;
+            Some((camera.translation.lerp(aim, scale), scale))
+        }
+        Projection::Orthographic(lens) if depth > lens.near => {
+            Some((aim - *camera.forward() * clearance.min((depth - lens.near) * 0.5), 1.))
+        }
+        _ => None,
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct HandParts<'w, 's> {
+    transforms: Query<'w, 's, &'static mut Transform, (Without<GodHand>, Without<Fvr03ProductionVoxelCamera>)>,
+    food: Query<'w, 's, (Entity, &'static ChildOf, &'static live_food_projection::FoodArt)>,
+    last_food: Local<'s, Option<Entity>>,
+}
+
+impl HandParts<'_, '_> {
+    // Restore on release, pointer capture or a camera change even if the
+    // authoritative projection skipped an unchanged frame.
+    fn restore_food(&mut self) {
+        let Some(entity) = self.last_food.take() else { return };
+        if let (Ok((_, _, model)), Ok(mut pose)) = (self.food.get(entity), self.transforms.get_mut(entity)) {
+            pose.set_if_neq(model.local);
+        }
+    }
+
+    fn show_food(&mut self, id: WorldEntityId, aim: Vec3, scale: f32) -> Option<()> {
+        let (entity, parent, model) = self.food.iter().find(|(_, _, model)| model.id == id)?;
+        let root = self.transforms.get(parent.parent()).ok()?.compute_affine();
+        let mut pose = self.transforms.get_mut(entity).ok()?;
+        pose.translation = root.inverse().transform_point3(aim) + model.local.translation * scale;
+        pose.scale = model.local.scale * scale;
+        *self.last_food = Some(entity);
+        Some(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn animate(
     #[cfg(feature = "production-voxel-frontend")] tray: Option<Res<super::shaper::Tray>>,
@@ -1801,10 +1857,11 @@ pub(super) fn animate(
     cameras: Query<(&Transform, &Projection, Option<&Camera>), HandCameraFilter>,
     mut hands: Query<(&mut Transform, &mut Visibility, Option<&mut HandPlayer>), HandTransformFilter>,
     mut windows: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
-    mut bones: Query<&mut Transform, (Without<GodHand>, Without<Fvr03ProductionVoxelCamera>)>,
+    mut parts: HandParts,
     mut wrist: Local<Wrist>,
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
 ) {
+    parts.restore_food();
     let Some((camera, projection, view)) = cameras.iter().next() else { return };
     let pointer = windows.single().ok().map(|(w, _)| {
         let vp = super::camera_navigation::game_viewport(w, view);
@@ -1943,6 +2000,12 @@ pub(super) fn animate(
             }
         }
     }
+    let food_view =
+        hand.held.zip(contact).filter(|_| visible && !shaping && hand.leading.is_none()).and_then(|(id, center)| {
+            let (aim, scale) = food_grip_view(camera, projection, center, extent)?;
+            parts.show_food(id, aim, scale)?;
+            Some((center, aim, scale))
+        });
     for (mut transform, mut visibility, rig) in &mut hands {
         set_vis_if_changed(&mut visibility, visible);
         if let Some(hover) = hover {
@@ -1971,9 +2034,13 @@ pub(super) fn animate(
                 if state == 3 && hand.round_carry && hand.held.is_some() {
                     tip -= rig.ball_lift(grip);
                 }
-                rig.apply(&mut bones);
+                rig.apply(&mut parts.transforms);
                 // Pivot on the solved tips through every intermediate pose.
                 transform.translation = anchor - transform.rotation * (tip * transform.scale);
+            }
+            if let Some((center, aim, scale)) = food_view {
+                transform.translation = aim + (transform.translation - center) * scale;
+                transform.scale *= scale;
             }
         }
     }
@@ -2347,6 +2414,78 @@ mod tests {
             let cam = Transform::from_translation(grip + Vec3::Z * (depth + 0.82));
             assert!((body_hover_depth(&cam, &lens, grip, true) - depth).abs() < 0.0002);
         }
+    }
+
+    #[test]
+    fn food_grip_keeps_normal_contacts_and_orthographic_size() {
+        let eye = Transform::from_xyz(0., 0., 10.);
+        let lens = Projection::Orthographic(OrthographicProjection::default_3d());
+        let center = Vec3::new(1., 0., 0.);
+        assert!(food_grip_view(&eye, &lens, center, 6.).is_none());
+        assert!(food_grip_view(&eye, &Projection::Perspective(default()), center, 6.).is_none());
+        let (aim, scale) = food_grip_view(&eye, &lens, center.with_y(2.8), 6.).unwrap();
+        assert_eq!((aim.x, scale), (center.x, 1.));
+        assert!(aim.z > 0. && (1.6..2.).contains(&aim.y));
+    }
+
+    #[test]
+    fn raised_food_and_grip_clear_the_top_edge_without_moving_the_drop() {
+        use bevy::camera::CameraProjection;
+        use live_food_projection::{FoodArt, LiveCareObject};
+
+        let size = Vec2::new(1920., 1080.);
+        let camera = Transform::from_xyz(0.3, 5., 6.).looking_at(Vec3::ZERO, Vec3::Y);
+        let lens = PerspectiveProjection { fov: 0.68, near: 0.08, aspect_ratio: size.x / size.y, ..default() };
+        let clip = lens.get_clip_from_view() * camera.to_matrix().inverse();
+        let pixel = |p| (clip.project_point3(p).truncate() * Vec2::new(0.5, -0.5) + Vec2::splat(0.5)) * size;
+        let ground = Vec3::new(-1., 0., -2.2);
+        let center = ground + Vec3::Y * 1.60;
+        assert!(pixel(center).y < 100.);
+        let mut world = World::new();
+        world.init_resource::<Time<bevy::time::Real>>();
+        world.insert_resource(Fvr03ProductionVoxelSelectionResource { selected: None, hovered: None });
+        world.insert_resource(creature_grounding::RenderedTerrainSurface::from_meshes([], 1.));
+        let mut window = Window { focused: true, ..default() };
+        window.resolution.set(size.x, size.y);
+        window.set_cursor_position(Some(pixel(ground)));
+        world.spawn((window, PrimaryWindow, CursorOptions::default()));
+        world.spawn((
+            Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit },
+            camera,
+            Projection::Perspective(lens),
+        ));
+        let id = WorldEntityId(11);
+        world.insert_resource(HandInteraction {
+            position: Some(center),
+            ground: Some(ground),
+            held: Some(id),
+            placement_valid: Some(true),
+            ..default()
+        });
+        let hand = world.spawn((GodHand, Transform::default(), Visibility::Hidden)).id();
+        let physical = Transform::from_translation(center).with_rotation(Quat::from_rotation_x(0.4));
+        let root = world.spawn((LiveCareObject(id), physical)).id();
+        let local = Transform::from_xyz(0., -0.3, 0.).with_scale(Vec3::new(1.02, 0.96, 1.02));
+        let pivot = local.compute_affine().inverse().transform_point3(Vec3::ZERO);
+        let fruit = world.spawn((ChildOf(root), FoodArt { id, local }, local)).id();
+        for _ in 0..3 {
+            world.run_system_cached(animate).unwrap();
+            let grip = world.get::<Transform>(hand).unwrap().transform_point(POSE_CONTACTS[3]);
+            let model = physical.transform_point(world.get::<Transform>(fruit).unwrap().transform_point(pivot));
+            assert!(model.distance(grip) < 1e-4);
+            assert!((pixel(grip).x - pixel(center).x).abs() < 0.1);
+            assert!((180.0..pixel(ground).y - 45.).contains(&pixel(grip).y));
+            assert!(camera.translation.distance(grip) < camera.translation.distance(center) - 2.);
+            assert_eq!(world.get::<Transform>(root), Some(&physical));
+            let contact = world.resource::<HandInteraction>();
+            assert_eq!(
+                (contact.position, contact.ground, contact.placement_valid),
+                (Some(center), Some(ground), Some(true))
+            );
+        }
+        world.resource_mut::<HandInteraction>().held = None;
+        world.run_system_cached(animate).unwrap();
+        assert_eq!(world.get::<Transform>(fruit), Some(&local));
     }
 
     #[test]
