@@ -9091,7 +9091,7 @@ impl GpuLiveBrainRuntime {
             };
             thread::scope(|scope| {
                 for _ in 0..worker_count - 1 {
-                    scope.spawn(&run_worker);
+                    scope.spawn(run_worker);
                 }
                 run_worker();
             });

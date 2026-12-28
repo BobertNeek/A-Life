@@ -66,8 +66,8 @@ impl RenderStages {
         }
     }
 
-    fn mark_started(&self) {
-        let _ = self.started.set(std::time::Instant::now());
+    fn mark_started(&self, started: std::time::Instant) {
+        let _ = self.started.set(started);
     }
 
     fn elapsed_ms(&self) -> u32 {
@@ -379,7 +379,7 @@ fn reveal(
     if transition.start.is_none() && !skip {
         transition.start = Some(now);
         if let Some(stages) = state.render_stages.as_ref() {
-            stages.mark_started();
+            stages.mark_started(time.last_update().unwrap_or_else(std::time::Instant::now));
         }
         if renderer_benchmark::enabled() && std::env::var("ALIFE_RENDER_SCENERY_TRACE").as_deref() == Ok("observe") {
             return;
@@ -528,7 +528,8 @@ mod tests {
         stages.observe_streaming(2.400, CHECK_HIGH_SHADOWS, 14);
         stages.observe_frame(5.000, true, true, true);
 
-        render.mark_started();
+        let backdated = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(250));
+        render.mark_started(backdated.unwrap_or_else(std::time::Instant::now));
         render.record_frame(CHECK_HIGH_SHADOWS, 24);
         render.record_frame(CHECK_HIGH_SHADOWS, 7);
         render.record_complete(CHECK_HIGH_SHADOWS, 48);
@@ -545,6 +546,9 @@ mod tests {
         assert!(line.contains(" primary_frames=2 primary_peak_wait=24 primary_compiled=48 "));
         assert!(line.contains(" final_frames=1 final_peak_wait=19 final_compiled=82 fade_s=0.450"));
         assert!(RenderStages::done_seconds(&render.primary_done_ms).is_some());
+        if backdated.is_some() {
+            assert!(RenderStages::done_seconds(&render.primary_done_ms).is_some_and(|s| s >= 0.25));
+        }
         assert!(RenderStages::done_seconds(&render.final_done_ms).is_some());
         assert_eq!(
             (check_mode_label(CHECK_DRAWS), check_mode_label(CHECK_FINAL), check_mode_label(STREAMING)),
