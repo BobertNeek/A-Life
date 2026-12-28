@@ -314,6 +314,10 @@ pub(crate) struct MenuState {
     conversation_capture: bool,
     release_gate: bool,
     initialized: bool,
+    // Presentation is independent of whether the opening save is eligible
+    // for the untouched-world quit path.
+    #[cfg(feature = "gpu-runtime")]
+    nursery_intro: bool,
     selected: usize,
     map_pins: Vec<island_map::Pin>,
     map_action: Option<Action>,
@@ -350,6 +354,8 @@ impl MenuState {
     #[cfg(feature = "gpu-runtime")]
     pub(super) fn note_loaded_pause(&mut self, saved_paused: bool) {
         self.offered_save = None;
+        // Creating a new island also passes through the load screen.
+        self.nursery_intro = self.load_phase == LoadPhase::Applying && self.load_origin == Screen::NewWorld;
         self.opening_world = None;
         if self.screen != Screen::Closed && !self.external_pause {
             self.resume_on_close = !saved_paused;
@@ -368,6 +374,7 @@ impl MenuState {
     fn close(&mut self, play: bool) -> bool {
         #[cfg(feature = "gpu-runtime")]
         {
+            self.nursery_intro = false;
             self.opening_world = None;
         }
         let resume = play || self.resume_on_close;
@@ -842,7 +849,7 @@ impl MenuState {
             Some(Action::Play) => {
                 #[cfg(feature = "gpu-runtime")]
                 {
-                    outcome.first_play = self.opening_world.is_some();
+                    outcome.first_play = self.nursery_intro;
                 }
                 outcome.resume = Some(self.close(true));
             }
@@ -992,6 +999,10 @@ pub(super) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
             Ok("kinship" | "play") => state.screen = Screen::Closed,
             _ => {}
         }
+    }
+    #[cfg(feature = "gpu-runtime")]
+    {
+        state.nursery_intro = state.screen == Screen::Main;
     }
     app.insert_resource(state)
         .init_resource::<sanctuary::Shelf>()
@@ -1681,13 +1692,14 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
     }
 
     #[cfg(feature = "gpu-runtime")]
+    // Automatic follow is on by default. It controls the target, while
+    // the starting lens determines how large the residents appear.
     if outcome.first_play
         && world
             .get_resource::<LiveBrainPresentationFrameResource>()
             .is_some_and(|frame| frame.current.authoritative_world_tick.raw() == 0)
         && world.get_resource::<creature_grounding::SelectedTerrain>().is_some_and(|t| island::is_v2(&t.0))
         && !world.get_resource::<god_hand::HandInteraction>().is_some_and(|hand| hand.held.is_some())
-        && !world.get_resource::<Fvr04ProductionCreatureFollowResource>().is_some_and(|follow| follow.enabled)
     {
         for mut lens in world.query_filtered::<&mut Projection, With<Fvr03ProductionVoxelCamera>>().iter_mut(world) {
             camera_navigation::frame_nursery(&mut lens);
@@ -2341,6 +2353,56 @@ mod tests {
             }
         }
         assert_eq!(MainLayout::fit(Vec2::new(1280., 720.), 1.18).scale, 1.18);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn nursery_intro_belongs_to_the_opening_menu_even_without_a_quit_baseline() {
+        let initial = || {
+            let mut s = MenuState { nursery_intro: true, ..default() };
+            s.open(true);
+            s
+        };
+        let play = |s: &mut MenuState| {
+            s.input(
+                &ButtonInput::default(),
+                true,
+                true,
+                false,
+                None,
+                false,
+                &[(Screen::Main, Action::Play)],
+                true,
+                false,
+                LoadAvailability::Unavailable,
+            )
+        };
+        let mut s = initial();
+        assert!(s.opening_world.is_none());
+        let out = play(&mut s);
+        assert_eq!(out.resume, Some(true));
+        assert!(out.first_play);
+        s.open(true);
+        s.release_gate = false;
+        let next = play(&mut s);
+        assert_eq!(next.resume, Some(true));
+        assert!(!next.first_play);
+        let mut loaded = initial();
+        loaded.note_loaded_pause(true);
+        assert!(!play(&mut loaded).first_play);
+        let mut created = initial();
+        created.screen = Screen::NewWorld;
+        assert!(created.request_load(true, LoadAvailability::Ready));
+        created.release_gate = false;
+        assert!(created.queue_confirmed_load(LoadAvailability::Ready));
+        assert!(created.begin_load_application(true));
+        created.note_loaded_pause(true);
+        created.finish_load();
+        created.release_gate = false;
+        assert!(play(&mut created).first_play);
+        let mut dismissed = initial();
+        dismissed.close(false);
+        assert!(!dismissed.nursery_intro);
     }
 
     #[test]
