@@ -30,6 +30,7 @@ pub(super) struct Screen {
     form: Option<Arc<CreatureBlueprint>>,
     count: usize,
     index: usize,
+    empty_hint: &'static str,
     pub(super) message: &'static str,
     insertion: f32,
     firing: Option<Firing>,
@@ -39,6 +40,16 @@ pub(super) struct Screen {
 enum Firing {
     Waiting(alife_core::GenomeId),
     Watching(OrganismId),
+}
+
+fn empty_hint(stored: bool, carried: bool) -> &'static str {
+    if stored {
+        "Take a clay ball from the satchel and set it down first."
+    } else if carried {
+        "The Kiln can load a clay ball once it is set down."
+    } else {
+        "Choose Create ball in the Studio, then return to the Kiln."
+    }
 }
 
 impl Screen {
@@ -51,6 +62,7 @@ impl Screen {
             form: None,
             count: 0,
             index: 0,
+            empty_hint: empty_hint(false, false),
             message: "",
             insertion: 0.,
             firing: None,
@@ -73,9 +85,12 @@ impl Screen {
             return "Clay ball loaded".into();
         }
         if self.count == 0 {
-            return "No clay balls available".into();
+            return self.empty_hint.into();
         }
-        format!("Clay ball   {} / {}", self.index + 1, self.count)
+        let name = self.form.as_ref().map(|f| f.name.trim()).filter(|name| !name.is_empty()).unwrap_or("Clay ball");
+        let short: String = name.chars().take(30).collect();
+        let suffix = if short.len() < name.len() { "…" } else { "" };
+        format!("{short}{suffix}   {} / {}", self.index + 1, self.count)
     }
     fn enabled(&self, button: Control) -> bool {
         if self.firing.is_some() {
@@ -222,6 +237,9 @@ pub(super) fn operate(
     }
     if screen.loaded.is_none() {
         let options: Vec<_> = state.eggs.keys().copied().map(WorldEntityId).filter(|&id| available(w, id)).collect();
+        if options.is_empty() {
+            screen.empty_hint = empty_hint(state.satchel.values().any(|i| i.egg.is_some()), !state.eggs.is_empty());
+        }
         let step = match action {
             Some(Control::Previous) => -1,
             Some(Control::Next) => 1,
@@ -557,6 +575,22 @@ fn present(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_empty_kiln_explains_where_the_player_can_get_a_ball() {
+        let mut screen = Screen::new(3, None);
+        assert!(screen.caption().contains("Create ball"));
+        screen.empty_hint = empty_hint(true, false);
+        assert!(screen.caption().contains("satchel"));
+        assert!(!screen.enabled(Control::Load) && !screen.enabled(Control::Fire));
+        screen.empty_hint = empty_hint(false, true);
+        assert!(screen.caption().contains("set down"));
+        screen.choose(&[WorldEntityId(31)], 0);
+        assert!(screen.enabled(Control::Load));
+        assert_eq!(screen.caption(), "Clay ball   1 / 1");
+        screen.message = "Could not load this ball";
+        assert_eq!(screen.caption(), screen.message);
+    }
+
     #[test]
     fn selection_tracks_identity_when_other_balls_awaken() {
         let (a, b) = (WorldEntityId(41), WorldEntityId(42));

@@ -629,7 +629,7 @@ game_actions! {
     Slap              => (Care, "Boundary Tap", KeyB),
     OpenSpeech        => (Care, "Open Speech Bar", Enter, NumpadEnter),
     GardenTool        => (Care, "Garden Tool", KeyU),
-    Inventory         => (Care, "Inventory / Store Held Item", KeyX),
+    Inventory         => (Care, "Satchel / Store Held Item", KeyX),
     Fieldglass        => (Care, "Fieldglass", KeyZ),
     PlayPause         => (Simulation, "Play / Pause", Space, KeyP),
     Speed1x           => (Simulation, "Speed 1x", Digit1, BracketLeft),
@@ -645,6 +645,7 @@ game_actions! {
     ToggleHelp        => (Tools, "Toggle Help", F1),
     SpeechNarration   => (Tools, "Cycle Speech Freq", F7),
     SpeechTranslation => (Tools, "Toggle Translation", F8),
+    ToggleShaper      => (Tools, "Open / Close Shaper", F9),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1797,6 +1798,24 @@ mod tests {
     }
 
     #[test]
+    fn older_keymaps_keep_owned_f9_and_only_give_shaper_a_free_key() {
+        use BindableKey::*;
+        use BindingSlotIndex::Primary;
+        use GameAction::*;
+        for claimed in [false, true] {
+            let mut keyboard = KeyboardMouseSettings::default();
+            keyboard.keybindings.remove(&ToggleShaper);
+            if claimed {
+                keyboard.rebind_key(Pet, Primary, F9);
+            }
+            keyboard.sanitize();
+            assert_eq!(keyboard.slot_for(Pet).primary, Some(if claimed { F9 } else { KeyC }));
+            assert_eq!(keyboard.slot_for(ToggleShaper).primary, (!claimed).then_some(F9));
+            assert!(keyboard.slot_for(ToggleShaper).secondary.is_none());
+        }
+    }
+
+    #[test]
     fn keybind_migration_conflict_swap_and_southpaw_persistence() {
         use GameAction::*;
         let mut kbm = KeyboardMouseSettings::default();
@@ -1861,7 +1880,9 @@ mod tests {
         let as_dir = scratch.path().join("dir_settings.json");
         fs::create_dir(&as_dir).unwrap();
         let (_, dir_notice) = PlayerSettings::load_or_recover(&as_dir, None, None, None, profile);
-        assert!(dir_notice.as_deref().is_some_and(|n| n.contains("unreadable") && n.contains("restored safe defaults")));
+        assert!(dir_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("unreadable") && n.contains("restored safe defaults")));
 
         #[cfg(unix)]
         {

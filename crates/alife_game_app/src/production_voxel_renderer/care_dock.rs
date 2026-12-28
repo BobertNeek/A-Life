@@ -181,9 +181,9 @@ pub(crate) struct State {
 }
 
 impl State {
-    // A building tool or station owns the next click. Do not replay an old
-    // planting gesture, basket target or inventory transfer on return.
-    fn put_away(&mut self) {
+    // Changing tools or moving to a gift must not replay a planting gesture,
+    // basket target or inventory transfer at the new location.
+    pub(super) fn put_away(&mut self) {
         self.pending = None;
         self.feed_open = false;
         self.feed_choice = None;

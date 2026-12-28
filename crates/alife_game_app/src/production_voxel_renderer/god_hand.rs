@@ -1241,7 +1241,8 @@ pub(super) fn input(
             let target = picking.silhouette(window, &frame.current, || {
                 runtime.as_deref().and_then(|r| chime_body_pick_id(r.runtime.world()))
             });
-            apply_fvr03_pointer_sample(&mut selection, target, mouse.just_pressed(MouseButton::Left));
+            let press = window.cursor_position().filter(|_| mouse.just_pressed(MouseButton::Left));
+            apply_fvr03_pointer_sample(&mut selection, &mut hand, target, press);
         }
     }
     hand.right_claimed = mouse.just_pressed(MouseButton::Right) && hand.held.is_some();
@@ -1828,8 +1829,10 @@ pub(super) fn animate(
     // A background screenshot has no focused OS window. Menu input stays
     // captured, but the requested marker may render over the unobscured island.
     let hidden_review = review.is_some() && windows.single().is_ok_and(|(w, _)| !w.visible && !w.focused);
+    // Text entry and family panels own the pointer too. Give them the normal
+    // cursor instead of leaving the last 3D hand frozen over the listener.
     let menu_blocks_hand =
-        if hidden_review { menu.as_deref().is_some_and(menu::is_open) } else { menu::captures_input(menu) };
+        if hidden_review { menu.as_deref().is_some_and(menu::is_open) } else { !menu::world_input_allowed(menu) };
     let contact = if shaping {
         pose.map(|(p, _)| p)
     } else if hidden_review && drag.is_none() && hand.position.is_none() {

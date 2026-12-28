@@ -4346,8 +4346,15 @@ fn handle_fvr03_mouse_selection(
         .map(|(p, target)| (p, target, cursor))
     })();
     hand.ground = sample.map(|(p, _, _)| p);
-    let defer = press && sample.is_some_and(|(_, target, cursor)| hand.begin_ground_drag(target, cursor));
-    apply_fvr03_pointer_sample(&mut selection, sample.map(|(_, target, _)| target), press && !defer);
+    // The world may have restored a hold before the hand adopts it this frame.
+    #[cfg(feature = "gpu-runtime")]
+    let press = press && runtime.as_ref().is_none_or(|r| r.runtime.world().player_held_object().is_none());
+    apply_fvr03_pointer_sample(
+        &mut selection,
+        &mut hand,
+        sample.map(|(_, target, _)| target),
+        sample.filter(|_| press).map(|(_, _, cursor)| cursor),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4504,14 +4511,16 @@ fn pick_live_food(
 
 fn apply_fvr03_pointer_sample(
     selection: &mut Fvr03ProductionVoxelSelectionResource,
+    hand: &mut god_hand::HandInteraction,
     hovered: Option<StableVoxelObjectRef>,
-    select: bool,
+    press: Option<Vec2>,
 ) {
     selection.hovered = hovered;
-    if select {
-        if let Some(h) = hovered {
-            selection.selected = Some(h);
-        }
+    let (Some(target), Some(cursor)) = (hovered, press) else { return };
+    // A set-down click chooses a landing spot, not a new subject. Keep the
+    // recipient selected even if the player has to try a second location.
+    if hand.held.is_none() && hand.leading.is_none() && !hand.begin_ground_drag(target, cursor) {
+        selection.selected = Some(target);
     }
 }
 

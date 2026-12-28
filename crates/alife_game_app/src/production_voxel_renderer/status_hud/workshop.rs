@@ -87,12 +87,12 @@ impl Station {
         let (kind, missing, forming) = match self {
             Self::Studio => (
                 "studio",
-                "No Studio. Place one in Shaper (F9).",
+                "No Studio. Click Shaper to build one.",
                 "Studio under construction. Try again after it finishes.",
             ),
             Self::Kiln => (
                 "egg_incubator_cradle",
-                "No Kiln. Place one in Shaper (F9).",
+                "No Kiln. Click Shaper to build one.",
                 "Kiln under construction. Try again after it finishes.",
             ),
         };

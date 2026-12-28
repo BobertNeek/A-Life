@@ -113,11 +113,15 @@ fn factor(size: Vec2) -> f32 {
 pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     use Style::*;
     if !t.open {
+        let (label, extra) = match t.toggle_key {
+            "Unbound" => ("Shaper".to_owned(), 0.),
+            key => (format!("Shaper    {key}"), 8. * key.len().saturating_sub(2) as f32),
+        };
         return vec![Tile {
-            rect: Rect::new(size.x - 146., size.y - 141., size.x - 20., size.y - 105.),
+            rect: Rect::new(size.x - 146. - extra, size.y - 141., size.x - 20., size.y - 105.),
             action: Some(Action::Toggle),
             style: Round,
-            label: "Shaper    F9".into(),
+            label,
             icon: "mountain",
             lit: false,
             tip: "",
@@ -156,7 +160,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     {
         add(128. + 117. * i as f32, 5., 113., 36., Mode, label, icon, Some(Action::Tab(tab)), t.tab == tab, "");
     }
-    add(674., 0., 46., 46., Round, "", "close", Some(Action::Toggle), false, "Close Shaper   F9");
+    add(674., 0., 46., 46., Round, "", "close", Some(Action::Toggle), false, "Close Shaper");
     let page_count = pages(t.tab);
     let mut items = vec![];
     for i in t.page * 6..t.page * 6 + 6 {
@@ -495,6 +499,18 @@ pub(super) fn draw(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shaper_button_matches_the_active_binding_and_hides_an_empty_shortcut() {
+        let size = Vec2::new(1280., 720.);
+        for (key, label) in [("F9", "Shaper    F9"), ("NumEnter", "Shaper    NumEnter"), ("Unbound", "Shaper")] {
+            let t = Tray { toggle_key: key, ..Default::default() };
+            let menu = layout(&t, size);
+            assert_eq!(menu[0].label, label);
+            assert_eq!(menu[0].action, Some(Action::Toggle));
+            assert!(menu[0].rect.width() >= 126.);
+        }
+    }
+
     #[test]
     fn menu_names_and_icons_match_each_tool() {
         let mut t = Tray::default();

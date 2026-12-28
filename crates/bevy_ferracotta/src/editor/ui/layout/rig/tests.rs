@@ -734,6 +734,8 @@ fn game_card_buttons_stay_accessible_once_per_tab_and_outside_the_rig_controls()
             state.active_tab = tab;
             state.tools.rig.open = rig;
             let cells = items(w, actor, size);
+            let finish = cells.iter().find(|c| c.action.as_ref() == Some(&tool(Cmd::Finish(true)))).unwrap();
+            assert!(finish.tip.contains("Export a card"), "the checkmark must distinguish applying from exporting");
             for action in [file(FileAction::Open), file(FileAction::Card)] {
                 let mut matches = cells.iter().filter(|c| c.action.as_ref() == Some(&action));
                 let button = matches.next().expect("card action").rect;

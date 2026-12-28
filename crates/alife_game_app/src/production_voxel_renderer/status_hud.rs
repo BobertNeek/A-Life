@@ -337,6 +337,8 @@ pub(crate) enum Control {
     Photos,
     Help,
     Guide(guide::Page),
+    #[cfg(feature = "gpu-runtime")]
+    FindGift,
     #[cfg(feature = "production-voxel-frontend")]
     FindStation(workshop::Station),
     CloseGuide,
@@ -1309,6 +1311,8 @@ pub(super) fn sync(world: &mut World) {
         let visible = match ctrl {
             Control::Find | Control::Follow | Control::Talk | Control::Next | Control::BioLens => card_visible,
             Control::Guide(_) | Control::CloseGuide => guide_open,
+            #[cfg(feature = "gpu-runtime")]
+            Control::FindGift => guide_open && guide_page == guide::Page::Care,
             #[cfg(feature = "production-voxel-frontend")]
             Control::FindStation(_) => guide_open && guide_page == guide::Page::Island,
             Control::Family => parent.is_some_and(|p| Some(p.parent()) == strip && !debug || card_visible),

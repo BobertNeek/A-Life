@@ -338,6 +338,16 @@ impl Walk {
                     With<crate::production_conversation_lineage_ui::ProductionSpeechEntryPanel>>().single(w).unwrap();
                 assert_eq!(draft.0, "eat food|");
                 assert!(visibility.get() && node.display == Display::Flex, "draft hidden while typing");
+                assert!(
+                    w.query_filtered::<&Visibility, With<god_hand::GodHand>>()
+                        .iter(w)
+                        .all(|v| *v == Visibility::Hidden),
+                    "the hand still covers the listener while typing"
+                );
+                assert!(
+                    w.query_filtered::<&bevy::window::CursorOptions, With<PrimaryWindow>>().single(w).unwrap().visible,
+                    "the composer needs a normal pointer"
+                );
                 shot(w, "04-speech");
                 c.tap(KeyCode::Enter);
                 Listen

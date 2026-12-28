@@ -25,6 +25,43 @@ fn keyboard_can_open_and_cancel_without_a_pointer_on_the_island() {
 }
 
 #[test]
+fn shaper_follows_both_bound_keys_and_leaves_the_previous_key_for_care() {
+    use crate::player_settings::{BindableKey, BindingSlotIndex::*, GameAction};
+    let mut app = app();
+    let mut settings = settings_runtime::tests::test_state(std::path::Path::new("."));
+    settings.draft.kbm.rebind_key(GameAction::ToggleShaper, Primary, BindableKey::KeyC);
+    settings.draft.kbm.rebind_key(GameAction::ToggleShaper, Secondary, BindableKey::KeyG);
+    assert_eq!(settings.draft.kbm.slot_for(GameAction::Pet).primary, Some(BindableKey::F9));
+    app.insert_resource(settings);
+    let mut press = |key, ctrl, open, consumed| {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        if ctrl {
+            keys.press(KeyCode::ControlLeft);
+        }
+        keys.press(key);
+        app.update();
+        let tray = app.world().resource::<Tray>();
+        assert_eq!(tray.active(), open, "{key:?}");
+        assert_eq!(tray.toggle_key, "C");
+        assert_eq!(!app.world().resource::<ButtonInput<KeyCode>>().just_pressed(key), consumed);
+        tray.grid
+    };
+    press(KeyCode::F9, false, false, false);
+    press(KeyCode::KeyC, true, false, false);
+    let grid = press(KeyCode::KeyG, false, true, true);
+    assert_ne!(grid, press(KeyCode::KeyG, false, true, true), "grid works inside Shaper");
+    press(KeyCode::KeyC, false, false, true);
+    let w = app.world_mut();
+    let settings = &mut w.resource_mut::<settings_runtime::PlayerSettingsState>().draft.kbm;
+    settings.clear_key(GameAction::ToggleShaper, Primary);
+    settings.clear_key(GameAction::ToggleShaper, Secondary);
+    w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    app.update();
+    assert_eq!(app.world().resource::<Tray>().toggle_key, "Unbound");
+}
+
+#[test]
 fn worker_shortcuts_leave_shaper_rotate_resize_and_cancel_to_the_editor() {
     let mut app = app();
     app.init_resource::<menu::MenuState>()

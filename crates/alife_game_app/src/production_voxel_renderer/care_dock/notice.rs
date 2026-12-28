@@ -212,6 +212,16 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
             }
         });
     }
+    // Finding a station tells the player to open it. Retire that hint on
+    // entry so it can't reappear behind a Studio result or a newborn.
+    if station_open(world) {
+        let mut dock = world.resource_mut::<State>();
+        dock.notice.intro = Intro::Done;
+        dock.notice.seconds = 0.;
+        dock.notice.confirming = None;
+    }
+    #[cfg(feature = "production-voxel-frontend")]
+    let hidden = hidden || world.query_filtered::<Entity, With<shaper::notice::Notice>>().iter(world).next().is_some();
     let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
     let live = settings.map(|s| s.live_preview());
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
@@ -499,6 +509,22 @@ mod tests {
         w.resource_mut::<State>().record(Action::Praise, Evidence::Queued);
         sync(w, size, false);
         assert_eq!(caption(w), "Praise offered.");
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
+    #[test]
+    fn station_results_have_the_banner_to_themselves() {
+        let size = Vec2::new(1280., 720.);
+        let mut app = super::super::tests::layout_app(size);
+        let w = app.world_mut();
+        w.resource_mut::<State>().garden_note("Click the Studio to open it.");
+        sync(w, size, false);
+        assert!(caption(w).contains("Studio"));
+        shaper::notice::show(&mut w.commands(), "Clay ball created. Choose Load ball at the Kiln.");
+        w.flush();
+        sync(w, size, false);
+        assert_eq!(caption(w), "");
+        assert!(w.query::<&Text>().iter(w).any(|t| t.0.contains("Load ball")));
     }
 
     #[test]

@@ -427,6 +427,38 @@ fn parked_edge_and_interrupted_drags_cannot_steal_the_camera() {
 }
 
 #[test]
+fn placing_a_gift_keeps_the_recipient_selected_through_obstacles_and_setdown() {
+    let tile = VoxelTileCoord::new(98, 183);
+    let ground = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Tile,
+        stable_id: None,
+        chunk: VoxelChunkCoord::for_tile(16, tile),
+        tile: Some(tile),
+    };
+    let creature =
+        |id| StableVoxelObjectRef { kind: StableVoxelRefKind::Creature, stable_id: Some(WorldEntityId(id)), ..ground };
+    let recipient = creature(1);
+    let mut selection = Fvr03ProductionVoxelSelectionResource { selected: Some(recipient), hovered: None };
+    let mut hand = god_hand::HandInteraction::default();
+    hand.ground = Some(Vec3::ZERO);
+    hand.held = Some(WorldEntityId(1527));
+    let down = Some(Vec2::new(615., 428.));
+    for target in [creature(2), ground] {
+        apply_fvr03_pointer_sample(&mut selection, &mut hand, Some(target), down);
+        assert_eq!(selection.hovered, Some(target));
+        assert_eq!(selection.selected, Some(recipient));
+    }
+    hand.held = None;
+    assert!(hand.drag_ground(Some(Vec2::ZERO)).is_none(), "dropping must not start a pan");
+    hand.leading = recipient.stable_id;
+    apply_fvr03_pointer_sample(&mut selection, &mut hand, Some(ground), down);
+    assert_eq!(selection.selected, Some(recipient));
+    hand.leading = None;
+    apply_fvr03_pointer_sample(&mut selection, &mut hand, Some(creature(2)), down);
+    assert_eq!(selection.selected, Some(creature(2)));
+}
+
+#[test]
 fn left_drag_grips_only_ground_and_releases_without_selecting_the_tile() {
     use god_hand::HandInteraction;
     let mut app = App::new();

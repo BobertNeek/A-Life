@@ -135,16 +135,16 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
         .spawn((
             Bag,
             Button::Bag,
-            Name::new("Hand inventory"),
+            Name::new("Hand satchel"),
             key_frame(),
             ChildOf(root),
-            skin::label(Role::Button, "Open inventory or store the held item"),
+            skin::label(Role::Button, "Open satchel or store the held item"),
         ))
         .id();
     world.get_mut::<Node>(id).unwrap().margin.left = px(7);
     world.spawn((key_face(relief(world, "satchel")), ChildOf(id)));
     hotkey_badge(world, id, GameAction::Inventory);
-    skin::tooltip(world, id, "Inventory", false);
+    skin::tooltip(world, id, "Satchel", false);
 
     let panel = world
         .spawn((
@@ -152,8 +152,8 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
             ChildOf(root),
             UiPointer::None,
             FocusPolicy::Block,
-            Name::new("Inventory drawer"),
-            skin::label(Role::Group, "Hand inventory"),
+            Name::new("Satchel drawer"),
+            skin::label(Role::Group, "Satchel"),
             BackgroundColor(skin::PANEL),
             BorderColor::all(skin::BRONZE),
             skin::shadow(),
@@ -178,7 +178,7 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
             Node { width: percent(100), align_items: AlignItems::Center, column_gap: px(6), ..default() },
         ))
         .id();
-    world.spawn((Title, skin::text("Inventory", 17.), ChildOf(top), Node { flex_grow: 1., ..default() }));
+    world.spawn((Title, skin::text("Satchel", 17.), ChildOf(top), Node { flex_grow: 1., ..default() }));
     for (btn, text, label) in [
         (Button::Previous, "‹", "Previous page"),
         (Button::Next, "›", "Next page"),
@@ -295,7 +295,7 @@ fn transfer(world: &mut World, id: WorldEntityId, taking: bool) -> Result<(), &'
 
 #[cfg(not(feature = "gpu-runtime"))]
 fn transfer(_: &mut World, _: WorldEntityId, _: bool) -> Result<(), &'static str> {
-    Err("Inventory is available on the island.")
+    Err("The satchel is available on the island.")
 }
 
 pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
@@ -468,8 +468,7 @@ pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
         drawer.page = page;
         drawer.reveal = None;
     }
-    let title =
-        if pages > 1 { format!("Inventory    {} / {}", page + 1, pages) } else { format!("Inventory    {count}") };
+    let title = if pages > 1 { format!("Satchel    {} / {}", page + 1, pages) } else { format!("Satchel    {count}") };
     let held = world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some());
     let hint = message.unwrap_or(if held {
         "Select the satchel to store the held item."

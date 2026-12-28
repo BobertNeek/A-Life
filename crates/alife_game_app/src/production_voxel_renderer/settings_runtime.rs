@@ -337,7 +337,7 @@ impl PlayerSettingsState {
     }
 }
 
-fn action_keys(settings: Option<&PlayerSettingsState>, action: GameAction) -> impl Iterator<Item = KeyCode> {
+pub(super) fn action_keys(settings: Option<&PlayerSettingsState>, action: GameAction) -> impl Iterator<Item = KeyCode> {
     let slot = settings.map_or_else(|| action.default_slot(), |s| s.draft.kbm.slot_for(action));
     [slot.primary, slot.secondary].into_iter().flatten().map(bindable_to_keycode)
 }

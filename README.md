@@ -32,8 +32,8 @@ Default presentation profile: `MinSpecComfort1080p` (`MinimumSettings30x30` is t
 
 Choose **Play** to start the island in front of you. Click a creature, then click its portrait to bring it closer. The **?** button opens the field guide, including your current keys. **Space** pauses or resumes play.
 
-- Stroke a creature with the left mouse button. Watch the needs panel and the creature itself.
-- Choose the apple and pick a food. You can also select ground first to choose where to leave it. Each creature decides whether to eat.
+- Hold the left mouse button over a creature and rub side to side for a second. Watch the needs panel and the creature itself. Click its name to rename it.
+- Choose the apple and pick a food. You can also select ground first to choose where to leave it. Each creature decides whether to eat. To find an offering again, open **? → Care → Find last gift** or press **Z**.
 - Select open soil and click the seedling to plant a lantern pear. Use the same tool to water a sprout, then pick the ripe fruit. Select a nearby creature and use the garden tool again to offer the harvest.
 - Click the speech bubble, then type or choose words. **Enter** speaks from the selected spot. The expanding ring shows the range of your voice.
 
@@ -41,8 +41,8 @@ Choose **Play** to start the island in front of you. Click a creature, then clic
 
 Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta forms. It can awaken naturally. Edits to its appearance can pass to descendants without changing their biology.
 
-- **Studio** opens the in-game Ferracotta editor. Select **Create ball** to bring the design into the world as a new clay ball at this Studio. Drop an existing ball here to edit its appearance at each life stage. The checkmark updates that ball, or saves a draft for this session if you started with an empty Studio. **Create ball** always makes a separate ball and leaves the original unchanged.
-- **Kiln** opens a separate firing screen. Choose a clay ball with the arrows and select **Load ball**, or drop one directly on the Kiln. You can leave with **Escape** before firing. **Fire** awakens the creature on the next simulation tick. A paused island advances just enough for the hatch and the newborn’s first decision, then stays paused. If the island is full, the ball keeps its original deadline.
+- **Studio** opens the in-game Ferracotta editor. Select **Create ball** to bring the design into the world as a new clay ball at this Studio. Drop an existing ball here to edit its appearance at each life stage. The checkmark updates that ball. In an empty Studio it keeps a draft until you quit. Use the export button to save an editable PNG card with all five forms. **Create ball** always makes a separate ball and leaves the original unchanged.
+- **Kiln** opens a separate firing screen. Choose a loose clay ball with the arrows and select **Load ball**, or drop one directly on the Kiln. If a ball is in your satchel, take it out and set it down first. You can leave with **Escape** before firing. **Fire** awakens the creature on the next simulation tick. A paused island advances just enough for the hatch and the newborn’s first decision, then stays paused. If the island is full, the ball keeps its original deadline.
 - **Awakening** follows the newborn in close-up as its own coat, limbs and features emerge from the clay. Press **Enter** or **Escape** to return to the island early. Skipping the close-up leaves the newborn in the world.
 
 **Settings → Gameplay → Pause in Studio** starts on. Switch it off to keep the island running while the ball waits. See the [Ferracotta guide](scripts/ferracotta/ALIFE.md) to choose different founders.
@@ -58,7 +58,7 @@ Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta f
 
 Drag empty ground with the **left button** to pan or the **right button** to turn and tilt the camera. Middle-drag pans and **Alt + middle-drag** rotates, including while building. Scroll to zoom toward the pointer. Move in close to the pavilion to see beneath its roof. A click selects a tile and a double-click recenters the camera.
 
-Press **F9** or click **Shaper**. All designs are available. Use the arrows to browse model previews. Select a building to see it on the island before placing it. **Studio** and **Kiln** are separate buildings. With rotation snapping on and grid snapping off, a kiln snaps against either side wall of a Studio. You can still move them independently.
+Click **Shaper** or press **F9** by default. You can change its shortcut in Settings. All designs are available. Use the arrows to browse model previews. Select a building to see it on the island before placing it. **Studio** and **Kiln** are separate buildings. With rotation snapping on and grid snapping off, a kiln snaps against either side wall of a Studio. You can still move them independently.
 
 - **Buildings** shows the footprint and what will be cleared. Turn with **R** or **Shift+R**. Click to let a structure form over 10 to 40 seconds or hold the mouse button to fire it in about 2.4 seconds. Use Move, Copy, Remove or Repeat to revise the village.
 - **Paths** offers Brick, Stone, Sand and Grass. Hold **Shift** to restore the ground.

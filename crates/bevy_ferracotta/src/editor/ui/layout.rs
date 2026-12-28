@@ -127,7 +127,12 @@ pub(super) fn layout(
                 true,
             );
         }
-        l.circle(20., 15., "check", tool(Cmd::Finish(true)), "Save changes and return • Enter");
+        let finish_tip = if game.cards {
+            "Apply and return • Enter • Export a card to keep a copy"
+        } else {
+            "Apply changes and return • Enter"
+        };
+        l.circle(20., 15., "check", tool(Cmd::Finish(true)), finish_tip);
         l.circle(90., 15., "close", tool(Cmd::Finish(false)), "Cancel and discard changes");
         if game.cards {
             l.circle(

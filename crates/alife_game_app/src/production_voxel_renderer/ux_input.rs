@@ -616,9 +616,16 @@ pub(super) fn handle_fvr05_production_ux_input(
 
     #[cfg(feature = "gpu-runtime")]
     if !ux.debug_mode && !dock.tools_suspended {
-        if settings_runtime::is_action_just_pressed(settings.as_deref(), keyboard, GameAction::Fieldglass) {
+        if hud_action == Some(status_hud::Control::FindGift)
+            || settings_runtime::is_action_just_pressed(settings.as_deref(), keyboard, GameAction::Fieldglass)
+        {
+            ux.show_help = false;
+            ux.pending_food_move = None;
+            dock.put_away();
             if let Some(rt) = gpu_runtime.as_ref() {
                 field_signs::glass::look(rt.runtime.world(), selection.selected, &mut dock, &mut follow);
+            } else {
+                dock.garden_note("Can’t look for gifts until the island is ready.");
             }
         }
         let garden_shortcut =

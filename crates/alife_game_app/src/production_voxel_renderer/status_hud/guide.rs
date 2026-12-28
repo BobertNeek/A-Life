@@ -8,6 +8,10 @@ pub(super) struct Panel;
 #[derive(Component)]
 struct Body;
 
+#[cfg(feature = "gpu-runtime")]
+#[derive(Component)]
+struct FindGiftRow;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Page {
     #[default]
@@ -44,6 +48,13 @@ pub(super) fn spawn(world: &mut World) {
     ] {
         button(world, row, action, text, label);
     }
+    #[cfg(feature = "gpu-runtime")]
+    {
+        let row = world
+            .spawn((FindGiftRow, Node { display: Display::None, ..default() }, Visibility::Hidden, ChildOf(panel)))
+            .id();
+        button(world, row, Control::FindGift, "Find last gift", "Find last gift");
+    }
     #[cfg(feature = "production-voxel-frontend")]
     workshop::spawn(world, panel);
     world.spawn((
@@ -78,34 +89,57 @@ pub(super) fn button(world: &mut World, row: Entity, action: Control, text: &str
 
 fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
     use GameAction::*;
+    let shortcut = |action, fallback| match key(action) {
+        "Unbound" => fallback,
+        k => k,
+    };
     match page {
         Page::Hand => format!(
-            "Click a creature to see its needs. Click its portrait or press {} to find it. Use {} to visit the next one.\n\n\
-             Drag empty ground to pan. Right-drag to orbit. Scroll to zoom. {} resets the view.\n\n\
+            "Click a creature to see its needs. Click its name to rename it. {} to find it. {} visits the next one.\n\n\
+             Drag empty ground to pan. Right-drag to orbit. Scroll to zoom.{}\n\n\
              Hold the left button and rub side to side for a second to pet. Hold the right button to lead. Release to let go.\n\n\
              Shift + right-click lifts a creature. Click open ground to set it down. Hold left to carry loose items.",
-            key(FindCreature), key(NextCreature), key(CameraReset)),
+            match key(FindCreature) {
+                "Unbound" => "Click its portrait".to_owned(),
+                k => format!("Click its portrait or press {k}"),
+            },
+            shortcut(NextCreature, "The arrow beside the portrait"),
+            match key(CameraReset) {
+                "Unbound" => String::new(),
+                k => format!(" {k} resets the view."),
+            }),
         Page::Care => format!(
-            "Select a creature or the ground. Open the apple and pick a food. {} finds the last food or toy you gave.\n\n\
+            "Select a creature or the ground. Open the apple and pick a food.{}\n\n\
              Select soil and use the garden tool to plant, water sprouts and pick pears. Select a nearby creature to offer a pear. {} finds beds.\n\n\
              Open the speech bubble to type or pick words. Enter sends from the selected spot. Nearby creatures can hear you.\n\n\
              {} pauses or resumes life on the island.",
-            key(Fieldglass), key(GardenSurvey), key(PlayPause)),
+            match key(Fieldglass) {
+                "Unbound" => String::new(),
+                k => format!(" {k} finds the last food or toy you gave."),
+            },
+            shortcut(GardenSurvey, "The garden survey"), shortcut(PlayPause, "The pause button")),
         Page::Island => format!(
-            "In Studio, choose Create ball. Carry it to the Kiln or select it there. Load it, then fire to awaken a creature.\n\n\
-             Drag items to the satchel. {} opens it. Stored balls wait for you.\n\n\
-             F9 opens Shaper. Click to build or drag to lay paths and shape land. Middle-drag pans. R turns a building. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
-            key(Inventory)),
+            "Choose Create ball in Studio. Set it down if held. At the Kiln, choose Load ball, then Fire to awaken a creature.\n\n\
+             Drag items to the satchel. {} to open it. Stored balls wait for you.\n\n\
+             {} to open Shaper. Click to build or drag to lay paths and shape land. Middle-drag pans. R turns a building. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
+            match key(Inventory) {
+                "Unbound" => "Click the satchel".to_owned(),
+                k => format!("Click it or press {k}"),
+            },
+            match key(ToggleShaper) {
+                "Unbound" => "Click the mountain".to_owned(),
+                k => format!("Click the mountain or press {k}"),
+            }),
         Page::Keys => format!(
             "{} Pause    {} 1x    {} 2x    {} 4x    {} Max\n{} Save    {} Load    Esc Menu\n\n\
              {} Find    {} Follow    {} Urgent\n{} Previous    {} Next    F2 Rename\n{} Isometric    {} Orbit    {} Reset\n\n\
-             {} Feed    {} Move food    {} Pet    {} Play\n{} Praise    {} Scold    {} Slap    {} Talk\n{} Plant    {} Satchel    {} Find gift\n\n\
-             {} Map    {} Family    {} Garden    F9 Shaper\n{} Photo    F12 Screenshot    {} Guide\n{} Narration    {} Translation",
+             {} Feed    {} Move food    {} Pet    {} Play\n{} Praise    {} Scold    {} Tap    {} Talk\n{} Plant    {} Satchel    {} Find gift\n\n\
+             {} Map    {} Family    {} Garden    {} Shaper\n{} Photo    F12 Screenshot    {} Guide\n{} Narration    {} Translation",
             key(PlayPause), key(Speed1x), key(Speed2x), key(Speed4x), key(SpeedMax), key(QuickSave), key(QuickLoad),
             key(FindCreature), key(FollowToggle), key(UrgentCreature), key(PrevCreature), key(NextCreature),
             key(CameraIsometric), key(CameraOrbit), key(CameraReset), key(PlaceFood), key(MoveFood), key(Pet),
             key(OfferToy), key(Praise), key(Scold), key(Slap), key(OpenSpeech), key(GardenTool), key(Inventory),
-            key(Fieldglass), key(OpenMap), key(OpenFamily), key(GardenSurvey), key(PhotoShutter), key(ToggleHelp),
+            key(Fieldglass), key(OpenMap), key(OpenFamily), key(GardenSurvey), key(ToggleShaper), key(PhotoShutter), key(ToggleHelp),
             key(SpeechNarration), key(SpeechTranslation)),
     }
 }
@@ -133,6 +167,13 @@ pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> bool {
             )
         })
     });
+    #[cfg(feature = "gpu-runtime")]
+    for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<FindGiftRow>>().iter_mut(world)
+    {
+        let show = open && page == Page::Care;
+        set_display_if_changed(&mut node, if show { Display::Flex } else { Display::None });
+        vis.set_if_neq(if show { Visibility::Inherited } else { Visibility::Hidden });
+    }
     #[cfg(feature = "production-voxel-frontend")]
     workshop::sync(world, open && page == Page::Island);
     for (mut n, mut v, mut a) in
@@ -174,6 +215,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guide_teaches_mouse_controls_when_shortcuts_are_unassigned() {
+        for page in [Page::Hand, Page::Care, Page::Island] {
+            assert!(!contents(page, |_| "Unbound").contains("Unbound"));
+        }
+        let remap = |a| if a == GameAction::ToggleShaper { "Q" } else { "Unbound" };
+        assert!(contents(Page::Island, remap).contains("press Q to open Shaper"));
+        assert!(contents(Page::Keys, remap).contains("Q Shaper"));
+        let hand = contents(Page::Hand, remap);
+        assert!(hand.contains("portrait") && hand.contains("rename"));
+    }
+
+    #[test]
     fn guide_labels_follow_key_changes_and_the_panel_respects_the_viewport() {
         let keys = contents(Page::Keys, |action| if action == GameAction::QuickSave { "Q" } else { "Unbound" });
         assert!(keys.contains("Q Save") && keys.contains("Unbound Feed"));
@@ -201,6 +254,18 @@ mod tests {
                     buttons.iter().all(|(_, n)| n.size().min_element() >= 28.),
                     "unusable pointer target at {size:?}"
                 );
+                #[cfg(feature = "gpu-runtime")]
+                {
+                    let (a, n) = w
+                        .query::<(&AccessibilityNode, &ComputedNode)>()
+                        .iter(w)
+                        .find(|(a, _)| a.label() == Some("Find last gift"))
+                        .unwrap();
+                    assert_eq!(a.is_hidden(), page != Page::Care);
+                    if page == Page::Care {
+                        assert!(n.size().x >= 145. && n.size().y >= 28., "unusable gift finder at {size:?}");
+                    }
+                }
                 let finders: Vec<_> = w
                     .query::<(&AccessibilityNode, &ComputedNode)>()
                     .iter(w)

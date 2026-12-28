@@ -6,10 +6,12 @@ use super::*;
 pub(super) enum Step {
     Find,
     Open,
+    Packed,
     Retrieve,
     SetDown(VoxelTileCoord),
     Offer,
     Check(VoxelTileCoord),
+    Guide,
     Fieldglass,
 }
 
@@ -55,6 +57,20 @@ impl Walk {
                 let id = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap().stable_id.unwrap();
                 self.who = Some(scene(w).organism_entity_ids().into_iter().find(|p| p.1 == id).unwrap());
                 assert!(scene(w).orchard_offering(id).is_none(), "can't offer a packed pear");
+                c.tap(KeyCode::KeyZ);
+                Packed
+            }
+            Packed => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(
+                    w.query::<(&Text, &InheritedVisibility)>()
+                        .iter(w)
+                        .any(|(text, visible)| visible.get() && text.0.contains("gift is in the satchel")),
+                    "the shortcut should explain where the packed pear is"
+                );
+                assert!(scene(w).player_held_object().is_none());
                 c.tap(KeyCode::KeyX);
                 Retrieve
             }
@@ -94,8 +110,9 @@ impl Walk {
                 let id = self.who.unwrap().1;
                 assert!(scene(w).player_held_object().is_none());
                 let selected = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected;
+                assert_eq!(selected.and_then(|s| s.stable_id), Some(id), "placing the pear lost its recipient");
+                assert_eq!(scene(w).orchard_offering(id), self.fruit, "set-down pear must remain eligible");
                 assert!(matches!(orchard::plan(scene(w), selected), orchard::Plan::Offer(who) if who == id));
-                assert_eq!(scene(w).orchard_offering(id), self.fruit);
                 let landing = harvest_tile(scene(w), id).expect("clear serving spot");
                 c.tap(KeyCode::KeyU);
                 Check(landing)
@@ -113,14 +130,32 @@ impl Walk {
                 }
                 eprintln!("offered recovered harvest {pear:?} to {:?} at {target:?}", self.who.unwrap().1);
                 shot(w, "24-offer");
-                c.tap(KeyCode::KeyZ);
-                Fieldglass
+                Guide
+            }
+            Guide => {
+                c.button = None;
+                match self.frames {
+                    1 => c.click(button(w, "?")),
+                    4 => c.click(button(w, "Care")),
+                    7 => {
+                        c.click(button(w, "Find last gift"));
+                        return Stage::Serve(Fieldglass);
+                    }
+                    _ => {}
+                }
+                return wait;
             }
             Fieldglass => {
-                // PostUpdate turns the current keyboard request into a camera move.
+                c.button = None;
+                // PostUpdate turns the guide request into a camera move.
                 if self.frames == 0 {
                     return wait;
                 }
+                assert!(!w.resource::<Fvr05ProductionUxStateResource>().show_help);
+                assert_eq!(
+                    self.who.unwrap().1,
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap().stable_id.unwrap()
+                );
                 let pear = self.fruit.unwrap();
                 let (target, age) = w.resource::<State>().framing.expect("Fieldglass follows the last offered pear");
                 assert_eq!(target.gift, Some(pear));

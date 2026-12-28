@@ -65,6 +65,7 @@ enum Action {
 #[derive(Resource)]
 pub(super) struct Tray {
     open: bool,
+    toggle_key: &'static str,
     block: bool,
     tab: Tab,
     tool: Tool,
@@ -104,6 +105,7 @@ impl Default for Tray {
     fn default() -> Self {
         Self {
             open: false,
+            toggle_key: "F9",
             block: false,
             tab: Tab::Build,
             tool: Tool::Build(0),
@@ -475,6 +477,7 @@ fn input(
     controls: Query<&UiPointer>,
     time: Res<Time<Real>>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
     mouse: Res<ButtonInput<MouseButton>>,
     ui: Option<Res<bevy::ui::UiScale>>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -519,7 +522,21 @@ fn input(
             t.reset();
         }
     }
-    if keys.clear_just_pressed(KeyCode::F9) {
+    use crate::player_settings::GameAction::ToggleShaper;
+    let settings = settings.as_deref();
+    t.toggle_key = settings.map_or("F9", |s| s.first_key_label(ToggleShaper));
+    // While editing, rotate, grid and brush size keep their local meanings.
+    // The close button and Escape are always available in that case.
+    let mut toggle = false;
+    if !ux_input::system_chord(&keys) {
+        for key in settings_runtime::action_keys(settings, ToggleShaper) {
+            if t.open && matches!(key, KeyCode::KeyR | KeyCode::KeyG | KeyCode::BracketLeft | KeyCode::BracketRight) {
+                continue;
+            }
+            toggle |= keys.clear_just_pressed(key);
+        }
+    }
+    if toggle {
         t.act(Action::Toggle);
         if t.open {
             travel.interrupt();

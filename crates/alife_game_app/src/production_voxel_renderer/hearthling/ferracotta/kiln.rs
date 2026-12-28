@@ -242,19 +242,25 @@ fn finish(
     let mut message = None;
     if let StudioOutcome::Accepted(form) = result {
         if let Some(ball) = reserved {
-            match r.runtime.accept_clay_form(ball, *form) {
-                Ok(()) => message = Some("Clay ball updated"),
+            // The station can disappear while the player edits an active island.
+            // Keep the editable family if the world declines the replacement.
+            match r.runtime.accept_clay_form(ball, (*form).clone()) {
+                Ok(()) => {
+                    ux.last_error = None;
+                    message = Some("Clay ball updated");
+                }
                 Err(e) => {
+                    kiln.draft = Some(form);
                     ux.last_error = Some(e.to_string());
-                    message = Some("Could not update the clay ball");
+                    message = Some("Ball unchanged. Studio draft kept for this session.");
                 }
             }
         } else {
             kiln.draft = Some(form);
             message = Some(if id.is_some() {
-                "Ball unavailable. Design saved in the Studio."
+                "Ball unavailable. Studio draft kept for this session."
             } else {
-                "Design saved in the Studio"
+                "Draft kept for this session. Export a card in Studio to keep a copy."
             });
         }
     } else if let StudioOutcome::AcceptedAlternate(form) = result {
@@ -263,11 +269,11 @@ fn finish(
         let form = Arc::<CreatureBlueprint>::from(form);
         match r.runtime.create_studio_ball(kiln.studio_piece, form.clone()) {
             Ok(_) => {
-                message = Some("Clay ball created at the Studio");
+                message = Some("Clay ball created. Choose Load ball at the Kiln.");
                 ux.last_error = None;
             }
             Err(e) => {
-                message = Some("Could not place a ball. Design saved in the Studio.");
+                message = Some("Could not place a ball. Studio draft kept for this session.");
                 ux.last_error = Some(e.to_string());
             }
         }
