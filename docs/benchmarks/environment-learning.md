@@ -44,3 +44,18 @@ The report preserves all arms and blocked outcomes, phase totals, first latencie
 * Scored choices require a released hand and, in a two-founder world, peer distance above 8 m, no visible peer and no heard tokens. This cannot exclude residual scent or earlier interaction. Inspect peer-cued and no-choice counts. Guided occupancy belongs to exposure only.
 * Distinguish successful discovery from a trained bias by checking both layouts, both opportunities, matched opening pose and sensory slots, the first choice before additional exposure, entry, play, and signed relief. Dwell totals use both endpoints inside 0.95 m for the deployed nest or 0.85 m for the toy. Stress drop is positive for improvement. These associations can include simultaneous food, movement, weather, shelter and other causes. Compare opportunity and unmatched counts before interpreting paired deltas.
 * Inspect old-site choices in the first half and new-site choices in the second half alongside individual histories. A side exchange tests relocation. A change in which site actually relieves stress requires the separate heat evidence. The trials are diagnostic, with few seeds and unrestrained motion. They do not set a promotion threshold or isolate memory from all other learned and biological changes.
+
+## Cold ridge and post-sleep transfer
+
+The ridge panel repeats each lesson and control with the hearth near each of two sites. A held hand places the founder on an open cold slope before the first tick. Guided and social tours visit both sites in a fixed order per seed. Opposite assignments share the same tour and differ in where the heat comes from. The baseline probes exchange markers, move the fire, or extinguish it.
+
+Use the same executable for the optional transfer probes. The source and destination must be separate directories. Each probe starts a fresh process on its own copy of the saved world. The original 72 assignments and blocked trials remain in the report.
+
+~~~powershell
+python -B scripts/test_environment_transfer.py -v
+python -B scripts/run_environment_learning.py --panel ridge --exe $exe --stop $stop --out $ridge
+python -B scripts/run_environment_transfer.py $ridge $transfer --exe $exe --stop $stop > $report
+python -B scripts/run_environment_transfer.py $ridge $transfer > $review
+~~~
+
+The appearance probe replaces the stone with a wind chime in place. This changes the instrument and its sensory features together. The relocation probe moves the nest more than 1.5 m while the hearth stays put. Both preserve the heated side and reject a Shaper edit that moves a participant. Compare shifts in unaided approach, voluntary Play and measured relief with the delayed group. Record whether the brain received both offers. An occupied site, unavailable choice, or failed restart cannot establish a preference.
