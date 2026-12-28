@@ -269,3 +269,46 @@ fn batch_projection_packs_context_preserves_bindings_and_rejects_malformed_memor
     fixture.memories[1] = valid;
     fixture.build(true).unwrap();
 }
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn selector_logits_only_fit_a_full_batch_without_detail_payload() {
+    let slots = u32::from(crate::GpuRuntimeProfile::production_v1().growth_chunk_slots);
+    let fixture = Fixture::with_rows(
+        BrainCapacityClass::n2048(),
+        SensorProfile::GroundedTerrainObjectPortsV2,
+        slots,
+        MAX_ACTION_CANDIDATES,
+    );
+    let mut batch = fixture.build(true).unwrap();
+    let all = slots as usize * MAX_ACTION_CANDIDATES;
+    let bytes = batch.selector_diagnostic_bytes().unwrap();
+    assert_eq!(bytes, (all * 8) as u64);
+    let words: Vec<_> = (0..(all as u32 * 2)).collect();
+    let decode = GpuClosedLoopPipelines::decode_selector_diagnostics;
+    let rows = decode(&batch, &words).unwrap();
+    assert_eq!(rows.len(), slots as usize);
+    for (i, row) in rows.iter().enumerate() {
+        let start = i * MAX_ACTION_CANDIDATES;
+        assert_eq!(row.pre_context_logit_bits, words[start..start + MAX_ACTION_CANDIDATES]);
+        assert_eq!(row.final_logit_bits, words[all + start..all + start + MAX_ACTION_CANDIDATES]);
+        assert!(row.contributions.is_empty() && row.requested_candidate_indices.is_empty());
+    }
+    assert!(decode(&batch, &words[1..]).is_err());
+    let mut extra = words.clone();
+    extra.push(0);
+    assert!(decode(&batch, &extra).is_err());
+    // Lost contribution evidence must never be decoded as a logits-only row.
+    batch.selector_diagnostic_requests[0].push(0);
+    assert!(decode(&batch, &words).is_err());
+    batch.selector_diagnostic_requests[0].clear();
+    batch.headers[0].reserved = 1;
+    assert!(decode(&batch, &words).is_err());
+    batch.headers[0].reserved = 0;
+    batch.selector_diagnostic_offsets[0] = 1;
+    assert!(decode(&batch, &words).is_err());
+    batch.selector_diagnostic_offsets[0] = 0;
+    batch.selector_diagnostic_word_counts[0] = 1;
+    assert!(decode(&batch, &extra).is_err());
+    assert!(selector_diagnostic_sparse_block(&[384], &[]).is_err());
+}

@@ -2753,6 +2753,10 @@ impl GpuClosedLoopPipelines {
             for (source_word, word_count) in
                 batch.selector_diagnostic_offsets.iter().zip(&batch.selector_diagnostic_word_counts)
             {
+                #[cfg(feature = "gpu-tests")]
+                if *word_count == 0 {
+                    continue;
+                }
                 let words = u64::from(*word_count);
                 let bytes = words.checked_mul(4).ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
                 encoder.copy_buffer_to_buffer(
@@ -2866,6 +2870,24 @@ impl GpuClosedLoopPipelines {
             }
             let block = &details[detail_cursor..detail_end];
             let requested = &batch.selector_diagnostic_requests[row];
+            // The explicit score-only dispatch never requested a synapse block.
+            // Reject partial blocks and stale pointers just as in a full capture.
+            #[cfg(feature = "gpu-tests")]
+            if requested.is_empty() {
+                if !block.is_empty() || header.reserved != 0 || batch.selector_diagnostic_offsets[row] != 0 {
+                    return Err(GpuClosedLoopError::SubmissionFailed);
+                }
+                captures.push(GpuSelectorLogitCapture {
+                    #[cfg(feature = "training-rollout")]
+                    training_decoder_input_bits: Vec::new(),
+                    pre_context_logit_bits: pre[cursor..end].to_vec(),
+                    final_logit_bits: final_logits[cursor..end].to_vec(),
+                    requested_candidate_indices: Vec::new(),
+                    contributions: Vec::new(),
+                });
+                cursor = end;
+                continue;
+            }
             if block.first().copied()
                 != Some(u32::try_from(requested.len()).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?)
             {
