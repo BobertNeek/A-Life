@@ -43,7 +43,7 @@ Each clay ball wears the baby’s coat, blended from its parents’ Ferracotta f
 
 - **Studio** opens the in-game Ferracotta editor. Select **Create ball** to bring the design into the world as a new clay ball at this Studio. Drop an existing ball here to edit its appearance at each life stage. The checkmark updates that ball. In an empty Studio it keeps a draft until you quit. Use the export button to save an editable PNG card with all five forms. **Create ball** always makes a separate ball and leaves the original unchanged.
 - **Kiln** opens a separate firing screen. Choose a loose clay ball with the arrows and select **Load ball**, or drop one directly on the Kiln. If a ball is in your satchel, take it out and set it down first. You can leave with **Escape** before firing. **Fire** awakens the creature on the next simulation tick. A paused island advances just enough for the hatch and the newborn’s first decision, then stays paused. If the island is full, the ball keeps its original deadline.
-- **Awakening** follows the newborn in close-up as its own coat, limbs and features emerge from the clay. Press **Enter** or **Escape** to return to the island early. Skipping the close-up leaves the newborn in the world.
+- **Awakening** follows the newborn in close-up as its own coat, limbs and features emerge from the clay. Press **Enter** or **Escape** to return to the island early. When the close-up ends, click the newborn’s portrait to find it on the island. Skipping the close-up leaves the newborn in the world.
 
 **Settings → Gameplay → Pause in Studio** starts on. Switch it off to keep the island running while the ball waits. See the [Ferracotta guide](scripts/ferracotta/ALIFE.md) to choose different founders.
 

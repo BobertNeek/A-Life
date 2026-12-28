@@ -142,6 +142,16 @@ fn authority(w: &World) {
     );
 }
 
+fn click_portrait(w: &mut World, c: &mut Controls) {
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let (_, pose, _) = w
+        .query::<(&status_hud::Control, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
+        .iter(w)
+        .find(|(a, _, v)| **a == status_hud::Control::Find && v.get())
+        .expect("selected creature has a visible portrait");
+    c.click(pose.affine().transform_point2(Vec2::ZERO) / scale);
+}
+
 fn button(w: &mut World, label: &str) -> Vec2 {
     let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
     let (_, parent, _) = w

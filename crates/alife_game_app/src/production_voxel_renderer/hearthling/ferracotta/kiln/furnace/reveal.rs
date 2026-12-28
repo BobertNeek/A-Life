@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct CloseUp {
-    subject: Option<Entity>,
+    subject: Option<(Entity, OrganismId)>,
     loaded_ball: Option<Vec3>,
     wait: f32,
     original_layers: HashMap<Entity, Option<RenderLayers>>,
@@ -90,8 +90,47 @@ fn watch_wait_limit(world: &World, firing: Firing) -> f32 {
     }
 }
 
+// Return the portrait to the animal we actually showed. The player can
+// choose to zoom in without losing the view they had before opening the Kiln.
+fn select_newborn(world: &mut World, subject: Entity, child: OrganismId) {
+    let Some(marker) = world.get::<Fvr04ProductionCreatureVisualMarker>(subject) else { return };
+    let id = marker.stable_id;
+    let tile = marker.tile;
+    if marker.organism_id != child
+        || !world
+            .get_resource::<LiveBrainPresentationFrameResource>()
+            .and_then(|f| f.current.organism(id))
+            .is_some_and(|row| status_hud::valid_row(id, child, row))
+    {
+        return;
+    }
+    let Some(mut selection) = world.get_resource_mut::<Fvr03ProductionVoxelSelectionResource>() else { return };
+    selection.selected = Some(StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(id),
+        tile: Some(tile),
+        chunk: VoxelChunkCoord::for_tile(16, tile),
+    });
+    if let Some(mut follow) = world.get_resource_mut::<Fvr04ProductionCreatureFollowResource>() {
+        follow.target_stable_id = Some(id);
+    }
+    let card = world
+        .get_resource::<settings_runtime::PlayerSettingsState>()
+        .is_none_or(|s| s.live_preview().interface.show_creature_panel);
+    if let Some(mut dock) = world.get_resource_mut::<care_dock::State>() {
+        dock.garden_note(if card {
+            "Your newborn has arrived. Click the portrait to find it."
+        } else {
+            "Your newborn has arrived."
+        });
+    }
+}
+
 impl View {
     pub(super) fn dismiss(self, world: &mut World) {
+        if let Some((entity, child)) = self.shot.subject {
+            select_newborn(world, entity, child);
+        }
         for (entity, original) in self.shot.original_layers {
             let Ok(mut e) = world.get_entity_mut(entity) else { continue };
             if let Some(layers) = original {
@@ -109,9 +148,9 @@ impl View {
             self.shot.subject = world
                 .query_filtered::<(Entity, &Fvr04ProductionCreatureVisualMarker), With<birth::Birth>>()
                 .iter(world)
-                .find_map(|(entity, marker)| (marker.organism_id == id).then_some(entity));
+                .find_map(|(entity, marker)| (marker.organism_id == id).then_some((entity, id)));
         }
-        let Some(subject) = self.shot.subject else {
+        let Some((subject, _)) = self.shot.subject else {
             // An island can have more residents than visible rig slots.
             // Give an unpublished newborn time for its hatch + publication
             // ticks, then release the screen if no visual rig is admitted.

@@ -177,13 +177,7 @@ impl Walk {
                 }
                 assert!(!w.resource::<Fvr05ProductionUxStateResource>().show_help);
                 assert!(!menu::captures_input_state(w.resource::<menu::MenuState>()));
-                let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
-                let (_, pose, _) = w
-                    .query::<(&status_hud::Control, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
-                    .iter(w)
-                    .find(|(a, _, v)| **a == status_hud::Control::Find && v.get())
-                    .expect("selected creature has a visible portrait");
-                c.click(pose.affine().transform_point2(Vec2::ZERO) / scale);
+                click_portrait(w, c);
                 Approach
             }
             Approach => {

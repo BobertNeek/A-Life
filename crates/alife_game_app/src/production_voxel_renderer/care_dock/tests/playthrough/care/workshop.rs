@@ -19,6 +19,7 @@ pub(super) enum Step {
     Load,
     Fire,
     Awaken,
+    Visit,
     Born,
 }
 
@@ -289,11 +290,19 @@ impl Walk {
                 assert!(frame.organism(newborn.world_entity_id()).is_some());
                 assert_eq!(runtime(w).residency_summary().resident_count, 5);
                 eprintln!("fired {:?}, admitted GPU resident {child:?} with matching Studio form", self.ball);
-                let entity = scene(w).organism_entity_ids().into_iter().find(|(o, _)| *o == child).unwrap().1;
-                focus(w, entity);
+                let selected = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap();
+                assert_eq!(selected.stable_id, Some(newborn.world_entity_id()), "Kiln lost the newborn portrait");
+                Visit
+            }
+            Visit => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                click_portrait(w, c);
                 Born
             }
             Born => {
+                c.button = None;
                 if self.frames < 12 {
                     return wait;
                 }
@@ -301,6 +310,9 @@ impl Walk {
                 if w.contains_resource::<WorkshopCard>() {
                     verify_rendered_card(w, self.birth.unwrap());
                 }
+                let child = scene(w).organism_registry().get(self.birth.unwrap()).unwrap().world_entity_id();
+                let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
+                assert!(follow.enabled && follow.target_stable_id == Some(child), "portrait did not find newborn");
                 shot(w, "21-newborn");
                 authority(w);
                 return Stage::Save;
