@@ -88,7 +88,7 @@ impl HeadlessWorld {
         }
         if let Some(id) = physical {
             let [px, pz] = if building == Building::Pavilion { [x, z - 2.01] } else { [x, z] };
-            self.editor_move_object(id, Vec3f::new(px, h, pz))?;
+            self.place_stationary(id, Vec3f::new(px, h, pz))?;
             if let Some(c) = self.dressing_mut().care.get_mut(&id.raw()) {
                 c.yaw = 0.;
             }

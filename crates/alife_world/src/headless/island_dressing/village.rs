@@ -699,6 +699,14 @@ impl HeadlessWorld {
             self.neutralize_island_landmark_sensory(id)
         }
     }
+    // Shaping changes the layout between ticks. Preserve editor validation
+    // and contact cleanup without leaving the edit displacement in perception.
+    pub(super) fn place_stationary(&mut self, id: WorldEntityId, pos: Vec3f) -> Result<(), ScaffoldContractError> {
+        self.editor_move_object(id, pos)?;
+        let object = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        object.grounded_physical.velocity = Vec3f::ZERO;
+        Ok(())
+    }
     fn activate_piece(&mut self, id: u64, p: &Piece) -> Result<(), ScaffoldContractError> {
         let name = piece_label(id, p);
         let fire = p.kind == "hearth_pavilion";
@@ -710,7 +718,7 @@ impl HeadlessWorld {
             if self.entity(existing).is_some_and(|o| o.carried_by.is_some()) {
                 return Err(ScaffoldContractError::InvalidActionDecision);
             }
-            self.editor_move_object(existing, pos)?;
+            self.place_stationary(existing, pos)?;
             if let Some(c) = self.dressing_mut().care.get_mut(&existing.raw()) {
                 c.yaw = p.yaw;
             }
@@ -853,8 +861,7 @@ impl HeadlessWorld {
         let o = self.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
         let organism = o.organism_id;
         let safe = self.safe_spot(v, id, o.position, o.radius).ok_or(ScaffoldContractError::InvalidActionDecision)?;
-        self.editor_move_object(id, safe)?;
-        self.objects.get_mut(&id.raw()).unwrap().grounded_physical.velocity = Vec3f::ZERO;
+        self.place_stationary(id, safe)?;
         if let Some(org) = organism {
             let shelter = self.village_shelter(safe);
             if let Some(body) = self.island_life.as_mut().and_then(|life| life.bodies.get_mut(&org.raw())) {
