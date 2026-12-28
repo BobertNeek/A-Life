@@ -10,6 +10,10 @@ impl GpuClosedLoopBackend {
         mut selector_diagnostic_error_capture: Option<&mut SelectorDiagnosticErrorCapture>,
         #[cfg(feature = "training-rollout")] sampling: Option<&[crate::GpuTrainingSamplingConfig]>,
     ) -> Result<Vec<GpuClosedLoopTick>, ScaffoldContractError> {
+        #[cfg(feature = "gpu-tests")]
+        let logits_only = selector_diagnostic_error_capture.as_ref().is_some_and(|capture| capture.logits_only);
+        #[cfg(not(feature = "gpu-tests"))]
+        let logits_only = false;
         let capture_selector_diagnostics = selector_diagnostic_candidate_indices.is_some();
         #[cfg(feature = "training-rollout")]
         if let Some(configs) = sampling {
@@ -233,7 +237,7 @@ impl GpuClosedLoopBackend {
                 .begin_prepared_batch(prepared);
             match result {
                 Ok(mut active) => {
-                    if capture_selector_diagnostics {
+                    if capture_selector_diagnostics && !logits_only {
                         let capacity = self
                             .class_buckets
                             .get(&class_id)
@@ -865,6 +869,12 @@ impl GpuClosedLoopBackend {
                         return Err(ScaffoldContractError::InvalidDecisionEvidence);
                     }
                     for (original_index, capture) in dispatch.original_indices.iter().zip(captures) {
+                        if logits_only != capture.requested_candidate_indices.is_empty()
+                            || Some(capture.requested_candidate_indices.as_slice())
+                                != selector_diagnostic_candidate_indices
+                        {
+                            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+                        }
                         let input = batch[*original_index];
                         failure_field = GpuRuntimeSelectorDiagnosticBuildFailureField::MissingSelectionRecord;
                         let record =

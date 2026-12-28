@@ -467,6 +467,23 @@ impl MemoryCapture {
 }
 
 impl GpuClosedLoopBackend {
+    /// Read all pre/post logits, optionally observing memory on the same dispatch.
+    /// No per-synapse contribution block is requested or appended to any frame.
+    pub fn tick_memory_batch_with_selector_logits(
+        &mut self,
+        batch: &GpuClosedLoopMemoryBatchInput<'_>,
+        requests: Option<Vec<Option<GpuSelectorMemoryRequest>>>,
+    ) -> Result<(Vec<GpuClosedLoopTick>, Vec<Option<GpuSelectorMemoryProbe>>), GpuRuntimeSelectorDiagnosticError> {
+        let mut capture = SelectorDiagnosticErrorCapture {
+            logits_only: true,
+            memory: requests.map(|requests| MemoryCapture { requests, ..MemoryCapture::default() }),
+            ..SelectorDiagnosticErrorCapture::default()
+        };
+        let ticks = self.tick_with_selector_capture(batch, &[], &mut capture)?;
+        let probes = capture.memory.map_or_else(Vec::new, |m| m.finish(&ticks));
+        Ok((ticks, probes))
+    }
+
     /// One ordinary native selector dispatch. Missing or unsupported evidence
     /// yields None in the original batch position without changing any tick.
     pub fn tick_memory_batch_with_selector_memory_probe(
@@ -483,4 +500,15 @@ impl GpuClosedLoopBackend {
         let probes = capture.memory.expect("requested a memory probe").finish(&ticks);
         Ok((ticks, probes))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn selector_logits_only_cannot_pass_as_a_synapse_receipt() {
+    for policy in [GpuSelectorPolicyIdentity::PRODUCTION_V1, GpuSelectorPolicyIdentity::PRODUCTION_ADAPTIVE_V1] {
+        assert!(!policy.accepts_requests(&[]));
+        assert!(policy.accepts_requests(&[0]));
+    }
+    assert!(GpuSelectorPolicyIdentity::LOGITS_ONLY.accepts_requests(&[]));
+    assert!(!GpuSelectorPolicyIdentity::LOGITS_ONLY.accepts_requests(&[0]));
 }

@@ -563,12 +563,24 @@ pub struct GpuSelectorPolicyIdentity {
 }
 
 impl GpuSelectorPolicyIdentity {
+    // An explicit test receipt. Ordinary schemas still require contribution records.
+    #[cfg(feature = "gpu-tests")]
+    const LOGITS_ONLY: Self = Self { schema_version: 5, ..Self::PRODUCTION_ADAPTIVE_V1 };
+
     pub const PRODUCTION_V1: Self = Self {
         schema_version: 3,
         invalid_logit_bits: GPU_SELECTOR_INVALID_LOGIT_BITS,
         tie_break: GpuSelectorTieBreak::LowestCandidateIndex,
         exploration_mode: GpuSelectorExplorationMode::Disabled,
     };
+
+    fn accepts_requests(self, requested: &[u16]) -> bool {
+        #[cfg(feature = "gpu-tests")]
+        if self == Self::LOGITS_ONLY {
+            return requested.is_empty();
+        }
+        (self == Self::PRODUCTION_V1 || self == Self::PRODUCTION_ADAPTIVE_V1) && !requested.is_empty()
+    }
 
     pub const PRODUCTION_ADAPTIVE_V1: Self = Self {
         schema_version: GPU_SELECTOR_DIAGNOSTIC_SCHEMA_VERSION,
@@ -1923,6 +1935,8 @@ struct PreparedClassDispatch {
 #[derive(Default)]
 struct SelectorDiagnosticErrorCapture {
     #[cfg(feature = "gpu-tests")]
+    logits_only: bool,
+    #[cfg(feature = "gpu-tests")]
     memory: Option<selector_memory::MemoryCapture>,
     enable_error: Option<GpuRuntimeSelectorDiagnosticEnableFailure>,
     later_stage_receipt: Option<GpuRuntimeSelectorDiagnosticFailureReceipt>,
@@ -1938,9 +1952,7 @@ impl GpuSelectorDiagnosticReceipt {
             || self.frame_digest.0 == [0; 4]
             || self.phenotype_hash.0 == [0; 4]
             || self.dispatch_generation == 0
-            || (self.policy != GpuSelectorPolicyIdentity::PRODUCTION_V1
-                && self.policy != GpuSelectorPolicyIdentity::PRODUCTION_ADAPTIVE_V1)
-            || self.requested_candidate_indices.is_empty()
+            || !self.policy.accepts_requests(&self.requested_candidate_indices)
             || self.requested_candidate_indices.windows(2).any(|window| window[0] >= window[1])
             || self.requested_candidate_indices.iter().any(|index| usize::from(*index) >= self.candidates.len())
             || self.candidates.is_empty()
@@ -2119,7 +2131,11 @@ fn build_selector_diagnostic(
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
     }
     *failure_field = GpuRuntimeSelectorDiagnosticBuildFailureField::RequestedContributionShape;
-    if capture.requested_candidate_indices.is_empty()
+    let policy = GpuSelectorPolicyIdentity::PRODUCTION_ADAPTIVE_V1;
+    #[cfg(feature = "gpu-tests")]
+    let policy =
+        if capture.requested_candidate_indices.is_empty() { GpuSelectorPolicyIdentity::LOGITS_ONLY } else { policy };
+    if !policy.accepts_requests(&capture.requested_candidate_indices)
         || capture.contributions.len() != capture.requested_candidate_indices.len()
     {
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
@@ -2328,11 +2344,11 @@ fn build_selector_diagnostic(
     let argmax_candidate_index =
         argmax.map(|(index, _)| index).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
     let receipt = GpuSelectorDiagnosticReceipt {
-        schema_version: GPU_SELECTOR_DIAGNOSTIC_SCHEMA_VERSION,
+        schema_version: policy.schema_version,
         frame_digest: frame.frame_digest(),
         phenotype_hash: phenotype.phenotype_hash(),
         dispatch_generation,
-        policy: GpuSelectorPolicyIdentity::PRODUCTION_ADAPTIVE_V1,
+        policy,
         adaptive_exploration: Some(GpuSelectorAdaptiveExplorationDiagnostic::from_frame(
             frame,
             memory_upload,
