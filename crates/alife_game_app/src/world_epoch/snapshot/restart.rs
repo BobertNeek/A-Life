@@ -47,7 +47,18 @@ fn observe(runtime: &mut GpuLiveBrainRuntime) -> Result<Value> {
     let mut familiarity = Vec::new();
     for resident in &residents {
         let id = resident.organism_id();
-        biology.push((id, resident.biochemistry(), resident.sleep_phase(), resident.lifecycle().is_alive()));
+        // Include brain content, memory work and each physical subsystem. The
+        // original discrepancy left actions intact but changed these records.
+        assert_eq!(resident.cognitive_energy_debit(), 0.);
+        biology.push((
+            id,
+            resident.biochemistry(),
+            resident.state_graph(),
+            resident.cognitive_work(),
+            resident.embodiment(),
+            resident.sleep_seal(),
+            resident.lifecycle(),
+        ));
         for other in &residents {
             let peer = other.organism_id();
             familiarity.push((id, peer, world.peer_scent_familiarity(id, peer)));
