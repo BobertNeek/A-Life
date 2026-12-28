@@ -162,15 +162,18 @@ fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_m
     // Place an opaque wall directly ahead and food right behind it (> EAT_RADIUS, occluded),
     // plus a second food directly behind the creature's facing direction (outside directional FOV).
     // Keep all three closer than ambient nursery props so they enter the bounded candidate/slot windows.
-    let wall_pos = Vec3f::new(agent_pos.x + forward.x * 0.65, agent_pos.y, agent_pos.z + forward.z * 0.65);
-    let occluded_food_pos = Vec3f::new(agent_pos.x + forward.x * 1.35, agent_pos.y, agent_pos.z + forward.z * 1.35);
+    // Rays start at eye height (1 m). A low prop close to the feet can
+    // sit wholly beneath the view to the food. Intersect that ray and keep
+    // the wall and both food surfaces physically separate.
+    let wall_pos = Vec3f::new(agent_pos.x + forward.x * 0.80, agent_pos.y, agent_pos.z + forward.z * 0.80);
+    let occluded_food_pos = Vec3f::new(agent_pos.x + forward.x * 1.75, agent_pos.y, agent_pos.z + forward.z * 1.75);
     let behind_food_pos = Vec3f::new(agent_pos.x + backward.x * 1.35, agent_pos.y, agent_pos.z + backward.z * 1.35);
     // Also place a visible, out-of-reach food slightly off-axis in front of the creature (clear LOS, > EAT_RADIUS).
-    let side_yaw = body_yaw + 0.65;
+    let side_yaw = body_yaw + 0.85;
     let visible_far_food_pos =
         Vec3f::new(agent_pos.x + side_yaw.cos() * 1.45, agent_pos.y, agent_pos.z + side_yaw.sin() * 1.45);
 
-    let _wall = game
+    let wall = game
         .world
         .editor_spawn_object(WorldEditorSpawnSpec {
             label: "test-wall".to_string(),
@@ -179,7 +182,7 @@ fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_m
             position: wall_pos,
             nutrition: 0.0,
             hazard_pain: 0.0,
-            radius: 0.35,
+            radius: 0.45,
             token_id: None,
         })
         .unwrap();
@@ -337,6 +340,15 @@ fn island_v2_exposes_grounded_object_slots_vs_terrain_vision_sensory_execution_m
             "GroundedTerrainVisionV1 should enumerate directional action {expected_action:?}"
         );
     }
+
+    // The same target reappears without the barrier. This distinguishes
+    // occlusion from a candidate limit or the target falling outside view.
+    game.world.editor_remove_object(wall).unwrap();
+    let (_, unobstructed) = game
+        .world
+        .perception_frame_draft_with_bindings(organism, tick, SensorProfile::GroundedTerrainVisionV1, homeostasis)
+        .unwrap();
+    assert!(unobstructed.unwrap().slot_entities().contains(&occluded_food));
 }
 
 #[test]
