@@ -8,11 +8,22 @@ use std::{env, process::Command};
 
 const CHILD: &str = "QUALIA_TEST_CONTINUATION_DIR";
 const CASE: &str = "world_epoch::snapshot::restart::r86_replays_across_refreshes_in_a_new_process";
-const CUT: u64 = 13;
-const STEPS: usize = 24;
 
 fn observe(runtime: &mut GpuLiveBrainRuntime) -> Result<Value> {
-    let rows = runtime.tick()?;
+    let before = runtime.world().tick();
+    let mut last_log = std::time::Instant::now();
+    let rows = loop {
+        use crate::{GpuLiveNoProgressReason, GpuLiveTickOutcome};
+        match runtime.tick_outcome()? {
+            GpuLiveTickOutcome::Progressed(rows) => break rows,
+            GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointPublicationPending) => {
+                assert_eq!(runtime.world().tick(), before);
+                crate::world_epoch::wait_for_publication(&mut last_log, runtime)?;
+            }
+            GpuLiveTickOutcome::NoProgress(reason) => return Err(format!("replay stopped: {reason:?}").into()),
+        }
+    };
+    assert_eq!(runtime.world().tick().raw(), before.raw() + 1);
     validate_runtime(runtime)?;
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().all(|r| r.patch_sealed));
@@ -24,7 +35,39 @@ fn observe(runtime: &mut GpuLiveBrainRuntime) -> Result<Value> {
         .collect();
     assert_eq!(authority.len(), 4);
     assert_eq!(updates.len(), 4);
+    // A fresh process can choose the same action while learning different
+    // relationships. Count each resident's actual updates on the tick they
+    // occur, without the process-local cumulative sealed-patch counter.
+    let timing: Vec<_> =
+        rows.iter().map(|r| (r.organism_id, r.memory_updates, r.topology_updates, r.learning_updates)).collect();
+    let world = runtime.world();
+    let mut residents = world.organism_registry().iter().collect::<Vec<_>>();
+    residents.sort_by_key(|r| r.organism_id().raw());
+    let mut biology = Vec::new();
+    let mut familiarity = Vec::new();
+    for resident in &residents {
+        let id = resident.organism_id();
+        // Include brain content, memory work and each physical subsystem. The
+        // original discrepancy left actions intact but changed these records.
+        assert_eq!(resident.cognitive_energy_debit(), 0.);
+        biology.push((
+            id,
+            resident.biochemistry(),
+            resident.state_graph(),
+            resident.cognitive_work(),
+            resident.embodiment(),
+            resident.sleep_seal(),
+            resident.lifecycle(),
+        ));
+        for other in &residents {
+            let peer = other.organism_id();
+            familiarity.push((id, peer, world.peer_scent_familiarity(id, peer)));
+        }
+    }
     Ok(json!({
+        "timing": timing,
+        "biology": blake3::hash(&serde_json::to_vec(&biology)?).to_hex().to_string(),
+        "familiarity": familiarity,
         "tick": runtime.world().tick().raw(),
         "world": runtime.world().canonical_signature_digest()?.words,
         "context": runtime.last_cognitive_context_digests(),
@@ -77,14 +120,14 @@ fn resident_comparison_excludes_only_the_pending_duration_and_its_checksum() -> 
     Ok(())
 }
 
-fn replay(dir: &Path) -> Result<()> {
+fn replay(dir: &Path, cut_tick: u64, steps: usize) -> Result<()> {
     let source = dir.join("source");
     let (_, loaded) = GpuDurableSaveManifest::open_loaded(source.join("cut.json"), &source)?;
     let dest = dir.join("reloaded");
     let mut runtime = restore_runtime(&loaded.save, &source, &dest)?;
-    assert_eq!(runtime.world().tick().raw(), CUT);
+    assert_eq!(runtime.world().tick().raw(), cut_tick);
     let inputs: Vec<Vec<GpuPressureSample>> = serde_json::from_slice(&fs::read(dir.join("pressure.json"))?)?;
-    assert_eq!(inputs.len(), STEPS - 1);
+    assert_eq!(inputs.len(), steps - 1);
     let mut actual = vec![observe(&mut runtime)?];
     for samples in inputs {
         assert_eq!(samples.len(), 4);
@@ -101,21 +144,36 @@ fn replay(dir: &Path) -> Result<()> {
 #[test]
 #[ignore = "requires a production Vulkan GPU and a second test process"]
 fn r86_replays_across_refreshes_in_a_new_process() -> Result<()> {
+    compare_continuation(CASE, 240910, 13, 24)
+}
+
+#[test]
+#[ignore = "requires a production Vulkan GPU and a second test process"]
+fn r86_replays_relationship_timing_and_biology_after_2048_ticks() -> Result<()> {
+    compare_continuation(
+        "world_epoch::snapshot::restart::r86_replays_relationship_timing_and_biology_after_2048_ticks",
+        21419,
+        2048,
+        128,
+    )
+}
+
+fn compare_continuation(case: &str, seed: u64, cut_tick: u64, steps: usize) -> Result<()> {
     if let Some(dir) = env::var_os(CHILD) {
-        return replay(Path::new(&dir));
+        return replay(Path::new(&dir), cut_tick, steps);
     }
     let scratch = alife_storage::TemporaryDirectory::new()?;
     let dir = scratch.path();
     let source = dir.join("source");
-    let (mut runtime, mut observations) = create(240910, &source)?;
-    for _ in 0..CUT {
+    let (mut runtime, mut observations) = create(seed, &source)?;
+    for _ in 0..cut_tick {
         advance(&mut runtime, &mut observations, Protocol::Ordinary)?;
     }
     let cut = runtime.capture_portable_checkpoint()?;
     GpuDurableSaveManifest::publish_snapshot(source.join("cut.json"), &source, &cut)?;
     let mut expected = Vec::new();
     let mut inputs = Vec::new();
-    for step in 0..STEPS {
+    for step in 0..steps {
         expected.push(observe(&mut runtime)?);
         if step != 0 {
             inputs.push(runtime.last_throttle_decisions().iter().map(|d| d.pressure).collect::<Vec<_>>());
@@ -127,7 +185,7 @@ fn r86_replays_across_refreshes_in_a_new_process() -> Result<()> {
     drop(runtime);
     write_json(&dir.join("pressure.json"), &inputs)?;
     let status = Command::new(env::current_exe()?)
-        .args(["--ignored", "--exact", CASE, "--nocapture", "--test-threads=1"])
+        .args(["--ignored", "--exact", case, "--nocapture", "--test-threads=1"])
         .env(CHILD, dir)
         .status()?;
     assert!(status.success(), "fresh GPU process failed: {status}");
@@ -138,5 +196,7 @@ fn r86_replays_across_refreshes_in_a_new_process() -> Result<()> {
         assert_eq!(a, b, "uninterrupted and fresh-process states differ at tick {}", a["tick"]);
     }
     assert_eq!(json!(brains), result["brains"], "exact resident states changed after replay");
+    let digest = blake3::hash(&serde_json::to_vec(&expected)?);
+    eprintln!("Compared {steps} ticks after {cut_tick} on seed {seed}, including timing, biology, familiarity and final brains. Trace {digest}");
     Ok(())
 }
