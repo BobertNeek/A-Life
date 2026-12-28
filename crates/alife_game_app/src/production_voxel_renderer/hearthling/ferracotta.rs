@@ -257,7 +257,9 @@ fn hand_contact(
     terrain: Option<Res<creature_grounding::RenderedTerrainSurface>>,
 ) {
     let Some(mut hand) = hand else { return };
-    let Some(id) = hand.leading.or(hand.held) else { return };
+    // Rub the actual posed crown, including on a baby or a Studio-edited body.
+    // A simple click still uses the fingertip on the cursor's pick ray.
+    let Some(id) = hand.leading.or(hand.held).or_else(|| hand.stroke_target()) else { return };
     let Some((marker, rig, mut body, driver, skin)) = actors.iter_mut().find(|(m, ..)| m.stable_id == id) else {
         return;
     };

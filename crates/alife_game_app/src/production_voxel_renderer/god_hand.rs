@@ -170,6 +170,7 @@ struct FurRub {
     #[cfg(any(feature = "gpu-runtime", test))]
     travel: f32,
     visual_offset: f32,
+    started: bool,
     #[cfg(any(feature = "gpu-runtime", test))]
     last_pet_at: f64,
 }
@@ -185,6 +186,7 @@ impl FurRub {
             direction: 0,
             travel: 0.0,
             visual_offset: 0.0,
+            started: false,
             last_pet_at: now,
         }
     }
@@ -195,6 +197,9 @@ impl FurRub {
         }
         let dx = cursor_x - self.last_x;
         self.visual_offset = ((cursor_x - self.anchor_x) / 140.0).clamp(-0.24, 0.24);
+        // The centre of each return stroke is still part of the rub. Switching
+        // back to free hover there snaps the fingers through the animal's face.
+        self.started |= (cursor_x - self.anchor_x).abs() >= 5.;
         if dx.abs() < 1.5 {
             return false;
         }
@@ -436,8 +441,15 @@ impl HandInteraction {
         self.ground_drag.as_ref().filter(|d| d.active).map(|d| d.point)
     }
 
+    pub(super) fn stroke_target(&self) -> Option<WorldEntityId> {
+        match self.rub {
+            Some(rub) => rub.started.then_some(rub.id),
+            None => self.stroke.map(|(id, _)| id),
+        }
+    }
+
     pub(super) fn is_stroking(&self, id: WorldEntityId) -> bool {
-        self.stroke.is_some_and(|(t, _)| t == id) || self.rub.is_some_and(|r| r.id == id)
+        self.stroke_target() == Some(id)
     }
     #[cfg(feature = "gpu-runtime")]
     pub(super) fn take_purr_cue(&mut self) -> Option<Vec3> {
@@ -1365,7 +1377,7 @@ pub(super) fn input(
                             frame,
                         );
                         if let Some(dock) = dock.as_deref_mut() {
-                            dock.record(care_dock::Action::Pet, outcome);
+                            dock.record_targeted(care_dock::Action::Pet, outcome, Some(rub.target), &frame.current);
                         }
                         if outcome == care_dock::Evidence::Queued {
                             if let Some(p) = runtime.runtime.world().entity(rub.id).map(|o| o.position) {
@@ -1857,11 +1869,7 @@ pub(super) fn animate(
         *wrist = Wrist::default();
     }
     let mut hover = None;
-    let free_hover = visible
-        && !shaping
-        && hand.stroke.is_none()
-        && hand.rub.is_none_or(|r| r.visual_offset.abs() < 0.04)
-        && matches!(state, 0 | 1 | 4);
+    let free_hover = visible && !shaping && hand.stroke_target().is_none() && matches!(state, 0 | 1 | 4);
     if free_hover {
         if let (Projection::Perspective(lens), Some((viewport, cursor)), Some(point)) = (projection, pointer, contact) {
             let size = viewport.size();
@@ -2227,6 +2235,25 @@ mod tests {
             wrist.lift(0., dt);
         }
         assert!(wrist.hover_lift < 0.001);
+    }
+
+    #[test]
+    fn a_click_keeps_the_cursor_but_an_active_rub_stays_on_the_crown_across_the_centre() {
+        let id = WorldEntityId(7);
+        let mut hand = HandInteraction {
+            rub: Some(FurRub::start(target(StableVoxelRefKind::Creature, Some(id)), id, 200., 0.)),
+            ..default()
+        };
+        assert!(!hand.is_stroking(id));
+        assert!(!hand.rub.as_mut().unwrap().advance(202., 0.1));
+        assert_eq!(hand.stroke_target(), None);
+        assert!(!hand.rub.as_mut().unwrap().advance(230., 0.5));
+        assert_eq!(hand.stroke_target(), Some(id));
+        assert!(hand.rub.as_mut().unwrap().advance(200., 1.0));
+        assert!(hand.is_stroking(id));
+        assert!(!hand.is_stroking(WorldEntityId(8)));
+        hand.rub = None;
+        assert_eq!(hand.stroke_target(), None);
     }
 
     #[test]

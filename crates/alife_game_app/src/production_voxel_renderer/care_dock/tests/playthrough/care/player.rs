@@ -265,6 +265,13 @@ impl Walk {
                     );
                     return wait;
                 };
+                // The body can publish a receipt one frame before the dock.
+                // Check the actual player-facing result before starting the next action.
+                let evidence = w.resource::<State>().evidence[action.index()];
+                if evidence != Evidence::Received {
+                    assert!(elapsed < 8., "{step:?} was applied but the dock still shows {evidence:?}");
+                    return wait;
+                }
                 if step == Pet {
                     eprintln!("applied {care:?}");
                     shot(w, "02-stroke");

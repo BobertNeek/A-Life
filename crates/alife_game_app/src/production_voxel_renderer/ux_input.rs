@@ -545,7 +545,9 @@ pub(super) fn handle_fvr05_production_ux_input(
         ux.last_error = None;
         ux.last_action = "Food move cancelled".into();
     }
-    if !dock.tools_suspended && settings_runtime::is_action_just_pressed(settings.as_deref(), keyboard, GameAction::ToggleHelp) {
+    if !dock.tools_suspended
+        && settings_runtime::is_action_just_pressed(settings.as_deref(), keyboard, GameAction::ToggleHelp)
+    {
         ux.show_help = !ux.show_help;
     }
     if frontend.summary.developer_overlay && keyboard.just_pressed(KeyCode::F3) {
@@ -577,7 +579,9 @@ pub(super) fn handle_fvr05_production_ux_input(
             ux.settings.show_overlays = !ux.settings.show_overlays;
             ux.last_action = format!("Overlays visible: {}", ux.settings.show_overlays);
         }
-    } else if !dock.tools_suspended && settings_runtime::is_action_just_pressed(settings.as_deref(), keyboard, GameAction::MoveFood) {
+    } else if !dock.tools_suspended
+        && settings_runtime::is_action_just_pressed(settings.as_deref(), keyboard, GameAction::MoveFood)
+    {
         #[cfg(feature = "gpu-runtime")]
         if let Some(rt) = gpu_runtime.as_mut() {
             choose_or_move_food(&selection, &mut rt.runtime, &mut frame, &mut ux);
@@ -694,6 +698,9 @@ pub(super) fn handle_fvr05_production_ux_input(
                 #[cfg(feature = "gpu-runtime")]
                 &mut frame,
             );
+            #[cfg(feature = "gpu-runtime")]
+            dock.record_targeted(action, evidence, target, &frame.current);
+            #[cfg(not(feature = "gpu-runtime"))]
             dock.record(action, evidence);
             if let Some(cue) = care_audio_cue(action, evidence) {
                 if let Some(ref mut q) = audio {

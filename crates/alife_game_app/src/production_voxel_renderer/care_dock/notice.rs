@@ -14,8 +14,82 @@ enum Intro {
     Done,
 }
 
+// A cursor can target a different resident from the one on the portrait.
+// Remember the animal and the tick of the actual request. A previous receipt
+// on that animal must never count as a new response, especially while paused.
+#[derive(Clone, Copy)]
+pub(super) struct AwaitingCare {
+    id: WorldEntityId,
+    organism: OrganismId,
+    sent_tick: u64,
+}
+
+impl State {
+    #[cfg(any(feature = "gpu-runtime", test))]
+    pub(in super::super) fn record_targeted(
+        &mut self,
+        action: Action,
+        evidence: Evidence,
+        target: Option<StableVoxelObjectRef>,
+        frame: &LiveBrainPresentationFrame,
+    ) {
+        self.record(action, evidence);
+        if evidence != Evidence::Queued {
+            return;
+        }
+        let Some(id) = target.and_then(|t| t.stable_id) else { return };
+        let Some(organism) = frame.object(id).and_then(|o| o.organism_id) else { return };
+        self.awaiting_care[action.index()] =
+            Some(AwaitingCare { id, organism, sent_tick: frame.authoritative_world_tick.raw() });
+    }
+
+    fn confirm_care(&mut self, frame: &LiveBrainPresentationFrame) {
+        use alife_world::{PlayerCareKind, PresentationEvidence};
+        let tick = frame.authoritative_world_tick.raw();
+        for action in ACTIONS {
+            let index = action.index();
+            let Some(request) = self.awaiting_care[index] else { continue };
+            if tick == request.sent_tick {
+                continue;
+            }
+            self.awaiting_care[index] = None;
+            self.evidence[index] = Evidence::None;
+            let Some(row) = frame.organism(request.id) else { continue };
+            if !status_hud::valid_row(request.id, request.organism, row) {
+                continue;
+            }
+            let PresentationEvidence::Observed { value: receipt, .. } = &row.last_player_care else { continue };
+            let (kind, response) = match action {
+                Action::Pet => (PlayerCareKind::Pet, "felt your touch"),
+                Action::Praise => (PlayerCareKind::Praise, "heard your praise"),
+                Action::Scold => (PlayerCareKind::Scold, "heard you scold"),
+                Action::Slap => (PlayerCareKind::Slap, "felt the tap"),
+                _ => continue,
+            };
+            if receipt.applied_tick.raw() <= request.sent_tick
+                || receipt.applied_tick.raw() > tick
+                || !receipt.kinds.contains(kind)
+            {
+                continue;
+            }
+            self.evidence[index] = Evidence::Received;
+            if self.notice.confirming == Some(action) {
+                let next = if action == Action::Pet && !self.notice.suggested_food {
+                    self.notice.suggested_food = true;
+                    " Use the apple to offer food."
+                } else {
+                    ""
+                };
+                self.notice.show(format!("{} {response}.{next}", row.object.label));
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Feedback {
+    confirming: Option<Action>,
+    suggested_food: bool,
     text: std::sync::Arc<str>,
     when_paused: Option<&'static str>,
     checked_tick: Option<u64>,
@@ -27,6 +101,7 @@ pub(super) struct Feedback {
 
 impl Feedback {
     pub(super) fn show(&mut self, text: impl Into<std::sync::Arc<str>>) {
+        self.confirming = None;
         self.text = text.into();
         self.when_paused = None;
         self.seconds = 4.5;
@@ -43,6 +118,7 @@ impl Feedback {
     pub(super) fn care(&mut self, action: Action, result: Evidence) {
         let msg = match (action, result) {
             (Action::Speech, Evidence::None) => return, // Opening the composer isn't speaking.
+            (_, Evidence::Received) => return,          // Confirmed only by the matching body receipt.
             (_, Evidence::Unavailable) => "This action is unavailable right now.",
             (_, Evidence::Asleep) => "The creature was asleep. Try again when it wakes.",
             (Action::Praise | Action::Scold, Evidence::Unnoticed) => "The creature didn’t hear you.",
@@ -59,6 +135,7 @@ impl Feedback {
             (_, Evidence::Queued) => "Touch offered.",
         };
         self.show(msg);
+        self.confirming = (result == Evidence::Queued).then_some(action);
         self.when_paused = match (action, result) {
             (Action::Food, Evidence::Placed(_)) => Some("Food placed. Resume time to watch the creatures."),
             (_, Evidence::Queued) => Some("Care queued. Resume time to let the creature respond."),
@@ -128,6 +205,13 @@ pub(super) fn spawn(world: &mut World) {
 }
 
 pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
+    if world.resource::<State>().awaiting_care.iter().any(Option::is_some) {
+        world.resource_scope(|world, mut dock: Mut<State>| {
+            if let Some(frame) = world.get_resource::<LiveBrainPresentationFrameResource>() {
+                dock.confirm_care(&frame.current);
+            }
+        });
+    }
     let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
     let live = settings.map(|s| s.live_preview());
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
@@ -201,6 +285,7 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
         }
         if let Some(tip) = active.or(food_move.as_deref()) {
             feedback.intro = Intro::Done;
+            feedback.confirming = None;
             feedback.seconds = 0.;
             message = tip;
         } else {
@@ -271,6 +356,50 @@ mod tests {
         feedback.seconds = 0.;
         feedback.found();
         assert_eq!(feedback.seconds, 0.);
+    }
+
+    #[test]
+    fn pending_gestures_wait_for_the_right_body_and_new_tick_without_overwriting_newer_feedback() {
+        let mut scene = super::super::tests::authoritative_world();
+        let id = scene.entity_id("agent").unwrap();
+        let target = StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(id),
+            chunk: VoxelChunkCoord { x: 0, z: 0 },
+            tile: Some(VoxelTileCoord::new(4, 7)),
+        };
+        let begin = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
+        let mut dock = State::default();
+        dock.observe_selection(Some(target));
+        dock.record_targeted(Action::Pet, Evidence::Queued, Some(target), &begin);
+        dock.observe_selection(Some(StableVoxelObjectRef { tile: Some(VoxelTileCoord::new(5, 7)), ..target }));
+        dock.confirm_care(&begin);
+        assert_eq!(dock.evidence[Action::Pet.index()], Evidence::Queued);
+        scene.queue_player_care(OrganismId(1), Vec3f::ZERO, false).unwrap();
+        scene.try_advance_tick().unwrap();
+        let felt = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
+        dock.confirm_care(&felt);
+        assert_eq!(dock.evidence[Action::Pet.index()], Evidence::Received);
+        assert_eq!(&*dock.notice.text, "agent felt your touch. Use the apple to offer food.");
+        dock.record_targeted(Action::Pet, Evidence::Queued, Some(target), &felt);
+        dock.confirm_care(&felt);
+        assert_eq!(dock.evidence[Action::Pet.index()], Evidence::Queued);
+        scene.try_advance_tick().unwrap();
+        let later = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
+        dock.confirm_care(&later);
+        assert_eq!(dock.evidence[Action::Pet.index()], Evidence::None, "replayed an old receipt");
+        dock.record_targeted(Action::Praise, Evidence::Queued, Some(target), &begin);
+        dock.confirm_care(&felt);
+        assert_eq!(dock.evidence[Action::Praise.index()], Evidence::None, "a pet is not praise");
+        dock.record_targeted(Action::Pet, Evidence::Queued, Some(target), &begin);
+        dock.awaiting_care[Action::Pet.index()].as_mut().unwrap().organism = OrganismId(2);
+        dock.confirm_care(&felt);
+        assert_eq!(dock.evidence[Action::Pet.index()], Evidence::None, "wrong organism");
+        dock.record_targeted(Action::Pet, Evidence::Queued, Some(target), &begin);
+        dock.record(Action::Food, Evidence::Rejected);
+        dock.confirm_care(&felt);
+        assert!(dock.notice.text.contains("clear patch"));
+        assert_eq!(dock.evidence[Action::Pet.index()], Evidence::Received);
     }
 
     #[test]

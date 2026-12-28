@@ -93,6 +93,7 @@ pub(super) enum Evidence {
     #[default]
     None,
     Queued,
+    Received,
     Placed(WorldEntityId),
     Rolled(WorldEntityId),
     Asleep,
@@ -104,6 +105,7 @@ impl Evidence {
     fn label(self) -> Option<&'static str> {
         match self {
             Self::Queued => Some("Queued"),
+            Self::Received => Some("Received"),
             Self::Placed(_) => Some("Placed"),
             Self::Rolled(_) => Some("Rolled"),
             Self::Asleep => Some("Asleep"),
@@ -175,6 +177,7 @@ pub(crate) struct State {
     accessible_reader: MessageCursor<ActionRequest>,
     selected: Option<StableVoxelObjectRef>,
     evidence: [Evidence; 7],
+    awaiting_care: [Option<notice::AwaitingCare>; 7],
 }
 
 impl State {
@@ -226,16 +229,24 @@ impl State {
         Some((self.feed_choice.take()?, self.feed_aim.take()))
     }
     pub(super) fn observe_selection(&mut self, selected: Option<StableVoxelObjectRef>) {
-        if self.selected != selected {
+        let same_body = self.selected.zip(selected).is_some_and(|(old, new)| {
+            old.kind == StableVoxelRefKind::Creature
+                && old.kind == new.kind
+                && old.stable_id.is_some()
+                && old.stable_id == new.stable_id
+        });
+        if self.selected != selected && !same_body {
             self.evidence = [Evidence::None; 7];
-            self.selected = selected;
+            self.awaiting_care = [None; 7];
         }
+        self.selected = selected;
     }
     pub(super) fn record(&mut self, action: Action, evidence: Evidence) {
         if let Evidence::Placed(id) | Evidence::Rolled(id) = evidence {
             self.last_gift = Some(id);
         }
         self.evidence[action.index()] = evidence;
+        self.awaiting_care[action.index()] = None;
         self.notice.care(action, evidence);
     }
     #[cfg(feature = "gpu-runtime")]
@@ -1332,7 +1343,7 @@ fn apply_feedback(world: &mut World, availability: [bool; 7], evidence: [Evidenc
                 Evidence::Rejected => Some(("failed", skin::CORAL)),
                 Evidence::Unavailable | Evidence::Asleep | Evidence::Unnoticed => Some(("unavailable", skin::IVORY)),
                 Evidence::Queued => Some(("pending", skin::AMBER)),
-                Evidence::Placed(_) | Evidence::Rolled(_) => Some(("placement", skin::SAGE)),
+                Evidence::Received | Evidence::Placed(_) | Evidence::Rolled(_) => Some(("placement", skin::SAGE)),
                 Evidence::None => None,
             };
             if let Some((k, color)) = cue {
