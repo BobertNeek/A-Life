@@ -6,6 +6,8 @@
 *.alife-foundation binary
 *.toml text eol=lf
 *.sh text eol=lf
+# The environmental study binds both Windows and Linux readers by file digest.
+scripts/*_environment_*.py text eol=lf
 Makefile text eol=lf
 crates/alife_world/tests/fixtures/p34/**/*.json text eol=lf
 crates/alife_game_app/app_bundle_manifest.json text eol=lf
