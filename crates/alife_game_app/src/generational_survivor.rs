@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::{GpuLiveBrainRuntime, GpuLiveNoProgressReason, GpuLiveTickOutcome, LiveBrainTickSummary};
 
 mod learning;
+mod publication;
 pub use learning::{GpuLearningEvidence, IndividualLearning};
 
 pub const GENERATIONAL_SURVIVOR_SCHEMA: &str = "alife.generational_survivor_graduation.v1";
@@ -1410,56 +1411,22 @@ fn run_gpu_cohort(
     let mut tracker = CohortTracker::new(runtime.live_world());
     let mut learning = config.observe_learning.then(GpuLearningEvidence::default);
     let mut ticks_executed = 0u64;
-    let mut requests = 0;
-    let mut stop_requested = false;
+    let mut publication = publication::Wait::new(config.stall_control.as_deref());
     if let Some(directory) = &config.stall_control {
         fs::create_dir(directory)?;
     }
 
     for _ in 0..config.ticks {
         tracker.provision_island(runtime.world_mut(), config.natural_supplies)?;
-        // Publishing a checkpoint can pause a tick. Count supplies and hunger only once.
-        let timeout = Duration::from_secs(60);
-        let mut deadline = Instant::now() + timeout;
-        let outcome = loop {
-            match runtime.survivor_tick_outcome() {
-                pending @ Ok(GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointPublicationPending)) => {
-                    if Instant::now() >= deadline {
-                        let Some(directory) = &config.stall_control else {
-                            break pending;
-                        };
-                        requests += 1;
-                        if !ask_before_exit(
-                            directory,
-                            requests,
-                            &format!(
-                                "Checkpoint still pending at tick {ticks_executed}. {}",
-                                runtime.persistence_shutdown_diagnostics()
-                            ),
-                            true,
-                        )? {
-                            stop_requested = true;
-                            break pending;
-                        }
-                        deadline = Instant::now() + timeout;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                result => break result,
-            }
-        };
-        match outcome {
-            Ok(GpuLiveTickOutcome::Progressed(summaries)) => {
+        // Provision once. A pending write holds this tick, including its hunger accounting.
+        match publication.step(&mut runtime) {
+            Ok(summaries) => {
                 ticks_executed += 1;
                 if let Some(evidence) = &mut learning {
                     evidence.observe(&runtime);
                 }
                 tracker.observe_tick(runtime.live_world(), &summaries);
                 tracker.observe_retirements(|id| runtime.foundation_terminal_biology(id));
-            }
-            Ok(GpuLiveTickOutcome::NoProgress(reason)) => {
-                tracker.runtime_errors.push(format!("GPU tick made no progress: {reason:?}"));
-                break;
             }
             Err(error) => {
                 tracker.runtime_errors.push(format!("GPU tick error at tick {ticks_executed}: {error}"));
@@ -1474,6 +1441,13 @@ fn run_gpu_cohort(
         }
     }
 
+    // The final decision can itself queue a checkpoint or a sleep journal.
+    // Do not count the run as complete until the writer has acknowledged it.
+    if tracker.runtime_errors.is_empty() {
+        if let Err(error) = publication.finish(&mut runtime) {
+            tracker.runtime_errors.push(format!("GPU publication error after {ticks_executed} ticks: {error}"));
+        }
+    }
     if let Err(error) = runtime.live_world().validate_organism_bindings() {
         tracker.runtime_errors.push(format!("final organism binding validation failed: {error}"));
     }
@@ -1481,10 +1455,10 @@ fn run_gpu_cohort(
     // An errored GPU tick may already have committed part of its work. Keep
     // the transient archive available for inspection, but never replay the tick.
     if let (Some(directory), Some(error)) = (&config.stall_control, tracker.runtime_errors.first()) {
-        if !stop_requested {
+        if !publication.stopped {
             ask_before_exit(
                 directory,
-                requests + 1,
+                publication.requests + 1,
                 &format!(
                     "Trial failed after {ticks_executed} ticks. {error}\nTemporary archive {}\n{}",
                     archive_dir.path().display(),

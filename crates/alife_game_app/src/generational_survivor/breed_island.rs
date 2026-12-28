@@ -41,23 +41,11 @@ pub fn measure(
         *generation = 1;
     }
 
+    let mut publication = publication::Wait::default();
     let mut executed = 0u64;
     while executed < ticks {
         tracker.provision_island(runtime.world_mut(), cfg.natural_supplies)?;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let summaries = loop {
-            match runtime.survivor_tick_outcome()? {
-                GpuLiveTickOutcome::Progressed(rows) => break rows,
-                GpuLiveTickOutcome::NoProgress(GpuLiveNoProgressReason::CheckpointPublicationPending)
-                    if Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(1))
-                }
-                GpuLiveTickOutcome::NoProgress(reason) => {
-                    return Err(format!("No progress at tick {executed}: {reason:?}").into())
-                }
-            }
-        };
+        let summaries = publication.step(&mut runtime)?;
         executed += 1;
         tracker.observe_tick(runtime.world(), &summaries);
         tracker.observe_retirements(|id| runtime.foundation_terminal_biology(id));
@@ -65,6 +53,7 @@ pub fn measure(
             break;
         }
     }
+    publication.finish(&mut runtime)?;
     runtime.world().validate_organism_bindings()?;
     let report =
         tracker.finalize(&cfg, &subject.loaded, runtime.world(), hardware, executed, started.elapsed().as_secs_f64());
