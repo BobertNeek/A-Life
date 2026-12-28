@@ -181,31 +181,50 @@ fn r86_peer_replies_stay_unique_through_pause_worker_batches_and_restart() {
 
 #[test]
 fn r86_rolling_rattle_strikes_the_original_table_once() {
-    let mut world = stage().world;
-    let founder = world.organism_registry().iter().next().unwrap().organism_id();
-    let ball = world.offer_player_play(founder).unwrap();
-    let table = world.entity_id("player-activity-toy").unwrap();
-    let at = point(world.entity(table).unwrap().position);
-    assert!(world.island_care(table).is_none());
-    let aim_offset = toy_play::default_aim(&world, world.entity(ball).unwrap());
-    let (mut app, mut tape) = fixture();
-    aim(&mut app, at);
-    let mut sounds = CommittedSounds::seeded(&world);
-    world.roll_player_toy(ball, aim_offset.to_array()).unwrap();
-    for _ in 0..48 {
-        world.advance_tick();
-        let frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], &world).unwrap();
-        sounds.observe(&world, Some(&frame));
-        present(&mut app, &mut tape, &mut sounds, 50);
+    let game = stage();
+    // Registry iteration has no stable order. From the fourth launch position,
+    // the third founder stands between the rattle and the table.
+    for (index, founder) in game.receipt.founders.iter().enumerate() {
+        let mut world = game.world.clone();
+        let ball = world.offer_player_play(founder.organism_id).unwrap();
+        let table = world.entity_id("player-activity-toy").unwrap();
+        let at = point(world.entity(table).unwrap().position);
+        assert!(world.island_care(table).is_none());
+        let start = point(world.entity(ball).unwrap().position);
+        let aim_offset = toy_play::default_aim(&world, world.entity(ball).unwrap());
+        let (mut app, mut tape) = fixture();
+        aim(&mut app, at);
+        let mut sounds = CommittedSounds::seeded(&world);
+        world.roll_player_toy(ball, aim_offset.to_array()).unwrap();
+        for _ in 0..48 {
+            world.advance_tick();
+            let frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], &world).unwrap();
+            sounds.observe(&world, Some(&frame));
+            present(&mut app, &mut tape, &mut sounds, 50);
+        }
+        let notes: Vec<_> = tape.starts.iter().filter(|s| s.sound == Some(Sound::Chime)).collect();
+        let rattle = world.entity(ball).unwrap();
+        let end = point(rattle.position);
+        assert_ne!(start, end);
+        if index == 3 {
+            let blocker = world.entity(game.receipt.founders[2].world_entity_id).unwrap();
+            let separation = end.distance(point(blocker.position)) - rattle.radius - blocker.radius;
+            assert!(separation.abs() < 0.0001);
+            assert!(end.distance(at) > rattle.radius + world.entity(table).unwrap().radius);
+            assert!(world.last_chime_strike().is_none());
+            assert!(notes.is_empty());
+            continue;
+        }
+        let (tick, struck) = world.last_chime_strike().expect("physical collision");
+        assert_eq!(struck, table);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].position, Some(at));
+        assert_eq!(notes[0].frame, (tick.raw() as usize - 1) * recorder::RATE / 20);
+        assert!(notes[0].spatial);
+        if index == 0 {
+            tape.finish("r86-rattle");
+        }
     }
-    let (tick, struck) = world.last_chime_strike().expect("physical collision");
-    assert_eq!(struck, table);
-    let notes: Vec<_> = tape.starts.iter().filter(|s| s.sound == Some(Sound::Chime)).collect();
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].position, Some(at));
-    assert_eq!(notes[0].frame, (tick.raw() as usize - 1) * recorder::RATE / 20);
-    assert!(notes[0].spatial);
-    tape.finish("r86-rattle");
 }
 
 #[test]
