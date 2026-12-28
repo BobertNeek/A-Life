@@ -450,6 +450,80 @@ mod tests {
     }
 
     #[test]
+    fn hand_prevented_turns_stay_blocked_without_charging_absent_effort() {
+        for held in [false, true] {
+            for primitive in [HeadlessActionIds::TURN_LEFT, HeadlessActionIds::TURN_RIGHT] {
+                let (mut world, owner, id) = registered_world(4110);
+                let start = world.entity(id).unwrap().position;
+                if held {
+                    world.begin_player_hold(id).unwrap();
+                } else {
+                    assert!(world.lead_by_hand(id, start));
+                }
+                let yaw = world.entity(id).unwrap().body_yaw;
+                let turn = ActionCommand::structured(
+                    owner,
+                    primitive,
+                    ActionKind::Look,
+                    ActionTarget::new(None, None),
+                    Intensity::new(1.0).unwrap(),
+                    DurationTicks::new(1),
+                    Confidence::new(0.9).unwrap(),
+                    0,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let prevented = world.apply_command(&turn).unwrap();
+                assert!(!prevented.execution.succeeded);
+                assert_eq!(prevented.execution.physical.contact, PhysicalContactKind::Blocked);
+                assert_eq!(prevented.execution.physical.energy_cost.raw(), 0.0);
+                assert_eq!(prevented.observation.energy_delta.raw(), 0.0);
+                assert_eq!(prevented.observation.homeostatic_delta.drives.brain_atp, 0.0);
+                assert_eq!(prevented.observation.frustration_delta.raw(), 1.0);
+                assert!(prevented.observation.contradiction_observed);
+                assert_eq!(prevented.body_event.energy, 0.0);
+
+                let orientation = ChannelCommand::new(
+                    MotorChannel::Orientation,
+                    primitive,
+                    None,
+                    Vec3f::ZERO,
+                    Intensity::new(1.0).unwrap(),
+                    DurationTicks::new(1),
+                    0.0,
+                    Confidence::new(0.9).unwrap(),
+                    0,
+                )
+                .unwrap();
+                let bundle = MotorCommandBundle::new(
+                    owner,
+                    ExperienceSequenceId::new(1).unwrap(),
+                    world.tick(),
+                    vec![orientation],
+                )
+                .unwrap();
+                let receipt = world.apply_registered_motor_bundle(&bundle, id).unwrap();
+                assert!(!receipt.succeeded);
+                assert_eq!(receipt.channel_receipts[0].physical.contact, PhysicalContactKind::Blocked);
+                assert_eq!(receipt.body_event.energy, 0.0);
+                assert_eq!(world.entity(id).unwrap().body_yaw, yaw);
+                if held {
+                    world.release_player_hold().unwrap();
+                } else {
+                    world.stop_leading();
+                }
+                let resumed = world.apply_command(&turn).unwrap();
+                assert!(resumed.execution.succeeded);
+                assert!(resumed.execution.physical.energy_cost.raw() > 0.0);
+                assert!(resumed.body_event.energy < 0.0);
+                assert_ne!(world.entity(id).unwrap().body_yaw, yaw);
+            }
+        }
+    }
+
+    #[test]
     fn releasing_leading_resumes_neural_control_and_mutual_exclusivity_and_save_clears_lead() {
         let mut world = HeadlessScenarioBuilder::new(4106).agent("walker", OrganismId(1), Vec3f::ZERO).build().unwrap();
         let id = world.entity_id("walker").unwrap();
