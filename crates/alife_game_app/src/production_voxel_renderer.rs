@@ -2245,6 +2245,15 @@ fn spawn_production_scene_from_save_inner(
             .chain()
             .in_set(ProductionVoxelPresentationSet::RootReaders),
     );
+    #[cfg(feature = "production-voxel-frontend")]
+    app.configure_sets(
+        bevy::prelude::PostUpdate,
+        bevy_ferracotta::FerracottaPresentation.before(sync_fvr04_camera_follow),
+    );
+    app.add_systems(
+        bevy::prelude::PostUpdate,
+        status_hud::frame_portrait.after(sync_fvr04_camera_follow).before(bevy::transform::TransformSystems::Propagate),
+    );
     app.add_systems(
         bevy::prelude::PostUpdate,
         status_hud::isolate_portrait.after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
@@ -5108,7 +5117,14 @@ fn portrait_zoom(fov: f32) -> f32 {
     ((0.94 - fov) / (0.94 - 0.55)).clamp(0.0, 1.0)
 }
 
-fn field_portrait(field: Transform, body: Vec3, yaw: f32, size: f32, amount: f32) -> Transform {
+fn field_portrait(
+    field: Transform,
+    body: Vec3,
+    yaw: f32,
+    framing: impl Into<portrait::Framing>,
+    amount: f32,
+) -> Transform {
+    let portrait::Framing { size, reach } = framing.into();
     if amount <= 0.0 {
         return field;
     }
@@ -5118,7 +5134,7 @@ fn field_portrait(field: Transform, body: Vec3, yaw: f32, size: f32, amount: f32
     let (radius, heading) = (start.x.hypot(start.z), start.z.atan2(start.x));
     let delta = yaw - heading;
     let (sin, cos) = (heading + delta.sin().atan2(delta.cos()) * t * t).sin_cos();
-    let reach = radius * (3.18 * size / radius).powf(t);
+    let reach = radius * (reach / radius).powf(t);
     let slope = (start.y / radius) * (1.0 - t) + 0.11 * t;
     let focus = body + Vec3::Y * (0.70 * (1.0 - t) + 0.73 * size * t);
     Transform::from_translation(focus + Vec3::new(cos, slope, sin) * reach).looking_at(focus, Vec3::Y)
@@ -5131,13 +5147,14 @@ fn portrait_heading(
     field: Transform,
     body: Vec3,
     yaw: f32,
-    size: f32,
+    framing: portrait::Framing,
     mut blocked: impl FnMut(Vec3, Vec3) -> bool,
 ) -> f32 {
+    let size = framing.size;
     let face = body + Vec3::Y * (0.87 * size);
     for offset in [0.43, -0.43, 0.0, 0.86, -0.86, 1.32, -1.32] {
         let angle = yaw + offset;
-        let lens = field_portrait(field, body, angle, size, 1.0);
+        let lens = field_portrait(field, body, angle, framing, 1.0);
         let eye = lens.translation - lens.forward() * 0.18;
         if [0.0, -0.28, 0.28].into_iter().all(|side| !blocked(face + lens.right() * (side * size), eye)) {
             return angle;
@@ -5181,6 +5198,7 @@ fn sync_fvr04_camera_follow(
         (&mut Transform, &Fvr03ProductionVoxelCamera, Option<&Projection>),
         Without<ProductionCreatureAssemblyRoot>,
     >,
+    #[cfg(feature = "production-voxel-frontend")] rigs: status_hud::PortraitRigs,
     mut portrait: Local<Option<portrait::Portrait>>,
     mut glide: Local<Option<(WorldEntityId, Transform, f32)>>,
 ) {
@@ -5189,17 +5207,19 @@ fn sync_fvr04_camera_follow(
         *glide = None;
         return;
     };
-    let Some((body, size)) = entity_map
-        .bevy_entity(id)
-        .and_then(|e| roots.get(e).ok())
-        .filter(|(r, _, _)| r.stable_id == id)
-        .map(|(_, tf, v)| (tf.translation, v.map_or(1.0, hearthling::HearthlingVisual::portrait_scale)))
-    else {
+    let Some((body, framing)) = entity_map.bevy_entity(id).and_then(|entity| {
+        let (root, tf, visual) = roots.get(entity).ok()?;
+        let framing = portrait::Framing::from(visual.map_or(1.0, hearthling::HearthlingVisual::portrait_scale));
+        #[cfg(feature = "production-voxel-frontend")]
+        let framing = rigs.follow(entity, *tf, framing);
+        (root.stable_id == id).then_some((tf.translation, framing))
+    }) else {
         *portrait = None;
         *glide = None;
         return;
     };
 
+    let size = framing.size;
     let allow_portrait = settings.as_deref().is_none_or(|s| {
         s.live_preview().gameplay.smooth_portrait_camera && !s.live_preview().accessibility.reduced_motion
     });
@@ -5234,7 +5254,7 @@ fn sync_fvr04_camera_follow(
                             .with_visibility(RayCastVisibility::Visible)
                             .with_filter(&filter)
                             .always_early_exit();
-                        portrait_heading(field, body, o.body_yaw, size, |origin, end| {
+                        portrait_heading(field, body, o.body_yaw, framing, |origin, end| {
                             let d = end - origin;
                             Dir3::new(d).ok().is_some_and(|dir| {
                                 rays.cast_ray(Ray3d::new(origin, dir), &cfg)
@@ -5258,7 +5278,7 @@ fn sync_fvr04_camera_follow(
                 if (*shown - amount).abs() < 0.001 {
                     *shown = amount;
                 }
-                next = field_portrait(field, body, *yaw, size, *shown);
+                next = field_portrait(field, body, *yaw, framing, *shown);
                 if *shown > 0.5 {
                     let nearby = boulders.iter().filter_map(|(pose, mesh)| {
                         let range = 5.0 * size + 2.5 * pose.affine().matrix3.x_axis.length();
@@ -5911,12 +5931,12 @@ mod tests {
         let field = island::field_view(body);
         let yaw = std::f32::consts::FRAC_PI_2;
         let post = body + Vec3::new(-0.8, 0.9, 2.1);
-        let angle = portrait_heading(field, body, yaw, 1.0, |s, e| {
+        let angle = portrait_heading(field, body, yaw, 1.0.into(), |s, e| {
             let t = (post.z - s.z) / (e.z - s.z);
             (0.0..=1.0).contains(&t) && (s.lerp(e, t).x - post.x).abs() < 0.25
         });
         assert!(field_portrait(field, body, angle, 1.0, 1.0).translation.x > body.x);
-        assert_eq!(portrait_heading(field, body, yaw, 1.0, |_, _| false), yaw + 0.43);
+        assert_eq!(portrait_heading(field, body, yaw, 1.0.into(), |_, _| false), yaw + 0.43);
 
         assert_eq!(portrait_zoom(island::FIELD_FOV), 0.0);
         assert!((portrait_zoom(0.55) - 1.0).abs() < 1e-5);

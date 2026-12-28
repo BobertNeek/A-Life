@@ -21,6 +21,8 @@ mod locator;
 #[cfg(feature = "production-voxel-frontend")]
 mod portrait;
 #[cfg(feature = "production-voxel-frontend")]
+pub(super) use portrait::PortraitRigs;
+#[cfg(feature = "production-voxel-frontend")]
 mod workshop;
 #[cfg(feature = "production-voxel-frontend")]
 pub(super) use workshop::show_studio_ball;
@@ -1481,26 +1483,33 @@ fn sync_portrait(world: &mut World, selected: Option<WorldEntityId>) {
         let root = world.get::<ProductionCreatureAssemblyRoot>(entity)?;
         (root.stable_id == id).then_some(entity)
     });
-    let framing = subject.and_then(|entity| {
-        let tf = world.get::<Transform>(entity)?;
-        #[cfg(feature = "production-voxel-frontend")]
-        if let Some(shot) = portrait::ferracotta(world, entity, *tf) {
-            return Some(shot);
-        }
-        let scale = world
-            .get::<super::hearthling::HearthlingVisual>(entity)
-            .map_or(1.0, super::hearthling::HearthlingVisual::portrait_scale);
-        let center = tf.translation + Vec3::Y * (0.92 * scale);
-        let shot = Transform::from_translation(center + tf.rotation * (Vec3::new(0.24, 0.08, 1.15) * scale))
-            .looking_at(center, Vec3::Y);
-        Some((shot, 0.08, 2.6))
-    });
-    for (mut portrait, mut cam, mut pose, mut projection) in
-        world.query::<(&mut PortraitCamera, &mut Camera, &mut Transform, &mut Projection)>().iter_mut(world)
-    {
+    for mut portrait in world.query::<&mut PortraitCamera>().iter_mut(world) {
         if portrait.0 != subject {
             portrait.0 = subject;
         }
+    }
+}
+
+// The HUD selects the subject in Update. Read the completed pose alongside
+// follow in PostUpdate, before Bevy propagates the cameras for this frame.
+pub(super) fn frame_portrait(
+    roots: Query<(&Transform, Option<&super::hearthling::HearthlingVisual>), Without<PortraitCamera>>,
+    #[cfg(feature = "production-voxel-frontend")] rigs: PortraitRigs,
+    mut cameras: Query<(&PortraitCamera, &mut Camera, &mut Transform, &mut Projection)>,
+) {
+    for (portrait, mut cam, mut pose, mut projection) in &mut cameras {
+        let framing = portrait.0.and_then(|entity| {
+            let (tf, visual) = roots.get(entity).ok()?;
+            #[cfg(feature = "production-voxel-frontend")]
+            if let Some(shot) = rigs.ferracotta(entity, *tf) {
+                return Some(shot);
+            }
+            let scale = visual.map_or(1.0, super::hearthling::HearthlingVisual::portrait_scale);
+            let center = tf.translation + Vec3::Y * (0.92 * scale);
+            let shot = Transform::from_translation(center + tf.rotation * (Vec3::new(0.24, 0.08, 1.15) * scale))
+                .looking_at(center, Vec3::Y);
+            Some((shot, 0.08, 2.6))
+        });
         if cam.is_active != framing.is_some() {
             cam.is_active = framing.is_some();
         }

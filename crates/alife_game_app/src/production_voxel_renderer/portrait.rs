@@ -5,6 +5,18 @@ use super::*;
 #[derive(Component)]
 pub(super) struct Boulder;
 
+#[derive(Clone, Copy)]
+pub(super) struct Framing {
+    pub size: f32,
+    pub reach: f32,
+}
+
+impl From<f32> for Framing {
+    fn from(size: f32) -> Self {
+        Self { size, reach: 3.18 * size }
+    }
+}
+
 pub(super) struct Portrait {
     pub id: WorldEntityId,
     pub heading: f32,

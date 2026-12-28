@@ -1,17 +1,84 @@
 //! Keep the actual face of the selected form in the small status portrait.
 
 use super::PORTRAIT_FOV;
-use bevy::prelude::*;
+use crate::production_voxel_renderer::{portrait::Framing, Fvr03ProductionVoxelCamera};
+use bevy::{mesh::skinning::SkinnedMesh, prelude::*};
 use bevy_ferracotta::{
     ferracotta_core::{AttachmentAnchor, BodyCore, CreatureBlueprint, PartRole, SolvedCreaturePose},
     CreatureBlueprintComponent, CreatureVisualRig,
 };
 
-pub(super) fn ferracotta(world: &World, entity: Entity, host: Transform) -> Option<(Transform, f32, f32)> {
-    let skin = world.get::<CreatureBlueprintComponent>(entity)?;
-    let rig = world.get::<CreatureVisualRig>(entity)?;
-    let model = host.mul_transform(*world.get::<Transform>(rig.root)?);
-    frame_face(&skin.blueprint, rig.last_pose.as_ref()?, model)
+#[derive(bevy::ecs::system::SystemParam)]
+pub(in crate::production_voxel_renderer) struct PortraitRigs<'w, 's> {
+    actors: Query<'w, 's, (&'static CreatureBlueprintComponent, &'static CreatureVisualRig)>,
+    skins: Query<'w, 's, &'static SkinnedMesh>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    parts: Query<'w, 's, &'static Transform, (Without<Fvr03ProductionVoxelCamera>, Without<super::PortraitCamera>)>,
+}
+
+struct Head {
+    center: Vec3,
+    front: Vec3,
+    radius: f32,
+}
+
+impl PortraitRigs<'_, '_> {
+    // Binding a whole Studio form welds its attachments into the body. The
+    // captured eye pivots still share a parent on the fitted spine. Its skin
+    // matrix maps absolute bind positions, not offsets from the joint.
+    fn bound_head(&self, entity: Entity, host: Transform) -> Option<Head> {
+        let (skin, visual) = self.actors.get(entity).ok()?;
+        let form = &skin.blueprint;
+        let rig = form.design.rig.as_ref()?;
+        let source = form.design.source.as_ref()?;
+        let BodyCore::SdfSpine { nodes, .. } = &form.core else { return None };
+        let eye = rig.bones.iter().find(|b| b.name.starts_with("eye-"))?;
+        let parent = usize::from(eye.parent?);
+        let pivot = source.fitted_position(rig.bones.get(parent)?.position, nodes);
+        let distance = |n: &bevy_ferracotta::ferracotta_core::SpineNode| {
+            Vec3::from(n.position).distance_squared(Vec3::from(pivot))
+        };
+        let head = nodes.iter().min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+        let joints = &self.skins.get(visual.body_entity).ok()?.joints;
+        // During the first breath the visual root has a temporary pivot.
+        let mut model = GlobalTransform::from(host);
+        let parent_entity = self.parents.get(visual.root).ok()?.parent();
+        if parent_entity != entity {
+            model = model.mul_transform(*self.parts.get(parent_entity).ok()?);
+        }
+        let model = model
+            .mul_transform(*self.parts.get(visual.root).ok()?)
+            .mul_transform(*self.parts.get(visual.body_entity).ok()?)
+            .mul_transform(*self.parts.get(*joints.get(parent)?).ok()?);
+        let center = model.transform_point(Vec3::from(head.position));
+        let axes = model.affine().matrix3;
+        let scale = Vec3::new(axes.x_axis.length(), axes.y_axis.length(), axes.z_axis.length());
+        let radius = (scale * Vec3::from(head.stretch)).max_element() * head.radius;
+        let front = model.affine().transform_vector3(Vec3::new(-0.18, 0.065, -1.0)).try_normalize()?;
+        (center.is_finite() && radius.is_finite() && radius > 0.).then_some(Head { center, radius, front })
+    }
+
+    pub(in crate::production_voxel_renderer) fn follow(
+        &self,
+        entity: Entity,
+        host: Transform,
+        stage: Framing,
+    ) -> Framing {
+        let Some(head) = self.bound_head(entity, host) else { return stage };
+        // Centre between the feet and crown. At the 0.55 rad close lens leave
+        // room for the projecting ears, foreground toes and the care dock.
+        let size = (head.center.y - host.translation.y + head.radius) / (2. * 0.73);
+        Framing { size: stage.size.max(size), reach: stage.reach.max(3.85 * size) }
+    }
+
+    pub(super) fn ferracotta(&self, entity: Entity, host: Transform) -> Option<(Transform, f32, f32)> {
+        if let Some(head) = self.bound_head(entity, host) {
+            return Some(shot(head, 1.26));
+        }
+        let (skin, rig) = self.actors.get(entity).ok()?;
+        let model = host.mul_transform(*self.parts.get(rig.root).ok()?);
+        frame_face(&skin.blueprint, rig.last_pose.as_ref()?, model)
+    }
 }
 
 fn frame_face(form: &CreatureBlueprint, pose: &SolvedCreaturePose, model: Transform) -> Option<(Transform, f32, f32)> {
@@ -40,10 +107,14 @@ fn frame_face(form: &CreatureBlueprint, pose: &SolvedCreaturePose, model: Transf
     }
     // Ferracotta looks down local -Z. Leave room for ears and the jaw, and
     // exclude scenery between the camera and the face where possible.
-    let distance = 1.18 * radius / (PORTRAIT_FOV * 0.5).sin();
     let front = model.rotation * Vec3::new(-0.18, 0.065, -1.0).normalize();
+    Some(shot(Head { center, front, radius }, 1.18))
+}
+
+fn shot(Head { center, front, radius }: Head, margin: f32) -> (Transform, f32, f32) {
+    let distance = margin * radius / (PORTRAIT_FOV * 0.5).sin();
     let camera = Transform::from_translation(center + front * distance).looking_at(center, Vec3::Y);
-    Some((camera, distance - 2.0 * radius, distance + 2.0 * radius))
+    (camera, distance - 2.0 * radius, distance + 2.0 * radius)
 }
 
 #[cfg(test)]
@@ -98,6 +169,116 @@ mod tests {
                     assert!(uv.abs().max_element() < 0.85, "{name} {activity:?} clipped at {uv:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bound_studio_newborn_fits_follow_and_shows_its_face_in_the_status_portrait() {
+        use crate::production_voxel_renderer::{field_portrait, hearthling, island};
+        use bevy::{
+            asset::AssetPlugin,
+            ecs::system::RunSystemOnce,
+            mesh::{skinning::SkinnedMeshInverseBindposes, VertexAttributeValues},
+        };
+        use bevy_ferracotta::{
+            ferracotta_core::{rig, MeshConfig},
+            CreatureAnimationDriver, FerracottaRuntimePlugin, RenderTier,
+        };
+
+        // Same whole-form bind and growth as a Studio card. In particular,
+        // the baby shares the adult mesh but fits it to a different cage.
+        let mut adult = CreatureBlueprint::preset_kilnivore();
+        rig::apply(&mut adult, &rig::Change::Bind { body_only: false }).unwrap();
+        adult.auto_generate_variants();
+        let height = SpineSdf::from_blueprint(&adult)
+            .nodes()
+            .iter()
+            .map(|n| n.position[1] + n.radius * n.stretch[1])
+            .fold(0.0_f32, f32::max);
+        let baby = *adult.variants.unwrap().baby;
+        assert!(baby.attachments.is_empty());
+        let bones = &baby.design.rig.as_ref().unwrap().bones;
+        let facial: Vec<_> = bones
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.name.starts_with("eye-") || b.name.starts_with("mouth-"))
+            .map(|(i, _)| i as u16)
+            .collect();
+        assert!(facial.len() >= 3);
+        let yaw = 0.8;
+        let host = Transform::from_rotation(hearthling::body_rotation(yaw)).with_scale(hearthling::scale(default()));
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin))
+            .init_asset::<Mesh>()
+            .init_asset::<SkinnedMeshInverseBindposes>()
+            .init_asset::<Shader>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Image>()
+            .add_plugins(FerracottaRuntimePlugin { mesh_config: MeshConfig::INTERACTIVE });
+        let entity = app.world_mut().spawn((host, CreatureBlueprintComponent::new(baby), RenderTier::Near)).id();
+        for activity in [AnimationActivity::Idle, AnimationActivity::Moving, AnimationActivity::Signaling] {
+            app.world_mut().entity_mut(entity).insert(CreatureAnimationDriver {
+                activity,
+                time_sec: 0.37,
+                paused: true,
+                visual_scale: 1.05 / height,
+                turntable_yaw: std::f32::consts::PI,
+                ..default()
+            });
+            app.update();
+            app.update();
+            let (fit, (camera, near, far)) = app
+                .world_mut()
+                .run_system_once(move |rigs: PortraitRigs| {
+                    (rigs.follow(entity, host, 0.58.into()), rigs.ferracotta(entity, host).unwrap())
+                })
+                .unwrap();
+            let body = host.translation;
+            let field = island::field_view(body);
+            assert_eq!(field_portrait(field, body, yaw, fit, 0.), field);
+            let follow = field_portrait(field, body, yaw + 0.43, fit, 1.);
+            let world = app.world();
+            let mesh_entity = world.get::<CreatureVisualRig>(entity).unwrap().body_entity;
+            let skin = world.get::<SkinnedMesh>(mesh_entity).unwrap();
+            let mesh = world.resource::<Assets<Mesh>>().get(world.get::<Mesh3d>(mesh_entity).unwrap()).unwrap();
+            let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+                panic!()
+            };
+            let Some(VertexAttributeValues::Uint16x4(ids)) = mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX) else {
+                panic!()
+            };
+            let Some(VertexAttributeValues::Float32x4(weights)) = mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT) else {
+                panic!()
+            };
+            let joints: Vec<_> = skin.joints.iter().map(|&id| world.get::<GlobalTransform>(id).unwrap()).collect();
+            let mut seen = vec![false; facial.len()];
+            let mut height_range = (f32::INFINITY, f32::NEG_INFINITY);
+            for ((&p, ids), weights) in points.iter().zip(ids).zip(weights) {
+                let point: Vec3 = ids
+                    .iter()
+                    .zip(weights)
+                    .map(|(&id, &weight)| joints[id as usize].transform_point(Vec3::from(p)) * weight)
+                    .sum();
+                let view = follow.rotation.inverse() * (point - follow.translation);
+                let ndc = view.truncate() / (-view.z * 0.275_f32.tan());
+                assert!(view.z < 0. && ndc.x.abs() < 16. / 9.);
+                height_range = (height_range.0.min(ndc.y), height_range.1.max(ndc.y));
+                for (&id, &weight) in ids.iter().zip(weights) {
+                    if weight <= 0.5 {
+                        continue;
+                    }
+                    let Some(index) = facial.iter().position(|&bone| bone == id) else { continue };
+                    seen[index] = true;
+                    let local = camera.rotation.inverse() * (point - camera.translation);
+                    let uv = local.truncate() / (-local.z * (PORTRAIT_FOV * 0.5).tan());
+                    assert!((near..far).contains(&-local.z) && uv.abs().max_element() < 1., "{activity:?} {uv:?}");
+                }
+            }
+            assert!(seen.iter().all(|&hit| hit), "missing eye or mouth geometry: {seen:?}");
+            // Keep the silhouette between the top notice and bottom dock at
+            // 1080p, and still fill at least half the screen on Find.
+            let (lo, hi) = height_range;
+            assert!(lo > -0.83 && hi < 0.78 && hi - lo > 1., "{activity:?} {height_range:?}");
         }
     }
 }
