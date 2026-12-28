@@ -17,7 +17,9 @@ python -B scripts/run_n2048_benchmark.py --bin-dir target/release --checkpoint "
 
 Choose a new output directory for each run. Compare candidates on the same GPU with matching binaries, mode, `room_revision` and `island_revision`. Rerun the baseline if a required revision is missing or differs. Use the mean total across matched `--public-full` runs for selection. The runner verifies the checkpoint SHA-256, restores it in the physical GPU workbench and starts Island cohorts with its inherited brain. It enables ordinary lifetime plasticity and biochemical energy accounting. No optimizer updates or trained checkpoints are exported.
 
-For supervised runs, add `--ask-on-stall`. After 60 seconds waiting for checkpoint publication, the evaluator holds the simulation at the same tick. It prints a request and writes it under `checkpoint-<trial>/<number>.request` in the output directory. The supervisor writes `wait` to the matching `.reply` file to retry the same tick for another minute, or `stop` to end the trial without a score. Each timeout requires a fresh reply. Unattended runs retain the one-minute timeout.
+While a checkpoint is pending, the evaluator holds the current simulation tick and polls the active writer. An unattended run reports the wait every minute. A failed publication ends the trial. The final checkpoint and any pending sleep journal entries must finish before the evaluator reports success.
+
+For supervised runs, add `--ask-on-stall`. Each minute of waiting produces a request under `checkpoint-<trial>/<number>.request` in the output directory. The supervisor writes `wait` to the matching `.reply` file to keep waiting on the same tick for another minute, or `stop` to end the trial without a score. Each request requires a fresh reply.
 
 If a GPU tick fails, the supervised evaluator keeps the temporary archive open for inspection until the supervisor replies `stop`. A failed tick may have partially committed, so retrying it could count an action twice. The trial remains unscored.
 

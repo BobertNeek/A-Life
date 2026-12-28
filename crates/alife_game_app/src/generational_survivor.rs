@@ -1441,6 +1441,13 @@ fn run_gpu_cohort(
         }
     }
 
+    // The final decision can itself queue a checkpoint or a sleep journal.
+    // Do not count the run as complete until the writer has acknowledged it.
+    if tracker.runtime_errors.is_empty() {
+        if let Err(error) = publication.finish(&mut runtime) {
+            tracker.runtime_errors.push(format!("GPU publication error after {ticks_executed} ticks: {error}"));
+        }
+    }
     if let Err(error) = runtime.live_world().validate_organism_bindings() {
         tracker.runtime_errors.push(format!("final organism binding validation failed: {error}"));
     }

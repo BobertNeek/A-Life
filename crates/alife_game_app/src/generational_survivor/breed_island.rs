@@ -41,10 +41,11 @@ pub fn measure(
         *generation = 1;
     }
 
+    let mut publication = publication::Wait::default();
     let mut executed = 0u64;
     while executed < ticks {
         tracker.provision_island(runtime.world_mut(), cfg.natural_supplies)?;
-        let summaries = publication::Wait::default().step(&mut runtime)?;
+        let summaries = publication.step(&mut runtime)?;
         executed += 1;
         tracker.observe_tick(runtime.world(), &summaries);
         tracker.observe_retirements(|id| runtime.foundation_terminal_biology(id));
@@ -52,6 +53,7 @@ pub fn measure(
             break;
         }
     }
+    publication.finish(&mut runtime)?;
     runtime.world().validate_organism_bindings()?;
     let report =
         tracker.finalize(&cfg, &subject.loaded, runtime.world(), hardware, executed, started.elapsed().as_secs_f64());

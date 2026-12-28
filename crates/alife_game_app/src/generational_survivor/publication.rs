@@ -44,14 +44,46 @@ impl<'a> Wait<'a> {
                         )
                         .into());
                     }
-                    if notice.elapsed() >= Duration::from_secs(60) {
-                        self.report(before, &runtime.persistence_shutdown_diagnostics())?;
-                        notice = Instant::now();
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
+                    self.pause(before, &mut notice, runtime)?;
                 }
             }
         }
+    }
+
+    pub(super) fn finish(&mut self, runtime: &mut GpuLiveBrainRuntime) -> Result<(), Box<dyn std::error::Error>> {
+        let tick = runtime.live_world().tick().raw();
+        let mut notice = Instant::now();
+        loop {
+            if runtime.persistence_failed_for_shutdown() || runtime.live_world().tick().raw() != tick {
+                return Err(format!(
+                    "Final publication failed at tick {tick} (now {}): {}",
+                    runtime.live_world().tick().raw(),
+                    runtime.persistence_shutdown_diagnostics()
+                )
+                .into());
+            }
+            if runtime.persistence_idle_for_shutdown() {
+                return Ok(());
+            }
+            runtime.poll_persistence_for_shutdown()?;
+            if !runtime.persistence_terminal_for_shutdown() {
+                self.pause(tick, &mut notice, runtime)?;
+            }
+        }
+    }
+
+    fn pause(
+        &mut self,
+        tick: u64,
+        notice: &mut Instant,
+        runtime: &GpuLiveBrainRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if notice.elapsed() >= Duration::from_secs(60) {
+            self.report(tick, &runtime.persistence_shutdown_diagnostics())?;
+            *notice = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        Ok(())
     }
 
     fn report(&mut self, tick: u64, diagnostics: &str) -> Result<(), Box<dyn std::error::Error>> {

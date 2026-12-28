@@ -16,7 +16,6 @@ use std::{
     env, fs,
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 mod evidence;
@@ -30,7 +29,6 @@ const R86: &str = "certified-r86";
 const TIER: BrainScaleTier = BrainScaleTier::Standard2048;
 const BREEDS: FoundingBreedPlan = FoundingBreedPlan::RivalLineages;
 const PROFILES: [SensorProfile; 2] = [SensorProfile::GroundedTerrainVisionV1, SensorProfile::GroundedTerrainMotionV3];
-const TIMEOUT: Duration = Duration::from_secs(120);
 
 fn hash(data: &impl Serialize) -> Result<String> {
     Ok(blake3::hash(&serde_json::to_vec(data)?).to_hex().to_string())
@@ -292,11 +290,12 @@ fn run(trial: &Trial) -> Result<Value> {
     let admission = hash(rt.admission_receipt())?;
     let mut tracker = CohortTracker::new(rt.live_world());
     let mut audit = evidence::Audit::new(&opening, loaded.sensor_profile);
+    let mut publication = super::publication::Wait::default();
     let mut executed = 0;
     while executed < trial.ticks && !tracker.is_extinct() {
         // No provisioner, model-side capture policy, prompts, intervention or retries.
         let before = audit.before(rt.live_world())?;
-        let mut rows = super::publication::Wait::default().step(&mut rt)?;
+        let mut rows = publication.step(&mut rt)?;
         // Death removes a resident from the live presentation. Include the
         // final world transaction retained by the headless epoch observer.
         rows.extend(rt.epoch_final_ticks.iter().map(|terminal| terminal.summary.clone()));
@@ -306,7 +305,7 @@ fn run(trial: &Trial) -> Result<Value> {
         tracker.observe_retirements(|id| rt.foundation_terminal_biology(id));
         audit.observe(&rt, &rows, before, executed)?;
     }
-    rt.finish_checkpoint_publication(TIMEOUT)?;
+    publication.finish(&mut rt)?;
     rt.live_world().validate_organism_bindings()?;
     check_session(&rt)?;
     let (founders, events, closure) = audit.close(&mut rt, &tracker, executed)?;
