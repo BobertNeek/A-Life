@@ -59,3 +59,21 @@ python -B scripts/run_environment_transfer.py $ridge $transfer > $review
 ~~~
 
 The appearance probe replaces the stone with a wind chime in place. This changes the instrument and its sensory features together. The relocation probe moves the nest more than 1.5 m while the hearth stays put. Both preserve the heated side and reject a Shaper edit that moves a participant. Compare shifts in unaided approach, voluntary Play and measured relief with the delayed group. Record whether the brain received both offers. An occupied site, unavailable choice, or failed restart cannot establish a preference.
+
+## Paired choice and transfer
+
+Run the reader with the scripts used to collect the ridge records. Its review checks the original report, raw window hashes, cohort assignment, matched founder, sleep boundary and every retained edit. Adding the transfer folder also verifies the copied parents and two additional windows.
+
+~~~powershell
+python -B scripts/test_environment_choices.py -v
+python -B scripts/analyze_environment_choices.py $ridge > $choices
+python -B scripts/analyze_environment_choices.py $ridge --transfer $transfer > $transferred
+~~~
+
+There are twelve sets for each probe, one per seed, side and exposure method. Each set compares both heating assignments to their respective controls. Immediate controls meet the sites at the probe. Delayed controls meet them after sleep. A blocked run remains in the planned count.
+
+A controlled set requires all four animals to start outside both sites and survive. Both sites must be offered at the opening, with the same starting pose, weather, positions and visible slots in each exposed and control pair. Peer cues disqualify a window. Cold comparisons require an exact replay after a committed, drained sleep cycle.
+
+A choice requires an executed approach that reduces distance with both sites offered. A previous arrival or advance with a single option disqualifies that choice. For relief the animal must then enter the chosen site first and experience a net drop in body temperature stress during the stay. The crossing step and later visits receive no credit. The extinguished test measures retained direction only.
+
+The reader reports a switch over controls if both exposed choices follow the appropriate location and at least one control does not. Read the recorded lesson dose and actual choices before interpreting that contrast. Check each side and seed separately. Results on a hot patch can reflect local sensory cues. A peer nearby cannot establish imitation. The sequence rows keep one teaching arm, seed and side together across every phase. No result changes the selected founder.
