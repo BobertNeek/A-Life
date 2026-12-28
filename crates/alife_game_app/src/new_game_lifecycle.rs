@@ -770,6 +770,81 @@ mod tests {
     use super::*;
     use alife_core::Tick;
     #[test]
+    #[ignore = "requires a production Vulkan GPU for a live and a staged population"]
+    fn later_resident_corruption_rejects_staging_and_preserves_the_next_save() {
+        use alife_runtime::{
+            GpuAuthoritativeSession, GpuCheckpointAssetStore, GpuRuntimeError, GpuSessionConsumerKind,
+        };
+        use alife_world::persistence::PersistenceError;
+
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let root = scratch.path();
+        let path = root.join("two-residents.json");
+        let launch = create_canonical_new_game_runtime_with_founder(
+            CanonicalNewGameLaunchRequest {
+                world_seed: 21419,
+                population: 2,
+                disable_age_death: false,
+                save_path: path.clone(),
+                asset_root: root.to_owned(),
+                config: gpu_new_game_config(21419),
+                assets: AssetManifest::empty(),
+            },
+            NewGameFounderSelection::CertifiedStandard2048,
+        )
+        .unwrap();
+        let mut live = launch.runtime;
+        let (durable, before) = GpuDurableSaveManifest::open_loaded(&path, root).unwrap();
+        assert_eq!(before.save.creatures.len(), 2);
+        let first = before.save.creatures[0].gpu_brain.as_ref().unwrap();
+        let second = before.save.creatures[1].gpu_brain.as_ref().unwrap();
+        let asset = second.exact_cognitive_state.as_ref().unwrap();
+        assert_ne!(asset, first.exact_cognitive_state.as_ref().unwrap());
+        let entry = before.save.assets.entries.iter().find(|e| e.asset_id == asset.asset_id).unwrap();
+        let file = root.join(&entry.relative_path);
+        let original = fs::read(&file).unwrap();
+        let mut corrupt = original.clone();
+        corrupt[0] ^= 1;
+        let store = GpuCheckpointAssetStore::new(root).unwrap();
+        let restore = store.begin_restore(&before.save.assets).unwrap();
+        let mut staging =
+            GpuAuthoritativeSession::new(live.new_staging_like_live().unwrap(), GpuSessionConsumerKind::Gameplay);
+        restore.restore_exact_brain(&mut staging, first).unwrap();
+        // Replace a single file after inventory validation and a successful
+        // resident restore, without changing its length or manifest entry.
+        fs::write(&file, corrupt).unwrap();
+        let rejected = restore.restore_exact_brain(&mut staging, second).err().expect("accepted corrupted state");
+        assert!(
+            matches!(
+                rejected, GpuRuntimeError::Persistence(PersistenceError::DigestMismatch { ref asset_id, .. })
+                if asset_id == &asset.asset_id
+            ),
+            "{rejected}"
+        );
+        drop(staging);
+        let replacement = live.new_staging_like_live().unwrap();
+        assert!(live.replace_from_durable_save(replacement, durable.clone()).is_err());
+        fs::write(&file, original).unwrap();
+        assert_eq!(durable.load().unwrap().digest, before.digest);
+        assert_eq!(live.world_tick_for_test(), before.save.world.tick);
+        assert_eq!(live.residency_summary().resident_count, 2);
+        live.session_authority().ensure_neural_actions_available().unwrap();
+        live.request_manual_checkpoint(path.clone()).unwrap();
+        live.finish_checkpoint_publication(std::time::Duration::from_secs(90)).unwrap();
+        assert_eq!(
+            live.manual_checkpoint_status(),
+            &crate::GpuManualCheckpointStatus::Complete { destination: path, checkpoint_tick: before.save.world.tick }
+        );
+        let after = durable.load().unwrap();
+        assert!(after.save.world == before.save.world);
+        assert!(after.save.creatures == before.save.creatures);
+        let replacement = live.new_staging_like_live().unwrap();
+        live.replace_from_durable_save(replacement, durable).unwrap();
+        assert_eq!(live.residency_summary().resident_count, 2);
+        live.session_authority().ensure_neural_actions_available().unwrap();
+    }
+
+    #[test]
     #[ignore = "requires a production Vulkan GPU and disk space for 50 exact resident brains"]
     fn certified_fifty_resident_creation_rollback_and_clean_retry() {
         const SEED: u64 = 21419;
