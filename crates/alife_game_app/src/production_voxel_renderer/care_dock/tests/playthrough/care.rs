@@ -283,6 +283,13 @@ impl Walk {
                     return Restored;
                 }
                 player::inspect_founders(w);
+                let (_, founder) = scene(w).organism_entity_ids()[0];
+                let at = feet(w, founder);
+                let window = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+                let center = position(w, at + Vec3::Y * 0.7);
+                let height = position(w, at).distance(position(w, at + Vec3::Y));
+                assert!(center.distance(window * 0.5) < window.y * 0.2, "first founder out of sight {center:?}");
+                assert!(height > window.y * 0.05, "Play left the nursery in overview at {height} px per metre");
                 shot(w, "01-island");
                 Player(player::Step::Guide)
             }

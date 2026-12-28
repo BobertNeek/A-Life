@@ -34,6 +34,23 @@ fn orthographic(viewport_height: f32) -> Projection {
     })
 }
 
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn playing_a_new_island_frames_the_nursery_but_preserves_distance_presets_and_orbit() {
+    for (extent, height) in [(9.8, 9.8), (17.2, 14.), (30., 14.), (40., 14.)] {
+        for scale in [0.70, 1.0, 1.45] {
+            let mut lens = orthographic(extent);
+            let Projection::Orthographic(p) = &mut lens else { unreachable!() };
+            p.scale = scale;
+            camera_navigation::frame_nursery(&mut lens);
+            assert!((view_height(&lens) - height * scale).abs() < 1e-4);
+        }
+    }
+    let mut lens = Projection::Perspective(PerspectiveProjection { fov: 0.81, ..default() });
+    camera_navigation::frame_nursery(&mut lens);
+    assert!(matches!(lens, Projection::Perspective(p) if p.fov == 0.81));
+}
+
 #[test]
 fn arrival_frames_a_resident_away_from_the_coast_without_inheriting_portrait_zoom() {
     use Fvr03ProductionVoxelCameraMode::{Orbit, OrthographicIsometric};

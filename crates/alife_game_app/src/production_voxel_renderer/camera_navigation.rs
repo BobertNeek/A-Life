@@ -48,6 +48,20 @@ pub(super) fn arrival_view(
     }
 }
 
+// Play steps in from the island overview to the group around the hearth.
+// Keep the player's distance preset, and leave closer views and orbit alone.
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn frame_nursery(projection: &mut Projection) {
+    if let Projection::Orthographic(camera) = projection {
+        if let ScalingMode::FixedVertical { viewport_height } = camera.scaling_mode {
+            const NURSERY_HEIGHT: f32 = 14.;
+            if viewport_height > NURSERY_HEIGHT {
+                camera.scale *= NURSERY_HEIGHT / viewport_height;
+            }
+        }
+    }
+}
+
 pub(super) fn frame_creature(projection: &mut Projection) {
     match projection {
         Projection::Perspective(camera) => camera.fov = 0.55,

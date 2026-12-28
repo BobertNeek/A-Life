@@ -193,6 +193,8 @@ impl LoadAvailability {
 #[derive(Debug, Default)]
 struct InputOutcome {
     opening: bool,
+    #[cfg(feature = "gpu-runtime")]
+    first_play: bool,
     discard_and_quit: bool,
     resume: Option<bool>,
     load_error: Option<&'static str>,
@@ -837,7 +839,13 @@ impl MenuState {
                 }
             }
             Some(Action::CancelLoad) => outcome.resume = self.cancel_load(),
-            Some(Action::Play) => outcome.resume = Some(self.close(true)),
+            Some(Action::Play) => {
+                #[cfg(feature = "gpu-runtime")]
+                {
+                    outcome.first_play = self.opening_world.is_some();
+                }
+                outcome.resume = Some(self.close(true));
+            }
             Some(Action::Garden) => {
                 if self.screen == Screen::Closed {
                     self.open(paused);
@@ -1672,7 +1680,20 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
         world.write_message(spatial_audio::Cue::interface(spatial_audio::Sound::Paper));
     }
 
-    let InputOutcome { opening, resume, load_error, discard_and_quit } = outcome;
+    #[cfg(feature = "gpu-runtime")]
+    if outcome.first_play
+        && world
+            .get_resource::<LiveBrainPresentationFrameResource>()
+            .is_some_and(|frame| frame.current.authoritative_world_tick.raw() == 0)
+        && world.get_resource::<creature_grounding::SelectedTerrain>().is_some_and(|t| island::is_v2(&t.0))
+        && !world.get_resource::<god_hand::HandInteraction>().is_some_and(|hand| hand.held.is_some())
+        && !world.get_resource::<Fvr04ProductionCreatureFollowResource>().is_some_and(|follow| follow.enabled)
+    {
+        for mut lens in world.query_filtered::<&mut Projection, With<Fvr03ProductionVoxelCamera>>().iter_mut(world) {
+            camera_navigation::frame_nursery(&mut lens);
+        }
+    }
+    let InputOutcome { opening, resume, load_error, discard_and_quit, .. } = outcome;
     if discard_and_quit {
         world.write_message(AppExit::Success);
         return;
