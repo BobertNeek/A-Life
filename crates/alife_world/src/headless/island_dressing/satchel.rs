@@ -77,6 +77,12 @@ impl StoredItem {
     }
 }
 
+impl IslandDressingState {
+    pub(in crate::headless) fn stores_food(&self, id: WorldEntityId) -> bool {
+        self.satchel.get(&id.raw()).is_some_and(|item| item.object.kind == WorldObjectKind::Food)
+    }
+}
+
 impl HeadlessWorld {
     pub(super) fn valid_satchel(&self, state: &IslandDressingState) -> bool {
         if state.satchel.is_empty() {
@@ -117,7 +123,13 @@ impl HeadlessWorld {
         let egg = staged.dressing_mut().eggs.remove(&id.raw());
         let resource =
             staged.ecology.resources.iter().position(|r| r.object_id == id).map(|i| staged.ecology.resources.remove(i));
+        // Removing a discarded object also clears its bed. Stowing it only
+        // changes custody, so retain the real harvest and its offering history.
+        let crop = staged.ecology.orchard_beds.iter().copied().enumerate().find(|(_, b)| b.last_fruit == Some(id));
         let object = staged.editor_remove_object(id)?;
+        if let Some((index, bed)) = crop {
+            staged.ecology.orchard_beds[index] = bed;
+        }
         // Lanterns and nest beds may have started as placeable pieces.
         // Once collected, the loose prop no longer reserves that footprint.
         if care.is_some_and(|c| matches!(c.kind, IslandCareKind::Nest | IslandCareKind::Lantern)) {
@@ -262,6 +274,51 @@ mod tests {
         w.hatch_island_eggs().unwrap();
         assert_eq!(w.organism_registry.get(OrganismId(child)).unwrap().genome(), &genome);
         assert_eq!(w.dressing_mut().clay_forms.get(&child), Some(&design));
+    }
+
+    #[test]
+    fn packed_pear_can_be_offered_once_after_reopening_but_never_from_the_bag() {
+        use crate::orchard::{OrchardGesture, OrchardReceipt};
+        let mut w = island();
+        let recipient = w.organism_entity_ids()[0].1;
+        let tile = crate::VoxelTileCoord::new(101, 187);
+        let idx = w.ecology.orchard_beds.binary_search_by_key(&tile, |b| b.tile).unwrap();
+        for _ in 0..500 {
+            if w.orchard_gesture(tile) == Some(OrchardGesture::Pick) {
+                break;
+            }
+            w.try_advance_tick().unwrap();
+        }
+        let OrchardReceipt::Picked(pear) = w.tend_orchard(tile).unwrap() else { panic!("no ripe pear") };
+        let at = w.entity(pear).unwrap().position;
+        let key = w.entity(pear).unwrap().tracking_key;
+        w.begin_player_hold(recipient).unwrap();
+        w.move_player_hold(Vec3f::new(tile.x as f32 + 0.5, 0., tile.z as f32 + 0.5)).unwrap();
+        w.release_player_hold().unwrap();
+        assert_eq!(w.orchard_offering(recipient), Some(pear));
+        for offered in [false, true] {
+            w.begin_player_hold(pear).unwrap();
+            w.store_held_item(pear).unwrap();
+            w = reload(&w);
+            let bed = w.ecology.orchard_beds[idx];
+            assert_eq!(bed.last_fruit, Some(pear));
+            assert_eq!(bed.offered, offered);
+            assert!(w.orchard_crop_clears_planter(bed, tile));
+            assert!(w.entity(pear).is_none());
+            assert_eq!(w.orchard_offering(recipient), None);
+            w.take_stored_item(pear, Some(at)).unwrap();
+            assert_eq!(w.orchard_offering(recipient), None);
+            assert_eq!(w.release_player_hold().unwrap(), Some(pear));
+            assert_eq!(w.entity(pear).unwrap().tracking_key, key);
+            if !offered {
+                assert_eq!(w.orchard_offering(recipient), Some(pear));
+                assert_eq!(
+                    w.offer_orchard_fruit(recipient, crate::VoxelTileCoord::new(tile.x + 1, tile.z)).unwrap(),
+                    pear
+                );
+            }
+            assert_eq!(w.orchard_offering(recipient), None);
+        }
     }
 
     #[test]

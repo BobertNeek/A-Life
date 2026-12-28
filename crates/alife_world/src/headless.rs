@@ -4232,11 +4232,15 @@ impl HeadlessWorld {
             });
             world.prune_retired_island_orphans();
         }
+        // A pear can be absent from the world without being gone. Keep the
+        // link (including whether it was offered) while it is in the satchel.
+        let dressing = world.island_life.as_ref().and_then(|life| life.dressing.as_ref());
         for bed in &mut world.ecology.orchard_beds {
-            if bed
-                .last_fruit
-                .is_some_and(|id| id.raw() < state.next_entity_id && !world.objects.contains_key(&id.raw()))
-            {
+            if bed.last_fruit.is_some_and(|id| {
+                id.raw() < state.next_entity_id
+                    && !world.objects.contains_key(&id.raw())
+                    && !dressing.is_some_and(|d| d.stores_food(id))
+            }) {
                 bed.last_fruit = None;
                 bed.offered = false;
             }

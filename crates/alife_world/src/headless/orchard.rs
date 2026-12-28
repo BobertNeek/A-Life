@@ -237,19 +237,22 @@ impl HeadlessWorld {
             .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.raw().cmp(&b.1.raw())))
             .map(|(_, id)| id)
     }
+    /// Used by the hand preview and again by the world when the player offers a harvest.
+    pub fn orchard_fruit_landing(&self, recipient: WorldEntityId, tile: VoxelTileCoord) -> Option<Vec3f> {
+        let position = self.soil_position(tile)?;
+        let person = self.entity(recipient)?;
+        let depth =
+            if self.terrain().is_some() { position.z - person.position.z } else { position.y - person.position.y };
+        ((position.x - person.position.x).hypot(depth) <= 3.6).then_some(position)
+    }
+
     pub fn offer_orchard_fruit(
         &mut self,
         recipient: WorldEntityId,
         tile: VoxelTileCoord,
     ) -> Result<WorldEntityId, ScaffoldContractError> {
         let id = self.orchard_offering(recipient).ok_or(ScaffoldContractError::InvalidId)?;
-        let position = self.soil_position(tile).ok_or(ScaffoldContractError::InvalidId)?;
-        let person = self.entity(recipient).ok_or(ScaffoldContractError::InvalidId)?;
-        let depth =
-            if self.terrain().is_some() { position.z - person.position.z } else { position.y - person.position.y };
-        if (position.x - person.position.x).hypot(depth) > 3.6 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        let position = self.orchard_fruit_landing(recipient, tile).ok_or(ScaffoldContractError::InvalidId)?;
         let bin = self
             .ecology
             .orchard_beds
@@ -293,7 +296,7 @@ impl HeadlessWorld {
             return !bed.offered;
         };
         let Some(fruit) = self.entity(id) else {
-            return false;
+            return self.island_dressing_state().is_some_and(|d| d.stores_food(id));
         };
         if fruit.kind != WorldObjectKind::Food {
             return false;
