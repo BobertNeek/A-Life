@@ -1445,6 +1445,11 @@ pub(crate) fn handle_production_conversation_lineage_input(
         return;
     }
     if !state.input_open {
+        if dock.as_ref().is_some_and(|d| d.tools_suspended) || crate::production_voxel_renderer::system_chord(&keyboard)
+        {
+            key_messages.clear();
+            return;
+        }
         if settings_runtime::is_action_just_pressed(settings.as_deref(), &keyboard, GameAction::OpenSpeech) {
             state.open_player_speech_input();
             let slot = settings.as_deref().map_or_else(
@@ -1484,6 +1489,7 @@ pub(crate) fn handle_production_conversation_lineage_input(
             now_secs,
         ) {
             state.input_cue = SpeechInputCue::Failed;
+            state.input_error = Some("Couldn’t send this message. Check the selection and try again.");
             state.status = format!("Player speech failed: {e}");
         }
     }
@@ -1515,6 +1521,9 @@ fn edit_player_speech_input<'a>(
     if bs || state.input.len() != previous_len {
         state.input_help_open = false;
         state.input_error = None;
+        if state.input_cue == SpeechInputCue::Failed {
+            state.input_cue = SpeechInputCue::None;
+        }
     }
     submit && speech_enter_just_pressed(keyboard) && !state.input.trim().is_empty()
 }
@@ -1628,6 +1637,7 @@ fn send_player_speech(
         Ok(p) => p,
         Err(msg) => {
             state.input_cue = SpeechInputCue::Failed;
+            state.input_error = Some(msg);
             state.status = format!("Speech failed: {msg}");
             return Ok(());
         }
@@ -1656,6 +1666,7 @@ fn send_player_speech(
             }
             Ok(false) => {
                 state.input_cue = SpeechInputCue::Failed;
+                state.input_error = Some("Still translating. Try sending again in a moment.");
                 state.status = "Local SLM player speech translation is busy; speech was not emitted".into();
                 return Ok(());
             }
@@ -2284,7 +2295,6 @@ fn sync_production_conversation_lineage_ui(
     roots: Query<(&ProductionCreatureAssemblyRoot, &Transform), Without<ProductionCreatureSpeechBubble>>,
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
     mut panels: ParamSet<(
-        Query<(&mut Text, &mut Visibility), With<ProductionSpeechEntryPanel>>,
         Query<(&mut Text, &mut Visibility), With<ProductionSpeechControlsPanel>>,
         Query<(&mut Text, &mut Visibility), With<ProductionSpeechDeveloperPanel>>,
         Query<(&mut Text2d, &mut Transform, &mut Visibility), With<ProductionCreatureSpeechBubble>>,
@@ -2296,12 +2306,6 @@ fn sync_production_conversation_lineage_ui(
     }
     if changed {
         for (mut text, mut vis) in &mut panels.p0() {
-            vis.set_if_neq(if state.input_open { Visibility::Visible } else { Visibility::Hidden });
-            if state.input_open {
-                set_text_if_changed(&mut text, &speech_entry_text(&state));
-            }
-        }
-        for (mut text, mut vis) in &mut panels.p1() {
             if !state.developer_overlay {
                 vis.set_if_neq(Visibility::Hidden);
                 continue;
@@ -2314,7 +2318,7 @@ fn sync_production_conversation_lineage_ui(
             );
             set_text_if_changed(&mut text, &next);
         }
-        for (mut text, mut vis) in &mut panels.p2() {
+        for (mut text, mut vis) in &mut panels.p1() {
             if !state.developer_overlay {
                 vis.set_if_neq(Visibility::Hidden);
                 continue;
@@ -2332,7 +2336,7 @@ fn sync_production_conversation_lineage_ui(
             vis.set_if_neq(if receipt.is_some() { Visibility::Visible } else { Visibility::Hidden });
         }
     }
-    for (mut text, mut xf, mut vis) in &mut panels.p3() {
+    for (mut text, mut xf, mut vis) in &mut panels.p2() {
         let Some((speaker, r)) = state.active_subtitle_receipt() else {
             vis.set_if_neq(Visibility::Hidden);
             continue;

@@ -1,4 +1,4 @@
-//! Wordless speech chrome. Owns presentation and draft controls only;
+//! Speech and name entry. Owns presentation and draft controls only;
 //! spatial routing and asynchronous emission remain in the conversation owner.
 use super::*;
 use crate::production_voxel_renderer::ui_kit::UiPointer;
@@ -48,7 +48,9 @@ impl Word {
 }
 
 #[derive(Component)]
-struct PhraseBead(usize);
+struct AddressLabel;
+#[derive(Component)]
+struct WordLabel;
 #[derive(Component)]
 struct PhrasePalette;
 #[derive(Component)]
@@ -60,12 +62,13 @@ pub(crate) struct DraftViewport;
 #[derive(Component)]
 struct Help;
 #[derive(Component)]
-struct GestureGuide;
+struct WordButton;
 #[derive(Resource)]
 struct Icons(BTreeMap<&'static str, Handle<Image>>);
 
 const CONTROLS: [Control; 4] = [Control::Address, Control::Send, Control::Cancel, Control::Help];
-const HELP: &str = "Enter send  Esc cancel\nTab address  F1 help";
+const HELP: &str = "Type or pick words. Enter sends from the selected spot.\nTab switches between nearby and selected. A name takes priority.\nEsc discards the draft. F1 returns to it.";
+const NAME_HELP: &str = "Use up to 32 characters. Enter confirms the name.\nEsc cancels. F1 returns to the draft.";
 const WIDTH: f32 = 640.0;
 const INSET: f32 = 16.0;
 const EMBEDDED: [(&str, &[u8]); 12] = [
@@ -91,7 +94,6 @@ struct AdaptCache {
     help: bool,
     selected: bool,
     naming: bool,
-    technical: bool,
     cue: SpeechInputCue,
     input: String,
     preedit: String,
@@ -201,6 +203,13 @@ pub(crate) fn spawn(world: &mut World) {
         world.entity_mut(g).insert(Glyph(control));
     }
 
+    world.spawn((
+        AddressLabel,
+        ui_kit::live_label("", 14.0, ink::PORCELAIN),
+        Node { margin: UiRect::left(px(8.)), ..default() },
+        hidden_decor(),
+        ChildOf(toolbar),
+    ));
     let status = world
         .spawn((
             Status,
@@ -224,6 +233,11 @@ pub(crate) fn spawn(world: &mut World) {
         ChildOf(status),
     ));
 
+    // Keep the word buttons within reach even when a long draft scrolls.
+    let mut pal = ui_kit::row(6.0, AlignItems::Center, JustifyContent::Default);
+    pal.height = Val::Px(34.0);
+    pal.flex_shrink = 0.0;
+    let palette = world.spawn((PhrasePalette, pal, ChildOf(root))).id();
     let mut vp = ui_kit::column(0.0);
     vp.width = Val::Percent(100.0);
     vp.flex_grow = 1.0;
@@ -241,21 +255,20 @@ pub(crate) fn spawn(world: &mut World) {
         ))
         .id();
 
-    let mut pal = ui_kit::row(6.0, AlignItems::Center, JustifyContent::Default);
-    pal.height = Val::Px(34.0);
-    let palette = world.spawn((PhrasePalette, pal, ChildOf(viewport))).id();
     for w in Word::ALL {
         let btn = world
             .spawn((
                 Control::Word(w),
+                WordButton,
                 UiPointer::None,
                 FocusPolicy::Block,
                 BackgroundColor(Color::srgb(0.16, 0.26, 0.25)),
                 bevel(true),
                 a11y(Role::Button, w.token()),
                 Node {
-                    width: Val::Px(34.0),
+                    width: Val::Px(96.0),
                     height: Val::Px(34.0),
+                    column_gap: px(7.),
                     border_radius: BorderRadius::all(Val::Px(10.0)),
                     align_items: AlignItems::Center,
                     justify_content: JustifyContent::Center,
@@ -265,14 +278,7 @@ pub(crate) fn spawn(world: &mut World) {
             ))
             .id();
         spawn_icon(world, btn, icons[w.token()].clone(), 21.0);
-    }
-
-    let mut bn = ui_kit::row(4.0, AlignItems::Center, JustifyContent::Default);
-    bn.height = Val::Px(17.0);
-    let beads = world.spawn((bn, ChildOf(viewport))).id();
-    for i in 0..8 {
-        let e = spawn_icon(world, beads, icons["broadcast"].clone(), 15.0);
-        world.entity_mut(e).insert(PhraseBead(i));
+        world.spawn((WordLabel, ui_kit::live_label(w.token(), 15.0, ink::PORCELAIN), hidden_decor(), ChildOf(btn)));
     }
 
     let mut ea = a11y(Role::TextInput, "Speech draft. Enter sends, Tab changes address, Escape cancels. A name in the draft overrides selected addressing.");
@@ -290,21 +296,10 @@ pub(crate) fn spawn(world: &mut World) {
         ChildOf(viewport),
     ));
 
-    let guide = world
-        .spawn((
-            GestureGuide,
-            hidden_decor(),
-            Node { display: Display::None, column_gap: Val::Px(12.0), ..default() },
-            ChildOf(viewport),
-        ))
-        .id();
-    for icon in ["selected", "eat", "send"] {
-        spawn_icon(world, guide, icons[icon].clone(), 22.0);
-    }
     world.spawn((
         Help,
         Name::new("Speech keyboard help"),
-        ui_kit::live_label(HELP, 12.0, ink::PORCELAIN),
+        ui_kit::live_label(HELP, 15.0, ink::PORCELAIN),
         Node { width: Val::Percent(100.0), display: Display::None, flex_shrink: 0.0, ..default() },
         a11y(Role::Label, HELP),
         Pickable::IGNORE,
@@ -436,9 +431,19 @@ fn width(size: Vec2) -> f32 {
     (size.x - 2.0 * INSET).clamp(0.0, WIDTH)
 }
 fn height(state: &ProductionConversationLineageUiState, size: Vec2, bottom: f32) -> f32 {
-    let cols = ((width(size) - 26.0) / 18.0).floor().max(1.0) as usize;
-    let lines = entry_text(state).chars().count().max(1).div_ceil(cols);
-    (80.0 + lines as f32 * 18.0 * 1.3).max(120.0).ceil().min((size.y - bottom - 12.0).max(0.0))
+    let naming = state.naming.is_some();
+    let help = state.input_help_open;
+    let draft;
+    let (text, font) = if help {
+        (if naming { NAME_HELP } else { HELP }, 15.)
+    } else {
+        draft = entry_text(state);
+        (draft.as_str(), 18.)
+    };
+    let cols = ((width(size) - 26.0) / font).floor().max(1.0) as usize;
+    let lines: usize = text.split('\n').map(|s| s.chars().count().max(1).div_ceil(cols)).sum();
+    let palette_height = if naming || help { 0. } else { 40. };
+    (84.0 + palette_height + lines as f32 * font * 1.3).max(120.0).ceil().min((size.y - bottom - 12.0).max(0.0))
 }
 fn entry_text(state: &ProductionConversationLineageUiState) -> String {
     match state.naming.as_ref().map(|d| d.preedit.as_str()).filter(|t| !t.is_empty()) {
@@ -479,10 +484,9 @@ pub(crate) fn adapt(world: &mut World) {
     let size = menu::ui_layout_size(world);
     let bottom = speech_composer_bottom(world, size);
     let (size_bits, bottom_bits) = ((size.x.to_bits(), size.y.to_bits()), bottom.to_bits());
-    let (help, selected, naming, tech, cue, err, unchanged, changed_data) = {
+    let (help, selected, naming, cue, err, unchanged, changed_data) = {
         let state = world.resource::<ProductionConversationLineageUiState>();
-        let (help, selected, naming, tech) =
-            (state.input_help_open, state.address_selected, state.naming.is_some(), state.developer_overlay);
+        let (help, selected, naming) = (state.input_help_open, state.address_selected, state.naming.is_some());
         let preedit = state.naming.as_ref().map_or("", |d| d.preedit.as_str());
         let err = state.naming.as_ref().and_then(|d| d.error).or(state.input_error);
         let mut cue = state.input_cue;
@@ -501,14 +505,13 @@ pub(crate) fn adapt(world: &mut World) {
             && c.help == help
             && c.selected == selected
             && c.naming == naming
-            && c.technical == tech
             && c.cue == cue
             && c.error == err
             && c.input == state.input
             && c.preedit == preedit;
         let data = (!unchanged)
             .then(|| (entry_text(state), height(state, size, bottom), state.input.clone(), preedit.to_owned()));
-        (help, selected, naming, tech, cue, err, unchanged, data)
+        (help, selected, naming, cue, err, unchanged, data)
     };
     for (ctrl, interaction, mut border) in world.query::<(&Control, &UiPointer, &mut BorderColor)>().iter_mut(world) {
         border.set_if_neq(bevel(
@@ -531,7 +534,6 @@ pub(crate) fn adapt(world: &mut World) {
         c.help = help;
         c.selected = selected;
         c.naming = naming;
-        c.technical = tech;
         c.cue = cue;
         c.error = err;
         c.input.clone_from(&draft);
@@ -560,7 +562,7 @@ pub(crate) fn adapt(world: &mut World) {
         .iter_mut(world)
     {
         set_text_if_changed(&mut shown, &text);
-        set_display_if_changed(&mut node, if help || !tech { Display::None } else { Display::Flex });
+        set_display_if_changed(&mut node, if help { Display::None } else { Display::Flex });
         a.set_value(draft.clone());
         a.set_label(if naming { "Individual name. Up to 32 characters. Enter confirms; Escape cancels." } else { "Speech draft. Enter sends, Tab changes address, Escape cancels. A name in the draft overrides selected addressing." });
         if help {
@@ -569,16 +571,24 @@ pub(crate) fn adapt(world: &mut World) {
             a.clear_hidden();
         }
     }
-    for mut node in world.query_filtered::<&mut Node, With<GestureGuide>>().iter_mut(world) {
-        set_display_if_changed(&mut node, if help && !tech && !naming { Display::Flex } else { Display::None });
+    for (mut label, mut node) in world.query_filtered::<(&mut Text, &mut Node), With<AddressLabel>>().iter_mut(world) {
+        let context = if naming {
+            "Rename"
+        } else if selected {
+            "Prefer selected"
+        } else {
+            "Nearby listeners"
+        };
+        set_text_if_changed(&mut label, context);
+        set_display_if_changed(&mut node, if pw >= 460. { Display::Flex } else { Display::None });
     }
     for (mut node, mut a, mut ht) in
         world.query_filtered::<(&mut Node, &mut AccessibilityNode, &mut Text), With<Help>>().iter_mut(world)
     {
-        let next = if naming { "Enter confirm  Esc cancel\nName: up to 32 characters" } else { HELP };
+        let next = if naming { NAME_HELP } else { HELP };
         set_text_if_changed(&mut ht, next);
         a.set_label(next);
-        set_display_if_changed(&mut node, if help && tech { Display::Flex } else { Display::None });
+        set_display_if_changed(&mut node, if help { Display::Flex } else { Display::None });
         if help {
             a.clear_hidden();
         } else {
@@ -586,12 +596,21 @@ pub(crate) fn adapt(world: &mut World) {
         }
     }
     for mut node in world.query_filtered::<&mut Node, With<PhrasePalette>>().iter_mut(world) {
-        set_display_if_changed(&mut node, if naming || tech { Display::None } else { Display::Flex });
+        set_display_if_changed(&mut node, if naming || help { Display::None } else { Display::Flex });
+    }
+    for mut node in world.query_filtered::<&mut Node, With<WordButton>>().iter_mut(world) {
+        let width = px(if pw >= 420. { 94. } else { 38. });
+        if node.width != width {
+            node.width = width;
+        }
+    }
+    for mut node in world.query_filtered::<&mut Node, With<WordLabel>>().iter_mut(world) {
+        set_display_if_changed(&mut node, if pw >= 420. { Display::Flex } else { Display::None });
     }
 
     let empty = draft.trim().is_empty();
     for (ctrl, mut a, mut node) in world.query::<(&Control, &mut AccessibilityNode, &mut Node)>().iter_mut(world) {
-        let hide = naming && matches!(ctrl, Control::Address | Control::Word(_));
+        let hide = (naming && *ctrl == Control::Address) || ((naming || help) && matches!(ctrl, Control::Word(_)));
         set_display_if_changed(&mut node, if hide { Display::None } else { Display::Flex });
         match *ctrl {
             Control::Address => {
@@ -617,18 +636,6 @@ pub(crate) fn adapt(world: &mut World) {
     }
 
     world.resource_scope(|world, icons: Mut<Icons>| {
-        let words: Vec<_> = draft.split_whitespace().rev().take(8).collect();
-        for (bead, mut node, mut img) in world.query::<(&PhraseBead, &mut Node, &mut ImageNode)>().iter_mut(world) {
-            let tok = words.iter().rev().nth(bead.0);
-            set_display_if_changed(&mut node, if tok.is_some() && !tech { Display::Flex } else { Display::None });
-            if let Some(t) = tok {
-                let name =
-                    Word::ALL.into_iter().find(|w| t.eq_ignore_ascii_case(w.token())).map_or("broadcast", Word::token);
-                if img.image != icons.0[name] {
-                    img.image = icons.0[name].clone();
-                }
-            }
-        }
         for (glyph, mut img) in world.query::<(&Glyph, &mut ImageNode)>().iter_mut(world) {
             if glyph.0 == Control::Address {
                 let h = &icons.0[if selected { "selected" } else { "broadcast" }];
@@ -644,8 +651,8 @@ pub(crate) fn adapt(world: &mut World) {
         let (icon, label) = match cue {
             SpeechInputCue::None => ("pending", "No speech dispatch pending"),
             SpeechInputCue::Pending => ("pending", "Speech translation pending; emission unconfirmed"),
-            SpeechInputCue::Failed => ("failed", "Speech rejected or failed. Draft retained; F3 shows details."),
-            SpeechInputCue::Unavailable => ("unavailable", "Speech unavailable. F3 shows details."),
+            SpeechInputCue::Failed => ("failed", err.unwrap_or("Speech could not be sent.")),
+            SpeechInputCue::Unavailable => ("unavailable", "Speech unavailable."),
         };
         let status = world.query_filtered::<Entity, With<Status>>().single(world).expect("speech status");
         let mut a = world.get_mut::<AccessibilityNode>(status).unwrap();

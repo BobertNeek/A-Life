@@ -177,11 +177,12 @@ fn input(world: &mut World) {
         Some(if naming { Control::CancelBreed } else { Control::Close })
     } else if !naming
         && (family
-            || settings_runtime::is_action_just_pressed(
-                world.get_resource::<PlayerSettingsState>(),
-                keys,
-                GameAction::OpenFamily,
-            ))
+            || !crate::production_voxel_renderer::system_chord(keys)
+                && settings_runtime::is_action_just_pressed(
+                    world.get_resource::<PlayerSettingsState>(),
+                    keys,
+                    GameAction::OpenFamily,
+                ))
     {
         Some(Control::Open)
     } else if !naming && keys.just_pressed(KeyCode::Backspace) {
@@ -337,6 +338,7 @@ fn input(world: &mut World) {
             _ => {}
         }
     } else if !blocked
+        && !crate::production_voxel_renderer::station_or_shaper_open(world)
         && action == Some(Control::Open)
         && !world.resource::<ProductionConversationLineageUiState>().blocks_world_shortcuts()
     {

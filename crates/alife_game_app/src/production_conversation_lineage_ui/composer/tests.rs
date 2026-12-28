@@ -6,6 +6,43 @@ fn state() -> ProductionConversationLineageUiState {
 }
 
 #[test]
+fn ordinary_player_can_read_the_exact_draft_and_return_from_help_after_a_failed_send() {
+    let mut world = World::new();
+    let mut s = state();
+    s.developer_overlay = false;
+    s.prepare_typed_speech_fixture("Pip, look at the pears");
+    apply_controls(&mut s, &ButtonInput::default(), Some(Control::Word(Word::Eat)));
+    s.input_error = Some("Select a place for the Hand.");
+    s.input_cue = SpeechInputCue::Failed;
+    world.insert_resource(s);
+    spawn(&mut world);
+    adapt(&mut world);
+    let draft = world.query_filtered::<Entity, With<ProductionSpeechEntryPanel>>().single(&world).unwrap();
+    let help = world.query_filtered::<Entity, With<Help>>().single(&world).unwrap();
+    let palette = world.query_filtered::<Entity, With<PhrasePalette>>().single(&world).unwrap();
+    let text = "Pip, look at the pears eat|\nSelect a place for the Hand.";
+    assert_eq!(world.get::<Text>(draft).unwrap().0, text);
+    assert_eq!(world.get::<Node>(draft).unwrap().display, Display::Flex);
+    assert_eq!(world.get::<Node>(palette).unwrap().display, Display::Flex);
+    for open in [true, false] {
+        apply_controls(&mut world.resource_mut(), &ButtonInput::default(), Some(Control::Help));
+        adapt(&mut world);
+        assert_eq!(world.get::<Node>(help).unwrap().display == Display::Flex, open);
+        assert_eq!(world.get::<Node>(draft).unwrap().display == Display::Flex, !open);
+        assert_eq!(world.get::<Node>(palette).unwrap().display == Display::Flex, !open);
+        assert_eq!(world.get::<Text>(draft).unwrap().0, text);
+    }
+    apply_controls(&mut world.resource_mut(), &ButtonInput::default(), Some(Control::Word(Word::Rest)));
+    adapt(&mut world);
+    assert_eq!(world.get::<Text>(draft).unwrap().0, "Pip, look at the pears eat rest|");
+    assert_eq!(world.resource::<ProductionConversationLineageUiState>().input_cue, SpeechInputCue::None);
+    world.resource_mut::<ProductionConversationLineageUiState>().input_open = false;
+    adapt(&mut world);
+    assert!(world.get::<AccessibilityNode>(draft).unwrap().is_hidden());
+    assert_eq!(world.resource::<InputFocus>().get(), None);
+}
+
+#[test]
 fn submit_release_and_new_shortcut_can_share_a_frame() {
     let mut keys = ButtonInput::default();
     let mut buttons = ButtonInput::default();

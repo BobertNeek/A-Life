@@ -53,6 +53,36 @@ fn open_state(w: &HeadlessWorld, opening: Option<bool>) -> ProductionConversatio
     s
 }
 
+#[test]
+fn rename_shows_ime_text_validation_and_help_without_the_developer_overlay() {
+    let mut scene = World::new();
+    let mut state = open_state(&world(), None);
+    state.developer_overlay = false;
+    state.input = "Élo".into();
+    state.naming.as_mut().unwrap().preedit = "die".into();
+    scene.insert_resource(state);
+    scene.spawn((Window { focused: true, ..default() }, PrimaryWindow));
+    composer::spawn(&mut scene);
+    composer::adapt(&mut scene);
+    let draft = scene.query_filtered::<Entity, With<ProductionSpeechEntryPanel>>().single(&scene).unwrap();
+    assert_eq!(scene.get::<Node>(draft).unwrap().display, Display::Flex);
+    assert_eq!(scene.get::<Text>(draft).unwrap().0, "Élodie|");
+    {
+        let mut state = scene.resource_mut::<ProductionConversationLineageUiState>();
+        state.naming.as_mut().unwrap().preedit.clear();
+        state.input = "Élodie".into();
+        complete(&mut state, Err(alife_world::RenameAgentError::NameInUse));
+    }
+    composer::adapt(&mut scene);
+    assert_eq!(scene.get::<Text>(draft).unwrap().0, "Élodie|\nThat name is already in use.");
+    scene.resource_mut::<ProductionConversationLineageUiState>().input_help_open = true;
+    composer::adapt(&mut scene);
+    assert!(scene
+        .query::<(&Text, &Node)>()
+        .iter(&scene)
+        .any(|(t, n)| t.0.contains("32 characters") && n.display == Display::Flex));
+}
+
 fn key(code: KeyCode, text: Option<&str>, repeat: bool) -> KeyboardInput {
     KeyboardInput {
         key_code: code,

@@ -1,4 +1,4 @@
-//! Selected-individual name entry reuses the captured, wordless text composer.
+//! Selected-individual name entry reuses the speech composer's draft and input capture.
 use super::*;
 use crate::production_voxel_renderer::ui_kit::UiPointer;
 use crate::production_voxel_renderer::{menu, status_hud::RenameButton};
@@ -67,7 +67,9 @@ fn collect_opening(world: &mut World) -> Option<bool> {
     });
     world.resource_mut::<OpenInput>().pressed = down;
     let focused = world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next().is_none_or(|w| w.focused);
-    let blocked = menu_blocked(world) || world.resource::<Fvr05ProductionUxStateResource>().debug_mode;
+    let blocked = menu_blocked(world)
+        || crate::production_voxel_renderer::station_or_shaper_open(world)
+        || world.resource::<Fvr05ProductionUxStateResource>().debug_mode;
     let hover = !blocked && focused && buttons.iter().any(|(e, i)| *i != UiPointer::None && shown(world, *e));
     if world.resource::<ProductionConversationLineageUiState>().name_pointer_capture != hover {
         world.resource_mut::<ProductionConversationLineageUiState>().name_pointer_capture = hover;
@@ -80,7 +82,8 @@ fn collect_opening(world: &mut World) -> Option<bool> {
     if blocked || !focused || st.input_open || st.lineage_open || st.input_capture_held {
         return None;
     }
-    let kb = world.resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::F2);
+    let keys = world.resource::<ButtonInput<KeyCode>>();
+    let kb = !crate::production_voxel_renderer::system_chord(keys) && keys.just_pressed(KeyCode::F2);
     let ptr = (down && !prev && buttons.iter().any(|(e, i)| *i == UiPointer::Pressed && shown(world, *e)))
         || actions.iter().any(|r| {
             r.action == AccessibleAction::Click
