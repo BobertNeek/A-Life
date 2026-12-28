@@ -7485,6 +7485,31 @@ impl HeadlessWorld {
         let toy_carried_by = toy.carried_by;
         let toy_organism = toy.organism_id;
         let reachable = self.physical_contact_reachable(agent_pos, toy_pos);
+        #[cfg(feature = "play-contact-study")]
+        if matches!(toy_kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy) {
+            // Private execution trace. No writes to the world, perception, controller, or save.
+            // Ordinarily this is later than the frame sampled by the eye, after any locomotion.
+            let actor = command.organism_id;
+            let held: Vec<_> =
+                self.objects.values().filter(|o| !o.consumed && o.carried_by == Some(actor)).map(|o| o.id).collect();
+            let grip = self.carry_grip(agent_pos, agent.body_yaw);
+            let pickup = toy_kind == WorldObjectKind::Ball && toy_carried_by != Some(actor);
+            let previous = held.first().copied().filter(|&id| id != target);
+            let swap = previous.filter(|_| pickup).map(|id| self.hand_placement(actor, id, Some(target)).is_some());
+            let trace = serde_json::json!({
+                "tick": self.tick.raw(), "actor":actor.raw(), "target":target.raw(), "kind":format!("{toy_kind:?}"),
+                "actor_at":agent_pos, "target_at":toy_pos, "grip_at":grip,
+                "distance_m":distance(agent_pos,toy_pos), "limit_m":EAT_RADIUS,
+                "effector":effector, "actor_live":actor_is_live, "consumed":toy_consumed,
+                "active_holder":toy_carried_by.map(|id|id.raw()), "player_holds":self.player_held_object()==Some(target),
+                "reachable":reachable, "contact_clear":self.solid_segment_clear(agent_pos,toy_pos),
+                "pickup":pickup, "grip_reachable":self.physical_contact_reachable(agent_pos,grip),
+                "object_grip_path_clear": self.solid_segment_clear(toy_pos,grip),
+                "valid_grasp":pickup.then(||self.grasp_target_is_reachable(actor,agent_id,target)),
+                "held":held.iter().map(|id|id.raw()).collect::<Vec<_>>(), "previous_placeable":swap,
+            });
+            eprintln!("QUALIA_PLAY_CONTACT {trace}");
+        }
         // Reaching out to play with a live hazard still incurs ordinary contact pain.
         if toy_kind == WorldObjectKind::Hazard && !toy_consumed && reachable && actor_is_live {
             return self.finish_action(
