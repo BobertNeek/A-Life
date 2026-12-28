@@ -249,8 +249,7 @@ mod tests {
         let gift = scene.entity_id("food").unwrap();
         let who = (scene.entity_id("agent").unwrap(), OrganismId(1));
         let mut frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
-        let mut dock = State::default();
-        dock.last_gift = Some(gift);
+        let mut dock = State { last_gift: Some(gift), ..default() };
         dock.garden_note("Pear picked.");
         dock.notice.observe_bites(&frame, gift, false, Some(no_scan));
         frame.authoritative_world_tick = Tick::new(3);
