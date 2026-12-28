@@ -1,6 +1,9 @@
 //! Short care captions. A request, a placement and a response are different events.
 use super::*;
 
+#[cfg(feature = "gpu-runtime")]
+mod hearing;
+
 #[derive(Component)]
 struct Banner;
 #[derive(Component)]
@@ -120,7 +123,7 @@ pub(super) struct Feedback {
     seconds: f32,
     intro: Intro,
     #[cfg(feature = "gpu-runtime")]
-    utterance: Option<u64>,
+    hearing: hearing::Hearing,
 }
 
 impl Feedback {
@@ -129,6 +132,7 @@ impl Feedback {
         #[cfg(feature = "gpu-runtime")]
         {
             self.offer = None;
+            self.hearing.dismiss();
         }
         self.text = text.into();
         self.when_paused = None;
@@ -280,6 +284,8 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
             }
         });
     }
+    #[cfg(feature = "gpu-runtime")]
+    hearing::sync(world);
     // Finding a station tells the player to open it. Retire that hint on
     // entry so it can't reappear behind a Studio result or a newborn.
     if station_open(world) {
@@ -287,6 +293,8 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
         dock.notice.intro = Intro::Done;
         dock.notice.seconds = 0.;
         dock.notice.confirming = None;
+        #[cfg(feature = "gpu-runtime")]
+        dock.notice.hearing.dismiss();
     }
     #[cfg(feature = "production-voxel-frontend")]
     let hidden = hidden || world.query_filtered::<Entity, With<shaper::notice::Notice>>().iter(world).next().is_some();
@@ -320,7 +328,13 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
             None
         };
         #[cfg(feature = "gpu-runtime")]
-        let active = active.or_else(|| hand.and_then(god_hand::HandInteraction::carry_hint));
+        let active = active.or_else(|| {
+            let hand = hand?;
+            if hand.placement_valid == Some(false) || ux.last_error.is_some() {
+                return hand.carry_hint();
+            }
+            dock.drawer.taken.filter(|(id, _)| hand.held == Some(*id)).map(|(_, tip)| tip).or_else(|| hand.carry_hint())
+        });
         if ux.pending_food_move.is_some() {
             use crate::player_settings::GameAction::MoveFood;
             let key = settings.map_or_else(
@@ -339,8 +353,6 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
             .get_resource::<LiveBrainPresentationFrameResource>()
             .is_some_and(|f| f.current.authoritative_world_tick.raw() <= 240 && f.current.organisms().next().is_some());
         let dt = world.get_resource::<Time<Real>>().map_or(0., |t| t.delta_secs().min(0.25));
-        #[cfg(feature = "gpu-runtime")]
-        let spoken = speech.and_then(|s| s.last_player_emission.map(|(id, _)| id));
         let check = dock.last_gift.and_then(|gift| {
             let frame = &world.get_resource::<LiveBrainPresentationFrameResource>()?.current;
             let tick = frame.authoritative_world_tick.raw();
@@ -361,16 +373,11 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
                 feedback.show(text);
             }
         }
-        #[cfg(feature = "gpu-runtime")]
-        if feedback.utterance != spoken {
-            feedback.utterance = spoken;
-            if spoken.is_some() {
-                feedback.show("Words spoken. The ring shows how far sound travels.");
-            }
-        }
         if let Some(tip) = active.or(food_move.as_deref()) {
             feedback.intro = Intro::Done;
             feedback.confirming = None;
+            #[cfg(feature = "gpu-runtime")]
+            feedback.hearing.dismiss();
             feedback.seconds = 0.;
             message = tip;
         } else {
@@ -718,6 +725,39 @@ mod tests {
         sync(w, size, false);
         assert_eq!(caption(w), "");
         assert_eq!(w.query_filtered::<Entity, With<OfferButton>>().iter(w).count(), 0);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn satchel_advice_yields_to_obstruction_and_ends_with_the_hold() {
+        let size = Vec2::new(640., 360.);
+        let mut app = super::super::tests::layout_app(size);
+        let w = app.world_mut();
+        let id = WorldEntityId(41);
+        w.init_resource::<god_hand::HandInteraction>();
+        w.resource_mut::<god_hand::HandInteraction>().pin(id);
+        w.resource_mut::<State>().drawer.taken = Some((id, "Take hint"));
+        sync(w, size, false);
+        assert_eq!(caption(w), "Take hint");
+        let mut settings = settings_runtime::tests::test_state(&std::env::temp_dir());
+        settings.draft.gameplay.contextual_hints = false;
+        settings.applied.gameplay.contextual_hints = false;
+        w.insert_resource(settings);
+        sync(w, size, false);
+        assert_eq!(caption(w), "");
+        w.remove_resource::<settings_runtime::PlayerSettingsState>();
+        w.resource_mut::<god_hand::HandInteraction>().placement_valid = Some(false);
+        sync(w, size, false);
+        assert!(caption(w).starts_with("No room"));
+        w.resource_mut::<god_hand::HandInteraction>().stored();
+        satchel::sync(w, size, false);
+        w.resource_mut::<State>().record(Action::Praise, Evidence::Queued);
+        sync(w, size, false);
+        assert_eq!(caption(w), "Praise offered.");
+        w.resource_mut::<god_hand::HandInteraction>().pin(id);
+        sync(w, size, false);
+        assert_eq!(caption(w), "Click clear ground to set down.");
+        assert!(w.resource::<State>().last_gift.is_none());
     }
 
     #[test]

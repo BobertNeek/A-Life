@@ -275,6 +275,20 @@ fn collect_input_captures_hover_press_wheel_and_prevents_repeat_drag_dispatch() 
 }
 
 #[test]
+fn outside_press_closes_the_satchel_without_also_picking_the_island() {
+    let mut app = input_app();
+    app.world_mut().resource_mut::<State>().drawer.open = true;
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    app.update();
+    let dock = app.world().resource::<State>();
+    assert!(!dock.drawer.open && dock.captured);
+    assert_eq!(app.world().resource::<WorldReaderRuns>().0, 0);
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().reset_all();
+    app.update();
+    assert_eq!(app.world().resource::<WorldReaderRuns>().0, 1);
+}
+
+#[test]
 fn dragging_across_care_does_not_drop_the_item_and_inventory_owns_escape() {
     let mut app = input_app();
     let button = action_entity(app.world_mut(), Action::Pet);
@@ -509,6 +523,118 @@ fn harvest_tries_the_next_clear_tile_when_the_first_is_too_close_to_rock() {
 }
 
 #[test]
+fn basket_previews_the_saved_key_aim_or_mouse_selection_and_dispatch_rechecks_it() {
+    let mut app = input_app();
+    let w = app.world_mut();
+    w.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
+    let mut port = TestPort::new();
+    let ground = reference(StableVoxelRefKind::Tile, None);
+    let selected = Some(reference(StableVoxelRefKind::Creature, port.world.entity_id("agent")));
+    w.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: Some(ground), selected });
+    w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+    collect_input(w);
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = None;
+    assert_eq!(food_destination(w.resource::<State>(), selected, None, &port.world), ground.tile);
+    let mut keys = w.resource_mut::<ButtonInput<KeyCode>>();
+    keys.reset_all();
+    keys.press(KeyCode::ArrowRight);
+    keys.press(KeyCode::Enter);
+    collect_input(w);
+    let (variety, aim) = w.resource_mut::<State>().take_feed_choice().unwrap();
+    assert_eq!((variety, aim), (BASKET[1].1, Some(ground)));
+    let target = contextual_target(Action::Food, selected, aim, None, &port.world);
+    dispatch_core_with_feed(&mut port, Action::Food, target, Some(variety)).unwrap();
+    assert_eq!(port.calls, [Call::Food(Vec3f::new(4.5, 7.5, 0.))]);
+
+    w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = Some(ground);
+    let button = action_entity(w, Action::Food);
+    w.entity_mut(button).insert(UiPointer::Pressed);
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    collect_input(w);
+    let dock = w.resource::<State>();
+    assert!(dock.feed_open && dock.feed_aim.is_none());
+    let agent = port.world.entity_id("agent");
+    let before = food_destination(dock, selected, None, &port.world).unwrap();
+    assert_ne!(Some(before), ground.tile);
+    assert_eq!(Some(before), food_destination(dock, None, agent, &port.world));
+    port.world.editor_move_object(agent.unwrap(), Vec3f::new(12., 12., 0.)).unwrap();
+    let after = food_destination(dock, None, agent, &port.world).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(Some(after), food_destination(dock, selected, None, &port.world));
+    assert_eq!(food_destination(dock, None, None, &port.world), None);
+}
+
+#[test]
+fn basket_retarget_hint_replaces_the_placement_prompt_and_respects_interruptions() {
+    let mut app = layout_app(Vec2::new(1280., 720.));
+    let w = app.world_mut();
+    let visible = |w: &mut World| {
+        let (node, label) = w.query_filtered::<(&Node, &AccessibilityNode), With<FeedHint>>().single(w).unwrap();
+        assert_eq!(node.display == Display::None, label.is_hidden());
+        node.display == Display::Flex
+    };
+    w.resource_mut::<State>().feed_open = true;
+    sync(w);
+    assert!(visible(w));
+    assert!(!w.query::<&Text>().iter(w).any(|text| text.0.starts_with("Choose a food")));
+    w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
+    sync(w);
+    assert!(!visible(w));
+    w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
+    let mut settings = settings_runtime::tests::test_state(&std::env::temp_dir());
+    settings.draft.gameplay.contextual_hints = false;
+    settings.applied.gameplay.contextual_hints = false;
+    w.insert_resource(settings);
+    sync(w);
+    assert!(!visible(w));
+    w.remove_resource::<settings_runtime::PlayerSettingsState>();
+    sync(w);
+    assert!(visible(w));
+    w.resource_mut::<State>().put_away();
+    sync(w);
+    assert!(!visible(w));
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn basket_ring_follows_tile_centers_on_terrain_reuses_assets_and_clears() {
+    use bevy::mesh::VertexAttributeValues;
+    let mut w = World::new();
+    w.init_resource::<Assets<Mesh>>();
+    w.init_resource::<Assets<StandardMaterial>>();
+    let terrain = alife_world::island_v2_terrain();
+    let mut surface = creature_grounding::RenderedTerrainSurface::from_meshes(std::iter::empty(), 1.);
+    surface.set_surface(Some(terrain.surface().clone()));
+    w.insert_resource(surface);
+    let tile = VoxelTileCoord::new(4, 7);
+    island_feedback::sync_basket(&mut w, Some(tile));
+    let (entity, mesh) = w.query::<(Entity, &Mesh3d)>().single(&w).unwrap();
+    let handle = mesh.0.clone();
+    let pick = w.get::<bevy::picking::Pickable>(entity).unwrap();
+    assert!(!pick.should_block_lower && !pick.is_hoverable);
+    // An unchanged destination must leave the existing culling bounds intact.
+    use bevy::camera::primitives::Aabb;
+    w.entity_mut(entity).insert(Aabb::from_min_max(Vec3::ZERO, Vec3::ONE));
+    for x in [4, 9] {
+        island_feedback::sync_basket(&mut w, Some(VoxelTileCoord::new(x, 7)));
+        assert_eq!(w.get::<Mesh3d>(entity).unwrap().0, handle);
+        assert_eq!(w.get::<Aabb>(entity).is_some(), x == 4);
+        let meshes = w.resource::<Assets<Mesh>>();
+        let mesh = meshes.get(&handle).unwrap();
+        let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
+        let p = Vec3::from_array(points[0]);
+        let q = Vec3::from_array(points[points.len() / 2 - 1]);
+        assert!(((p + q) * 0.5).xz().distance(Vec2::new(x as f32 + 0.5, 7.5)) < 0.001);
+        assert!((p.y - terrain.surface().height(p.x, p.z).unwrap() - 0.055).abs() < 0.001);
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(w.resource::<Assets<StandardMaterial>>().len(), 1);
+    }
+    island_feedback::sync_basket(&mut w, None);
+    assert!(w.get::<Mesh3d>(entity).is_none());
+}
+
+#[test]
 fn feed_contextual_target_resolves_bogus_hover_only_for_selected_creature_and_never_redirects_explicit_placement() {
     let mut world = authoritative_world();
     let agent_id = world.entity_id("agent").unwrap();
@@ -533,6 +659,10 @@ fn feed_contextual_target_resolves_bogus_hover_only_for_selected_creature_and_ne
     let creature_ref = reference(StableVoxelRefKind::Creature, Some(agent_id));
     let valid_tile = tile_ref(4, 7);
     let blocked_tile = tile_ref(10, 10);
+    let mut dock = State { feed_open: true, feed_aim: Some(blocked_tile), ..default() };
+    assert_eq!(food_destination(&dock, Some(valid_tile), Some(agent_id), &world), None);
+    dock.feed_aim = None;
+    assert_eq!(food_destination(&dock, Some(blocked_tile), Some(agent_id), &world), None);
 
     // Selected living creature + bogus/blocked hover falls back to creature's offering tile.
     let fallback = contextual_target(Action::Food, Some(creature_ref), Some(blocked_tile), None, &world);

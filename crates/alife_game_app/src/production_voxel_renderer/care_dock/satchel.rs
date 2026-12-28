@@ -15,6 +15,8 @@ pub(super) struct Drawer {
     reveal: Option<WorldEntityId>,
     message: Option<&'static str>,
     reader: MessageCursor<ActionRequest>,
+    #[cfg(feature = "gpu-runtime")]
+    pub(super) taken: Option<(WorldEntityId, &'static str)>,
 }
 
 #[derive(Component)]
@@ -260,6 +262,33 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
     world.entity_mut(hint).insert(TextColor(Color::srgb_u8(223, 184, 146)));
 }
 
+// Only a successful take reaches here. A held fruit cannot pass orchard_offering
+// yet, and loose pears share the same variety as a real harvest.
+#[cfg(feature = "gpu-runtime")]
+fn take_hint(scene: &alife_world::HeadlessWorld, id: WorldEntityId) -> Option<&'static str> {
+    use alife_world::FoodVariety::{Fruit, LanternPear};
+    match scene.entity(id)?.kind {
+        WorldObjectKind::Food
+            if scene.ecology().orchard_beds.iter().any(|bed| bed.last_fruit == Some(id) && !bed.offered)
+                && scene.island_food(id).is_none_or(|f| matches!(f.visible_variety(), Fruit | LanternPear))
+                && scene.organism_registry().iter().any(|r| r.lifecycle().is_alive()) =>
+        {
+            Some("Set the pear down nearby. Select a creature and use the garden tool to offer it.")
+        }
+        #[cfg(feature = "production-voxel-frontend")]
+        WorldObjectKind::Token if scene.island_dressing_state()?.eggs.get(&id.raw())?.hatch_at != Tick::ZERO => {
+            let village = scene.village_snapshot();
+            let kiln = alife_world::sanctuary::Building::Kiln.asset();
+            village
+                .pieces
+                .iter()
+                .any(|(&n, p)| p.kind == kiln && village.progress(n) >= 1.)
+                .then_some("It can’t awaken while held. Click clear ground, then choose Load ball at the Kiln.")
+        }
+        _ => None,
+    }
+}
+
 #[cfg(feature = "gpu-runtime")]
 fn transfer(world: &mut World, id: WorldEntityId, taking: bool) -> Result<(), &'static str> {
     let point =
@@ -272,7 +301,9 @@ fn transfer(world: &mut World, id: WorldEntityId, taking: bool) -> Result<(), &'
             return Err("Free your hand before taking an item.");
         }
         r.runtime.take_stored_item(id, point).map_err(|_| "Find some clear ground and try again.")?;
+        let hint = take_hint(r.runtime.world(), id);
         world.resource_mut::<god_hand::HandInteraction>().pin(id);
+        world.resource_mut::<State>().drawer.taken = hint.map(|text| (id, text));
     } else {
         if !r.runtime.world().can_store_held_item(id) {
             return Err("Only loose food, tools, toys and clay balls fit here.");
@@ -356,7 +387,8 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
         world.resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::Escape);
         action = Some(Button::Close);
     }
-    if open && !over && click && action.is_none() {
+    let dismissed = open && !over && click && action.is_none();
+    if dismissed {
         world.resource_mut::<State>().drawer.open = false;
     }
     if let Some(cmd) = action {
@@ -402,10 +434,20 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
         };
     }
     // Escape is consumed above. Only a pointer over the UI should still own the cursor.
-    Event { captured: over || (action.is_some() && !escape), acted: action.is_some() }
+    // Clicking outside closes the drawer without grabbing the object behind it.
+    // Still allow a direct click on another visible tool.
+    Event { captured: dismissed || over || (action.is_some() && !escape), acted: action.is_some() }
 }
 
 pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
+    // Retire even behind another screen. A later pickup (or restored hold)
+    // of this same item is not a new satchel take.
+    #[cfg(feature = "gpu-runtime")]
+    if let Some((id, _)) = world.resource::<State>().drawer.taken {
+        if hidden || world.get_resource::<god_hand::HandInteraction>().and_then(|h| h.held) != Some(id) {
+            world.resource_mut::<State>().drawer.taken = None;
+        }
+    }
     // Shaper owns input while open, so collect() cannot close the drawer
     // during this switch. Do not let a hidden inventory reclaim Escape.
     #[cfg(feature = "production-voxel-frontend")]
@@ -567,6 +609,51 @@ mod tests {
         assert_eq!(food_detail(HoneyMelon, Aging, 2), "Aging · 2 bites");
         assert_eq!(food_detail(SpoiledFood, Spoiled, 1), "Causes discomfort");
         assert_eq!(food_detail(VenomPuffShroom, Fresh, 1), "Causes discomfort");
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn only_an_unoffered_harvest_gets_the_garden_hint() {
+        let mut scene = super::super::tests::authoritative_world();
+        let tile = VoxelTileCoord::new(4, 4);
+        scene.tend_orchard(tile).unwrap();
+        for _ in 0..440 {
+            scene.try_advance_tick().unwrap();
+        }
+        let alife_world::orchard::OrchardReceipt::Picked(pear) = scene.tend_orchard(tile).unwrap() else {
+            panic!("expected ripe fruit");
+        };
+        let loose = scene.spawn_player_food(Vec3f::new(7., 5., 0.), alife_world::FoodVariety::Fruit).unwrap();
+        let toy = scene.spawn_toy("toy", Vec3f::new(7., 7., 0.), true).unwrap();
+        assert_eq!(take_hint(&scene, loose), None);
+        assert_eq!(take_hint(&scene, toy), None);
+        let who = scene.entity_id("agent").unwrap();
+        scene.begin_player_hold(pear).unwrap();
+        assert_eq!(scene.orchard_offering(who), None);
+        assert!(take_hint(&scene, pear).unwrap().contains("garden tool"));
+        scene.release_player_hold().unwrap();
+        assert_eq!(scene.offer_orchard_fruit(who, harvest_tile(&scene, who).unwrap()).unwrap(), pear);
+        assert_eq!(take_hint(&scene, pear), None);
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
+    #[test]
+    fn retrieved_clay_ball_points_to_loading_without_claiming_a_birth() {
+        let config = alife_world::CanonicalNewGameConfig::phase3(20261222, 2).unwrap();
+        let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut scene = alife_world::create_canonical_new_game(&config, &foundation).unwrap().world;
+        scene.enable_island_v2_for_new_game().unwrap();
+        let village = scene.village_snapshot();
+        let studio = village.pieces.iter().find_map(|(&id, p)| (p.kind == "studio").then_some(id)).unwrap();
+        let mut form = bevy_ferracotta::ferracotta_core::CreatureBlueprint::preset_biped();
+        form.auto_generate_variants();
+        let ball = scene.create_studio_ball(studio, form.into()).unwrap();
+        scene.begin_player_hold(ball).unwrap();
+        scene.store_held_item(ball).unwrap();
+        assert_eq!(take_hint(&scene, ball), None);
+        scene.take_stored_item(ball, None).unwrap();
+        let hint = take_hint(&scene, ball).unwrap();
+        assert!(hint.contains("while held") && hint.contains("Load ball") && hint.contains("Kiln"));
     }
 
     #[test]

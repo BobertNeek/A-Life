@@ -121,6 +121,49 @@ fn composer_pictograms_controls_and_inline_or_worker_completions() {
 }
 
 #[test]
+fn missing_source_can_keep_a_draft_through_reselection_without_speaking() {
+    let mut w = World::new();
+    let mut s = state();
+    let draft = "Pip, look at the pears";
+    s.prepare_typed_speech_fixture(draft);
+    s.input_error = Some("No speaking spot.");
+    s.input_cue = SpeechInputCue::MissingSpot;
+    s.address_selected = true;
+    w.insert_resource(s);
+    w.init_resource::<ButtonInput<MouseButton>>();
+    spawn(&mut w);
+    adapt(&mut w);
+    let keep = w.query::<(Entity, &Control)>().iter(&w).find(|(_, c)| **c == Control::KeepDraft).unwrap().0;
+    assert_eq!(w.get::<Node>(keep).unwrap().display, Display::Flex);
+    assert!(w.query_filtered::<&Node, With<WordButton>>().iter(&w).all(|n| n.display == Display::None));
+    w.entity_mut(keep).insert(UiPointer::Pressed);
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    collect_available_input(&mut w, true, false);
+    let action = w.resource_mut::<InputState>().pending.take();
+    assert_eq!(action, Some(Control::KeepDraft));
+    let mut keys = ButtonInput::default();
+    keys.press(KeyCode::Enter);
+    let mut s = w.resource_mut::<ProductionConversationLineageUiState>();
+    assert!(!edit_player_speech_input(&mut s, &keys, [].iter(), action));
+    assert!(!s.input_open && s.input.is_empty() && s.kept_draft.as_deref() == Some(draft));
+    assert!(s.last_player_emission.is_none());
+    s.open_player_speech_input();
+    assert_eq!(s.input, draft);
+    assert!(s.address_selected && s.kept_draft.is_none() && s.input_error.is_none());
+    adapt(&mut w);
+    assert_eq!(w.get::<Node>(keep).unwrap().display, Display::None);
+    let mut s = w.resource_mut::<ProductionConversationLineageUiState>();
+    // A stale access request cannot close an ordinary draft.
+    assert!(!edit_player_speech_input(&mut s, &keys, [].iter(), action));
+    assert!(s.input_open && s.input == draft);
+    s.input_cue = SpeechInputCue::MissingSpot;
+    assert!(!edit_player_speech_input(&mut s, &keys, [].iter(), action));
+    s.reset_after_runtime_load("different", &Default::default(), &[], None);
+    s.open_player_speech_input();
+    assert!(s.input.is_empty());
+}
+
+#[test]
 fn cancel_or_escape_wins_send_and_edits_without_replay_into_a_reopened_draft() {
     let request = |app: &mut App, action: AccessibleAction, target: Entity, val: Option<&str>| {
         app.world_mut().write_message(ActionRequest(accesskit::ActionRequest {

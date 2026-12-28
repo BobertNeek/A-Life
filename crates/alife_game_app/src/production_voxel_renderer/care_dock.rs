@@ -211,6 +211,11 @@ impl State {
         self.captured || self.drawer.open || self.garden_armed || self.hand_focus.is_some()
     }
 
+    #[cfg(feature = "production-voxel-frontend")]
+    pub(super) fn owns_ground_press(&self) -> bool {
+        self.drawer.open || self.garden_armed || self.feed_open || self.release_gate
+    }
+
     pub(super) fn camera_keys_allowed(&self) -> bool {
         !self.feed_open
     }
@@ -280,6 +285,8 @@ struct Hotkey(crate::player_settings::GameAction);
 #[derive(Component)]
 struct FeedPicker;
 #[derive(Component)]
+struct FeedHint;
+#[derive(Component)]
 struct FeedChoice(usize);
 #[derive(Resource)]
 struct Icons(BTreeMap<&'static str, Handle<Image>>);
@@ -287,6 +294,7 @@ struct Icons(BTreeMap<&'static str, Handle<Image>>);
 struct DockLabelCache {
     keys: [&'static str; 9],
     ball: bool,
+    retarget: bool,
     evidence: [Option<&'static str>; 7],
 }
 
@@ -412,14 +420,39 @@ fn spawn_feed_picker(world: &mut World, parent: Entity) {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
                 bottom: percent(115),
-                flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(4.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: px(5),
                 padding: UiRect::all(Val::Px(5.0)),
                 ..skin::border(1.5, 10.0)
             },
             BackgroundColor(skin::PANEL),
             BorderColor::all(skin::BRONZE),
             ChildOf(parent),
+        ))
+        .id();
+    const RETARGET: &str = "No clear spot. Press Esc,\nclick open ground, then Feed.";
+    let mut hint = skin::label(Role::Status, RETARGET);
+    hint.set_live(accesskit::Live::Polite);
+    hint.set_hidden();
+    world.spawn((
+        FeedHint,
+        Text::new(RETARGET),
+        TextColor(skin::IVORY),
+        TextFont::from_font_size(14.),
+        TextLayout::justify(Justify::Center),
+        hint,
+        Node { display: Display::None, ..default() },
+        FocusPolicy::Pass,
+        bevy::picking::Pickable::IGNORE,
+        ChildOf(picker),
+    ));
+    let row = world
+        .spawn((
+            Node { column_gap: px(4), ..default() },
+            FocusPolicy::Pass,
+            bevy::picking::Pickable::IGNORE,
+            ChildOf(picker),
         ))
         .id();
     for (idx, (label, _)) in BASKET.into_iter().enumerate() {
@@ -429,13 +462,13 @@ fn spawn_feed_picker(world: &mut World, parent: Entity) {
                 UiPointer::None,
                 FocusPolicy::Block,
                 skin::label(Role::Button, label),
-                skin::button(52.0, 31.0),
+                Node { border: UiRect::all(px(2)), ..skin::button(62., 34.) },
                 BackgroundColor(skin::WELL),
                 BorderColor::all(skin::SEAM),
-                ChildOf(picker),
+                ChildOf(row),
             ))
             .id();
-        world.spawn((skin::text(label, 13.0), ChildOf(btn)));
+        world.spawn((skin::text(label, 15.0), ChildOf(btn)));
     }
 }
 
@@ -878,6 +911,19 @@ pub(super) fn contextual_target(
     })
 }
 
+// Match take_feed_choice and the dispatcher's live selection/follow. Only a
+// keyboard opening remembers a pointer, and only until this basket closes.
+#[cfg(any(feature = "gpu-runtime", test))]
+fn food_destination(
+    dock: &State,
+    selected: Option<StableVoxelObjectRef>,
+    followed: Option<WorldEntityId>,
+    live: &alife_world::HeadlessWorld,
+) -> Option<VoxelTileCoord> {
+    let aim = if dock.feed_open { dock.feed_aim } else { None };
+    food_tile(contextual_target(Action::Food, selected, aim, followed, live))
+}
+
 #[cfg(any(feature = "gpu-runtime", test))]
 fn near_creature(x: f32, z: f32, yaw: f32) -> impl Iterator<Item = VoxelTileCoord> {
     [0.0, 0.8, -0.8, 1.6, -1.6].into_iter().map(move |offset| {
@@ -1139,10 +1185,10 @@ pub(super) fn sync(world: &mut World) {
     let selected = world.resource::<Fvr03ProductionVoxelSelectionResource>().selected;
     world.resource_mut::<State>().observe_selection(selected);
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
-    let (debug, error) = (ux.debug_mode, ux.last_error.is_some());
+    let (debug, error, help) = (ux.debug_mode, ux.last_error.is_some(), ux.show_help);
     let size = menu::ui_layout_size(world);
     let dock = dock_size(size);
-    let (show_care_dock, hud_opacity, high_contrast) = world
+    let (show_care_dock, hud_opacity, high_contrast, hints) = world
         .get_resource::<super::settings_runtime::PlayerSettingsState>()
         .map(|s| {
             let l = s.live_preview();
@@ -1150,17 +1196,24 @@ pub(super) fn sync(world: &mut World) {
                 l.interface.show_care_dock,
                 f32::from(l.interface.hud_opacity_percent.clamp(25, 100)) / 100.0,
                 l.accessibility.high_contrast_mode,
+                l.gameplay.contextual_hints,
             )
         })
-        .unwrap_or((true, 1.0, false));
+        .unwrap_or((true, 1.0, false, true));
     let safe_bottom = dock_bottom(world, size);
     let hidden = debug || (!show_care_dock && !world.resource::<State>().drawer.open) || station_open(world);
     #[cfg(feature = "production-voxel-frontend")]
     let hidden = hidden || world.get_resource::<super::shaper::Tray>().is_some_and(|t| t.active());
-    let (feed_open, feed_focus) = {
-        let s = world.resource::<State>();
-        (s.feed_open && !hidden, s.feed_focus)
-    };
+    let s = world.resource::<State>();
+    let feed_open = s.feed_open
+        && !hidden
+        && !s.drawer.open
+        && !world.get_resource::<menu::MenuState>().is_some_and(|m| menu::is_open(m) || menu::is_captured(m));
+    #[cfg(feature = "gpu-runtime")]
+    let feed_open = feed_open
+        && !world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|c| c.blocks_world_shortcuts());
+    let feed_focus = s.feed_focus;
+    let show_aim = feed_open && !s.tools_suspended && !help && hints;
 
     for mut n in world.query_filtered::<&mut Node, With<FeedPicker>>().iter_mut(world) {
         set_display_if_changed(&mut n, if feed_open { Display::Flex } else { Display::None });
@@ -1168,8 +1221,19 @@ pub(super) fn sync(world: &mut World) {
     for (c, i, mut fill, mut border) in
         world.query::<(&FeedChoice, &UiPointer, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
     {
-        fill.set_if_neq(BackgroundColor(if *i == UiPointer::Hovered { skin::HOVER } else { skin::WELL }));
-        border.set_if_neq(BorderColor::all(if c.0 == feed_focus { skin::BRONZE } else { skin::SEAM }));
+        let focused = c.0 == feed_focus;
+        fill.set_if_neq(BackgroundColor(skin::button_color(*i, focused)));
+        border.set_if_neq(BorderColor::all(if focused {
+            if high_contrast {
+                Color::WHITE
+            } else {
+                skin::AMBER
+            }
+        } else if *i != UiPointer::None {
+            skin::IVORY
+        } else {
+            skin::SEAM
+        }));
     }
     for (mut node, mut vis, mut acc, mut bg, mut border) in world.query_filtered::<(&mut Node, &mut Visibility, &mut AccessibilityNode, &mut BackgroundColor, &mut BorderColor), With<DockRoot>>().iter_mut(world) {
         let left = Val::Px(((size.x - dock.x) / 2.0).max(0.0));
@@ -1182,7 +1246,6 @@ pub(super) fn sync(world: &mut World) {
         vis.set_if_neq(if hidden { Visibility::Hidden } else { Visibility::Inherited });
     }
     satchel::sync(world, dock, hidden);
-    notice::sync(world, size, hidden);
     sync_keys(world, key_width(dock.x));
 
     #[cfg(feature = "gpu-runtime")]
@@ -1196,7 +1259,7 @@ pub(super) fn sync(world: &mut World) {
     #[cfg(not(feature = "gpu-runtime"))]
     let selected_ball = None::<bool>;
     #[cfg(feature = "gpu-runtime")]
-    let availability = world
+    let (availability, destination) = world
         .get_non_send::<ProductionGpuBrainRuntimeResource>()
         .map(|r| {
             let live = r.runtime.world();
@@ -1208,19 +1271,44 @@ pub(super) fn sync(world: &mut World) {
             let creature = care_creature.is_some();
             let recipient = care_creature.and_then(|c| care_target(live, Some(c))).map(|(org, _)| org);
             let free_toy = live.can_offer_player_play(recipient);
-            [
-                contextual_target(Action::Food, selected, None, followed, live).is_some(),
-                creature,
-                selected_ball.unwrap_or(creature && free_toy),
-                creature,
-                creature,
-                creature,
-                world.contains_resource::<ProductionConversationLineageUiState>(),
-            ]
+            let destination = food_destination(world.resource::<State>(), selected, followed, live);
+            (
+                [
+                    destination.is_some(),
+                    creature,
+                    selected_ball.unwrap_or(creature && free_toy),
+                    creature,
+                    creature,
+                    creature,
+                    world.contains_resource::<ProductionConversationLineageUiState>(),
+                ],
+                destination,
+            )
         })
-        .unwrap_or([false; 7]);
+        .unwrap_or(([false; 7], None));
     #[cfg(not(feature = "gpu-runtime"))]
-    let availability = [false; 7];
+    let (availability, destination) = ([false; 7], None::<VoxelTileCoord>);
+
+    // Reuse the availability probe. The world still resolves and validates
+    // the request at choice time, including movement since the last frame.
+    #[cfg(feature = "gpu-runtime")]
+    island_feedback::sync_basket(world, destination.filter(|_| show_aim));
+    let retarget = show_aim && destination.is_none();
+    if world.resource::<DockLabelCache>().retarget != retarget {
+        world.resource_mut::<DockLabelCache>().retarget = retarget;
+        for (mut node, mut label) in
+            world.query_filtered::<(&mut Node, &mut AccessibilityNode), With<FeedHint>>().iter_mut(world)
+        {
+            set_display_if_changed(&mut node, if retarget { Display::Flex } else { Display::None });
+            if retarget {
+                label.clear_hidden();
+            } else {
+                label.set_hidden();
+            }
+        }
+    }
+    let suppress_prompt = world.resource::<State>().feed_open && (!show_aim || destination.is_none());
+    notice::sync(world, size, hidden || suppress_prompt);
 
     #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_mut))]
     let mut evidence = world.resource::<State>().evidence;
@@ -1229,7 +1317,7 @@ pub(super) fn sync(world: &mut World) {
         use crate::production_conversation_lineage_ui::SpeechInputCue;
         evidence[Action::Speech.index()] = match conv.speech_input_cue() {
             SpeechInputCue::Pending => Evidence::Queued,
-            SpeechInputCue::Failed => Evidence::Rejected,
+            SpeechInputCue::Failed | SpeechInputCue::MissingSpot => Evidence::Rejected,
             SpeechInputCue::Unavailable => Evidence::Unavailable,
             SpeechInputCue::None => evidence[Action::Speech.index()],
         };

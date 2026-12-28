@@ -571,6 +571,7 @@ pub(crate) enum SpeechInputCue {
     None,
     Pending,
     Failed,
+    MissingSpot,
     Unavailable,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,6 +590,9 @@ pub struct ProductionConversationLineageUiState {
     input_cue: SpeechInputCue,
     input_error: Option<&'static str>,
     input: String,
+    // Only the player's explicit Keep draft action parks words. Never carry
+    // them into a different world, a rename, or an automatic dispatch.
+    kept_draft: Option<String>,
     address_selected: bool,
     muted: bool,
     narration: NarrationDisplayFrequency,
@@ -665,6 +669,7 @@ impl ProductionConversationLineageUiState {
         self.input_cue = SpeechInputCue::None;
         self.input_error = None;
         self.input.clear();
+        self.kept_draft = None;
         self.last_player_emission = None;
         self.last_player_receipt = None;
         self.last_creature_receipt = None;
@@ -706,7 +711,7 @@ impl ProductionConversationLineageUiState {
         self.input_error = None;
         self.input_open = true;
         self.input_help_open = false;
-        self.input.clear();
+        self.input = self.kept_draft.take().unwrap_or_default();
         self.status = "Player speech input opened at the Hand".into();
     }
     fn accept_player_speech_translation(&mut self) {
@@ -1506,6 +1511,22 @@ fn edit_player_speech_input<'a>(
         messages.for_each(drop);
         return false;
     }
+    if control == Some(composer::Control::KeepDraft) {
+        messages.for_each(drop);
+        if state.input_open
+            && !state.input_help_open
+            && state.naming.is_none()
+            && state.input_cue == SpeechInputCue::MissingSpot
+            && !state.input.trim().is_empty()
+        {
+            state.kept_draft = Some(std::mem::take(&mut state.input));
+            state.input_open = false;
+            state.input_cue = SpeechInputCue::None;
+            state.input_error = None;
+            state.status = "Draft kept. Select a spot, then reopen speech.".into();
+        }
+        return false;
+    }
     if control == Some(composer::Control::Send) {
         messages.for_each(drop);
         return !state.input.trim().is_empty();
@@ -1521,7 +1542,7 @@ fn edit_player_speech_input<'a>(
     if bs || state.input.len() != previous_len {
         state.input_help_open = false;
         state.input_error = None;
-        if state.input_cue == SpeechInputCue::Failed {
+        if matches!(state.input_cue, SpeechInputCue::Failed | SpeechInputCue::MissingSpot) {
             state.input_cue = SpeechInputCue::None;
         }
     }
@@ -1636,8 +1657,8 @@ fn send_player_speech(
     let pos = match player_speech_position(selection, runtime.world()) {
         Ok(p) => p,
         Err(msg) => {
-            state.input_cue = SpeechInputCue::Failed;
-            state.input_error = Some(msg);
+            state.input_cue = SpeechInputCue::MissingSpot;
+            state.input_error = Some("No speaking spot. Keep the draft, select a place, then reopen speech.");
             state.status = format!("Speech failed: {msg}");
             return Ok(());
         }

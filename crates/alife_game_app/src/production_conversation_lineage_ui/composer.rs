@@ -26,6 +26,7 @@ pub(crate) enum Control {
     Send,
     Cancel,
     Help,
+    KeepDraft,
     Word(Word),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +173,7 @@ pub(crate) fn spawn(world: &mut World) {
     for control in CONTROLS {
         let (icon, label) = match control {
             Control::Word(w) => (w.token(), w.token()),
+            Control::KeepDraft => unreachable!("draft recovery is in the word row"),
             Control::Address => ("broadcast", "Address: nearby listeners or a name in your draft. Tab toggles selected creature; a name takes precedence."),
             Control::Send => ("send", "Send speech. Enter."),
             Control::Cancel => ("cancel", "Cancel and discard draft. Escape."),
@@ -238,6 +240,29 @@ pub(crate) fn spawn(world: &mut World) {
     pal.height = Val::Px(34.0);
     pal.flex_shrink = 0.0;
     let palette = world.spawn((PhrasePalette, pal, ChildOf(root))).id();
+    // While speech owns input the player can't select a new source. Make
+    // that round trip explicit, without sending or losing the draft.
+    let keep = world
+        .spawn((
+            Control::KeepDraft,
+            UiPointer::None,
+            FocusPolicy::Block,
+            BackgroundColor(Color::srgb(0.16, 0.26, 0.25)),
+            bevel(true),
+            a11y(Role::Button, "Keep draft and return to the island to select another speaking spot"),
+            Node {
+                display: Display::None,
+                width: Val::Percent(100.0),
+                height: px(34.),
+                border_radius: BorderRadius::all(px(10.)),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            ChildOf(palette),
+        ))
+        .id();
+    world.spawn((ui_kit::live_label("Keep draft", 15., ink::PORCELAIN), hidden_decor(), ChildOf(keep)));
     let mut vp = ui_kit::column(0.0);
     vp.width = Val::Percent(100.0);
     vp.flex_grow = 1.0;
@@ -341,8 +366,12 @@ fn collect_available_input(world: &mut World, open: bool, blocked: bool) {
         .next()
         .is_none_or(|w| w.focused);
     let down = world.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left);
-    let controls: Vec<_> =
-        world.query::<(Entity, &Control, &UiPointer)>().iter(world).map(|(e, c, i)| (e, *c, *i)).collect();
+    let controls: Vec<_> = world
+        .query::<(Entity, &Control, &UiPointer, Option<&Node>)>()
+        .iter(world)
+        .filter(|(_, _, _, n)| n.is_none_or(|n| n.display != Display::None))
+        .map(|(e, c, i, _)| (e, *c, *i))
+        .collect();
     let entry = world.query_filtered::<Entity, With<ProductionSpeechEntryPanel>>().iter(world).next();
     let actions = world.resource_scope(|world, mut input: Mut<InputState>| {
         world
@@ -381,6 +410,9 @@ fn collect_available_input(world: &mut World, open: bool, blocked: bool) {
                         d.preedit.clear();
                     }
                     st.input_error = None;
+                    if st.input_cue == SpeechInputCue::MissingSpot {
+                        st.input_cue = SpeechInputCue::None;
+                    }
                     st.input_help_open = false;
                 }
             }
@@ -575,7 +607,13 @@ pub(crate) fn adapt(world: &mut World) {
         let context = if naming {
             "Rename"
         } else if selected {
-            "Prefer selected"
+            if pw >= 550. {
+                "Prefer selected · Tab to switch"
+            } else {
+                "Prefer selected"
+            }
+        } else if pw >= 550. {
+            "Nearby listeners · Tab to switch"
         } else {
             "Nearby listeners"
         };
@@ -610,7 +648,13 @@ pub(crate) fn adapt(world: &mut World) {
 
     let empty = draft.trim().is_empty();
     for (ctrl, mut a, mut node) in world.query::<(&Control, &mut AccessibilityNode, &mut Node)>().iter_mut(world) {
-        let hide = (naming && *ctrl == Control::Address) || ((naming || help) && matches!(ctrl, Control::Word(_)));
+        let needs_spot = cue == SpeechInputCue::MissingSpot && !empty;
+        let hide = match ctrl {
+            Control::Address => naming,
+            Control::KeepDraft => naming || help || !needs_spot,
+            Control::Word(_) => naming || help || needs_spot,
+            _ => false,
+        };
         set_display_if_changed(&mut node, if hide { Display::None } else { Display::Flex });
         match *ctrl {
             Control::Address => {
@@ -651,7 +695,9 @@ pub(crate) fn adapt(world: &mut World) {
         let (icon, label) = match cue {
             SpeechInputCue::None => ("pending", "No speech dispatch pending"),
             SpeechInputCue::Pending => ("pending", "Speech translation pending; emission unconfirmed"),
-            SpeechInputCue::Failed => ("failed", err.unwrap_or("Speech could not be sent.")),
+            SpeechInputCue::Failed | SpeechInputCue::MissingSpot => {
+                ("failed", err.unwrap_or("Speech could not be sent."))
+            }
             SpeechInputCue::Unavailable => ("unavailable", "Speech unavailable."),
         };
         let status = world.query_filtered::<Entity, With<Status>>().single(world).expect("speech status");

@@ -1,4 +1,4 @@
-//! Brief, terrain-following feedback from physical placement and emitted speech.
+//! Terrain-following feedback for placement, basket aim and emitted speech.
 use super::*;
 use alife_world::{WildlifeMode, DEFAULT_SPEECH_HEARING_RADIUS};
 use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
@@ -66,6 +66,67 @@ fn update_ring_mesh(
 
 fn ring_material(base_color: Color) -> StandardMaterial {
     StandardMaterial { base_color, unlit: true, cull_mode: None, alpha_mode: AlphaMode::Blend, ..default() }
+}
+
+// Keep a direct handle so a closed basket needs no entity query. The
+// hand's PlacementRing and the basket have independent lifetimes.
+#[derive(Resource, Clone, Copy)]
+struct BasketRing {
+    entity: Entity,
+    tile: VoxelTileCoord,
+    surface_tick: bevy::ecs::change_detection::Tick,
+}
+
+pub(super) fn sync_basket(world: &mut World, destination: Option<VoxelTileCoord>) {
+    use creature_grounding::RenderedTerrainSurface;
+    const RADIUS: f32 = 0.46;
+    const WIDTH: f32 = 0.068;
+
+    let Some(tile) = destination.filter(|_| world.contains_resource::<RenderedTerrainSurface>()) else {
+        if let Some(ring) = world.remove_resource::<BasketRing>() {
+            if let Ok(entity) = world.get_entity_mut(ring.entity) {
+                entity.despawn();
+            }
+        }
+        return;
+    };
+    let surface_tick = world.resource_mut::<RenderedTerrainSurface>().last_changed();
+    let mut at = Vec3::new(tile.x as f32 + 0.5, 0., tile.z as f32 + 0.5);
+    let current = world.get_resource::<BasketRing>().copied();
+    if let Some((ring, mesh)) = current.and_then(|r| world.get::<Mesh3d>(r.entity).map(|mesh| (r, mesh))) {
+        if ring.tile == tile && ring.surface_tick == surface_tick {
+            return;
+        }
+        let handle = mesh.0.clone();
+        world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+            let terrain = world.resource::<RenderedTerrainSurface>();
+            at.y = terrain.height(at).unwrap_or_default();
+            if let Some(mut mesh) = meshes.get_mut(&handle) {
+                update_ring_mesh(&mut mesh, at, RADIUS, WIDTH, terrain);
+            }
+        });
+        // Vertex positions are in world space. Refresh the culling bounds too.
+        world.entity_mut(ring.entity).remove::<bevy::camera::primitives::Aabb>();
+        world.insert_resource(BasketRing { tile, surface_tick, ..ring });
+        return;
+    }
+    let terrain = world.resource::<RenderedTerrainSurface>();
+    at.y = terrain.height(at).unwrap_or_default();
+    let mesh = ring_mesh(at, RADIUS, WIDTH, terrain);
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+    let ink = world.resource_mut::<Assets<StandardMaterial>>().add(ring_material(Color::srgba(0.23, 0.94, 0.85, 0.9)));
+    let entity = world
+        .spawn((
+            Name::new("Basket destination"),
+            Mesh3d(mesh),
+            MeshMaterial3d(ink),
+            Transform::default(),
+            NotShadowCaster,
+            Fvr04ProductionRuntimeSceneRoot,
+            bevy::picking::Pickable::IGNORE,
+        ))
+        .id();
+    world.insert_resource(BasketRing { entity, tile, surface_tick });
 }
 
 #[allow(clippy::too_many_arguments)]
