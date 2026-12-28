@@ -1,13 +1,16 @@
 //! The package's Play shortcut owns a console. A failed launcher Island has no
 //! running world and must never acquire a substitute until the player chooses one.
 use super::{prepare_production_runtime, restore_production_runtime, run_prepared_window};
-use crate::production_voxel_frontend::{preflight_confirmed_world, validate_production_population_budget};
+use crate::production_voxel_frontend::{
+    preflight_confirmed_world, same_path_identity, validate_production_population_budget,
+};
 use crate::production_voxel_renderer::{menu, renderer_benchmark};
 use crate::{
     GameAppShellError, GpuDurableSaveManifest, GpuLiveBrainRuntime, GpuLoadedSaveManifest, GpuSaveManifestDigest,
     ProductionRunMode, ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, ProductionWorldSource,
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
@@ -38,19 +41,56 @@ fn inspect(launch: &ProductionVoxelLaunchConfig, path: &Path) -> Result<GpuLoade
             return Err(unavailable("World pointer is a reparse point"));
         }
     }
-    if !metadata.is_file() {
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(unavailable("World pointer is not a regular file"));
     }
     let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(path, &launch.app_launch.asset_root)?;
     manifest.published_journal_len(&loaded)?;
     let save = &loaded.save;
-    if save.config.brain_policy.policy != alife_core::PolicyBackend::NeuralClosedLoopGpu
-        || save.world.organism_records.is_none()
-    {
-        return Err(unavailable("World lacks a production GPU policy or organism records"));
+    if save.config.brain_policy.policy != alife_core::PolicyBackend::NeuralClosedLoopGpu {
+        return Err(unavailable("World lacks a production GPU policy"));
     }
-    let population = u16::try_from(save.creatures.len()).map_err(|_| unavailable("Unsupported saved population"))?;
+    let Some(records) = save.world.organism_records.as_deref() else {
+        return Err(unavailable("World lacks canonical organism records"));
+    };
+    let mut agent_entities = BTreeMap::new();
+    for object in &save.world.objects {
+        if object.kind != alife_world::WorldObjectKind::Agent {
+            continue;
+        }
+        let Some(organism_id) = object.organism_id else {
+            return Err(unavailable("World contains a resident without an organism ID"));
+        };
+        if agent_entities.insert(organism_id.raw(), object.id).is_some() {
+            return Err(unavailable("World contains duplicate resident organism IDs"));
+        }
+    }
+    let mut record_entities = BTreeMap::new();
+    for record in records {
+        if record_entities.insert(record.organism_id().raw(), record.world_entity_id()).is_some() {
+            return Err(unavailable("World contains duplicate organism records"));
+        }
+    }
+    let mut creature_ids = BTreeSet::new();
+    for creature in &save.creatures {
+        if !creature_ids.insert(creature.organism_id.raw()) {
+            return Err(unavailable("World contains duplicate creature summaries"));
+        }
+        if creature.brain_class != save.config.brain_class {
+            return Err(unavailable("World creature brain class disagrees with saved configuration"));
+        }
+    }
+    if agent_entities != record_entities
+        || creature_ids.len() != record_entities.len()
+        || !creature_ids.iter().all(|id| record_entities.contains_key(id))
+    {
+        return Err(unavailable("World resident records and creature summaries disagree"));
+    }
+    let population = u16::try_from(records.len()).map_err(|_| unavailable("Unsupported saved population"))?;
     validate_production_population_budget(launch.profile_id, population)?;
+    // Verify in-memory world restoration (including player holds, organism
+    // bindings, climate, and island life) without re-reading disk or assets.
+    save.restore_headless_world()?;
     Ok(loaded)
 }
 
@@ -70,13 +110,6 @@ fn launcher_save_failed(launch: &ProductionVoxelLaunchConfig, error: &GameAppShe
         _ => {}
     }
     let path = &launch.app_launch.save_path;
-    let Ok(save) = alife_world::PortableSaveFile::from_json_file(path) else { return true };
-    if launch.validate_resume(path, &save).is_err()
-        || save.validate_with_asset_root(&launch.app_launch.asset_root).is_err()
-    {
-        return true;
-    }
-    drop(save);
     inspect(launch, path).and_then(|loaded| launch.validate_resume(path, &loaded.save)).is_err()
 }
 
@@ -148,7 +181,10 @@ fn confirm_destination(
     choice: &Choice,
 ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
     let root = launch.world_data_directory().join("world-slots");
-    if !menu::recovery_world_paths(&root).iter().any(|(n, path)| *n == choice.number && path == &choice.path) {
+    if !menu::recovery_world_paths(&root)
+        .iter()
+        .any(|(n, path)| *n == choice.number && same_path_identity(path, &choice.path))
+    {
         return Err(unavailable("The selected World moved. Select it again."));
     }
     let loaded = inspect(launch, &choice.path)?;
@@ -196,7 +232,7 @@ fn prepare_choice(
     let loaded = confirm_destination(launch, choice)?;
     let (mut summary, save) = preflight_confirmed_world(launch, loaded)?;
     if summary.ui_settings.playback_mode() == ProductionRunMode::HeadlessMaxSpeed
-        || Path::new(&summary.ui_settings.runtime_save_path) != choice.path
+        || !same_path_identity(Path::new(&summary.ui_settings.runtime_save_path), &choice.path)
     {
         return Err(unavailable("Recovery requires the selected World in a graphical session"));
     }

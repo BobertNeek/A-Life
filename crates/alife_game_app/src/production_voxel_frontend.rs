@@ -22,18 +22,214 @@ fn invalid(message: impl Into<String>) -> GameAppShellError {
     GameAppShellError::InvalidProductionFrontend { message: message.into() }
 }
 
+pub(crate) const MANAGED_WORLD_SLOT_COUNT: usize = 6;
+
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let mut pending = Vec::new();
+    let mut cursor = path;
+    loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(_) => {
+                let mut base = fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+                for part in pending.into_iter().rev() {
+                    base.push(part);
+                }
+                return base;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    return path.to_path_buf();
+                };
+                let Some(parent) = cursor.parent() else {
+                    return path.to_path_buf();
+                };
+                pending.push(name.to_os_string());
+                cursor = parent;
+            }
+            Err(_) => return path.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_path(path: &Path) -> PathBuf {
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+    fn lowercase_os(s: &OsStr) -> OsString {
+        if let Some(text) = s.to_str() {
+            OsString::from(text.to_lowercase())
+        } else {
+            let units: Vec<u16> = s
+                .encode_wide()
+                .map(|u| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u })
+                .collect();
+            OsString::from_wide(&units)
+        }
+    }
+    let mut out = OsString::new();
+    let mut ends_with_sep = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => {
+                    out.push(format!("{}:", (drive as char).to_ascii_lowercase()));
+                    ends_with_sep = false;
+                }
+                Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+                    out.push(r"\\");
+                    out.push(lowercase_os(server));
+                    out.push(r"\");
+                    out.push(lowercase_os(share));
+                    ends_with_sep = false;
+                }
+                _ => {
+                    out.push(lowercase_os(comp.as_os_str()));
+                    ends_with_sep = false;
+                }
+            },
+            Component::RootDir => {
+                out.push(r"\");
+                ends_with_sep = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.is_empty() && !ends_with_sep {
+                    out.push(r"\");
+                }
+                out.push("..");
+                ends_with_sep = false;
+            }
+            Component::Normal(part) => {
+                if !out.is_empty() && !ends_with_sep {
+                    out.push(r"\");
+                }
+                out.push(lowercase_os(part));
+                ends_with_sep = false;
+            }
+        }
+    }
+    PathBuf::from(out)
+}
+
+fn normalize_path_identity(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut lexical = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => match lexical.components().next_back() {
+                Some(std::path::Component::Normal(_)) => {
+                    lexical.pop();
+                }
+                Some(std::path::Component::RootDir) => {}
+                _ => lexical.push(comp.as_os_str()),
+            },
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+    // Canonicalize only the deepest existing parent prefix so OS path aliases
+    // match without following a symlink on the final file itself.
+    let resolved = if let Some(file_name) = lexical.file_name() {
+        let parent = lexical.parent().unwrap_or_else(|| Path::new(""));
+        canonicalize_existing_prefix(parent).join(file_name)
+    } else {
+        canonicalize_existing_prefix(&lexical)
+    };
+    #[cfg(windows)]
+    {
+        normalize_windows_path(&resolved)
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+pub(crate) fn same_path_identity(a: &Path, b: &Path) -> bool {
+    a == b || normalize_path_identity(a) == normalize_path_identity(b)
+}
+
+fn managed_world_slot_index(folder: &Path) -> Option<usize> {
+    let name = folder.file_name()?.to_str()?;
+    let digits = {
+        #[cfg(windows)]
+        {
+            let (prefix, rest) = name.split_at_checked("world-".len())?;
+            if !prefix.eq_ignore_ascii_case("world-") {
+                return None;
+            }
+            rest
+        }
+        #[cfg(not(windows))]
+        {
+            name.strip_prefix("world-")?
+        }
+    };
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let index = digits.parse::<usize>().ok()?;
+    (1..=MANAGED_WORLD_SLOT_COUNT).contains(&index).then_some(index)
+}
+
 /// Only the profile's numbered sanctuary slots are player-owned save targets.
 /// A copied fixture or a retired slot must keep using a separate runtime file.
 pub(crate) fn managed_world_slot(profile: &Path, save: &Path) -> bool {
+    let file_ok = save.file_name().is_some_and(|s| {
+        #[cfg(windows)]
+        {
+            s.to_str().is_some_and(|name| name.eq_ignore_ascii_case("sanctuary.json"))
+        }
+        #[cfg(not(windows))]
+        {
+            s == "sanctuary.json"
+        }
+    });
+    if !file_ok {
+        return false;
+    }
     let Some(folder) = save.parent() else { return false };
-    save.file_name().is_some_and(|s| s == "sanctuary.json")
-        && folder.parent() == Some(profile.join("world-slots").as_path())
-        && folder
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix("world-"))
-            .and_then(|n| n.parse::<usize>().ok())
-            .is_some_and(|index| index > 0)
+    if managed_world_slot_index(folder).is_none() {
+        return false;
+    }
+    let Some(slots_dir) = folder.parent() else { return false };
+    let slots_leaf_ok = slots_dir.file_name().is_some_and(|s| {
+        #[cfg(windows)]
+        {
+            s.to_str().is_some_and(|name| name.eq_ignore_ascii_case("world-slots"))
+        }
+        #[cfg(not(windows))]
+        {
+            s == "world-slots"
+        }
+    });
+    if !slots_leaf_ok || !same_path_identity(slots_dir, &profile.join("world-slots")) {
+        return false;
+    }
+    for (path, expect_dir) in [(slots_dir, true), (folder, true), (save, false)] {
+        match fs::symlink_metadata(path) {
+            Ok(m) if is_reparse_point(&m) || (expect_dir && !m.is_dir()) || (!expect_dir && !m.is_file()) => {
+                return false;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -178,7 +374,7 @@ impl Fvr05ProductionUxSettings {
         let profile = launch.profile_id.label();
         let canonical = artifact_dir.join(format!("phase3-new-game-{}.json", save_metadata.deterministic_seed));
         let source = &launch.app_launch.save_path;
-        let runtime_save = if *source == canonical || managed_world_slot(&artifact_dir, source) {
+        let runtime_save = if same_path_identity(source, &canonical) || managed_world_slot(&artifact_dir, source) {
             source.clone()
         } else {
             let id = blake3::hash(save_metadata.save_id.as_bytes()).to_hex();
@@ -274,6 +470,10 @@ impl Fvr05ProductionUxSettings {
     /// and a failed read must not discard speech bindings held by the session.
     pub(crate) fn load_or_recover(path: &Path, mut fallback: Self) -> (Self, Option<String>) {
         let mut read = || -> Result<Self, GameAppShellError> {
+            let metadata = fs::symlink_metadata(path)?;
+            if is_reparse_point(&metadata) || !metadata.is_file() {
+                return Err(invalid("interface settings path must be a regular file"));
+            }
             let text = fs::read_to_string(path)?;
             let mut settings = match Self::from_json_str(&text) {
                 Ok(settings) => settings,
@@ -323,41 +523,55 @@ impl Fvr05ProductionUxSettings {
         Ok(())
     }
 
-    fn prior_words(path: &Path, before_write: bool) -> Result<profile_words::Dictionaries, GameAppShellError> {
+    fn read_prior_profile(path: &Path) -> Result<(profile_words::Dictionaries, Option<Vec<u8>>), GameAppShellError> {
+        match fs::symlink_metadata(path) {
+            Ok(m) if is_reparse_point(&m) || !m.is_file() => {
+                return Err(invalid("interface settings path must be a regular file"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Default::default(), None)),
+            Err(e) => return Err(e.into()),
+        }
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Default::default(), None)),
             Err(e) => return Err(e.into()),
         };
         let text = std::str::from_utf8(&bytes).ok();
         if let Some(prior) = text.and_then(|s| Self::from_json_str(s).ok()) {
-            return Ok(prior.speech_word_bindings_by_save);
+            return Ok((prior.speech_word_bindings_by_save, None));
         }
-        if before_write {
-            preserve_invalid_profile(path, &bytes)?;
-        }
-        Ok(text.map(profile_words::recover).unwrap_or_default())
+        Ok((text.map(profile_words::recover).unwrap_or_default(), Some(bytes)))
     }
 
     #[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
     pub(crate) fn recover_speech_bindings(&mut self, path: &Path) -> Result<(), GameAppShellError> {
-        self.merge_speech_bindings(&Self::prior_words(path, false)?)
+        self.merge_speech_bindings(&Self::read_prior_profile(path)?.0)
     }
 
     // Atomic replacement changes the profile's file identity. Hold a stable
     // sibling from the read through publication. The OS releases it on exit.
-    fn lock_profile(path: &Path) -> Result<(fs::File, profile_words::Dictionaries), GameAppShellError> {
+    fn lock_profile(
+        path: &Path,
+    ) -> Result<(fs::File, profile_words::Dictionaries, Option<Vec<u8>>), GameAppShellError> {
         if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.with_added_extension("lock"))?;
+        let lock_path = path.with_added_extension("lock");
+        match fs::symlink_metadata(&lock_path) {
+            Ok(m) if is_reparse_point(&m) || !m.is_file() => {
+                return Err(invalid("interface settings lock path must be a regular file"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
         match lock.try_lock() {
-            Ok(()) => Ok((lock, Self::prior_words(path, true)?)),
+            Ok(()) => {
+                let (words, invalid_bytes) = Self::read_prior_profile(path)?;
+                Ok((lock, words, invalid_bytes))
+            }
             Err(fs::TryLockError::WouldBlock) => Err(invalid("Another session is saving this profile. Retry Save.")),
             Err(fs::TryLockError::Error(error)) => Err(error.into()),
         }
@@ -366,19 +580,31 @@ impl Fvr05ProductionUxSettings {
     #[cfg(any(feature = "bevy-app", test))]
     pub(crate) fn write_profile(&mut self, path: &Path, cleared_save: Option<&str>) -> Result<(), GameAppShellError> {
         self.validate()?;
-        let (_lock, mut prior) = Self::lock_profile(path)?;
+        let (_lock, mut prior, invalid_bytes) = Self::lock_profile(path)?;
         if let Some(id) = cleared_save {
             prior.remove(id);
         }
-        self.merge_speech_bindings(&prior)?;
-        crate::player_settings::write_settings_atomic(path, &serde_json::to_string_pretty(self)?)
+        let mut next = self.clone();
+        next.merge_speech_bindings(&prior)?;
+        let json = serde_json::to_string_pretty(&next)?;
+        if let Some(bytes) = invalid_bytes {
+            preserve_invalid_profile(path, &bytes)?;
+        }
+        alife_storage::write_atomic(path, json.as_bytes())?;
+        *self = next;
+        Ok(())
     }
 
     /// Explicitly replace the complete file. Live sessions use write_profile.
     pub fn to_json_file(&self, path: impl AsRef<Path>) -> Result<(), GameAppShellError> {
+        let path = path.as_ref();
         let json = self.to_json_string_pretty()?;
-        let (_lock, _) = Self::lock_profile(path.as_ref())?;
-        crate::player_settings::write_settings_atomic(path.as_ref(), &json)
+        let (_lock, _, invalid_bytes) = Self::lock_profile(path)?;
+        if let Some(bytes) = invalid_bytes {
+            preserve_invalid_profile(path, &bytes)?;
+        }
+        alife_storage::write_atomic(path, json.as_bytes())?;
+        Ok(())
     }
     pub fn overlay_labels(&self) -> Vec<&'static str> {
         self.enabled_overlays.iter().map(|o| o.label()).collect()
@@ -388,23 +614,32 @@ impl Fvr05ProductionUxSettings {
 // Preserve even non-UTF8 input. An occupied or partial backup from an earlier
 // attempt is evidence of its own and must not block the next checkpoint.
 fn preserve_invalid_profile(path: &Path, bytes: &[u8]) -> Result<(), GameAppShellError> {
-    use std::io::Write;
     let base = path.with_added_extension(format!("invalid-{}", blake3::hash(bytes)));
     let mut backup = base.clone();
     let mut suffix = 0u64;
     loop {
-        match fs::File::create_new(&backup) {
-            Ok(mut file) => {
-                file.write_all(bytes)?;
-                file.sync_all()?;
-                return Ok(());
+        match fs::symlink_metadata(&backup) {
+            Ok(m) => {
+                if m.is_file() && !is_reparse_point(&m) && fs::read(&backup).is_ok_and(|prior| prior == bytes) {
+                    return Ok(());
+                }
+                suffix += 1;
+                backup = base.with_added_extension(suffix.to_string());
+                continue;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        match alife_storage::write_new_atomic(&backup, bytes) {
+            Ok(()) => return Ok(()),
             Err(e) => {
                 let existing = fs::symlink_metadata(&backup);
                 if existing.is_err() && e.kind() != std::io::ErrorKind::AlreadyExists {
                     return Err(e.into());
                 }
-                if existing.is_ok_and(|m| m.is_file()) && fs::read(&backup).is_ok_and(|prior| prior == bytes) {
+                if existing.is_ok_and(|m| m.is_file() && !is_reparse_point(&m))
+                    && fs::read(&backup).is_ok_and(|prior| prior == bytes)
+                {
                     return Ok(());
                 }
                 suffix += 1;
@@ -824,10 +1059,35 @@ impl ProductionVoxelLaunchConfig {
 
     pub(crate) fn validate_resume(&self, path: &Path, save: &PortableSaveFile) -> Result<(), GameAppShellError> {
         if let ProductionWorldSource::Resume { seed } = self.world_source {
-            if path != self.island_path(seed)?
+            let Some(records) = save.world.organism_records.as_deref() else {
+                return Err(invalid("Island resume requires the matching exact GPU checkpoint"));
+            };
+            let record_ids: std::collections::BTreeSet<u64> = records.iter().map(|r| r.organism_id().raw()).collect();
+            let creature_ids: std::collections::BTreeSet<u64> =
+                save.creatures.iter().map(|c| c.organism_id.raw()).collect();
+            let has_exact_peer = save
+                .creatures
+                .iter()
+                .any(|c| c.gpu_brain.as_ref().is_some_and(|b| b.exact_cognitive_state.is_some()));
+            let creatures_complete = record_ids.len() == records.len()
+                && creature_ids.len() == save.creatures.len()
+                && creature_ids == record_ids
+                && save.creatures.iter().all(|c| {
+                    if let Some(brain) = &c.gpu_brain {
+                        brain.exact_cognitive_state.is_some()
+                    } else {
+                        save.config.features.gpu_backend_enabled
+                            && save.world.tick > Tick::ZERO
+                            && has_exact_peer
+                            && records.iter().any(|r| {
+                                r.organism_id() == c.organism_id && is_unadmitted_birth_tick_newborn(save.world.tick, r)
+                            })
+                    }
+                });
+            if !same_path_identity(path, &self.island_path(seed)?)
                 || save.deterministic_seed != seed
                 || save.save_id != format!("phase3-new-game-{seed}")
-                || save.creatures.iter().any(|c| c.gpu_brain.as_ref().is_none_or(|b| b.exact_cognitive_state.is_none()))
+                || !creatures_complete
             {
                 return Err(invalid("Island resume requires the matching exact GPU checkpoint"));
             }
@@ -1102,6 +1362,18 @@ pub(crate) fn admit_production_new_game(
     launch: &ProductionVoxelLaunchConfig,
     scratch: Option<&Path>,
 ) -> Result<(ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, GpuLiveBrainRuntime), GameAppShellError> {
+    admit_production_new_game_with_save(launch, scratch)
+        .map(|(admitted, summary, runtime, _)| (admitted, summary, runtime))
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn admit_production_new_game_with_save(
+    launch: &ProductionVoxelLaunchConfig,
+    scratch: Option<&Path>,
+) -> Result<
+    (ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, GpuLiveBrainRuntime, PortableSaveFile),
+    GameAppShellError,
+> {
     let ProductionWorldSource::NewGame { seed } = launch.world_source else {
         return Err(invalid("New Game requires a seed"));
     };
@@ -1146,11 +1418,22 @@ pub(crate) fn admit_production_new_game(
         create_canonical_new_game_runtime_with_founder
     };
     let created = create(request, launch.new_game_founder.clone())?;
-    let (summary, checked) = preflight_at(&admitted, &created.save_path, &created.asset_root)?;
+    // `create` already reopened the final renamed save via
+    // `rebind_durable_checkpoint_boundary`, validating on-disk assets and
+    // journal against `created.exact_save`. Keep pointer metadata and resume
+    // checks without rereading the save JSON or rehashing unchanged assets.
+    let metadata = fs::symlink_metadata(&created.save_path)?;
+    if is_reparse_point(&metadata) || !metadata.is_file() {
+        return Err(invalid("saved world pointer must be a regular file"));
+    }
+    let (summary, checked) = preflight_source_inner(&admitted, &created.asset_root, true, || {
+        admitted.validate_resume(&created.save_path, &created.exact_save)?;
+        Ok(created.exact_save.clone())
+    })?;
     if checked != created.exact_save {
         return Err(invalid("production New Game preflight changed the exact canonical save"));
     }
-    Ok((admitted, summary, created.runtime))
+    Ok((admitted, summary, created.runtime, checked))
 }
 
 pub(crate) fn resolve_saved_world_scale_profile(launch: &ProductionVoxelLaunchConfig) -> ProductionVoxelLaunchConfig {
@@ -1195,16 +1478,76 @@ pub(crate) fn preflight_with_save(
     preflight_at(launch, &launch.app_launch.save_path, &launch.app_launch.asset_root)
 }
 
+fn is_unadmitted_birth_tick_newborn(world_tick: Tick, record: &alife_world::WorldOrganismRecord) -> bool {
+    record.lifecycle().is_alive()
+        && record.birth_tick() == world_tick
+        && record.biochemistry().development.age_ticks == Tick::ZERO
+        && *record.cognitive_work() == alife_core::CognitiveWorkReceipt::zero()
+        && record.sleep_cycle_id() == 0
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn open_verified_durable_save(
+    save_path: &Path,
+    asset_root: &Path,
+) -> Result<(GpuDurableSaveManifest, GpuLoadedSaveManifest), GameAppShellError> {
+    let metadata = fs::symlink_metadata(save_path)?;
+    if is_reparse_point(&metadata) || !metadata.is_file() {
+        return Err(invalid("saved world pointer must be a regular file"));
+    }
+    let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(save_path, asset_root)?;
+    manifest.published_journal_len(&loaded)?;
+    Ok((manifest, loaded))
+}
+
+fn read_verified_save(save_path: &Path, asset_root: &Path) -> Result<PortableSaveFile, GameAppShellError> {
+    #[cfg(feature = "gpu-runtime")]
+    {
+        Ok(open_verified_durable_save(save_path, asset_root)?.1.into_save())
+    }
+    #[cfg(not(feature = "gpu-runtime"))]
+    {
+        let metadata = fs::symlink_metadata(save_path)?;
+        if is_reparse_point(&metadata) || !metadata.is_file() {
+            return Err(invalid("saved world pointer must be a regular file"));
+        }
+        let _ = asset_root;
+        Ok(PortableSaveFile::from_json_file(save_path)?)
+    }
+}
+
 fn preflight_at(
     launch: &ProductionVoxelLaunchConfig,
     save_path: &Path,
     asset_root: &Path,
 ) -> Result<(ProductionVoxelLaunchSummary, PortableSaveFile), GameAppShellError> {
-    preflight_source(launch, asset_root, || {
-        let save = PortableSaveFile::from_json_file(save_path)?;
+    preflight_source_inner(launch, asset_root, cfg!(feature = "gpu-runtime"), || {
+        let save = read_verified_save(save_path, asset_root)?;
         launch.validate_resume(save_path, &save)?;
         Ok(save)
     })
+}
+
+/// Opens and validates a Resume target once through the durable manifest so
+/// preflight, GPU restore, and scene spawning reuse the same validated save.
+#[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
+pub(crate) fn preflight_resume_with_durable(
+    launch: &ProductionVoxelLaunchConfig,
+) -> Result<
+    (ProductionVoxelLaunchSummary, PortableSaveFile, GpuDurableSaveManifest, GpuLoadedSaveManifest),
+    GameAppShellError,
+> {
+    let mut opened = None;
+    let (summary, production_save) = preflight_source_inner(launch, &launch.app_launch.asset_root, true, || {
+        let (durable, loaded) =
+            open_verified_durable_save(&launch.app_launch.save_path, &launch.app_launch.asset_root)?;
+        launch.validate_resume(&launch.app_launch.save_path, &loaded.save)?;
+        let save = loaded.save.clone();
+        opened = Some((durable, loaded));
+        Ok(save)
+    })?;
+    let (durable, loaded) = opened.ok_or_else(|| invalid("Resume preflight did not load a durable save"))?;
+    Ok((summary, production_save, durable, loaded))
 }
 
 #[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
@@ -1217,12 +1560,13 @@ pub(crate) fn preflight_confirmed_world(
     {
         return Err(invalid("Recovery requires a confirmed managed World"));
     }
-    preflight_source(launch, &launch.app_launch.asset_root, || Ok(loaded.into_save()))
+    preflight_source_inner(launch, &launch.app_launch.asset_root, true, || Ok(loaded.into_save()))
 }
 
-fn preflight_source(
+fn preflight_source_inner(
     launch: &ProductionVoxelLaunchConfig,
     asset_root: &Path,
+    assets_already_validated: bool,
     read_save: impl FnOnce() -> Result<PortableSaveFile, GameAppShellError>,
 ) -> Result<(ProductionVoxelLaunchSummary, PortableSaveFile), GameAppShellError> {
     let launch_storage = resolve_saved_world_scale_profile(launch);
@@ -1272,12 +1616,18 @@ fn preflight_source(
     let production_assets = validate_production_assets(&production_asset_manifest_path)?;
     trace.transition(ProductionAppState::LoadAssets)?;
 
+    let mut assets_validated = assets_already_validated;
     let (config, production_save, gpu_runtime_state) = match launch.world_source {
         ProductionWorldSource::LoadExisting | ProductionWorldSource::Resume { .. } => {
-            let ps = production_voxel_save_with_population(save, asset_root, launch.profile_id, population)?;
+            let ps = if assets_validated {
+                production_voxel_save_with_population_validated(save, launch.profile_id, population)?
+            } else {
+                assets_validated = true;
+                production_voxel_save_with_population(save, asset_root, launch.profile_id, population)?
+            };
             let cfg = ps.config.clone();
             let gs = fvr06_gpu_runtime_save_state(launch, &runtime, &cfg, &ps)?;
-            let ps = ps.with_gpu_runtime_state(gs.clone())?;
+            let ps = ps.into_gpu_runtime_state(gs.clone())?;
             (cfg, ps, gs)
         }
         ProductionWorldSource::NewGame { seed } => {
@@ -1301,7 +1651,11 @@ fn preflight_source(
             (cfg, save, gs)
         }
     };
-    production_save.validate_with_asset_root(asset_root)?;
+    if assets_validated {
+        production_save.validate_in_memory_contract()?;
+    } else {
+        production_save.validate_with_asset_root(asset_root)?;
+    }
     let backend_state = production_save.require_voxel_backend()?;
     let voxel_backend_schema = Some(backend_state.schema.clone());
     let voxel_materialized_chunks = backend_state.materialized_chunk_count;
@@ -1356,43 +1710,15 @@ fn preflight_source(
         gpu_runtime_compact_action_readback_bytes: gpu_runtime_state.compact_action_readback_bytes_per_creature,
         gpu_runtime_checkpoint_label: gpu_runtime_state.last_safe_checkpoint.checkpoint_label.clone(),
     };
-    let default_ui = Fvr05ProductionUxSettings::default_for_launch(launch, &diagnostics, &save_metadata);
-    let ui_settings_path = launch.interface_settings_path();
-    let (mut ui_settings, ui_settings_load_error) =
-        Fvr05ProductionUxSettings::load_or_recover(&ui_settings_path, default_ui);
-    let player_settings_path = default_player_settings_path_for_launch(launch);
-    let config_existed = player_settings_path.exists();
-    let (mut player_settings, player_settings_recovery_notice) = PlayerSettings::load_or_recover(
-        &player_settings_path,
-        diagnostics.adapter_name.as_deref(),
-        diagnostics.backend_api.as_deref(),
-        diagnostics.adapter_type.as_deref(),
-        launch.profile_id,
-    );
-    if !config_existed {
-        player_settings.display.resolution = launch.resolution;
-        player_settings.gameplay.pause_on_focus_loss = ui_settings.pause_on_focus_loss;
-        if ui_settings.camera_mode == CameraViewMode::Orbit.runtime_label() {
-            player_settings.gameplay.default_camera_mode = CameraViewMode::Orbit;
-        }
-    } else if launch.resolution != budget.output_resolution {
-        player_settings.display.resolution = launch.resolution;
-    }
-    let effective_resolution = player_settings.display.resolution;
-    ui_settings.pause_on_focus_loss = player_settings.gameplay.pause_on_focus_loss;
-    ui_settings.camera_mode = player_settings.gameplay.default_camera_mode.runtime_label().to_string();
-    ui_settings.preferred_profile_for_next_launch = player_settings.graphics.world_scale_profile;
-    ui_settings.run_mode = Some(launch.run_mode.unwrap_or_else(|| {
-        if config_existed {
-            match player_settings.gameplay.default_speed {
-                DefaultPlaybackSpeed::OneX => crate::ProductionRunMode::OneX,
-                DefaultPlaybackSpeed::MaxSpeed => crate::ProductionRunMode::MaxSpeed,
-            }
-        } else {
-            ui_settings.playback_mode()
-        }
-    }));
-    ui_settings.simulation_speed = 1.0;
+    let ResolvedLaunchSettings {
+        effective_resolution,
+        ui_settings_path,
+        ui_settings,
+        ui_settings_load_error,
+        player_settings_path,
+        player_settings,
+        player_settings_recovery_notice,
+    } = resolve_launch_settings(launch, &budget, &diagnostics, &save_metadata);
 
     let summary = ProductionVoxelLaunchSummary {
         schema: FVR01_PRODUCTION_FRONTEND_SCHEMA,
@@ -1428,6 +1754,76 @@ fn preflight_source(
         gpu_runtime_state,
     };
     Ok((summary, production_save))
+}
+
+struct ResolvedLaunchSettings {
+    effective_resolution: (u32, u32),
+    ui_settings_path: PathBuf,
+    ui_settings: Fvr05ProductionUxSettings,
+    ui_settings_load_error: Option<String>,
+    player_settings_path: PathBuf,
+    player_settings: PlayerSettings,
+    player_settings_recovery_notice: Option<String>,
+}
+
+fn resolve_launch_settings(
+    launch: &ProductionVoxelLaunchConfig,
+    budget: &ProductionFrontendProfileBudget,
+    diagnostics: &ProductionRuntimeDiagnostics,
+    save_metadata: &ProductionSaveMetadata,
+) -> ResolvedLaunchSettings {
+    let default_ui = Fvr05ProductionUxSettings::default_for_launch(launch, diagnostics, save_metadata);
+    let ui_settings_path = launch.interface_settings_path();
+    let (mut ui_settings, ui_settings_load_error) =
+        Fvr05ProductionUxSettings::load_or_recover(&ui_settings_path, default_ui);
+    let player_settings_path = default_player_settings_path_for_launch(launch);
+    let config_existed = player_settings_path.exists();
+    let (mut player_settings, player_settings_recovery_notice) = PlayerSettings::load_or_recover(
+        &player_settings_path,
+        diagnostics.adapter_name.as_deref(),
+        diagnostics.backend_api.as_deref(),
+        diagnostics.adapter_type.as_deref(),
+        launch.profile_id,
+    );
+    let player_settings_loaded = config_existed
+        && !player_settings_recovery_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("restored safe defaults"));
+    if !player_settings_loaded {
+        player_settings.display.resolution = launch.resolution;
+        player_settings.gameplay.pause_on_focus_loss = ui_settings.pause_on_focus_loss;
+        if ui_settings.camera_mode == CameraViewMode::Orbit.runtime_label() {
+            player_settings.gameplay.default_camera_mode = CameraViewMode::Orbit;
+        }
+    } else if launch.resolution != budget.output_resolution {
+        player_settings.display.resolution = launch.resolution;
+    }
+    let effective_resolution = player_settings.display.resolution;
+    ui_settings.pause_on_focus_loss = player_settings.gameplay.pause_on_focus_loss;
+    ui_settings.camera_mode = player_settings.gameplay.default_camera_mode.runtime_label().to_string();
+    if player_settings_loaded {
+        ui_settings.preferred_profile_for_next_launch = player_settings.graphics.world_scale_profile;
+    }
+    ui_settings.run_mode = Some(launch.run_mode.unwrap_or_else(|| {
+        if player_settings_loaded {
+            match player_settings.gameplay.default_speed {
+                DefaultPlaybackSpeed::OneX => crate::ProductionRunMode::OneX,
+                DefaultPlaybackSpeed::MaxSpeed => crate::ProductionRunMode::MaxSpeed,
+            }
+        } else {
+            ui_settings.playback_mode()
+        }
+    }));
+    ui_settings.simulation_speed = 1.0;
+    ResolvedLaunchSettings {
+        effective_resolution,
+        ui_settings_path,
+        ui_settings,
+        ui_settings_load_error,
+        player_settings_path,
+        player_settings,
+        player_settings_recovery_notice,
+    }
 }
 
 pub fn validate_production_voxel_save(
@@ -1479,24 +1875,52 @@ fn validate_exact_canonical_new_game_save(
 }
 
 pub(crate) fn production_voxel_save_with_population(
-    mut save: PortableSaveFile,
+    save: PortableSaveFile,
     asset_root: &Path,
     profile_id: ProductionFrontendProfileId,
     target_population: u16,
 ) -> Result<PortableSaveFile, GameAppShellError> {
-    save.validate_with_asset_root(asset_root)?;
+    production_voxel_save_with_population_checked(save, Some(asset_root), profile_id, target_population)
+}
+
+pub(crate) fn production_voxel_save_with_population_validated(
+    save: PortableSaveFile,
+    profile_id: ProductionFrontendProfileId,
+    target_population: u16,
+) -> Result<PortableSaveFile, GameAppShellError> {
+    production_voxel_save_with_population_checked(save, None, profile_id, target_population)
+}
+
+fn production_voxel_save_with_population_checked(
+    mut save: PortableSaveFile,
+    asset_root: Option<&Path>,
+    profile_id: ProductionFrontendProfileId,
+    target_population: u16,
+) -> Result<PortableSaveFile, GameAppShellError> {
+    match asset_root {
+        Some(root) => save.validate_with_asset_root(root)?,
+        None => save.validate_in_memory_contract()?,
+    }
     let agent_count = saved_residents(&save);
     if usize::from(target_population) != agent_count {
         return Err(invalid(format!(
             "production profile requests {target_population} organisms but the canonical save owns {agent_count}; population creation/removal belongs to organism lifecycle authority"
         )));
     }
-    if save.world.organism_records.is_none() {
+    let Some(records) = save.world.organism_records.as_deref() else {
         return Err(invalid("production save is missing canonical organism records; frontend synthesis is prohibited"));
+    };
+    if save.creatures.len() != records.len() {
+        return Err(invalid(format!(
+            "production save creature summary count ({}) disagrees with canonical organism record count ({})",
+            save.creatures.len(),
+            records.len()
+        )));
     }
     save.world.voxel_backend = None;
-    let ps = save.with_migrated_voxel_backend(persistent_profile_id(profile_id))?;
-    ps.validate_with_asset_root(asset_root)?;
+    let ps = save.into_migrated_voxel_backend(persistent_profile_id(profile_id))?;
+    // Voxel backend migration does not touch manifest entries or on-disk assets.
+    ps.validate_in_memory_contract()?;
     Ok(ps)
 }
 
@@ -1921,5 +2345,327 @@ mod tests {
         assert_ne!(launch_population(&launch, &empty).unwrap(), 0);
         assert!(production_voxel_save_with_population(occupied, &root, profile, 0).is_err());
         assert!(production_voxel_save_with_population(empty, &root, profile, 1).is_err());
+    }
+
+    #[test]
+    fn managed_world_slot_and_default_launch_preserve_path_variants_and_reject_invalid_slots() {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let profile = scratch.path().join("PlayerProfile");
+        let slots = profile.join("world-slots");
+        for n in 1..=MANAGED_WORLD_SLOT_COUNT {
+            let folder = slots.join(format!("world-{n}"));
+            fs::create_dir_all(&folder).unwrap();
+            let save = folder.join("sanctuary.json");
+            fs::write(&save, b"{}").unwrap();
+            assert!(managed_world_slot(&profile, &save), "slot {n} must be recognized");
+        }
+        // Equivalent normalized path spellings must stay bound to the managed slot
+        // and canonical Island instead of silently forking a separate runtime save.
+        let slot1 = slots.join("world-1").join("sanctuary.json");
+        let dot_variant = profile.join(".").join("world-slots").join("world-1").join("sanctuary.json");
+        assert!(managed_world_slot(&profile, &dot_variant));
+        #[cfg(windows)]
+        {
+            let canonical_slot = fs::canonicalize(&slot1).unwrap();
+            let text = canonical_slot.to_str().unwrap();
+            let ordinary_lower = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text).to_ascii_lowercase());
+            let ordinary_upper = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text).to_ascii_uppercase());
+            let canonical_profile = fs::canonicalize(&profile).unwrap();
+            assert!(managed_world_slot(&canonical_profile, &ordinary_lower));
+            assert!(managed_world_slot(&canonical_profile, &ordinary_upper));
+            assert!(managed_world_slot(&profile, &canonical_slot));
+        }
+        for rejected in [
+            slots.join("world-0").join("sanctuary.json"),
+            slots.join("world-01").join("sanctuary.json"),
+            slots.join("world-+1").join("sanctuary.json"),
+            slots.join("world-7").join("sanctuary.json"),
+            slots.join("world-8").join("sanctuary.json"),
+            slots.join("retired-1").join("sanctuary.json"),
+            slots.join("world-2").join("..").join("world-1").join("sanctuary.json"),
+            slots.join("world-1").join("other.json"),
+        ] {
+            assert!(!managed_world_slot(&profile, &rejected), "invalid slot accepted: {}", rejected.display());
+        }
+        #[cfg(unix)]
+        {
+            let linked_dir = slots.join("world-4");
+            fs::remove_dir_all(&linked_dir).unwrap();
+            std::os::unix::fs::symlink(slots.join("world-2"), &linked_dir).unwrap();
+            assert!(!managed_world_slot(&profile, &linked_dir.join("sanctuary.json")));
+
+            let linked_file = slots.join("world-5").join("sanctuary.json");
+            fs::remove_file(&linked_file).unwrap();
+            std::os::unix::fs::symlink(&slot1, &linked_file).unwrap();
+            assert!(!managed_world_slot(&profile, &linked_file));
+        }
+
+        let (_fixture, mut launch) = fvr05_test_launch();
+        launch.ui_settings_path = Some(profile.join("settings.json"));
+        let meta = fvr05_test_save_metadata();
+        let canonical_island = profile.join(format!("phase3-new-game-{}.json", meta.deterministic_seed));
+        fs::write(&canonical_island, b"{}").unwrap();
+        let island_dot_variant = profile.join(".").join(format!("phase3-new-game-{}.json", meta.deterministic_seed));
+        launch.app_launch.save_path = island_dot_variant.clone();
+        let settings = Fvr05ProductionUxSettings::default_for_launch(&launch, &fvr05_test_diagnostics(&launch), &meta);
+        assert_eq!(PathBuf::from(settings.runtime_save_path), island_dot_variant);
+        launch.app_launch.save_path = dot_variant.clone();
+        let settings = Fvr05ProductionUxSettings::default_for_launch(&launch, &fvr05_test_diagnostics(&launch), &meta);
+        assert_eq!(PathBuf::from(settings.runtime_save_path), dot_variant);
+    }
+
+    #[test]
+    fn write_profile_is_transactional_on_conflict_and_budget_failures() {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let path = scratch.path().join("profile.json");
+        let (_fixture, empty) = profile_fixture();
+        let mut expected = empty.clone();
+        expected.speech_word_bindings_by_save.insert("world".into(), vec![word("glimmer", 140)]);
+        let mut damaged = serde_json::to_value(&expected).unwrap();
+        damaged["simulation_speed"] = serde_json::json!(-1);
+        let damaged_bytes = serde_json::to_vec_pretty(&damaged).unwrap();
+        fs::write(&path, &damaged_bytes).unwrap();
+        let backup = path.with_added_extension(format!("invalid-{}", blake3::hash(&damaged_bytes)));
+
+        // A rejected merge conflict must leave both profile.json and .invalid-* untouched.
+        let mut conflict = empty.clone();
+        conflict.speech_word_bindings_by_save.insert("world".into(), vec![word("saffy", 140)]);
+        let before_conflict = conflict.clone();
+        assert!(conflict.write_profile(&path, None).is_err());
+        assert_eq!(conflict, before_conflict);
+        assert_eq!(fs::read(&path).unwrap(), damaged_bytes);
+        assert!(!backup.exists());
+
+        // Write a valid profile, then tighten the output budget so the next
+        // atomic replacement fails during staging without mutating `self` or disk.
+        let valid = expected.clone();
+        valid.to_json_file(&path).unwrap();
+        let original_bytes = fs::read(&path).unwrap();
+        let tight = alife_storage::TemporaryDirectory::new().unwrap();
+        let tight_path = tight.path().join("profile.json");
+        fs::write(&tight_path, &original_bytes).unwrap();
+        let budget = alife_storage::OutputBudget::register(tight.path(), original_bytes.len() as u64 + 64).unwrap();
+        let mut stale = empty.clone();
+        stale.paused = true;
+        let before_stale = stale.clone();
+        let err = stale.write_profile(&tight_path, None).unwrap_err();
+        assert!(matches!(err, GameAppShellError::Io(ref io) if io.kind() == std::io::ErrorKind::StorageFull));
+        assert_eq!(stale, before_stale);
+        assert_eq!(fs::read(&tight_path).unwrap(), original_bytes);
+        assert_eq!(budget.usage().unwrap().used, original_bytes.len() as u64);
+        assert!(fs::read_dir(tight.path()).unwrap().all(|entry| {
+            let name = entry.unwrap().file_name();
+            !name.to_string_lossy().contains(".alife-atomic-")
+        }));
+
+        #[cfg(unix)]
+        {
+            let link_dir = alife_storage::TemporaryDirectory::new().unwrap();
+            let target = link_dir.path().join("real.json");
+            valid.to_json_file(&target).unwrap();
+            let link = link_dir.path().join("profile.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let (recovered, notice) = Fvr05ProductionUxSettings::load_or_recover(&link, empty.clone());
+            assert_eq!(recovered, empty);
+            assert!(notice.is_some());
+            let mut candidate = empty.clone();
+            assert!(candidate.write_profile(&link, None).is_err());
+            assert_eq!(Fvr05ProductionUxSettings::from_json_file(&target).unwrap(), valid);
+        }
+    }
+
+    #[test]
+    fn corrupted_player_settings_preserves_valid_interface_settings() {
+        let (_fixture, mut launch) = fvr05_test_launch();
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let ui_path = scratch.path().join("profile.json");
+        launch.ui_settings_path = Some(ui_path.clone());
+        let diag = fvr05_test_diagnostics(&launch);
+        let meta = fvr05_test_save_metadata();
+        let mut saved_ui = Fvr05ProductionUxSettings::default_for_launch(&launch, &diag, &meta);
+        saved_ui.pause_on_focus_loss = false;
+        saved_ui.camera_mode = CameraViewMode::Orbit.runtime_label().to_string();
+        saved_ui.run_mode = Some(ProductionRunMode::FourX);
+        saved_ui.preferred_profile_for_next_launch = ProductionFrontendProfileId::Balanced1080p;
+        saved_ui.to_json_file(&ui_path).unwrap();
+
+        let player_path = default_player_settings_path_for_launch(&launch);
+        fs::create_dir_all(player_path.parent().unwrap()).unwrap();
+        fs::write(&player_path, b"{truncated settings").unwrap();
+
+        let resolved = resolve_launch_settings(&launch, &launch.profile_id.budget(), &diag, &meta);
+        assert!(resolved.ui_settings_load_error.is_none());
+        assert!(resolved.player_settings_recovery_notice.as_deref().is_some_and(|n| n.contains("restored safe defaults")));
+        assert!(!resolved.ui_settings.pause_on_focus_loss);
+        assert_eq!(resolved.ui_settings.camera_mode, CameraViewMode::Orbit.runtime_label());
+        assert_eq!(resolved.ui_settings.run_mode, Some(ProductionRunMode::FourX));
+        assert_eq!(resolved.ui_settings.preferred_profile_for_next_launch, ProductionFrontendProfileId::Balanced1080p);
+        assert!(!resolved.player_settings.gameplay.pause_on_focus_loss);
+        assert_eq!(resolved.player_settings.gameplay.default_camera_mode, CameraViewMode::Orbit);
+    }
+
+    #[test]
+    fn held_resident_newborn_archive_identity_and_corrupted_creatures_checks() {
+        let root = production_fixture_root();
+        let profile = ProductionFrontendProfileId::MinimumSettings30x30;
+        let mut save = crate::tests::fixtures::current_scene_save(&root, 1);
+        let mut world = save.restore_headless_world().unwrap();
+        let (organism_id, entity_id) = world.organism_entity_ids()[0];
+        let birth_digest = alife_core::Blake3Digest::from_bytes([0x42; 32]);
+        let mut record = world.organism_registry().get(organism_id).unwrap().clone();
+        record.link_birth_manifest(birth_digest).unwrap();
+        assert!(is_unadmitted_birth_tick_newborn(world.tick(), &record));
+        world.replace_organism_record_exact(record).unwrap();
+        world.begin_player_hold(entity_id).unwrap();
+        assert_eq!(world.player_held_object(), Some(entity_id));
+        save.replace_headless_world_snapshot(&world).unwrap();
+
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let saved_path = scratch.path().join("held-newborn.json");
+        save.to_json_file(&saved_path).unwrap();
+        let reloaded = read_verified_save(&saved_path, &root).unwrap();
+        let migrated = production_voxel_save_with_population(reloaded, &root, profile, 1).unwrap();
+        assert_eq!(migrated.world.player_hold, save.world.player_hold);
+        let visible = visible_world_from_save(&migrated).unwrap();
+        assert_eq!(visible.kind_count(WorldObjectKind::Agent), 1);
+        let restored_world = migrated.restore_headless_world().unwrap();
+        assert_eq!(restored_world.player_held_object(), Some(entity_id));
+        assert_eq!(
+            restored_world.organism_registry().get(organism_id).unwrap().archive().birth_manifest_digest(),
+            Some(birth_digest)
+        );
+
+        // Once a resident ages past its birth tick, it is no longer eligible as an
+        // unadmitted birth-tick newborn awaiting first GPU checkpoint admission.
+        let mut aged = restored_world;
+        aged.release_player_hold().unwrap();
+        aged.try_advance_tick().unwrap();
+        let aged_record = aged.organism_registry().get(organism_id).unwrap();
+        assert!(!is_unadmitted_birth_tick_newborn(aged.tick(), aged_record));
+
+        // Corrupt player_hold must be rejected on restore/visible projection.
+        let mut bad_hold = migrated.clone();
+        bad_hold.world.player_hold.as_mut().unwrap().object_id = WorldEntityId(999_999);
+        assert!(visible_world_from_save(&bad_hold).is_err());
+
+        // Stripping creature summaries while canonical organism records remain
+        // must fail both population validation and Island resume validation.
+        let mut stripped = migrated.clone();
+        stripped.creatures.clear();
+        stripped.world.habitats = Default::default();
+        assert!(production_voxel_save_with_population(stripped.clone(), &root, profile, 1).is_err());
+
+        let (_fixture, mut launch) = fvr05_test_launch();
+        launch.ui_settings_path = Some(scratch.path().join("profile.json"));
+        let seed = migrated.deterministic_seed;
+        launch.resume_island(seed).unwrap();
+        let island_path = launch.app_launch.save_path.clone();
+        let mut resume_stripped = stripped;
+        resume_stripped.save_id = format!("phase3-new-game-{seed}");
+        assert!(launch.validate_resume(&island_path, &resume_stripped).is_err());
+
+        // Non-GPU save without any exact GPU peer must be rejected on Resume.
+        let mut non_gpu = migrated;
+        non_gpu.save_id = format!("phase3-new-game-{seed}");
+        assert!(launch.validate_resume(&island_path, &non_gpu).is_err());
+
+        // Empty canonical sanctuary accepts equivalent normalized Resume path spellings.
+        let mut empty = crate::tests::fixtures::current_scene_save(&root, 0);
+        empty.save_id = format!("phase3-new-game-{seed}");
+        let island_dot = scratch.path().join(".").join(format!("phase3-new-game-{seed}.json"));
+        launch.validate_resume(&island_dot, &empty).unwrap();
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn damaged_authority_artifact_or_journal_is_rejected_by_read_verified_save() {
+        let root = production_fixture_root();
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let asset_root = scratch.path().join("assets_root");
+        fs::create_dir_all(&asset_root).unwrap();
+        let save = crate::tests::fixtures::current_scene_save(&root, 1);
+        for entry in &save.assets.entries {
+            let source = root.join(&entry.relative_path);
+            let target = asset_root.join(&entry.relative_path);
+            if source.exists() && !target.exists() {
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::copy(&source, &target).unwrap();
+            }
+        }
+        let save_path = scratch.path().join("sanctuary.json");
+        GpuDurableSaveManifest::publish_snapshot(&save_path, &asset_root, &save).unwrap();
+        assert_eq!(read_verified_save(&save_path, &asset_root).unwrap(), save);
+
+        let header: serde_json::Value = serde_json::from_slice(&fs::read(&save_path).unwrap()).unwrap();
+        let save_artifact =
+            scratch.path().join(header["gpu_checkpoint_authority"]["save"]["file_name"].as_str().unwrap());
+        let journal_artifact =
+            scratch.path().join(header["gpu_checkpoint_authority"]["journal"]["file_name"].as_str().unwrap());
+
+        // Bit-flip the backing save artifact while keeping the public compatibility
+        // JSON readable: read_verified_save must reject instead of falling back.
+        let orig_save_bytes = fs::read(&save_artifact).unwrap();
+        let mut bad_save_bytes = orig_save_bytes.clone();
+        bad_save_bytes[0] ^= 1;
+        fs::write(&save_artifact, &bad_save_bytes).unwrap();
+        assert_eq!(PortableSaveFile::from_json_file(&save_path).unwrap(), save);
+        assert!(read_verified_save(&save_path, &asset_root).is_err());
+        fs::write(&save_artifact, &orig_save_bytes).unwrap();
+        assert_eq!(read_verified_save(&save_path, &asset_root).unwrap(), save);
+
+        // Bit-flip the authority sleep journal artifact: must also be rejected.
+        let orig_journal_bytes = fs::read(&journal_artifact).unwrap();
+        let mut bad_journal_bytes = orig_journal_bytes.clone();
+        bad_journal_bytes[0] ^= 1;
+        fs::write(&journal_artifact, &bad_journal_bytes).unwrap();
+        assert!(read_verified_save(&save_path, &asset_root).is_err());
+        fs::write(&journal_artifact, &orig_journal_bytes).unwrap();
+
+        // A legacy direct save with a corrupted sidecar sleep journal must be rejected.
+        let legacy_path = scratch.path().join("legacy.json");
+        save.to_json_file(&legacy_path).unwrap();
+        assert_eq!(read_verified_save(&legacy_path, &asset_root).unwrap(), save);
+        fs::write(scratch.path().join(".legacy.json.sleep-journal-v2.json"), b"{corrupt journal").unwrap();
+        assert!(read_verified_save(&legacy_path, &asset_root).is_err());
+
+        // Non-file pointers (directories, symlinks) must never be accepted.
+        assert!(read_verified_save(scratch.path(), &asset_root).is_err());
+        #[cfg(unix)]
+        {
+            let link = scratch.path().join("linked.json");
+            std::os::unix::fs::symlink(&save_path, &link).unwrap();
+            assert!(read_verified_save(&link, &asset_root).is_err());
+        }
+    }
+
+    #[test]
+    fn production_voxel_save_with_population_matches_validated_path_and_checks_assets() {
+        let root = production_fixture_root();
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let asset_root = scratch.path().join("assets_root");
+        fs::create_dir_all(&asset_root).unwrap();
+        let save = crate::tests::fixtures::current_scene_save(&root, 1);
+        for entry in &save.assets.entries {
+            let source = root.join(&entry.relative_path);
+            let target = asset_root.join(&entry.relative_path);
+            if source.exists() && !target.exists() {
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::copy(&source, &target).unwrap();
+            }
+        }
+        let profile = ProductionFrontendProfileId::Balanced1080p;
+        let full = production_voxel_save_with_population(save.clone(), &asset_root, profile, 1).unwrap();
+        let fast = production_voxel_save_with_population_validated(save.clone(), profile, 1).unwrap();
+        assert_eq!(full, fast);
+        assert!(production_voxel_save_with_population(save.clone(), &asset_root, profile, 2).is_err());
+        assert!(production_voxel_save_with_population_validated(save.clone(), profile, 2).is_err());
+
+        if let Some(entry) = save.assets.entries.first() {
+            let target = asset_root.join(&entry.relative_path);
+            let mut bytes = fs::read(&target).unwrap();
+            bytes.push(b'!');
+            fs::write(&target, bytes).unwrap();
+            assert!(production_voxel_save_with_population(save, &asset_root, profile, 1).is_err());
+        }
     }
 }

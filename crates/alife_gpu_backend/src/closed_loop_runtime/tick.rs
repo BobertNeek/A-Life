@@ -501,7 +501,7 @@ impl GpuClosedLoopBackend {
             },
         );
         let submit_started = std::time::Instant::now();
-        let _compute_gate = self.priority_gate.enter_for_batch(batch.len());
+        let _compute_gate = self.priority_gate.enter_for_inference_batch(batch.len());
         let submission = self.queue.submit(Some(command_buffer));
         let forced_loss = std::mem::take(&mut self.force_device_lost_after_submit);
         if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
@@ -511,7 +511,7 @@ impl GpuClosedLoopBackend {
             self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err();
         drop(_compute_gate);
         let submit_elapsed = submit_started.elapsed();
-        self.priority_gate.observe_submit_elapsed(submit_elapsed);
+        self.priority_gate.observe_inference_submit_elapsed(batch.len(), submit_elapsed);
         self.inference_submit_wall_ns =
             self.inference_submit_wall_ns.saturating_add(u64::try_from(submit_elapsed.as_nanos()).unwrap_or(u64::MAX));
         let mappings_succeeded = dispatches

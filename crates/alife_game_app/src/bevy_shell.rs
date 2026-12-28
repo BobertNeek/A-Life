@@ -83,6 +83,26 @@ pub struct ProductionVoxelFrontendResource {
     pub summary: crate::ProductionVoxelLaunchSummary,
 }
 
+fn sync_world_objects(dst: &mut BTreeMap<u64, WorldObject>, src: &BTreeMap<u64, WorldObject>) {
+    if dst.is_empty() {
+        *dst = src.clone();
+        return;
+    }
+    dst.retain(|id, _| src.contains_key(id));
+    for (&id, obj) in src {
+        match dst.get_mut(&id) {
+            Some(existing) => {
+                if existing != obj {
+                    existing.clone_from(obj);
+                }
+            }
+            None => {
+                dst.insert(id, obj.clone());
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveBrainPresentationFrame {
     pub tick_summaries: Vec<LiveBrainTickSummary>,
@@ -159,11 +179,26 @@ impl LiveBrainPresentationFrame {
         self.cognitive_by_organism_id.get(&id.raw())
     }
 
+    #[cfg(feature = "gpu-runtime")]
+    pub(crate) fn into_world_objects(self) -> BTreeMap<u64, WorldObject> {
+        self.world_objects_by_id
+    }
+
     fn assemble(
         world: &HeadlessWorld,
         snapshot: WorldPresentationSnapshot,
         tick_summaries: Vec<LiveBrainTickSummary>,
         cognitive_by_organism_id: BTreeMap<u64, LiveCognitivePresentationSnapshot>,
+    ) -> Self {
+        Self::assemble_with_objects(world, snapshot, tick_summaries, cognitive_by_organism_id, BTreeMap::new())
+    }
+
+    fn assemble_with_objects(
+        world: &HeadlessWorld,
+        snapshot: WorldPresentationSnapshot,
+        tick_summaries: Vec<LiveBrainTickSummary>,
+        cognitive_by_organism_id: BTreeMap<u64, LiveCognitivePresentationSnapshot>,
+        mut world_objects_by_id: BTreeMap<u64, WorldObject>,
     ) -> Self {
         let mut organisms_by_world_id: BTreeMap<_, _> =
             snapshot.organisms.into_iter().map(|row| (row.world_entity_id.raw(), row)).collect();
@@ -183,10 +218,11 @@ impl LiveBrainPresentationFrame {
                 action_failure: s.action_failure,
             });
         }
+        sync_world_objects(&mut world_objects_by_id, world.object_snapshot_map());
         Self {
             tick_summaries,
             authoritative_world_tick: snapshot.tick,
-            world_objects_by_id: world.object_snapshot_map().clone(),
+            world_objects_by_id,
             organisms_by_world_id,
             cognitive_by_organism_id,
         }
@@ -251,6 +287,16 @@ impl LiveBrainPresentationFrameResource {
         world: &HeadlessWorld,
         require_cognitive: bool,
     ) -> Result<Option<LiveBrainPresentationFrame>, LiveBrainPresentationFrameError> {
+        Self::prepare_tick_reusing(tick_summaries, cognitive_snapshots, world, require_cognitive, None)
+    }
+
+    fn prepare_tick_reusing(
+        tick_summaries: Vec<LiveBrainTickSummary>,
+        cognitive_snapshots: Vec<LiveCognitivePresentationSnapshot>,
+        world: &HeadlessWorld,
+        require_cognitive: bool,
+        reusable_world_objects: Option<BTreeMap<u64, WorldObject>>,
+    ) -> Result<Option<LiveBrainPresentationFrame>, LiveBrainPresentationFrameError> {
         use LiveBrainPresentationFrameError as E;
         let tick = world.tick();
         if (tick_summaries.is_empty() && world.organism_registry().iter().any(|r| r.lifecycle().is_alive()))
@@ -296,7 +342,13 @@ impl LiveBrainPresentationFrameResource {
                 return Err(E::MissingCognitiveOrganismId(m.organism_id));
             }
         }
-        Ok(Some(LiveBrainPresentationFrame::assemble(world, snapshot, tick_summaries, cognitive_by_id)))
+        Ok(Some(LiveBrainPresentationFrame::assemble_with_objects(
+            world,
+            snapshot,
+            tick_summaries,
+            cognitive_by_id,
+            reusable_world_objects.unwrap_or_default(),
+        )))
     }
 
     pub fn try_publish(
@@ -322,7 +374,9 @@ struct ComputeGpuPriorityGateResource(alife_gpu_backend::GpuComputePriorityGate)
 
 #[cfg(feature = "gpu-runtime")]
 fn yield_render_for_compute_gpu(gate: Res<ComputeGpuPriorityGateResource>) {
-    gate.0.yield_if_compute_active(Duration::from_millis(16));
+    // Cap render-thread deferral to half a 60 Hz frame so compute priority
+    // protects inference headroom without turning a single overlap into a long stall.
+    gate.0.yield_if_compute_active(Duration::from_millis(8));
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -351,14 +405,27 @@ enum PreparedTick {
 #[cfg(feature = "gpu-runtime")]
 impl PreparedTick {
     fn new(outcome: crate::GpuLiveTickOutcome, owner: &mut ProductionGpuBrainRuntimeResource) -> Self {
+        Self::new_reusing(outcome, owner, &mut None)
+    }
+
+    fn new_reusing(
+        outcome: crate::GpuLiveTickOutcome,
+        owner: &mut ProductionGpuBrainRuntimeResource,
+        reusable_objects: &mut Option<BTreeMap<u64, WorldObject>>,
+    ) -> Self {
         match outcome {
             crate::GpuLiveTickOutcome::NoProgress(reason) => Self::NoProgress(reason),
             crate::GpuLiveTickOutcome::Progressed(summaries) => {
                 let start = Instant::now();
                 let runtime = &owner.runtime;
                 let cognitive = runtime.live_cognitive_presentation_snapshots(&summaries);
-                let next =
-                    LiveBrainPresentationFrameResource::prepare_tick(summaries, cognitive, runtime.world(), true);
+                let next = LiveBrainPresentationFrameResource::prepare_tick_reusing(
+                    summaries,
+                    cognitive,
+                    runtime.world(),
+                    true,
+                    reusable_objects.take(),
+                );
                 if let Ok(Some(frame)) = &next {
                     owner.audio.observe(runtime.world(), Some(frame));
                 }
@@ -586,64 +653,144 @@ fn resume_age(source: &PortableSaveFile, cached: &PortableSaveFile) -> ResumeAge
 }
 
 #[cfg(feature = "gpu-runtime")]
+type PreparedGpuRuntimeLaunch = (
+    AppShellLaunchConfig,
+    alife_world::RuntimeConfig,
+    Option<(crate::GpuDurableSaveManifest, crate::GpuLoadedSaveManifest)>,
+);
+
+#[cfg(feature = "gpu-runtime")]
+struct VerifiedRuntimeSave {
+    manifest: crate::GpuDurableSaveManifest,
+    loaded: crate::GpuLoadedSaveManifest,
+    journal_len: usize,
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn open_existing_verified_runtime_save(
+    path: &std::path::Path,
+    asset_root: &std::path::Path,
+) -> Result<Option<VerifiedRuntimeSave>, GameAppShellError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    if reparse || metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(GameAppShellError::InvalidProductionFrontend {
+            message: "runtime checkpoint pointer must be a regular file".into(),
+        });
+    }
+    let (manifest, loaded) = crate::GpuDurableSaveManifest::open_loaded(path, asset_root)?;
+    let journal_len = manifest.published_journal_len(&loaded)?;
+    Ok(Some(VerifiedRuntimeSave { manifest, loaded, journal_len }))
+}
+
+#[cfg(feature = "gpu-runtime")]
 fn prepare_production_gpu_runtime_launch(
     launch: &ProductionVoxelLaunchConfig,
     summary: &ProductionVoxelLaunchSummary,
-    source: PortableSaveFile,
-) -> Result<(AppShellLaunchConfig, alife_world::RuntimeConfig), GameAppShellError> {
+    source: &PortableSaveFile,
+) -> Result<PreparedGpuRuntimeLaunch, GameAppShellError> {
+    prepare_production_gpu_runtime_launch_at(
+        launch,
+        PathBuf::from(&summary.ui_settings.runtime_save_path),
+        summary.profile_id,
+        &summary.asset_root,
+        source,
+    )
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn prepare_production_gpu_runtime_launch_at(
+    launch: &ProductionVoxelLaunchConfig,
+    runtime_save_path: PathBuf,
+    profile_id: crate::ProductionFrontendProfileId,
+    asset_root: &std::path::Path,
+    source: &PortableSaveFile,
+) -> Result<PreparedGpuRuntimeLaunch, GameAppShellError> {
     if matches!(launch.world_source, crate::ProductionWorldSource::Resume { .. }) {
         // The selected Island is already the validated live save. A failed
         // reopen must never substitute or publish a cached demo checkpoint.
-        return Ok((launch.app_launch.clone(), source.config));
+        return Ok((launch.app_launch.clone(), source.config.clone(), None));
     }
-    let runtime_save_path = PathBuf::from(&summary.ui_settings.runtime_save_path);
     let legacy_path = runtime_save_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
-        .join(format!("{}_runtime_save.json", summary.profile_id.label()));
-    let resumed = if runtime_save_path.exists() {
-        Some((PortableSaveFile::from_json_file(&runtime_save_path)?, false))
-    } else if !launch.dry_run && legacy_path.exists() {
-        let saved = PortableSaveFile::from_json_file(&legacy_path)?;
-        (resume_age(&source, &saved) == ResumeAge::Current).then_some((saved, true))
-    } else {
-        None
-    };
-    let resumed = match resumed {
-        Some((existing, migrate_legacy)) => match resume_age(&source, &existing) {
+        .join(format!("{}_runtime_save.json", profile_id.label()));
+    let prepared = if let Some(VerifiedRuntimeSave { manifest, loaded, .. }) =
+        open_existing_verified_runtime_save(&runtime_save_path, asset_root)?
+    {
+        match resume_age(source, &loaded.save) {
             ResumeAge::Foreign => {
                 return Err(GameAppShellError::InvalidProductionFrontend {
                     message: "runtime checkpoint belongs to a different saved world".into(),
                 });
             }
-            ResumeAge::Older => {
-                existing.validate_with_asset_root(&summary.asset_root)?;
-                None
-            }
+            ResumeAge::Older => None,
             ResumeAge::Current => {
-                existing.validate_with_asset_root(&summary.asset_root)?;
-                let pop = existing.world.objects.iter().filter(|o| o.kind == WorldObjectKind::Agent).count();
-                let cap = summary.profile_id.budget().maximum_profile_population;
+                let pop = loaded.save.world.objects.iter().filter(|o| o.kind == WorldObjectKind::Agent).count();
+                let cap = profile_id.budget().maximum_profile_population;
                 if pop > usize::from(cap) {
                     return Err(GameAppShellError::InvalidProductionFrontend {
                         message: format!("saved world population {pop} exceeds this graphics profile's capacity of {cap}; select a larger profile"),
                     });
                 }
-                Some((existing, migrate_legacy))
+                Some((manifest, loaded))
             }
-        },
-        None => None,
-    };
-    if let Some((existing, migrate_legacy)) = resumed {
-        if migrate_legacy {
-            crate::GpuDurableSaveManifest::publish_snapshot(&runtime_save_path, &summary.asset_root, &existing)?;
+        }
+    } else if !launch.dry_run
+        && !crate::production_voxel_frontend::same_path_identity(&runtime_save_path, &legacy_path)
+    {
+        if let Some(VerifiedRuntimeSave { manifest: legacy_manifest, loaded: legacy_loaded, journal_len }) =
+            open_existing_verified_runtime_save(&legacy_path, asset_root)?
+        {
+            if resume_age(source, &legacy_loaded.save) == ResumeAge::Current {
+                let pop = legacy_loaded.save.world.objects.iter().filter(|o| o.kind == WorldObjectKind::Agent).count();
+                let cap = profile_id.budget().maximum_profile_population;
+                if pop > usize::from(cap) {
+                    return Err(GameAppShellError::InvalidProductionFrontend {
+                        message: format!("saved world population {pop} exceeds this graphics profile's capacity of {cap}; select a larger profile"),
+                    });
+                }
+                let journal = (journal_len > 0)
+                    .then(|| legacy_manifest.load_sleep_transaction_journal(&legacy_loaded))
+                    .transpose()?;
+                legacy_loaded.save.restore_headless_world()?;
+                let (durable, published) = crate::GpuDurableSaveManifest::publish_snapshot_loaded(
+                    &runtime_save_path,
+                    asset_root,
+                    &legacy_loaded.save,
+                )?;
+                let loaded = if let Some(journal) = journal {
+                    durable.publish_sleep_transaction_journal_profiled(&published, &journal, false)?.published
+                } else {
+                    published
+                };
+                Some((durable, loaded))
+            } else {
+                None
+            }
+        } else {
+            None
         }
     } else {
-        crate::GpuDurableSaveManifest::publish_snapshot(&runtime_save_path, &summary.asset_root, &source)?;
-    }
+        None
+    };
+    let prepared = match prepared {
+        Some(existing) => existing,
+        None => crate::GpuDurableSaveManifest::publish_snapshot_loaded(&runtime_save_path, asset_root, source)?,
+    };
     let mut runtime_launch = launch.app_launch.clone();
     runtime_launch.save_path = runtime_save_path;
-    Ok((runtime_launch, source.config))
+    Ok((runtime_launch, source.config.clone(), Some(prepared)))
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -888,8 +1035,8 @@ pub fn build_production_voxel_frontend_app_shell(
     let resolved = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
     #[cfg(feature = "gpu-runtime")]
     {
-        let (admitted, summary, runtime) = prepare_production_runtime(&resolved)?;
-        build_production_voxel_frontend_app_shell_inner(&admitted, summary, runtime, None)
+        let (admitted, summary, runtime, scene_save) = prepare_production_runtime_with_save(&resolved)?;
+        build_production_voxel_frontend_app_shell_with_scene_save(&admitted, summary, runtime, None, Some(scene_save))
     }
     #[cfg(not(feature = "gpu-runtime"))]
     {
@@ -903,14 +1050,36 @@ fn prepare_production_runtime(
     launch: &ProductionVoxelLaunchConfig,
 ) -> Result<(ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, crate::GpuLiveBrainRuntime), GameAppShellError>
 {
+    prepare_production_runtime_with_save(launch).map(|(admitted, summary, runtime, _)| (admitted, summary, runtime))
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn prepare_production_runtime_with_save(
+    launch: &ProductionVoxelLaunchConfig,
+) -> Result<
+    (ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, crate::GpuLiveBrainRuntime, PortableSaveFile),
+    GameAppShellError,
+> {
     if matches!(launch.world_source, crate::ProductionWorldSource::NewGame { .. }) {
-        return crate::production_voxel_frontend::admit_production_new_game(launch, None);
+        return crate::production_voxel_frontend::admit_production_new_game_with_save(launch, None);
+    }
+
+    if matches!(launch.world_source, crate::ProductionWorldSource::Resume { .. }) {
+        let (summary, save, durable, loaded) = crate::production_voxel_frontend::preflight_resume_with_durable(launch)?;
+        let runtime =
+            restore_production_runtime_from_loaded(&launch.app_launch, &save.config, &summary, durable, loaded, None)?;
+        return Ok((launch.clone(), summary, runtime, save));
     }
 
     let (summary, save) = crate::production_voxel_frontend::preflight_with_save(launch)?;
-    let (runtime_launch, world_config) = prepare_production_gpu_runtime_launch(launch, &summary, save)?;
-    let runtime = restore_production_runtime(&runtime_launch, &world_config, &summary, None)?;
-    Ok((launch.clone(), summary, runtime))
+    let (runtime_launch, world_config, prepared) = prepare_production_gpu_runtime_launch(launch, &summary, &save)?;
+    let runtime = match prepared {
+        Some((durable, loaded)) => {
+            restore_production_runtime_from_loaded(&runtime_launch, &world_config, &summary, durable, loaded, None)?
+        }
+        None => restore_production_runtime(&runtime_launch, &world_config, &summary, None)?,
+    };
+    Ok((launch.clone(), summary, runtime, save))
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -923,8 +1092,40 @@ fn restore_production_runtime(
     let backend =
         alife_gpu_backend::GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
             .map_err(|e| GameAppShellError::NeuralBackendUnavailable { message: e.to_string() })?;
-    let mut runtime =
+    let runtime =
         crate::GpuLiveBrainRuntime::from_validated_launch_config_at(backend, runtime_launch, world_config, expected)?;
+    attach_production_lineage_archive(runtime, runtime_launch, summary)
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn restore_production_runtime_from_loaded(
+    runtime_launch: &AppShellLaunchConfig,
+    world_config: &alife_world::RuntimeConfig,
+    summary: &ProductionVoxelLaunchSummary,
+    durable_manifest: crate::GpuDurableSaveManifest,
+    loaded_save: crate::GpuLoadedSaveManifest,
+    expected: Option<&crate::GpuSaveManifestDigest>,
+) -> Result<crate::GpuLiveBrainRuntime, GameAppShellError> {
+    let backend =
+        alife_gpu_backend::GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
+            .map_err(|e| GameAppShellError::NeuralBackendUnavailable { message: e.to_string() })?;
+    let runtime = crate::GpuLiveBrainRuntime::from_validated_loaded_save_at(
+        backend,
+        runtime_launch,
+        world_config,
+        durable_manifest,
+        loaded_save,
+        expected,
+    )?;
+    attach_production_lineage_archive(runtime, runtime_launch, summary)
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn attach_production_lineage_archive(
+    mut runtime: crate::GpuLiveBrainRuntime,
+    runtime_launch: &AppShellLaunchConfig,
+    summary: &ProductionVoxelLaunchSummary,
+) -> Result<crate::GpuLiveBrainRuntime, GameAppShellError> {
     runtime.attach_lineage_archive(
         alife_archive::LineageLibraryConfig::profile_default(
             crate::production_conversation_lineage_ui::lineage_root_for_save(
@@ -985,11 +1186,30 @@ fn review_window(mut window: Window, timed: bool, measuring: bool, background: b
     window
 }
 
+#[cfg(feature = "gpu-runtime")]
 fn build_production_voxel_frontend_app_shell_inner(
+    launch: &crate::ProductionVoxelLaunchConfig,
+    summary: crate::ProductionVoxelLaunchSummary,
+    runtime: crate::GpuLiveBrainRuntime,
+    confirmed_save: Option<PortableSaveFile>,
+) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
+    build_production_voxel_frontend_app_shell_with_scene_save(launch, summary, runtime, confirmed_save, None)
+}
+
+#[cfg(not(feature = "gpu-runtime"))]
+fn build_production_voxel_frontend_app_shell_inner(
+    launch: &crate::ProductionVoxelLaunchConfig,
+    summary: crate::ProductionVoxelLaunchSummary,
+) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
+    build_production_voxel_frontend_app_shell_with_scene_save(launch, summary)
+}
+
+fn build_production_voxel_frontend_app_shell_with_scene_save(
     launch: &crate::ProductionVoxelLaunchConfig,
     #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_mut))] mut summary: crate::ProductionVoxelLaunchSummary,
     #[cfg(feature = "gpu-runtime")] mut runtime: crate::GpuLiveBrainRuntime,
     #[cfg(feature = "gpu-runtime")] confirmed_save: Option<PortableSaveFile>,
+    #[cfg(feature = "gpu-runtime")] preloaded_scene_save: Option<PortableSaveFile>,
 ) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
     #[cfg(feature = "gpu-runtime")]
     let initial_runtime_settings = {
@@ -1136,6 +1356,14 @@ fn build_production_voxel_frontend_app_shell_inner(
     );
     app.insert_resource(ProductionGpuBrainAuthorityResource { telemetry: initial_authority });
     #[cfg(feature = "gpu-runtime")]
+    let is_cold_confirmed = confirmed_save.is_some();
+    #[cfg(feature = "gpu-runtime")]
+    let scene_save = confirmed_save
+        // Use the confirmed generation for presentation as well as cognition.
+        // Another writer may already have advanced the on-disk pointer.
+        .or(preloaded_scene_save)
+        .or_else(|| runtime.published_save_for_path(&summary.save_path).cloned());
+    #[cfg(feature = "gpu-runtime")]
     {
         app.add_message::<ProductionCuratedFounderResetCommand>()
             .insert_resource(ProductionCuratedFounderResetResultResource::default());
@@ -1174,10 +1402,8 @@ fn build_production_voxel_frontend_app_shell_inner(
             );
     }
     #[cfg(feature = "gpu-runtime")]
-    if let Some(save) = &confirmed_save {
-        // Use the confirmed generation for presentation as well as cognition.
-        // Another writer may already have advanced the on-disk pointer.
-        crate::production_voxel_renderer::spawn_production_scene_from_save(&mut app, &summary, save)?;
+    if let Some(save) = scene_save {
+        crate::production_voxel_renderer::spawn_production_scene_from_validated_save(&mut app, &summary, save)?;
     } else {
         crate::spawn_fvr03_production_voxel_scene(&mut app, &summary)?;
     }
@@ -1201,7 +1427,7 @@ fn build_production_voxel_frontend_app_shell_inner(
         .add_systems(bevy::prelude::Last, close_after_production_smoke_timeout);
     }
     #[cfg(feature = "gpu-runtime")]
-    if confirmed_save.is_some() {
+    if is_cold_confirmed {
         crate::production_voxel_renderer::menu::finish_cold_load(app.world_mut());
     }
     Ok((app, summary))
@@ -1366,18 +1592,36 @@ pub fn run_production_voxel_frontend_window(
     let resolved = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
     #[cfg(feature = "gpu-runtime")]
     {
-        let (admitted, summary, runtime) = prepare_production_runtime(&resolved)?;
-        run_prepared_window(&admitted, summary, runtime, None)
+        let (admitted, summary, runtime, scene_save) = prepare_production_runtime_with_save(&resolved)?;
+        run_prepared_window_with_scene_save(&admitted, summary, runtime, None, Some(scene_save))
     }
     #[cfg(not(feature = "gpu-runtime"))]
     run_prepared_window(&resolved)
 }
 
+#[cfg(feature = "gpu-runtime")]
 fn run_prepared_window(
+    launch: &crate::ProductionVoxelLaunchConfig,
+    summary: ProductionVoxelLaunchSummary,
+    runtime: crate::GpuLiveBrainRuntime,
+    confirmed_save: Option<PortableSaveFile>,
+) -> Result<crate::ProductionVoxelLaunchSummary, GameAppShellError> {
+    run_prepared_window_with_scene_save(launch, summary, runtime, confirmed_save, None)
+}
+
+#[cfg(not(feature = "gpu-runtime"))]
+fn run_prepared_window(
+    launch: &crate::ProductionVoxelLaunchConfig,
+) -> Result<crate::ProductionVoxelLaunchSummary, GameAppShellError> {
+    run_prepared_window_with_scene_save(launch)
+}
+
+fn run_prepared_window_with_scene_save(
     launch: &crate::ProductionVoxelLaunchConfig,
     #[cfg(feature = "gpu-runtime")] summary: ProductionVoxelLaunchSummary,
     #[cfg(feature = "gpu-runtime")] runtime: crate::GpuLiveBrainRuntime,
     #[cfg(feature = "gpu-runtime")] confirmed_save: Option<PortableSaveFile>,
+    #[cfg(feature = "gpu-runtime")] preloaded_scene_save: Option<PortableSaveFile>,
 ) -> Result<crate::ProductionVoxelLaunchSummary, GameAppShellError> {
     #[cfg(feature = "gpu-runtime")]
     let (mut app, mut summary) = {
@@ -1389,7 +1633,13 @@ fn run_prepared_window(
             )?;
             return Ok(summary);
         }
-        build_production_voxel_frontend_app_shell_inner(launch, summary, runtime, confirmed_save)?
+        build_production_voxel_frontend_app_shell_with_scene_save(
+            launch,
+            summary,
+            runtime,
+            confirmed_save,
+            preloaded_scene_save,
+        )?
     };
     #[cfg(not(feature = "gpu-runtime"))]
     let (mut app, mut summary) = build_production_voxel_frontend_app_shell(launch)?;
@@ -1507,6 +1757,344 @@ mod production_schedule_regression_tests {
         assert!(s.is_paused() && s.observe_frame(0.0).unwrap() == 0);
         s.toggle_playback();
         assert_eq!(s.observe_frame(0.0).unwrap(), 4);
+    }
+
+    fn copy_scene_assets(fixture_root: &std::path::Path, asset_root: &std::path::Path, save: &alife_world::PortableSaveFile) {
+        std::fs::create_dir_all(asset_root).unwrap();
+        for entry in &save.assets.entries {
+            let source = fixture_root.join(&entry.relative_path);
+            let target = asset_root.join(&entry.relative_path);
+            if source.exists() && !target.exists() {
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::copy(&source, &target).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn load_existing_runtime_cache_rejects_damaged_authority_journal_and_non_files() {
+        let fixture_root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel");
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let asset_root = scratch.path().join("assets_root");
+        let mut source = crate::tests::fixtures::current_scene_save(&fixture_root, 1);
+        source.world.tick = alife_core::Tick::new(10);
+        copy_scene_assets(&fixture_root, &asset_root, &source);
+
+        let mut launch =
+            crate::ProductionVoxelLaunchConfig::default_from_manifest(crate::default_environment_manifest_path())
+                .unwrap();
+        launch.world_source = crate::ProductionWorldSource::LoadExisting;
+        launch.dry_run = false;
+        let profile = crate::ProductionFrontendProfileId::MinSpecComfort1080p;
+        let runtime_path = scratch.path().join("runtime/MinSpecComfort1080p_4242_runtime_save.json");
+
+        // Fresh publish creates a verified durable generation and returns it for reuse.
+        let (runtime_launch, _, prepared) = super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            runtime_path.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .unwrap();
+        let (durable, loaded) = prepared.unwrap();
+        assert_eq!(runtime_launch.save_path, runtime_path);
+        assert_eq!(loaded.save, source);
+        assert_eq!(durable.published_journal_len(&loaded).unwrap(), 0);
+
+        // Current runtime checkpoint is reused in place without republishing.
+        let (_, _, reused) = super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            runtime_path.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .unwrap();
+        assert_eq!(reused.unwrap().1.digest, loaded.digest);
+
+        let header: serde_json::Value = serde_json::from_slice(&std::fs::read(&runtime_path).unwrap()).unwrap();
+        let dir = runtime_path.parent().unwrap();
+        let save_artifact = dir.join(header["gpu_checkpoint_authority"]["save"]["file_name"].as_str().unwrap());
+        let journal_artifact = dir.join(header["gpu_checkpoint_authority"]["journal"]["file_name"].as_str().unwrap());
+
+        let mut newer_source = source.clone();
+        newer_source.world.tick = alife_core::Tick::new(20);
+
+        // Damaged authority save artifact must fail for both Current and Older sources
+        // without overwriting the damaged checkpoint.
+        let orig_save = std::fs::read(&save_artifact).unwrap();
+        let mut bad_save = orig_save.clone();
+        bad_save[0] ^= 1;
+        std::fs::write(&save_artifact, &bad_save).unwrap();
+        assert_eq!(alife_world::PortableSaveFile::from_json_file(&runtime_path).unwrap(), source);
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            runtime_path.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .is_err());
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            runtime_path.clone(),
+            profile,
+            &asset_root,
+            &newer_source,
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&save_artifact).unwrap(), bad_save);
+        std::fs::write(&save_artifact, &orig_save).unwrap();
+
+        // Damaged authority journal artifact must also fail for Current and Older sources.
+        let orig_journal = std::fs::read(&journal_artifact).unwrap();
+        let mut bad_journal = orig_journal.clone();
+        bad_journal[0] ^= 1;
+        std::fs::write(&journal_artifact, &bad_journal).unwrap();
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            runtime_path.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .is_err());
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            runtime_path.clone(),
+            profile,
+            &asset_root,
+            &newer_source,
+        )
+        .is_err());
+        std::fs::write(&journal_artifact, &orig_journal).unwrap();
+
+        // Healthy older runtime checkpoint advances to newer_source; foreign save fails.
+        let (_, _, refreshed) = super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            runtime_path.clone(),
+            profile,
+            &asset_root,
+            &newer_source,
+        )
+        .unwrap();
+        assert_eq!(refreshed.unwrap().1.save, newer_source);
+
+        let mut foreign = source.clone();
+        foreign.save_id = "other-world".into();
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            runtime_path.clone(),
+            profile,
+            &asset_root,
+            &foreign,
+        )
+        .is_err());
+
+        // Legacy direct runtime save remains supported, but a corrupt sidecar journal fails.
+        let direct_path = scratch.path().join("direct/MinSpecComfort1080p_4242_runtime_save.json");
+        std::fs::create_dir_all(direct_path.parent().unwrap()).unwrap();
+        source.to_json_file(&direct_path).unwrap();
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            direct_path.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .is_ok());
+        std::fs::write(
+            direct_path.with_file_name(".MinSpecComfort1080p_4242_runtime_save.json.sleep-journal-v2.json"),
+            b"{corrupt journal",
+        )
+        .unwrap();
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            direct_path.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .is_err());
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            direct_path,
+            profile,
+            &asset_root,
+            &newer_source,
+        )
+        .is_err());
+
+        // Non-file pointers (directories and symlinks) must never be accepted.
+        let dir_pointer = scratch.path().join("dir_pointer");
+        std::fs::create_dir_all(&dir_pointer).unwrap();
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            dir_pointer,
+            profile,
+            &asset_root,
+            &source,
+        )
+        .is_err());
+        let link_pointer = scratch.path().join("linked_runtime_save.json");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&runtime_path, &link_pointer).unwrap();
+            assert!(super::prepare_production_gpu_runtime_launch_at(
+                &launch,
+                link_pointer,
+                profile,
+                &asset_root,
+                &newer_source,
+            )
+            .is_err());
+        }
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(&runtime_path, &link_pointer) {
+            Ok(()) => assert!(super::prepare_production_gpu_runtime_launch_at(
+                &launch,
+                link_pointer,
+                profile,
+                &asset_root,
+                &newer_source,
+            )
+            .is_err()),
+            Err(err) => assert_eq!(err.raw_os_error(), Some(1314)),
+        }
+    }
+
+    #[test]
+    fn load_existing_legacy_migration_verifies_authority_journal_and_preserves_compatibility() {
+        let fixture_root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel");
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let asset_root = scratch.path().join("assets_root");
+        let mut source = crate::tests::fixtures::current_scene_save(&fixture_root, 1);
+        source.world.tick = alife_core::Tick::new(10);
+        copy_scene_assets(&fixture_root, &asset_root, &source);
+        let mut legacy_current = source.clone();
+        legacy_current.world.tick = alife_core::Tick::new(15);
+
+        let mut launch =
+            crate::ProductionVoxelLaunchConfig::default_from_manifest(crate::default_environment_manifest_path())
+                .unwrap();
+        launch.world_source = crate::ProductionWorldSource::LoadExisting;
+        launch.dry_run = false;
+        let profile = crate::ProductionFrontendProfileId::MinSpecComfort1080p;
+
+        // Case A: damaged GPU authority save or journal on legacy_path must fail
+        // without creating or laundering into runtime_save_path.
+        let case_a = scratch.path().join("case_a");
+        let legacy_a = case_a.join("MinSpecComfort1080p_runtime_save.json");
+        let target_a = case_a.join("MinSpecComfort1080p_scoped_runtime_save.json");
+        crate::GpuDurableSaveManifest::publish_snapshot(&legacy_a, &asset_root, &legacy_current).unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&std::fs::read(&legacy_a).unwrap()).unwrap();
+        let save_artifact = case_a.join(header["gpu_checkpoint_authority"]["save"]["file_name"].as_str().unwrap());
+        let journal_artifact =
+            case_a.join(header["gpu_checkpoint_authority"]["journal"]["file_name"].as_str().unwrap());
+
+        let orig_save = std::fs::read(&save_artifact).unwrap();
+        let mut bad_save = orig_save.clone();
+        bad_save[0] ^= 1;
+        std::fs::write(&save_artifact, &bad_save).unwrap();
+        assert_eq!(alife_world::PortableSaveFile::from_json_file(&legacy_a).unwrap(), legacy_current);
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            target_a.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .is_err());
+        assert!(!target_a.exists());
+        std::fs::write(&save_artifact, &orig_save).unwrap();
+
+        let orig_journal = std::fs::read(&journal_artifact).unwrap();
+        let mut bad_journal = orig_journal.clone();
+        bad_journal[0] ^= 1;
+        std::fs::write(&journal_artifact, &bad_journal).unwrap();
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            target_a.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .is_err());
+        assert!(!target_a.exists());
+        std::fs::write(&journal_artifact, &orig_journal).unwrap();
+
+        // Case B: corrupt legacy sidecar journal fails; removing it allows normal migration.
+        let case_b = scratch.path().join("case_b");
+        std::fs::create_dir_all(&case_b).unwrap();
+        let legacy_b = case_b.join("MinSpecComfort1080p_runtime_save.json");
+        let target_b = case_b.join("MinSpecComfort1080p_scoped_runtime_save.json");
+        let sidecar_b = case_b.join(".MinSpecComfort1080p_runtime_save.json.sleep-journal-v2.json");
+        legacy_current.to_json_file(&legacy_b).unwrap();
+        std::fs::write(&sidecar_b, b"{corrupt").unwrap();
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            target_b.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .is_err());
+        assert!(!target_b.exists());
+
+        std::fs::remove_file(&sidecar_b).unwrap();
+        let (_, _, migrated) = super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            target_b.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .unwrap();
+        assert_eq!(migrated.unwrap().1.save, legacy_current);
+        assert!(target_b.is_file());
+
+        // Case C: healthy foreign legacy save is ignored rather than treated as an error.
+        let case_c = scratch.path().join("case_c");
+        std::fs::create_dir_all(&case_c).unwrap();
+        let legacy_c = case_c.join("MinSpecComfort1080p_runtime_save.json");
+        let target_c = case_c.join("MinSpecComfort1080p_scoped_runtime_save.json");
+        let mut foreign = legacy_current.clone();
+        foreign.save_id = "foreign-world".into();
+        foreign.to_json_file(&legacy_c).unwrap();
+        let (_, _, published) = super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            target_c.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .unwrap();
+        assert_eq!(published.unwrap().1.save, source);
+
+        // Case D: broken player_hold on legacy_path must fail without creating target.
+        let case_d = scratch.path().join("case_d");
+        std::fs::create_dir_all(&case_d).unwrap();
+        let legacy_d = case_d.join("MinSpecComfort1080p_runtime_save.json");
+        let target_d = case_d.join("MinSpecComfort1080p_scoped_runtime_save.json");
+        let mut bad_hold = legacy_current;
+        let mut world = bad_hold.restore_headless_world().unwrap();
+        let held_entity = world.organism_entity_ids()[0].1;
+        world.begin_player_hold(held_entity).unwrap();
+        bad_hold.replace_headless_world_snapshot(&world).unwrap();
+        bad_hold.world.player_hold.as_mut().unwrap().object_id = alife_core::WorldEntityId(999_999);
+        bad_hold.to_json_file(&legacy_d).unwrap();
+        assert!(super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            target_d.clone(),
+            profile,
+            &asset_root,
+            &source,
+        )
+        .is_err());
+        assert!(!target_d.exists());
     }
 }
 
@@ -1633,5 +2221,71 @@ mod live_presentation_regression_tests {
         frames.try_publish_successful_tick_with_cognitive(vec![], vec![], &world).unwrap();
         assert_eq!((frames.current.authoritative_world_tick, frames.current.organism_count()), (world.tick(), 0));
         assert!(frames.current.object(eid).is_none());
+    }
+
+    #[test]
+    fn reused_world_objects_map_matches_fresh_snapshot_across_add_update_and_remove() {
+        let resident = OrganismId::new(1).unwrap();
+        let mut world = HeadlessScenarioBuilder::new(29)
+            .agent("agent", resident, Vec3f::ZERO)
+            .food("berry", Vec3f::new(2.0, 0.0, 0.0), 0.5)
+            .obstacle("rock", Vec3f::new(-3.0, 0.0, 1.0), 0.75)
+            .build()
+            .unwrap();
+        let eid = world.entity_id("agent").unwrap();
+        let berry_id = world.entity_id("berry").unwrap();
+        let rock_id = world.entity_id("rock").unwrap();
+        let genome = CreatureGenome::early_mammal_founder(
+            29,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
+        )
+        .unwrap();
+        let pheno = genome.express().unwrap();
+        world
+            .register_organism_record(WorldOrganismRecord::newborn(resident, eid, genome, pheno, Tick::ZERO).unwrap())
+            .unwrap();
+        world.advance_tick();
+
+        let fresh = LiveBrainPresentationFrameResource::prepare_tick(
+            vec![tick_summary(resident)],
+            vec![cog(resident)],
+            &world,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut reused_map = world.object_snapshot_map().clone();
+        // Exercise all four sync paths: update, add, remove, and unchanged (agent).
+        if let Some(berry) = reused_map.get_mut(&berry_id.raw()) {
+            berry.position = Vec3f::new(9.0, 0.0, -4.0);
+            berry.label = "stale-berry".into();
+        }
+        reused_map.remove(&rock_id.raw());
+        let mut stale_obj = world.object_snapshot_map()[&berry_id.raw()].clone();
+        stale_obj.id = alife_core::WorldEntityId(999_999);
+        reused_map.insert(999_999, stale_obj);
+
+        let reused = LiveBrainPresentationFrameResource::prepare_tick_reusing(
+            vec![tick_summary(resident)],
+            vec![cog(resident)],
+            &world,
+            true,
+            Some(reused_map),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reused, fresh);
+
+        let from_empty = LiveBrainPresentationFrameResource::prepare_tick_reusing(
+            vec![tick_summary(resident)],
+            vec![cog(resident)],
+            &world,
+            true,
+            Some(std::collections::BTreeMap::new()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(from_empty, fresh);
     }
 }

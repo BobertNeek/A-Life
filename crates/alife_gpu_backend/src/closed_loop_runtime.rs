@@ -2636,25 +2636,33 @@ enum V11TopologyUpdate<'a> {
 /// Cooperative GPU-queue priority gate preventing uncapped 3D rendering on a
 /// separate Vulkan/WDDM device from starving neural compute dispatches.
 ///
-/// Engages automatically for medium/large batches (`>= 16` brains) or whenever
-/// a recent compute submit exceeds the starvation threshold (`18 ms`), keeping
-/// small 4-8 creature worlds at silky 60 Hz frame pacing unless contention appears.
+/// Engages unconditionally on medium/large inference batches (`>= 16` brains),
+/// keeps tiny plasticity submits non-blocking unless large-batch contention
+/// exceeds `14 ms`, and requires sustained contention (`2` consecutive submits
+/// `>= 24 ms` or a single submit `>= 32 ms`) before briefly gating small 4-8
+/// creature worlds so transient render overlaps do not trigger 60 Hz frame drops.
 #[derive(Clone, Default)]
 pub struct GpuComputePriorityGate {
     active: Arc<AtomicBool>,
     wait: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     starvation_cooldown: Arc<AtomicU8>,
+    consecutive_slow_submits: Arc<AtomicU8>,
 }
 
 const COMPUTE_PRIORITY_MIN_BATCH_ROWS: usize = 16;
-const COMPUTE_STARVATION_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(18);
-const COMPUTE_STARVATION_COOLDOWN_SUBMITS: u8 = 40;
+const COMPUTE_LARGE_BATCH_STARVATION_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(14);
+const COMPUTE_LARGE_BATCH_COOLDOWN_SUBMITS: u8 = 8;
+const COMPUTE_SMALL_BATCH_SOFT_STARVATION_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(24);
+const COMPUTE_SMALL_BATCH_HARD_STARVATION_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(32);
+const COMPUTE_SMALL_BATCH_CONSECUTIVE_SLOW_TRIGGER: u8 = 2;
+const COMPUTE_SMALL_BATCH_COOLDOWN_SUBMITS: u8 = 6;
 
 impl std::fmt::Debug for GpuComputePriorityGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuComputePriorityGate")
             .field("active", &self.active.load(Ordering::Relaxed))
             .field("starvation_cooldown", &self.starvation_cooldown.load(Ordering::Relaxed))
+            .field("consecutive_slow_submits", &self.consecutive_slow_submits.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -2684,7 +2692,7 @@ impl GpuComputePriorityGate {
         GpuComputePriorityGuard { gate: self }
     }
 
-    pub(crate) fn enter_for_batch(&self, batch_rows: usize) -> Option<GpuComputePriorityGuard<'_>> {
+    pub(crate) fn enter_for_inference_batch(&self, batch_rows: usize) -> Option<GpuComputePriorityGuard<'_>> {
         if batch_rows >= COMPUTE_PRIORITY_MIN_BATCH_ROWS || self.starvation_cooldown.load(Ordering::Relaxed) > 0 {
             Some(self.enter())
         } else {
@@ -2692,10 +2700,50 @@ impl GpuComputePriorityGate {
         }
     }
 
-    pub(crate) fn observe_submit_elapsed(&self, elapsed: std::time::Duration) {
-        if elapsed >= COMPUTE_STARVATION_THRESHOLD {
-            self.starvation_cooldown.store(COMPUTE_STARVATION_COOLDOWN_SUBMITS, Ordering::Relaxed);
+    pub(crate) fn enter_for_learning_batch(&self, _batch_rows: usize) -> Option<GpuComputePriorityGuard<'_>> {
+        if self.starvation_cooldown.load(Ordering::Relaxed) > 0 {
+            Some(self.enter())
         } else {
+            None
+        }
+    }
+
+    pub(crate) fn observe_inference_submit_elapsed(&self, batch_rows: usize, elapsed: std::time::Duration) {
+        self.observe_submit_elapsed(batch_rows, elapsed, true);
+    }
+
+    pub(crate) fn observe_learning_submit_elapsed(&self, batch_rows: usize, elapsed: std::time::Duration) {
+        self.observe_submit_elapsed(batch_rows, elapsed, false);
+    }
+
+    fn observe_submit_elapsed(&self, batch_rows: usize, elapsed: std::time::Duration, reset_streak_on_fast: bool) {
+        if batch_rows >= COMPUTE_PRIORITY_MIN_BATCH_ROWS {
+            self.consecutive_slow_submits.store(0, Ordering::Relaxed);
+            if elapsed >= COMPUTE_LARGE_BATCH_STARVATION_THRESHOLD {
+                self.starvation_cooldown.store(COMPUTE_LARGE_BATCH_COOLDOWN_SUBMITS, Ordering::Relaxed);
+            } else {
+                let current = self.starvation_cooldown.load(Ordering::Relaxed);
+                if current > 0 {
+                    self.starvation_cooldown.store(current - 1, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
+        if elapsed >= COMPUTE_SMALL_BATCH_HARD_STARVATION_THRESHOLD {
+            self.consecutive_slow_submits.store(0, Ordering::Relaxed);
+            self.starvation_cooldown.store(COMPUTE_SMALL_BATCH_COOLDOWN_SUBMITS, Ordering::Relaxed);
+        } else if elapsed >= COMPUTE_SMALL_BATCH_SOFT_STARVATION_THRESHOLD {
+            let streak = self.consecutive_slow_submits.load(Ordering::Relaxed).saturating_add(1);
+            if streak >= COMPUTE_SMALL_BATCH_CONSECUTIVE_SLOW_TRIGGER {
+                self.consecutive_slow_submits.store(0, Ordering::Relaxed);
+                self.starvation_cooldown.store(COMPUTE_SMALL_BATCH_COOLDOWN_SUBMITS, Ordering::Relaxed);
+            } else {
+                self.consecutive_slow_submits.store(streak, Ordering::Relaxed);
+            }
+        } else {
+            if reset_streak_on_fast {
+                self.consecutive_slow_submits.store(0, Ordering::Relaxed);
+            }
             let current = self.starvation_cooldown.load(Ordering::Relaxed);
             if current > 0 {
                 self.starvation_cooldown.store(current - 1, Ordering::Relaxed);
@@ -4272,7 +4320,7 @@ impl GpuClosedLoopBackend {
         let timestamp_map =
             GpuCompactMapTicket::register(&command, &timer.readback_buffer, GPU_TIMESTAMP_READBACK_BYTES);
         let submit_started = std::time::Instant::now();
-        let _compute_gate = self.priority_gate.enter_for_batch(prepared.len());
+        let _compute_gate = self.priority_gate.enter_for_learning_batch(prepared.len());
         let submission = self.queue.submit(Some(command));
         let can_reject_guard = !*published && prepared.len() == 1;
         *published = true;
@@ -4288,11 +4336,13 @@ impl GpuClosedLoopBackend {
                 pool.chunks[chunk.index].buffers.compact_readback().unmap();
             }
         };
+        let poll_started = std::time::Instant::now();
         let poll_err =
             self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err();
         drop(_compute_gate);
+        let poll_elapsed = poll_started.elapsed();
         let submit_elapsed = submit_started.elapsed();
-        self.priority_gate.observe_submit_elapsed(submit_elapsed);
+        self.priority_gate.observe_learning_submit_elapsed(prepared.len(), poll_elapsed);
         self.learning_submit_wall_ns =
             self.learning_submit_wall_ns.saturating_add(u64::try_from(submit_elapsed.as_nanos()).unwrap_or(u64::MAX));
         if poll_err
@@ -6576,15 +6626,48 @@ mod curated_founder_gpu_cutover_tests {
         assert!(t1.elapsed() < std::time::Duration::from_millis(200));
         drop(_held);
 
-        // Adaptive batch engagement: idle for small batches until starvation
-        // cooldown arms it, always engaged for medium/large batches.
-        assert!(gate.enter_for_batch(4).is_none());
-        assert!(gate.enter_for_batch(16).is_some());
-        gate.observe_submit_elapsed(std::time::Duration::from_millis(25));
-        assert!(gate.enter_for_batch(4).is_some());
-        for _ in 0..COMPUTE_STARVATION_COOLDOWN_SUBMITS {
-            gate.observe_submit_elapsed(std::time::Duration::from_millis(2));
+        // Adaptive batch engagement:
+        // - Large inference batches (>= 16) always engage; learning waits for contention.
+        // - Small batches (4-8) ignore a single moderate overlap and require sustained
+        //   (2x >= 24 ms) or severe (>= 32 ms) contention before briefly engaging.
+        assert!(gate.enter_for_inference_batch(4).is_none());
+        assert!(gate.enter_for_learning_batch(4).is_none());
+        assert!(gate.enter_for_inference_batch(16).is_some());
+        assert!(gate.enter_for_learning_batch(16).is_none());
+
+        // Single 25 ms submit on an 8-resident world does not false-trigger cooldown.
+        gate.observe_inference_submit_elapsed(8, std::time::Duration::from_millis(25));
+        assert!(gate.enter_for_inference_batch(8).is_none());
+        // A normal inference submit clears the streak.
+        gate.observe_inference_submit_elapsed(8, std::time::Duration::from_millis(6));
+        gate.observe_inference_submit_elapsed(8, std::time::Duration::from_millis(25));
+        assert!(gate.enter_for_inference_batch(8).is_none());
+        // An interleaved fast learning submit must not wipe the small-batch inference streak.
+        gate.observe_learning_submit_elapsed(8, std::time::Duration::from_millis(2));
+        assert!(gate.enter_for_inference_batch(8).is_none());
+        // Second consecutive >= 24 ms inference submit arms the short small-batch cooldown.
+        gate.observe_inference_submit_elapsed(8, std::time::Duration::from_millis(25));
+        assert!(gate.enter_for_inference_batch(8).is_some());
+        assert!(gate.enter_for_learning_batch(8).is_some());
+        for _ in 0..COMPUTE_SMALL_BATCH_COOLDOWN_SUBMITS {
+            gate.observe_inference_submit_elapsed(8, std::time::Duration::from_millis(2));
         }
-        assert!(gate.enter_for_batch(4).is_none());
+        assert!(gate.enter_for_inference_batch(8).is_none());
+
+        // Severe >= 32 ms contention on a small batch arms cooldown immediately.
+        gate.observe_inference_submit_elapsed(4, std::time::Duration::from_millis(32));
+        assert!(gate.enter_for_inference_batch(4).is_some());
+        for _ in 0..COMPUTE_SMALL_BATCH_COOLDOWN_SUBMITS {
+            gate.observe_inference_submit_elapsed(4, std::time::Duration::from_millis(2));
+        }
+        assert!(gate.enter_for_inference_batch(4).is_none());
+
+        // Large-batch contention (>= 14 ms) arms learning protection briefly.
+        gate.observe_inference_submit_elapsed(50, std::time::Duration::from_millis(15));
+        assert!(gate.enter_for_learning_batch(50).is_some());
+        for _ in 0..COMPUTE_LARGE_BATCH_COOLDOWN_SUBMITS {
+            gate.observe_learning_submit_elapsed(50, std::time::Duration::from_millis(6));
+        }
+        assert!(gate.enter_for_learning_batch(50).is_none());
     }
 }

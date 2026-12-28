@@ -144,6 +144,117 @@ fn a_link_to_another_save_is_never_a_recovery_destination() {
     assert!(choose(&launch, unavailable("missing"), &b"1\nyes\n"[..], io::sink()).is_err());
 }
 
+#[test]
+fn inspect_rejects_stripped_creatures_inconsistent_residents_and_broken_holds_while_accepting_valid_hold() {
+    let fixture_root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel");
+    let (root, mut launch) = fixture();
+    launch.app_launch.asset_root = fixture_root.clone();
+
+    let base = crate::tests::fixtures::current_scene_save(&fixture_root, 2);
+    let mut held_save = base.clone();
+    let mut world = held_save.restore_headless_world().unwrap();
+    let held_entity = world.organism_entity_ids()[0].1;
+    world.begin_player_hold(held_entity).unwrap();
+    held_save.replace_headless_world_snapshot(&world).unwrap();
+
+    // Slot 1: healthy save with an active valid player hold.
+    let slot1 = slot(root.path(), 1);
+    GpuDurableSaveManifest::publish_snapshot(&slot1, &fixture_root, &held_save).unwrap();
+    assert!(inspect(&launch, &slot1).is_ok());
+
+    // Slot 2: stripped creature summaries while organism records and Agent objects remain.
+    let mut stripped = base.clone();
+    stripped.creatures.clear();
+    stripped.world.habitats = Default::default();
+    stripped.validate_with_asset_root(&fixture_root).unwrap();
+    let slot2 = slot(root.path(), 2);
+    GpuDurableSaveManifest::publish_snapshot(&slot2, &fixture_root, &stripped).unwrap();
+    assert!(inspect(&launch, &slot2).is_err());
+
+    // Slot 3: partially stripped creature coverage (1 summary for 2 canonical residents).
+    let mut partial = base.clone();
+    partial.creatures.truncate(1);
+    let mut one_habitat = alife_world::HabitatAuthority::default();
+    one_habitat
+        .register_creature(
+            partial.creatures[0].organism_id,
+            alife_world::HabitatId::DEFAULT_WILD,
+            alife_core::Tick::ZERO,
+        )
+        .unwrap();
+    partial.world.habitats = one_habitat;
+    partial.validate_with_asset_root(&fixture_root).unwrap();
+    let slot3 = slot(root.path(), 3);
+    GpuDurableSaveManifest::publish_snapshot(&slot3, &fixture_root, &partial).unwrap();
+    assert!(inspect(&launch, &slot3).is_err());
+
+    // Slot 4: inconsistent residents (external actor agent without organism record/creature).
+    let mut external = base.clone();
+    let removed = external.world.organism_records.as_mut().unwrap().pop().unwrap();
+    let removed_id = removed.organism_id();
+    external.creatures.retain(|c| c.organism_id != removed_id);
+    external.world.external_actor_ids = Some(vec![removed_id]);
+    let mut ext_habitats = alife_world::HabitatAuthority::default();
+    for creature in &external.creatures {
+        ext_habitats
+            .register_creature(creature.organism_id, alife_world::HabitatId::DEFAULT_WILD, alife_core::Tick::ZERO)
+            .unwrap();
+    }
+    external.world.habitats = ext_habitats;
+    external.validate_with_asset_root(&fixture_root).unwrap();
+    let slot4 = slot(root.path(), 4);
+    GpuDurableSaveManifest::publish_snapshot(&slot4, &fixture_root, &external).unwrap();
+    assert!(inspect(&launch, &slot4).is_err());
+
+    // Slot 5: broken player hold pointing to a nonexistent entity.
+    let mut bad_hold_id = held_save.clone();
+    bad_hold_id.world.player_hold.as_mut().unwrap().object_id = alife_core::WorldEntityId(999_999);
+    bad_hold_id.validate_with_asset_root(&fixture_root).unwrap();
+    let slot5 = slot(root.path(), 5);
+    GpuDurableSaveManifest::publish_snapshot(&slot5, &fixture_root, &bad_hold_id).unwrap();
+    assert!(inspect(&launch, &slot5).is_err());
+
+    // Slot 6: broken player hold with last_ground shifted away from the held object's pose.
+    let mut bad_hold_ground = held_save.clone();
+    bad_hold_ground.world.player_hold.as_mut().unwrap().last_ground.x += 5.0;
+    bad_hold_ground.validate_with_asset_root(&fixture_root).unwrap();
+    let slot6 = slot(root.path(), 6);
+    GpuDurableSaveManifest::publish_snapshot(&slot6, &fixture_root, &bad_hold_ground).unwrap();
+    assert!(inspect(&launch, &slot6).is_err());
+
+    // Launcher save with a valid hold stays healthy (does not mask device failures),
+    // while corrupting only the hold makes launcher_save_failed return true.
+    let (hold_root, hold_launch) = fixture();
+    let launcher_path = hold_launch.app_launch.save_path.clone();
+    let mut launcher_save = snapshot(21);
+    let mut pear_world = launcher_save.restore_headless_world().unwrap();
+    let pear_id = pear_world.entity_id("pear").unwrap();
+    pear_world.begin_player_hold(pear_id).unwrap();
+    launcher_save.replace_headless_world_snapshot(&pear_world).unwrap();
+    GpuDurableSaveManifest::publish_snapshot(&launcher_path, hold_root.path(), &launcher_save).unwrap();
+    assert!(!launcher_save_failed(&hold_launch, &unavailable("device failure")));
+    launcher_save.world.player_hold.as_mut().unwrap().object_id = alife_core::WorldEntityId(999_999);
+    GpuDurableSaveManifest::publish_snapshot(&launcher_path, hold_root.path(), &launcher_save).unwrap();
+    assert!(launcher_save_failed(&hold_launch, &unavailable("restore failed")));
+
+    // Only World 1 may be offered; Worlds 2..=6 must be reported unavailable.
+    let mut output = Vec::new();
+    let choice = choose(&launch, unavailable("corrupt launcher"), &b"1\nyes\n"[..], &mut output).unwrap().unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(choice.number, 1);
+    assert!(text.contains("World 1    Seed 4242    Tick 0"), "{text}");
+    for n in 2..=6 {
+        assert!(text.contains(&format!("World {n} unavailable.")), "{text}");
+    }
+
+    // confirm_destination accepts normalized path aliases for the confirmed slot.
+    let mut aliased = choice;
+    aliased.path = root.path().join(".").join("world-slots").join("world-1").join("sanctuary.json");
+    confirm_destination(&mut launch, &aliased).unwrap();
+    assert!(same_path_identity(&launch.app_launch.save_path, &slot1));
+}
+
 #[cfg(feature = "production-voxel-frontend")]
 #[test]
 #[ignore = "Requires Vulkan and production assets. Isolated silent windowless app."]

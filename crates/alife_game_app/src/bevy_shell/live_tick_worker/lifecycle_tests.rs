@@ -426,3 +426,165 @@ fn yielding_one_tick_keeps_the_real_time_deadline_across_render_updates() {
         assert!(drain_mailbox_locked(&mut state).is_empty());
     }
 }
+
+#[test]
+fn sync_yield_decision_uses_render_slack_defers_mid_frame_and_caps_deferral() {
+    let ms = Duration::from_millis;
+    assert_eq!(sync_reclaim_slack(None, Some(ms(24))), Duration::ZERO);
+    assert_eq!(sync_reclaim_slack(Some(ms(6)), Some(ms(24))), Duration::ZERO);
+    assert_eq!(sync_reclaim_slack(Some(ms(22)), Some(ms(30))), ms(14));
+    assert_eq!(sync_reclaim_slack(Some(ms(40)), Some(ms(40))), SYNC_RECLAIM_MAX_WAIT);
+
+    // Zero render slack (e.g. fast 4-8 resident frames or dry-run tests) preserves immediate-return yields.
+    assert_eq!(
+        decide_sync_yield(false, true, ms(249), Some(ms(5)), Some(ms(33)), Duration::ZERO),
+        SyncYieldDecision::Continue
+    );
+    assert_eq!(
+        decide_sync_yield(false, true, ms(250), Some(ms(5)), Some(ms(33)), Duration::ZERO),
+        SyncYieldDecision::RequestYieldOnly
+    );
+    assert_eq!(
+        decide_sync_yield(true, false, ms(260), Some(ms(5)), Some(ms(33)), Duration::ZERO),
+        SyncYieldDecision::Continue
+    );
+
+    let slack = ms(14);
+    let frame = Some(ms(33));
+    // In-flight tick finishing within render slack reclaims on this frame instead of parking idle.
+    assert_eq!(
+        decide_sync_yield(false, true, ms(250), Some(ms(10)), frame, slack),
+        SyncYieldDecision::WaitForReclaim(slack)
+    );
+    assert_eq!(
+        decide_sync_yield(true, false, ms(280), Some(ms(14)), frame, slack),
+        SyncYieldDecision::WaitForReclaim(slack)
+    );
+    // Mid-frame completion past slack but before next frame defers requesting yield once to avoid parking.
+    assert_eq!(decide_sync_yield(false, true, ms(260), Some(ms(22)), frame, slack), SyncYieldDecision::Continue);
+    // Hard deferral cap guarantees Update is never starved regardless of tick/frame phase alignment.
+    let cap = WORKER_UPDATE_SYNC_INTERVAL + WORKER_UPDATE_SYNC_MAX_DEFER;
+    assert_eq!(decide_sync_yield(false, true, cap, Some(ms(22)), frame, slack), SyncYieldDecision::RequestYieldOnly);
+    // Tick extending past the next frame requests yield now so the next frame can reclaim within slack.
+    assert_eq!(
+        decide_sync_yield(false, true, ms(260), Some(ms(40)), frame, slack),
+        SyncYieldDecision::RequestYieldOnly
+    );
+}
+
+#[test]
+fn continuous_tick_job_recycles_retired_world_objects() {
+    let world =
+        alife_world::HeadlessScenarioBuilder::new(7).food("berry", alife_core::Vec3f::ZERO, 0.5).build().unwrap();
+    let retired = LiveBrainPresentationFrame::try_new(vec![], Tick(1), world.object_snapshots()).unwrap();
+    let expected_count = retired.object_count();
+    let mailbox = Mailbox::default();
+    mailbox.0.lock().unwrap().retire_frames.push(retired);
+
+    let mut spare = None;
+    let mut observed_recycled = None;
+    run_continuous_tick_job_with_recycle(None, continuous(false), &mailbox, &mut spare, |objects| {
+        observed_recycled = objects.take().map(|m| m.len());
+        mailbox.0.lock().unwrap().yield_requested = true;
+        success(2)
+    });
+
+    assert_eq!(observed_recycled, Some(expected_count));
+    assert!(spare.is_none());
+    let batch = {
+        let mut state = mailbox.0.lock().unwrap();
+        assert!(state.in_flight_tick_started.is_none());
+        assert!(state.smoothed_tick_wall.is_some());
+        let batch = drain_mailbox_locked(&mut state);
+        assert!(drain_mailbox_locked(&mut state).is_empty());
+        batch
+    };
+    assert_eq!(batch.ticks.len(), 1);
+
+    let mut app_world = World::new();
+    app_world.insert_resource(ProductionGpuBrainTickScheduleResource::new(0));
+    app_world.insert_resource(ProductionGpuBrainAuthorityResource {
+        telemetry: crate::GpuBrainAuthorityTelemetry::pending("test"),
+    });
+    app_world.init_resource::<ProductionTickProfile>();
+    app_world.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(
+        LiveBrainPresentationFrame::try_new(vec![], Tick(1), vec![]).unwrap(),
+    ));
+    let (progressed, _) = apply_mailbox_batch(&mut app_world, batch, 0.05);
+    assert!(progressed);
+    let profile = app_world.resource::<ProductionTickProfile>();
+    assert_eq!(profile.worker_ticks, 1);
+
+    // Frames retired while the final tick is in flight are recycled on stop rather than left in the mailbox.
+    let mut stop_spare = None;
+    let stop_mailbox = Mailbox::default();
+    let mut mid_tick_retired =
+        Some(LiveBrainPresentationFrame::try_new(vec![], Tick(3), world.object_snapshots()).unwrap());
+    run_continuous_tick_job_with_recycle(None, continuous(false), &stop_mailbox, &mut stop_spare, |_| {
+        let mut state = stop_mailbox.0.lock().unwrap();
+        if let Some(frame) = mid_tick_retired.take() {
+            state.retire_frames.push(frame);
+        }
+        state.yield_requested = true;
+        success(4)
+    });
+    assert!(stop_mailbox.0.lock().unwrap().retire_frames.is_empty());
+    assert_eq!(stop_spare.as_ref().map(BTreeMap::len), Some(expected_count));
+}
+
+#[test]
+fn drained_between_tick_progress_keeps_sync_yield_armed_and_consumes_frame_end() {
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<ProductionTickProfile>()
+        .insert_resource(ProductionGpuBrainTickScheduleResource::new(0))
+        .insert_resource(ProductionGpuBrainAuthorityResource {
+            telemetry: crate::GpuBrainAuthorityTelemetry::pending("test"),
+        });
+    install(&mut app);
+    let (release, hold) = mpsc::channel::<()>();
+    let mailbox = simulate(&mut app, move |_| {
+        hold.recv_timeout(TIMEOUT).expect("worker must not hang");
+    });
+
+    // Without any progressed tick (e.g. a persistence poll or slow first tick),
+    // crossing the sync interval must not prematurely request a yield.
+    app.world_mut().non_send_mut::<LiveTickWorker>().since_last_update =
+        Instant::now() - WORKER_UPDATE_SYNC_INTERVAL - Duration::from_millis(10);
+    app.world_mut().run_schedule(DesktopUpdate);
+    assert!(!mailbox.0.lock().unwrap().yield_requested);
+    app.world_mut().non_send_mut::<LiveTickWorker>().since_last_update = Instant::now();
+
+    // Frame 1: a tick completes between updates and is drained before the sync interval.
+    {
+        let mut state = mailbox.0.lock().unwrap();
+        state.attempts = 1;
+        state.ticks.push(MailboxTickMeta { preparation: Duration::ZERO, gpu_sample: None, retirements: vec![] });
+        state.in_flight_tick_started = Some(Instant::now());
+        state.smoothed_tick_wall = Some(Duration::from_secs(5));
+    }
+    app.world_mut().run_schedule(DesktopUpdate);
+    assert!(app.world().non_send::<LiveTickWorker>().ticks_since_last_update);
+    assert!(mailbox.0.lock().unwrap().ticks.is_empty());
+    assert!(!mailbox.0.lock().unwrap().yield_requested);
+
+    // Frame 2: state.ticks is empty, since_last_update crossed the interval, and an
+    // in-flight tick extends past the next frame. Sync yield must still arm.
+    {
+        let mut worker = app.world_mut().non_send_mut::<LiveTickWorker>();
+        worker.since_last_update = Instant::now() - WORKER_UPDATE_SYNC_INTERVAL - Duration::from_millis(10);
+        worker.last_frame_end = Some(Instant::now() - Duration::from_millis(30));
+        worker.prev_render_gap = Some(Duration::from_millis(30));
+        worker.curr_render_gap = Some(Duration::from_millis(30));
+        worker.smoothed_frame_period = Some(Duration::from_millis(33));
+    }
+    app.world_mut().run_schedule(DesktopUpdate);
+    assert!(mailbox.0.lock().unwrap().yield_requested, "drained tick progress must still trigger sync yield");
+    assert!(app.world().non_send::<LiveTickWorker>().last_frame_end.is_none());
+
+    // A second DesktopUpdate without Last must clear stale render-gap slack.
+    app.world_mut().run_schedule(DesktopUpdate);
+    let worker = app.world().non_send::<LiveTickWorker>();
+    assert!(worker.prev_render_gap.is_none() && worker.curr_render_gap.is_none());
+    release.send(()).unwrap();
+}
