@@ -590,7 +590,8 @@ impl GpuCheckpointAssetStore {
         manifest: &AssetManifest,
         checkpoint: &GpuBrainCheckpointWrite,
     ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
-        self.begin_restore(manifest)?.restore_exact_brain(backend, &checkpoint.save_state)
+        fail_if!(checkpoint.save_state.exact_cognitive_state.is_none(), ScaffoldContractError::MissingPhaseData);
+        self.restore_brain(backend, manifest, &checkpoint.save_state)
     }
 
     pub fn read_exact_cognitive_state(
@@ -1326,7 +1327,8 @@ impl GpuCheckpointAssetStore {
         manifest: &AssetManifest,
         state: &GpuBrainSaveState,
     ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
-        self.begin_restore(manifest)?.restore_brain(backend, state)
+        let provenance = validate_restore_inputs(backend, state)?;
+        self.begin_restore(manifest)?.restore_brain(backend, state, &provenance)
     }
 
     /// Validate the whole asset inventory once before installing any resident.
@@ -1339,6 +1341,17 @@ impl GpuCheckpointAssetStore {
     }
 }
 
+// On the single-brain API, reject bad state before opening any manifest files.
+fn validate_restore_inputs(
+    backend: &GpuAuthoritativeSession,
+    state: &GpuBrainSaveState,
+) -> Result<GpuBackendProvenanceSave, GameAppShellError> {
+    let capacity = BrainCapacityClass::production_for_id(state.capacity_class_id)?;
+    let provenance = current_backend_provenance(backend, &capacity)?;
+    state.validate()?;
+    Ok(provenance)
+}
+
 impl GpuCheckpointRestore<'_> {
     pub fn restore_exact_brain(
         &self,
@@ -1346,20 +1359,20 @@ impl GpuCheckpointRestore<'_> {
         state: &GpuBrainSaveState,
     ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
         fail_if!(state.exact_cognitive_state.is_none(), ScaffoldContractError::MissingPhaseData);
-        self.restore_brain(backend, state)
+        let provenance = validate_restore_inputs(backend, state)?;
+        self.restore_brain(backend, state, &provenance)
     }
 
     fn restore_brain(
         &self,
         backend: &mut GpuAuthoritativeSession,
         state: &GpuBrainSaveState,
+        provenance: &GpuBackendProvenanceSave,
     ) -> Result<RestoredGpuBrainCheckpoint, GameAppShellError> {
         let Self { store, manifest } = *self;
-        let capacity = BrainCapacityClass::production_for_id(state.capacity_class_id)?;
-        let provenance = current_backend_provenance(backend, &capacity)?;
         let c = self.prepare_portable_restore_closure(
             state,
-            &provenance,
+            provenance,
             backend.runtime_profile(),
             backend.activity_policy(),
         )?;
@@ -1442,7 +1455,6 @@ impl GpuCheckpointRestore<'_> {
         activity_policy: &BrainActivityPolicyV1,
     ) -> Result<PortableRestoreClosure, GameAppShellError> {
         let Self { store, manifest } = *self;
-        state.validate()?;
         state.validate_asset_manifest(manifest)?;
         let exact_cognitive_state =
             state.exact_cognitive_state.as_ref().map(|a| store.read_exact_cognitive_state(manifest, a)).transpose()?;
@@ -1683,6 +1695,7 @@ impl GpuCheckpointAssetStore {
         profile: &GpuRuntimeProfile,
         activity_policy: &BrainActivityPolicyV1,
     ) -> Result<WorkbenchPortableRestoreClosure, GameAppShellError> {
+        state.validate()?;
         let checked = self.begin_restore(manifest)?.prepare_portable_restore_closure(
             state,
             provenance,
