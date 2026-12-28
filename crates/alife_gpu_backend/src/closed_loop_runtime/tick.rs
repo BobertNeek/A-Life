@@ -506,7 +506,10 @@ impl GpuClosedLoopBackend {
         let poll_failed =
             self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err();
         drop(_compute_gate);
-        self.priority_gate.observe_submit_elapsed(submit_started.elapsed());
+        let submit_elapsed = submit_started.elapsed();
+        self.priority_gate.observe_submit_elapsed(submit_elapsed);
+        self.inference_submit_wall_ns =
+            self.inference_submit_wall_ns.saturating_add(u64::try_from(submit_elapsed.as_nanos()).unwrap_or(u64::MAX));
         let mappings_succeeded = dispatches
             .iter_mut()
             .all(|dispatch| dispatch.map_ticket.take().is_some_and(GpuCompactMapTicket::mapping_succeeded));
