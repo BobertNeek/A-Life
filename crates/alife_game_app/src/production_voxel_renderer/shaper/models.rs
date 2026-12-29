@@ -19,11 +19,14 @@ pub(super) struct Stage {
     bead: Option<Handle<Mesh>>,
     wet: BTreeMap<Entity, firing::Batch>,
     nursery: growth::Nursery,
+    stem: Option<stem::Hit>,
 }
 mod firing;
 mod growth;
+mod stem;
 pub(super) fn install(app: &mut App) {
     firing::install(app);
+    stem::install(app);
 }
 fn asset(world: &mut World, p: &Piece) -> Option<Entity> {
     let asset = if p.kind == "studio" {

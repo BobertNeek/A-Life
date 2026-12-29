@@ -467,6 +467,55 @@ fn parked_edge_and_interrupted_drags_cannot_steal_the_camera() {
     assert_ne!(app.world().get::<Transform>(cam).unwrap().rotation, initial.rotation);
 }
 
+#[cfg(feature = "production-voxel-frontend")]
+#[test]
+fn shaper_orbit_uses_the_world_pivot_across_worker_frames_and_stops_at_the_hud() {
+    let mut app = shaper::input_tests::path_app(92., true);
+    app.init_resource::<Time>()
+        .insert_resource(camera_scene(ProductionFrontendProfileId::Balanced1080p))
+        .insert_resource(Fvr04ProductionCreatureFollowResource { enabled: false, target_stable_id: None })
+        .add_systems(PostUpdate, camera_navigation::pan_camera);
+    let w = app.world_mut();
+    let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+    let camera = w.query_filtered::<Entity, With<Fvr03ProductionVoxelCamera>>().single(w).unwrap();
+    let pose = Transform::from_xyz(92., 32., 215.).looking_at(Vec3::new(92., 0., 195.), Vec3::Y);
+    w.entity_mut(camera).insert(pose);
+    let focus = focus_on_surface(&pose, w.resource::<creature_grounding::SelectedTerrain>().0.surface());
+    let cursor = |w: &mut World, p| w.get_mut::<Window>(window).unwrap().set_cursor_position(Some(p));
+    let start = Vec2::new(640., 360.);
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+    app.update();
+    let w = app.world_mut();
+    // The desktop worker can skip Update between button edges.
+    cursor(w, start + Vec2::X * 3.);
+    w.run_schedule(PostUpdate);
+    assert_eq!(w.get::<Transform>(camera), Some(&pose));
+    cursor(w, start + Vec2::X * 80.);
+    w.run_schedule(PostUpdate);
+    let turned = *w.get::<Transform>(camera).unwrap();
+    assert_ne!(turned.rotation, pose.rotation);
+    assert!((turned.translation.distance(focus) - pose.translation.distance(focus)).abs() < 0.001);
+    assert!(turned.forward().dot((focus - turned.translation).normalize()) > 0.999);
+    cursor(w, Vec2::new(640., 600.));
+    w.run_schedule(PostUpdate);
+    cursor(w, start);
+    w.run_schedule(PostUpdate);
+    w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+    app.update();
+    assert_eq!(app.world().get::<Transform>(camera), Some(&turned));
+    assert!(app.world().resource::<shaper::Tray>().active());
+
+    // A new press can receive its entire delta on the release frame.
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+    app.update();
+    cursor(app.world_mut(), start - Vec2::X * 80.);
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+    app.update();
+    let restored = app.world().get::<Transform>(camera).unwrap();
+    assert!(restored.rotation.angle_between(pose.rotation) < 0.002);
+    assert!(app.world().resource::<shaper::Tray>().active());
+}
+
 #[test]
 fn placing_a_gift_keeps_the_recipient_selected_through_obstacles_and_setdown() {
     let tile = VoxelTileCoord::new(98, 183);

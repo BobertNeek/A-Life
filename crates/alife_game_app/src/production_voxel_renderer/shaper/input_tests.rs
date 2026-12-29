@@ -1,5 +1,6 @@
 use super::*;
 
+mod orbit;
 mod picking;
 
 fn app() -> App {
@@ -108,7 +109,7 @@ fn worker_shortcuts_leave_shaper_rotate_resize_and_cancel_to_the_editor() {
     }
 }
 
-fn path_app(x: f32, focused: bool) -> App {
+pub(in crate::production_voxel_renderer) fn path_app(x: f32, focused: bool) -> App {
     use bevy::camera::{CameraProjection, ComputedCameraValues, PerspectiveProjection, RenderTargetInfo};
 
     let mut app = app();
@@ -470,7 +471,11 @@ fn grow_release_and_each_close_leave_the_same_passive_tag_for_eight_real_seconds
         match close {
             "Esc" => w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape),
             "F9" => w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F9),
-            "Right" => w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right),
+            "Right" => {
+                let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+                mouse.press(MouseButton::Right);
+                mouse.release(MouseButton::Right);
+            }
             _ => {
                 // A world update on the way to the X already ended the plot receipt.
                 let mut t = w.resource_mut::<Tray>();

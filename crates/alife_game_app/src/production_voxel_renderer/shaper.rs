@@ -6,7 +6,7 @@ use landing::Landing;
 use std::{collections::VecDeque, sync::Arc};
 mod icons;
 #[cfg(test)]
-mod input_tests;
+pub(super) mod input_tests;
 mod landing;
 mod models;
 pub(super) mod notice;
@@ -167,6 +167,8 @@ pub(super) struct Tray {
     open: bool,
     toggle_key: &'static str,
     block: bool,
+    right: Option<RightDrag>,
+    turn_end: Option<(Vec2, Vec2)>,
     tab: Tab,
     tool: Tool,
     page: usize,
@@ -215,6 +217,8 @@ impl Default for Tray {
             open: false,
             toggle_key: "F9",
             block: false,
+            right: None,
+            turn_end: None,
             tab: Tab::Build,
             tool: Tool::Build(0),
             page: 0,
@@ -383,6 +387,8 @@ impl Tray {
         self.handoff = Some((drop, self.last_update.unwrap_or_default() + 8.));
     }
     fn interrupt(&mut self) {
+        self.right = None;
+        self.turn_end = None;
         self.reset();
         self.cancel_move();
         self.selection = None;
@@ -406,6 +412,8 @@ impl Tray {
         true
     }
     fn act(&mut self, a: Action) {
+        self.right = None;
+        self.turn_end = None;
         // A press awaiting the world has no snapshot on the undo stack yet.
         // Cancelling that edit must not ALSO undo the previous stroke.
         let unfinished = self.queued.is_some()
@@ -546,6 +554,22 @@ impl Tray {
             self.leave_root();
             return false;
         };
+        // A stem press was resolved against the displayed tree. A restore
+        // or replacement during worker handoff must not turn it into paint
+        // or redirect it to another plant at the same coordinates.
+        let stale = self.root_hit.is_some_and(|(base, revision, _)| base == at && revision != v.revision);
+        if self.tend_only && (self.last.is_none() || stale) {
+            let valid = self.root_hit.is_some_and(|(base, revision, id)| {
+                base == at
+                    && revision == v.revision
+                    && id.and_then(|id| v.pieces.get(&id)).is_some_and(|p| p.tree() && Vec2::new(p.x, p.z) == at)
+            });
+            if !valid {
+                self.leave_root();
+                self.down = false;
+                return false;
+            }
+        }
         // Progress advances without a design revision. Cache misses too, and
         // refresh just the pointed plant from the live village after each step.
         let id = match self.root_hit {
@@ -784,6 +808,119 @@ fn interrupt(mut tray: ResMut<Tray>) {
     tray.block = false;
 }
 
+// Button edges run in Update. The camera also sees motion in PostUpdate
+// between worker ticks, including drags that return to their starting point.
+struct RightDrag {
+    origin: Vec2,
+    moved: bool,
+    turn: bool,
+    panel: Vec<Rect>,
+}
+
+impl RightDrag {
+    fn sample(&mut self, p: Vec2) {
+        // Match the four logical pixels used by the ground grip.
+        self.moved |= p.distance_squared(self.origin) >= 16.;
+        self.turn &= !self.panel.iter().any(|r| r.contains(p));
+    }
+}
+
+impl Tray {
+    pub(super) fn stop_turn(&mut self) {
+        self.turn_end = None;
+        if let Some(right) = &mut self.right {
+            right.turn = false;
+        }
+    }
+
+    pub(super) fn turn_sample(&mut self, cursor: Option<Vec2>) -> Option<(Vec2, Vec2)> {
+        if let Some(end) = self.turn_end.take() {
+            return Some(end);
+        }
+        let right = self.right.as_mut()?;
+        let at = cursor?;
+        right.sample(at);
+        right.turn.then_some((right.origin, if right.moved { at } else { right.origin }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn right_input(
+        &mut self,
+        events: &[&bevy::window::WindowEvent],
+        window: Entity,
+        win: &Window,
+        scale: f32,
+        down: bool,
+        up: bool,
+        allowed: bool,
+    ) {
+        use bevy::window::WindowEvent;
+        let mut cursor = None;
+        let mut started = !down;
+        let mut right = self.right.take().filter(|_| !down);
+        let begin = |origin| RightDrag {
+            origin,
+            moved: false,
+            turn: allowed,
+            panel: tray::layout(self, win.size() / scale)
+                .into_iter()
+                .map(|b| Rect::from_corners(b.rect.min * scale, b.rect.max * scale))
+                .collect(),
+        };
+        let mut events = events.iter().copied();
+        while let Some(event) = events.next() {
+            match event {
+                WindowEvent::CursorMoved(m) if m.window == window => {
+                    if started {
+                        if down && right.is_none() {
+                            right =
+                                Some(begin(cursor.or_else(|| m.delta.map(|d| m.position - d)).unwrap_or(m.position)));
+                        }
+                        if let Some(r) = &mut right {
+                            r.sample(m.position);
+                        }
+                    }
+                    cursor = Some(m.position);
+                }
+                WindowEvent::MouseButtonInput(b) if b.window == window && b.button == MouseButton::Right => {
+                    if b.state.is_pressed() {
+                        started = true;
+                    } else if started {
+                        // Movement after button-up is not part of a click.
+                        if cursor.is_none() {
+                            cursor = events.find_map(|event| match event {
+                                WindowEvent::CursorMoved(m) if m.window == window => m.delta.map(|d| m.position - d),
+                                _ => None,
+                            });
+                        }
+                        break;
+                    }
+                }
+                WindowEvent::CursorLeft(e) if e.window == window => return,
+                WindowEvent::WindowFocused(e) if e.window == window && !e.focused => return,
+                _ => {}
+            }
+        }
+        let Some(at) = cursor.or_else(|| win.cursor_position()) else { return };
+        let mut right = match right {
+            Some(r) => r,
+            None if down => begin(at),
+            None => return,
+        };
+        if down {
+            right.sample(right.origin);
+        }
+        right.sample(at);
+        if !up {
+            self.right = Some(right);
+        } else if !right.moved {
+            self.act(Action::Cancel);
+        } else if right.turn {
+            self.turn_end = Some((right.origin, at));
+        }
+    }
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 struct StationPointer<'w, 's> {
     events: MessageReader<'w, 's, bevy::window::WindowEvent>,
@@ -805,7 +942,7 @@ fn input(
     time: Res<Time<Real>>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
     ui: Option<Res<bevy::ui::UiScale>>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
@@ -822,8 +959,17 @@ fn input(
     // Shaper runs before mouse selection. Use the same button-down sample as the
     // hand even when a press and a drag arrive in one batch.
     let pressed = mouse.just_pressed(MouseButton::Left);
-    let press_at = if pressed { left_press_position(pointer.events.read(), window) } else { None };
-    pointer.events.clear();
+    // Consume both edges before the ordinary hand and toy gesture readers.
+    let right_down = t.open && mouse.clear_just_pressed(MouseButton::Right);
+    let right_up = t.open && mouse.clear_just_released(MouseButton::Right) && !mouse.pressed(MouseButton::Right);
+    let right = t.open && (right_down || right_up || mouse.pressed(MouseButton::Right));
+    let (press_at, right_events) = if right {
+        (None, pointer.events.read().collect::<Vec<_>>())
+    } else {
+        let at = if pressed { left_press_position(pointer.events.read(), window) } else { None };
+        pointer.events.clear();
+        (at, vec![])
+    };
     t.block = false;
     t.growth = None;
     if runtime.is_some() {
@@ -880,10 +1026,29 @@ fn input(
         t.block = true;
         return;
     }
-    if t.open && (keys.clear_just_pressed(KeyCode::Escape) || mouse.just_pressed(MouseButton::Right)) {
+    t.turn_end = None;
+    if !right {
+        t.right = None;
+    }
+    let abort = (right_down || t.right.is_some()) && (pressed || left || mouse.just_released(MouseButton::Left));
+    if t.open && (keys.clear_just_pressed(KeyCode::Escape) || abort) {
+        if abort {
+            mouse.clear_just_pressed(MouseButton::Left);
+        }
         t.act(Action::Cancel);
         t.block = true;
         return;
+    }
+    if right {
+        let allowed = !fvr05_overlay_modifier_pressed(&keys)
+            && !mouse.pressed(MouseButton::Middle)
+            && controls.iter().all(|p| *p == UiPointer::None)
+            && hand.as_ref().is_none_or(|h| h.leading.is_none());
+        t.right_input(&right_events, window, win, ui.as_deref().map_or(1., |s| s.0), right_down, right_up, allowed);
+        if t.right.is_none() && t.turn_end.is_none() {
+            t.block = true;
+            return;
+        }
     }
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     if t.open {
@@ -982,6 +1147,7 @@ fn input(
         .ray_hit(Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z), Vec3f::new(dir.x, dir.y, dir.z), 4000.)
         .map(|p| Vec3::new(p.x, p.y, p.z));
     let selecting = matches!(t.tool, Tool::Move | Tool::Copy | Tool::Remove);
+    let stem = pointer.stage.as_ref().and_then(|s| s.stem_hit(&t, ray, ground, pressed, shift));
     let point = if selecting {
         if t.queued.is_some() || !t.history.is_empty() || (runtime.is_none() && !pressed) {
             return;
@@ -1005,16 +1171,21 @@ fn input(
         t.selection = point.map(|_| pick);
         point
     } else {
-        ground
+        stem.map(|(base, ..)| base).or(ground)
     };
     let Some(mut pos) = point else {
         t.leave_root();
+        if t.tend_only && left {
+            // A low camera may have sky behind the shoot. Keep the hold
+            // disarmed for painting until release, even across that gap.
+            return;
+        }
         if t.down || finishing {
             t.reset();
         }
         return;
     };
-    if !selecting {
+    if !selecting && stem.is_none() {
         pos = t.surface_point(terrain.0.surface(), pos);
     }
     t.pointer = Some(pos);
@@ -1050,6 +1221,11 @@ fn input(
         t.clear_status();
     }
     t.alternate = shift;
+    if let Some((base, revision, id)) = stem {
+        // Preserve the exact off-grid root across the queued button-down.
+        t.root_hit = Some((base.xz(), revision, Some(id)));
+        t.tend_only |= pressed;
+    }
     if let Some(r) = runtime {
         t.aim(r.runtime.world(), pos, pressed, shift);
     } else if pressed {

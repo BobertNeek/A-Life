@@ -29,7 +29,10 @@ impl Shoot {
         for (row, &(center, radius, tint)) in rings.iter().enumerate() {
             let start = self.positions.len() as u32;
             for i in 0..SIDES {
-                let (s, c) = (TAU * i as f32 / SIDES as f32).sin_cos();
+                // Stagger the rings so a ray aimed down the middle of the
+                // stem cannot follow one shared triangle edge up its length.
+                let phase = if row % 2 == 0 { 0. } else { 0.5 };
+                let (s, c) = (TAU * (i as f32 + phase) / SIDES as f32).sin_cos();
                 self.point(center + radius * (c * u + s * v), tint * (0.92 + 0.08 * c));
                 if row > 0 {
                     let a = start + i;

@@ -680,11 +680,15 @@ pub(super) struct DragInput<'w, 's> {
     frame: Local<'s, Option<u32>>,
     hand: Option<ResMut<'w, god_hand::HandInteraction>>,
     #[cfg(feature = "production-voxel-frontend")]
-    tray: Option<Res<'w, shaper::Tray>>,
+    tray: Option<ResMut<'w, shaper::Tray>>,
 }
 
 impl DragInput<'_, '_> {
     fn cancel(&mut self) {
+        #[cfg(feature = "production-voxel-frontend")]
+        if let Some(tray) = self.tray.as_deref_mut() {
+            tray.stop_turn();
+        }
         *self.middle = None;
         *self.orbit = None;
         *self.edge_armed = false;
@@ -786,13 +790,31 @@ pub(super) fn pan_camera(
         && drag.selection.as_ref().and_then(|s| s.hovered).is_none_or(|h| h.kind == StableVoxelRefKind::Tile);
     #[cfg(feature = "production-voxel-frontend")]
     let right_on_ground = right_on_ground && !drag.tray.as_deref().is_some_and(shaper::Tray::captured);
+    // Shaper consumes the button edges in Update, so a stale hover from
+    // before editing cannot claim this turn for a creature or a toy.
+    #[cfg(feature = "production-voxel-frontend")]
+    let shaping = if let Some(tray) = drag.tray.as_deref_mut().filter(|t| t.captured()) {
+        let sample = tray
+            .turn_sample(window.cursor_position())
+            .filter(|(origin, at)| cursor.is_some() && viewport.contains(*origin) && viewport.contains(*at));
+        if sample.is_none() && drag.orbit.as_ref().is_some_and(|o| o.button == MouseButton::Right) {
+            *drag.orbit = None;
+        }
+        sample
+    } else {
+        None
+    };
+    #[cfg(not(feature = "production-voxel-frontend"))]
+    let shaping: Option<(Vec2, Vec2)> = None;
+    let right_on_ground = right_on_ground || (shaping.is_some() && drag.orbit.is_none());
     // Decide who owns the gesture on the first frame. Crossing a creature
     // during a turn must not lead it, and walking off one must not turn.
     if (right_on_ground || (alt && button(MouseButton::Middle)))
         && drag.hand.as_ref().is_none_or(|h| h.held.is_none() && h.leading.is_none())
         && !mouse.as_ref().is_some_and(|m| m.pressed(MouseButton::Left))
     {
-        if let (Some(cursor), Some((camera, _, _))) = (cursor, cameras.iter().next()) {
+        let start = shaping.filter(|_| right_on_ground).map(|(origin, _)| origin).or(cursor);
+        if let (Some(cursor), Some((camera, _, _))) = (start, cameras.iter().next()) {
             let focus = terrain.as_ref().map_or_else(
                 || camera.translation + *camera.forward() * (camera.translation.y / (-camera.forward().y).max(0.1)),
                 |t| island::focus_on_surface(camera, t.0.surface()),
@@ -807,11 +829,14 @@ pub(super) fn pan_camera(
         }
     }
     if let Some(turn) = drag.orbit.as_mut() {
-        let released = mouse.as_ref().is_some_and(|m| m.just_released(turn.button) && !m.pressed(turn.button));
+        let shaping = shaping.filter(|_| turn.button == MouseButton::Right);
+        let released = mouse
+            .as_ref()
+            .is_some_and(|m| (shaping.is_some() || m.just_released(turn.button)) && !m.pressed(turn.button));
         if !released && !mouse.as_ref().is_some_and(|m| m.pressed(turn.button)) {
             *drag.orbit = None;
         } else {
-            if let Some(next) = cursor {
+            if let Some(next) = shaping.map(|(_, at)| at).or(cursor) {
                 let delta = next - turn.cursor;
                 turn.cursor = next;
                 if delta.length_squared() > 0. {

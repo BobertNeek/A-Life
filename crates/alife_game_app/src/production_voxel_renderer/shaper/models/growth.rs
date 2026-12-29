@@ -6,6 +6,7 @@ use bevy::{
     camera::primitives::{Aabb, MeshAabb},
     gltf::GltfMeshName,
     mesh::VertexAttributeValues::Float32x3,
+    picking::mesh_picking::ray_cast::RayCastBackfaces,
 };
 use form::Form;
 
@@ -146,7 +147,17 @@ impl Nursery {
         if let Some((handle, bounds)) = &frame.shoot {
             let e = *tree.shoot.get_or_insert_with(|| {
                 // Visible overrides the hidden adult while its GLB streams.
-                world.spawn((Name::new("Seedling"), green, ChildOf(root), Visibility::Visible, Pickable::IGNORE)).id()
+                // The seed leaves are visible and tendable from either side.
+                world
+                    .spawn((
+                        Name::new("Seedling"),
+                        green,
+                        ChildOf(root),
+                        Visibility::Visible,
+                        RayCastBackfaces,
+                        Pickable::IGNORE,
+                    ))
+                    .id()
             });
             set_shape(world, e, handle, *bounds);
         } else if let Some(e) = tree.shoot.take() {
