@@ -4341,6 +4341,7 @@ fn handle_fvr03_mouse_selection(
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     mut hand: ResMut<god_hand::HandInteraction>,
+    #[cfg(feature = "gpu-runtime")] mut beds: orchard::BedPicker,
     interactions: bevy::prelude::Query<&UiPointer>,
     #[cfg(feature = "gpu-runtime")] conversation: Option<Res<ProductionConversationLineageUiState>>,
     #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
@@ -4356,7 +4357,9 @@ fn handle_fvr03_mouse_selection(
     // can also own it before the hand adopts it later this frame.
     let ordinary = orchard::ordinary_hand(dock);
     #[cfg(feature = "gpu-runtime")]
-    let ordinary = ordinary && runtime.as_ref().is_none_or(|r| r.runtime.world().player_held_object().is_none());
+    let carrying = runtime.as_ref().is_some_and(|r| r.runtime.world().player_held_object().is_some());
+    #[cfg(feature = "gpu-runtime")]
+    let ordinary = ordinary && !carrying;
     let sample = (|| {
         let (_, window) = windows.single().ok()?;
         if blocked {
@@ -4385,6 +4388,13 @@ fn handle_fvr03_mouse_selection(
             &surface,
             chime,
         ) {
+            // Resolve only the subject. The Hand and drag camera still need the exact terrain hit.
+            #[cfg(feature = "gpu-runtime")]
+            let target = if review.is_none() && !carrying && hand.held.is_none() && hand.leading.is_none() {
+                beds.target(&ray, point, target)
+            } else {
+                target
+            };
             return Some((Some(point), target, cursor));
         }
         // Only a real terrain miss can expose a silhouette. Reuse the

@@ -48,6 +48,57 @@ pub(super) fn soil_tile(s: Option<StableVoxelObjectRef>) -> Option<VoxelTileCoor
     s.filter(|r| r.kind == StableVoxelRefKind::Tile && r.is_stable())?.tile
 }
 
+#[cfg(feature = "gpu-runtime")]
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct BedPicker<'w, 's> {
+    beds: Query<'w, 's, (&'static plants::GardenScene, &'static Transform, &'static InheritedVisibility)>,
+    obstacles: Query<'w, 's, (), With<PortraitObstacle>>,
+    rays: Option<bevy::picking::mesh_picking::ray_cast::MeshRayCast<'w, 's>>,
+}
+
+#[cfg(feature = "gpu-runtime")]
+impl BedPicker<'_, '_> {
+    pub(super) fn target(
+        &mut self,
+        ray: &bevy::shape::Ray3d,
+        ground: Vec3,
+        original: StableVoxelObjectRef,
+    ) -> StableVoxelObjectRef {
+        use bevy::picking::mesh_picking::ray_cast::{MeshRayCastSettings, RayCastVisibility};
+        use bevy::shape::{Aabb3d, RayCast3d};
+
+        let Some(tile) = soil_tile(Some(original)) else { return original };
+        // GardenScene is a unit-scale root. Its pose includes authored offsets, slope and turn.
+        // Match the outer rails and board heights in planter::frame_mesh.
+        let frame = Aabb3d::from_min_max(Vec3::new(-1.09, -0.085, -0.75), Vec3::new(1.09, 0.25, 0.75));
+        let limit = ray.origin.distance(ground);
+        let hit = self
+            .beds
+            .iter()
+            .filter(|(_, _, visible)| visible.get())
+            .filter_map(|(bed, pose, _)| {
+                let local = pose.rotation.inverse();
+                let cast = RayCast3d::new(local * (ray.origin - pose.translation), local * ray.direction, limit);
+                cast.aabb_intersection_at(&frame).map(|depth| (depth, bed.0))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let Some((depth, bed)) = hit.filter(|(_, bed)| *bed != tile) else { return original };
+
+        // Only a new bed hit needs a sightline check against rendered scenery.
+        if let Some(rays) = self.rays.as_mut().filter(|_| !self.obstacles.is_empty()) {
+            let obstacle = |e| self.obstacles.contains(e);
+            let settings = MeshRayCastSettings::default()
+                .with_visibility(RayCastVisibility::Visible)
+                .with_filter(&obstacle)
+                .always_early_exit();
+            if rays.cast_ray(*ray, &settings).first().is_some_and(|(_, hit)| hit.distance < depth) {
+                return original;
+            }
+        }
+        selected_soil(bed)
+    }
+}
+
 #[cfg(all(test, feature = "gpu-runtime"))]
 #[test]
 fn next_garden_step_matches_the_tool_for_the_selected_bed_under_the_hand() {
@@ -552,6 +603,96 @@ mod plants {
                 bevy::picking::Pickable::IGNORE,
             ));
         }
+    }
+
+    #[test]
+    fn raised_bed_edges_pick_the_planted_tile_only_inside_the_projected_frame() {
+        use bevy::camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo};
+        use bevy::ecs::system::SystemState;
+
+        // 09-ripe, 1920x1080. Reconstruct the settled Garden view on the Island 2 heightfield.
+        let terrain = alife_world::island_v2_terrain();
+        let mut surface = creature_grounding::RenderedTerrainSurface::from_meshes([], 0.);
+        surface.set_surface(Some(terrain.surface().clone()));
+        let tile = VoxelTileCoord::new(93, 179);
+        let at = Vec3::new(93.5, 0., 179.5);
+        let center = at.with_y(surface.height(at).unwrap());
+        let mut bed = planter::seat(center, |p| surface.height(p));
+        bed.rotate_local_y(std::f32::consts::PI);
+        let pose = GlobalTransform::from(
+            Transform::from_xyz(93.85238, 15.863876, 185.37297).looking_at(center + Vec3::Y * 0.435, Vec3::Y),
+        );
+        let lens = PerspectiveProjection { fov: 0.68, aspect_ratio: 16. / 9., near: 0.08, far: 2600., ..default() };
+        let camera = Camera {
+            computed: ComputedCameraValues {
+                target_info: Some(RenderTargetInfo { physical_size: UVec2::new(1920, 1080), scale_factor: 1. }),
+                clip_from_view: lens.get_clip_from_view(),
+                ..default()
+            },
+            ..default()
+        };
+        let live =
+            alife_world::HeadlessScenarioBuilder::new(17).agent("away", OrganismId(1), Vec3f::ZERO).build().unwrap();
+        let frame = LiveBrainPresentationFrameResource::from_authoritative_world(&live).unwrap();
+        let mut world = World::new();
+        world.spawn((GardenScene(tile, OrchardStage::Ripe), bed, InheritedVisibility::VISIBLE));
+        let mut state = SystemState::<BedPicker>::new(&mut world);
+        let mut picker = state.get_mut(&mut world).unwrap();
+        for (x, y, tx, tz, inside) in [
+            (960., 540., 93, 179, true),  // original center
+            (800., 510., 92, 178, true),  // left soil
+            (832., 615., 92, 179, true),  // left fruit
+            (1076., 627., 94, 179, true), // right fruit
+            (1000., 507., 93, 178, true), // rear fruit
+            (943., 690., 93, 180, true),  // front rail
+            (720., 555., 92, 179, false),
+            (1185., 595., 94, 179, false),
+            (950., 735., 93, 180, false),
+            (830., 455., 92, 178, false),
+        ] {
+            let cursor = Vec2::new(x, y);
+            let ray = camera.viewport_to_world(&pose, cursor).unwrap();
+            let (ground, raw) =
+                sample_fvr03_world_pointer(&ray, None, Some(&terrain), Some(&frame.current), &surface, || None)
+                    .unwrap();
+            assert_eq!(raw, selected_soil(VoxelTileCoord::new(tx, tz)), "{cursor:?}");
+            let expected = if inside { selected_soil(tile) } else { raw };
+            assert_eq!(picker.target(&ray, ground, raw), expected, "{cursor:?}");
+        }
+    }
+
+    #[test]
+    fn frame_pick_respects_visible_objects_and_terrain_in_front_of_it() {
+        use bevy::{ecs::system::SystemState, shape::Ray3d};
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins).init_resource::<Assets<Mesh>>();
+        let world = app.world_mut();
+        let tile = VoxelTileCoord::new(15, 7);
+        let bed = Transform::from_xyz(15.75, 2., 7.25);
+        world.spawn((GardenScene(tile, OrchardStage::Bud), bed, InheritedVisibility::VISIBLE));
+        let mut state = SystemState::<BedPicker>::new(world);
+        let mut picker = state.get_mut(world).unwrap();
+        let ground = Vec3::new(16.7, 2., 7.25);
+        let ray = Ray3d::new(ground + Vec3::Y * 5., Dir3::NEG_Y);
+        let raw = selected_soil(VoxelTileCoord::new(16, 7));
+        assert_eq!(picker.target(&ray, ground, raw), selected_soil(tile));
+        assert_eq!(picker.target(&ray, ground + Vec3::Y, raw), raw);
+        for kind in [StableVoxelRefKind::Creature, StableVoxelRefKind::Resource] {
+            let body = StableVoxelObjectRef { kind, stable_id: Some(WorldEntityId(1)), ..raw };
+            assert_eq!(picker.target(&ray, ground, body), body);
+        }
+
+        let post = world.resource_mut::<Assets<Mesh>>().add(Cuboid::new(1., 1., 1.));
+        world.spawn((
+            PortraitObstacle,
+            Mesh3d(post),
+            GlobalTransform::from_translation(ground + Vec3::Y * 2.),
+            bevy::camera::primitives::Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5)),
+            ViewVisibility::default(),
+            InheritedVisibility::VISIBLE,
+        ));
+        assert_eq!(state.get_mut(world).unwrap().target(&ray, ground, raw), raw);
     }
 
     fn sync_natural(
