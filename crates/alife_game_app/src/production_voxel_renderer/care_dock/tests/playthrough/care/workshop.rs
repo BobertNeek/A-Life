@@ -256,6 +256,10 @@ impl Walk {
                         let edited = studio_family(w);
                         assert_eq!(edited.digest(), expected, "mouse edit disagreed with the same CLI operation");
                         eprintln!("Studio mouse delete key family {}", edited.digest_hex());
+                        let visible = |w: &mut World, label: &str| {
+                            w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(t, v)| v.get() && t.0 == label)
+                        };
+                        assert!(visible(w, "No key here") && !visible(w, "Delete key"), "stale delete after edit");
                         shot(w, "13c-rig-edit");
                         c.tap(KeyCode::ControlLeft);
                         c.tap(KeyCode::KeyZ);
