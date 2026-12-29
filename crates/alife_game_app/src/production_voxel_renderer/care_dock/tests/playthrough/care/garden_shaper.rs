@@ -19,6 +19,8 @@ pub(super) enum Step {
     Harvest,
     PickEdge,
     PickUp,
+    VisitNeighbour { landed: [u32; 3], body: WorldEntityId, from: [u32; 3] },
+    VisitPear([u32; 3]),
     Store,
     Stored,
     TakePear,
@@ -623,8 +625,68 @@ impl Walk {
                 if self.frames < 3 {
                     return wait;
                 }
-                assert!(visible_hint(w, "Select a nearby creature, then click the pear beside the satchel"));
+                let body = w
+                    .query::<(&status_hud::Control, &InheritedVisibility)>()
+                    .iter(w)
+                    .find_map(|(ctrl, visible)| match *ctrl {
+                        status_hud::Control::FindRecipient(id, body, _) if visible.get() && id == fruit => Some(body),
+                        _ => None,
+                    })
+                    .expect("no visible choice for this harvest");
+                assert_eq!(scene(w).orchard_offering(body), Some(fruit));
+                assert!(care_dock::harvest_tile(scene(w), body).is_some());
+                let from = feet(w, body).to_array().map(f32::to_bits);
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().selected,
+                    Some(orchard::selected_soil(self.bed.unwrap()))
+                );
+                let landed = feet(w, fruit).to_array().map(f32::to_bits);
+                assert!(visible_hint(w, "Find a nearby creature or drag the pear"));
                 shot(w, "09b-picked");
+                c.click(button(w, "Find creature"));
+                VisitNeighbour { landed, body, from }
+            }
+            VisitNeighbour { landed, body, from } => {
+                c.button = None;
+                assert!(paused(w) && scene(w).tick().raw() == self.entered && hand.is_none());
+                let fruit = self.fruit.unwrap();
+                assert_eq!(feet(w, fruit).to_array().map(f32::to_bits), landed, "finding someone moved the pear");
+                if self.frames < 10 {
+                    return wait;
+                }
+                let selection = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected;
+                let id = selection.and_then(|s| s.stable_id).expect("no selected creature");
+                assert_eq!(id, body);
+                assert_eq!(feet(w, id).to_array().map(f32::to_bits), from, "finding someone moved them");
+                let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
+                assert!(follow.enabled && follow.target_stable_id == Some(id));
+                assert_eq!(scene(w).orchard_offering(id), Some(fruit));
+                assert!(visible_hint(w, "Click the pear beside the satchel"));
+                assert!(!revisit::visible(w, |s| s == "Find creature"));
+                assert!(matches!(orchard::plan(scene(w), selection), orchard::Plan::Offer(body) if body == id));
+                let center = position(w, feet(w, id) + Vec3::Y * 0.45);
+                let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+                assert!(center.distance(size * 0.5) < size.y * 0.25, "recipient off centre at {center:?}");
+                assert_eq!(w.resource::<State>().last_gift, Some(fruit));
+                eprintln!("found eligible neighbour {id:?} for loose pear {fruit:?}, no offer yet");
+                shot(w, "09c-neighbour");
+                // The player can still decide to keep the pear. Return via Fieldglass.
+                c.tap(KeyCode::KeyZ);
+                VisitPear(landed)
+            }
+            VisitPear(landed) => {
+                let fruit = self.fruit.unwrap();
+                assert!(paused(w) && scene(w).tick().raw() == self.entered && hand.is_none());
+                assert_eq!(feet(w, fruit).to_array().map(f32::to_bits), landed);
+                if self.frames < 3 {
+                    return wait;
+                }
+                let (target, age) = w.resource::<State>().framing.expect("Fieldglass did not find the fresh harvest");
+                assert_eq!(target.gift, Some(fruit));
+                if age < 0.85 {
+                    return wait;
+                }
+                shot(w, "09d-return-pear");
                 c.at = position(
                     w,
                     live_food_projection::care_object_center(
