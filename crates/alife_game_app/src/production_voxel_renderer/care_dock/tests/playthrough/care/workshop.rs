@@ -489,10 +489,13 @@ impl Walk {
                 let ball = self.ball.unwrap();
                 assert_eq!(dressing.satchel[&ball.raw()].awakening_remaining(), Some(self.remaining));
                 eprintln!("stored ball {ball:?} still has {} ticks at tick {tick}", self.remaining);
-                c.at = control(w, "Awakening paused");
+                let number = format!("Take #{} ", ball.raw());
+                c.at = control(w, &number);
+                assert_eq!(c.at, control(w, "Awakening paused"));
                 if self.frames == 3 {
                     return wait;
                 }
+                shot(w, "15a-numbered");
                 c.click(c.at);
                 Pin
             }

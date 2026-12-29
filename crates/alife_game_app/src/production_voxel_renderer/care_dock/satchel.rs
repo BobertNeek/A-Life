@@ -168,7 +168,7 @@ fn entry(world: &World, item: &alife_world::StoredItem) -> Entry {
     });
     let (label, detail, icon) = match item.care.map(|c| c.kind) {
         Some(Care::Egg) => {
-            (ball.map(|b| b.name.as_str()).filter(|n| !n.is_empty()).unwrap_or("Clay ball"), "Awakening paused", "clay")
+            (ball.map(|b| b.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Clay ball"), "Awakening paused", "clay")
         }
         Some(Care::Doll) => ("Woven doll", "Toy", "toy"),
         Some(Care::BellWheel) => ("Bell wheel", "Toy", "toy"),
@@ -183,11 +183,17 @@ fn entry(world: &World, item: &alife_world::StoredItem) -> Entry {
         }
         _ => (item.object.label.as_str(), "Tool", "tool"),
     };
-    let label = if label.chars().count() > 17 {
-        format!("{}…", label.chars().take(16).collect::<String>())
-    } else {
-        label.to_owned()
-    };
+    // Keep the Studio and Kiln number visible even for two identical
+    // designs with the same long name. Only shorten the display copy.
+    let mut title = if item.egg.is_some() { format!("#{} ", item.object.id.raw()) } else { String::new() };
+    let room = 17_usize.saturating_sub(title.len());
+    let mut name = label.trim().chars().map(|c| if c.is_control() { ' ' } else { c });
+    title.extend(name.by_ref().take(room));
+    if room > 0 && name.next().is_some() {
+        title.pop();
+        title.push('…');
+    }
+    let label = title;
     let detail =
         item.food.map_or_else(|| detail.to_owned(), |f| food_detail(f.visible_variety(), f.stage, f.bites_left, ""));
     Entry { id: item.object.id, label, detail, icon: relief(world, icon), colours }
@@ -780,9 +786,20 @@ mod tests {
         let studio = village.pieces.iter().find_map(|(&id, p)| (p.kind == "studio").then_some(id)).unwrap();
         let mut form = bevy_ferracotta::ferracotta_core::CreatureBlueprint::preset_biped();
         form.auto_generate_variants();
+        form.name = "Twin stars from the same workshop".into();
+        let other = scene.create_studio_ball(studio, form.clone().into()).unwrap();
         let ball = scene.create_studio_ball(studio, form.into()).unwrap();
-        scene.begin_player_hold(ball).unwrap();
-        scene.store_held_item(ball).unwrap();
+        let app = super::super::tests::layout_app(Vec2::new(640., 360.));
+        for id in [other, ball] {
+            scene.begin_player_hold(id).unwrap();
+            scene.store_held_item(id).unwrap();
+            let stored = &scene.island_dressing_state().unwrap().satchel[&id.raw()];
+            let row = entry(app.world(), stored);
+            assert!(row.label.starts_with(&format!("#{} Twin", id.raw())));
+            assert!(row.label.ends_with('…'));
+            assert_eq!(row.label.chars().count(), 17);
+            assert_eq!(row.detail, "Awakening paused");
+        }
         assert_eq!(take_hint(&scene, ball), None);
         scene.take_stored_item(ball, None).unwrap();
         let hint = take_hint(&scene, ball).unwrap();
