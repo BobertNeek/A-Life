@@ -1080,6 +1080,163 @@ fn the_eraser_card_and_shift_remove_only_paths_but_sculpt_restores_land() {
 }
 
 #[test]
+fn shift_only_erases_finishes_or_uses_an_explicit_sculpt_pair() {
+    use alife_world::shaping::Brush::*;
+    for (a, b) in [(Raise, Lower), (Scoop, Pour), (Water, Drain)] {
+        assert_eq!(Tool::Brush(a).modified(true), Tool::Brush(b));
+        assert_eq!(Tool::Brush(b).modified(true), Tool::Brush(a));
+    }
+    assert_eq!(Tool::Brush(Spring).modified(true), Tool::Brush(Drain));
+    for selected in [Level, Smooth, Terrace, Ramp, Restore] {
+        assert_eq!(Tool::Brush(selected).modified(true), Tool::Brush(selected));
+    }
+    for path in [Soil, Stone, Sand, Grass] {
+        assert_eq!(Tool::Brush(path).modified(true), Tool::Brush(Restore));
+    }
+}
+
+#[test]
+fn coalesced_sculpt_tap_uses_shift_at_button_down_and_undo_cancels_the_queue() {
+    use bevy::input::{
+        keyboard::{Key, KeyboardInput, NativeKey},
+        mouse::MouseButtonInput,
+        ButtonState,
+    };
+    use bevy::window::WindowEvent;
+
+    let scene = island_world();
+    for cancel in [false, true] {
+        let mut app = path_app(86., true);
+        let w = app.world_mut();
+        let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+        let mut t = w.resource_mut::<Tray>();
+        t.act(Action::Tab(Tab::Sculpt));
+        t.act(Action::Tool(Tool::Brush(Brush::Pour)));
+        let button =
+            |state| WindowEvent::MouseButtonInput(MouseButtonInput { button: MouseButton::Left, state, window });
+        w.write_message(button(ButtonState::Pressed));
+        w.write_message(button(ButtonState::Released));
+        // Shift was down for both edges and released before the next frame.
+        w.write_message(WindowEvent::KeyboardInput(KeyboardInput {
+            key_code: KeyCode::ShiftRight,
+            logical_key: Key::Unidentified(NativeKey::Unidentified),
+            state: ButtonState::Released,
+            text: None,
+            repeat: false,
+            window,
+        }));
+        let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+        mouse.press(MouseButton::Left);
+        mouse.release(MouseButton::Left);
+        app.update();
+        assert!(app.world().resource::<Tray>().queued.unwrap().1);
+        if cancel {
+            let w = app.world_mut();
+            w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+            let mut keys = w.resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::ControlLeft);
+            keys.press(KeyCode::KeyZ);
+            app.update();
+        }
+        let mut t = app.world_mut().resource_mut::<Tray>();
+        let batch = t.actions(&scene);
+        if cancel {
+            assert_eq!(t.history.pop_front(), Some(HistoryRequest::CancelPreview));
+            assert!(batch.is_empty());
+        } else {
+            assert!(matches!(batch.as_slice(), [Shape::Paint { tool: Brush::Scoop, .. }]));
+        }
+        assert!(t.actions(&scene).is_empty());
+    }
+}
+
+#[test]
+fn switching_back_to_pour_on_a_paved_slope_keeps_one_undo_across_worker_handoff() {
+    let mut scene = island_world();
+    let start = [91., 191.];
+    let end = [90., 191.];
+    scene
+        .shape_island(Shape::Paint {
+            tool: Brush::Raise,
+            center: start,
+            radius: 2.,
+            strength: 0.8,
+            softness: 0.9,
+            target: 0.,
+        })
+        .unwrap();
+    scene.shape_island(Shape::Path { tool: Brush::Soil, start, end, radius: 1.4 }).unwrap();
+    let before = scene.village_snapshot();
+    let tile = alife_world::shaping::at(start[0], start[1]);
+    assert_eq!(before.terrain.finish.get(&tile), Some(&1));
+    assert!(before.terrain.heights.contains_key(&tile));
+    let mut reference = None;
+    for early in [true, false] {
+        let mut world = scene.clone();
+        let mut app = path_app(start[0], true);
+        let point = |w: &mut World, [x, z]: [f32; 2]| {
+            let camera = Transform::from_xyz(x, 80., z).looking_at(Vec3::new(x, 0., z), Vec3::NEG_Z);
+            *w.query_filtered::<&mut GlobalTransform, With<Fvr03ProductionVoxelCamera>>().single_mut(w).unwrap() =
+                GlobalTransform::from(camera);
+        };
+        let w = app.world_mut();
+        let mut t = w.resource_mut::<Tray>();
+        t.act(Action::Tab(Tab::Sculpt));
+        t.act(Action::Tool(Tool::Brush(Brush::Pour)));
+        t.grid = true;
+        t.radius = 2.;
+        point(w, start);
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        app.update();
+
+        let mut tools = Vec::new();
+        let mut apply = |t: &mut Tray, world: &mut HeadlessWorld| {
+            for action in t.actions(world) {
+                let Shape::Paint { tool, .. } = &action else { panic!("expected clay stroke") };
+                tools.push(*tool);
+                let old = world.shape_island(action).unwrap();
+                let new = world.village_snapshot();
+                assert_eq!(new.terrain.finish, before.terrain.finish);
+                assert!(if tools.len() == 1 { new.clay > old.clay } else { new.clay < old.clay });
+                t.record(old);
+            }
+        };
+        if early {
+            apply(&mut app.world_mut().resource_mut::<Tray>(), &mut world);
+        }
+        let w = app.world_mut();
+        w.resource_mut::<ButtonInput<MouseButton>>().clear_just_pressed(MouseButton::Left);
+        w.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::ShiftLeft);
+        point(w, end);
+        app.update();
+        // No raw edge events. Use the last held sample, even if Shift has
+        // been pressed again by the time the worker drains both endpoints.
+        let w = app.world_mut();
+        w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        app.update();
+        let mut t = app.world_mut().resource_mut::<Tray>();
+        apply(&mut t, &mut world);
+        assert_eq!(tools, [Brush::Scoop, Brush::Pour]);
+        assert!(t.actions(&world).is_empty());
+        let after = world.village_snapshot();
+        assert_ne!(after.terrain.heights, before.terrain.heights);
+        let profile = (after.terrain.clone(), after.clay);
+        assert_eq!(reference.get_or_insert_with(|| profile.clone()), &profile);
+        assert_eq!(t.undo.len(), 1);
+        t.act(Action::Undo);
+        let request = t.history.pop_front().unwrap();
+        t.step_history(request, after, |v| world.restore_village(v));
+        let restored = world.village_snapshot();
+        assert_eq!(restored.terrain, before.terrain);
+        assert_eq!(restored.water, before.water);
+        assert_eq!(restored.clay, before.clay);
+        assert!(t.undo.is_empty() && t.actions(&world).is_empty());
+    }
+}
+
+#[test]
 fn crossing_the_tray_stops_paint_until_a_new_press() {
     let mut app = path_app(92., true);
     let w = app.world_mut();

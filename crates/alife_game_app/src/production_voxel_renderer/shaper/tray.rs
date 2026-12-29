@@ -97,6 +97,35 @@ fn brush(b: Brush) -> (&'static str, &'static str) {
     }
 }
 
+fn sculpt_hint(t: &Tray, active: Brush) -> String {
+    let action = match active {
+        Brush::Raise => "Drag to raise the ground.".into(),
+        Brush::Lower => "Drag to lower the ground.".into(),
+        Brush::Level => "Drag to match the starting height.".into(),
+        Brush::Smooth => "Drag to soften bumps.".into(),
+        Brush::Terrace => "Drag to form 2 m steps.".into(),
+        Brush::Pour if t.clay <= 0. => "Pour needs clay.".into(),
+        Brush::Scoop | Brush::Pour => {
+            let load = if t.clay > 0. && t.clay < 0.1 { "<0.1".into() } else { format!("{:.1}", t.clay) };
+            let effect = if active == Brush::Scoop { "Scoop digs up clay" } else { "Pour raises ground" };
+            format!("{effect} / {load} m³ held")
+        }
+        Brush::Water => "Drag to add water.".into(),
+        Brush::Spring => "Spring keeps adding water.".into(),
+        Brush::Drain => "Drain clears water and springs.".into(),
+        Brush::Restore => return "Reset ground, paths and water.".into(),
+        _ => return "Drag to sculpt. [ and ] resize.".into(),
+    };
+    // Releasing Shift returns to the selected card, including Spring after Drain.
+    match t.tool.modified(!t.alternate) {
+        Tool::Brush(other) if other != active => {
+            let key = if t.alternate { "Release Shift" } else { "Shift" };
+            format!("{action}\n{key} for {}", brush(other).0)
+        }
+        _ => format!("{action}\n[ and ] resize."),
+    }
+}
+
 const WIDTH: f32 = 720.;
 const PORTRAIT_SIZE: Vec2 = Vec2::new(95., 76.);
 // Back to front, in portrait coordinates (center x, top, height).
@@ -320,9 +349,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
                 }
                 _ => "Click the other end. Esc cancels.".into(),
             },
-            Tool::Brush(Brush::Restore) => "Reset ground, paths and water.".into(),
-            Tool::Brush(b) if t.alternate => format!("{}   /   Release Shift to switch back", brush(b).0),
-            Tool::Brush(Brush::Scoop | Brush::Pour) => format!("Clay in hand   {:.1} m³", t.clay),
+            Tool::Brush(b) => sculpt_hint(t, b),
             _ => "Drag to sculpt. [ and ] resize.".into(),
         },
     };
@@ -704,6 +731,63 @@ mod tests {
     }
 
     #[test]
+    fn sculpt_hints_show_the_active_effect_and_the_other_shift_state() {
+        use Brush::*;
+        let mut t = Tray { open: true, tab: Tab::Sculpt, clay: 12.5, ..default() };
+        for (selected, shifted, effect, held_effect) in [
+            (Raise, Lower, "raise the ground", "lower the ground"),
+            (Lower, Raise, "lower the ground", "raise the ground"),
+            (Scoop, Pour, "digs up clay", "raises ground"),
+            (Pour, Scoop, "raises ground", "digs up clay"),
+            (Water, Drain, "add water", "clears water and springs"),
+            (Spring, Drain, "keeps adding water", "clears water and springs"),
+            (Drain, Water, "clears water and springs", "add water"),
+        ] {
+            t.tool = Tool::Brush(selected);
+            for (held, action, key, other) in
+                [(false, effect, "Shift", shifted), (true, held_effect, "Release Shift", selected)]
+            {
+                t.alternate = held;
+                for size in [Vec2::new(540., 360.), Vec2::new(1920., 1080.)] {
+                    let h = layout(&t, size).into_iter().find(|b| b.style == Style::Hint).unwrap();
+                    assert!(h.rect.min.cmpge(Vec2::ZERO).all() && h.rect.max.cmple(size).all());
+                    let (first, second) = h.label.split_once('\n').unwrap();
+                    assert!(first.contains(action), "{}", h.label);
+                    assert_eq!(second, format!("{key} for {}", brush(other).0));
+                    if matches!(selected, Scoop | Pour) {
+                        assert!(first.contains("12.5 m³ held"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pour_distinguishes_empty_from_a_small_load_even_when_shifted() {
+        let mut t = Tray { open: true, tab: Tab::Sculpt, tool: Tool::Brush(Brush::Pour), ..default() };
+        assert_eq!(hint(&t), "Pour needs clay.\nShift for Scoop");
+        t.tool = Tool::Brush(Brush::Scoop);
+        t.alternate = true;
+        assert_eq!(hint(&t), "Pour needs clay.\nRelease Shift for Scoop");
+        t.clay = 0.01;
+        assert!(hint(&t).contains("Pour raises ground / <0.1 m³ held"));
+    }
+
+    #[test]
+    fn shift_keeps_single_action_hints_and_only_restore_advertises_reset() {
+        let mut t = Tray { open: true, tab: Tab::Sculpt, ..default() };
+        for b in [Brush::Level, Brush::Smooth, Brush::Terrace, Brush::Ramp, Brush::Restore] {
+            t.tool = Tool::Brush(b);
+            t.alternate = false;
+            let text = hint(&t);
+            t.alternate = true;
+            assert_eq!(hint(&t), text);
+            assert!(!text.contains("Shift"));
+            assert_eq!(text.contains("Reset"), b == Brush::Restore);
+        }
+    }
+
+    #[test]
     fn ramp_displays_its_span_in_place_of_the_paint_strength() {
         let tray = Tray {
             open: true,
@@ -719,7 +803,9 @@ mod tests {
             assert!(controls.iter().all(|b| !matches!(b.action, Some(Action::Power(_)))));
         }
 
-        assert!(hint(&tray).starts_with("Up 1.2 m"));
+        let grade = hint(&tray);
+        assert!(grade.starts_with("Up 1.2 m"));
+        assert_eq!(hint(&Tray { alternate: true, ..tray }), grade);
     }
 
     #[test]

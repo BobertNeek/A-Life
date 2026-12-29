@@ -39,10 +39,12 @@ impl Tool {
                 Brush::Raise => Brush::Lower,
                 Brush::Lower => Brush::Raise,
                 Brush::Scoop => Brush::Pour,
-                // A second click completes the same ramp even if Shift changes.
-                Brush::Ramp => Brush::Ramp,
+                Brush::Pour => Brush::Scoop,
                 Brush::Water | Brush::Spring => Brush::Drain,
-                _ => Brush::Restore,
+                Brush::Drain => Brush::Water,
+                // Only path finishes use Restore as their eraser (Shape::Path).
+                Brush::Soil | Brush::Stone | Brush::Sand | Brush::Grass => Brush::Restore,
+                Brush::Level | Brush::Smooth | Brush::Terrace | Brush::Ramp | Brush::Restore => b,
             }),
             _ => self,
         }
@@ -963,8 +965,14 @@ fn input(
     let right_down = t.open && mouse.clear_just_pressed(MouseButton::Right);
     let right_up = t.open && mouse.clear_just_released(MouseButton::Right) && !mouse.pressed(MouseButton::Right);
     let right = t.open && (right_down || right_up || mouse.pressed(MouseButton::Right));
+    let mut sculpt_edge = None;
     let (press_at, right_events) = if right {
         (None, pointer.events.read().collect::<Vec<_>>())
+    } else if t.open && t.tab == Tab::Sculpt && (pressed || mouse.just_released(MouseButton::Left)) {
+        let events = pointer.events.read().collect::<Vec<_>>();
+        sculpt_edge = shift_at_button(&events, window, MouseButton::Left, pressed, &keys);
+        let at = if pressed { left_press_position(events.into_iter(), window) } else { None };
+        (at, vec![])
     } else {
         let at = if pressed { left_press_position(pointer.events.read(), window) } else { None };
         pointer.events.clear();
@@ -1205,12 +1213,21 @@ fn input(
         let from = t.last.or_else(|| t.queued.map(|(p, _)| p));
         if from.is_some_and(|p| p.xz().distance(pos.xz()) >= t.radius * 0.18) {
             t.release = Some(pos);
+            if let Some(held) = sculpt_edge {
+                t.alternate = held;
+            }
         }
         return;
     }
     if t.release.is_some() || t.queued.is_some() || !t.history.is_empty() {
+        // The queued start owns its own modifier. Keep following the drag
+        // until button-up even if the worker hasn't consumed that start.
+        if t.tab == Tab::Sculpt && t.queued.is_some() && t.release.is_none() && t.down && left && !pressed {
+            t.alternate = shift;
+        }
         return;
     }
+    let shift = sculpt_edge.unwrap_or(shift);
     if pressed {
         t.reset();
         t.clear_status();
