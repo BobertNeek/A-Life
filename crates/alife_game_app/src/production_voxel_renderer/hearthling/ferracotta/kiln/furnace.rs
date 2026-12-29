@@ -20,6 +20,7 @@ pub(super) enum Control {
     Previous,
     Next,
     Load,
+    Unload,
     Fire,
     Close,
 }
@@ -33,6 +34,7 @@ impl Control {
             Self::Previous => "Previous clay ball",
             Self::Next => "Next clay ball",
             Self::Load => "Load selected clay ball",
+            Self::Unload => "Unload the clay ball and leave it in place (Backspace)",
             Self::Fire => "Fire the Kiln to awaken the creature",
             Self::Close => "Close the Kiln",
         }
@@ -170,6 +172,27 @@ impl Screen {
             self.selected.and_then(|id| state.eggs.get(&id.raw())).map(|e| e.form.as_ref().unwrap_or(fallback).clone());
         action
     }
+    fn queue(&mut self, action: Option<Control>) {
+        let Some(action) = action.filter(|c| self.enabled(*c)) else { return };
+        // While the worker owns the world, allow cancellation until Fire is accepted.
+        if self.pending.is_none()
+            || action == Control::Close
+            || (action == Control::Unload && self.pending == Some(Control::Fire))
+        {
+            self.pending = Some(action);
+        }
+    }
+    fn unavailable_ball(&self, w: &HeadlessWorld) -> Option<WorldEntityId> {
+        let state = w.island_dressing_state()?;
+        self.loaded.filter(|&id| state.editing_ball != Some(id) || !selectable(w, id))
+    }
+    fn unloaded(&mut self, world: &HeadlessWorld, fallback: &Arc<CreatureBlueprint>) {
+        self.loaded = None;
+        self.insertion = 0.;
+        self.message = "Unloaded. Ball left in place.";
+        // A drop can open the Kiln already loaded, without a list of choices.
+        let _ = self.refresh(world, fallback, None);
+    }
     fn caption(&self) -> String {
         let name = self.form.as_ref().map(|f| f.name.trim()).filter(|name| !name.is_empty()).unwrap_or("Clay ball");
         let short: String = name.chars().take(30).map(|c| if c.is_control() { ' ' } else { c }).collect();
@@ -179,10 +202,10 @@ impl Screen {
         if self.firing.is_some() {
             return format!("Awakening {ball}");
         }
-        if !self.message.is_empty() {
-            return format!("{ball} · {}", self.message);
-        }
         let latest = if self.latest == Some(id) { " (latest from Studio)" } else { "" };
+        if !self.message.is_empty() {
+            return format!("{ball}{latest} · {}", self.message);
+        }
         if self.loaded.is_some() {
             return format!("{ball}{latest} loaded. Fire to awaken.");
         }
@@ -195,7 +218,7 @@ impl Screen {
         match button {
             Control::Load => self.selected.is_some() && self.loaded.is_none(),
             Control::Previous | Control::Next => self.count > 1 && self.loaded.is_none(),
-            Control::Fire => self.loaded.is_some(),
+            Control::Unload | Control::Fire => self.loaded.is_some(),
             Control::Close => true,
         }
     }
@@ -299,6 +322,8 @@ pub(super) fn operate(
     requests.clear();
     let action = if keys.just_pressed(KeyCode::Escape) {
         Some(Control::Close)
+    } else if keys.just_pressed(KeyCode::Backspace) && screen.enabled(Control::Unload) {
+        Some(Control::Unload)
     } else if keys.just_pressed(KeyCode::ArrowLeft) {
         Some(Control::Previous)
     } else if keys.just_pressed(KeyCode::ArrowRight) {
@@ -318,9 +343,7 @@ pub(super) fn operate(
         }
         return;
     }
-    if action == Some(Control::Close) || screen.pending.is_none() {
-        screen.pending = action;
-    }
+    screen.queue(action);
     let Some(mut r) = runtime else { return };
     let action = screen.pending.take();
     let w = r.runtime.world();
@@ -341,7 +364,7 @@ pub(super) fn operate(
         kiln.screen = None;
         return;
     }
-    if let Some(id) = screen.loaded.filter(|&id| state.editing_ball != Some(id) || !selectable(w, id)) {
+    if let Some(id) = screen.unavailable_ball(w) {
         if state.editing_ball == Some(id) {
             r.runtime.reserve_clay_ball(None);
         }
@@ -358,6 +381,14 @@ pub(super) fn operate(
                 screen.message = "";
             } else {
                 screen.message = "This ball is unavailable";
+            }
+        }
+        Some(Control::Unload) => {
+            // Loading moved the physical ball. Only release our validated reservation.
+            if r.runtime.reserve_clay_ball(None) {
+                screen.unloaded(r.runtime.world(), &library.0[0].adult);
+            } else {
+                screen.message = "Unable to unload this ball";
             }
         }
         Some(Control::Fire) => {
@@ -546,12 +577,13 @@ fn setup(world: &mut World) -> View {
 }
 
 const GAP: f32 = 7.;
-const BUTTONS: [(Control, &str, f32); 5] = [
+const BUTTONS: [(Control, &str, f32); 6] = [
     (Control::Previous, "‹", 42.),
-    (Control::Load, "Load ball", 106.),
+    (Control::Load, "Load ball", 90.),
     (Control::Next, "›", 42.),
-    (Control::Fire, "Fire", 106.),
-    (Control::Close, "Close", 80.),
+    (Control::Unload, "Unload", 76.),
+    (Control::Fire, "Fire", 56.),
+    (Control::Close, "Close", 63.),
 ];
 
 fn mount_controls(world: &mut World, ui: Entity, fonts: &StudioFonts, cream: Color, bg: Color) -> Entity {
@@ -686,7 +718,7 @@ fn sync_controls(world: &mut World, screen: &Screen, status: Entity) {
         label.0.clone_from(&caption);
         world.get_mut::<AccessibilityNode>(status).unwrap().set_label(caption);
     }
-    // Once fired, replace the four inactive controls with the caption. Centering
+    // Once fired, replace the inactive controls with the caption. Centering
     // the remaining button alone put it under the left side of Fire, so a
     // double-click could accidentally skip the birth.
     if firing {
@@ -732,7 +764,7 @@ fn sync_controls(world: &mut World, screen: &Screen, status: Entity) {
         *border = BorderColor::all(if enabled { Color::srgb_u8(222, 144, 79) } else { Color::srgb_u8(71, 51, 47) });
     }
     // Leave the buttons in place between steps so a second click on
-    // Load can never land on Fire as the view changes.
+    // Load can never land on Unload or Fire as the view changes.
     for (button, mut color, mut text) in world.query::<(&ButtonText, &mut TextColor, &mut Text)>().iter_mut(world) {
         if firing && button.0 == Control::Close && text.0 != "Skip" {
             text.0 = "Skip".into();
@@ -761,7 +793,8 @@ mod tests {
                 })
                 .id();
             let status = mount_controls(w, ui, &StudioFonts::default(), Color::WHITE, Color::BLACK);
-            let mut screen = Screen::new(3, Some(WorldEntityId(41)));
+            let mut screen = Screen::new(3, None);
+            screen.choose(&[WorldEntityId(41), WorldEntityId(42)], 0);
             sync_controls(w, &screen, status);
             app.update();
             let span = |w: &mut World, target: Control| {
@@ -775,7 +808,24 @@ mod tests {
                 assert!(half > 0. && !a11y.is_hidden() && !a11y.is_disabled());
                 (x - half, x + half)
             };
+            let load = span(app.world_mut(), Control::Load);
+            let w = app.world_mut();
+            assert!(w
+                .query::<(&Control, &AccessibilityNode)>()
+                .iter(w)
+                .any(|(&c, a)| c == Control::Unload && a.is_disabled()));
+            screen.loaded = screen.selected;
+            sync_controls(w, &screen, status);
+            app.update();
+            let unload = span(app.world_mut(), Control::Unload);
             let fire = span(app.world_mut(), Control::Fire);
+            assert!(load.1 < unload.0 && unload.1 < fire.0);
+            let w = app.world_mut();
+            assert!(w.query::<(&Control, &AccessibilityNode)>().iter(w).any(|(&c, a)| {
+                c == Control::Unload
+                    && a.label() == Some(Control::Unload.label())
+                    && a.supports_action(accesskit::Action::Click)
+            }));
             let close = span(app.world_mut(), Control::Close);
             screen.firing = Some(Firing::Waiting);
             sync_controls(app.world_mut(), &screen, status);
@@ -914,6 +964,89 @@ mod tests {
         let reopened = open(&kiln, &w);
         assert_eq!(reopened.selected, Some(copy));
         assert!(!reopened.enabled(Control::Fire));
+    }
+
+    #[test]
+    fn unload_keeps_the_ball_in_place_and_lets_the_player_fire_its_neighbor() {
+        let (mut w, studio, piece, form) = workshop();
+        let mut kiln = Kiln::default();
+        let other = w.create_studio_ball(studio, form.clone()).unwrap();
+        let wrong = w.create_studio_ball(studio, Arc::new((*form).clone())).unwrap();
+        kiln.studio_success(&w, wrong, "created");
+        let mut screen = Screen::open(&kiln, &w, piece, None, None, &form);
+        assert!(screen.selected == Some(wrong) && screen.enabled(Control::Load));
+        assert!(w.load_station_ball(wrong, piece));
+        screen.loaded = Some(wrong);
+        screen.insertion = 1.;
+        let position = w.entity(wrong).unwrap().position;
+        let deadline = w.island_dressing_state().unwrap().eggs[&wrong.raw()].hatch_at;
+        let tick = w.tick();
+
+        // Run the actual input system while the tick worker owns the runtime.
+        let mut app = App::new();
+        app.init_resource::<Messages<ActionRequest>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(Wardrobe(Vec::new()))
+            .insert_resource(Kiln { screen: Some(screen), ..default() })
+            .add_systems(Update, operate);
+        app.world_mut().spawn((Control::Load, UiPointer::Pressed));
+        app.update();
+        assert!(app.world().resource::<Kiln>().screen.as_ref().unwrap().pending.is_none());
+        app.world_mut().spawn((Control::Unload, UiPointer::Pressed));
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        app.update();
+        let mut screen = app.world_mut().resource_mut::<Kiln>().screen.take().unwrap();
+        assert!(screen.pending.take() == Some(Control::Unload));
+        assert_eq!(screen.unavailable_ball(&w), None);
+        assert!(w.reserve_clay_ball(None));
+        screen.unloaded(&w, &form);
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, None);
+        assert_eq!(screen.insertion, 0.);
+        assert_eq!(screen.selected, Some(wrong));
+        assert!(screen.caption().contains("(latest from Studio) · Unloaded. Ball left in place."));
+        assert!(!screen.enabled(Control::Fire) && !screen.enabled(Control::Unload));
+        assert!(screen.enabled(Control::Previous) && screen.enabled(Control::Next));
+        screen.queue(Some(Control::Unload));
+        assert!(screen.pending.is_none());
+
+        let _ = screen.refresh(&w, &form, Some(Control::Previous));
+        assert_eq!(screen.selected, Some(other));
+        assert!(screen.caption().ends_with("1 / 2"));
+        assert!(w.load_station_ball(other, screen.piece));
+        screen.loaded = Some(other);
+        assert!(screen.enabled(Control::Fire));
+        assert!(w.fire_clay_ball(other).unwrap());
+        let state = w.island_dressing_state().unwrap();
+        assert_eq!(state.eggs.len(), 2);
+        assert_eq!(state.eggs[&other.raw()].hatch_at, Tick::ZERO);
+        assert_eq!(state.eggs[&wrong.raw()].hatch_at, deadline);
+        assert_eq!(w.entity(wrong).unwrap().position, position);
+        assert_eq!(kiln.latest_ball(&w), Some(wrong));
+        assert_eq!(w.tick(), tick);
+    }
+
+    #[test]
+    fn queued_unload_cannot_release_a_replacement_or_undo_an_accepted_fire() {
+        let (mut w, studio, piece, form) = workshop();
+        let ball = w.create_studio_ball(studio, form.clone()).unwrap();
+        let other = w.create_studio_ball(studio, form.clone()).unwrap();
+        assert!(w.load_station_ball(ball, piece));
+        let mut screen = Screen::open(&Kiln::default(), &w, piece, Some(ball), Some(ball), &form);
+        screen.queue(Some(Control::Fire));
+        screen.queue(Some(Control::Unload));
+        assert!(screen.pending == Some(Control::Unload));
+        assert!(w.reserve_clay_ball(None));
+        assert!(w.load_station_ball(other, piece));
+        assert_eq!(screen.unavailable_ball(&w), Some(ball));
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, Some(other));
+        screen.queue(Some(Control::Close));
+        screen.queue(Some(Control::Unload));
+        assert!(screen.pending.take() == Some(Control::Close));
+
+        screen.firing = Some(Firing::Waiting);
+        screen.queue(Some(Control::Unload));
+        assert!(screen.pending.is_none());
     }
 
     #[test]
