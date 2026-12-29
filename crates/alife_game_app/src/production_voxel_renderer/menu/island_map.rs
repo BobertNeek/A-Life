@@ -64,6 +64,8 @@ impl Atlas {
 #[derive(Component)]
 struct Chart;
 #[derive(Component)]
+struct ChartSurface;
+#[derive(Component)]
 struct Crosshair;
 #[derive(Component)]
 struct MarkerNode {
@@ -185,7 +187,6 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
     panel
         .spawn((
             Chart,
-            ImageNode::default(),
             Node {
                 align_self: AlignSelf::Center,
                 aspect_ratio: Some(1.0),
@@ -195,9 +196,25 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
             BorderColor::all(paper::WALNUT),
             BackgroundColor(paper::WELL),
             FocusPolicy::Block,
-            paper::label(Role::Image, "Island terrain"),
+            paper::label(Role::Group, "Island terrain"),
         ))
         .with_children(|chart| {
+            // Bevy derives ImageNode labels from direct text children whenever the
+            // texture changes. Keep the named group and its controls independent.
+            chart.spawn((
+                ChartSurface,
+                ImageNode::default(),
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.),
+                    top: Val::Px(0.),
+                    width: Val::Percent(100.),
+                    height: Val::Percent(100.),
+                    border_radius: BorderRadius::all(Val::Px(6.5)),
+                    ..default()
+                },
+                paper::decoration(),
+            ));
             chart
                 .spawn((
                     RiverLabel,
@@ -538,16 +555,25 @@ fn refresh_pin_rows(state: &mut MenuState, pins: &[Marker]) {
     state.map_pins = pins.iter().map(|m| m.pin).collect();
 }
 
+type PinRow<'a> =
+    (Entity, &'a MenuButton, &'a UiPointer, &'a AccessibilityNode, &'a Node, &'a Visibility, &'a InheritedVisibility);
+
+fn visible_pin(state: &MenuState, row: PinRow<'_>) -> Option<Pin> {
+    let (_, button, _, acc, node, visibility, inherited) = row;
+    let Action::MapPin(pin) = button.action else { return None };
+    let index = button.index.checked_sub(MAP.len())?;
+    (button.screen == Screen::Map
+        && state.map_pins.get(index) == Some(&pin)
+        && inherited.get()
+        && *visibility != Visibility::Hidden
+        && node.display != Display::None
+        && !acc.is_hidden()
+        && !acc.is_disabled())
+    .then_some(pin)
+}
+
 fn sync_pin_readout(world: &mut World) {
-    let mut buttons = world.query_filtered::<(
-        Entity,
-        &MenuButton,
-        &UiPointer,
-        &AccessibilityNode,
-        &Node,
-        &Visibility,
-        &InheritedVisibility,
-    ), With<MarkerNode>>();
+    let mut buttons = world.query_filtered::<PinRow, With<MarkerNode>>();
     let state = world.resource::<MenuState>();
     let mut pointer = None;
     let mut focus = None;
@@ -555,18 +581,9 @@ fn sync_pin_readout(world: &mut World) {
         // Picking already resolves clipping and stacking. UiPointer alone can include a second pointer.
         let hits = world.get_resource::<HoverMap>().and_then(|map| map.get(&PointerId::Mouse));
         let on_row = world.resource::<Atlas>().cursor_uv.is_none();
-        for (entity, button, interaction, acc, node, visibility, inherited) in buttons.iter(world) {
-            let Action::MapPin(pin) = button.action else { continue };
-            let Some(index) = button.index.checked_sub(MAP.len()) else { continue };
-            if state.map_pins.get(index) != Some(&pin)
-                || !inherited.get()
-                || *visibility == Visibility::Hidden
-                || node.display == Display::None
-                || acc.is_hidden()
-                || acc.is_disabled()
-            {
-                continue;
-            }
+        for row in buttons.iter(world) {
+            let Some(pin) = visible_pin(state, row) else { continue };
+            let (entity, button, interaction, acc, ..) = row;
             let Some(name) = acc.label() else { continue };
             if *interaction != UiPointer::None && hits.is_some_and(|h| h.contains_key(&entity)) {
                 pointer = Some((pin, name));
@@ -636,7 +653,8 @@ pub(super) fn sync(world: &mut World) {
             image.map(|i| world.resource_mut::<Assets<Image>>().add(i))
         };
         world.resource_mut::<Atlas>().binding = handle.as_ref().and(binding);
-        world.get_mut::<ImageNode>(chart).unwrap().image = handle.unwrap_or_default();
+        world.query_filtered::<&mut ImageNode, With<ChartSurface>>().single_mut(world).unwrap().image =
+            handle.unwrap_or_default();
     }
     if let Some(pins) = markers.filter(|m| world.resource::<Atlas>().pins != *m) {
         for e in world.query_filtered::<Entity, With<MarkerNode>>().iter(world).collect::<Vec<_>>() {
@@ -714,6 +732,27 @@ pub(super) fn sync(world: &mut World) {
         };
         border.set_if_neq(BorderColor::all(ink));
     }
+}
+
+fn garden_pin_visible(world: &mut World, tile: VoxelTileCoord, pressed: bool) -> bool {
+    let mut buttons = world.query_filtered::<PinRow, With<MarkerNode>>();
+    let state = world.resource::<MenuState>();
+    let atlas = world.resource::<Atlas>();
+    let hits = world.get_resource::<HoverMap>().and_then(|map| map.get(&PointerId::Mouse));
+    // A pointer or accessibility click need not be on the keyboard's focused row.
+    atlas.filters[Filter::Gardens as usize]
+        && buttons.iter(world).any(|row| {
+            let (entity, button, interaction, ..) = row;
+            visible_pin(state, row) == Some(Pin::Garden(tile))
+                && atlas.pins.get(button.index - MAP.len()).is_some_and(|m| m.pin == Pin::Garden(tile))
+                && (!pressed || (*interaction == UiPointer::Pressed && hits.is_some_and(|h| h.contains_key(&entity))))
+        })
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn garden_soil(live: &alife_world::HeadlessWorld, tile: VoxelTileCoord) -> Option<StableVoxelObjectRef> {
+    // Like Visit Bed, reject an expired bed even when the soil is still plantable.
+    (live.orchard_gesture(tile)? != alife_world::orchard::OrchardGesture::Sow).then(|| orchard::selected_soil(tile))
 }
 
 fn point_on_chart(world: &mut World, cursor: Vec2) -> Option<Vec2> {
@@ -795,6 +834,8 @@ pub(super) fn handle(
             Some((seed_uv + steer.clamp_length_max(1.0) * dt * 0.55).clamp(Vec2::ZERO, Vec2::ONE));
     }
     let pin = match action {
+        // A rejected pin press must not fall through to free travel on the chart.
+        Some(Action::MapPin(Pin::Garden(t))) if !garden_pin_visible(world, t, pressed) => return,
         Some(Action::MapPin(p)) => Some(p),
         _ => None,
     };
@@ -816,6 +857,7 @@ pub(super) fn handle(
         let Some(terrain) = live.terrain() else { return };
         let surface = terrain.surface();
         let mut creature = None;
+        let mut soil = None;
         let pt = match pin {
             Some(Pin::Creature(id)) => {
                 let Some(o) = live.entity(id).filter(|o| !o.consumed && o.kind == WorldObjectKind::Agent) else {
@@ -825,9 +867,8 @@ pub(super) fn handle(
                 Vec2::new(o.position.x, o.position.z)
             }
             Some(Pin::Garden(t)) => {
-                if !live.ecology().orchard_beds.iter().any(|b| b.tile == t) {
-                    return;
-                }
+                let Some(bed) = garden_soil(live, t) else { return };
+                soil = Some(bed);
                 Vec2::new(t.x as f32 + 0.5, t.z as f32 + 0.5)
             }
             Some(Pin::Egg(id) | Pin::Shelter(id) | Pin::Memorial(id)) => {
@@ -841,13 +882,14 @@ pub(super) fn handle(
             None => unproject(surface, crosshair_uv.unwrap()),
         };
         let alt = surface.height(pt.x, pt.y).unwrap_or(0.0).max(terrain.water_level().unwrap_or(f32::MIN));
-        world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected =
-            creature.map(|id| StableVoxelObjectRef {
+        world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = creature
+            .map(|id| StableVoxelObjectRef {
                 kind: StableVoxelRefKind::Creature,
                 stable_id: Some(id),
                 tile: None,
                 chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(pt.x.floor() as i32, pt.y.floor() as i32)),
-            });
+            })
+            .or(soil);
         let mut follow = world.resource_mut::<Fvr04ProductionCreatureFollowResource>();
         follow.enabled = creature.is_some();
         follow.target_stable_id = creature;
@@ -901,6 +943,67 @@ mod pin_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn garden_click_requires_the_visible_pin_on_its_current_row() {
+        use bevy::picking::backend::HitData;
+        let tile = VoxelTileCoord::new(95, 190);
+        let bed = Marker {
+            pin: Pin::Garden(tile),
+            label: String::new(),
+            accessible: "Garden bed".into(),
+            uv: Vec2::splat(0.5),
+            urgent: false,
+            ripe: false,
+        };
+        let mut world = World::new();
+        world.insert_resource(MenuState { screen: Screen::Map, map_pins: vec![bed.pin], ..default() });
+        let chart = world.spawn(Chart).id();
+        mount_marker(&mut world, chart, &bed, MAP.len(), &Handle::default());
+        world.insert_resource(Atlas { pins: vec![bed], ..default() });
+        let button = world.query_filtered::<Entity, With<MarkerNode>>().single(&world).unwrap();
+        world.get_mut::<AccessibilityNode>(button).unwrap().clear_hidden();
+        world.entity_mut(button).insert((InheritedVisibility::VISIBLE, UiPointer::Pressed));
+        assert!(!garden_pin_visible(&mut world, tile, true));
+        let hit = HitData::new(Entity::PLACEHOLDER, 0.0, None, None);
+        world.init_resource::<HoverMap>();
+        world.resource_mut::<HoverMap>().insert(PointerId::Mouse, [(button, hit)].into_iter().collect());
+        assert!(garden_pin_visible(&mut world, tile, true)); // keyboard focus is still on the filter
+        world.entity_mut(button).insert(UiPointer::Hovered);
+        assert!(!garden_pin_visible(&mut world, tile, true));
+        world.resource_mut::<MenuState>().selected = MAP.len();
+        assert!(garden_pin_visible(&mut world, tile, false));
+        world.resource_mut::<Atlas>().filters[Filter::Gardens as usize] = false;
+        assert!(!garden_pin_visible(&mut world, tile, false));
+        world.resource_mut::<Atlas>().filters[Filter::Gardens as usize] = true;
+        world.entity_mut(button).insert(Visibility::Hidden);
+        assert!(!garden_pin_visible(&mut world, tile, false));
+        world.entity_mut(button).insert(Visibility::Inherited);
+        world.get_mut::<AccessibilityNode>(button).unwrap().set_disabled();
+        assert!(!garden_pin_visible(&mut world, tile, false));
+        world.get_mut::<AccessibilityNode>(button).unwrap().clear_disabled();
+        world.resource_mut::<MenuState>().map_pins[0] = Pin::Garden(VoxelTileCoord::new(96, 190));
+        assert!(!garden_pin_visible(&mut world, tile, false));
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn garden_visit_selects_the_real_bed_without_tending_it() {
+        use alife_world::orchard::OrchardGesture;
+        let mut live = alife_world::HeadlessWorld::new(18);
+        let tile = VoxelTileCoord::new(4, 3);
+        assert_eq!(live.orchard_gesture(tile), Some(OrchardGesture::Sow));
+        assert_eq!(garden_soil(&live, tile), None);
+        live.tend_orchard(tile).unwrap();
+        for (ticks, expected) in [(80, OrchardGesture::Water), (360, OrchardGesture::Pick)] {
+            for _ in 0..ticks {
+                live.try_advance_tick().unwrap();
+            }
+            let selected = garden_soil(&live, tile);
+            assert_eq!(selected, Some(orchard::selected_soil(tile)));
+            assert!(matches!(orchard::plan(&live, selected), orchard::Plan::Soil(t, g) if t == tile && g == expected));
+        }
+    }
 
     #[test]
     fn map_stick_curve_and_filter_focus_priority_work() {

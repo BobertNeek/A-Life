@@ -229,6 +229,14 @@ fn map_controls_and_long_pin_captions_fit_without_moving_the_chart() {
 
         let w = app.world_mut();
         let square = bounds(w, chart);
+        let surface = w.query_filtered::<Entity, With<ChartSurface>>().single(w).unwrap();
+        assert_eq!(w.get::<ChildOf>(surface).unwrap().parent(), chart);
+        assert!(w.get::<ImageNode>(chart).is_none());
+        assert_eq!(w.get::<AccessibilityNode>(chart).unwrap().label(), Some("Island terrain"));
+        assert!(w.get::<AccessibilityNode>(surface).unwrap().is_hidden());
+        let background = bounds(w, surface);
+        assert!(background.center().distance(square.center()) < 1.5);
+        assert!((background.size() - square.size()).abs().max_element() <= 5.);
         assert!((square.width() - square.height()).abs() <= 1.0 && square.width() >= 110.);
         let frame = bounds(w, panel);
         assert_inside(frame, Rect::from_center_size(size * 0.5, size * (f32::from(percent) * 0.01)));

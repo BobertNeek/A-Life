@@ -70,6 +70,7 @@ pub(super) enum Action {
     VisitBed,
     FindSoil,
     NextBed,
+    NextReadyBed,
     PreviousBed,
     Expose,
     Older,
@@ -125,21 +126,23 @@ const MAIN: [(Action, &str); 11] = [
 ];
 #[derive(Component)]
 enum GardenLabel {
-    Inline,
+    Inline(Action),
     Hover,
 }
 
 fn garden_label(action: Action) -> Option<&'static str> {
     match action {
+        Action::NextReadyBed => Some("Next Ready"),
         Action::VisitBed => Some("Visit Bed"),
         Action::FindSoil => Some("Find Soil"),
         _ => None,
     }
 }
 
-const GARDEN: [(Action, &str); 5] = [
+const GARDEN: [(Action, &str); 6] = [
     (Action::PreviousBed, "Previous planted bed"),
     (Action::NextBed, "Next planted bed"),
+    (Action::NextReadyBed, "Next bed ready to water or pick"),
     (Action::VisitBed, "Visit the marked bed"),
     (Action::FindSoil, "Find soil for another planting"),
     (Action::Back, "Back"),
@@ -876,9 +879,10 @@ impl MenuState {
                 self.selected = 0;
                 self.garden_action = Some(Action::Garden);
             }
-            Some(a @ (Action::PreviousBed | Action::NextBed | Action::VisitBed | Action::FindSoil)) => {
-                self.garden_action = Some(a)
-            }
+            Some(
+                a
+                @ (Action::PreviousBed | Action::NextBed | Action::NextReadyBed | Action::VisitBed | Action::FindSoil),
+            ) => self.garden_action = Some(a),
             Some(Action::Map) => {
                 self.open(paused);
                 outcome.opening = true;
@@ -1147,6 +1151,9 @@ struct MenuGlyphs {
     earlier: Handle<Image>,
     later: Handle<Image>,
     visit: Handle<Image>,
+    watch: Handle<Image>,
+    water: Handle<Image>,
+    pick: Handle<Image>,
     sow: Handle<Image>,
 }
 
@@ -1156,6 +1163,9 @@ impl MenuGlyphs {
         let mut l = |png: &[u8]| care_dock::decode_png(world, png);
         Self {
             visit: l(include_bytes!("../../../../assets/ui/orchard/return.png")),
+            watch: l(include_bytes!("../../../../assets/ui/orchard/watch.png")),
+            water: l(include_bytes!("../../../../assets/ui/orchard/water.png")),
+            pick: l(include_bytes!("../../../../assets/ui/orchard/pick.png")),
             sow: l(include_bytes!("../../../../assets/ui/orchard/sow.png")),
             shutter: l(include_bytes!("../../../../assets/ui/field_camera/shutter.png")),
             earlier: l(include_bytes!("../../../../assets/ui/kinship/previous.png")),
@@ -1175,6 +1185,7 @@ impl MenuGlyphs {
             Action::Expose => &self.shutter,
             Action::Older | Action::PreviousBed => &self.earlier,
             Action::Newer | Action::NextBed => &self.later,
+            Action::NextReadyBed => &self.watch,
             Action::VisitBed => &self.visit,
             Action::FindSoil => &self.sow,
             Action::OneX => &self.play,
@@ -1345,9 +1356,15 @@ fn spawn_ui(world: &mut World) {
                                     ));
                                     if screen == Screen::Photos {
                                         ic.insert(field_camera::PlateControl(action));
+                                    } else if action == Action::NextReadyBed {
+                                        ic.insert(garden_survey::ReadyPreview);
                                     }
                                     if let Some(text) = garden_label(action) {
-                                        b.spawn((GardenLabel::Inline, paper::text(text, 14.), TextLayout::no_wrap()));
+                                        b.spawn((
+                                            GardenLabel::Inline(action),
+                                            paper::text(text, 14.),
+                                            TextLayout::no_wrap(),
+                                        ));
                                     }
                                 }
                             });
@@ -1384,7 +1401,10 @@ fn spawn_ui(world: &mut World) {
             },
         };
         let tip = paper::tooltip(world, entity, lbl, false);
-        if garden_label(action).is_some() {
+        if action == Action::NextReadyBed {
+            // Keep the destination and its gesture available even beside the full label.
+            world.entity_mut(tip).insert(garden_survey::ReadyPreview);
+        } else if garden_label(action).is_some() {
             let parent = world.get::<ChildOf>(tip).unwrap().parent();
             world.entity_mut(parent).insert(GardenLabel::Hover);
         }
@@ -2127,8 +2147,12 @@ fn sync_ui(
         } else if available(btn.action) {
             (button_color(*int, selected), if selected || high_contrast { paper::INK } else { paper::STONE })
         } else {
-            // Continue is still a keyboard/gamepad stop while disabled.
-            let rim = if selected && btn.action == Action::Continue { paper::INK } else { paper::STONE };
+            // Keep the focus ring on disabled stops in the garden and on Continue.
+            let rim = if selected && (btn.screen == Screen::Garden || btn.action == Action::Continue) {
+                paper::INK
+            } else {
+                paper::STONE
+            };
             (Color::srgb_u8(218, 210, 194), rim)
         };
         bg.set_if_neq(BackgroundColor(fill));
@@ -2289,12 +2313,26 @@ fn apply_layout(world: &mut World, size: Vec2) {
     let art_width = (size.x - 24.0).min((size.y - 154.0).max(70.0) * 16.0 / 9.0 + 36.0).min(640.);
     let short = size.y < 300.;
     let garden_width = art_width.max(if short { 254. } else { 270. });
-    // Keep all five controls on one row. On a narrow panel keep the original
-    // icon and hover tip instead of squeezing a label over the next button.
+    // Six 36px targets and five 4px gaps fit the narrowest 238px interior.
+    let garden_inner = garden_width - if short { 16. } else { 32. };
     let action_width = (44. + 80. * text_scale).ceil();
-    let inline = 32. + 3. * 42. + 4. * 6. + 2. * action_width <= garden_width;
+    let ready_inline = 3. * 42. + 5. * 6. + 3. * action_width <= garden_inner;
+    // Preserve the Visit Bed and Find Soil labels at their previous breakpoint.
+    let compact_width = action_width - 7.;
+    let inline = 4. * 36. + 5. * 4. + 2. * compact_width <= garden_inner;
+    let (garden_icon, garden_gap, action_width) = if inline && !ready_inline {
+        (36., 4., compact_width)
+    } else if garden_inner < 6. * 42. + 5. * 6. {
+        (36., 4., action_width)
+    } else {
+        (42., 6., action_width)
+    };
+    let labelled = |a| if a == Action::NextReadyBed { ready_inline } else { inline && garden_label(a).is_some() };
     for (part, mut node) in world.query::<(&GardenLabel, &mut Node)>().iter_mut(world) {
-        let show = matches!(part, GardenLabel::Inline) == inline;
+        let show = match part {
+            GardenLabel::Inline(action) => labelled(*action),
+            GardenLabel::Hover => !inline,
+        };
         set_display_if_changed(&mut node, if show { Display::Flex } else { Display::None });
     }
     for (panel, mut bg, mut border) in
@@ -2379,7 +2417,8 @@ fn apply_layout(world: &mut World, size: Vec2) {
                         node.width = Val::Px(art_width.max(236.));
                     }
                     node.flex_direction = FlexDirection::Row; node.flex_wrap = FlexWrap::Wrap;
-                    node.justify_content = JustifyContent::Center; node.column_gap = Val::Px(6.0);
+                    node.justify_content = JustifyContent::Center;
+                    node.column_gap = Val::Px(if s == Screen::Garden { garden_gap } else { 6. });
                 }
                 Screen::ConfirmLoad => {
                     node.width = Val::Px(load.width);
@@ -2421,8 +2460,9 @@ fn apply_layout(world: &mut World, size: Vec2) {
                     }
                 }
                 s if s.illustrated() => {
-                    let label = inline && garden_label(b.action).is_some();
-                    node.width = Val::Px(if label { action_width } else { 42. });
+                    let label = labelled(b.action);
+                    let icon = if s == Screen::Garden { garden_icon } else { 42. };
+                    node.width = Val::Px(if label { action_width } else { icon });
                     node.column_gap = Val::Px(if label { 6. } else { 0. });
                     node.height = Val::Px(36.);
                 }

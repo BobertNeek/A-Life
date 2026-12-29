@@ -10,6 +10,7 @@ pub(super) use chart::overview;
 pub(super) struct Survey {
     plots: Vec<(VoxelTileCoord, OrchardStage)>,
     index: usize,
+    next_ready: Option<(usize, OrchardGesture)>,
     soil: Option<VoxelTileCoord>,
     #[cfg(feature = "gpu-runtime")]
     arrival: Option<Destination>,
@@ -56,10 +57,22 @@ impl Survey {
     pub(super) fn available(&self, action: Action) -> bool {
         match action {
             Action::PreviousBed | Action::NextBed => self.plots.len() > 1,
+            Action::NextReadyBed => self.next_ready.is_some(),
             Action::VisitBed => self.selected().is_some(),
             Action::FindSoil => self.soil.is_some(),
             _ => true,
         }
+    }
+    // Inspect other beds once around the ordinary Next Bed order. A ripe bed
+    // without a landing spot returns Watch, just as it does in the caption.
+    fn find_ready(&self, world: &alife_world::HeadlessWorld) -> Option<(usize, OrchardGesture)> {
+        (1..self.plots.len()).find_map(|offset| {
+            let i = (self.index + offset) % self.plots.len();
+            match world.orchard_gesture(self.plots[i].0)? {
+                g @ (OrchardGesture::Water | OrchardGesture::Pick) => Some((i, g)),
+                _ => None,
+            }
+        })
     }
     fn read(&mut self, world: &alife_world::HeadlessWorld, preferred: Option<VoxelTileCoord>, action: Action) {
         self.plots = world.ecology().orchard_beds.iter().map(|b| (b.tile, b.stage(world.tick()))).collect();
@@ -70,6 +83,15 @@ impl Survey {
                 Action::PreviousBed => (self.index + self.plots.len() - 1) % self.plots.len(),
                 _ => self.index,
             };
+        }
+        // Only a survey interaction reads the world. Recheck before stepping,
+        // then cache the following destination for the button and AccessKit.
+        self.next_ready = self.find_ready(world);
+        if action == Action::NextReadyBed {
+            if let Some((index, _)) = self.next_ready {
+                self.index = index;
+                self.next_ready = self.find_ready(world);
+            }
         }
     }
 }
@@ -107,6 +129,8 @@ struct BedCaption;
 struct MapImage;
 #[derive(Component)]
 struct Specimen;
+#[derive(Component)]
+pub(super) struct ReadyPreview;
 
 pub(super) fn mount(parent: &mut ChildSpawner, seed: &Handle<Image>) {
     parent.spawn((
@@ -268,6 +292,9 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
         return;
     }
     world.resource_scope(|world, mut s: Mut<Survey>| {
+        if action == Action::NextReadyBed && !s.available(action) {
+            return;
+        }
         #[cfg(feature = "gpu-runtime")]
         let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| r.runtime.world());
         #[cfg(not(feature = "gpu-runtime"))]
@@ -311,7 +338,29 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
     });
 }
 
+fn show_ready(world: &mut World, s: &Survey) {
+    let glyphs = world.resource::<MenuGlyphs>();
+    let (icon, tip) = match s.next_ready {
+        Some((i, OrchardGesture::Water)) => (glyphs.water.clone(), format!("Next ready · Bed {} to water", i + 1)),
+        Some((i, OrchardGesture::Pick)) => (glyphs.pick.clone(), format!("Next ready · Bed {} to pick", i + 1)),
+        _ => (glyphs.watch.clone(), "No other bed ready".into()),
+    };
+    for mut image in world.query_filtered::<&mut ImageNode, With<ReadyPreview>>().iter_mut(world) {
+        image.image = icon.clone();
+    }
+    for mut text in world.query_filtered::<&mut Text, With<ReadyPreview>>().iter_mut(world) {
+        text.0.clone_from(&tip);
+    }
+    for (button, mut node) in world.query::<(&MenuButton, &mut AccessibilityNode)>().iter_mut(world) {
+        if button.action == Action::NextReadyBed {
+            node.set_label(tip.as_str());
+            node.set_description("Select the next bed ready to water or pick in the survey.");
+        }
+    }
+}
+
 fn display(world: &mut World, s: &Survey, drawn: Image, caption: &str) {
+    show_ready(world, s);
     for mut text in world.query_filtered::<&mut Text, With<BedCaption>>().iter_mut(world) {
         if text.0 != caption {
             caption.clone_into(&mut text.0);
@@ -346,15 +395,16 @@ mod tests {
     use alife_world::{orchard::OrchardReceipt, HeadlessWorld};
 
     #[test]
-    fn garden_shows_action_names_when_they_fit_and_keeps_all_five_buttons_in_view() {
+    fn garden_shows_action_names_when_they_fit_and_keeps_all_six_buttons_in_view() {
         use crate::player_settings::UiTextSize;
         use crate::production_voxel_renderer::{care_dock, settings_runtime};
         use bevy::ui::UiGlobalTransform;
-        for (size, inline) in [
-            (Vec2::new(320., 240.), false),
-            (Vec2::new(640., 360.), false),
-            (Vec2::new(1280., 720.), true),
-            (Vec2::new(1920., 1080.), true),
+        for (size, inline, ready_inline) in [
+            (Vec2::new(320., 240.), false, false),
+            (Vec2::new(640., 360.), false, false),
+            (Vec2::new(800., 440.), true, false),
+            (Vec2::new(1280., 720.), true, true),
+            (Vec2::new(1920., 1080.), true, true),
         ] {
             let mut app = care_dock::tests::layout_app(size);
             let mut settings = settings_runtime::tests::test_state(std::path::Path::new("."));
@@ -372,11 +422,15 @@ mod tests {
             let w = app.world_mut();
             let mut labels = [0; 2];
             for (part, node) in w.query::<(&GardenLabel, &Node)>().iter(w) {
-                let full = matches!(part, GardenLabel::Inline);
-                labels[usize::from(full)] += 1;
-                assert_eq!(node.display == Display::Flex, full == inline);
+                let show = match part {
+                    GardenLabel::Inline(Action::NextReadyBed) => ready_inline,
+                    GardenLabel::Inline(_) => inline,
+                    GardenLabel::Hover => !inline,
+                };
+                labels[usize::from(matches!(part, GardenLabel::Inline(_)))] += 1;
+                assert_eq!(node.display == Display::Flex, show);
             }
-            assert_eq!(labels, [2, 2]);
+            assert_eq!(labels, [2, 3]);
             let mut row = Vec::new();
             for (button, node, tf) in w.query::<(&MenuButton, &ComputedNode, &UiGlobalTransform)>().iter(w) {
                 if button.screen != Screen::Garden {
@@ -387,14 +441,129 @@ mod tests {
                 assert!(node.size().min_element() >= 36.);
                 assert!(p.cmpge(half).all() && (p + half).cmple(size).all(), "{size:?} {p:?} {half:?}");
                 if garden_label(button.action).is_some() {
-                    assert_eq!(node.size().x > 100., inline);
+                    assert_eq!(
+                        node.size().x > 100.,
+                        if button.action == Action::NextReadyBed { ready_inline } else { inline }
+                    );
                 }
                 row.push((p.x - half.x, p.x + half.x, p.y));
             }
             row.sort_by(|a, b| a.0.total_cmp(&b.0));
-            assert_eq!(row.len(), 5);
+            assert_eq!(row.len(), 6);
             assert!(row.windows(2).all(|pair| pair[0].1 < pair[1].0 && pair[0].2 == pair[1].2), "{size:?} {row:?}");
         }
+    }
+
+    #[test]
+    fn next_ready_steps_forward_across_fourteen_beds_without_tending_or_travelling() {
+        let mut garden = HeadlessWorld::new(18);
+        let bed = |i| VoxelTileCoord::new(4 + 5 * i, 3);
+        garden.tend_orchard(bed(12)).unwrap();
+        for _ in 0..360 {
+            garden.try_advance_tick().unwrap();
+        }
+        for i in [3, 6] {
+            garden.tend_orchard(bed(i)).unwrap();
+        }
+        for _ in 0..80 {
+            garden.try_advance_tick().unwrap();
+        }
+        assert_eq!(garden.tend_orchard(bed(3)).unwrap(), OrchardReceipt::Watered);
+        for i in 0..14 {
+            if !matches!(i, 3 | 6 | 12) {
+                garden.tend_orchard(bed(i)).unwrap();
+            }
+        }
+        let before = garden.canonical_signature_digest().unwrap();
+        let mut survey = Survey::default();
+        survey.read(&garden, Some(bed(2)), Action::Garden);
+        assert_eq!(survey.index, 2);
+        assert_eq!(survey.next_ready, Some((6, OrchardGesture::Water)));
+        for target in [6, 12, 6] {
+            survey.read(&garden, survey.selected().map(|r| r.0), Action::NextReadyBed);
+            assert_eq!(survey.index, target);
+            assert!(survey.available(Action::NextReadyBed));
+            #[cfg(feature = "gpu-runtime")]
+            assert!(survey.arrival.is_none());
+        }
+        survey.read(&garden, Some(bed(6)), Action::NextBed);
+        assert_eq!(survey.index, 7);
+        assert_eq!(survey.next_ready, Some((12, OrchardGesture::Pick)));
+        assert_eq!(garden.canonical_signature_digest().unwrap(), before);
+    }
+
+    #[test]
+    fn next_ready_preview_and_disabled_focus_use_the_survey_snapshot() {
+        let mut app = load_tests::input_fixture();
+        app.add_systems(Update, sync_ui);
+        let w = app.world_mut();
+        let (id, index) = w
+            .query::<(Entity, &MenuButton)>()
+            .iter(w)
+            .find_map(|(e, b)| (b.action == Action::NextReadyBed).then_some((e, b.index)))
+            .unwrap();
+        let mut state = w.resource_mut::<MenuState>();
+        state.screen = Screen::Garden;
+        state.selected = index;
+        for (next_ready, tip) in [
+            (Some((13, OrchardGesture::Water)), "Next ready · Bed 14 to water"),
+            (Some((2, OrchardGesture::Pick)), "Next ready · Bed 3 to pick"),
+            (None, "No other bed ready"),
+        ] {
+            let w = app.world_mut();
+            w.resource_scope(|w, mut survey: Mut<Survey>| {
+                survey.next_ready = next_ready;
+                show_ready(w, &survey);
+            });
+            app.update();
+            let w = app.world_mut();
+            let node = w.get::<AccessibilityNode>(id).unwrap();
+            assert!(!node.is_hidden());
+            assert_eq!(node.is_disabled(), next_ready.is_none());
+            assert_eq!(node.label(), Some(tip));
+            assert_eq!(node.description(), Some("Select the next bed ready to water or pick in the survey."));
+            assert_eq!(*w.get::<BorderColor>(id).unwrap(), BorderColor::all(paper::INK));
+            assert_eq!(w.query_filtered::<&Text, With<ReadyPreview>>().single(w).unwrap().0, tip);
+        }
+    }
+
+    #[test]
+    fn next_ready_click_and_confirm_stay_in_the_survey() {
+        let mut state = MenuState { screen: Screen::Garden, ..default() };
+        let action = Action::NextReadyBed;
+        let click = [(Screen::Garden, action)];
+        let kb = ButtonInput::default();
+        let result = state.input(&kb, true, true, false, None, false, &click, false, false, LoadAvailability::Ready);
+        assert_eq!(state.garden_action, Some(action));
+        assert!(result.resume.is_none() && state.pending.is_none());
+        assert_eq!(state.screen, Screen::Garden);
+        let mut tab = ButtonInput::default();
+        tab.press(KeyCode::Tab);
+        for _ in 0..2 {
+            state.input(&tab, false, false, false, None, false, &[], false, false, LoadAvailability::Ready);
+        }
+        assert_eq!(state.rows()[state.selected].0, action);
+        assert!(state.garden_action.is_none());
+        let mut enter = ButtonInput::default();
+        enter.press(KeyCode::Enter);
+        state.input(&enter, false, false, true, None, false, &[], false, false, LoadAvailability::Ready);
+        assert_eq!(state.garden_action, Some(action));
+        state.input_with_shortcuts(
+            &kb,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &[],
+            false,
+            false,
+            LoadAvailability::Ready,
+            MenuShortcuts { gp_confirm: true, ..default() },
+        );
+        assert_eq!(state.garden_action, Some(action));
+        assert_eq!(state.screen, Screen::Garden);
+        assert!(state.pending.is_none());
     }
 
     #[test]
@@ -418,6 +587,11 @@ mod tests {
         }
         survey.read(&garden, Some(tile), Action::Garden);
         assert!(survey.caption(Some(&garden)).ends_with("Ready to pick"));
+        assert!(!survey.available(Action::NextReadyBed));
+        let seed = VoxelTileCoord::new(14, 3);
+        garden.tend_orchard(seed).unwrap();
+        survey.read(&garden, Some(seed), Action::Garden);
+        assert_eq!(survey.next_ready, Some((0, OrchardGesture::Pick)));
         for x in 3..=5 {
             for y in 2..=4 {
                 if (x, y) != (4, 3) {
@@ -431,6 +605,11 @@ mod tests {
                 }
             }
         }
+        survey.read(&garden, Some(seed), Action::NextReadyBed);
+        assert_eq!(survey.selected(), Some((seed, OrchardStage::Seed)));
+        assert!(!survey.available(Action::NextReadyBed));
+        survey.read(&garden, Some(seed), Action::PreviousBed);
+        assert_eq!(survey.selected(), Some((tile, OrchardStage::Ripe)));
         assert!(survey.caption(Some(&garden)).contains("Clear space"));
     }
 
@@ -440,6 +619,7 @@ mod tests {
         let (east, west) = (VoxelTileCoord::new(14, -4), VoxelTileCoord::new(-7, 3));
         let mut survey = Survey::default();
         survey.read(&garden, None, Action::Garden);
+        assert!(!survey.available(Action::NextReadyBed));
         assert!(!survey.available(Action::VisitBed));
         assert_eq!(garden.tend_orchard(east).unwrap(), OrchardReceipt::Sown);
         for _ in 0..440 {
