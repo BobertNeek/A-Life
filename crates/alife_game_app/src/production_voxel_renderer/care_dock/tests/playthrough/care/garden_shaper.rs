@@ -27,6 +27,7 @@ pub(super) enum Step {
     Build,
     Rotate,
     FireBuilding,
+    ResumeBuilding,
     FinishBuilding,
     Paths,
     StartPath,
@@ -38,7 +39,12 @@ pub(super) enum Step {
     ChooseGrow,
     Oak,
     Soil,
+    Planted(u64),
+    Seedling(u64),
+    Tend(u64),
+    Branches(u64),
     Growing(u64),
+    Crown(u64),
     Mature(u64),
     Grown(u64),
     UndoTree(u64),
@@ -50,6 +56,78 @@ pub(super) fn finish(w: &World, x: f32) -> Option<u8> {
 
 fn visible_hint(w: &mut World, phrase: &str) -> bool {
     revisit::visible(w, |s| s.contains(phrase))
+}
+
+fn path_view(w: &mut World) {
+    let here = ground(w, 89., 193.);
+    aim(w, here, Vec3::new(0.2, 15., 11.));
+}
+
+// Scale the focus height and camera offset together. Pulling back for the
+// crown then leaves the root under the held pointer without dragging Grow.
+fn oak_view(w: &mut World, tree: u64, distance: f32) {
+    let village = scene(w).village_snapshot();
+    let oak = &village.pieces[&tree];
+    let root = ground(w, oak.x, oak.z);
+    aim(w, root + Vec3::Y * (0.085 * distance), Vec3::new(0.04, 0.52, 0.85) * distance);
+}
+
+fn check_oak(w: &mut World, tree: u64, name: &str) {
+    let village = scene(w).village_snapshot();
+    let oak = &village.pieces[&tree];
+    let mut roots = w.query::<(Entity, &Name, &Transform)>();
+    let (root, _, pose) = roots
+        .iter(w)
+        .find(|(_, label, pose)| {
+            label.as_str() == "hearth_oak" && pose.translation.xz().distance(Vec2::new(oak.x, oak.z)) < 0.01
+        })
+        .expect("oak at planted position");
+    assert_eq!(pose.scale, Vec3::splat(oak.scale), "scaled the whole tree instead of growing it");
+    let mut todo = vec![root];
+    let mut shoot = false;
+    let mut canopy = None;
+    while let Some(e) = todo.pop() {
+        if let Some(children) = w.get::<Children>(e) {
+            todo.extend(children.iter());
+        }
+        if !w.get::<InheritedVisibility>(e).is_some_and(|vis| vis.get()) {
+            continue;
+        }
+        let Some(mesh) = w.get::<Mesh3d>(e) else { continue };
+        if w.get::<Name>(e).is_some_and(|n| n.as_str() == "Seedling") {
+            shoot = true;
+        }
+        if w.get::<bevy::gltf::GltfMeshName>(e).is_some_and(|n| n.0.starts_with("Canopy_")) {
+            canopy = Some(mesh.0.clone());
+        }
+    }
+    match name {
+        "12a-seedling" => assert!(shoot, "missing first leaves"),
+        "12a-crown" => {
+            let mesh = canopy.expect("missing developing crown");
+            assert!(mesh.path().is_none(), "mature tree shown before its time");
+            let mesh = w.resource::<Assets<Mesh>>().get(&mesh).unwrap();
+            let Some(bevy::mesh::VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!()
+            };
+            let open = points.as_chunks::<7>().0.iter().filter(|p| p[0] != p[1]).count();
+            eprintln!("oak {tree} has {open} open leaf sprays of {}", points.len() / 7);
+            assert!(open > 0);
+        }
+        "12b-acorn" => {
+            assert!(!shoot && canopy.is_some_and(|m| m.path().is_some()), "did not restore the original crown")
+        }
+        _ => {}
+    }
+}
+
+fn oak_shot(w: &mut World, tree: u64, name: &'static str) {
+    let village = scene(w).village_snapshot();
+    assert_eq!(village.latest(), tree, "Grow planted a second tree");
+    eprintln!("{name}: oak {tree} at {:.2}% grown", village.progress(tree) * 100.);
+    check_oak(w, tree, name);
+    shot(w, name);
 }
 
 fn planted_bed(w: &World, tile: VoxelTileCoord) -> OrchardBed {
@@ -536,8 +614,7 @@ impl Walk {
             }
             Open => {
                 assert!(!w.resource::<State>().drawer.open);
-                let here = ground(w, 89., 193.);
-                aim(w, here, Vec3::new(0.2, 15., 11.));
+                path_view(w);
                 c.tap(KeyCode::F9);
                 Build
             }
@@ -580,28 +657,39 @@ impl Walk {
                 if village.progress(self.building) < 0.3 {
                     return wait;
                 }
-                // A quick release lets the arch finish at its ordinary pace.
                 c.button = None;
+                ResumeBuilding
+            }
+            ResumeBuilding => {
+                if self.frames < 5 {
+                    return wait;
+                }
+                let village = scene(w).village_snapshot();
+                assert!(village.progress(self.building) < 1.);
+                assert!(visible_hint(w, "% built"));
+                assert!(visible_hint(w, "Shift + hold"));
+                eprintln!(
+                    "released the arch at {:.0}% with progress still visible",
+                    village.progress(self.building) * 100.
+                );
+                shot(w, "10b-arch-building");
+                c.tap(KeyCode::ShiftLeft);
+                c.click(c.at);
                 FinishBuilding
             }
             FinishBuilding => {
                 let village = scene(w).village_snapshot();
                 let built = &village.pieces[&self.building];
-                if self.frames == 5 {
-                    assert!(village.progress(self.building) < 1.);
-                    assert!(w
-                        .query::<(&Text, &InheritedVisibility)>()
-                        .iter(w)
-                        .any(|(text, v)| v.get() && text.0.contains("% built")));
-                    eprintln!(
-                        "released the arch at {:.0}% with progress still visible",
-                        village.progress(self.building) * 100.
-                    );
-                    shot(w, "10b-arch-building");
-                }
+                assert_eq!(village.latest(), self.building);
+                assert_eq!(c.button, Some(MouseButton::Left));
                 if village.progress(self.building) < 1. {
+                    if self.frames == 3 {
+                        assert!(visible_hint(w, "built / Hold to speed up"), "could not resume the arch");
+                        shot(w, "10c-arch-resumed");
+                    }
                     return wait;
                 }
+                c.button = None;
                 eprintln!("constructed {} {built:?}", self.building);
                 shot(w, "11-arch");
                 Paths
@@ -691,8 +779,9 @@ impl Walk {
                 }
                 live_shaper::pictures(
                     w,
-                    &["Hearth oak", "Silver birch", "Autumn maple", "Highland pine", "River willow"],
+                    &["Mixed", "Hearth oak", "Silver birch", "Autumn maple", "Highland pine", "River willow"],
                 );
+                shot(w, "12-grow-tray");
                 c.click(button(w, "Hearth oak"));
                 Soil
             }
@@ -719,26 +808,67 @@ impl Walk {
                     .expect("open ground beside the new path");
                 let tree = village.latest() + 1;
                 c.click(position(w, ground(w, x, z)));
-                Growing(tree)
+                Planted(tree)
             }
-            Growing(tree) => {
+            Planted(tree) => {
+                assert_eq!(c.button, Some(MouseButton::Left));
+                assert_eq!(scene(w).village_snapshot().pieces[&tree].kind, "hearth_oak");
+                // Release over the tray. Another ground point would finish a
+                // drag there. Keep the planting preview out of the shot.
+                c.button = None;
+                c.at = button(w, "Hearth oak");
+                oak_view(w, tree, 4.5);
+                Seedling(tree)
+            }
+            Seedling(tree) => {
+                assert!(c.button.is_none());
+                oak_shot(w, tree, "12a-seedling");
+                self.before = Some(scene(w).village_snapshot());
+                Tend(tree)
+            }
+            Tend(tree) => {
+                assert!(c.button.is_none());
+                let village = scene(w).village_snapshot();
+                let start = self.before.as_ref().unwrap().progress(tree);
+                let progress = village.progress(tree);
+                if progress < start + 0.015 {
+                    return wait;
+                }
+                eprintln!("oak {tree} grew passively from {:.2}% to {:.2}%", start * 100., progress * 100.);
+                // The single-sample brush cannot plant on the occupied root,
+                // but holding there still accelerates this oak.
+                let oak = &village.pieces[&tree];
+                c.click(position(w, ground(w, oak.x, oak.z)));
+                Branches(tree)
+            }
+            Branches(tree) | Growing(tree) | Crown(tree) => {
                 assert_eq!(c.button, Some(MouseButton::Left));
                 let village = scene(w).village_snapshot();
+                assert_eq!(village.latest(), tree, "tending planted a second tree");
                 assert_eq!(village.pieces[&tree].kind, "hearth_oak");
                 let progress = village.progress(tree);
-                if progress < 0.3 {
+                // Take one shot per update, even if a slow frame crosses a target.
+                let (target, distance, name, next) = match step {
+                    Branches(_) => (0.25, 11., "12a-branches", Growing(tree)),
+                    Growing(_) => (0.48, 17., "12a-growing", Crown(tree)),
+                    Crown(_) => (0.76, 23., "12a-crown", Mature(tree)),
+                    _ => unreachable!(),
+                };
+                if progress < target {
                     return wait;
                 }
                 assert!(progress < 1.);
                 assert!(scene(w).entity_id(&format!("village-fruit-{tree}")).is_none());
-                if !visible_hint(w, "% grown here / Keep holding") {
+                if matches!(step, Growing(_)) && !visible_hint(w, "% grown here / Keep holding") {
                     self.missed_cues.push("held oak missing live growth progress");
                 }
                 assert!(!revisit::visible(w, |s| s == "Hearth acorn"));
-                shot(w, "12a-growing");
-                Mature(tree)
+                oak_view(w, tree, distance);
+                oak_shot(w, tree, name);
+                next
             }
             Mature(tree) => {
+                assert_eq!(c.button, Some(MouseButton::Left));
                 let world = scene(w);
                 let village = world.village_snapshot();
                 assert_eq!(village.latest(), tree, "holding still planted a second tree");
@@ -763,7 +893,7 @@ impl Walk {
                     self.missed_cues.push("no visible landing marker for the fresh acorn");
                 }
                 eprintln!("held Grow through maturity for oak {tree}, food {acorn:?}");
-                shot(w, "12b-acorn");
+                oak_shot(w, tree, "12b-acorn");
                 c.button = None;
                 UndoTree(tree)
             }
@@ -784,6 +914,7 @@ impl Walk {
                 assert_eq!(finish(w, 92.), Some(1));
                 assert!(ground(w, 91., 191.).y > self.height);
                 c.tap(KeyCode::Escape);
+                path_view(w);
                 return Stage::Workshop(workshop::Step::Studio);
             }
         };
