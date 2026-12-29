@@ -31,6 +31,10 @@ fn portrait_shows_only_the_selected_rig_without_hiding_anything_in_the_world() {
 }
 
 fn authoritative_world() -> HeadlessWorld {
+    with_needs(|_, _| {})
+}
+
+fn with_needs(set: impl Fn(OrganismId, &mut alife_core::BiochemistryState)) -> HeadlessWorld {
     let mut world = HeadlessScenarioBuilder::new(21)
         .agent("agent", OrganismId(1), Vec3f::ZERO)
         .agent("other", OrganismId(2), Vec3f::new(3.0, 0.0, 0.0))
@@ -45,7 +49,8 @@ fn authoritative_world() -> HeadlessWorld {
         )
         .unwrap();
         let phenotype = genome.express().unwrap();
-        let chemistry = alife_core::BiochemistryState::new_with_age(&phenotype, Tick::ZERO, Tick::ZERO).unwrap();
+        let mut chemistry = alife_core::BiochemistryState::new_with_age(&phenotype, Tick::ZERO, Tick::ZERO).unwrap();
+        set(id, &mut chemistry);
         world
             .register_organism_record(
                 WorldOrganismRecord::new(id, entity, genome, phenotype, chemistry, Tick::ZERO).unwrap(),
@@ -75,9 +80,9 @@ fn need_meters_urgent_alert_pregnancy_and_debug_lines_preserve_truth() {
     assert_eq!(Quantity::Energy.value(&row), None);
 
     row.biochemistry.homeostasis.drives.hunger = 0.87;
-    assert_eq!(urgent_need(&row), Some(("Hunger", 0.87)));
+    assert_eq!(urgent_need(&row), Some((Quantity::Hunger, 0.87)));
     row.biochemistry.homeostasis.drives.pain = 0.92;
-    assert_eq!(urgent_need(&row), Some(("Health", 0.92)));
+    assert_eq!(urgent_need(&row), Some((Quantity::Health, 0.92)));
     row.object.consumed = true;
     assert_eq!(urgent_need(&row), None);
 
@@ -613,4 +618,220 @@ fn playback_targets_stay_put_and_explain_speed_changes_while_paused() {
         assert!(alert.size().x >= 96.0 && center.x + alert.size().x * 0.5 <= 588.0);
         assert!(center.y + alert.size().y * 0.5 < 68.0);
     }
+}
+
+fn hungry_frame() -> LiveBrainPresentationFrameResource {
+    let mut scene = with_needs(|id, bio| {
+        bio.homeostasis.drives.hunger = if id == OrganismId(1) { 0.92 } else { 0.84 };
+    });
+    scene.rename_agent(scene.entity_id("agent").unwrap(), "Long name for a wee Hearthling").unwrap();
+    LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap()
+}
+
+#[test]
+fn urgent_tip_tracks_bindings_pause_and_hints_without_repeating_a_long_name() {
+    use crate::player_settings::{
+        BindingSlotIndex::{Primary, Secondary},
+        GameAction::*,
+    };
+    use settings_runtime::PlayerSettingsState;
+    let mut app = care_dock::tests::layout_app(Vec2::new(360., 640.));
+    app.add_systems(PostUpdate, parchment::sync_tooltips);
+    app.insert_resource(settings_runtime::tests::test_state(std::path::Path::new(".")));
+    app.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
+    app.insert_resource(hungry_frame());
+    let w = app.world_mut();
+    spawn(w);
+    let pill = w.query_filtered::<Entity, With<Alert>>().single(w).unwrap();
+    let tip = w.query_filtered::<Entity, With<AlertTip>>().single(w).unwrap();
+    let panel = w.get::<ChildOf>(tip).unwrap().parent();
+    w.entity_mut(pill).insert(UiPointer::Hovered);
+    w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+    let mut settings = w.resource_mut::<PlayerSettingsState>();
+    settings.draft.kbm.clear_key(PlaceFood, Primary);
+    settings.draft.kbm.rebind_key(PlaceFood, Secondary, BindableKey::KeyQ);
+    settings.draft.kbm.clear_key(PlayPause, Primary);
+    settings.draft.kbm.rebind_key(UrgentCreature, Primary, BindableKey::KeyT);
+    sync(w);
+    let text = &w.get::<Text>(tip).unwrap().0;
+    assert!(text.contains("Urgent Hunger. Select (T)") && text.contains("apple (Q)") && text.contains("Resume (P)"));
+    assert!(!text.contains("Hearthling"));
+    let acc = w.get::<AccessibilityNode>(pill).unwrap();
+    assert!(acc.supports_action(AccessibleAction::Click));
+    assert!(acc.label().unwrap().starts_with("Long name for a wee Hearthling. Urgent Hunger"));
+    assert!(acc.description().unwrap().contains("apple (Q)"));
+    // Reserve the text footprint in the atlas-free layout harness.
+    w.query_filtered::<&mut Node, With<AlertName>>().single_mut(w).unwrap().width = px(300);
+    w.get_mut::<Node>(tip).unwrap().min_height = px(96);
+    for show_strip in [true, false] {
+        let w = app.world_mut();
+        w.resource_mut::<PlayerSettingsState>().draft.interface.show_status_bar = show_strip;
+        sync(w);
+        app.update();
+        let w = app.world();
+        assert_eq!(w.get::<Visibility>(panel), Some(&Visibility::Inherited));
+        let x = w.get::<UiGlobalTransform>(panel).unwrap().affine().transform_point2(Vec2::ZERO).x;
+        let width = w.get::<ComputedNode>(panel).unwrap().size().x;
+        assert!(width > 200. && x >= width * 0.5 && x + width * 0.5 <= 360.);
+        assert!(w.get::<ComputedNode>(pill).unwrap().size().x <= 96.);
+    }
+    let w = app.world_mut();
+    let mut settings = w.resource_mut::<PlayerSettingsState>();
+    for action in [UrgentCreature, PlaceFood, PlayPause] {
+        settings.draft.kbm.clear_key(action, Primary);
+        settings.draft.kbm.clear_key(action, Secondary);
+    }
+    sync(w);
+    let text = &w.get::<Text>(tip).unwrap().0;
+    assert!(text.contains("Select") && text.contains("apple") && text.contains("Resume"));
+    assert!(!text.contains('(') && !text.contains("Unbound"));
+    w.resource_mut::<PlayerSettingsState>().draft.gameplay.contextual_hints = false;
+    sync(w);
+    app.update();
+    let w = app.world_mut();
+    assert_eq!(w.get::<Visibility>(panel), Some(&Visibility::Hidden));
+    assert!(w.get::<Text>(tip).unwrap().0.is_empty());
+    let acc = w.get::<AccessibilityNode>(pill).unwrap();
+    assert!(acc.label().unwrap().contains("Urgent Hunger") && acc.description().is_none());
+    w.remove_resource::<LiveBrainPresentationFrameResource>();
+    sync(w);
+    assert!(w.get::<AccessibilityNode>(pill).unwrap().is_hidden());
+    assert!(w.resource::<HudInput>().urgent.is_none());
+}
+
+#[test]
+fn urgent_health_separates_pain_from_low_health_and_respects_sleep() {
+    let mut app = care_dock::tests::layout_app(Vec2::new(640., 360.));
+    let w = app.world_mut();
+    spawn(w);
+    let tip = w.query_filtered::<Entity, With<AlertTip>>().single(w).unwrap();
+    for (pain, health, asleep, reason) in [
+        (0.93, 1., false, "High pain"),
+        (0., 0.16, false, "Low health"),
+        (0.93, 0.16, true, "Low health and high pain"),
+    ] {
+        let scene = with_needs(|id, bio| {
+            if id == OrganismId(1) {
+                bio.homeostasis.drives.pain = pain;
+                bio.body.set_health(health).unwrap();
+                bio.body.sleeping = asleep;
+            }
+        });
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+        sync(w);
+        let text = &w.get::<Text>(tip).unwrap().0;
+        assert!(text.starts_with(&format!("Urgent Health · {reason}. Select")));
+        assert_eq!(text.contains("Asleep"), asleep);
+        assert_eq!(text.contains("lead"), !asleep);
+        assert!(text.contains("hazards"));
+    }
+}
+
+#[test]
+fn urgent_navigation_rejects_a_replaced_winner_or_mismatched_root_and_keeps_the_press() {
+    let mut app = care_dock::tests::layout_app(Vec2::new(640., 360.));
+    let w = app.world_mut();
+    w.init_resource::<ButtonInput<MouseButton>>();
+    w.init_resource::<Messages<ActionRequest>>();
+    w.insert_resource(hungry_frame());
+    spawn(w);
+    let id = w
+        .resource::<LiveBrainPresentationFrameResource>()
+        .current
+        .organisms()
+        .find(|r| r.organism_id == OrganismId(1))
+        .unwrap()
+        .world_entity_id;
+    let button = w.query_filtered::<Entity, With<Alert>>().single(w).unwrap();
+    let root = w
+        .spawn((
+            ProductionCreatureAssemblyRoot { stable_id: id, organism_id: OrganismId(1), display_only: true },
+            Fvr03ProductionVoxelCreatureMarker { stable_id: id, tile: VoxelTileCoord::new(1, 2) },
+        ))
+        .id();
+    sync(w);
+    assert_eq!(w.resource::<HudInput>().urgent, Some(id));
+    w.entity_mut(button).insert(InheritedVisibility::VISIBLE);
+    let click = |w: &mut World| {
+        w.write_message(ActionRequest(accesskit::ActionRequest {
+            action: AccessibleAction::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(button.to_bits()),
+            data: None,
+        }));
+        collect_input(w);
+        assert!(w.resource::<HudInput>().pointer);
+        w.resource::<HudInput>().action
+    };
+    assert_eq!(click(w), Some(Control::Urgent));
+    w.get_mut::<ProductionCreatureAssemblyRoot>(root).unwrap().organism_id = OrganismId(2);
+    assert_eq!(click(w), None);
+    assert!(w.resource::<HudInput>().urgent.is_none());
+    sync(w);
+    assert!(w.resource::<HudInput>().urgent.is_none());
+    w.get_mut::<ProductionCreatureAssemblyRoot>(root).unwrap().organism_id = OrganismId(1);
+    sync(w);
+    assert_eq!(w.resource::<HudInput>().urgent, Some(id));
+    let changed = with_needs(|id, bio| {
+        bio.homeostasis.drives.hunger = if id == OrganismId(1) { 0.92 } else { 0.99 };
+    });
+    let other = changed.entity_id("other").unwrap();
+    w.spawn((
+        ProductionCreatureAssemblyRoot { stable_id: other, organism_id: OrganismId(2), display_only: true },
+        Fvr03ProductionVoxelCreatureMarker { stable_id: other, tile: VoxelTileCoord::new(2, 1) },
+    ));
+    w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&changed).unwrap());
+    w.entity_mut(button).insert(UiPointer::Pressed);
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    collect_input(w);
+    let input = w.resource::<HudInput>();
+    assert!(input.pointer && input.held && input.urgent.is_none() && input.action.is_none());
+    sync(w);
+    assert_eq!(w.resource::<HudInput>().urgent, changed.entity_id("other"));
+    collect_input(w);
+    assert!(w.resource::<HudInput>().action.is_none());
+}
+
+#[test]
+fn warmth_advice_only_names_a_finished_hearth_and_never_leads_a_sleeper() {
+    let config = alife_world::CanonicalNewGameConfig::phase3(2026120804, 1).unwrap();
+    let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+    let mut scene = alife_world::create_canonical_new_game(&config, &foundation).unwrap().world;
+    scene.enable_island_v2_for_new_game().unwrap();
+    let mut row = scene.presentation_snapshot().organisms.remove(0);
+    row.island_vitals.as_mut().unwrap().warmth = 0.02;
+    row.biochemistry.homeostasis.drives.hunger = 0.;
+    row.biochemistry.homeostasis.drives.pain = 0.;
+    row.body.health = 1.;
+    let (need, _) = urgent_need(&row).unwrap();
+    assert_eq!(need, Quantity::Warmth);
+    let mut village = alife_world::Village::default();
+    let advice = |village: &alife_world::Village, asleep| {
+        AlertKey {
+            id: row.world_entity_id,
+            organism: row.organism_id,
+            tracking: row.object.tracking_key,
+            name: row.object.label.clone(),
+            need,
+            reason: "",
+            asleep,
+            pavilion: built_pavilion(village),
+            basket: true,
+            dock_hidden: false,
+            paused: false,
+            hints: true,
+        }
+        .guidance("E", "Space")
+    };
+    assert!(advice(&village, false).contains("dry shelter"));
+    village
+        .pieces
+        .insert(8, alife_world::Piece { kind: "hearth_pavilion".into(), x: 20., z: 16., yaw: 0., scale: 1., born: 0 });
+    village.forming.insert(8, 0.7);
+    assert!(!advice(&village, false).contains("hearth"));
+    village.forming.clear();
+    assert!(advice(&village, false).contains("pavilion hearth"));
+    assert!(advice(&village, true).contains("Wait until awake"));
+    village.pieces.clear();
+    assert!(!advice(&village, false).contains("hearth"));
 }

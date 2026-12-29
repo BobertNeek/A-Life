@@ -32,7 +32,7 @@ const CARD_HEIGHT: f32 = 166.0;
 const BIO_WIDTH: f32 = 268.0;
 
 #[derive(Clone, Copy, Debug, Component, PartialEq, Eq)]
-enum Quantity {
+pub(super) enum Quantity {
     Hunger,
     Energy,
     Warmth,
@@ -77,7 +77,9 @@ fn normalized(v: f32) -> Option<f32> {
     (v.is_finite() && (0.0..=1.0).contains(&v)).then_some(v)
 }
 
-pub(super) fn urgent_need(row: &WorldOrganismPresentationRow) -> Option<(&'static str, f32)> {
+const URGENT: f32 = 0.8;
+
+pub(super) fn urgent_need(row: &WorldOrganismPresentationRow) -> Option<(Quantity, f32)> {
     if !valid_row(row.world_entity_id, row.organism_id, row) {
         return None;
     }
@@ -87,7 +89,7 @@ pub(super) fn urgent_need(row: &WorldOrganismPresentationRow) -> Option<(&'stati
         .filter_map(|need| {
             let def = need.value(row).map_or(0.0, |f| 1.0 - f);
             let sev = if need == Quantity::Health { def.max(pain) } else { def };
-            (sev >= 0.8).then_some((need.label(), sev))
+            (sev >= URGENT).then_some((need, sev))
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
@@ -183,6 +185,10 @@ struct SleepBadge;
 struct NameText;
 #[derive(Component)]
 struct AlertName;
+#[derive(Component)]
+struct AlertTip;
+#[derive(Component)]
+struct AlertTipPanel;
 #[derive(Component)]
 struct Portrait;
 #[derive(Component)]
@@ -396,9 +402,116 @@ struct HudSyncCache {
     weather: &'static str,
     strip_desc: String,
     card_desc: String,
-    alert_key: Option<(WorldEntityId, &'static str, String)>,
-    shortcut_sig: [&'static str; 10],
+    alert_key: Option<AlertKey>,
+    shortcut_sig: [&'static str; 12],
     playback: Option<(bool, [Option<BindableKey>; PLAYBACK.len()])>,
+}
+
+#[derive(PartialEq)]
+struct AlertKey {
+    id: WorldEntityId,
+    organism: OrganismId,
+    tracking: alife_world::PhysicalTrackingKey,
+    name: String,
+    need: Quantity,
+    reason: &'static str,
+    asleep: bool,
+    pavilion: bool,
+    basket: bool,
+    dock_hidden: bool,
+    paused: bool,
+    hints: bool,
+}
+
+fn health_reason(row: &WorldOrganismPresentationRow) -> &'static str {
+    let pain = normalized(row.biochemistry.homeostasis.drives.pain).is_some_and(|p| p >= URGENT);
+    let low = Quantity::Health.value(row).is_some_and(|h| 1.0 - h >= URGENT);
+    match (low, pain) {
+        (true, true) => "Low health and high pain",
+        (false, true) => "High pain",
+        (true, false) => "Low health",
+        _ => "",
+    }
+}
+
+fn built_pavilion(village: &alife_world::Village) -> bool {
+    village.pieces.iter().any(|(id, p)| p.kind == "hearth_pavilion" && !village.forming.contains_key(id))
+}
+
+fn most_urgent<'a>(
+    frame: &'a LiveBrainPresentationFrame,
+    live: Option<&HeadlessWorld>,
+) -> Option<(&'a WorldOrganismPresentationRow, String, Quantity)> {
+    frame
+        .organisms()
+        .filter_map(|row| {
+            let (need, severity) = urgent_need(row)?;
+            let id = row.world_entity_id;
+            if frame.object(id) != Some(&row.object)
+                || live.is_some_and(|w| {
+                    w.tick() != frame.authoritative_world_tick
+                        || w.entity(id).is_none_or(|o| o.tracking_key != row.object.tracking_key)
+                })
+            {
+                return None;
+            }
+            let name = selected_name(live, id, row.organism_id, Some(row))?;
+            Some((row, name, need, severity))
+        })
+        .max_by(|a, b| a.3.total_cmp(&b.3).then_with(|| b.0.world_entity_id.raw().cmp(&a.0.world_entity_id.raw())))
+        .map(|(row, name, need, _)| (row, name, need))
+}
+
+impl AlertKey {
+    fn guidance(&self, food: &str, resume: &str) -> String {
+        let mut text = String::new();
+        if self.paused {
+            text.push_str("Paused. Resume");
+            append_binding(&mut text, resume);
+            text.push_str(".\n");
+        }
+        if self.asleep {
+            text.push_str("Asleep. ");
+        }
+        match self.need {
+            Quantity::Hunger if self.dock_hidden && self.basket => {
+                text.push_str("Show the care dock, then use the apple to place food nearby.");
+            }
+            Quantity::Hunger if !self.basket => {
+                text.push_str("Place food nearby");
+                append_binding(&mut text, food);
+                text.push('.');
+            }
+            Quantity::Hunger => {
+                text.push_str("Open the apple");
+                append_binding(&mut text, food);
+                text.push_str(" and choose food to place nearby.");
+            }
+            Quantity::Warmth | Quantity::Health if self.asleep => {
+                text.push_str(if self.need == Quantity::Warmth {
+                    "Check for dry shelter. Wait until awake to lead."
+                } else {
+                    "Check for hazards and let them rest."
+                });
+            }
+            Quantity::Warmth => text.push_str(if self.pavilion {
+                "Hold the right mouse button to lead toward a pavilion hearth."
+            } else {
+                "Hold the right mouse button to lead to dry shelter."
+            }),
+            Quantity::Health => text.push_str("Check for hazards. Hold the right mouse button to lead away if needed."),
+            _ => {}
+        }
+        text
+    }
+}
+
+fn append_binding(text: &mut String, key: &str) {
+    if key != "Unbound" {
+        text.push_str(" (");
+        text.push_str(key);
+        text.push(')');
+    }
 }
 
 const PLAYBACK: [(Control, crate::player_settings::GameAction, &str); 5] = {
@@ -877,16 +990,57 @@ pub(super) fn spawn(world: &mut World) {
         AlertName,
         skin::text("", 14.0),
         TextLayout::no_wrap(),
-        Node { max_width: Val::Px(103.0), overflow: Overflow::clip_x(), ..default() },
+        Node { min_width: px(0), max_width: px(103), overflow: Overflow::clip_x(), ..default() },
         ChildOf(alert),
     ));
     world.spawn((AlertIcon, skin::icon(icons.0["Health"].clone(), 17.0), ChildOf(alert)));
-    skin::tooltip(world, alert, "Urgent", true);
+    let tip = skin::tooltip(world, alert, "", true);
+    let panel = world.get::<ChildOf>(tip).unwrap().parent();
+    world.entity_mut(tip).insert((
+        AlertTip,
+        TextLayout::linebreak(bevy::text::LineBreak::WordOrCharacter),
+        Node { width: percent(100), min_width: px(0), ..default() },
+    ));
+    world.entity_mut(panel).insert(AlertTipPanel);
 
     world.entity_mut(card).insert(Visibility::Hidden);
     world.insert_resource(icons);
     guide::spawn(world);
     locator::spawn(world);
+}
+
+// Navigation consumes the ID for keyboard and gamepad too. Recheck the displayed
+// resident before routing any of them, never substituting a new winner for a click.
+fn alert_current(world: &mut World, id: WorldEntityId) -> bool {
+    let Some(key) = world.get_resource::<HudSyncCache>().and_then(|c| c.alert_key.as_ref()) else {
+        return false;
+    };
+    #[cfg(feature = "gpu-runtime")]
+    let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| r.runtime.world());
+    #[cfg(not(feature = "gpu-runtime"))]
+    let live = None;
+    let Some((row, _, need)) =
+        world.get_resource::<LiveBrainPresentationFrameResource>().and_then(|f| most_urgent(&f.current, live))
+    else {
+        return false;
+    };
+    if id != key.id
+        || row.world_entity_id != id
+        || row.organism_id != key.organism
+        || row.object.tracking_key != key.tracking
+        || need != key.need
+    {
+        return false;
+    }
+    let organism = key.organism;
+    matching_alert_root(world, id, organism)
+}
+
+fn matching_alert_root(world: &mut World, id: WorldEntityId, organism: OrganismId) -> bool {
+    let mut roots = world.query::<(&ProductionCreatureAssemblyRoot, &Fvr03ProductionVoxelCreatureMarker)>();
+    let mut matches = roots.iter(world).filter(|(root, _)| root.stable_id == id);
+    matches.next().is_some_and(|(root, marker)| root.organism_id == organism && marker.stable_id == id)
+        && matches.next().is_none()
 }
 
 pub(crate) fn collect_input(world: &mut World) {
@@ -932,6 +1086,18 @@ pub(crate) fn collect_input(world: &mut World) {
         }
         input.held = down && (input.held || (!blocked && fresh && pointer));
         input.pointer = !blocked && (pointer || action.is_some()) || input.held;
+        if input.urgent.is_some()
+            && (action == Some(Control::Urgent)
+                || world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|k| k.get_just_pressed().next().is_some())
+                || world
+                    .get_resource::<settings_runtime::GamepadWorldInput>()
+                    .is_some_and(|p| !p.just_pressed.is_empty()))
+        {
+            input.urgent = input.urgent.filter(|&id| !blocked && !station_open(world) && alert_current(world, id));
+        }
+        if action == Some(Control::Urgent) && input.urgent.is_none() {
+            action = None;
+        }
         #[cfg(feature = "production-voxel-frontend")]
         if input.kiln_press && !down {
             // The button has gone away. Its release still belongs to the HUD.
@@ -1155,6 +1321,7 @@ fn sync_strip(world: &mut World, size: Vec2, inset: Vec2) -> Option<Entity> {
     let (strip, parent, mut node) =
         world.query_filtered::<(Entity, &ChildOf, &mut Node), With<Strip>>().iter_mut(world).next()?;
     let row = parent.parent();
+    let strip_hidden = node.display == Display::None;
     let gap = Val::Px(if compact { 1.0 } else { 2.0 });
     let pad = UiRect::axes(Val::Px(if compact { 4.0 } else { 8.0 }), Val::Px(4.0));
     if node.column_gap != gap || node.padding != pad {
@@ -1174,8 +1341,20 @@ fn sync_strip(world: &mut World, size: Vec2, inset: Vec2) -> Option<Entity> {
             if n.width != width {
                 n.width = width;
             }
-        } else if *control == Control::Urgent && n.max_width != alert_limit {
-            n.max_width = alert_limit;
+        } else if *control == Control::Urgent {
+            // A wrapped pill still needs room to its left for the right-aligned tip.
+            let left = if compact && !strip_hidden { Val::Auto } else { px(0) };
+            if n.max_width != alert_limit || n.margin.left != left {
+                n.max_width = alert_limit;
+                n.margin.left = left;
+            }
+        }
+    }
+    for mut tip in world.query_filtered::<&mut Node, With<AlertTipPanel>>().iter_mut(world) {
+        let width = px(available.clamp(0., 238.));
+        let (left, right) = if strip_hidden { (px(0), Val::Auto) } else { (Val::Auto, px(0)) };
+        if (tip.width, tip.left, tip.right) != (width, left, right) {
+            (tip.width, tip.left, tip.right) = (width, left, right);
         }
     }
     Some(strip)
@@ -1297,15 +1476,29 @@ pub(super) fn sync(world: &mut World) {
     });
     let (stage, age) = row.map_or(("—", "—".to_string()), |r| stage_and_age(r, tick));
     let asleep = row.is_some_and(|r| r.body.sleeping);
-    let alert = frame
-        .into_iter()
-        .flat_map(LiveBrainPresentationFrame::organisms)
-        .filter_map(|r| {
-            let (need, sev) = urgent_need(r)?;
-            Some((r.world_entity_id, selected_name(canonical, r.world_entity_id, r.organism_id, Some(r))?, need, sev))
-        })
-        .max_by(|a, b| a.3.total_cmp(&b.3).then_with(|| b.0.raw().cmp(&a.0.raw())));
-    world.resource_mut::<HudInput>().urgent = alert.as_ref().map(|a| a.0);
+    let settings = world.get_resource::<settings_runtime::PlayerSettingsState>().map(|s| s.live_preview());
+    let alert = frame.and_then(|f| most_urgent(f, canonical)).map(|(r, name, need)| AlertKey {
+        id: r.world_entity_id,
+        organism: r.organism_id,
+        tracking: r.object.tracking_key,
+        name,
+        need,
+        reason: if need == Quantity::Health { health_reason(r) } else { "" },
+        asleep: r.body.sleeping,
+        pavilion: need == Quantity::Warmth
+            && canonical
+                .and_then(HeadlessWorld::island_dressing_state)
+                .and_then(|d| d.village.as_deref())
+                .is_some_and(built_pavilion),
+        dock_hidden: settings.is_some_and(|s| !s.interface.show_care_dock),
+        basket: need == Quantity::Hunger
+            && world.get_resource::<creature_grounding::SelectedTerrain>().is_some_and(|t| island::is_v2(&t.0)),
+        paused,
+        hints: settings.is_none_or(|s| s.gameplay.contextual_hints),
+    });
+    // Camera-only shortcuts between ticks read this ID without running collect_input.
+    let target = alert.as_ref().filter(|a| matching_alert_root(world, a.id, a.organism)).map(|a| a.id);
+    world.resource_mut::<HudInput>().urgent = target;
 
     let size = menu::ui_layout_size(world);
     let dock = care_dock::dock_size(size);
@@ -1459,8 +1652,12 @@ pub(super) fn sync(world: &mut World) {
     let kl = |a: GA, def: &'static str| {
         world.get_resource::<super::settings_runtime::PlayerSettingsState>().map_or(def, |s| s.first_key_label(a))
     };
+    let binding = |a: GA| {
+        let slot = a.default_slot();
+        kl(a, slot.primary.or(slot.secondary).map_or("Unbound", BindableKey::label))
+    };
     let shortcuts = [
-        kl(GA::UrgentCreature, "N"),
+        binding(GA::UrgentCreature),
         kl(GA::OpenMap, "M"),
         kl(GA::OpenFamily, "Y"),
         kl(GA::GardenSurvey, "F6"),
@@ -1470,6 +1667,8 @@ pub(super) fn sync(world: &mut World) {
         kl(GA::NextCreature, "Tab"),
         kl(GA::FindCreature, "Home"),
         kl(GA::ToggleHelp, "F1"),
+        binding(GA::PlaceFood),
+        binding(GA::PlayPause),
     ];
     let shortcuts_changed = {
         let mut cache = world.resource_mut::<HudSyncCache>();
@@ -1482,24 +1681,44 @@ pub(super) fn sync(world: &mut World) {
     };
 
     let has_alert = alert.is_some();
-    if let Some((aid, aname, need, _)) = alert {
-        let new_key = Some((aid, need, aname.clone()));
-        if shortcuts_changed || world.resource::<HudSyncCache>().alert_key != new_key {
-            set_text::<AlertName>(world, &aname);
-            let handle = world.resource::<Icons>().0[need].clone();
+    if let Some(key) = alert {
+        if shortcuts_changed || world.resource::<HudSyncCache>().alert_key.as_ref() != Some(&key) {
+            set_text::<AlertName>(world, &key.name);
+            let handle = world.resource::<Icons>().0[key.need.label()].clone();
             for mut img in world.query_filtered::<&mut ImageNode, With<AlertIcon>>().iter_mut(world) {
                 if img.image != handle {
                     img.image = handle.clone();
                 }
                 img.color = skin::CORAL;
             }
-            let lbl = format!("{aname}. Urgent {need}. {}.", shortcuts[0]);
-            for mut n in world.query_filtered::<&mut AccessibilityNode, With<Alert>>().iter_mut(world) {
-                n.set_label(lbl.as_str());
+            let mut title = format!("Urgent {}", key.need.label());
+            if !key.reason.is_empty() {
+                title.push_str(" · ");
+                title.push_str(key.reason);
             }
-            world.resource_mut::<HudSyncCache>().alert_key = new_key;
+            title.push_str(". Select");
+            append_binding(&mut title, shortcuts[0]);
+            let label = format!("{}. {title}", key.name);
+            let advice = key.hints.then(|| key.guidance(shortcuts[10], shortcuts[11]));
+            let tip = advice.as_ref().map_or_else(String::new, |a| format!("{title}\n{a}"));
+            set_text::<AlertTip>(world, &tip);
+            for mut n in world.query_filtered::<&mut AccessibilityNode, With<Alert>>().iter_mut(world) {
+                n.set_label(label.as_str());
+                if let Some(advice) = &advice {
+                    n.set_description(advice.as_str());
+                } else {
+                    n.clear_description();
+                }
+            }
+            world.resource_mut::<HudSyncCache>().alert_key = Some(key);
         }
     } else if world.resource::<HudSyncCache>().alert_key.is_some() {
+        set_text::<AlertTip>(world, "");
+        set_text::<AlertName>(world, "");
+        for mut n in world.query_filtered::<&mut AccessibilityNode, With<Alert>>().iter_mut(world) {
+            n.set_label("Urgent creature");
+            n.clear_description();
+        }
         world.resource_mut::<HudSyncCache>().alert_key = None;
     }
 

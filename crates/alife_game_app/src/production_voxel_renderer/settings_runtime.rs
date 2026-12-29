@@ -50,7 +50,7 @@ use crate::{
     },
     production_voxel_renderer::{
         island::TerrainSun,
-        menu, sanctuary_ink,
+        menu, sanctuary_ink, status_hud,
         ui_kit::{set_text_if_changed, set_vis_if_changed},
         Fvr03ProductionVoxelCamera, Fvr07ProductionGpuVfxMarker, LiveBrainPresentationFrameResource,
         ProductionCreatureAssemblyRoot, ProductionVoxelPresentationSet,
@@ -443,7 +443,8 @@ pub(crate) fn install(app: &mut App, summary: &ProductionVoxelLaunchSummary) {
                 sync_hatch_limit,
                 sync_applied_ui_settings,
                 sync_brightness_fallback_and_vignette_overlays,
-                sync_interface_and_accessibility_overlays,
+                // Use the HUD's validated target from this frame, even when the status bar is hidden.
+                sync_interface_and_accessibility_overlays.after(status_hud::sync),
             )
                 .chain()
                 .in_set(ProductionVoxelPresentationSet::RootReaders),
@@ -1442,6 +1443,106 @@ fn sync_brightness_fallback_and_vignette_overlays(
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct CaptionNavigation<'w> {
+    hud: Option<Res<'w, status_hud::HudInput>>,
+    dock: Option<Res<'w, super::care_dock::State>>,
+    ux: Option<Res<'w, Fvr05ProductionUxStateResource>>,
+    keys: Option<Res<'w, ButtonInput<KeyCode>>>,
+    menu: Option<Res<'w, menu::MenuState>>,
+    #[cfg(feature = "gpu-runtime")]
+    conversation: Option<Res<'w, ProductionConversationLineageUiState>>,
+    #[cfg(feature = "production-voxel-frontend")]
+    kiln: Option<Res<'w, super::hearthling::ferracotta::kiln::Kiln>>,
+    #[cfg(feature = "production-voxel-frontend")]
+    studio: Option<Res<'w, bevy_ferracotta::StudioSession>>,
+    #[cfg(feature = "production-voxel-frontend")]
+    shaper: Option<Res<'w, super::shaper::Tray>>,
+}
+
+impl CaptionNavigation<'_> {
+    fn shortcut(self, settings: &PlayerSettings) -> Option<BindableKey> {
+        #[cfg(feature = "gpu-runtime")]
+        if self.conversation.is_some_and(|c| c.blocks_world_shortcuts()) {
+            return None;
+        }
+        #[cfg(feature = "production-voxel-frontend")]
+        if self.kiln.is_some_and(|k| k.active())
+            || self.studio.is_some_and(|s| s.is_open())
+            || self.shaper.is_some_and(|t| t.captured())
+        {
+            return None;
+        }
+        self.hud.as_ref()?.urgent?;
+        if self.ux.is_some_and(|s| s.debug_mode || s.show_help)
+            || self.keys.as_deref().is_some_and(super::ux_input::system_chord)
+            || self.dock.as_ref().is_some_and(|d| d.tools_suspended || d.picker_open())
+            || !menu::world_input_allowed(self.menu)
+            || !status_hud::navigation_input_allowed(self.dock, self.hud)
+        {
+            return None;
+        }
+        let slot = settings.kbm.slot_for(GameAction::UrgentCreature);
+        slot.primary.or(slot.secondary)
+    }
+}
+
+fn urgent_caption(
+    frame: &super::LiveBrainPresentationFrame,
+    target: Option<super::WorldEntityId>,
+    shortcut: Option<BindableKey>,
+    offscreen: impl Fn(&super::WorldOrganismPresentationRow) -> bool,
+) -> Option<String> {
+    let urgent = target.and_then(|id| {
+        let row = frame.organism(id)?;
+        let (need, severity) = status_hud::urgent_need(row)?;
+        if frame.object(id) != Some(&row.object) || !offscreen(row) {
+            return None;
+        }
+        let reason = match need {
+            status_hud::Quantity::Hunger => "needs food",
+            status_hud::Quantity::Warmth => "needs warmth",
+            status_hud::Quantity::Health if row.biochemistry.homeostasis.drives.pain == severity => "is in pain",
+            status_hud::Quantity::Health => "has low health",
+            _ => return None,
+        };
+        Some((row, reason, shortcut))
+    });
+    // Early advisories never inherit a shortcut to a different (or absent) resident.
+    let (row, reason, key) = urgent.or_else(|| {
+        frame.organisms().find_map(|row| {
+            if row.object.consumed || !row.lifecycle.is_alive() || !offscreen(row) {
+                return None;
+            }
+            let h = &row.biochemistry.homeostasis;
+            let reason = if h.drives.hunger >= 0.65 {
+                "needs food"
+            } else if h.hormones.sleep_pressure >= 0.65 || h.drives.fatigue >= 0.65 {
+                "needs rest"
+            } else if h.drives.fear >= 0.65 {
+                "needs comfort"
+            } else if 1.0 - row.biochemistry.body.energy >= 0.65 {
+                "needs energy"
+            } else {
+                return None;
+            };
+            Some((row, reason, None))
+        })
+    })?;
+    let name = if row.object.label.trim().is_empty() {
+        format!("Creature #{}", row.organism_id.0)
+    } else {
+        row.object.label.clone()
+    };
+    Some(match key {
+        Some(key) => format!("! {name} {reason} (Press {})", key.label()),
+        None => format!("! {name} {reason}"),
+    })
+}
+
+#[cfg(test)]
+mod urgent_caption_tests;
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_interface_and_accessibility_overlays(
     settings: Res<PlayerSettingsState>,
@@ -1449,8 +1550,7 @@ fn sync_interface_and_accessibility_overlays(
     windows: Query<&Window, With<PrimaryWindow>>,
     diagnostics: Option<Res<DiagnosticsStore>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
-    #[cfg(feature = "gpu-runtime")] conversation: Option<Res<ProductionConversationLineageUiState>>,
-    menu: Option<Res<menu::MenuState>>,
+    navigation: CaptionNavigation,
     voxel_cameras: Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
     creature_roots: Query<(&ProductionCreatureAssemblyRoot, &GlobalTransform)>,
     mut perf: Query<
@@ -1485,7 +1585,7 @@ fn sync_interface_and_accessibility_overlays(
 ) {
     let live = settings.live_preview();
     let logical_size = windows.iter().next().map_or(Vec2::new(1280.0, 720.0), |w| Vec2::new(w.width(), w.height()));
-    let menu_open = menu.as_deref().is_some_and(menu::is_open);
+    let menu_open = navigation.menu.as_deref().is_some_and(menu::is_open);
 
     let margin = ((100.0 - f32::from(live.display.safe_area_percent.clamp(85, 100))) * 0.5) * 0.01;
     let (pad_x, pad_y) = ((logical_size.x * margin).clamp(8.0, 96.0), (logical_size.y * margin).clamp(8.0, 64.0));
@@ -1527,7 +1627,8 @@ fn sync_interface_and_accessibility_overlays(
 
     #[cfg(feature = "gpu-runtime")]
     let subtitle_payload = if !menu_open && live.interface.subtitles_mode != SubtitlesMode::Off {
-        conversation
+        navigation
+            .conversation
             .as_deref()
             .and_then(|c| c.active_subtitle_receipt())
             .map(|(speaker, r)| {
@@ -1596,45 +1697,23 @@ fn sync_interface_and_accessibility_overlays(
         }
     }
 
-    let cam_info = voxel_cameras.iter().next().and_then(|(c, tf)| c.logical_viewport_rect().map(|r| (c, tf, r)));
     let urgent_msg = if !menu_open && live.accessibility.urgent_need_captions {
         frame.as_deref().and_then(|f| {
-            f.current.organisms().find_map(|row| {
-                if row.object.consumed || !row.lifecycle.is_alive() {
-                    return None;
-                }
-                if let Some((cam, cam_tf, rect)) = cam_info {
-                    let pos = creature_roots
-                        .iter()
-                        .find_map(|(r, tf)| (r.stable_id == row.world_entity_id).then(|| tf.translation()))
-                        .unwrap_or_else(|| {
-                            Vec3::new(row.object.position.x, row.object.position.y, row.object.position.z)
-                        });
-                    if cam.world_to_viewport(cam_tf, pos).is_ok_and(|vp| rect.contains(vp)) {
-                        return None;
-                    }
-                }
-                let h = &row.biochemistry.homeostasis;
-                let reason = if h.drives.hunger >= 0.65 {
-                    "food"
-                } else if h.hormones.sleep_pressure >= 0.65 || h.drives.fatigue >= 0.65 {
-                    "rest"
-                } else if h.drives.fear >= 0.65 {
-                    "comfort"
-                } else if 1.0 - row.biochemistry.body.energy >= 0.65 {
-                    "energy"
-                } else {
-                    return None;
-                };
-                let name = if row.object.label.trim().is_empty() {
-                    format!("Creature #{}", row.organism_id.0)
-                } else {
-                    row.object.label.clone()
-                };
-                Some(format!(
-                    "! {name} needs {reason} (Press {})",
-                    settings.first_key_label(GameAction::UrgentCreature)
-                ))
+            let cam_info =
+                voxel_cameras.iter().next().and_then(|(c, tf)| c.logical_viewport_rect().map(|r| (c, tf, r)));
+            let target = navigation.hud.as_ref().and_then(|h| h.urgent);
+            let shortcut =
+                cam_info.filter(|_| windows.iter().all(|w| w.focused)).and_then(|_| navigation.shortcut(live));
+            urgent_caption(&f.current, target, shortcut, |row| {
+                let Some((cam, cam_tf, rect)) = cam_info else { return true };
+                let pos = creature_roots
+                    .iter()
+                    .find_map(|(r, tf)| {
+                        (r.stable_id == row.world_entity_id && r.organism_id == row.organism_id)
+                            .then(|| tf.translation())
+                    })
+                    .unwrap_or_else(|| Vec3::new(row.object.position.x, row.object.position.y, row.object.position.z));
+                !cam.world_to_viewport(cam_tf, pos).is_ok_and(|vp| rect.contains(vp))
             })
         })
     } else {
