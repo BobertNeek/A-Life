@@ -11,6 +11,10 @@ fn host(t: StudioTemplate) -> App {
 
 pub(in crate::editor) fn start(world: &mut World) -> Entity {
     world.resource_mut::<StudioSession>().open().unwrap();
+    begin_session(world)
+}
+
+pub(in crate::editor) fn begin_session(world: &mut World) -> Entity {
     world.run_system_once(begin).unwrap();
     let bank = world.resource::<StudioFormBank>();
     let draft = bank.get_form(bank.active_form);
@@ -44,7 +48,9 @@ fn dropped_creature_card_is_an_undoable_draft_and_cancel_discards_pending_reads(
         .init_resource::<Messages<FileDragAndDrop>>();
     StudioTemplate::default().install_with_cards(&mut app).unwrap();
     let w = app.world_mut();
-    let actor = start(w);
+    let tip = "Update slot 7 with the checkmark or Enter";
+    w.resource_mut::<StudioSession>().edit_with_accept_tip(CreatureBlueprint::default(), Some(tip.into())).unwrap();
+    let actor = begin_session(w);
     w.entity_mut(actor).insert(CreatureAnimationDriver::default());
     let menu = &w.resource::<StudioSession>().menu;
     for action in [FileAction::Open, FileAction::Card] {
@@ -105,6 +111,7 @@ fn dropped_creature_card_is_an_undoable_draft_and_cancel_discards_pending_reads(
     assert_eq!(bank.active_form, CreatureFormId::Baby);
     assert_eq!(bank.pack_for_save(), family);
     assert_eq!(w.get::<CreatureBlueprintComponent>(actor).unwrap().blueprint, bank.baby);
+    assert_eq!(w.resource::<StudioState>().tools.notice, Some(format!("Opened {} • {tip}", bank.baby.name)));
     edit(w, StudioAction::UndoEdit);
     assert_eq!(w.get::<CreatureBlueprintComponent>(actor).unwrap().blueprint.name, "Keep my change");
     assert_eq!(*w.resource::<StudioFormBank>(), prior);
@@ -117,6 +124,8 @@ fn dropped_creature_card_is_an_undoable_draft_and_cancel_discards_pending_reads(
     };
     assert_eq!(*bp, family);
     let next = start(w);
+    assert!(w.resource::<StudioState>().tools.notice.is_none());
+    assert!(w.resource::<StudioState>().tools.accept_tip.is_none());
     w.entity_mut(next).insert(CreatureAnimationDriver::default());
     drop_file(w, path.clone());
     w.resource_mut::<StudioSession>().cancel();
@@ -267,6 +276,27 @@ fn paint_only_ignores_external_files_catalog_gallery_forms_and_build_shortcuts()
         assert!(state.tools.pending.is_none());
         assert_eq!(w.get::<CreatureBlueprintComponent>(e).unwrap().blueprint, original);
     }
+}
+
+#[test]
+fn host_notice_keeps_unsaved_edits_and_consumes_only_the_current_finish_gesture() {
+    let mut app = host(StudioTemplate::default());
+    let w = app.world_mut();
+    let actor = start(w);
+    w.get_mut::<CreatureBlueprintComponent>(actor).unwrap().blueprint.name = "Unsaved".into();
+    for decision in [tools::Decision::Accept, tools::Decision::Alternate, tools::Decision::Cancel] {
+        w.resource_mut::<StudioState>().tools.finish = Some(decision);
+        w.resource_mut::<StudioSession>().keep_open_with_notice("Finish editing first");
+        finish_session(w);
+        assert_eq!(w.resource_mut::<ui::Hud>().host_notice.take().as_deref(), Some("Finish editing first"));
+        finish_session(w);
+        assert!(w.resource::<StudioSession>().is_open());
+        assert!(w.resource_mut::<StudioSession>().take_result().is_none());
+        assert_eq!(w.get::<CreatureBlueprintComponent>(actor).unwrap().blueprint.name, "Unsaved");
+    }
+    w.resource_mut::<StudioSession>().accept();
+    finish_session(w);
+    assert!(matches!(w.resource_mut::<StudioSession>().take_result(), Some(StudioOutcome::Accepted(_))));
 }
 
 #[test]

@@ -232,6 +232,7 @@ impl StudioTemplate {
                 menu,
                 pending: None,
                 running: false,
+                host_notice: None,
                 exit: None,
                 result: None,
                 had_forms: false,
@@ -382,8 +383,9 @@ pub enum StudioOutcome {
 pub struct StudioSession {
     starter: CreatureBlueprint,
     menu: Arc<Menu>,
-    pending: Option<CreatureBlueprint>,
+    pending: Option<(CreatureBlueprint, Option<String>)>,
     running: bool,
+    host_notice: Option<String>,
     exit: Option<bool>,
     result: Option<StudioOutcome>,
     had_forms: bool,
@@ -402,12 +404,26 @@ impl StudioSession {
     /// Open an existing game-owned creature. New choices are restricted to
     /// the template. The host is responsible for trusting its initial input.
     pub fn edit(&mut self, creature: CreatureBlueprint) -> Result<(), String> {
+        self.edit_with_accept_tip(creature, None)
+    }
+
+    /// Like [Self::edit], with an optional checkmark tip for this opening only.
+    /// Describe both the checkmark and Enter. The tip also appears on entry
+    /// and after opening a card, which replaces the design but not its destination.
+    pub fn edit_with_accept_tip(&mut self, creature: CreatureBlueprint, tip: Option<String>) -> Result<(), String> {
         if self.is_open() || self.result.is_some() {
             return Err("Finish the current session and take its result first".into());
         }
         creature.validate().map_err(|e| e.to_string())?;
-        self.pending = Some(creature);
+        self.pending = Some((creature, tip.filter(|s| !s.trim().is_empty())));
         Ok(())
+    }
+
+    /// Show a host instruction and ignore any finish gesture on this frame.
+    pub fn keep_open_with_notice(&mut self, message: impl Into<String>) {
+        if self.is_open() {
+            self.host_notice = Some(message.into());
+        }
     }
 
     pub fn accept(&mut self) {
@@ -486,7 +502,7 @@ fn begin(
     mut theme: ResMut<StudioTheme>,
 ) {
     let Workspace { mut state, mut bank, mut history, mut hud } = workspace;
-    let Some(subject) = session.pending.take() else { return };
+    let Some((subject, accept_tip)) = session.pending.take() else { return };
     session.had_forms = subject.variants.is_some();
     bank.load_from_blueprint(subject);
     *state = StudioState::initial(PathBuf::new());
@@ -500,6 +516,8 @@ fn begin(
         .expect("validated tabs");
     state.active_part_category = menu.slots.values().next().map_or("", |s| s.category.title()).into();
     state.tools.shelf.game = Some(menu.clone());
+    state.tools.notice = accept_tip.clone();
+    state.tools.accept_tip = accept_tip;
     *history = default();
     *orbit = default();
     if let Some(angle) = menu.rules.initial_view_degrees {
@@ -541,7 +559,13 @@ fn finish(
 ) {
     let Workspace { mut state, mut bank, mut history, mut hud } = workspace;
     use tools::Decision;
-    let Some(decision) = session.exit.take().map(Decision::from).or(state.tools.finish.take()) else { return };
+    let decision = session.exit.take().map(Decision::from).or(state.tools.finish.take());
+    if let Some(message) = session.host_notice.take() {
+        state.tools.quick_help = false;
+        hud.host_notice = Some(message);
+        return;
+    }
+    let Some(decision) = decision else { return };
     let outcome = if decision != Decision::Cancel {
         let Ok(component) = subject.single() else { return };
         if io.busy() {

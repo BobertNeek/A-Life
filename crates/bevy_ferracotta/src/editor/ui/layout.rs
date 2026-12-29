@@ -127,7 +127,9 @@ pub(super) fn layout(
                 true,
             );
         }
-        let finish_tip = if game.cards {
+        let finish_tip = if let Some(tip) = t.accept_tip.as_deref() {
+            tip
+        } else if game.cards {
             "Apply and return • Enter • Export a card to keep a copy"
         } else {
             "Apply changes and return • Enter"

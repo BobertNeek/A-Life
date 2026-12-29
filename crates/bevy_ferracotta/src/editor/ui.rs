@@ -45,7 +45,8 @@ pub(super) struct Hud {
     tip: Option<Entity>,
     tip_text: String,
     tip_font: f32,
-    message: Option<(String, f32)>,
+    message: Option<(String, f32, bool)>,
+    pub(super) host_notice: Option<String>,
 }
 
 pub(super) fn scroll(
@@ -271,7 +272,8 @@ impl Artwork {
     }
 }
 
-fn shortcuts(tab: StudioTab, game: Option<&game::Menu>) -> String {
+fn shortcuts(tab: StudioTab, tools: Option<&Tools>) -> String {
+    let game = tools.and_then(|t| t.shelf.game.as_deref());
     let mode = match tab {
         StudioTab::Sculpt => "BUILD    Drag or click a part. Esc cancels.\nPlacing a part   Wheel to resize, middle drag to turn\nMove   Drag parts, joints, or spine\nBody   Spine, limbs and joints  (B)\nRotate  (R)   Resize  (S)   Reshape  (M)\nSymmetry  (X)   Flip  (Ctrl F)   Scale  ([ / ])\nBody tool:  Insert / Delete  Add or remove a vertebra\nCtrl D  Duplicate   Ctrl P  Save part\nSpark  Copy, separate or join",
         StudioTab::Paint if game.is_some_and(|m| m.rules.palette.is_some()) =>
@@ -287,7 +289,8 @@ fn shortcuts(tab: StudioTab, game: Option<&game::Menu>) -> String {
                 .map(|(_, s)| s)
                 .collect::<Vec<_>>()
                 .join("     ");
-        return format!("{mode}\n\nRight drag to orbit. F to frame.\nWhen free, middle drag to pan. Scroll to zoom.\n{tabs}\n\nEnter  Use this creature\nF1, Esc or click to close");
+        let accept = tools.and_then(|t| t.accept_tip.as_deref()).unwrap_or("Enter  Use this creature");
+        return format!("{mode}\n\nRight drag to orbit. F to frame.\nWhen free, middle drag to pan. Scroll to zoom.\n{tabs}\n\n{accept}\nF1, Esc or click to close");
     }
     let pause = if tab == StudioTab::TestDrive { "" } else { "   Space/P  Pause" };
     format!("{mode}\n\nRight drag to orbit. F to frame.\nWhen free, middle drag to pan. Scroll to zoom.{pause}\n1  Build     2  Paint     3  Test Drive     G  Gallery\n\nCtrl Z  Undo     Ctrl Y / Ctrl Shift Z  Redo\nCtrl O  Open     Ctrl S  Save JSON     Ctrl Shift S  Save Card\nCtrl I  Import   Ctrl E  Blend   Ctrl Shift E  GLB   F12  Photo\n\nF1, Esc or click to close")
@@ -346,6 +349,16 @@ fn slider_uv(item: &Cell, s: f32, cursor: Vec2) -> Vec2 {
 }
 
 impl Hud {
+    fn tip_origin(&self, size: Vec2, pos: Vec2, tip: Vec2, notice: bool, trash: bool) -> Vec2 {
+        // Keep the sculpt target visible. Button labels and the drop
+        // target cue still belong next to the pointer.
+        if !trash && (notice || (self.hover.is_none() && self.help.is_some())) {
+            notice_origin(size, pos, tip, &self.items)
+        } else {
+            tip_origin(size, pos, tip, &self.items)
+        }
+    }
+
     /// Dropping a dragged part here removes it: only the rendered parts tray
     /// panel, never its header buttons or empty space beside a small tray.
     /// Without a laid-out HUD (headless drivers) keep the classic left strip.
@@ -368,12 +381,13 @@ fn trash_zone(items: &[Cell], cursor: Vec2) -> bool {
     tray && !items.iter().any(|c| c.action.is_some() && !part(c) && c.rect.contains(cursor))
 }
 
-// Opening a card and other confirmations describe the whole edit. Keep
-// them off the creature's face while the artist moves the pointer.
+// Sculpt hints share the confirmation slot below the mode tabs. Keep
+// clearance within the eight-unit gap below the tabs on compact windows.
 fn notice_origin(size: Vec2, pos: Vec2, tip: Vec2, items: &[Cell]) -> Vec2 {
-    let pad = Vec2::splat(6.);
+    let s = scale(size);
+    let pad = Vec2::splat((8. * s).min(6.));
     let x = (size.x - tip.x) * 0.5;
-    let inset = 86. * scale(size);
+    let inset = 86. * s;
     for y in [inset, size.y - inset - tip.y] {
         let p = Vec2::new(x, y);
         let bounds = Rect::from_corners(p - pad, p + tip + pad);
@@ -989,12 +1003,17 @@ pub(super) fn render(
         hud.help = state.tools.help;
         hud.changed = now;
     }
-    if let Some(message) = state.tools.notice.take() {
-        hud.message = Some((message, now + 3.8));
+    if let Some(message) = hud.host_notice.take() {
+        hud.message = Some((message, now + 8., true));
+    } else if let Some(message) = state.tools.notice.take() {
+        hud.message = Some((message, now + 3.8, false));
     }
     let pinned = state.tools.quick_help && !state.tools.hidden;
-    let notice = hud.message.as_ref().filter(|(_, until)| now < *until);
-    let text = if state.tools.hidden
+    let notice = hud.message.as_ref().filter(|(_, until, _)| now < *until);
+    // A host instruction must remain visible even during a sculpt drag.
+    let text = if let Some((message, _, true)) = notice.filter(|_| !pinned) {
+        message.clone()
+    } else if state.tools.hidden
         || state.dragging_limb_joint.is_some()
         || state.scale_drag.is_some()
         || state.tools.drag.is_some()
@@ -1008,10 +1027,10 @@ pub(super) fn render(
     } else if pinned && state.tools.rig.open {
         rigging::help(&state.tools.rig, &bp.blueprint)
     } else if pinned {
-        shortcuts(state.active_tab, state.tools.shelf.game.as_deref())
+        shortcuts(state.active_tab, Some(&state.tools))
     } else if state.tools.trash {
         "Release to remove this part".into()
-    } else if let Some((m, _)) = notice {
+    } else if let Some((m, ..)) = notice {
         m.clone()
     } else if now - hud.changed > 0.24 {
         hud.hover
@@ -1033,10 +1052,8 @@ pub(super) fn render(
     let tip_size = Vec2::new(width, lines * f * 1.4 + 18.);
     let Vec2 { x, y } = if text.is_empty() || pinned {
         Vec2::ZERO
-    } else if notice.is_some() && !state.tools.trash {
-        notice_origin(size, pos, tip_size, &hud.items)
     } else {
-        tip_origin(size, pos, tip_size, &hud.items)
+        hud.tip_origin(size, pos, tip_size, notice.is_some(), state.tools.trash)
     };
     let (x, y, width, f) = if pinned {
         let (at, card, font) = help_box(&text, size, s);
@@ -1101,6 +1118,72 @@ mod tests {
     fn cells(w: &World, size: Vec2) -> Vec<Cell> {
         let bank = w.resource::<StudioFormBank>();
         layout(size, w.resource::<StudioState>(), bank, w.resource::<CreaturePartRegistry>(), &bank.female, &default())
+    }
+
+    #[test]
+    fn accept_tip_belongs_only_to_the_successful_opening() {
+        use game::tests::{begin_session, finish_session, start};
+        let mut app = crate::editor::tests::test_app();
+        let mut template = StudioTemplate::default();
+        template.rules.alternate_accept = Some(("Copy".into(), "Make a copy".into()));
+        template.install_with_cards(&mut app).unwrap();
+        let w = app.world_mut();
+        w.insert_resource(CreaturePartRegistry::starter());
+        let check = |w: &mut World, tip: Option<&str>| {
+            // Simulate the HUD consuming the notice before the player hovers.
+            assert_eq!(w.resource_mut::<StudioState>().tools.notice.take().as_deref(), tip);
+            let state = w.resource::<StudioState>();
+            let help = shortcuts(state.active_tab, Some(&state.tools));
+            assert!(help.contains(tip.unwrap_or("Enter  Use this creature")));
+            for size in [Vec2::new(480., 320.), Vec2::new(1280., 760.)] {
+                let items = cells(w, size);
+                let hover = |cmd| items.iter().find(|c| c.action == Some(Act::Tool(cmd))).unwrap().tip.as_str();
+                assert_eq!(
+                    hover(Cmd::Finish(true)),
+                    tip.unwrap_or("Apply and return • Enter • Export a card to keep a copy")
+                );
+                assert_eq!(hover(Cmd::FinishAlternate), "Make a copy");
+            }
+        };
+        let tip = "Update slot 7 with the checkmark or Enter";
+        let mut session = w.resource_mut::<StudioSession>();
+        session.edit_with_accept_tip(CreatureBlueprint::default(), Some(tip.into())).unwrap();
+        assert!(session.edit_with_accept_tip(CreatureBlueprint::default(), Some("Wrong slot".into())).is_err());
+        begin_session(w);
+        check(w, Some(tip));
+        w.resource_mut::<StudioSession>().cancel();
+        finish_session(w);
+        let mut session = w.resource_mut::<StudioSession>();
+        assert!(matches!(session.take_result(), Some(StudioOutcome::Cancelled)));
+        let mut invalid = CreatureBlueprint::default();
+        invalid.name.clear();
+        assert!(session.edit_with_accept_tip(invalid, Some("Rejected".into())).is_err());
+        assert!(!session.is_open());
+        start(w);
+        check(w, None);
+    }
+
+    #[test]
+    fn sculpt_hint_stays_below_tabs_and_off_the_edit_target() {
+        let bank = StudioFormBank::new(CreatureBlueprint::preset_kilnivore());
+        let registry = CreaturePartRegistry::starter();
+        let state = StudioState::initial(PathBuf::new());
+        for (w, h) in [(1920., 1080.), (960., 600.), (480., 320.), (360., 640.)] {
+            let size = Vec2::new(w, h);
+            let s = scale(size);
+            let items = layout(size, &state, &bank, &registry, &bank.female, &default());
+            let mut hud = Hud { items, help: Some("Click to shape"), ..default() };
+            // Allow for wrapping at the maximum tooltip width.
+            let tip = Vec2::new((w * 0.52).min(350. * s.max(1.)), 2.8 * (14.5 * s).clamp(12., 22.) + 18.);
+            let center = size * 0.5;
+            let at = hud.tip_origin(size, center, tip, false, false);
+            let rect = Rect::from_corners(at, at + tip);
+            assert_eq!(at, hud.tip_origin(size, center + size * 0.1, tip, false, false));
+            assert!(rect.min.y >= 78. * s && rect.max.y < h * 0.3, "{size}: {rect:?}");
+            assert!(!hud.items.iter().any(|c| c.action.is_some() && !rect.intersect(c.rect).is_empty()));
+            hud.hover = Some(0);
+            assert_eq!(hud.tip_origin(size, center, tip, false, false), tip_origin(size, center, tip, &hud.items));
+        }
     }
 
     #[test]

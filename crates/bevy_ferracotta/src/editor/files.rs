@@ -622,7 +622,12 @@ pub(super) fn update(
                 state.tools.shelf.refresh = true;
                 state.tools.gallery = false;
                 state.select_tool(if bp.blueprint.attachments.is_empty() { Tool::Body } else { Tool::Move });
-                state.tools.notice = Some(format!("Opened {}", bp.blueprint.name));
+                let mut notice = format!("Opened {}", bp.blueprint.name);
+                if let Some(tip) = &state.tools.accept_tip {
+                    notice.push_str(" • ");
+                    notice.push_str(tip);
+                }
+                state.tools.notice = Some(notice);
             }
             Ok(Outcome::Wrote(path, stash, digest)) => {
                 if let Some(digest) = digest {
