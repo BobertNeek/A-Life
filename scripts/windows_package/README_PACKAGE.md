@@ -25,11 +25,13 @@ Ferracotta install.
 
 Choose **Play** to enter the island. Click a creature, then click its portrait
 to get closer. Hold the left button and rub side to side to pet it. Hold the
-right button to lead it and release to let go. Click **Pause** or press
-**Space** to stop the clock. Pick a speed and click **Resume** to play.
+right button to lead it. Release the button or move the pointer outside
+the window to let go. Click **Pause** or press **Space** to stop the clock. Pick a speed and click **Resume** to play.
 Open **?** for the field guide and your current keys.
 The open hand pets. **Slap** (**B** by default) can hurt even a sleeping creature.
 
+- Click **Bio** by the portrait to check hunger, temperature stress and other
+  live readings. Point at a reading to see its signal number.
 - Open the apple to offer food. The creature decides whether to eat. Use
   **? → Care → Find last gift** to check where an offering went.
 - Select a creature and click the striped ball to place a toy.
@@ -41,10 +43,11 @@ The open hand pets. **Slap** (**B** by default) can hurt even a sleeping creatur
   priority. Press **Enter** to speak. Click **Find listener** to visit
   the named creature that heard you. Choose **Next listener** to visit
   another creature that heard the same words.
-- Click the sprout above to open **Garden**. Click a pin on the left to
-  zoom in. Pick a bed in the middle or use the arrows, then click
-  **Visit Bed**. **Next Ready** marks a bed you can water or pick. You can
-  also select a bed on the Island map. **Find Soil** shows a planting spot.
+- Click the sprout above to open **Garden**. Point at a pin to see its bed
+  number and what it needs. Click a pin on the left to zoom in. Choose a bed
+  in the middle or use the arrows, then click **Visit Bed**. **Next Ready**
+  marks a bed you can water or pick. You can also select a bed on the
+  Island map. **Find Soil** shows a planting spot.
   The button beside the satchel changes as you tend a bed. Use it to sow,
   water sprouts and pick the ripe pear. Resume play to let the plants grow.
   Hold the pear on the plant to lift it, or click the pear on the toolbar
@@ -61,10 +64,16 @@ The open hand pets. **Slap** (**B** by default) can hurt even a sleeping creatur
   right-drag to orbit or right-click to cancel. Even when paused, trees
   grow and buildings take shape with Shaper open. Close it to freeze
   that progress. Reopen Shaper or resume time to continue.
+- Add water with **Sculpt → Water** or **Spring**. Plant **Lotus** or **Marsh reeds**
+  from the last **Grow** page. If the pond dries up, refill it to keep the
+  plants growing and let lotus produce more bulbs.
 - In **Grow**, select **Hearth oak** and click clear ground. Watch it branch
   and leaf out. Hold the young stem or the base in Grow to speed it up.
   Point at the base of the grown oak to find a fresh
   acorn, then press **Esc** and drag it from the marker to the satchel.
+  Set it down nearby and click **Find acorn** to watch it.
+- **Paths**, **Grow** and **Sculpt** show the full brush width. Press `[` or `]`
+  to resize it. **Paths** remembers the width you used there.
 - Drag to lay **Paths**. Brick and Stone clear plants. **Erase** removes
   paving and keeps the slope and water. In **Sculpt**, choose **Ramp**
   and click each end. On page two, **Scoop** digs up clay and **Pour**
@@ -72,7 +81,12 @@ The open hand pets. **Slap** (**B** by default) can hurt even a sleeping creatur
   or Water and Drain. Shift with Spring drains. **Restore** resets
   ground, paths and water. Use the curved arrows to undo and redo.
 - Use **? → Island → Find Studio**. Click the building and choose **Create
-  ball**. Note the number. If you made a copy, reopen the Studio to keep
+  ball**. Note the number. The checkmark shows which ball it updates.
+  If a copy won’t fit, click the same Studio to reopen your session draft.
+  Look under **? → Island** for **Next draft** and **Find draft**. Click
+  the Studio to open the draft you chose. Export the design as a card
+  with **Ctrl+Shift+S** before leaving the island to keep it.
+  After making a copy, reopen the Studio to keep
   editing it while it’s there in this session. Drop another ball on the
   Studio to switch. Choose **Find Kiln** by the number or in **? → Island**,
   then click the Kiln. Match the number before choosing **Load ball** and
@@ -80,9 +94,12 @@ The open hand pets. **Slap** (**B** by default) can hurt even a sleeping creatur
   choose another. **Skip** ends the close-up. The newborn stays on the island.
   Click its portrait to find it or its name to rename it.
 
-Press **Esc** for **Save**, **Worlds**, **Settings** and **Quit**. **Worlds**
-lists your saves. **Play** takes you back to the current island. **Load**
-reloads that island from disk. **Continue** reloads the last save. Cancel
+Press **Esc** for **Save**, **Worlds**, **Settings** and **Quit**. **Play**
+takes you back to the current island. **Load** reloads that island from disk.
+**Continue** offers the newest save. To return to the island you started
+from after opening a numbered world, choose **Worlds**, then **Load** on
+**Launcher Island**. Scroll with the wheel to see more worlds.
+Check the island and day before confirming. Cancel
 the warning to keep unsaved changes. Save before quitting and wait for
 the game to finish.
 
