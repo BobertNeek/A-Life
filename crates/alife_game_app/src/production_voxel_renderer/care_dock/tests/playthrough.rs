@@ -346,21 +346,48 @@ fn workshop_cursor(world: &mut World, state: &mut Playback) -> Option<Vec2> {
         34..=39 | 63..=65 => {
             // A running founder can move out of the close-up while the camera settles.
             // Reframe it and wait for a real hover before starting either gesture.
-            let (marker, pose) =
-                world.query::<(&Fvr04ProductionCreatureVisualMarker, &Transform)>().iter(world).next()?;
-            let id = marker.stable_id;
-            let at = pose.translation + Vec3::Y * 0.35;
+            let id = state.founder.expect("founder before the lead");
+            let (actor, _, pose) = world
+                .query::<(Entity, &Fvr04ProductionCreatureVisualMarker, &Transform)>()
+                .iter(world)
+                .find(|(_, marker, _)| marker.stable_id == id)?;
+            let at = if frame < 40 {
+                pose.translation + Vec3::Y * 0.35
+            } else {
+                // The stitched ball can hide the baby's lower body beside the kiln.
+                // Aim inside the posed head, accounting for the rig's scale and turn.
+                let rig = world.get::<CreatureVisualRig>(actor).expect("founder rig");
+                let model = world.get::<GlobalTransform>(rig.root).expect("posed founder");
+                rig.last_pose
+                    .as_ref()
+                    .expect("founder pose")
+                    .spine_positions
+                    .iter()
+                    .map(|&p| model.transform_point(Vec3::from_array(p)))
+                    .max_by(|a, b| a.y.total_cmp(&b.y))
+                    .expect("founder spine")
+            };
             if matches!(frame, 38 | 39) {
                 return Some(try_position(world, at).unwrap_or(size * 0.5));
             }
             let hit = world.resource::<Fvr03ProductionVoxelSelectionResource>().hovered;
-            let poised = !matches!(frame, 37 | 65) || hit.is_some_and(|h| h.stable_id == Some(id));
+            let poised = !matches!(frame, 37 | 65)
+                || hit.is_some_and(|h| h.kind == StableVoxelRefKind::Creature && h.stable_id == Some(id));
+            // Press on the pixel that actually hovered the founder before Shift came up.
+            let projected = if frame == 65 { state.pickup_cursor } else { try_position(world, at) };
             let Some(cursor) =
-                try_position(world, at).filter(|c| poised && (*c / size - Vec2::splat(0.5)).abs().max_element() < 0.36)
+                projected.filter(|c| poised && (*c / size - Vec2::splat(0.5)).abs().max_element() < 0.36)
             else {
                 state.refocus += 1;
                 assert!(state.refocus <= 12, "could not point at the founder, hovered {hit:?}");
-                aim(world, at, Vec3::new(0.4, 2.6, 4.5));
+                let offset = if frame == 65 && hit.is_some_and(|h| h.kind == StableVoxelRefKind::Resource) {
+                    // Orbit toward the open floor, away from the kiln. Recheck the real hover.
+                    let yaw = -0.28 - 0.09 * state.refocus as f32;
+                    Quat::from_rotation_y(yaw) * Vec3::new(0., 3.2, 3.6)
+                } else {
+                    Vec3::new(0.4, 2.6, 4.5)
+                };
+                aim(world, at, offset);
                 state.frame = if frame < 40 { 34 } else { 63 };
                 return None;
             };
@@ -526,9 +553,9 @@ fn advance_workshop(world: &mut World, mut state: Mut<Playback>) {
             assert_eq!(world.resource::<god_hand::HandInteraction>().leading, None);
             aim(world, p + Vec3::Y * 0.4, CARRY_CAMERA);
         }
+        64 => state.pickup_cursor = Some(cursor),
         65 => {
             assert!(world.resource::<ButtonInput<KeyCode>>().just_released(KeyCode::ShiftLeft));
-            state.pickup_cursor = Some(cursor);
             state.pickup_at = feet;
         }
         66 => {

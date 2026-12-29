@@ -1240,7 +1240,13 @@ impl Walk {
                 if shift {
                     let now = scene(w).village_snapshot();
                     assert_eq!(now.terrain.finish.get(&alife_world::shaping::at(91., 191.)), Some(&1));
-                    c.tap(KeyCode::ShiftLeft);
+                    // send_input writes mouse edges before key changes. Hold Shift first
+                    // so the click erases even when Shift-up shares the press frame.
+                    if self.frames == 3 {
+                        c.tap(KeyCode::ShiftLeft);
+                        return wait;
+                    }
+                    assert!(w.resource::<ButtonInput<KeyCode>>().pressed(KeyCode::ShiftLeft));
                 } else {
                     assert!(visible_hint(w, "Slopes and water stay"));
                 }
@@ -1254,7 +1260,9 @@ impl Walk {
                 }
                 let now = scene(w).village_snapshot();
                 let hill = self.before.as_ref().unwrap();
-                assert!(now.terrain == hill.terrain, "path erasure changed the slope or missed paving");
+                assert_eq!(now.terrain.heights, hill.terrain.heights, "eraser changed the slope, shift={shift}");
+                assert_eq!(now.terrain.finish, hill.terrain.finish, "wrong paving after erase, shift={shift}");
+                assert!(now.terrain == hill.terrain, "path erasure changed other terrain, shift={shift}");
                 assert_eq!(now.water, hill.water);
                 assert!(ground(w, 91., 191.).y > self.height);
                 if !shift {
