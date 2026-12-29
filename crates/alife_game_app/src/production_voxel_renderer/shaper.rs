@@ -1,11 +1,13 @@
 //! Shaper controls are exclusive with creature care. A drag is a single undo step.
 use super::*;
-use alife_world::{shaping::Brush, Piece, Shape, Village, FLORA, STRUCTURES};
+use alife_world::{shaping::Brush, FoodStage, FoodVariety, HeadlessWorld, Piece, Shape, Village, FLORA, STRUCTURES};
 use bevy::{picking::Pickable, prelude::*, window::PrimaryWindow};
+use landing::Landing;
 use std::{collections::VecDeque, sync::Arc};
 mod icons;
 #[cfg(test)]
 mod input_tests;
+mod landing;
 mod models;
 pub(super) mod notice;
 mod tray;
@@ -71,11 +73,17 @@ enum HistoryRequest {
 
 type GrowArea = ([f32; 2], f32);
 
+struct GrowthStep {
+    village: Arc<Village>,
+    last_entity: u64,
+}
+
 #[derive(Default)]
 struct Tending {
     planted: u64,
     area: Option<GrowArea>,
     plants: Vec<u64>,
+    dropped: Option<Landing>,
     percent: u8,
 }
 
@@ -87,11 +95,35 @@ impl Tending {
             return;
         }
         self.area = Some(area);
+        self.dropped = None;
         self.percent = 0;
         let ([x, z], radius) = area;
         let inside = |id: &u64| v.pieces.get(id).is_some_and(|p| (p.x - x).hypot(p.z - z) <= radius);
         self.plants.retain(|id| !v.growth.contains_key(id) && inside(id));
         self.plants.extend(v.growth.keys().copied().filter(inside));
+    }
+
+    fn finish_growth(&mut self, v: &Village, world: &HeadlessWorld, step: Option<GrowthStep>) {
+        self.refresh(v);
+        if self.dropped.is_some_and(|drop| !v.pieces.contains_key(&drop.plant) || !drop.present(world)) {
+            self.dropped = None;
+        }
+        let Some(step) = step.filter(|s| v.growth.len() < s.village.growth.len()) else { return };
+        // Only check plants that finished in this advance. A blocked landing
+        // can leave the slot empty, or it can already hold an older harvest.
+        for &id in &self.plants {
+            if !step.village.growth.contains_key(&id) || v.growth.contains_key(&id) {
+                continue;
+            }
+            let Some(fruit) = world.entity_id(&format!("village-fruit-{id}")) else { continue };
+            if fruit.raw() <= step.last_entity {
+                continue;
+            }
+            if let Some(drop) = Landing::witness(world, id, fruit) {
+                self.dropped = Some(drop);
+                break;
+            }
+        }
     }
 
     fn refresh(&mut self, v: &Village) {
@@ -127,6 +159,7 @@ pub(super) struct Tray {
     pointer: Option<Vec3>,
     preview: Option<(Piece, bool)>,
     status: String,
+    blocked_placement: Option<&'static str>,
     down: bool,
     stroke: bool,
     last: Option<Vec3>,
@@ -168,6 +201,7 @@ impl Default for Tray {
             pointer: None,
             preview: None,
             status: String::new(),
+            blocked_placement: None,
             down: false,
             stroke: false,
             last: None,
@@ -194,6 +228,14 @@ pub(super) fn install(app: &mut App) {
     app.init_resource::<Tray>()
         .add_systems(Update, notice::fade.after(edit))
         .add_systems(
+            PostUpdate,
+            landing::sync
+                .after(bevy::transform::TransformSystems::Propagate)
+                .after(bevy::camera::CameraUpdateSystems)
+                .before(bevy::ui::UiSystems::Layout)
+                .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+        )
+        .add_systems(
             Update,
             interrupt
                 .in_set(ProductionVoxelPresentationSet::Input)
@@ -208,11 +250,17 @@ pub(super) fn install(app: &mut App) {
                 .before(status_hud::collect_input)
                 .run_if(menu::world_input_allowed),
         )
+        // Desktop hands the runtime back to the worker as soon as Update ends.
+        // Publish the edited village and its ground together before that handoff.
+        .add_systems(
+            Update,
+            (island::earthworks::sync, models::capture)
+                .chain()
+                .in_set(ProductionVoxelPresentationSet::AuthoritativeProjection),
+        )
         .add_systems(
             PostUpdate,
-            (tray::draw, island::earthworks::sync, models::project)
-                .chain()
-                .before(bevy::transform::TransformSystems::Propagate),
+            (tray::draw, models::project).chain().before(bevy::transform::TransformSystems::Propagate),
         );
 }
 /// A nearby kiln can sit flush with either side wall. This only chooses
@@ -288,6 +336,7 @@ impl Tray {
     }
     fn clear_status(&mut self) {
         self.status.clear();
+        self.blocked_placement = None;
         self.tending = None;
     }
     fn interrupt(&mut self) {
@@ -444,17 +493,23 @@ impl Tray {
                         Ok(n) if self.picked.is_some() => {
                             format!("Move {}   /   Clears {}   /   Click to set", tray::name(&p.kind), n)
                         }
-                        Ok(n) => format!(
-                            "{} / Clears {} / {:.0}s / Hold to speed up",
-                            tray::name(&p.kind),
-                            n,
-                            Village::duration(&p)
-                        ),
+                        Ok(n) => {
+                            let name = tray::name(&p.kind);
+                            let seconds = Village::duration(&p);
+                            if n == 0 {
+                                format!("{name} / Click to place / {seconds:.0}s")
+                            } else {
+                                format!("{name} / Clears {n} / Click to place")
+                            }
+                        }
                         Err(e) => e.into(),
                     };
                 }
-                if press && check.is_ok() {
-                    self.pending = Some(Shape::Place(p, self.picked))
+                if press {
+                    match check {
+                        Ok(_) => self.pending = Some(Shape::Place(p, self.picked)),
+                        Err(reason) => self.blocked_placement = Some(reason),
+                    }
                 }
             }
             Tool::Remove | Tool::Move | Tool::Copy => {
@@ -473,6 +528,8 @@ impl Tray {
                     self.status = if let Some(progress) = v.forming.get(&id) {
                         let percent = (progress * 100.).floor();
                         format!("{name}   /   {percent:.0}% built   /   Click to {action}")
+                    } else if self.tool == Tool::Move && matches!(p.kind.as_str(), "studio" | "egg_incubator_cradle") {
+                        format!("{name} / Click to move / Esc then click to use")
                     } else {
                         format!("{name}   /   Click to {action}")
                     };
@@ -488,7 +545,12 @@ impl Tray {
                         }
                     }
                 } else {
-                    self.status = "Point at a structure".into()
+                    self.status = match self.tool {
+                        Tool::Move => "Move selected / Pick a card to build",
+                        Tool::Copy => "Click a building to copy it.",
+                        _ => "Click a building to remove it.",
+                    }
+                    .into()
                 }
             }
             Tool::Grow(i) => {
@@ -576,7 +638,6 @@ fn input(
     mouse: Res<ButtonInput<MouseButton>>,
     ui: Option<Res<bevy::ui::UiScale>>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
     mut follow: Option<ResMut<Fvr04ProductionCreatureFollowResource>>,
@@ -591,7 +652,7 @@ fn input(
     // Shaper runs before mouse selection. Use the same button-down sample as the
     // hand even when a press and a drag arrive in one batch.
     let pressed = mouse.just_pressed(MouseButton::Left);
-    let press_at = if !t.open && pressed { left_press_position(pointer.events.read(), window) } else { None };
+    let press_at = if pressed { left_press_position(pointer.events.read(), window) } else { None };
     pointer.events.clear();
     t.block = false;
     t.growth = None;
@@ -704,24 +765,32 @@ fn input(
         }
         return;
     }
-    if !t.open {
-        if !pressed
-            // The press may be dismissing a drawer or aiming a tool.
-            // These readers run after Shaper, so leave the press for them.
+    // A closed Shaper only handles unclaimed station presses.
+    if !t.open
+        && (!pressed
             || travel.dock.as_deref().is_some_and(care_dock::State::owns_ground_press)
             || pointer.ux.as_ref().is_some_and(|u| u.pending_food_move.is_some())
             || hand.as_ref().is_some_and(|h| h.leading.is_some())
             || pointer.review.is_some()
             || pointer.conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts())
-            || controls.iter().any(|p| *p != UiPointer::None)
-        {
-            return;
-        }
-        let Ok((camera, pose)) = pointer.view.single() else { return };
+            || controls.iter().any(|p| *p != UiPointer::None))
+    {
+        return;
+    }
+    // The HUD portrait and offscreen renders can also have active 3D cameras.
+    let ray = pointer.view.single().ok().and_then(|(camera, pose)| {
         if !camera.is_active || !camera_navigation::game_viewport(win, Some(camera)).contains(cursor) {
-            return;
+            return None;
         }
-        let Ok(ray) = camera.viewport_to_world(pose, cursor) else { return };
+        camera.viewport_to_world(pose, cursor).ok()
+    });
+    let Some(ray) = ray else {
+        if t.down || finishing {
+            t.reset();
+        }
+        return;
+    };
+    if !t.open {
         if let Some(runtime) = runtime.as_ref() {
             t.block = workshop.pick(runtime.runtime.world(), ray, pointer.frame.as_deref(), &pointer.surface);
         } else {
@@ -730,13 +799,6 @@ fn input(
         return;
     }
     let Some(terrain) = terrain else { return };
-    let Some(ray) = cameras.iter().filter(|(c, _)| c.is_active).find_map(|(c, g)| c.viewport_to_world(g, cursor).ok())
-    else {
-        if t.down || finishing {
-            t.reset();
-        }
-        return;
-    };
     let dir = *ray.direction;
     let Some(hit) = terrain.0.surface().ray_hit(
         Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z),
@@ -769,7 +831,8 @@ fn input(
     if pressed {
         t.reset();
         t.clear_status();
-        t.down = true;
+        // A tap delivered with its release places once without starting a hold.
+        t.down = left || matches!(t.tool, Tool::Brush(_) | Tool::Grow(_));
     }
     if shift != t.alternate && matches!(t.tool, Tool::Grow(_) | Tool::Brush(_)) {
         t.clear_status();
@@ -783,8 +846,28 @@ fn input(
 }
 
 impl Tray {
+    fn watch_growth(&mut self, world: &HeadlessWorld) -> Option<GrowthStep> {
+        let v = world.island_dressing_state()?.village.as_ref()?;
+        self.follow_growth(v);
+        let tending = self.tending.as_mut()?;
+        // Passive progress still runs after release, but moving away ends
+        // the drop cue. Returning to a mature plant must not replay it.
+        if !self.down
+            && tending.area.is_some_and(|([x, z], r)| self.pointer.is_none_or(|p| (p.x - x).hypot(p.z - z) > r))
+        {
+            tending.dropped = None;
+            return None;
+        }
+        if tending.plants.is_empty() || tending.percent == 100 {
+            return None;
+        }
+        // Object IDs increase on spawn. Borrow the ordered map's last key
+        // before advance_shaping, even when the simulation tick is paused.
+        let last_entity = world.object_snapshot_map().last_key_value().map_or(0, |(&id, _)| id);
+        Some(GrowthStep { village: v.clone(), last_entity })
+    }
+
     fn follow_growth(&mut self, v: &Village) {
-        // Sample before advance_shaping removes newly finished growth.
         if let Some(area) = self.growth {
             if self.status.is_empty() || self.tending.is_some() {
                 self.tending.get_or_insert_default().follow(v, area);
@@ -889,7 +972,15 @@ fn edit(
         let caption = t.step_history(request, current, |entry| rt.restore_village(entry));
         notice::history(&mut commands, caption);
     }
-    for a in t.actions(rt.world()) {
+    let actions = t.actions(rt.world());
+    if let Some(reason) = t.blocked_placement.take() {
+        notice::blocked(&mut commands, t.tool, reason);
+    }
+    for a in actions {
+        let building = match &a {
+            Shape::Place(p, _) => Some(tray::name(&p.kind)),
+            _ => None,
+        };
         let place = matches!(&a, Shape::Place(_, None));
         let moved = matches!(&a, Shape::Place(_, Some(_)));
         let planting = match &a {
@@ -913,17 +1004,26 @@ fn edit(
                 } else if place && !t.repeat {
                     t.tool = Tool::Move;
                 }
+                if let Some(name) = building {
+                    let message = if moved {
+                        format!("{name} moved.")
+                    } else {
+                        format!("{name} placed. Construction continues after you let go.")
+                    };
+                    notice::placement(&mut commands, t.tool, message);
+                }
             }
             Err(e) => {
+                if building.is_some() {
+                    notice::placement(&mut commands, t.tool, format!("Can't place here. {e}."));
+                }
                 t.rejected(e);
                 break;
             }
         }
     }
     let dt = std::mem::take(&mut t.elapsed);
-    if let Some(v) = rt.world().island_dressing_state().and_then(|s| s.village.as_ref()) {
-        t.follow_growth(v);
-    }
+    let step = t.watch_growth(rt.world());
     if let Err(e) = rt.advance_shaping(dt, t.firing, t.growth) {
         t.tending = None;
         t.status = e.to_string();
@@ -931,14 +1031,14 @@ fn edit(
     if let Some(v) = rt.world().island_dressing_state().and_then(|s| s.village.as_ref()) {
         t.clay = v.clay;
         if let Some(tending) = &mut t.tending {
-            tending.refresh(v);
+            tending.finish_growth(v, rt.world(), step);
         }
         if let Some(id) = t.firing {
             let progress = v.progress(id);
             t.status = if progress >= 1. {
                 "Built   /   Release to finish".into()
             } else {
-                format!("Firing   {:.0}%", (100. * progress).floor())
+                format!("{:.0}% built / Hold to speed up", (100. * progress).floor())
             };
         }
         if before != Some(v.revision) {

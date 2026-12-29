@@ -116,6 +116,21 @@ impl Tending {
         if self.plants.is_empty() {
             return None;
         }
+        if let Some(drop) = self.dropped {
+            use FoodVariety::*;
+            let outcome = match drop.variety {
+                HearthAcorn => "Acorn dropped",
+                LanternPear | GoldenPeach | SunFig | Sunberry | HoneyMelon => "Fruit dropped",
+                _ => "Food dropped",
+            };
+            return Some(if self.percent == 100 {
+                let hint = if held { "Release" } else { "Fully grown here" };
+                format!("{outcome} / {hint}")
+            } else {
+                let hint = if held { "Keep holding" } else { "Hold to speed up" };
+                format!("{outcome} / {}% / {hint}", self.percent)
+            });
+        }
         let mut text = if self.planted == 0 { String::new() } else { format!("Planted {} / ", self.planted) };
         if self.percent == 100 {
             text.push_str(if held { "Grown here / Release" } else { "Fully grown here" });
@@ -215,8 +230,8 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     let start = (WIDTH - items.len() as f32 * 104.) * 0.5;
     for (i, (label, icon, tool)) in items.into_iter().enumerate() {
         let tip = match icon {
-            "studio" => "Open Ferracotta or edit a clay ball",
-            "egg_incubator_cradle" => "Load a clay ball and fire it",
+            "studio" => "Place a Studio to shape clay balls",
+            "egg_incubator_cradle" => "Place a Kiln to awaken a creature",
             _ => "",
         };
         add(
@@ -333,16 +348,18 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             t.status.clone()
         }
     });
-    add(404., 143., 306., 39., Hint, &message, "", None, false, "");
+    let dropped = t.tending.as_ref().is_some_and(|g| g.dropped.is_some());
+    add(404., 143., 306., 39., Hint, &message, "", None, dropped, "");
     tiles
 }
 
 #[derive(Resource, Default)]
-struct Display {
+pub(super) struct Display {
     portraits: std::collections::BTreeMap<&'static str, Handle<Image>>,
     icons: std::collections::BTreeMap<&'static str, Handle<Image>>,
     root: Option<Entity>,
-    tiles: Vec<Tile>,
+    landing: Option<Landing>,
+    pub(super) tiles: Vec<Tile>,
     hover: Option<usize>,
 }
 pub(super) fn draw(world: &mut World) {
@@ -361,9 +378,20 @@ pub(super) fn draw(world: &mut World) {
     if let Some(tip) = hover.map(|i| tiles[i].tip).filter(|tip| !tip.is_empty()) {
         if let Some(h) = tiles.iter_mut().find(|b| b.style == Style::Hint) {
             h.label = tip.into();
+            h.lit = false;
         }
     }
-    if world.get_resource::<Display>().is_some_and(|d| d.tiles == tiles && d.hover == hover)
+    // The marker belongs to the visible receipt. Two consecutive drops
+    // can have identical tray text but different identities and positions.
+    let landing = t.tending.as_ref().and_then(|g| g.dropped).filter(|_| {
+        t.open
+            && t.tab == Tab::Grow
+            && !t.block
+            && tiles.iter().any(|b| b.style == Style::Hint && b.lit)
+            && !world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.show_help)
+            && !world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.blocks_world_shortcuts())
+    });
+    if world.get_resource::<Display>().is_some_and(|d| d.tiles == tiles && d.hover == hover && d.landing == landing)
         || (!visible && !world.contains_resource::<Display>())
     {
         return;
@@ -392,6 +420,9 @@ pub(super) fn draw(world: &mut World) {
             ))
             .id();
         d.root = Some(root);
+        if let Some(drop) = landing {
+            landing::spawn(world, root, drop);
+        }
         for (i, b) in tiles.iter().enumerate() {
             use Style::*;
             let hot = hover == Some(i);
@@ -453,7 +484,7 @@ pub(super) fn draw(world: &mut World) {
                     )),
                 ));
             }
-            if b.lit {
+            if b.lit && !flat {
                 entity.insert(BoxShadow::new(
                     rgb(p.accent).with_alpha(f32::from(p.glow) / 255.),
                     px(0),
@@ -519,6 +550,7 @@ pub(super) fn draw(world: &mut World) {
             }
         }
     }
+    d.landing = landing;
     d.tiles = tiles;
     d.hover = hover;
     world.insert_resource(d);
@@ -527,6 +559,30 @@ pub(super) fn draw(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grow_drop_cue_uses_the_existing_hint_at_both_widths() {
+        let mut t = Tray { open: true, tab: Tab::Grow, tool: Tool::Grow(0), down: true, ..default() };
+        t.tending = Some(Tending {
+            planted: 128,
+            plants: vec![1],
+            dropped: Some(Landing {
+                plant: 1,
+                id: WorldEntityId(2),
+                variety: FoodVariety::HearthAcorn,
+                at: Vec3f::ZERO,
+            }),
+            percent: 100,
+            ..default()
+        });
+        for size in [Vec2::new(1920., 1080.), Vec2::new(540., 360.)] {
+            let tiles = layout(&t, size);
+            let h = tiles.iter().find(|b| b.style == Style::Hint).unwrap();
+            assert_eq!(h.label, "Acorn dropped / Release");
+            assert!(h.lit);
+            assert!(h.rect.min.cmpge(Vec2::ZERO).all() && h.rect.max.cmple(size).all());
+        }
+    }
+
     #[test]
     fn shaper_button_matches_the_active_binding_and_hides_an_empty_shortcut() {
         let size = Vec2::new(1280., 720.);

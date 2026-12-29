@@ -11,6 +11,7 @@ pub(crate) struct Notice {
 enum Kind {
     Workshop,
     History,
+    Placement { tool: Tool, blocked: bool },
     StudioBall { ball: WorldEntityId, action: String },
 }
 
@@ -20,6 +21,14 @@ pub(crate) fn show(commands: &mut Commands, label: impl Into<String>) {
 
 pub(super) fn history(commands: &mut Commands, label: &str) {
     enqueue(commands, label.into(), Kind::History);
+}
+
+pub(super) fn placement(commands: &mut Commands, tool: Tool, label: String) {
+    enqueue(commands, label, Kind::Placement { tool, blocked: false });
+}
+
+pub(super) fn blocked(commands: &mut Commands, tool: Tool, reason: &str) {
+    enqueue(commands, format!("Can't place here. {reason}."), Kind::Placement { tool, blocked: true });
 }
 
 pub(in crate::production_voxel_renderer) fn studio_ball(
@@ -111,6 +120,14 @@ pub(in crate::production_voxel_renderer) fn fade(
         let superseded = match &n.kind {
             Kind::Workshop => false,
             Kind::History => !tray.active() || tray.down || tray.stroke,
+            Kind::Placement { tool, blocked } => {
+                !tray.active()
+                    || (*blocked && matches!(tray.preview, Some((_, true))))
+                    || tray.tab != Tab::Build
+                    || tray.tool != *tool
+                    || menu.as_deref().is_some_and(menu::captures_input_state)
+                    || ux.as_ref().is_some_and(|u| u.show_help)
+            }
             Kind::StudioBall { ball, action } => {
                 tray.active()
                     || ux.as_ref().is_some_and(|u| {
@@ -135,6 +152,41 @@ pub(in crate::production_voxel_renderer) fn fade(
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn placement_stays_visible_after_a_click_then_yields_to_a_new_tool() {
+        let mut w = World::new();
+        w.init_resource::<Time<Real>>();
+        w.insert_resource(Tray { open: true, tool: Tool::Move, down: true, stroke: true, ..default() });
+        w.init_resource::<hearthling::ferracotta::kiln::Kiln>();
+        placement(&mut w.commands(), Tool::Move, "Studio placed.".into());
+        w.flush();
+        w.run_system_once(fade).unwrap();
+        assert_eq!(w.query::<&Text>().single(&w).unwrap().0, "Studio placed.");
+        w.resource_mut::<Tray>().reset();
+        w.run_system_once(fade).unwrap();
+        assert_eq!(w.query::<&Text>().single(&w).unwrap().0, "Studio placed.");
+        w.resource_mut::<Tray>().act(Action::Tab(Tab::Paths));
+        w.run_system_once(fade).unwrap();
+        assert!(w.query::<&Notice>().iter(&w).next().is_none());
+    }
+
+    #[test]
+    fn a_bad_site_warning_yields_to_a_valid_preview_even_when_the_same_card_stays_selected() {
+        let mut w = World::new();
+        w.init_resource::<Time<Real>>();
+        let tool = Tool::Build(3);
+        let piece = Piece { kind: "studio".into(), x: 90., z: 194., yaw: 0., scale: 1., born: 0 };
+        w.insert_resource(Tray { open: true, tool, preview: Some((piece.clone(), false)), ..default() });
+        w.init_resource::<hearthling::ferracotta::kiln::Kiln>();
+        blocked(&mut w.commands(), tool, "Under water");
+        w.flush();
+        w.run_system_once(fade).unwrap();
+        assert_eq!(w.query::<&Text>().single(&w).unwrap().0, "Can't place here. Under water.");
+        w.resource_mut::<Tray>().preview = Some((piece, true));
+        w.run_system_once(fade).unwrap();
+        assert!(w.query::<&Notice>().iter(&w).next().is_none());
+    }
 
     #[test]
     fn studio_route_uses_visible_help_or_a_real_binding() {

@@ -38,6 +38,11 @@ struct HearthMaterial(Handle<Fire>);
 
 pub(super) fn install(app: &mut App) {
     app.add_observer(playthings::dress);
+    // The desktop hands the live world to the tick worker between Update
+    // and PostUpdate. Publish changed sites and cleared scenery while the
+    // same committed design is still available to the Shaper.
+    #[cfg(feature = "gpu-runtime")]
+    app.add_systems(Update, sync_dressing.in_set(ProductionVoxelPresentationSet::AuthoritativeProjection));
     app.add_systems(
         PostUpdate,
         roof::cutaway
@@ -411,11 +416,14 @@ fn configure_scene(
     }
 }
 
-pub(super) fn update(world: &mut World, focus: Vec3, camera: Transform, raining: bool) {
-    #[cfg(feature = "gpu-runtime")]
+#[cfg(feature = "gpu-runtime")]
+fn sync_dressing(world: &mut World) {
     if world.contains_resource::<Dressing>() {
         world.resource_scope(|world, mut d: Mut<Dressing>| d.sync_buildings(world));
     }
+}
+
+pub(super) fn update(world: &mut World, focus: Vec3, camera: Transform, raining: bool) {
     let following = world
         .get_resource::<Fvr04ProductionCreatureFollowResource>()
         .filter(|f| f.enabled)
@@ -588,8 +596,12 @@ impl Dressing {
         else {
             return;
         };
+        let changed = state.village.as_ref().map(|v| v.revision) != self.village.as_ref().map(|v| v.revision);
+        if !changed && state.buildings == self.buildings {
+            return;
+        }
         let buildings = state.buildings.clone();
-        if state.village.as_ref().map(|v| v.revision) != self.village.as_ref().map(|v| v.revision) {
+        if changed {
             let refresh_trees = state.village.as_ref().map(|v| &v.cleared) != self.village.as_ref().map(|v| &v.cleared);
             self.village = state.village.clone();
             if refresh_trees {

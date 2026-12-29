@@ -91,6 +91,7 @@ fn path_app(x: f32, focused: bool) -> App {
     window.focused = focused;
     let camera = Transform::from_xyz(x, 80., 195.).looking_at(Vec3::new(x, 0., 195.), Vec3::NEG_Z);
     w.spawn((
+        Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit },
         Camera3d::default(),
         Camera {
             computed: ComputedCameraValues {
@@ -115,8 +116,6 @@ fn closed_shaper_queues_the_button_down_ray_even_with_stale_creature_hover() {
     let mut app = path_app(92., true);
     let w = app.world_mut();
     w.resource_mut::<Tray>().act(Action::Toggle);
-    let camera = w.query_filtered::<Entity, With<Camera3d>>().single(w).unwrap();
-    w.entity_mut(camera).insert(Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit });
     let (window, mut win) = w.query::<(Entity, &mut Window)>().single_mut(w).unwrap();
     let start = win.cursor_position().unwrap();
     let end = start + Vec2::X * 260.;
@@ -147,13 +146,81 @@ fn closed_shaper_queues_the_button_down_ray_even_with_stale_creature_hover() {
 }
 
 #[test]
+fn fast_build_tap_uses_the_valid_preview_even_if_the_pointer_ends_over_undo() {
+    use bevy::window::WindowEvent;
+    let mut scene = island_world();
+    let i = STRUCTURES.iter().position(|&k| k == "studio").unwrap();
+    let p = (75..=105)
+        .flat_map(|x| (182..=205).map(move |z| (x, z)))
+        .map(|(x, z)| Piece { kind: STRUCTURES[i].into(), x: x as f32, z: z as f32, yaw: 0., scale: 1., born: 0 })
+        .find(|p| scene.preview_piece(p, None).is_ok())
+        .unwrap();
+    let mut app = path_app(p.x, true);
+    let w = app.world_mut();
+    let camera = Transform::from_xyz(p.x, 80., p.z).looking_at(Vec3::new(p.x, 0., p.z), Vec3::NEG_Z);
+    *w.query_filtered::<&mut GlobalTransform, With<Fvr03ProductionVoxelCamera>>().single_mut(w).unwrap() =
+        GlobalTransform::from(camera);
+    let mut tray = w.resource_mut::<Tray>();
+    tray.act(Action::Tab(Tab::Build));
+    tray.act(Action::Tool(Tool::Build(i)));
+    tray.aim(&scene, Vec3::new(p.x, 0., p.z), false, false);
+    assert!(matches!(tray.preview, Some((_, true))));
+    let end = tray::layout(&tray, Vec2::new(1280., 720.))
+        .into_iter()
+        .find(|tile| tile.action == Some(Action::Undo))
+        .unwrap()
+        .rect
+        .center();
+    let (window, mut win) = w.query::<(Entity, &mut Window)>().single_mut(w).unwrap();
+    let start = win.cursor_position().unwrap();
+    win.set_cursor_position(Some(end));
+    let button = |state| {
+        WindowEvent::MouseButtonInput(bevy::input::mouse::MouseButtonInput { button: MouseButton::Left, state, window })
+    };
+    w.write_message(button(bevy::input::ButtonState::Pressed));
+    w.write_message(WindowEvent::CursorMoved(bevy::window::CursorMoved {
+        window,
+        position: end,
+        delta: Some(end - start),
+    }));
+    w.write_message(button(bevy::input::ButtonState::Released));
+    let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.press(MouseButton::Left);
+    mouse.release(MouseButton::Left);
+    app.update();
+    let mut tray = app.world_mut().resource_mut::<Tray>();
+    assert!(!tray.down && tray.history.is_empty());
+    let (at, _) = tray.queued.expect("tap retained until the world returns");
+    assert!(at.xz().distance(Vec2::new(p.x, p.z)) < 0.01);
+    let actions = tray.actions(&scene);
+    assert!(matches!(actions.as_slice(), [Shape::Place(_, None)]));
+    tray.record(scene.shape_island(actions.into_iter().next().unwrap()).unwrap());
+    assert!(tray.actions(&scene).is_empty());
+    let village = scene.village_snapshot();
+    let id = village.latest();
+    assert_eq!(village.pieces[&id].kind, p.kind);
+    assert!(village.forming.contains_key(&id));
+    assert_eq!(tray.undo.len(), 1);
+}
+
+#[test]
+fn an_offscreen_camera_alone_cannot_place_an_edit() {
+    let mut app = path_app(92., true);
+    let w = app.world_mut();
+    let camera = w.query_filtered::<Entity, With<Camera3d>>().single(w).unwrap();
+    w.entity_mut(camera).remove::<Fvr03ProductionVoxelCamera>();
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    app.update();
+    let tray = app.world().resource::<Tray>();
+    assert!(tray.pointer.is_none() && tray.queued.is_none());
+}
+
+#[test]
 fn station_pick_yields_to_planting_and_leading() {
     for gardening in [false, true] {
         let mut app = path_app(92., true);
         let w = app.world_mut();
         w.resource_mut::<Tray>().act(Action::Toggle);
-        let camera = w.query_filtered::<Entity, With<Camera3d>>().single(w).unwrap();
-        w.entity_mut(camera).insert(Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit });
         if gardening {
             w.init_resource::<care_dock::State>();
             w.resource_mut::<care_dock::State>().garden_armed = true;
@@ -270,32 +337,250 @@ fn a_building_keeps_showing_real_progress_after_the_hand_lets_go() {
     assert!(tray.pending.is_none() && tray.picked.is_none());
 }
 
+fn advance_grow(tray: &mut Tray, world: &mut HeadlessWorld, seconds: f32) -> String {
+    let step = tray.watch_growth(world);
+    world.advance_shaping(seconds, None, tray.growth).unwrap();
+    if let Some(tending) = &mut tray.tending {
+        tending.finish_growth(&world.village_snapshot(), world, step);
+    }
+    tray::hint(tray)
+}
+
+fn plant_clear(world: &mut HeadlessWorld, kind: &str) -> (Tray, u64, Vec3) {
+    let index = FLORA.iter().position(|&k| k == kind).unwrap() + 1;
+    let mut tray = Tray { open: true, tab: Tab::Grow, tool: Tool::Grow(index), radius: 0.75, down: true, ..default() };
+    let village = world.village_snapshot();
+    for x in 83..=110 {
+        for z in 189..=201 {
+            let at = Vec3::new(x as f32, 0., z as f32);
+            if village.pieces.values().any(|p| p.plant() && p.distance(at.x, at.z) < 5.)
+                || world
+                    .object_snapshot_map()
+                    .values()
+                    .any(|o| (o.position.x - at.x).hypot(o.position.z - at.z) <= o.radius + 1.5)
+            {
+                continue;
+            }
+            tray.last = None;
+            tray.aim(world, at, true, false);
+            let action = tray.actions(world).pop().unwrap();
+            let Ok(old) = world.shape_island(action) else { continue };
+            let v = world.village_snapshot();
+            tray.planted(&v, &old, tray.growth.unwrap());
+            tray.record(old);
+            return (tray, v.latest(), at);
+        }
+    }
+    panic!("no clear site for {kind}")
+}
+
+#[test]
+fn grow_shows_the_witnessed_acorn_through_release_but_never_replays_it() {
+    let mut world = island_world();
+    let (mut tray, tree, at) = plant_clear(&mut world, "hearth_oak");
+    assert_eq!(advance_grow(&mut tray, &mut world, 1.6), "Acorn dropped / Release");
+    let label = format!("village-fruit-{tree}");
+    let acorn = world.entity_id(&label).unwrap();
+    assert_eq!(world.island_food(acorn).unwrap().variety, FoodVariety::HearthAcorn);
+    assert_eq!(advance_grow(&mut tray, &mut world, 0.1), "Acorn dropped / Release");
+    tray.reset();
+    assert_eq!(tray::hint(&tray), "Acorn dropped / Fully grown here");
+    tray.aim(&world, at + Vec3::X * 2., false, false);
+    assert!(!advance_grow(&mut tray, &mut world, 0.1).contains("dropped"));
+    tray.aim(&world, at, false, false);
+    assert!(!advance_grow(&mut tray, &mut world, 0.1).contains("dropped"));
+    for action in [Action::Undo, Action::Redo] {
+        tray.act(action);
+        let request = tray.history.pop_front().unwrap();
+        tray.step_history(request, world.village_snapshot(), |v| world.restore_village(v));
+        assert_eq!(world.entity_id(&label).is_some(), action == Action::Redo);
+        assert!(!advance_grow(&mut tray, &mut world, 0.1).contains("dropped"));
+    }
+}
+
+#[test]
+fn grow_landing_is_the_new_food_and_cannot_follow_or_replay_a_moved_drop() {
+    let mut world = island_world();
+    let (mut tray, tree, point) = plant_clear(&mut world, "hearth_oak");
+    advance_grow(&mut tray, &mut world, 1.6);
+    let drop = tray.tending.as_ref().unwrap().dropped.unwrap();
+    assert_eq!(drop.plant, tree);
+    assert_eq!(world.entity_id(&format!("village-fruit-{tree}")), Some(drop.id));
+    assert_eq!(drop.at, world.entity(drop.id).unwrap().position);
+    assert!((drop.at.x - point.x).hypot(drop.at.z - point.z) > 0.5);
+
+    let mut changed = world.clone();
+    changed.set_food_variety(drop.id, FoodVariety::Sunberry).unwrap();
+    assert!(!drop.present(&changed));
+    changed.editor_remove_object(drop.id).unwrap();
+    assert!(!drop.present(&changed));
+
+    changed = world.clone();
+    changed.begin_player_hold(drop.id).unwrap();
+    assert!(!drop.present(&changed));
+
+    let mut moved = drop.at;
+    moved.x += 0.25;
+    world.editor_move_object(drop.id, moved).unwrap();
+    assert!(!advance_grow(&mut tray, &mut world, 0.1).contains("dropped"));
+    world.editor_move_object(drop.id, drop.at).unwrap();
+    assert!(!advance_grow(&mut tray, &mut world, 0.1).contains("dropped"));
+    assert!(tray.tending.as_ref().unwrap().dropped.is_none());
+}
+
+#[test]
+fn grow_marker_projects_the_live_root_and_passes_input_through_every_node() {
+    use bevy::camera::{ComputedCameraValues, PerspectiveProjection, RenderTargetInfo, Viewport};
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::ui::{FocusPolicy, UiScale, Val2};
+    use live_food_projection::LiveCareObject;
+
+    let mut scene = island_world();
+    let (mut tray, _, _) = plant_clear(&mut scene, "hearth_oak");
+    advance_grow(&mut tray, &mut scene, 1.6);
+    let drop = tray.tending.as_ref().unwrap().dropped.unwrap();
+    let food = scene.entity(drop.id).unwrap();
+    let surface = creature_grounding::RenderedTerrainSurface::from_meshes([], 0.);
+    let at = live_food_projection::care_object_center(food, true, &surface);
+    let mut w = World::new();
+    w.insert_resource(surface);
+    w.insert_resource(UiScale(1.25));
+    w.init_resource::<tray::Display>();
+    let publish = |w: &mut World, o| {
+        let frame = LiveBrainPresentationFrame::try_new(vec![], Tick::ZERO, vec![o]).unwrap();
+        w.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
+    };
+    publish(&mut w, food.clone());
+    let parent = w.spawn_empty().id();
+    landing::spawn(&mut w, parent, drop);
+    let marker = w.query_filtered::<Entity, With<Landing>>().single(&w).unwrap();
+    assert_eq!(w.query::<&Text>().single(&w).unwrap().0, "Hearth acorn");
+    let mut nodes = w.query::<(&Node, &Pickable, &FocusPolicy)>();
+    assert_eq!(nodes.iter(&w).count(), 3);
+    for (_, pick, focus) in nodes.iter(&w) {
+        assert!(!pick.is_hoverable && !pick.should_block_lower && matches!(focus, FocusPolicy::Pass));
+    }
+    let mut lens = Projection::Perspective(PerspectiveProjection::default());
+    lens.update(800., 600.);
+    let camera = Camera {
+        viewport: Some(Viewport {
+            physical_position: UVec2::new(200, 100),
+            physical_size: UVec2::new(800, 600),
+            ..default()
+        }),
+        computed: ComputedCameraValues {
+            target_info: Some(RenderTargetInfo { physical_size: UVec2::new(1280, 720), scale_factor: 1. }),
+            clip_from_view: lens.get_clip_from_view(),
+            ..default()
+        },
+        ..default()
+    };
+    let view = |offset| GlobalTransform::from(Transform::from_translation(at + offset));
+    let camera = w
+        .spawn((camera, Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit }, view(Vec3::Z * 8.)))
+        .id();
+    let visible = |w: &mut World| {
+        w.run_system_once(landing::sync).unwrap();
+        *w.get::<Visibility>(marker).unwrap() != Visibility::Hidden
+    };
+    let root =
+        w.spawn((LiveCareObject(WorldEntityId(drop.id.raw() + 1)), view(Vec3::ZERO), Visibility::Inherited)).id();
+    assert!(!visible(&mut w));
+    w.entity_mut(root).insert(LiveCareObject(drop.id));
+    assert!(visible(&mut w));
+    // Viewport center (600,400), divided by UI scale, less the tip offset.
+    assert_eq!(w.get::<UiTransform>(marker).unwrap().translation, Val2::px(420., 290.));
+    w.entity_mut(root).insert(Visibility::Hidden);
+    assert!(!visible(&mut w));
+    w.entity_mut(root).insert((Visibility::Inherited, view(Vec3::X)));
+    assert!(!visible(&mut w));
+    w.entity_mut(root).insert(view(Vec3::ZERO));
+    // The tip can be inside the viewport but under the actual Grow tray.
+    w.resource_mut::<tray::Display>().tiles = tray::layout(&tray, Vec2::new(960., 480.));
+    assert!(!visible(&mut w));
+    w.resource_mut::<tray::Display>().tiles.clear();
+    for offset in [Vec3::Z * 8. + Vec3::X * 30., Vec3::NEG_Z * 8.] {
+        w.entity_mut(camera).insert(view(offset));
+        assert!(!visible(&mut w));
+    }
+    w.entity_mut(camera).insert(view(Vec3::Z * 8.));
+    w.get_mut::<Camera>(camera).unwrap().is_active = false;
+    assert!(!visible(&mut w));
+    w.get_mut::<Camera>(camera).unwrap().is_active = true;
+    assert!(visible(&mut w));
+    w.init_resource::<menu::MenuState>();
+    w.resource_mut::<menu::MenuState>().open_for_settings_test();
+    assert!(!visible(&mut w));
+    w.remove_resource::<menu::MenuState>();
+    let mut picked = food.clone();
+    picked.label = format!("village-picked-{}", drop.plant);
+    publish(&mut w, picked);
+    assert!(!visible(&mut w));
+    let mut stale = food.clone();
+    stale.carried_by = Some(OrganismId(1));
+    publish(&mut w, stale.clone());
+    assert!(!visible(&mut w));
+    stale.carried_by = None;
+    stale.consumed = true;
+    publish(&mut w, stale);
+    assert!(!visible(&mut w));
+    w.despawn(parent);
+    assert!(w.get::<Landing>(marker).is_none());
+}
+
+#[test]
+fn grow_passive_drop_keeps_the_slowest_progress_and_ends_on_interruption() {
+    let mut world = island_world();
+    let (mut tray, _, at) = plant_clear(&mut world, "hearth_oak");
+    advance_grow(&mut tray, &mut world, 0.8);
+    let (_, _, other) = plant_clear(&mut world, "hearth_oak");
+    tray.growth = Some(([at.x, at.z], at.distance(other) + 0.1));
+    tray.follow_growth(&world.village_snapshot());
+    tray.reset();
+    assert_eq!(advance_grow(&mut tray, &mut world, 40.), "Acorn dropped / 50% / Hold to speed up");
+    tray.interrupt();
+    assert!(!advance_grow(&mut tray, &mut world, 40.).contains("dropped"));
+}
+
+#[test]
+fn grow_ignores_a_blocked_or_preexisting_drop_even_when_another_oak_produces() {
+    let mut initial = island_world();
+    let (mut tray, tree, at) = plant_clear(&mut initial, "hearth_oak");
+    let (_, other, _) = plant_clear(&mut initial, "hearth_oak");
+    let label = format!("village-fruit-{tree}");
+    for blocked in [true, false] {
+        let mut world = initial.clone();
+        let object = world
+            .editor_spawn_object(alife_world::WorldEditorSpawnSpec {
+                label: if blocked { "blocker".into() } else { label.clone() },
+                kind: if blocked { alife_world::WorldObjectKind::Obstacle } else { alife_world::WorldObjectKind::Food },
+                organism_id: None,
+                position: Vec3f::new(at.x, world.terrain().unwrap().surface().height(at.x, at.z).unwrap(), at.z),
+                radius: if blocked { 4. } else { 0.2 },
+                nutrition: if blocked { 0. } else { 0.5 },
+                hazard_pain: 0.,
+                token_id: None,
+            })
+            .unwrap();
+        if !blocked {
+            world.set_food_variety(object, FoodVariety::HearthAcorn).unwrap();
+        }
+        tray.tending = None;
+        assert_eq!(advance_grow(&mut tray, &mut world, 80.), "Grown here / Release");
+        assert!(tray.tending.as_ref().unwrap().dropped.is_none());
+        assert_eq!(world.entity_id(&label), (!blocked).then_some(object));
+        assert!(world.entity_id(&format!("village-fruit-{other}")).is_some());
+    }
+}
+
 #[test]
 fn grow_follows_real_progress_through_release_and_tending_an_occupied_spot() {
     let mut world = island_world();
-    let berry = FLORA.iter().position(|&k| k == "sunberry_bush").unwrap() + 1;
-    let mut tray = Tray { open: true, tab: Tab::Grow, tool: Tool::Grow(berry), radius: 0.75, down: true, ..default() };
-    let at = (83..=94)
-        .flat_map(|x| (189..=192).map(move |z| Vec3::new(x as f32, 0., z as f32)))
-        .find(|&p| {
-            tray.aim(&world, p, true, false);
-            let action = tray.actions(&world).pop().unwrap();
-            let Ok(old) = world.shape_island(action) else { return false };
-            tray.planted(&world.village_snapshot(), &old, tray.growth.unwrap());
-            tray.record(old);
-            true
-        })
-        .unwrap();
-    let advance = |tray: &mut Tray, world: &mut alife_world::HeadlessWorld, seconds| {
-        tray.follow_growth(&world.village_snapshot());
-        world.advance_shaping(seconds, None, tray.growth).unwrap();
-        tray.tending.as_mut().unwrap().refresh(&world.village_snapshot());
-        tray::hint(tray)
-    };
-    let held = advance(&mut tray, &mut world, 0.4);
+    let (mut tray, _, at) = plant_clear(&mut world, "sunberry_bush");
+    let held = advance_grow(&mut tray, &mut world, 0.4);
     assert!(held.contains("Planted 1") && held.contains("25%") && held.contains("Keep holding"), "{held}");
     tray.reset();
-    let passive = advance(&mut tray, &mut world, 8.);
+    let passive = advance_grow(&mut tray, &mut world, 8.);
     assert!(passive.contains("50%") && passive.contains("Hold to speed up"), "{passive}");
 
     // A mixed brush can't add another plant at the same point, but the
@@ -305,15 +590,15 @@ fn grow_follows_real_progress_through_release_and_tending_an_occupied_spot() {
     tray.aim(&world, at, true, false);
     let action = tray.actions(&world).pop().unwrap();
     tray.rejected(world.shape_island(action).unwrap_err());
-    let tending = advance(&mut tray, &mut world, 0.4);
+    let tending = advance_grow(&mut tray, &mut world, 0.4);
     assert!(tending.contains("75%") && !tending.contains("Planted") && !tending.contains("ground"), "{tending}");
-    let done = advance(&mut tray, &mut world, 0.4);
-    assert!(done.contains("Grown here") && done.contains("Release"), "{done}");
+    let done = advance_grow(&mut tray, &mut world, 0.4);
+    assert_eq!(done, "Fruit dropped / Release");
     assert_eq!(tray.undo.len(), 1);
     tray.reset();
-    assert_eq!(tray::hint(&tray), "Fully grown here");
+    assert_eq!(tray::hint(&tray), "Fruit dropped / Fully grown here");
     tray.act(Action::Erase);
-    assert!(tray::hint(&tray).contains("Uproot"));
+    assert!(tray::hint(&tray).contains("Uproot") && !tray::hint(&tray).contains("dropped"));
 }
 
 #[test]
@@ -368,9 +653,7 @@ fn a_queued_grow_swipe_counts_both_ends_and_finishes_passively() {
         tray.record(old);
     }
     assert_eq!(tray.undo.len(), 1);
-    world.advance_shaping(32., None, tray.growth).unwrap();
-    tray.tending.as_mut().unwrap().refresh(&world.village_snapshot());
-    assert_eq!(tray::hint(&tray), "Planted 2 / Fully grown here");
+    assert_eq!(advance_grow(&mut tray, &mut world, 32.), "Planted 2 / Fully grown here");
     tray.act(Action::Cancel);
     assert!(!tray.open && tray.tending.is_none());
 }
