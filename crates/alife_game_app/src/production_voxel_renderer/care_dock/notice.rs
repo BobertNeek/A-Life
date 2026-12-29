@@ -3,6 +3,8 @@ use super::*;
 #[cfg(feature = "gpu-runtime")]
 use status_hud::Control;
 
+#[cfg(feature = "gpu-runtime")]
+mod awake;
 mod bites;
 #[cfg(feature = "gpu-runtime")]
 mod harvest;
@@ -111,13 +113,24 @@ impl State {
         if let (Action::Food, Evidence::Placed(id)) = (action, evidence) {
             self.notice.bites = bites::Watch::starting_at(id, frame.authoritative_world_tick.raw());
         }
-        if evidence != Evidence::Queued {
+        if !matches!(evidence, Evidence::Queued | Evidence::Asleep) {
             return;
         }
         let Some(id) = target.and_then(|t| t.stable_id) else { return };
         let Some(organism) = frame.object(id).and_then(|o| o.organism_id) else { return };
-        self.awaiting_care[action.index()] =
-            Some(AwaitingCare { id, organism, sent_tick: frame.authoritative_world_tick.raw() });
+        let request = AwaitingCare { id, organism, sent_tick: frame.authoritative_world_tick.raw() };
+        if evidence == Evidence::Queued {
+            self.awaiting_care[action.index()] = Some(request);
+        }
+        #[cfg(feature = "gpu-runtime")]
+        if evidence == Evidence::Asleep
+            && matches!(action, Action::Pet | Action::Praise)
+            && target.is_some_and(|t| t.kind == StableVoxelRefKind::Creature)
+        {
+            // Repeated attempts while paused can have the same tick and body.
+            self.notice.attempt = self.notice.attempt.wrapping_add(1);
+            self.notice.asleep = Some(awake::Miss { action, request, offered: None });
+        }
     }
 
     fn confirm_care(&mut self, frame: &LiveBrainPresentationFrame) {
@@ -175,6 +188,10 @@ pub(super) struct Feedback {
     seconds: f32,
     intro: Intro,
     #[cfg(feature = "gpu-runtime")]
+    asleep: Option<awake::Miss>,
+    #[cfg(feature = "gpu-runtime")]
+    attempt: u64,
+    #[cfg(feature = "gpu-runtime")]
     harvest: Option<harvest::Harvest>,
     #[cfg(feature = "gpu-runtime")]
     hearing: hearing::Hearing,
@@ -190,6 +207,7 @@ impl Feedback {
         #[cfg(feature = "gpu-runtime")]
         {
             self.offer = None;
+            self.asleep = None;
             self.harvest = None;
             self.hearing.dismiss();
         }
@@ -322,7 +340,7 @@ pub(super) fn spawn(world: &mut World) {
 #[derive(Component)]
 struct FindButton(&'static str);
 
-// Never reuse an AccessKit target across gifts or utterances.
+// Never reuse an AccessKit target across gifts, utterances or care attempts.
 #[cfg(feature = "gpu-runtime")]
 fn sync_find_button(world: &mut World, find: Option<(Control, &'static str)>) {
     if let Ok((entity, control, label)) = world.query::<(Entity, &Control, &FindButton)>().single(world) {
@@ -332,7 +350,10 @@ fn sync_find_button(world: &mut World, find: Option<(Control, &'static str)>) {
         world.despawn(entity);
     }
     let Some((control, label)) = find else { return };
-    let width = if matches!(control, Control::FindListener(..) | Control::FindRecipient(..)) { 144. } else { 112. };
+    let width = match control {
+        Control::FindListener(..) | Control::FindRecipient(..) | Control::FindAwake(..) => 144.,
+        _ => 112.,
+    };
     let Ok(banner) = world.query_filtered::<Entity, With<Banner>>().single(world) else { return };
     let button = world
         .spawn((
@@ -411,6 +432,8 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     let stalled = false;
     #[cfg(feature = "gpu-runtime")]
     let recipient = harvest::sync(world, hidden);
+    #[cfg(feature = "gpu-runtime")]
+    let awake = awake::sync(world, hidden, paused);
     let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
     let live = settings.map(|s| s.live_preview());
     let hidden = hidden || live.is_some_and(|s| !s.gameplay.contextual_hints);
@@ -527,6 +550,8 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
             None
         } else if let Some(control) = recipient.filter(|_| dock.notice.harvest.is_some()) {
             Some((control, "Find creature"))
+        } else if let Some(control) = awake.filter(|_| dock.notice.asleep.is_some()) {
+            Some((control, "Find awake"))
         } else if let Some((id, label)) = dock.notice.offer {
             Some((Control::FindOffer(id), label))
         } else {

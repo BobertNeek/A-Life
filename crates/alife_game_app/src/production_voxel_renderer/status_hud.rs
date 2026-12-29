@@ -361,6 +361,8 @@ pub(crate) enum Control {
     FindListener(WorldEntityId, OrganismId, u64),
     #[cfg(feature = "gpu-runtime")]
     FindRecipient(WorldEntityId, WorldEntityId, OrganismId),
+    #[cfg(feature = "gpu-runtime")]
+    FindAwake(WorldEntityId, OrganismId, u64),
     #[cfg(feature = "production-voxel-frontend")]
     FindStation(workshop::Station),
     CloseGuide,
@@ -936,7 +938,7 @@ pub(crate) fn collect_input(world: &mut World) {
             .then_some(Control::FindGift);
         }
         #[cfg(feature = "gpu-runtime")]
-        if let Some(control @ Control::FindRecipient(..)) = action {
+        if let Some(control @ (Control::FindRecipient(..) | Control::FindAwake(..))) = action {
             input.action = None;
             // Keep even a stale press captured. Never defer it to a later world.
             #[cfg(feature = "production-voxel-frontend")]
@@ -944,7 +946,12 @@ pub(crate) fn collect_input(world: &mut World) {
                 return;
             }
             if let Some(owner) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
-                if care_dock::State::recipient_ready(world, owner.runtime.world(), control) {
+                let live = owner.runtime.world();
+                let ready = match control {
+                    Control::FindAwake(..) => care_dock::State::awake_ready(world, live, control),
+                    _ => care_dock::State::recipient_ready(world, live, control),
+                };
+                if ready {
                     focus_recipient(world, control);
                 }
             }
@@ -996,9 +1003,10 @@ pub(crate) fn collect_input(world: &mut World) {
 
 #[cfg(feature = "gpu-runtime")]
 pub(super) fn recipient_tile(world: &mut World, control: Control) -> Option<VoxelTileCoord> {
-    let Control::FindRecipient(_, id, organism) = control else { return None };
-    // Like Find listener, require the matching rendered body. Generic Find
-    // can fall back to the first resident, which could offer a different pear.
+    let (Control::FindRecipient(_, id, organism) | Control::FindAwake(id, organism, _)) = control else {
+        return None;
+    };
+    // Generic Find can fall back to the first resident. These buttons promise a specific body.
     world
         .query::<(&ProductionCreatureAssemblyRoot, &Fvr03ProductionVoxelCreatureMarker)>()
         .iter(world)
@@ -1008,7 +1016,7 @@ pub(super) fn recipient_tile(world: &mut World, control: Control) -> Option<Voxe
 
 #[cfg(feature = "gpu-runtime")]
 pub(super) fn focus_recipient(world: &mut World, control: Control) {
-    let Control::FindRecipient(_, id, _) = control else { return };
+    let (Control::FindRecipient(_, id, _) | Control::FindAwake(id, _, _)) = control else { return };
     let Some(tile) = recipient_tile(world, control) else { return };
     world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(StableVoxelObjectRef {
         kind: StableVoxelRefKind::Creature,

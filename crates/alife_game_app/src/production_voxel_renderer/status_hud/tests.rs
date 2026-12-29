@@ -151,6 +151,184 @@ fn sleep_badge_and_description_follow_the_selected_body_on_each_sync() {
     check(w, Some(first), false);
 }
 
+#[cfg(feature = "gpu-runtime")]
+mod find_awake {
+    use super::*;
+    use care_dock::{Action, Evidence, State};
+
+    fn setup(live: &HeadlessWorld) -> (App, Entity) {
+        let mut app = care_dock::tests::layout_app(Vec2::new(640., 360.));
+        let w = app.world_mut();
+        let id = live.entity_id("other").unwrap();
+        let tile = VoxelTileCoord::new(3, 0);
+        let root = w
+            .spawn((
+                ProductionCreatureAssemblyRoot { stable_id: id, organism_id: OrganismId(2), display_only: true },
+                Fvr03ProductionVoxelCreatureMarker { stable_id: id, tile },
+            ))
+            .id();
+        w.init_resource::<HudInput>();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.init_resource::<ButtonInput<KeyCode>>();
+        w.insert_resource(Fvr04ProductionCreatureFollowResource { enabled: false, target_stable_id: None });
+        let selected = Some(StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: live.entity_id("agent"),
+            tile: None,
+            chunk: VoxelChunkCoord::for_tile(16, tile),
+        });
+        w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = selected;
+        w.resource_mut::<State>().observe_selection(selected);
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(live).unwrap());
+        (app, root)
+    }
+
+    fn record(w: &mut World, action: Action, evidence: Evidence) {
+        let selected = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected;
+        w.resource_scope(|w, mut dock: Mut<State>| {
+            dock.record_targeted(
+                action,
+                evidence,
+                selected,
+                &w.resource::<LiveBrainPresentationFrameResource>().current,
+            );
+        });
+        care_dock::sync(w);
+    }
+
+    fn button(w: &mut World) -> Option<(Entity, Control)> {
+        w.query::<(Entity, &Control)>()
+            .iter(w)
+            .find_map(|(e, c)| matches!(c, Control::FindAwake(..)).then_some((e, *c)))
+    }
+
+    #[test]
+    fn missed_care_offers_one_captured_camera_click_without_replaying_care() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut live = authoritative_world();
+        sleep_first_resident(&mut live);
+        let before = live.canonical_signature_digest().unwrap();
+        let id = live.entity_id("other").unwrap();
+        let (mut app, root) = setup(&live);
+        let w = app.world_mut();
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        record(w, Action::Praise, Evidence::Asleep);
+        let (entity, control) = button(w).unwrap();
+        assert!(matches!(control, Control::FindAwake(target, OrganismId(2), _) if target == id));
+        assert_eq!(w.get::<AccessibilityNode>(entity).unwrap().label(), Some("Find awake"));
+        assert!(w.query::<&Text>().iter(w).any(|t| t.0.contains("other is awake")));
+        let selected = |w: &World| w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap().stable_id;
+        assert_eq!(selected(w), live.entity_id("agent"));
+        w.entity_mut(entity).insert((InheritedVisibility::VISIBLE, UiPointer::Pressed));
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        collect_input(w);
+        care_dock::collect_input(w);
+        assert!(!w.run_system_once(care_dock::world_input_allowed).unwrap());
+        assert!(w.resource::<HudInput>().action.is_none());
+        assert_eq!(selected(w), live.entity_id("agent"), "capture only when the runtime is absent");
+        // Supply the same live CPU world to the admission and camera steps.
+        assert!(State::awake_ready(w, &live, control));
+        w.get_mut::<ProductionCreatureAssemblyRoot>(root).unwrap().organism_id = OrganismId(1);
+        focus_recipient(w, control);
+        assert_eq!(selected(w), live.entity_id("agent"));
+        w.get_mut::<ProductionCreatureAssemblyRoot>(root).unwrap().organism_id = OrganismId(2);
+        focus_recipient(w, control);
+        care_dock::sync(w);
+        assert_eq!(selected(w), Some(id));
+        let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
+        assert!(follow.enabled && follow.target_stable_id == Some(id));
+        assert!(w.resource::<Fvr05ProductionUxStateResource>().settings.paused);
+        assert!(button(w).is_none() && !State::awake_ready(w, &live, control));
+        assert!(w.resource_mut::<State>().take_pending().is_none());
+        assert_eq!(live.canonical_signature_digest().unwrap(), before);
+    }
+
+    #[test]
+    fn only_current_missed_pet_or_praise_can_focus_an_awake_living_body() {
+        let mut live = authoritative_world();
+        sleep_first_resident(&mut live);
+        let (mut app, root) = setup(&live);
+        let w = app.world_mut();
+        for (action, result) in
+            [(Action::Scold, Evidence::Asleep), (Action::Pet, Evidence::Queued), (Action::Praise, Evidence::Unnoticed)]
+        {
+            record(w, action, result);
+            assert!(button(w).is_none());
+        }
+        record(w, Action::Pet, Evidence::Asleep);
+        let (old, stale) = button(w).unwrap();
+        record(w, Action::Pet, Evidence::Asleep);
+        let (now, control) = button(w).unwrap();
+        assert_ne!(old, now);
+        assert!(!State::awake_ready(w, &live, stale));
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyD);
+        assert!(!State::awake_ready(w, &live, control));
+        w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        live.begin_player_hold(live.entity_id("other").unwrap()).unwrap();
+        assert!(!State::awake_ready(w, &live, control));
+        live.release_player_hold().unwrap();
+        assert!(State::awake_ready(w, &live, control));
+        let mut dead = live.organism_registry().get(OrganismId(2)).unwrap().clone();
+        dead.mark_dead(live.tick()).unwrap();
+        live.replace_organism_record_exact(dead).unwrap();
+        assert!(!State::awake_ready(w, &live, control));
+        w.despawn(root);
+        care_dock::sync(w);
+        assert!(button(w).is_none());
+        assert!(!w.query::<&Text>().iter(w).any(|t| t.0.contains("Everyone is asleep")));
+    }
+
+    #[test]
+    fn a_replaced_or_expired_notice_revokes_the_click_even_while_paused() {
+        let mut live = authoritative_world();
+        sleep_first_resident(&mut live);
+        let (mut app, _) = setup(&live);
+        let w = app.world_mut();
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        record(w, Action::Pet, Evidence::Asleep);
+        let (_, old) = button(w).unwrap();
+        w.resource_mut::<State>().record(Action::Praise, Evidence::Queued);
+        assert!(!State::awake_ready(w, &live, old));
+        record(w, Action::Praise, Evidence::Asleep);
+        let (_, current) = button(w).unwrap();
+        w.init_resource::<Time<Real>>();
+        for _ in 0..20 {
+            w.resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_millis(250));
+            care_dock::sync(w);
+        }
+        assert!(button(w).is_none() && !State::awake_ready(w, &live, current));
+    }
+
+    #[test]
+    fn all_asleep_tracks_pause_and_a_closed_notice_cannot_reappear() {
+        use alife_core::BodyEventDelta;
+        let mut live = authoritative_world();
+        sleep_first_resident(&mut live);
+        let (mut app, _) = setup(&live);
+        let w = app.world_mut();
+        record(w, Action::Praise, Evidence::Asleep);
+        let (_, control) = button(w).unwrap();
+        let sleep = || BodyEventDelta { sleep_recovery: 1., ..BodyEventDelta::zero() };
+        live.try_advance_tick_with_body_events(&BTreeMap::from([(1, sleep()), (2, sleep())])).unwrap();
+        assert!(!State::awake_ready(w, &live, control), "the frame still shows an awake resident");
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&live).unwrap());
+        for paused in [true, false] {
+            w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = paused;
+            care_dock::sync(w);
+            assert!(button(w).is_none());
+            assert!(w
+                .query::<&Text>()
+                .iter(w)
+                .any(|t| t.0.contains("Everyone is asleep") && t.0.contains("Resume") == paused));
+        }
+        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
+        care_dock::sync(w);
+        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
+        care_dock::sync(w);
+        assert!(!w.query::<&Text>().iter(w).any(|t| t.0.contains("Everyone is asleep")));
+    }
+}
+
 #[test]
 fn gameplay_hud_layout_footprint_and_bio_lens_drawer_work() {
     let size = Vec2::new(1920.0, 1080.0);
