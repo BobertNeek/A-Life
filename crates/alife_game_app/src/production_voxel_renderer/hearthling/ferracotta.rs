@@ -145,13 +145,270 @@ pub(super) fn install(app: &mut App) {
     kiln::install(app);
     birth::install(app);
     muzzle::install(app);
-    app.add_systems(PostUpdate, project.after(super::animate).before(FerracottaPresentation)).add_systems(
-        PostUpdate,
-        hand_contact
-            .after(FerracottaPresentation)
-            .after(creature_grounding::ground_creatures)
-            .before(god_hand::animate),
-    );
+    app.add_systems(PostUpdate, project.after(super::animate).before(FerracottaPresentation))
+        .add_systems(
+            PostUpdate,
+            hand_contact
+                .after(FerracottaPresentation)
+                .after(creature_grounding::ground_creatures)
+                .before(god_hand::animate),
+        )
+        .add_systems(PostUpdate, prewarm_impending_forms.after(FerracottaPresentation).after(muzzle::MuzzleSystems));
+}
+
+const MAX_PREWARM_UPLOADS_PER_FRAME: usize = 2;
+const MAX_PREWARM_READY_CHECKS_PER_FRAME: usize = 4;
+const MAX_PREWARM_DIGEST_CACHE: usize = 256;
+const MAX_PREWARM_DONE_CACHE: usize = 1024;
+const GAMEPLAY_TIERS: [RenderTier; 3] = [RenderTier::Near, RenderTier::Mid, RenderTier::Far];
+
+pub(in crate::production_voxel_renderer) fn clear_scene_cache(world: &mut World) {
+    if let Some(mut cache) = world.get_resource_mut::<bevy_ferracotta::CreatureMeshCache>() {
+        cache.clear();
+    }
+    if let Some(mut bound) = world.get_resource_mut::<muzzle::BoundMuzzles>() {
+        bound.clear_cache();
+    }
+}
+
+#[derive(Default)]
+struct PrewarmState {
+    generation: u64,
+    // Maps live `Arc<CreatureBlueprint>` pointers to their full 5-form digest
+    // (ABA-safe via `Weak::upgrade`) so loaded saves with separate `Arc`s for
+    // identical coats deduplicate cleanly.
+    digests: std::collections::HashMap<usize, (std::sync::Weak<CreatureBlueprint>, [u8; 32])>,
+    done: std::collections::HashSet<([u8; 32], Form, RenderTier)>,
+}
+
+impl PrewarmState {
+    fn sync_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.done.clear();
+            self.digests.retain(|_, (weak, _)| weak.strong_count() > 0);
+        }
+    }
+
+    fn family_digest(&mut self, adult: &Arc<CreatureBlueprint>) -> ([u8; 32], bool) {
+        let ptr = Arc::as_ptr(adult) as usize;
+        if let Some((_, digest)) =
+            self.digests.get(&ptr).filter(|(weak, _)| weak.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, adult)))
+        {
+            return (*digest, false);
+        }
+        if self.digests.len() >= MAX_PREWARM_DIGEST_CACHE {
+            self.digests.retain(|_, (weak, _)| weak.strong_count() > 0);
+            if self.digests.len() >= MAX_PREWARM_DIGEST_CACHE {
+                self.digests.clear();
+            }
+        }
+        let digest = adult.digest();
+        self.digests.insert(ptr, (Arc::downgrade(adult), digest));
+        (digest, true)
+    }
+
+    fn is_done(&self, digest: [u8; 32], form: Form, tier: RenderTier) -> bool {
+        self.done.contains(&(digest, form, tier))
+    }
+
+    fn mark_done(&mut self, digest: [u8; 32], form: Form, tier: RenderTier) {
+        if self.done.len() >= MAX_PREWARM_DONE_CACHE {
+            self.done.clear();
+        }
+        self.done.insert((digest, form, tier));
+    }
+}
+
+fn impending_forms(form: Form, male: bool) -> &'static [Form] {
+    match form {
+        Form::Baby if male => &[Form::AdultMale],
+        Form::Baby => &[Form::AdultFemale, Form::Pregnant],
+        Form::AdultFemale => &[Form::Pregnant, Form::Elder],
+        Form::AdultMale => &[Form::Elder],
+        Form::Pregnant => &[Form::AdultFemale, Form::Elder],
+        Form::Elder if male => &[],
+        Form::Elder => &[Form::Pregnant],
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct PrewarmContext<'w, 's> {
+    opening: Option<Res<'w, island::Opening>>,
+    studio: Option<Res<'w, bevy_ferracotta::StudioSession>>,
+    kiln: Option<Res<'w, kiln::Kiln>>,
+    frame: Option<Res<'w, LiveBrainPresentationFrameResource>>,
+    config: Option<Res<'w, bevy_ferracotta::CreatureRuntimeConfig>>,
+    registry: Option<Res<'w, bevy_ferracotta::CreaturePartRegistry>>,
+    cache: Option<ResMut<'w, bevy_ferracotta::CreatureMeshCache>>,
+    meshes: ResMut<'w, Assets<Mesh>>,
+    bound_muzzles: Option<ResMut<'w, muzzle::BoundMuzzles>>,
+    state: Local<'s, PrewarmState>,
+}
+
+type PrewarmActor<'a> = (
+    &'a Fvr04ProductionCreatureVisualMarker,
+    &'a HearthlingVisual,
+    &'a Dressed,
+    &'a bevy_ferracotta::CreatureVisualRig,
+    Option<&'a RenderTier>,
+    Ref<'a, Skin>,
+);
+
+struct PrewarmStep<'a> {
+    base_config: bevy_ferracotta::ferracotta_core::MeshConfig,
+    catalog: &'a bevy_ferracotta::ferracotta_core::PartCatalog,
+    cache: &'a mut bevy_ferracotta::CreatureMeshCache,
+    meshes: &'a mut Assets<Mesh>,
+    bound_muzzles: Option<&'a mut muzzle::BoundMuzzles>,
+    state: &'a mut PrewarmState,
+    uploads: usize,
+    checks: usize,
+}
+
+impl PrewarmStep<'_> {
+    fn try_target(&mut self, family: &Family, form: Form, tier: RenderTier) -> bool {
+        let (digest, hashed) = self.state.family_digest(&family.adult);
+        if self.state.is_done(digest, form, tier) {
+            if hashed {
+                self.checks += 1;
+                return self.checks >= MAX_PREWARM_READY_CHECKS_PER_FRAME;
+            }
+            return false;
+        }
+        let bp = family.form(form);
+        let settings = tier.mesh_config(self.base_config);
+        match self.cache.prewarm_blueprint(&bp, settings, self.catalog) {
+            bevy_ferracotta::PrewarmStatus::Ready => {
+                let muzzle_ready = if let Some(bound) = self.bound_muzzles.as_deref_mut() {
+                    let remaining = MAX_PREWARM_UPLOADS_PER_FRAME.saturating_sub(self.uploads);
+                    let (added, done) = muzzle::prewarm_form(&bp, self.cache, bound, self.meshes, remaining);
+                    self.uploads += added;
+                    done
+                } else {
+                    true
+                };
+                if muzzle_ready {
+                    self.state.mark_done(digest, form, tier);
+                }
+                self.checks += 1;
+                !muzzle_ready
+                    || self.uploads >= MAX_PREWARM_UPLOADS_PER_FRAME
+                    || self.checks >= MAX_PREWARM_READY_CHECKS_PER_FRAME
+            }
+            bevy_ferracotta::PrewarmStatus::Skipped => {
+                self.state.mark_done(digest, form, tier);
+                self.checks += 1;
+                self.checks >= MAX_PREWARM_READY_CHECKS_PER_FRAME
+            }
+            bevy_ferracotta::PrewarmStatus::Scheduled | bevy_ferracotta::PrewarmStatus::Busy => true,
+        }
+    }
+}
+
+fn prewarm_impending_forms(ctx: PrewarmContext, actors: Query<PrewarmActor<'_>>) {
+    let PrewarmContext {
+        opening,
+        studio,
+        kiln,
+        frame,
+        config,
+        registry,
+        cache,
+        mut meshes,
+        mut bound_muzzles,
+        mut state,
+    } = ctx;
+    if registry.as_ref().is_some_and(|r| r.is_changed()) {
+        state.done.clear();
+    }
+    if opening.is_some() {
+        return;
+    }
+    if studio.as_deref().is_some_and(bevy_ferracotta::StudioSession::is_open)
+        || kiln.as_deref().is_some_and(kiln::Kiln::active)
+    {
+        if let Some(mut cache) = cache.filter(|c| c.prewarm_busy()) {
+            cache.clear_prewarm();
+        }
+        return;
+    }
+    let (Some(config), Some(registry), Some(mut cache)) = (config, registry, cache) else {
+        return;
+    };
+    state.sync_generation(cache.generation());
+    if actors.iter().any(|(.., skin)| skin.is_changed()) {
+        return;
+    }
+    let uploads = cache.drain_prewarm(&mut meshes, MAX_PREWARM_UPLOADS_PER_FRAME);
+    if uploads >= MAX_PREWARM_UPLOADS_PER_FRAME
+        || cache.prewarm_busy()
+        || bevy::tasks::AsyncComputeTaskPool::try_get().is_none()
+    {
+        return;
+    }
+
+    let mut living = Vec::new();
+    for (marker, visual, dressed, rig, tier_comp, _) in &actors {
+        if matches!(rig.tier, RenderTier::Studio | RenderTier::Interactive | RenderTier::Auto) {
+            continue;
+        }
+        if let Some(frame) = frame.as_deref() {
+            let alive = frame.current.organism(marker.stable_id).is_some_and(|row| {
+                row.organism_id == marker.organism_id && row.lifecycle.is_alive() && !row.object.consumed
+            });
+            if !alive {
+                continue;
+            }
+        }
+        let male = visual.appearance.sex() == alife_world::AppearanceSex::Male;
+        let is_auto = tier_comp.copied().unwrap_or_default() == RenderTier::Auto;
+        living.push((&dressed.family, dressed.form, male, rig.tier, is_auto));
+    }
+
+    let mut step = PrewarmStep {
+        base_config: config.mesh_config,
+        catalog: &registry.catalog,
+        cache: &mut cache,
+        meshes: &mut meshes,
+        bound_muzzles: bound_muzzles.as_deref_mut(),
+        state: &mut state,
+        uploads,
+        checks: 0,
+    };
+
+    // Pass 1 & Pass 2: primary then secondary impending forms at each creature's current tier.
+    for priority in 0..2 {
+        for &(family, form, male, current_tier, _) in &living {
+            let Some(&target_form) = impending_forms(form, male).get(priority) else { continue };
+            if step.try_target(family, target_form, current_tier) {
+                return;
+            }
+        }
+    }
+
+    // Pass 3: remaining gameplay tiers for `RenderTier::Auto` creatures while headroom allows.
+    if !step.cache.has_tier_prewarm_headroom() {
+        return;
+    }
+    for &(family, form, male, current_tier, is_auto) in &living {
+        if !is_auto {
+            continue;
+        }
+        for target_form in impending_forms(form, male).iter().copied().chain(std::iter::once(form)) {
+            for alt_tier in GAMEPLAY_TIERS {
+                if alt_tier == current_tier {
+                    continue;
+                }
+                if step.try_target(family, target_form, alt_tier) {
+                    return;
+                }
+                if !step.cache.has_tier_prewarm_headroom() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 fn saved_family(world: &World, root: Entity) -> Option<Family> {
@@ -896,5 +1153,203 @@ mod tests {
             },
         );
         assert!(app.run().is_success());
+    }
+
+    #[test]
+    fn kilnkin_impending_puberty_and_pregnancy_prewarm_eliminates_transition_bakes_and_preserves_live_state() {
+        use alife_world::AppearanceSex;
+        use bevy::asset::AssetPlugin;
+        use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
+        use bevy_ferracotta::{
+            ferracotta_core::MeshConfig, CreatureMeshCache, CreatureVisualRig, FerracottaRuntimePlugin,
+        };
+        use std::time::Duration;
+
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let bp = kilnkin();
+        let wardrobe = Wardrobe(
+            [
+                ([202, 99, 53], [156, 73, 45], [255, 227, 179]),
+                ([220, 182, 138], [155, 104, 75], [255, 240, 210]),
+                ([143, 91, 73], [99, 61, 52], [243, 193, 146]),
+                ([157, 151, 142], [96, 91, 91], [244, 226, 199]),
+            ]
+            .map(|(base, tips, belly)| {
+                let mut variant = bp.clone();
+                variant.coat.primary_rgb = base;
+                variant.coat.secondary_rgb = tips;
+                variant.coat.accent_rgb = belly;
+                Family::new(variant).expect("bundled Kilnkin")
+            })
+            .into(),
+        );
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin))
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::ZERO))
+            .init_asset::<Mesh>()
+            .init_asset::<SkinnedMeshInverseBindposes>()
+            .init_asset::<Shader>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Image>()
+            .insert_resource(wardrobe)
+            .init_resource::<god_hand::HandInteraction>()
+            .add_plugins(FerracottaRuntimePlugin { mesh_config: MeshConfig::INTERACTIVE })
+            .add_systems(PostUpdate, project.before(FerracottaPresentation))
+            .add_systems(PostUpdate, hand_contact.after(FerracottaPresentation))
+            .add_systems(
+                PostUpdate,
+                prewarm_impending_forms.after(FerracottaPresentation).after(muzzle::MuzzleSystems),
+            );
+        app.world_mut().resource_mut::<god_hand::HandInteraction>().held = Some(WorldEntityId(1));
+        muzzle::install(&mut app);
+
+        let mut actors = Vec::new();
+        let mut expected_forms = Vec::new();
+        for (i, (species, wanted_sex)) in [
+            (0u8, AppearanceSex::Male),
+            (1u8, AppearanceSex::Female),
+            (2u8, AppearanceSex::Female),
+            (3u8, AppearanceSex::Male),
+            (0u8, AppearanceSex::Male),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let appearance = (1u64..)
+                .map(|seed| CreatureAppearanceGenome::founder_for_species(species, seed))
+                .find(|a| a.sex() == wanted_sex)
+                .unwrap();
+            let pos = Transform::from_xyz(i as f32, 0.0, 0.0);
+            let root = app
+                .world_mut()
+                .spawn((
+                    pos,
+                    Fvr04ProductionCreatureVisualMarker {
+                        stable_id: WorldEntityId(i as u64 + 1),
+                        organism_id: OrganismId(i as u64 + 1),
+                        tile: VoxelTileCoord::new(i as i32, 0),
+                        expression: CreatureExpressionState::Neutral,
+                        animation: CreatureAnimationState::Idle,
+                        lod: Fvr04CreatureLod::FullVoxel,
+                        base_translation: pos.translation,
+                        local_offset: Vec3::ZERO,
+                        base_scale: Vec3::ONE,
+                        local_bounds: LOCAL_BOUNDS,
+                        surface_height: 0.0,
+                        body_yaw: 0.0,
+                        head_yaw: 0.0,
+                        phase: 0.0,
+                    },
+                ))
+                .id();
+            assert!(attach(app.world_mut(), root, appearance));
+            // Give the duplicate-coat creature a distinct `Arc` allocation (as on save load).
+            if i == 4 {
+                let cloned = (*app.world().get::<Dressed>(root).unwrap().family.adult).clone();
+                app.world_mut().get_mut::<Dressed>(root).unwrap().family = Family::from_forms(Arc::new(cloned));
+            }
+            app.world_mut().get_mut::<HearthlingVisual>(root).unwrap().stage = "Child";
+            actors.push(root);
+            expected_forms.push(if wanted_sex == AppearanceSex::Male { Form::AdultMale } else { Form::AdultFemale });
+        }
+
+        // Initial frame builds all founders in `Form::Baby` synchronously with jaws bound.
+        app.update();
+        for &root in &actors {
+            assert_eq!(app.world().get::<Dressed>(root).unwrap().form, Form::Baby);
+            assert!(!app.world().get::<Skin>(root).unwrap().dirty);
+            assert!(app.world().get::<CreatureVisualRig>(root).unwrap().last_pose.is_some());
+        }
+        assert_eq!(muzzle::bound_jaw_count(app.world_mut()), actors.len());
+        assert!(!app.world().resource::<CreatureMeshCache>().prewarm_busy());
+
+        // Let background pre-preparation finish impending puberty + pregnancy forms within upload budget.
+        let mut prev_meshes = app.world().resource::<Assets<Mesh>>().len();
+        let mut max_uploads = 0usize;
+        let mut quiet_frames = 0usize;
+        for _ in 0..500 {
+            app.update();
+            let now_meshes = app.world().resource::<Assets<Mesh>>().len();
+            let delta = now_meshes.saturating_sub(prev_meshes);
+            max_uploads = max_uploads.max(delta);
+            prev_meshes = now_meshes;
+            if !app.world().resource::<CreatureMeshCache>().prewarm_busy() && delta == 0 && max_uploads > 0 {
+                quiet_frames += 1;
+                if quiet_frames >= 8 {
+                    break;
+                }
+            } else {
+                quiet_frames = 0;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(quiet_frames >= 8, "prewarm did not settle in time");
+        assert!(
+            max_uploads <= MAX_PREWARM_UPLOADS_PER_FRAME,
+            "prewarm uploaded {max_uploads} meshes in one frame (budget {MAX_PREWARM_UPLOADS_PER_FRAME})"
+        );
+
+        // Simultaneous puberty transition completes synchronously in ONE frame with ZERO bakes/uploads.
+        app.world_mut().resource_mut::<god_hand::HandInteraction>().position = None;
+        let meshes_before = app.world().resource::<Assets<Mesh>>().len();
+        let fields_before = app.world().resource::<CreatureMeshCache>().field_bakes;
+        let limbs_before = app.world().resource::<CreatureMeshCache>().limb_bakes;
+        for &root in &actors {
+            app.world_mut().get_mut::<HearthlingVisual>(root).unwrap().stage = "Adolescent";
+        }
+        app.update();
+        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), meshes_before, "puberty uploaded uncached meshes");
+        assert_eq!(app.world().resource::<CreatureMeshCache>().field_bakes, fields_before);
+        assert_eq!(app.world().resource::<CreatureMeshCache>().limb_bakes, limbs_before);
+        assert!(
+            !app.world().resource::<CreatureMeshCache>().prewarm_busy(),
+            "swap frame must not schedule Elder prewarm on top of live puberty swap"
+        );
+        for (&root, &expected) in actors.iter().zip(&expected_forms) {
+            let dressed = app.world().get::<Dressed>(root).unwrap();
+            let skin = app.world().get::<Skin>(root).unwrap();
+            let rig = app.world().get::<CreatureVisualRig>(root).unwrap();
+            assert_eq!(dressed.form, expected);
+            assert!(!skin.dirty, "puberty transition must not freeze animation");
+            assert_eq!(rig.last_digest, skin.blueprint.visual_digest());
+            assert!(rig.last_pose.is_some());
+        }
+        assert_eq!(muzzle::bound_jaw_count(app.world_mut()), actors.len());
+        let hand_pos = app.world().resource::<god_hand::HandInteraction>().position;
+        assert!(hand_pos.is_some(), "hand_contact must update against the new Adult rig on the transition frame");
+
+        // Immediate next-frame female pregnancy transition also completes with ZERO bakes/uploads.
+        let female = actors[1];
+        let meshes_before = app.world().resource::<Assets<Mesh>>().len();
+        let fields_before = app.world().resource::<CreatureMeshCache>().field_bakes;
+        let limbs_before = app.world().resource::<CreatureMeshCache>().limb_bakes;
+        app.world_mut().get_mut::<HearthlingVisual>(female).unwrap().gestation = 0.1;
+        app.update();
+        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), meshes_before, "pregnancy uploaded uncached meshes");
+        assert_eq!(app.world().resource::<CreatureMeshCache>().field_bakes, fields_before);
+        assert_eq!(app.world().resource::<CreatureMeshCache>().limb_bakes, limbs_before);
+        assert_eq!(app.world().get::<Dressed>(female).unwrap().form, Form::Pregnant);
+        assert!(!app.world().get::<Skin>(female).unwrap().dirty);
+        assert_eq!(
+            app.world().get::<CreatureVisualRig>(female).unwrap().last_digest,
+            app.world().get::<Skin>(female).unwrap().blueprint.visual_digest()
+        );
+        assert_eq!(muzzle::bound_jaw_count(app.world_mut()), actors.len());
+
+        // Steady frame after transitions resumes prewarming `Form::Elder`; scene teardown clears all caches.
+        app.update();
+        assert!(app.world().resource::<CreatureMeshCache>().prewarm_busy());
+        assert!(muzzle::bound_cache_len(app.world()) > 0);
+        let gen_before = app.world().resource::<CreatureMeshCache>().generation();
+        clear_scene_cache(app.world_mut());
+        assert!(!app.world().resource::<CreatureMeshCache>().prewarm_busy());
+        assert_ne!(app.world().resource::<CreatureMeshCache>().generation(), gen_before);
+        assert_eq!(muzzle::bound_cache_len(app.world()), 0);
+
+        // Despawning a creature mid-session leaves remaining creatures healthy.
+        app.world_mut().entity_mut(actors[0]).despawn();
+        app.update();
+        assert_eq!(muzzle::bound_jaw_count(app.world_mut()), actors.len() - 1);
     }
 }

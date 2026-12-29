@@ -306,7 +306,7 @@ fn animate_eyes(
 /// Pin a visual to a budget or use distance from the closest 3D camera.
 /// Studio and Interactive keep full motion. Interactive uses a coarser
 /// surface during sculpting and both editor tiers bake edits in the background.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum RenderTier {
     #[default]
     Auto,
@@ -327,7 +327,7 @@ impl RenderTier {
             Self::Far
         }
     }
-    fn config(self, base: MeshConfig) -> MeshConfig {
+    pub fn mesh_config(self, base: MeshConfig) -> MeshConfig {
         match self {
             Self::Studio => MeshConfig::HIGH_QUALITY,
             Self::Interactive => MeshConfig::INTERACTIVE,
@@ -335,6 +335,9 @@ impl RenderTier {
             Self::Far => MeshConfig { resolution: base.resolution.min(18), project_steps: 1, ..base },
             _ => base,
         }
+    }
+    fn config(self, base: MeshConfig) -> MeshConfig {
+        self.mesh_config(base)
     }
     pub fn layers(self) -> u32 {
         match self {

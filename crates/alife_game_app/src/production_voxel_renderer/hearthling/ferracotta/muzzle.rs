@@ -11,6 +11,21 @@ use bevy_ferracotta::{
     CreatureAttachmentMesh,
 };
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct MuzzleSystems;
+
+#[derive(Resource, Default)]
+pub(super) struct BoundMuzzles {
+    cache: std::collections::HashMap<AssetId<Mesh>, Handle<Mesh>>,
+    inverse_bindposes: Option<Handle<SkinnedMeshInverseBindposes>>,
+}
+
+impl BoundMuzzles {
+    pub(super) fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+}
+
 #[derive(Component)]
 struct Jaw {
     actor: Entity,
@@ -23,18 +38,27 @@ struct Jaw {
 struct JawLayer;
 
 pub(super) fn install(app: &mut App) {
-    app.add_systems(
+    app.init_resource::<BoundMuzzles>().add_systems(
         PostUpdate,
-        (bind, layers, pose).chain().after(FerracottaPresentation).before(bevy::transform::TransformSystems::Propagate),
+        (bind, layers, pose)
+            .chain()
+            .in_set(MuzzleSystems)
+            .after(FerracottaPresentation)
+            .before(bevy::transform::TransformSystems::Propagate),
     );
 }
 
-fn muzzle(bp: &CreatureBlueprint, id: u32) -> Option<&SourceMesh> {
-    bp.attachments.iter().find(|a| a.id == id && a.role == PartRole::Mouth)?.design.source.as_deref()
+fn muzzle(bp: &CreatureBlueprint, id: u32) -> Option<&Arc<SourceMesh>> {
+    bp.attachments.iter().find(|a| a.id == id && a.role == PartRole::Mouth)?.design.source.as_ref()
 }
 
-fn original() -> &'static SourceMesh {
-    kilnkin().attachments.iter().find(|a| a.role == PartRole::Mouth).unwrap().design.source.as_deref().unwrap()
+fn original() -> &'static Arc<SourceMesh> {
+    kilnkin().attachments.iter().find(|a| a.role == PartRole::Mouth).unwrap().design.source.as_ref().unwrap()
+}
+
+fn is_original(src: &Arc<SourceMesh>) -> bool {
+    let base = original();
+    Arc::ptr_eq(src, base) || **src == **base
 }
 
 // The local +Z axis points out of the mouth. The back of the sculpt
@@ -47,6 +71,67 @@ fn weight([_, y, z]: [f32; 3]) -> f32 {
     smooth((-0.022 - y) / 0.052) * smooth((z + 0.11) / 0.12)
 }
 
+fn skin_neutral(
+    neutral: AssetId<Mesh>,
+    src: &SourceMesh,
+    cache: &mut std::collections::HashMap<AssetId<Mesh>, Handle<Mesh>>,
+    meshes: &mut Assets<Mesh>,
+) -> Option<(Handle<Mesh>, bool)> {
+    if let Some(bound) = cache.get(&neutral) {
+        return Some((bound.clone(), false));
+    }
+    let mut baked = meshes.get(neutral)?.clone();
+    if baked.count_vertices() != src.vertices.len() || baked.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX) {
+        return None;
+    }
+    let weights: Vec<_> = src
+        .vertices
+        .iter()
+        .map(|p| {
+            let w = weight(*p);
+            [1. - w, w, 0., 0.]
+        })
+        .collect();
+    baked.insert_attribute(
+        Mesh::ATTRIBUTE_JOINT_INDEX,
+        VertexAttributeValues::Uint16x4(vec![[0, 1, 0, 0]; weights.len()]),
+    );
+    baked.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights);
+    cache.retain(|id, _| meshes.contains(*id));
+    let bound = meshes.add(baked);
+    cache.insert(neutral, bound.clone());
+    Some((bound, true))
+}
+
+pub(super) fn prewarm_form(
+    bp: &CreatureBlueprint,
+    cache: &bevy_ferracotta::CreatureMeshCache,
+    bound: &mut BoundMuzzles,
+    meshes: &mut Assets<Mesh>,
+    max_uploads: usize,
+) -> (usize, bool) {
+    let mut uploads = 0;
+    for att in &bp.attachments {
+        if att.role != PartRole::Mouth || bp.design.region(att).is_some() {
+            continue;
+        }
+        let Some(src) = att.design.source.as_ref().filter(|s| is_original(s)) else { continue };
+        for mirrored in [false, true] {
+            let Some(handle) = cache.cached_accessory(att, bp, mirrored) else { continue };
+            if bound.cache.contains_key(&handle.id()) {
+                continue;
+            }
+            if uploads >= max_uploads {
+                return (uploads, false);
+            }
+            if let Some((_, true)) = skin_neutral(handle.id(), src, &mut bound.cache, meshes) {
+                uploads += 1;
+            }
+        }
+    }
+    (uploads, true)
+}
+
 type Part<'a> = (Entity, &'a ChildOf, &'a CreatureAttachmentMesh, &'a Mesh3d, Option<&'a Jaw>);
 
 fn bind(
@@ -56,7 +141,7 @@ fn bind(
     actors: Query<&Skin, With<Dressed>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut poses: ResMut<Assets<SkinnedMeshInverseBindposes>>,
-    mut cache: Local<std::collections::HashMap<AssetId<Mesh>, Handle<Mesh>>>,
+    mut bound_muzzles: ResMut<BoundMuzzles>,
 ) {
     for (entity, parent, part, mesh, prior) in &parts {
         if let Some(jaw) = prior {
@@ -70,37 +155,23 @@ fn bind(
         let actor = root.parent();
         let Ok(skin) = actors.get(actor) else { continue };
         let Some(src) = muzzle(&skin.blueprint, part.attachment_id) else { continue };
-        if src != original() {
-            continue;
-        }
         let neutral = mesh.0.id();
-        let bound = if let Some(bound) = cache.get(&neutral) {
+        let bound = if let Some(bound) = bound_muzzles.cache.get(&neutral) {
             bound.clone()
         } else {
-            let Some(mut baked) = meshes.get(neutral).cloned() else { continue };
-            if baked.count_vertices() != src.vertices.len() || baked.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX) {
+            if !is_original(src) {
                 continue;
             }
-            let weights: Vec<_> = src
-                .vertices
-                .iter()
-                .map(|p| {
-                    let w = weight(*p);
-                    [1. - w, w, 0., 0.]
-                })
-                .collect();
-            baked.insert_attribute(
-                Mesh::ATTRIBUTE_JOINT_INDEX,
-                VertexAttributeValues::Uint16x4(vec![[0, 1, 0, 0]; weights.len()]),
-            );
-            baked.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights);
-            cache.retain(|id, _| meshes.contains(*id));
-            let bound = meshes.add(baked);
-            cache.insert(neutral, bound.clone());
+            let Some((bound, _)) = skin_neutral(neutral, src, &mut bound_muzzles.cache, &mut meshes) else {
+                continue;
+            };
             bound
         };
         let bone = commands.spawn((Transform::default(), ChildOf(entity))).id();
-        let inverse_bindposes = poses.add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY; 2]));
+        let inverse_bindposes = bound_muzzles
+            .inverse_bindposes
+            .get_or_insert_with(|| poses.add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY; 2])))
+            .clone();
         commands.entity(entity).insert((
             Mesh3d(bound.clone()),
             SkinnedMesh { inverse_bindposes, joints: vec![entity, bone] },
@@ -145,6 +216,16 @@ fn pose(jaws: Query<&Jaw>, drivers: Query<&Driver>, mut bones: Query<&mut Transf
         let rotation = Quat::from_rotation_x(0.36 * yawn);
         bone.set_if_neq(Transform::from_rotation(rotation).with_translation(HINGE - rotation * HINGE));
     }
+}
+
+#[cfg(test)]
+pub(super) fn bound_jaw_count(world: &mut World) -> usize {
+    world.query::<&Jaw>().iter(world).count()
+}
+
+#[cfg(test)]
+pub(super) fn bound_cache_len(world: &World) -> usize {
+    world.get_resource::<BoundMuzzles>().map_or(0, |m| m.cache.len())
 }
 
 #[cfg(test)]

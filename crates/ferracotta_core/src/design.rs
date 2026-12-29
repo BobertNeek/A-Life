@@ -732,17 +732,30 @@ impl SourceMesh {
         self.hash_rest(h);
     }
     fn hash_vertices(&self, h: &mut blake3::Hasher) {
-        h.update(&(self.vertices.len() as u32).to_le_bytes());
+        let mut buf = [0u8; 4096];
+        let mut used = 0usize;
+        let mut push = |h: &mut blake3::Hasher, bytes: [u8; 4]| {
+            buf[used..used + 4].copy_from_slice(&bytes);
+            used += 4;
+            if used == buf.len() {
+                h.update(&buf);
+                used = 0;
+            }
+        };
+        push(h, (self.vertices.len() as u32).to_le_bytes());
         for v in self.vertices.iter().flatten() {
-            h.update(&v.to_le_bytes());
+            push(h, v.to_le_bytes());
         }
-        h.update(&(self.triangles.len() as u32).to_le_bytes());
+        push(h, (self.triangles.len() as u32).to_le_bytes());
         for v in self.triangles.iter().flatten() {
-            h.update(&v.to_le_bytes());
+            push(h, v.to_le_bytes());
         }
-        h.update(&(self.contacts.len() as u32).to_le_bytes());
+        push(h, (self.contacts.len() as u32).to_le_bytes());
         for index in &self.contacts {
-            h.update(&index.to_le_bytes());
+            push(h, index.to_le_bytes());
+        }
+        if used > 0 {
+            h.update(&buf[..used]);
         }
     }
     pub fn hash_pigment(&self, h: &mut blake3::Hasher) {
@@ -846,5 +859,55 @@ mod layer_tests {
         doc.design.paint.push(stamp(BrushKind::Color, [0; 3]));
         doc.design.style.overlays[2] = vec![stamp(BrushKind::Wet, [0; 3]); MAX_STAMPS];
         assert!(doc.validate().is_err());
+    }
+    #[test]
+    fn source_mesh_chunked_hash_matches_scalar_reference() {
+        let vertices: Vec<[f32; 3]> = (0..600)
+            .map(|i| [i as f32 * 0.01 - 3.0, (i % 17) as f32 * 0.05, if i % 2 == 0 { -0.0 } else { 0.0 }])
+            .collect();
+        let triangles: Vec<[u32; 3]> = (0u32..900).map(|i| [i % 600, (i + 1) % 600, (i + 2) % 600]).collect();
+        let colors: Vec<[u8; 3]> = (0..600).map(|i| [(i % 251) as u8, ((i * 7) % 251) as u8, 128]).collect();
+        let contacts: Vec<u32> = (0u32..12).map(|i| i * 17).collect();
+        let rest = vec![SpineNode::new([0.0, 0.2, 0.0], 0.2), SpineNode::new([0.0, 0.8, 0.0], 0.22)];
+        let mesh = SourceMesh { vertices, triangles, colors, rest, contacts };
+
+        let mut expected_shape = blake3::Hasher::new();
+        expected_shape.update(&(mesh.vertices.len() as u32).to_le_bytes());
+        for v in mesh.vertices.iter().flatten() {
+            expected_shape.update(&v.to_le_bytes());
+        }
+        expected_shape.update(&(mesh.triangles.len() as u32).to_le_bytes());
+        for v in mesh.triangles.iter().flatten() {
+            expected_shape.update(&v.to_le_bytes());
+        }
+        expected_shape.update(&(mesh.contacts.len() as u32).to_le_bytes());
+        for index in &mesh.contacts {
+            expected_shape.update(&index.to_le_bytes());
+        }
+        mesh.hash_rest(&mut expected_shape);
+
+        let mut actual_shape = blake3::Hasher::new();
+        mesh.hash_shape(&mut actual_shape);
+        assert_eq!(actual_shape.finalize(), expected_shape.finalize());
+
+        let mut expected_geo = blake3::Hasher::new();
+        expected_geo.update(&(mesh.vertices.len() as u32).to_le_bytes());
+        for v in mesh.vertices.iter().flatten() {
+            expected_geo.update(&v.to_le_bytes());
+        }
+        expected_geo.update(&(mesh.triangles.len() as u32).to_le_bytes());
+        for v in mesh.triangles.iter().flatten() {
+            expected_geo.update(&v.to_le_bytes());
+        }
+        expected_geo.update(&(mesh.contacts.len() as u32).to_le_bytes());
+        for index in &mesh.contacts {
+            expected_geo.update(&index.to_le_bytes());
+        }
+        mesh.hash_pigment(&mut expected_geo);
+        mesh.hash_rest(&mut expected_geo);
+
+        let mut actual_geo = blake3::Hasher::new();
+        mesh.hash_geometry(&mut actual_geo);
+        assert_eq!(actual_geo.finalize(), expected_geo.finalize());
     }
 }

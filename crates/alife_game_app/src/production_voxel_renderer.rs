@@ -1672,6 +1672,8 @@ fn despawn_production_entity_hierarchy(world: &mut World, entity: Entity) {
 
 #[cfg(feature = "gpu-runtime")]
 fn despawn_fvr04_runtime_scene(world: &mut World) {
+    #[cfg(feature = "production-voxel-frontend")]
+    hearthling::ferracotta::clear_scene_cache(world);
     let roots: Vec<_> = world.query_filtered::<Entity, With<Fvr04ProductionRuntimeSceneRoot>>().iter(world).collect();
     for root in roots {
         if let Some(mut map) = world.get_resource_mut::<BevyEntityMap>() {

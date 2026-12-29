@@ -10,7 +10,7 @@ pub mod textures;
 pub mod editor;
 
 pub use ferracotta_core;
-pub use mesh_convert::{baked_mesh_to_bevy_mesh, CreatureMeshCache};
+pub use mesh_convert::{baked_mesh_to_bevy_mesh, CreatureMeshCache, PrewarmStatus};
 pub use runtime::{
     CreatureAnimationDriver, CreatureAttachmentMesh, CreatureBlueprintComponent, CreatureBodyMesh, CreatureBuildError,
     CreatureExpression, CreatureGround, CreaturePartRegistry, CreatureRuntimeConfig, CreatureVisualRig,
