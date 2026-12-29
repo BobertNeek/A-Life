@@ -891,6 +891,36 @@ impl HeadlessWorld {
         }
         self.grow_produce(id, p)
     }
+    // Collect nearby footprints once per due tree, even when every landing is blocked.
+    // Movement cores alone miss roots, including those of neighboring authored trees.
+    fn tree_drop_obstacles(&self, p: &Piece, reach: f32, fruit_radius: f32) -> Vec<(f32, f32, f32)> {
+        let mut disks = Vec::new();
+        let mut reserve = |x: f32, z: f32, radius: f32| {
+            let gap = radius + fruit_radius;
+            if (x - p.x).abs() <= reach + gap && (z - p.z).abs() <= reach + gap {
+                disks.push((x, z, gap));
+            }
+        };
+        let village = self.village_snapshot();
+        for other in village.pieces.values().filter(|q| q.tree()) {
+            reserve(other.x, other.z, root_radius(&other.kind) * other.scale);
+        }
+        for (i, row) in island_dressing().iter().enumerate() {
+            let radius = match row.kind.as_str() {
+                // Same stone extents as orchard harvest_radius.
+                "mossy_boulder_a" => 1.67,
+                "mossy_boulder_b" => 1.96,
+                kind => root_radius(kind),
+            };
+            if radius > 0. && !village.cleared.contains(&i) {
+                reserve(row.position[0], row.position[2], radius * row.scale);
+            }
+        }
+        for o in self.objects.values().filter(|o| !o.consumed && o.carried_by.is_none()) {
+            reserve(o.position.x, o.position.z, o.radius);
+        }
+        disks
+    }
     fn grow_produce(&mut self, id: u64, p: &Piece) -> Result<(), ScaffoldContractError> {
         if let Some(variety) = produce(&p.kind) {
             let name = format!("village-fruit-{id}");
@@ -900,10 +930,23 @@ impl HeadlessWorld {
                 // Only test solids when fruit is due. An obstructed site can
                 // produce on the usual retry after the obstruction is removed.
                 const FRUIT_RADIUS: f32 = 0.2;
+                let tree = p.tree();
+                let (radii, steps) = if tree {
+                    let inner = root_radius(&p.kind) * p.scale + FRUIT_RADIUS + 0.1;
+                    ([inner, inner + 0.5], 32)
+                } else {
+                    ([0.7, 1.2], 8)
+                };
+                let obstacles = tree.then(|| self.tree_drop_obstacles(p, radii[1], FRUIT_RADIUS));
                 let open = |x, z| {
                     terrain.walkable(x, z)
                         && terrain.surface().height(x, z).is_some_and(|y| {
                             let at = Vec3f::new(x, y, z);
+                            if let Some(disks) = &obstacles {
+                                return disks.iter().all(|&(cx, cz, gap)| (x - cx).hypot(z - cz) > gap)
+                                    && self.island_water_at(x, z).is_none()
+                                    && self.orchard_side_clear(at);
+                            }
                             self.objects.values().all(|o| {
                                 o.kind != WorldObjectKind::Obstacle
                                     || o.consumed
@@ -912,9 +955,9 @@ impl HeadlessWorld {
                         })
                 };
                 let mut site = None;
-                'search: for radius in [0.7_f32, 1.2] {
-                    for step in 0..8 {
-                        let angle = p.yaw + step as f32 * std::f32::consts::FRAC_PI_4;
+                'search: for radius in radii {
+                    for step in 0..steps {
+                        let angle = p.yaw + step as f32 * (std::f32::consts::TAU / steps as f32);
                         let x = p.x + radius * angle.cos();
                         let z = p.z + radius * angle.sin();
                         if open(x, z) {
@@ -923,7 +966,7 @@ impl HeadlessWorld {
                         }
                     }
                 }
-                if site.is_none() && !is_tree(&p.kind) && open(p.x, p.z) {
+                if site.is_none() && !tree && open(p.x, p.z) {
                     site = Some((p.x, p.z));
                 }
                 if let Some((x, z)) = site {
@@ -1239,6 +1282,23 @@ impl HeadlessWorld {
             self.reseat_grounded(&v, None)?;
         }
         Ok(())
+    }
+}
+// Outer wood/root reach at ground level across the island-v2 GLB detail levels,
+// rounded up in metres at unit scale. Only used to site new loose tree fruit.
+fn root_radius(kind: &str) -> f32 {
+    match kind {
+        "hearth_oak" => 3.42,
+        "highland_pine" => 2.03,
+        "lantern_pear_tree" => 1.36,
+        "golden_peach_tree" => 0.96,
+        "sun_fig_tree" => 2.18,
+        "silver_birch" => 1.33,
+        "autumn_maple" => 1.83,
+        "river_willow" => 3.57,
+        "coastal_cypress" => 3.64,
+        "ancient_mother_tree" => 8.56,
+        _ => 0.,
     }
 }
 fn is_tree(k: &str) -> bool {
@@ -2245,6 +2305,70 @@ mod tests {
         assert!(w.objects.values().all(|o| !o.blocks_position(at)));
         w.grow_produce(id, &p).unwrap();
         assert_eq!(w.entity_id(&name), Some(fruit));
+    }
+
+    #[test]
+    fn tree_produce_lands_on_dry_ground_just_beyond_scaled_roots() {
+        let mut w = HeadlessWorld::new(26);
+        w.enable_island_v2_for_new_game().unwrap();
+        let mut p = free(&w, "hearth_pavilion");
+        let id = w.village_snapshot().latest() + 1;
+        let label = format!("village-fruit-{id}");
+        for (kind, reach) in [
+            ("hearth_oak", 3.4102),
+            ("highland_pine", 2.0291),
+            ("lantern_pear_tree", 1.3565),
+            ("golden_peach_tree", 0.9587),
+            ("sun_fig_tree", 2.1701),
+        ] {
+            p.kind = kind.into();
+            for scale in [0.78, 1.22] {
+                p.scale = scale;
+                w.grow_produce(id, &p).unwrap();
+                let fruit = w.entity_id(&label).unwrap();
+                let o = w.entity(fruit).unwrap();
+                let at = o.position;
+                let gap = (at.x - p.x).hypot(at.z - p.z) - reach * scale;
+                assert!(gap >= o.radius && gap < 0.82, "{kind} at scale {scale}, gap {gap}");
+                assert_eq!(Some(at.y), w.terrain().unwrap().surface().height(at.x, at.z));
+                assert!(w.terrain().unwrap().walkable(at.x, at.z) && w.island_water_at(at.x, at.z).is_none());
+                w.editor_remove_object(fruit).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn crowded_oak_retries_without_moving_an_existing_drop() {
+        let mut w = world();
+        let (_, tree, first) = grown_oak(&mut w);
+        let label = format!("village-fruit-{tree}");
+        let oak = w.village_snapshot();
+        let p = &oak.pieces[&tree];
+        let at = w.entity(first).unwrap().position;
+        let mut w = reload(&w);
+        assert_eq!(w.entity(first).unwrap().position, at);
+        w.editor_remove_object(first).unwrap();
+        w.spawn_solid("blocked".into(), Vec3f::new(p.x, 0., p.z), 6., false).unwrap();
+        w.tick = Tick::new(120);
+        w.advance_village().unwrap();
+        assert!(w.entity_id(&label).is_none());
+        w.editor_remove_object(w.entity_id("blocked").unwrap()).unwrap();
+        w.spawn_solid("stone".into(), at, 0.5, false).unwrap();
+        w.tick = Tick::new(237);
+        w.advance_village().unwrap();
+        assert!(w.entity_id(&label).is_none());
+        w.tick = Tick::new(240);
+        w.advance_village().unwrap();
+        let id = w.entity_id(&label).unwrap();
+        let other = w.entity(id).unwrap().position;
+        assert!((at.x - other.x).hypot(at.z - other.z) > 0.7);
+        w.editor_remove_object(w.entity_id("stone").unwrap()).unwrap();
+        w.tick = Tick::new(360);
+        w.advance_village().unwrap();
+        assert_eq!(w.entity_id(&label), Some(id));
+        assert_eq!(w.entity(id).unwrap().position, other);
+        w.begin_player_hold(id).unwrap();
+        assert_eq!(w.player_held_object(), Some(id));
     }
 
     fn grown_oak(w: &mut HeadlessWorld) -> (Arc<Village>, u64, WorldEntityId) {

@@ -691,7 +691,8 @@ fn grow_ignores_a_blocked_or_preexisting_drop_even_when_another_oak_produces() {
                 kind: if blocked { alife_world::WorldObjectKind::Obstacle } else { alife_world::WorldObjectKind::Food },
                 organism_id: None,
                 position: Vec3f::new(at.x, world.terrain().unwrap().surface().height(at.x, at.z).unwrap(), at.z),
-                radius: if blocked { 4. } else { 0.2 },
+                // Cover both drop rings beyond even the largest planted oak.
+                radius: if blocked { 5. } else { 0.2 },
                 nutrition: if blocked { 0. } else { 0.5 },
                 hazard_pain: 0.,
                 token_id: None,
