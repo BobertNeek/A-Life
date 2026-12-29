@@ -324,7 +324,7 @@ impl Feedback {
             (_, Evidence::Rejected) => "Couldn’t reach a creature. Select one and try again.",
             (_, Evidence::None) => "Out of reach. Move the hand closer and try again.",
             (Action::Food, Evidence::Placed(_)) => "Food placed. Watch for a bite.",
-            (_, Evidence::Placed(_)) => "Ball placed. Drag and release to roll it.",
+            (_, Evidence::Placed(_)) => "Ball placed. Right-drag to aim, then release to roll.",
             (_, Evidence::Rolled(_)) => "Ball nudged.",
             (Action::Pet, Evidence::Queued) => "Pet offered.",
             (Action::Praise, Evidence::Queued) => "Praise offered.",
@@ -339,6 +339,8 @@ impl Feedback {
         self.confirming = (result == Evidence::Queued).then_some(action);
         self.when_paused = match (action, result) {
             (Action::Food, Evidence::Placed(_)) => Some("Food placed. Resume to see if anyone eats.".into()),
+            (Action::Toy, Evidence::Placed(_)) => Some("Ball placed. Right-drag to aim. Resume to roll.".into()),
+            (Action::Toy, Evidence::Rolled(_)) => Some("Ball nudged. Resume to see it roll.".into()),
             (_, Evidence::Queued) => Some("Care queued. Resume time to let the creature respond.".into()),
             _ => None,
         };
@@ -794,6 +796,19 @@ mod tests {
         w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
         sync(w, size, false);
         assert_eq!(caption(w), "Release the right button to let go.");
+    }
+
+    #[test]
+    fn rolling_guidance_distinguishes_aiming_from_carrying_and_waiting_for_time() {
+        let mut feedback = Feedback::default();
+        let ball = WorldEntityId(8);
+        feedback.care(Action::Toy, Evidence::Placed(ball));
+        assert!(feedback.text.contains("Right-drag") && feedback.text.contains("release"));
+        assert!(feedback.when_paused.as_deref().unwrap().contains("Resume to roll"));
+        feedback.care(Action::Toy, Evidence::Rolled(ball));
+        assert!(feedback.when_paused.as_deref().unwrap().contains("Resume to see it roll"));
+        feedback.care(Action::Food, Evidence::Placed(WorldEntityId(9)));
+        assert!(!feedback.text.contains("roll") && !feedback.when_paused.as_deref().unwrap().contains("roll"));
     }
 
     #[test]

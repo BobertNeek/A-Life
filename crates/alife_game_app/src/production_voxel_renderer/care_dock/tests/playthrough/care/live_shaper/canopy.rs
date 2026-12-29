@@ -138,7 +138,7 @@ pub(super) fn advance(walk: &Walk, step: Step, w: &mut World, c: &mut Controls, 
             assert_eq!((v.progress(id), v.progress(id + 1)), (1., 1.));
             shot(w, "47e-canopy-mature");
             authority(w);
-            return Stage::Done;
+            return super::chime::begin(walk, w);
         }
     };
     Stage::LiveShaper(live_shaper::Step::Canopy(next))

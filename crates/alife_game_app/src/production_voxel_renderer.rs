@@ -4579,6 +4579,9 @@ fn handle_fvr03_mouse_selection(
             right.filter(|_| sample.is_some_and(|(_, target, _)| target.kind == StableVoxelRefKind::Creature));
         hand.right_claimed |= creature.is_some();
         hand.right_press = creature.filter(|p| p.lift || mouse.pressed(MouseButton::Right));
+        if let (Some(press), Some((_, target, _)), Some(live)) = (right, sample, runtime.as_ref()) {
+            toy_play::claim_roll(&mut hand, live.runtime.world(), target, press);
+        }
         // Pick the subject once, but aim a fast drag at its endpoint.
         if let Some(p) = hand.right_press.filter(|p| p.at != p.origin) {
             hand.ground = cameras.single().ok().and_then(|(camera, pose, _)| {

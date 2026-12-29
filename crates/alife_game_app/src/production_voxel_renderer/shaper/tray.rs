@@ -341,7 +341,14 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     let start = (WIDTH - items.len() as f32 * 104.) * 0.5;
     for (i, (label, icon, tool)) in items.into_iter().enumerate() {
         let tip = match icon {
+            "hearth_pavilion" => "Shelter with a warm hearth.",
             "studio" => "Place a Studio to shape clay balls",
+            "wind_chime_arch" => "Roll a ball into the arch to ring it.",
+            "wooden_bridge" => "Span water to make a crossing.",
+            "woven_nest_bed" => "A warm nest shelters a clay ball.",
+            "camp_lantern" => "Warms nearby creatures at dusk and night.",
+            "singing_stone_plate" => "Lead a creature onto it to play a note.",
+            "rope_swing" => "Roll a ball into the swing.",
             "egg_incubator_cradle" => "Place a Kiln to awaken a creature",
             "mixed" => "Picks a random plant for each spot.",
             "Ramp" => "Click two ends to grade the ground between them.",
@@ -353,6 +360,13 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             "lantern_pear_tree" => "Mature trees can drop lantern pears.",
             "golden_peach_tree" => "Mature trees can drop golden peaches.",
             "sun_fig_tree" => "Mature trees can drop sun figs.",
+            "sunberry_bush" => "Grown bushes can drop sunberries.",
+            "honey_melon_vine" => "Grown vines can drop honey melons.",
+            "sweet_root_tuft" => "Grown tufts can drop sweet roots.",
+            "salve_moss_cushion" => "Grown cushions can drop salve moss.",
+            "meadow_seed_grass" => "Grown grass can drop meadow seeds.",
+            "lotus_pad_bloom" => "Plant in water for lotus bulbs.",
+            "marsh_reeds" => "Plant in water.",
             _ => "",
         };
         add(
@@ -784,7 +798,7 @@ mod tests {
             assert_eq!(hovering(&t, size, Action::Page), "Studio selected / Next page");
             assert_eq!(hovering(&t, size, Action::Previous), "Studio selected / Previous page");
             let swing = Action::Tool(Tool::Build(6));
-            assert_eq!(hovering(&t, size, swing), "Studio selected\nClick to select Swing");
+            assert_eq!(hovering(&t, size, swing), "Studio selected / Click for Swing\nRoll a ball into the swing.");
             assert!(hint(&t).starts_with("Studio selected\n"));
             t.act(swing);
             assert!(hovering(&t, size, swing).starts_with("Swing selected\n"));
@@ -802,7 +816,10 @@ mod tests {
         let size = Vec2::new(540., 360.);
         let mut t = Tray { open: true, ..default() };
         t.act(Action::Tool(Tool::Remove));
-        assert_eq!(hovering(&t, size, Action::Tool(Tool::Build(0))), "Remove selected\nClick to select Pavilion");
+        assert_eq!(
+            hovering(&t, size, Action::Tool(Tool::Build(0))),
+            "Remove selected / Click for Pavilion\nShelter with a warm hearth."
+        );
         t.act(Action::Tab(Tab::Grow));
         let maple = Action::Tool(Tool::Grow(3));
         assert_eq!(hovering(&t, size, maple), "Mixed selected\nClick to select Autumn maple");
@@ -999,6 +1016,33 @@ mod tests {
             assert_eq!(menu[0].label, label);
             assert_eq!(menu[0].action, Some(Action::Toggle));
             assert!(menu[0].rect.width() >= 126.);
+        }
+    }
+
+    #[test]
+    fn browsing_shows_what_to_do_with_a_finished_build_or_a_ripe_plant() {
+        let size = Vec2::new(540., 360.);
+        let mut t = Tray { open: true, ..default() };
+        for (kind, hint) in [
+            ("wind_chime_arch", "Roll a ball"),
+            ("camp_lantern", "dusk"),
+            ("woven_nest_bed", "clay ball"),
+            ("wooden_bridge", "crossing"),
+        ] {
+            let i = STRUCTURES.iter().position(|&k| k == kind).unwrap();
+            t.page = i / 6;
+            let text = hovering(&t, size, Action::Tool(Tool::Build(i)));
+            assert!(text.starts_with("Pavilion selected") && text.contains(hint), "{text}");
+        }
+        t.act(Action::Tab(Tab::Grow));
+        for (kind, hint) in [
+            ("honey_melon_vine", "honey melons"),
+            ("meadow_seed_grass", "meadow seeds"),
+            ("lotus_pad_bloom", "water for lotus bulbs"),
+        ] {
+            let i = 1 + FLORA.iter().position(|&k| k == kind).unwrap();
+            t.page = i / 6;
+            assert!(hovering(&t, size, Action::Tool(Tool::Grow(i))).contains(hint));
         }
     }
 

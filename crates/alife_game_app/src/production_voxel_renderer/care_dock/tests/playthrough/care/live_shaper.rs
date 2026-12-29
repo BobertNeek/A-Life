@@ -3,6 +3,16 @@
 use super::*;
 
 mod canopy;
+mod chime;
+
+fn saved_arch(village: &alife_world::Village) -> (u64, &alife_world::Piece) {
+    let (&id, p) = village
+        .pieces
+        .iter()
+        .find(|(_, p)| p.kind == "wind_chime_arch" && (82.5..94.5).contains(&p.x) && (188.5..192.5).contains(&p.z))
+        .expect("saved chime arch");
+    (id, p)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
@@ -38,6 +48,7 @@ pub(super) enum Step {
     PickPear,
     BagPear(WorldEntityId),
     Canopy(canopy::Step),
+    Chime(chime::Step),
 }
 
 pub(super) fn pictures(w: &mut World, labels: &[&str]) {
@@ -172,7 +183,17 @@ impl Walk {
         let wait = Stage::LiveShaper(step);
         if !matches!(
             step,
-            Resume | Open | Enter | Editor | Return | ReturnGarden | AimPear | PickPear | BagPear(_) | Canopy(_)
+            Resume
+                | Open
+                | Enter
+                | Editor
+                | Return
+                | ReturnGarden
+                | AimPear
+                | PickPear
+                | BagPear(_)
+                | Canopy(_)
+                | Chime(_)
         ) {
             assert!(!paused(w));
             assert_eq!(
@@ -216,13 +237,7 @@ impl Walk {
                     return wait;
                 }
                 let v = scene(w).village_snapshot();
-                let arch = v
-                    .pieces
-                    .values()
-                    .find(|p| {
-                        p.kind == "wind_chime_arch" && (82.5..94.5).contains(&p.x) && (188.5..192.5).contains(&p.z)
-                    })
-                    .expect("saved chime arch");
+                let (_, arch) = saved_arch(&v);
                 c.click(position(w, ground(w, arch.x, arch.z)));
                 self.before = Some(v);
                 Blocked
@@ -585,6 +600,7 @@ impl Walk {
                 Canopy(canopy::Step::Open)
             }
             Canopy(phase) => return canopy::advance(self, phase, w, c, tick),
+            Chime(phase) => return chime::advance(self, phase, w, c, tick),
         };
         Stage::LiveShaper(next)
     }
