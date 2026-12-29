@@ -652,6 +652,11 @@ impl Walk {
                     }
                     let mark = lead_marker(w).expect("paused lead has a visible destination");
                     assert!(mark.distance(c.at) < 4., "marker {mark:?} missed cursor {:?}", c.at);
+                    if !w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(text, visible)| {
+                        visible.get() && text.0.contains("Space to lead") && text.0.contains("let go")
+                    }) {
+                        self.missed_cues.push("the paused lead did not explain how to move or let go");
+                    }
                     shot(w, "04e-lead-aim");
                     eprintln!("pointing through obstacle at {goal:.3?} via {:?}", c.at);
                     c.tap(KeyCode::Space);

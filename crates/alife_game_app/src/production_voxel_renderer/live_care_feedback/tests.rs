@@ -264,6 +264,21 @@ fn care_receipt_validation_display_expiry_and_replacement_work() {
     let c = cues(&mut app);
     assert!(c.len() == 1 && icon(&app, c[0]) == "praise");
 
+    // Pausing just after a response freezes the bob. The icon still expires
+    // and the same receipt cannot flash again as play resumes.
+    let mut ux = super::super::care_dock::tests::ux();
+    ux.settings.paused = true;
+    ux.animation_speed = 1.0;
+    app.insert_resource(ux);
+    advance(&mut app, 2_000);
+    assert_eq!(app.world().get::<CareCue>(c[0]).unwrap().seconds, 0.);
+    advance(&mut app, 1_100);
+    assert!(cues(&mut app).is_empty());
+    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = false;
+    advance(&mut app, 100);
+    assert!(cues(&mut app).is_empty());
+    app.world_mut().remove_resource::<Fvr05ProductionUxStateResource>();
+
     // Tick reversal / world reload resets badge history so lower-tick care displays again.
     let mut earlier = cared_game();
     let (org2, ent2) = earlier.organism_entity_ids()[0];

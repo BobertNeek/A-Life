@@ -18,6 +18,7 @@ pub(super) struct CareCue {
     organism_id: OrganismId,
     shown_tick: u64,
     seconds: f32,
+    on_screen: f32,
 }
 
 #[derive(Component)]
@@ -308,7 +309,11 @@ pub(super) fn sync(
             if let Some((pose, receipt)) = showing {
                 if cue.shown_tick == receipt.applied_tick.raw() {
                     cue.seconds = advance_fvr04_animation_phase(cue.seconds, time.delta_secs(), speed, paused);
-                    if cue.seconds >= CARE_GLYPH_SECONDS {
+                    // Pause freezes the animal and the bob, not the lifetime of
+                    // a past response. A lingering thumb can look like a reply
+                    // to the next food offer, spoken word or leading gesture.
+                    cue.on_screen += time.delta_secs();
+                    if cue.seconds.max(cue.on_screen) >= CARE_GLYPH_SECONDS {
                         commands.entity(entity).despawn();
                         eligible.remove(&key);
                         continue;
@@ -347,6 +352,7 @@ pub(super) fn sync(
                     organism_id: OrganismId(organism_id),
                     shown_tick: receipt.applied_tick.raw(),
                     seconds: 0.0,
+                    on_screen: 0.0,
                 },
                 pose.transform(0.0),
                 Visibility::Inherited,

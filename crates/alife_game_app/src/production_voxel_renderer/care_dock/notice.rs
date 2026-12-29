@@ -401,13 +401,30 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     let shown;
     let mut message = "";
     let mut food_move = None;
+    let resume_lead;
     let inset = live.map_or(0., |l| (100 - l.display.safe_area_percent.clamp(85, 100)) as f32 * 0.005);
     if hidden {
         bites::sync(world, true);
     } else {
         let hand = world.get_resource::<god_hand::HandInteraction>();
         let active = if hand.is_some_and(|h| h.leading.is_some()) {
-            Some(if stalled { "Path blocked. Try leading around it." } else { "Release the right button to let go." })
+            Some(if paused {
+                use crate::player_settings::GameAction::PlayPause;
+                let key = settings.map_or_else(
+                    || PlayPause.default_slot().primary.map_or("Unbound", crate::player_settings::BindableKey::label),
+                    |s| s.first_key_label(PlayPause),
+                );
+                if key == "Unbound" {
+                    "Paused. Resume to lead. Release the right button to let go."
+                } else {
+                    resume_lead = format!("Paused. Press {key} to lead. Release the right button to let go.");
+                    resume_lead.as_str()
+                }
+            } else if stalled {
+                "Path blocked. Try leading around it."
+            } else {
+                "Release the right button to let go."
+            })
         } else if dock.garden_armed {
             Some("Click open soil where the green ring appears. Esc cancels.")
         } else if dock.feed_open {
@@ -530,6 +547,25 @@ mod tests {
         let (text, label) = w.query_filtered::<(&Text, &AccessibilityNode), With<Caption>>().single(w).unwrap();
         assert_eq!(label.is_hidden(), text.0.is_empty());
         text.0.clone()
+    }
+
+    #[test]
+    fn stationary_lead_explains_pause_and_keeps_release_discoverable() {
+        let size = Vec2::new(1280., 720.);
+        let mut app = super::super::tests::layout_app(size);
+        let w = app.world_mut();
+        w.init_resource::<god_hand::HandInteraction>();
+        w.resource_mut::<god_hand::HandInteraction>().leading = Some(WorldEntityId(3));
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        sync(w, size, false);
+        let hint = caption(w);
+        assert!(hint.contains("Paused") && hint.contains("Space") && hint.contains("let go"), "{hint}");
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = false;
+        sync(w, size, false);
+        assert_eq!(caption(w), "Release the right button to let go.");
+        w.resource_mut::<god_hand::HandInteraction>().leading = None;
+        sync(w, size, false);
+        assert_eq!(caption(w), "");
     }
 
     #[test]
