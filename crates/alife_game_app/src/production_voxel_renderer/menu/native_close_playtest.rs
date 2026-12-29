@@ -144,7 +144,7 @@ mod held_recovery {
         ProductionVoxelPresentationSet,
     };
     use alife_core::{Blake3Digest, BrainScaleTier, OrganismId, Tick, Vec3f, WorldEntityId};
-    use alife_world::{HeadlessWorld, HeadlessWorldSignatureDigest};
+    use alife_world::{HeadlessWorld, HeadlessWorldSignatureDigest, PortableSaveFile, TrackedObjectRegistrySaveState};
     use bevy::{
         app::{App, AppExit, First, Last},
         ecs::schedule::IntoScheduleConfigs,
@@ -344,6 +344,45 @@ mod held_recovery {
 
     fn vec3f_from_bits(bits: [u32; 3]) -> Vec3f {
         Vec3f::new(f32::from_bits(bits[0]), f32::from_bits(bits[1]), f32::from_bits(bits[2]))
+    }
+
+    fn restore_world_with_tracked_objects(
+        saved: &PortableSaveFile,
+        tracked_objects: impl IntoIterator<Item = TrackedObjectRegistrySaveState>,
+    ) -> (HeadlessWorldSignatureDigest, HeadlessWorld) {
+        // WorldSaveState owns the scene; each resident's tracked-object registry lives on
+        // its GPU brain checkpoint and is installed on admission just like live GPU restore.
+        let mut restored = saved.restore_headless_world().unwrap();
+        let scene_only = restored.canonical_signature_digest().unwrap();
+        restored.restore_tracked_object_states(tracked_objects).unwrap();
+        (scene_only, restored)
+    }
+
+    fn restore_gpu_checkpoint_world(saved: &PortableSaveFile) -> HeadlessWorld {
+        let mut tracked_records = 0;
+        let tracked_objects: Vec<_> = saved
+            .creatures
+            .iter()
+            .map(|c| {
+                let brain =
+                    c.gpu_brain.as_ref().expect("exact GPU checkpoint must include gpu_brain for every resident");
+                assert_eq!(brain.organism_id, c.organism_id);
+                assert_eq!(brain.checkpoint_tick, saved.world.tick);
+                assert!(brain.exact_cognitive_state.is_some());
+                assert_eq!(brain.tracked_objects.organism_id, c.organism_id);
+                tracked_records += brain.tracked_objects.records.len();
+                brain.tracked_objects.clone()
+            })
+            .collect();
+        assert!(tracked_records > 0, "persisted GPU checkpoint must retain grounded tracked-object records");
+        let (scene_only, restored) = restore_world_with_tracked_objects(saved, tracked_objects);
+        assert_eq!(restored.organism_registry().len(), saved.creatures.len());
+        assert_ne!(
+            restored.canonical_signature_digest().unwrap(),
+            scene_only,
+            "restored per-resident tracked-object registries must contribute to canonical world signature"
+        );
+        restored
     }
 
     fn runtime(w: &World) -> &crate::GpuLiveBrainRuntime {
@@ -829,8 +868,12 @@ mod held_recovery {
         let canonical = live.canonical_signature_digest().unwrap();
         let tracker = w.resource::<NativeCloseTracker>().clone();
         let mut out = tracker.0.lock().unwrap();
+        if let Some(previous) = out.post_release_canonical_digest {
+            assert_eq!(canonical, previous, "post-release canonical signature drifted while QuitSaving was active");
+        } else {
+            out.post_release_canonical_digest = Some(canonical);
+        }
         out.saw_quit_checkpoint = true;
-        out.post_release_canonical_digest = Some(canonical);
     }
 
     fn drive_reload(w: &mut World) {
@@ -1383,13 +1426,14 @@ mod held_recovery {
             "native-close save newborn position diverged from released ground"
         );
         assert_ne!(vec3f_bits(saved_obj.position), pre_close_raised_bits);
-        let restored_world = saved.restore_headless_world().unwrap();
+        let restored_world = restore_gpu_checkpoint_world(saved);
         assert_eq!(restored_world.player_held_object(), None);
         assert_eq!(vec3f_bits(restored_world.entity(entity_id).unwrap().position), expected_ground_bits);
-        assert_eq!(restored_world.canonical_signature_digest().unwrap(), post_release_canonical);
-        assert!(saved.creatures.iter().all(|c| {
-            c.gpu_brain.as_ref().is_some_and(|b| b.exact_cognitive_state.is_some() && b.checkpoint_tick == close_tick)
-        }));
+        assert_eq!(
+            restored_world.canonical_signature_digest().unwrap(),
+            post_release_canonical,
+            "native-close checkpoint canonical signature diverged from post-release live world"
+        );
         let nb_brain =
             saved.creatures.iter().find(|c| c.organism_id == organism_id).unwrap().gpu_brain.as_ref().unwrap();
         assert!(nb_brain.learning_transaction_generation >= pre_close_tx && nb_brain.life_statistics.is_some());
@@ -1515,5 +1559,86 @@ mod held_recovery {
                 );
             }
         }
+    }
+
+    #[test]
+    fn native_close_post_release_signature_requires_restored_tracked_objects() {
+        use alife_core::{HomeostaticSnapshot, SensorProfile};
+        use alife_world::{AssetManifest, HeadlessScenarioBuilder, RuntimeConfig};
+
+        let observers = [OrganismId(1), OrganismId(5)];
+        let mut world = HeadlessScenarioBuilder::new(HELD_SEED)
+            .agent("founder", observers[0], Vec3f::ZERO)
+            .food("near founder", Vec3f::new(0.5, 0.0, 0.0), 0.5)
+            .agent(NEWBORN_NAME, observers[1], Vec3f::new(4.0, 0.0, 0.0))
+            .food("near newborn", Vec3f::new(4.5, 0.0, 0.0), 0.5)
+            .build()
+            .unwrap();
+        let newborn_entity = world.entity_id(NEWBORN_NAME).unwrap();
+        let ground_bits = vec3f_bits(world.entity(newborn_entity).unwrap().position);
+        for id in observers {
+            world
+                .perception_frame_draft(
+                    id,
+                    Tick::ZERO,
+                    SensorProfile::GroundedTerrainVisionV1,
+                    HomeostaticSnapshot::baseline(Tick::ZERO),
+                )
+                .unwrap();
+        }
+        let raised = world.begin_player_hold(newborn_entity).unwrap();
+        assert_ne!(vec3f_bits(raised), ground_bits);
+        let held_save = PortableSaveFile::from_headless_world(
+            "pre-close-held",
+            &world,
+            RuntimeConfig::deterministic_default(world.seed(), BrainScaleTier::Standard2048),
+            AssetManifest::empty(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(world.release_player_hold().unwrap(), Some(newborn_entity));
+        assert_eq!(world.player_held_object(), None);
+        assert_eq!(vec3f_bits(world.entity(newborn_entity).unwrap().position), ground_bits);
+
+        let post_release_canonical = world.canonical_signature_digest().unwrap();
+        let rows = observers.map(|id| {
+            let row = world.tracked_objects().save_state(id).unwrap();
+            assert!(!row.records.is_empty());
+            row
+        });
+        let released_save = PortableSaveFile::from_headless_world(
+            "native-close-released",
+            &world,
+            RuntimeConfig::deterministic_default(world.seed(), BrainScaleTier::Standard2048),
+            AssetManifest::empty(),
+            Vec::new(),
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&(held_save, released_save, rows)).unwrap();
+        let (held_save, released_save, rows): (
+            PortableSaveFile,
+            PortableSaveFile,
+            [TrackedObjectRegistrySaveState; 2],
+        ) = serde_json::from_slice(&bytes).unwrap();
+
+        // Reproducing the reload-child failure: scene-only restore drops per-resident tracked
+        // objects, so its canonical digest disagrees with the live post-release world.
+        let (scene_only, restored_complete) = restore_world_with_tracked_objects(&released_save, rows.clone());
+        assert_ne!(scene_only, post_release_canonical);
+        assert_eq!(restored_complete.player_held_object(), None);
+        assert_eq!(vec3f_bits(restored_complete.entity(newborn_entity).unwrap().position), ground_bits);
+        assert_eq!(restored_complete.canonical_signature_digest().unwrap(), post_release_canonical);
+
+        // Omitting or mutating any resident's tracked-object state, or failing to release the
+        // hold before saving, must still fail canonical verification.
+        let (_, partial) = restore_world_with_tracked_objects(&released_save, [rows[0].clone()]);
+        assert_ne!(partial.canonical_signature_digest().unwrap(), post_release_canonical);
+        let mut mutated_rows = rows.clone();
+        mutated_rows[1].next_id += 1;
+        let (_, mutated) = restore_world_with_tracked_objects(&released_save, mutated_rows);
+        assert_ne!(mutated.canonical_signature_digest().unwrap(), post_release_canonical);
+        let (_, still_held) = restore_world_with_tracked_objects(&held_save, rows);
+        assert_eq!(still_held.player_held_object(), Some(newborn_entity));
+        assert_ne!(still_held.canonical_signature_digest().unwrap(), post_release_canonical);
     }
 }
