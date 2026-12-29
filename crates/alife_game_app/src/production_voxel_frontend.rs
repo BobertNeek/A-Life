@@ -2,6 +2,8 @@
 
 use std::fs;
 
+use alife_world::{PersistentVoxelWorldSaveState, PersistentVoxelWorldSnapshot};
+
 use crate::prelude::*;
 use crate::*;
 
@@ -1749,11 +1751,10 @@ fn preflight_source_inner(
             (cfg, save, gs)
         }
     };
-    let backend_state = production_save.require_voxel_backend()?;
+    let (backend_state, snapshot) = saved_terrain_view_with_state(&production_save)?;
     let voxel_backend_schema = Some(backend_state.schema.clone());
     let voxel_materialized_chunks = backend_state.materialized_chunk_count;
-    let snapshot = saved_terrain_view(&production_save)?;
-    let visible = visible_world_from_save(&production_save)?;
+    let object_count = restored_visible_object_count(&production_save)?;
     trace.transition(ProductionAppState::LoadOrCreateWorld)?;
     trace.transition(ProductionAppState::Running)?;
     if launch.dry_run || launch.smoke_seconds.is_some() {
@@ -1787,8 +1788,8 @@ fn preflight_source_inner(
         save_schema_version: production_save.schema_version,
         config_schema: config.schema,
         config_schema_version: config.schema_version,
-        object_count: visible.object_count,
-        creature_count: visible.kind_count(WorldObjectKind::Agent),
+        object_count,
+        creature_count: saved_residents(&production_save),
         asset_count: manifest.entries.len(),
         voxel_backend_schema,
         voxel_visible_chunk_signatures: snapshot.visible_chunks.len(),
@@ -2054,11 +2055,16 @@ fn persistent_profile_id(p: ProductionFrontendProfileId) -> PersistentVoxelProfi
     }
 }
 
-pub(crate) fn saved_terrain_view(
+#[cfg(any(feature = "bevy-app", test))]
+pub(crate) fn saved_terrain_view(save: &PortableSaveFile) -> Result<PersistentVoxelWorldSnapshot, GameAppShellError> {
+    saved_terrain_view_with_state(save).map(|(_, snapshot)| snapshot)
+}
+
+fn saved_terrain_view_with_state(
     save: &PortableSaveFile,
-) -> Result<alife_world::PersistentVoxelWorldSnapshot, GameAppShellError> {
-    let backend_state = save.require_voxel_backend()?;
-    let backend = PersistentVoxelWorldBackend::from_save_state(backend_state.clone())?;
+) -> Result<(&PersistentVoxelWorldSaveState, PersistentVoxelWorldSnapshot), GameAppShellError> {
+    let backend = PersistentVoxelWorldBackend::view_from_save(save)?;
+    let backend_state = backend.state();
     let anchors = backend_state
         .creature_anchors
         .iter()
@@ -2073,7 +2079,7 @@ pub(crate) fn saved_terrain_view(
         .map(|b| b.tile)
         .or_else(|| backend_state.world_resource_refs.first().map(|r| r.tile))
         .unwrap_or(alife_world::VoxelTileCoord::new(0, 0));
-    Ok(backend.snapshot_for_view(&anchors, Some(focus))?)
+    Ok((backend_state, backend.snapshot_for_view(&anchors, Some(focus))?))
 }
 
 #[cfg(test)]
@@ -2440,6 +2446,98 @@ mod tests {
     }
 
     #[test]
+    fn saved_terrain_view_matches_owned_snapshot_with_residents_and_edits() {
+        use alife_world::{VoxelBiomeId, VoxelTerrainMaterialId, VoxelTileEdit};
+
+        let mut save = crate::tests::fixtures::current_scene_save(&production_fixture_root(), 2);
+        let mut owned =
+            PersistentVoxelWorldBackend::from_world_save(&save.world, PersistentVoxelProfileId::MinimumSettings30x30)
+                .unwrap();
+        let initial = owned.to_save_state().unwrap();
+        let anchors: Vec<_> = initial
+            .creature_anchors
+            .iter()
+            .map(|a| CreatureWorldAnchor::new(a.stable_id, Vec3f::new(a.tile.x as f32, 0.0, a.tile.z as f32)).unwrap())
+            .collect();
+        owned
+            .apply_tile_edit(VoxelTileEdit {
+                tile: initial.creature_anchors[0].tile,
+                material: VoxelTerrainMaterialId::CultivatedResource,
+                biome: VoxelBiomeId::ResourceGrove,
+                elevation_delta: 2,
+                resource_bias_override: Some(0.95),
+                hazard_pressure_override: Some(0.0),
+                author_stable_id: None,
+                reason: "garden".into(),
+            })
+            .unwrap();
+        save.world.voxel_backend = Some(owned.to_save_state().unwrap());
+        let view = saved_terrain_view(&save).unwrap();
+        assert_eq!(view, owned.snapshot_for_anchors(&anchors).unwrap());
+        assert_eq!(view.creatures, initial.creature_anchors);
+        assert_eq!(view.dirty_regions.len(), 1);
+        assert!(view.visible_chunks.iter().any(|chunk| chunk.saved_edit_count == 1));
+
+        // Renderer admission must still rebuild a valid but stale same-profile projection.
+        let profile = ProductionFrontendProfileId::MinimumSettings30x30;
+        let expected =
+            PersistentVoxelWorldBackend::from_save_state(initial).unwrap().snapshot_for_anchors(&anchors).unwrap();
+        save.world.voxel_backend.as_mut().unwrap().creature_anchors.clear();
+        let projected = production_voxel_save_with_population_validated(save.clone(), profile, 2).unwrap();
+        assert_eq!(saved_terrain_view(&projected).unwrap(), expected);
+        save.world.voxel_backend.as_mut().unwrap().saved_edits[0].reason.clear();
+        assert!(matches!(
+            production_voxel_save_with_population_validated(save, profile, 2),
+            Err(GameAppShellError::Persistence(PersistenceError::Contract(_)))
+        ));
+    }
+
+    #[test]
+    fn saved_terrain_view_tracks_empty_focus_and_rejects_damaged_state() {
+        use alife_world::VoxelTileCoord;
+
+        let mut save = crate::tests::fixtures::current_scene_save(&production_fixture_root(), 0);
+        let profile = PersistentVoxelProfileId::MinimumSettings30x30;
+        let mut state =
+            PersistentVoxelWorldBackend::from_world_save(&save.world, profile).unwrap().to_save_state().unwrap();
+        let resource = VoxelTileCoord::new(-100, 150);
+        state.world_resource_refs[0].tile = resource;
+        state.world_resource_refs[0].chunk = alife_world::VoxelChunkCoord::for_tile(16, resource);
+        let owned = PersistentVoxelWorldBackend::from_save_state(state.clone()).unwrap();
+        save.world.voxel_backend = Some(state);
+        let check = |save: &PortableSaveFile, focus| {
+            let view = saved_terrain_view(save).unwrap();
+            assert_eq!(view, owned.snapshot_for_view(&[], Some(focus)).unwrap());
+            assert!(view.creatures.is_empty() && view.lookup_tile(focus).is_some());
+        };
+        check(&save, resource);
+        let orchard = VoxelTileCoord::new(79, 251);
+        for tile in [orchard, VoxelTileCoord::new(12, 34)] {
+            save.world.ecology.orchard_beds.push(alife_world::orchard::OrchardBed {
+                tile,
+                cycle_started: save.world.tick,
+                watered: false,
+                last_fruit: None,
+                offered: false,
+            });
+        }
+        check(&save, orchard);
+        save.world.ecology.orchard_beds.clear();
+        save.world.voxel_backend.as_mut().unwrap().world_resource_refs.clear();
+        check(&save, VoxelTileCoord::new(0, 0));
+        save.world.voxel_backend.as_mut().unwrap().materialized_chunk_count += 1;
+        assert!(matches!(
+            saved_terrain_view(&save),
+            Err(GameAppShellError::Persistence(PersistenceError::Contract(_)))
+        ));
+        save.world.voxel_backend = None;
+        assert!(matches!(
+            saved_terrain_view(&save),
+            Err(GameAppShellError::Persistence(PersistenceError::MigrationUnsupported { .. }))
+        ));
+    }
+
+    #[test]
     fn a_saved_sanctuary_can_be_empty_without_synthesizing_or_deleting_residents() {
         let root = production_fixture_root();
         let mut empty = crate::tests::fixtures::current_scene_save(&root, 0);
@@ -2667,6 +2765,8 @@ mod tests {
         let migrated = production_voxel_save_with_population(reloaded, &root, profile, 1).unwrap();
         assert_eq!(migrated.world.player_hold, save.world.player_hold);
         let visible = visible_world_from_save(&migrated).unwrap();
+        assert_eq!(restored_visible_object_count(&migrated).unwrap(), visible.object_count);
+        assert_eq!(saved_residents(&migrated), visible.kind_count(WorldObjectKind::Agent));
         assert_eq!(visible.kind_count(WorldObjectKind::Agent), 1);
         let restored_world = migrated.restore_headless_world().unwrap();
         assert_eq!(restored_world.player_held_object(), Some(entity_id));
@@ -2686,6 +2786,7 @@ mod tests {
         // Corrupt player_hold must be rejected on restore/visible projection.
         let mut bad_hold = migrated.clone();
         bad_hold.world.player_hold.as_mut().unwrap().object_id = WorldEntityId(999_999);
+        assert!(restored_visible_object_count(&bad_hold).is_err());
         assert!(visible_world_from_save(&bad_hold).is_err());
 
         // Stripping creature summaries while canonical organism records remain

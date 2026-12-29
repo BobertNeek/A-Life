@@ -1251,8 +1251,18 @@ pub(super) struct ObserverSightCache {
     boxes: Vec<[f32; 6]>,
 }
 
+// Shaping and care placement happen outside the exclusive motor batch.
+// Only keep fixture membership and geometry here. Actions can change the
+// physical objects between sweeps, including their grip and position.
+#[derive(Debug, Clone)]
+struct MotorMasonry {
+    kilns: Vec<(u64, f32)>,
+    hearths: Vec<(u64, Piece)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct HeadlessMotorCache {
+    masonry: std::sync::OnceLock<MotorMasonry>,
     pub(super) obstacles: Vec<u64>,
     pub(super) static_obstacle_cells: SpatialCellMap<u64>,
     pub(super) max_obstacle_radius: f32,
@@ -4063,6 +4073,18 @@ impl HeadlessWorld {
         }
     }
     pub(crate) fn from_save_state(state: &crate::WorldSaveState) -> Result<Self, ScaffoldContractError> {
+        Self::validate_saved_hold(state)?;
+        let terrain = crate::WorldTerrain::restore(state.terrain, state.terrain_state.as_ref())?;
+        Self::restore_world_parts(state, terrain)
+    }
+
+    pub(crate) fn from_portable_world(state: &crate::WorldSaveState) -> Result<Self, crate::PersistenceError> {
+        let terrain = state.validate_with_terrain()?;
+        Self::validate_saved_hold(state)?;
+        Ok(Self::restore_world_parts(state, terrain)?)
+    }
+
+    fn validate_saved_hold(state: &crate::WorldSaveState) -> Result<(), ScaffoldContractError> {
         if let Some(hold) = &state.player_hold {
             hold.last_ground.validate()?;
             let object =
@@ -4077,7 +4099,13 @@ impl HeadlessWorld {
                 return Err(ScaffoldContractError::InvalidId);
             }
         }
-        let terrain = crate::WorldTerrain::restore(state.terrain, state.terrain_state.as_ref())?;
+        Ok(())
+    }
+
+    fn restore_world_parts(
+        state: &crate::WorldSaveState,
+        terrain: Option<crate::WorldTerrain>,
+    ) -> Result<Self, ScaffoldContractError> {
         if state.island_climate.is_some_and(|climate| {
             terrain.as_ref().is_none_or(|terrain| terrain.binding() != crate::island_v2_terrain().binding())
                 || u64::from(climate.start_offset) >= crate::ISLAND_DAY_TICKS
@@ -8658,7 +8686,9 @@ impl HeadlessWorld {
     ) -> Option<WorldEntityId> {
         // Kilns remain care tokens and hearths retain their heat source.
         // Rank their masonry alongside ordinary obstacles in both motor paths.
-        let masonry = self.masonry_hit(start, end, body_radius, |a, b| motion_sphere_entry(a, b, Vec3f::ZERO, 1.));
+        let masonry = self.masonry_hit_cached(start, end, body_radius, motor_cache, |a, b| {
+            motion_sphere_entry(a, b, Vec3f::ZERO, 1.)
+        });
         if let Some(cache) = motor_cache {
             let reach = distance(start, end) + body_radius;
             cache

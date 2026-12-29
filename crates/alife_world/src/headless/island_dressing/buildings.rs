@@ -88,28 +88,72 @@ impl HeadlessWorld {
         radius: f32,
         hit: impl Fn(Vec3f, Vec3f) -> Option<f64>,
     ) -> Option<(f64, WorldEntityId)> {
+        self.masonry_hit_cached(start, end, radius, None, hit)
+    }
+
+    pub(in crate::headless) fn masonry_hit_cached(
+        &self,
+        start: Vec3f,
+        end: Vec3f,
+        radius: f32,
+        cache: Option<&HeadlessMotorCache>,
+        hit: impl Fn(Vec3f, Vec3f) -> Option<f64>,
+    ) -> Option<(f64, WorldEntityId)> {
+        fn kilns(state: &IslandDressingState) -> impl Iterator<Item = (u64, f32)> + '_ {
+            state
+                .care
+                .iter()
+                .filter_map(|(&id, care)| (care.kind == IslandCareKind::Incubator).then_some((id, care.scale)))
+        }
+        fn hearths(village: &Village) -> impl Iterator<Item = (u64, &Piece)> {
+            village.pieces.iter().filter_map(|(&id, p)| {
+                (p.kind == "hearth_pavilion" && !village.forming.contains_key(&id)).then_some((id, p))
+            })
+        }
+
         let state = self.island_dressing_state()?;
+        let Some(cache) = cache else {
+            return self.masonry_hit_from(start, end, radius, hit, kilns(state), hearths(&self.village_snapshot()));
+        };
+        // A batch without a sweep never walks the village. In particular,
+        // reconstruct a legacy village without a saved layout at most once.
+        let fixtures = cache.masonry.get_or_init(|| MotorMasonry {
+            kilns: kilns(state).collect(),
+            hearths: hearths(&self.village_snapshot()).map(|(id, p)| (id, p.clone())).collect(),
+        });
+        self.masonry_hit_from(
+            start,
+            end,
+            radius,
+            hit,
+            fixtures.kilns.iter().copied(),
+            fixtures.hearths.iter().map(|(id, p)| (*id, p)),
+        )
+    }
+
+    fn masonry_hit_from<'a>(
+        &self,
+        start: Vec3f,
+        end: Vec3f,
+        radius: f32,
+        hit: impl Fn(Vec3f, Vec3f) -> Option<f64>,
+        kilns: impl Iterator<Item = (u64, f32)>,
+        hearths: impl Iterator<Item = (u64, &'a Piece)>,
+    ) -> Option<(f64, WorldEntityId)> {
         // The finished Kiln is rendered from the live care token. Its stone
         // base reaches 0.659 m and the door jambs reach 0.737 m at unit scale.
-        let kilns = state.care.iter().filter_map(|(&id, care)| {
-            if care.kind != IslandCareKind::Incubator {
-                return None;
-            }
+        let kilns = kilns.filter_map(|(id, scale)| {
             let o = self.entity(WorldEntityId(id))?;
             if o.consumed || o.carried_by.is_some() || self.player_held_object() == Some(o.id) {
                 return None;
             }
-            let r = 0.74 * care.scale + radius;
+            let r = 0.74 * scale + radius;
             let local = |at: Vec3f| Vec3f::new((at.x - o.position.x) / r, 0., (at.z - o.position.z) / r);
             hit(local(start), local(end)).map(|t| (t, o.id))
         });
         // The hearth stones span x=-1.38..1.32, z=-1.24..0.52 about the
         // coals. Fit the low masonry, excluding the roof, in pavilion space.
-        let village = self.village_snapshot();
-        let hearths = village.pieces.iter().filter_map(|(&id, p)| {
-            if p.kind != "hearth_pavilion" || village.forming.contains_key(&id) {
-                return None;
-            }
+        let hearths = hearths.filter_map(|(id, p)| {
             let (s, c) = p.yaw.sin_cos();
             let local = |at: Vec3f| {
                 let (x, z) = (at.x - p.x, at.z - p.z);
@@ -249,5 +293,105 @@ impl HeadlessWorld {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn island() -> HeadlessWorld {
+        let mut world = HeadlessWorld::new(26);
+        world.enable_island_v2_for_new_game().unwrap();
+        world
+    }
+
+    fn sweep(batch: &HeadlessMotorBatch<'_>, start: Vec3f, end: Vec3f, radius: f32) -> Option<WorldEntityId> {
+        assert_eq!(
+            batch.first_motion_blocker_with_radius_cached(start, end, radius, Some(&batch.cache)),
+            batch.first_motion_blocker_with_radius(start, end, radius)
+        );
+        assert!(batch.cache.masonry.get().is_some());
+        let hit = |a, b| motion_sphere_entry(a, b, Vec3f::ZERO, 1.);
+        let cached = batch.masonry_hit_cached(start, end, radius, Some(&batch.cache), hit);
+        let direct = batch.masonry_hit(start, end, radius, hit);
+        let bits = |(t, id): (f64, WorldEntityId)| (t.to_bits(), id);
+        assert_eq!(cached.map(bits), direct.map(bits));
+        cached.map(|(_, id)| id)
+    }
+
+    #[test]
+    fn motor_masonry_rebuilds_after_shaping_and_handles_legacy_layout() {
+        let mut world = island();
+        let fire = world.entity_id("island-landmark-pavilion_hearth").unwrap();
+        let v = world.village_snapshot();
+        let (&id, pavilion) = v.pieces.iter().find(|(_, p)| p.kind == "hearth_pavilion").unwrap();
+        let check = |world: &mut HeadlessWorld, expected: Option<WorldEntityId>| {
+            let batch = world.begin_registered_motor_batch().unwrap();
+            assert!(batch.cache.masonry.get().is_none());
+            let a = Vec3f::new(93.36, 0., 182.99);
+            let b = Vec3f::new(94.139, 0., 182.99);
+            assert_eq!(sweep(&batch, a, b, batch.locomotion_body_radius()), expected);
+            let fixtures = batch.cache.masonry.get().unwrap();
+            assert_eq!(fixtures.hearths.len(), expected.is_some() as usize);
+            assert_eq!(fixtures.kilns.len(), 1);
+            for radius in [0., 0.25, 0.5] {
+                let _ = sweep(&batch, b, a, radius);
+            }
+        };
+        check(&mut world, Some(fire));
+        let mut legacy = world.clone();
+        legacy.dressing_mut().village = None;
+        check(&mut legacy, Some(fire));
+
+        world
+            .shape_island(Shape::Grow {
+                kind: "hearth_oak".into(),
+                center: [110.5, 83.5],
+                radius: 6.,
+                density: 1.,
+                erase: false,
+            })
+            .unwrap();
+        assert!(world.village_snapshot().pieces.values().any(Piece::tree));
+        world.shape_island(Shape::Remove(id)).unwrap();
+        check(&mut world, None);
+        world.shape_island(Shape::Place(pavilion.clone(), None)).unwrap();
+        let replacement = world.village_snapshot().latest();
+        check(&mut world, None);
+        world.advance_shaping(3., Some(replacement), None).unwrap();
+        let new_fire = world.entity_id(&format!("village-{replacement}")).unwrap();
+        check(&mut world, Some(new_fire));
+    }
+
+    #[test]
+    fn motor_masonry_rereads_live_objects_and_breaks_ties_by_id() {
+        let mut world = island();
+        let kiln = world.entity_id(&Building::Kiln.site().id).unwrap();
+        let fire = world.entity_id("island-landmark-pavilion_hearth").unwrap();
+        let center = world.entity(kiln).unwrap().position;
+        let coals = world.entity(fire).unwrap().position;
+        let batch = world.begin_registered_motor_batch().unwrap();
+        let at = |x: f32| Vec3f::new(center.x + x, center.y, center.z);
+        assert_eq!(sweep(&batch, at(-1.2), at(1.2), 0.1), Some(kiln));
+        assert_eq!(sweep(&batch, at(0.1), at(1.2), 0.1), None);
+
+        // Inject even normally nonportable states to exercise each live filter
+        // without changing the production rules for picking up a kiln.
+        batch.world.objects.get_mut(&kiln.raw()).unwrap().carried_by = Some(OrganismId(1));
+        assert_eq!(sweep(&batch, center, center, 0.), None);
+        batch.world.objects.get_mut(&kiln.raw()).unwrap().carried_by = None;
+        batch.world.player_hold = Some(player_hand::PlayerHold { object_id: kiln, last_ground: center });
+        assert_eq!(sweep(&batch, center, center, 0.), None);
+        batch.world.player_hold = None;
+        batch.world.objects.get_mut(&kiln.raw()).unwrap().position = coals;
+        assert_eq!(sweep(&batch, center, center, 0.), None);
+        let first = if kiln.raw() < fire.raw() { kiln } else { fire };
+        assert_eq!(sweep(&batch, coals, coals, 0.), Some(first));
+        assert_eq!(batch.first_motion_blocker_with_radius_cached(coals, coals, 0., Some(&batch.cache)), Some(first));
+        batch.world.objects.get_mut(&kiln.raw()).unwrap().consumed = true;
+        assert_eq!(sweep(&batch, coals, coals, 0.), Some(fire));
+        batch.world.objects.get_mut(&fire.raw()).unwrap().consumed = true;
+        assert_eq!(sweep(&batch, coals, coals, 0.), None);
     }
 }

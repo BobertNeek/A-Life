@@ -499,15 +499,23 @@ impl PersistentVoxelWorldBackend {
         state.validate()?;
         Ok(state)
     }
+    /// Validate the saved backend once and borrow it for read-only projections.
+    pub fn view_from_save(
+        save: &crate::PortableSaveFile,
+    ) -> Result<PersistentVoxelWorldView<'_>, crate::PersistenceError> {
+        Ok(PersistentVoxelWorldView { state: save.require_voxel_backend()? })
+    }
+    fn view(&self) -> PersistentVoxelWorldView<'_> {
+        PersistentVoxelWorldView { state: &self.state }
+    }
     pub fn virtual_chunk_count(&self) -> u64 {
-        let width = i64::from(self.state.profile_budget.virtual_half_extent_chunks) * 2 + 1;
-        (width * width) as u64
+        self.view().virtual_chunk_count()
     }
     pub fn apply_tile_edit(&mut self, edit: VoxelTileEdit) -> Result<(), ScaffoldContractError> {
         self.state.validate()?;
         edit.validate()?;
         let chunk = VoxelChunkCoord::for_tile(self.state.profile_budget.chunk_tile_size, edit.tile);
-        procedural_chunk_summary(self.procedural_config(), chunk.into())?;
+        procedural_chunk_summary(self.view().procedural_config(), chunk.into())?;
         let next_generation = self
             .state
             .dirty_regions
@@ -537,7 +545,8 @@ impl PersistentVoxelWorldBackend {
         Ok(())
     }
     pub fn chunk_signature(&self, coord: VoxelChunkCoord) -> Result<VoxelChunkSignature, ScaffoldContractError> {
-        Ok(self.chunk_metadata(coord, self.dirty_generation(coord))?.signature)
+        let view = self.view();
+        Ok(view.chunk_metadata(coord, view.dirty_generation(coord))?.signature)
     }
     pub fn snapshot_for_anchors(
         &self,
@@ -548,6 +557,29 @@ impl PersistentVoxelWorldBackend {
 
     /// A player can look at the landscape after its last resident is gone.
     /// An observing tile activates only terrain, never an artificial creature or its content.
+    pub fn snapshot_for_view(
+        &self,
+        anchors: &[CreatureWorldAnchor],
+        empty_focus: Option<VoxelTileCoord>,
+    ) -> Result<PersistentVoxelWorldSnapshot, ScaffoldContractError> {
+        self.view().snapshot_for_view(anchors, empty_focus)
+    }
+}
+
+/// A read-only projection over an owned backend or a validated save.
+pub struct PersistentVoxelWorldView<'a> {
+    state: &'a PersistentVoxelWorldSaveState,
+}
+
+impl<'a> PersistentVoxelWorldView<'a> {
+    pub fn state(&self) -> &'a PersistentVoxelWorldSaveState {
+        self.state
+    }
+    fn virtual_chunk_count(&self) -> u64 {
+        let width = i64::from(self.state.profile_budget.virtual_half_extent_chunks) * 2 + 1;
+        (width * width) as u64
+    }
+    /// Uses the same terrain-only fallback as [`PersistentVoxelWorldBackend::snapshot_for_view`].
     pub fn snapshot_for_view(
         &self,
         anchors: &[CreatureWorldAnchor],
@@ -667,11 +699,14 @@ impl PersistentVoxelWorldBackend {
     fn procedural_config(&self) -> ProceduralWorldConfig {
         self.state.profile_budget.procedural_config(self.state.world_seed)
     }
+}
+
+impl PersistentVoxelWorldBackend {
     fn active_chunk_coords(
         &self,
         anchors: &[CreatureWorldAnchor],
     ) -> Result<Vec<VoxelChunkCoord>, ScaffoldContractError> {
-        let activation = activate_procedural_chunks_around_creatures(self.procedural_config(), anchors)?;
+        let activation = activate_procedural_chunks_around_creatures(self.view().procedural_config(), anchors)?;
         let mut coords =
             activation.active_chunks.into_iter().map(|chunk| VoxelChunkCoord::from(chunk.coord)).collect::<Vec<_>>();
         coords.sort();
@@ -683,7 +718,7 @@ impl PersistentVoxelWorldBackend {
         coord: VoxelChunkCoord,
         dirty_generation: u64,
     ) -> Result<(), ScaffoldContractError> {
-        let metadata = self.chunk_metadata(coord, dirty_generation)?;
+        let metadata = self.view().chunk_metadata(coord, dirty_generation)?;
         if let Some(existing) = self.state.materialized_chunks.iter_mut().find(|chunk| chunk.coord == coord) {
             *existing = metadata;
         } else {
@@ -696,6 +731,9 @@ impl PersistentVoxelWorldBackend {
         self.state.materialized_chunk_count = self.state.materialized_chunks.len();
         Ok(())
     }
+}
+
+impl PersistentVoxelWorldView<'_> {
     fn chunk_metadata(
         &self,
         coord: VoxelChunkCoord,
@@ -762,6 +800,9 @@ impl PersistentVoxelWorldBackend {
             .max()
             .unwrap_or(0)
     }
+}
+
+impl PersistentVoxelWorldBackend {
     fn creature_anchor_for_object(
         &self,
         object: &WorldObjectSaveState,

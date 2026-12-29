@@ -87,22 +87,30 @@ pub fn load_visible_world_from_p34_save(
     visible_world_from_save(&save)
 }
 
-pub fn visible_world_from_save(save: &PortableSaveFile) -> Result<VisibleWorldPresentation, GameAppShellError> {
+/// Preflight needs counts, but must still reject malformed restored state, including
+/// a hand holding a missing entity. Only presentation consumers need sorted copies.
+pub(crate) fn restored_visible_object_count(save: &PortableSaveFile) -> Result<usize, GameAppShellError> {
     let restored = save.restore_headless_world()?;
-    let mut objects =
-        save.world.objects.iter().map(VisibleWorldObjectPresentation::from_save_object).collect::<Vec<_>>();
-    objects.sort_by_key(|object| object.stable_id.raw());
-    if objects.len() != restored.object_count() {
+    let count = save.world.objects.len();
+    if count != restored.object_count() {
         return Err(GameAppShellError::VisibleWorldMismatch {
             message: "visible object count must match restored headless world",
         });
     }
+    Ok(count)
+}
+
+pub fn visible_world_from_save(save: &PortableSaveFile) -> Result<VisibleWorldPresentation, GameAppShellError> {
+    let object_count = restored_visible_object_count(save)?;
+    let mut objects =
+        save.world.objects.iter().map(VisibleWorldObjectPresentation::from_save_object).collect::<Vec<_>>();
+    objects.sort_by_key(|object| object.stable_id.raw());
     Ok(VisibleWorldPresentation {
         schema: G02_VISIBLE_WORLD_SCHEMA,
         schema_version: G02_VISIBLE_WORLD_SCHEMA_VERSION,
         save_id: save.save_id.clone(),
         seed: save.deterministic_seed,
-        object_count: objects.len(),
+        object_count,
         objects,
     })
 }

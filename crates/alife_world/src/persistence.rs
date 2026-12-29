@@ -2156,6 +2156,12 @@ impl WorldSaveState {
         Ok(registered)
     }
     fn validate(&self) -> Result<(), PersistenceError> {
+        self.validate_with_terrain().map(drop)
+    }
+
+    /// Terrain restoration is itself part of validation. Keep the checked surface
+    /// for the world being constructed from this exact snapshot.
+    pub(crate) fn validate_with_terrain(&self) -> Result<Option<crate::WorldTerrain>, PersistenceError> {
         if self.seed == 0 {
             return Err(PersistenceError::InvalidConfig { field: "world.seed", message: "world seed must be nonzero" });
         }
@@ -2251,7 +2257,7 @@ impl WorldSaveState {
         let habitat_creatures =
             self.habitats.memberships().iter().map(|membership| membership.organism_id).collect::<Vec<_>>();
         self.habitats.validate_at_tick(&habitat_creatures, self.tick)?;
-        Ok(())
+        Ok(terrain)
     }
     pub(crate) fn validate_last_player_gift(&self) -> Result<(), ScaffoldContractError> {
         let Some(id) = self.last_player_gift else {
@@ -2344,8 +2350,7 @@ impl WorldSaveState {
         Ok(())
     }
     fn restore(&self) -> Result<HeadlessWorld, PersistenceError> {
-        self.validate()?;
-        Ok(HeadlessWorld::from_save_state(self)?)
+        HeadlessWorld::from_portable_world(self)
     }
 }
 
@@ -2626,6 +2631,7 @@ mod terrain_persistence_tests {
         let mut decoded: WorldSaveState = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
         let mut restored = decoded.restore().unwrap();
         assert_eq!(restored.terrain_binding(), world.terrain_binding());
+        assert_eq!(restored.save_state(), HeadlessWorld::from_save_state(&decoded).unwrap().save_state());
         assert_eq!(restored.terrain().unwrap().surface().data(), data);
         assert_eq!(restored.terrain().unwrap().limits(), limits);
         assert_eq!(restored.canonical_signature_digest().unwrap(), world.canonical_signature_digest().unwrap());
