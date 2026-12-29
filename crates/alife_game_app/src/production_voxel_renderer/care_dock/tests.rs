@@ -521,23 +521,65 @@ fn vocal_source_override_honors_real_source_while_direct_care_stays_accessible()
     assert_eq!(port.calls.last(), Some(&Call::Care(OrganismId(1), Vec3f::ZERO, alife_world::PlayerInteractionV1::Pet)));
 }
 
+fn serving_rock(world: &mut HeadlessWorld, label: &str, position: Vec3f, radius: f32) -> WorldEntityId {
+    world
+        .editor_spawn_object(alife_world::WorldEditorSpawnSpec {
+            label: label.into(),
+            kind: WorldObjectKind::Obstacle,
+            organism_id: None,
+            position,
+            nutrition: 0.,
+            hazard_pain: 0.,
+            radius,
+            token_id: None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn harvest_requires_a_clear_approach_before_moving_the_picked_pear() {
+    let mut world = authoritative_world();
+    let id = world.entity_id("agent").unwrap();
+    let bed = VoxelTileCoord::new(4, 4);
+    world.tend_orchard(bed).unwrap();
+    for _ in 0..440 {
+        world.try_advance_tick().unwrap();
+    }
+    let alife_world::orchard::OrchardReceipt::Picked(pear) = world.tend_orchard(bed).unwrap() else {
+        panic!("expected ripe fruit");
+    };
+    let original = world.entity(pear).unwrap().position;
+    let start = world.entity(id).unwrap().position;
+    let first = VoxelTileCoord::new(1, 0);
+    assert_eq!(harvest_tile(&world, id), Some(first));
+
+    // The forward tile is valid soil, but a rock bisects the walk to it.
+    serving_rock(&mut world, "midway", Vec3f::new(0.75, 0.25, 0.), 0.2);
+    serving_rock(&mut world, "left", Vec3f::new(-0.5, 1.5, 0.), 0.2);
+    serving_rock(&mut world, "right", Vec3f::new(-0.5, -1.5, 0.), 0.2);
+    let last = serving_rock(&mut world, "last gap", Vec3f::new(0.5, -0.5, 0.), 0.2);
+    let across = world.orchard_fruit_landing(id, first).unwrap();
+    assert!(!world.route_segment_is_clear(start, across));
+    assert_eq!(harvest_tile(&world, id), None);
+    assert_eq!(world.entity(pear).unwrap().position, original);
+    assert_eq!(world.orchard_offering(id), Some(pear));
+
+    world.editor_remove_object(last).unwrap();
+    let tile = harvest_tile(&world, id).unwrap();
+    assert_eq!(tile, VoxelTileCoord::new(0, -1));
+    assert_eq!(world.offer_orchard_fruit(id, tile).unwrap(), pear);
+    let placed = world.entity(pear).unwrap();
+    assert_eq!(placed.position, Vec3f::new(0.5, -0.5, 0.));
+    assert!(world.route_segment_is_clear(start, placed.position));
+    assert!(!placed.consumed);
+}
+
 #[test]
 fn harvest_tries_the_next_clear_tile_when_the_first_is_too_close_to_rock() {
     let mut world = authoritative_world();
     let id = world.entity_id("agent").unwrap();
     let t = harvest_tile(&world, id).unwrap();
-    world
-        .editor_spawn_object(alife_world::WorldEditorSpawnSpec {
-            label: "rock by the serving spot".into(),
-            kind: WorldObjectKind::Obstacle,
-            organism_id: None,
-            position: Vec3f::new(t.x as f32 + 1.6, t.z as f32 + 0.5, 0.0),
-            nutrition: 0.,
-            hazard_pain: 0.,
-            radius: 0.8,
-            token_id: None,
-        })
-        .unwrap();
+    serving_rock(&mut world, "rock by the serving spot", Vec3f::new(t.x as f32 + 1.6, t.z as f32 + 0.5, 0.0), 0.8);
     assert!(tile_accepts_offering(&world, t));
     assert!(world.orchard_fruit_landing(id, t).is_none());
     let clear = harvest_tile(&world, id).unwrap();

@@ -314,7 +314,7 @@ pub(super) fn drive_with_shortcut(
         let soil = if let Plan::Soil(t, _) = p { Some(t) } else { None };
         if let (true, false, Plan::Offer(id)) = (tool, dock.garden_armed, p) {
             let Some(tile) = care_dock::harvest_tile(runtime.world(), id) else {
-                dock.garden_note("No room for fruit here. Try a creature on open ground.");
+                dock.garden_note("Pear not moved. Try again when the creature is on open ground.");
                 ux.last_error = Some("No clear place for this offering".into());
                 return;
             };

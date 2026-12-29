@@ -110,14 +110,19 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
             }),
         Page::Care => format!(
             "Select a creature or the ground. Open the apple and pick a food.{}\n\n\
-             Select soil and use the garden tool to plant, water sprouts and pick pears. Select a nearby creature to offer a pear. {} finds beds.\n\n\
+             Select soil and use the garden tool to plant, water sprouts and pick pears. Select a nearby creature to offer a pear.\n\n\
+             Click the sprout on the top bar{} to open Garden. Choose a bed with the arrows, then click Visit Bed in the middle.\n\n\
              Open the speech bubble to type or pick words. Enter sends from the selected spot. Nearby creatures can hear you.\n\n\
              {} pauses or resumes life on the island.",
             match key(Fieldglass) {
                 "Unbound" => String::new(),
                 k => format!(" {k} finds the last food or toy you gave."),
             },
-            shortcut(GardenSurvey, "The garden survey"), shortcut(PlayPause, "The pause button")),
+            match key(GardenSurvey) {
+                "Unbound" => String::new(),
+                k => format!(" or press {k}"),
+            },
+            shortcut(PlayPause, "The pause button")),
         Page::Island => format!(
             "Choose Create ball in Studio. Set it down if held. At the Kiln, choose Load ball, then Fire to awaken a creature.\n\n\
              Drag items to the satchel. {} to open it. Stored balls wait for you.\n\n\
@@ -224,6 +229,10 @@ mod tests {
         assert!(contents(Page::Keys, remap).contains("Q Shaper"));
         let hand = contents(Page::Hand, remap);
         assert!(hand.contains("portrait") && hand.contains("rename"));
+        let care = contents(Page::Care, remap);
+        assert!(care.contains("sprout on the top bar to open Garden") && care.contains("Visit Bed"));
+        let care = contents(Page::Care, |a| if a == GameAction::GardenSurvey { "Q" } else { "Unbound" });
+        assert!(care.contains("sprout on the top bar or press Q"));
     }
 
     #[test]

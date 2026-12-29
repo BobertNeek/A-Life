@@ -8,6 +8,9 @@ pub(super) enum Step {
     Retry,
     ClearGround,
     Plant,
+    Survey(OrchardBed),
+    Visit(OrchardBed),
+    Arrive(OrchardBed),
     Leaves,
     Water,
     Fruit,
@@ -43,6 +46,17 @@ fn planted_bed(w: &World, tile: VoxelTileCoord) -> OrchardBed {
         .copied()
         .find(|bed| bed.tile == tile)
         .unwrap_or_else(|| panic!("planted bed missing at {tile:?}"))
+}
+
+// The survey buttons are icons, so use their accessible names instead of child text.
+fn survey_button(w: &mut World, label: &str) -> Vec2 {
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let (_, pose, _) = w
+        .query::<(&AccessibilityNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
+        .iter(w)
+        .find(|(a, _, v)| v.get() && a.label() == Some(label) && !a.is_hidden() && !a.is_disabled())
+        .unwrap_or_else(|| panic!("no available survey button {label}"));
+    pose.affine().transform_point2(Vec2::ZERO) / scale
 }
 
 // Island v2 starts with authored orchard beds, so KeyU on a creature returns to
@@ -103,6 +117,12 @@ impl Walk {
         let hand = scene(w).player_held_object();
         let dressing = scene(w).island_dressing_state().unwrap();
         let wait = self.stage;
+        if let Survey(target) | Visit(target) | Arrive(target) = step {
+            assert!(paused(w) && hand.is_none() && w.resource::<god_hand::HandInteraction>().held.is_none());
+            assert_eq!(scene(w).tick(), planted_bed(w, self.bed.unwrap()).cycle_started);
+            assert_eq!(planted_bed(w, target.tile), target);
+            assert_eq!(scene(w).ecology().orchard_beds.len(), self.beds_before + 1);
+        }
         let next = match step {
             SelectSoil => {
                 assert!(paused(w));
@@ -191,6 +211,63 @@ impl Walk {
                 let bed = planted_bed(w, tile);
                 assert!(!bed.watered && bed.last_fruit.is_none());
                 eprintln!("sown {bed:?}");
+                // Visit a real starter bed first. A stale selection or a stationary
+                // camera must not pass the trip back to the newly planted seed.
+                assert!(self.beds_before > 0);
+                let i = beds.iter().position(|b| b.tile == tile).unwrap();
+                Survey(beds[(i + beds.len() - 1) % beds.len()])
+            }
+            Survey(target) => {
+                if self.frames == 0 {
+                    click_hud(w, c, status_hud::Control::Garden);
+                    return wait;
+                }
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(menu::is_open(w.resource::<menu::MenuState>()));
+                let back = Some(target.tile) == self.bed;
+                c.click(survey_button(w, if back { "Next planted bed" } else { "Previous planted bed" }));
+                Visit(target)
+            }
+            Visit(target) => {
+                c.button = None;
+                // Hover first so the capture shows the Visit Bed tooltip.
+                c.at = survey_button(w, "Visit the marked bed");
+                if self.frames < 2 {
+                    return wait;
+                }
+                if Some(target.tile) == self.bed {
+                    shot(w, "07c-garden-survey");
+                }
+                c.click(c.at);
+                Arrive(target)
+            }
+            Arrive(target) => {
+                c.button = None;
+                if self.frames < 2 {
+                    return wait;
+                }
+                assert!(!menu::captures_input_state(w.resource::<menu::MenuState>()));
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().selected,
+                    Some(orchard::selected_soil(target.tile))
+                );
+                let dock = w.resource::<State>();
+                if dock.hand_focus.is_some() || dock.framing.is_some() {
+                    assert!(self.frames < 180, "camera never settled on {target:?}");
+                    return wait;
+                }
+                let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+                let soil = ground(w, target.tile.x as f32 + 0.5, target.tile.z as f32 + 0.5);
+                let center = position(w, soil + Vec3::Y * 0.44);
+                assert!(center.distance(size * 0.5) < size.y * 0.20, "missed {target:?} at {center:?}");
+                if Some(target.tile) != self.bed {
+                    return Stage::Garden(Survey(planted_bed(w, self.bed.unwrap())));
+                }
+                assert!(!target.watered && target.last_fruit.is_none());
+                shot(w, "07d-bed-return");
                 c.tap(KeyCode::Space);
                 Leaves
             }

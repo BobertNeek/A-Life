@@ -946,22 +946,24 @@ pub(super) fn harvest_tile(world: &alife_world::HeadlessWorld, id: WorldEntityId
     let obj = world.entity(id)?;
     let z = if world.terrain().is_some() { obj.position.z } else { obj.position.y };
     near_creature(obj.position.x, z, obj.body_yaw + obj.head_yaw)
-        .find(|&t| world.orchard_fruit_landing(id, t).is_some())
+        .find(|&t| world.orchard_fruit_landing(id, t).is_some() && clear_food_approach(world, obj.position, t))
 }
 
-// Only suggest ground a creature can approach. Explicit aims still use
-// tile_accepts_offering directly, and the world owns placement in both cases.
 #[cfg(any(feature = "gpu-runtime", test))]
 fn clear_basket_spot(world: &alife_world::HeadlessWorld, start: Vec3f, tile: VoxelTileCoord) -> bool {
-    if !tile_accepts_offering(world, tile) {
-        return false;
-    }
+    tile_accepts_offering(world, tile) && clear_food_approach(world, start, tile)
+}
+
+// Only creature-directed offers need a clear approach. The basket and
+// orchard each validate the landing first. Explicit ground aims stay put.
+#[cfg(any(feature = "gpu-runtime", test))]
+fn clear_food_approach(world: &alife_world::HeadlessWorld, start: Vec3f, tile: VoxelTileCoord) -> bool {
     let (x, z) = (tile.x as f32 + 0.5, tile.z as f32 + 0.5);
     if world.terrain().is_none() {
         return world.route_segment_is_clear(start, Vec3f::new(x, z, 0.));
     }
-    // The Kiln's token permits movement. Leave room for the basket food
-    // outside rotated fixtures while keeping open floors usable.
+    // Keep food clear of rotated fixtures, but allow open floors. The
+    // grounded sweep below checks the Kiln base and hearth stones.
     let village = world.island_dressing_state().and_then(|s| s.village.as_deref());
     if village.is_some_and(|v| {
         v.pieces.values().any(|p| {
