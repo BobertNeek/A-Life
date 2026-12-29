@@ -46,6 +46,19 @@ def read(path: str) -> dict:
     return json.loads((ROOT / path).read_bytes())
 
 
+def shaper_portraits() -> set[str]:
+    """Check the actual tray catalog independently of the packager and the asset manifest."""
+    village = (ROOT / "crates/alife_world/src/headless/island_dressing/village.rs").read_text(encoding="utf-8")
+    paths = set()
+    for group in ("STRUCTURES", "FLORA"):
+        decl = re.search(rf"pub const {group}:[^=;]+=\s*&\[(.*?)\];", village, re.S)
+        require(decl, f"Missing Shaper catalog {group}")
+        kinds = re.findall(r'"([a-z0-9_]+)"', decl[1])
+        require(kinds and len(kinds) == decl[1].count('"') // 2, f"Invalid Shaper entries in {group}")
+        paths.update(f"{ART}/care/shaper/{kind}.png" for kind in kinds)
+    return paths
+
+
 def expected_files() -> tuple[set[str], set[str], set[str]]:
     """Reconstruct the allowlist independently of the ZIP's own inventory."""
     art_path = f"{ART}/production_voxel_v1/production_asset_manifest.json"
@@ -60,7 +73,7 @@ def expected_files() -> tuple[set[str], set[str], set[str]]:
     notices.update(f"crates/{crate}/LICENSE-{kind}" for crate in ("ferracotta", "ferracotta_core", "bevy_ferracotta")
                    for kind in ("MIT", "APACHE"))
     files = {
-        *LAUNCH, META, EXE, bundle_path, f"{APP}/environment_manifest.json",
+        *LAUNCH, *shaper_portraits(), META, EXE, bundle_path, f"{APP}/environment_manifest.json",
         f"{ART}/landscape/island-v2/first-light.png", "crates/ferracotta/assets/creatures/Nova.png",
     }
     for item in read(art_path)["entries"]:
@@ -178,6 +191,7 @@ def verify(archive: Path) -> dict:
         "commit": meta["commit"], "working_tree_dirty": meta["working_tree_dirty"],
         "build_skipped": meta["build_skipped"], "exe_sha256": meta["sha256"][EXE], "embedded": embedded,
         "embedded_compute_shaders": compute,
+        "shaper_portraits": sum(path.startswith(f"{ART}/care/shaper/") for path in names),
         "glb_models": sum(path.endswith(".glb") for path in names), "model_references": len(refs),
         "distinct_external_assets": len(set(refs)), "missing_assets": [], "credential_pattern_matches": [],
         "wesl": sum(path.endswith(".wesl") for path in shaders), "wgsl": sum(path.endswith(".wgsl") for path in shaders),

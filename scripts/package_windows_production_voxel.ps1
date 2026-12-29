@@ -192,6 +192,20 @@ $LaunchFiles = [ordered]@{
 $CopyFiles = @(
     "crates/alife_game_app/environment_manifest.json"
     "crates/alife_game_app/assets/landscape/island-v2/first-light.png"
+    # The Shaper loads these thumbnails by catalog key, separately from
+    # each registered glTF model. Keep the package allowlist explicit.
+    foreach ($Kind in @(
+        "hearth_pavilion", "lineage_shrine", "egg_incubator_cradle", "studio",
+        "celestial_sundial_ring", "wind_chime_arch", "rope_swing", "wooden_bridge",
+        "stepping_stones", "woven_nest_bed", "camp_lantern", "singing_stone_plate",
+        "trail_cairn", "hearth_oak", "silver_birch", "autumn_maple", "highland_pine",
+        "river_willow", "coastal_cypress", "lantern_pear_tree", "golden_peach_tree",
+        "sun_fig_tree", "sunberry_bush", "honey_melon_vine", "sweet_root_tuft",
+        "woodland_fern", "wildflower_patch", "salve_moss_cushion", "meadow_seed_grass",
+        "coastal_shrub", "marsh_reeds", "lotus_pad_bloom"
+    )) {
+        "crates/alife_game_app/assets/care/shaper/$Kind.png"
+    }
     $BundleManifestPath
     $ProductionManifestPath
     $Notices
