@@ -69,6 +69,43 @@ enum HistoryRequest {
     CancelPreview,
 }
 
+type GrowArea = ([f32; 2], f32);
+
+#[derive(Default)]
+struct Tending {
+    planted: u64,
+    area: Option<GrowArea>,
+    plants: Vec<u64>,
+    percent: u8,
+}
+
+impl Tending {
+    // Match advance_shaping: only unfinished plants, irrespective of the
+    // selected species. Keep their IDs through completion and passive growth.
+    fn follow(&mut self, v: &Village, area: GrowArea) {
+        if self.area == Some(area) {
+            return;
+        }
+        self.area = Some(area);
+        self.percent = 0;
+        let ([x, z], radius) = area;
+        let inside = |id: &u64| v.pieces.get(id).is_some_and(|p| (p.x - x).hypot(p.z - z) <= radius);
+        self.plants.retain(|id| !v.growth.contains_key(id) && inside(id));
+        self.plants.extend(v.growth.keys().copied().filter(inside));
+    }
+
+    fn refresh(&mut self, v: &Village) {
+        // The slowest plant determines when the hand can let go. Coarse
+        // steps avoid rebuilding the whole tray for every frame of growth.
+        if self.percent == 100 {
+            return;
+        }
+        self.plants.retain(|id| v.pieces.contains_key(id));
+        let progress = self.plants.iter().filter_map(|id| v.growth.get(id)).copied().reduce(f32::min);
+        self.percent = progress.map_or(100, |p| ((p * 20.) as u8).min(19) * 5);
+    }
+}
+
 #[derive(Resource)]
 pub(super) struct Tray {
     open: bool,
@@ -100,7 +137,8 @@ pub(super) struct Tray {
     redo: Vec<Arc<Village>>,
     history: VecDeque<HistoryRequest>,
     pending: Option<Shape>,
-    growth: Option<([f32; 2], f32)>,
+    growth: Option<GrowArea>,
+    tending: Option<Tending>,
     elapsed: f32,
     last_update: Option<f64>,
     clay: f32,
@@ -141,6 +179,7 @@ impl Default for Tray {
             history: VecDeque::new(),
             pending: None,
             growth: None,
+            tending: None,
             elapsed: 0.,
             last_update: None,
             clay: 0.,
@@ -247,6 +286,10 @@ impl Tray {
         self.growth = None;
         self.level = None;
     }
+    fn clear_status(&mut self) {
+        self.status.clear();
+        self.tending = None;
+    }
     fn interrupt(&mut self) {
         self.reset();
         self.cancel_move();
@@ -258,7 +301,7 @@ impl Tray {
         self.pointer = None;
         self.alternate = false;
         self.ramp = None;
-        self.status.clear();
+        self.clear_status();
     }
     fn cancel_move(&mut self) -> bool {
         if self.picked.take().is_none() {
@@ -279,7 +322,7 @@ impl Tray {
         self.release = None;
         self.preview = None;
         self.pointer = None;
-        self.status.clear();
+        self.clear_status();
         if matches!(a, Action::Toggle | Action::Cancel) {
             self.history.clear();
             self.pending = None;
@@ -725,11 +768,11 @@ fn input(
     }
     if pressed {
         t.reset();
-        t.status.clear();
+        t.clear_status();
         t.down = true;
     }
     if shift != t.alternate && matches!(t.tool, Tool::Grow(_) | Tool::Brush(_)) {
-        t.status.clear();
+        t.clear_status();
     }
     t.alternate = shift;
     if let Some(r) = runtime {
@@ -740,6 +783,42 @@ fn input(
 }
 
 impl Tray {
+    fn follow_growth(&mut self, v: &Village) {
+        // Sample before advance_shaping removes newly finished growth.
+        if let Some(area) = self.growth {
+            if self.status.is_empty() || self.tending.is_some() {
+                self.tending.get_or_insert_default().follow(v, area);
+            }
+        }
+    }
+
+    fn planted(&mut self, v: &Village, old: &Village, area: GrowArea) {
+        let tending = self.tending.get_or_insert_default();
+        tending.planted += v.latest().saturating_sub(old.latest());
+        tending.area = None;
+        tending.follow(v, area);
+    }
+
+    fn rejected(&mut self, reason: &'static str) {
+        // A blocked seed can still be a valid hold on existing plants.
+        // Keep the placement reason as a fallback when nothing is growing.
+        if reason == "Needs open, suitable ground" && self.growth.is_some() {
+            let tending = self.tending.get_or_insert_default();
+            tending.plants.clear();
+            tending.area = None;
+        } else {
+            self.tending = None;
+        }
+        self.status = match (self.tool, reason) {
+            (Tool::Grow(i), "Needs open, suitable ground")
+                if i > 0 && matches!(FLORA[i - 1], "marsh_reeds" | "lotus_pad_bloom") =>
+            {
+                "Try open water away from other plants".into()
+            }
+            _ => reason.into(),
+        };
+    }
+
     fn actions(&mut self, world: &alife_world::HeadlessWorld) -> Vec<Shape> {
         if let Some((pos, shift)) = self.queued.take() {
             let held = self.down;
@@ -813,14 +892,16 @@ fn edit(
     for a in t.actions(rt.world()) {
         let place = matches!(&a, Shape::Place(_, None));
         let moved = matches!(&a, Shape::Place(_, Some(_)));
-        let planting = matches!(&a, Shape::Grow { erase: false, .. });
+        let planting = match &a {
+            Shape::Grow { center, radius, erase: false, .. } => Some((*center, *radius)),
+            _ => None,
+        };
 
         match rt.shape_island(a) {
             Ok(old) => {
                 t.status.clear();
-                if planting {
-                    let count = rt.world().village_snapshot().latest().saturating_sub(old.latest());
-                    t.status = format!("Planted {count}   /   Hold to speed growth");
+                if let Some(area) = planting {
+                    t.planted(&rt.world().village_snapshot(), &old, area);
                 }
                 t.record(old);
                 if place && t.down {
@@ -834,24 +915,24 @@ fn edit(
                 }
             }
             Err(e) => {
-                t.status = match (&t.tool, e) {
-                    (Tool::Grow(i), "Needs open, suitable ground")
-                        if *i > 0 && matches!(FLORA[*i - 1], "marsh_reeds" | "lotus_pad_bloom") =>
-                    {
-                        "Try open water away from other plants".into()
-                    }
-                    _ => e.into(),
-                };
+                t.rejected(e);
                 break;
             }
         }
     }
     let dt = std::mem::take(&mut t.elapsed);
+    if let Some(v) = rt.world().island_dressing_state().and_then(|s| s.village.as_ref()) {
+        t.follow_growth(v);
+    }
     if let Err(e) = rt.advance_shaping(dt, t.firing, t.growth) {
+        t.tending = None;
         t.status = e.to_string();
     }
     if let Some(v) = rt.world().island_dressing_state().and_then(|s| s.village.as_ref()) {
         t.clay = v.clay;
+        if let Some(tending) = &mut t.tending {
+            tending.refresh(v);
+        }
         if let Some(id) = t.firing {
             let progress = v.progress(id);
             t.status = if progress >= 1. {

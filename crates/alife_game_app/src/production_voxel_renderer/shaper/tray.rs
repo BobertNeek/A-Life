@@ -110,6 +110,28 @@ const HEIGHT: f32 = 231.;
 fn factor(size: Vec2) -> f32 {
     ((size.x - 12.) / WIDTH).min((size.y - 10.) / HEIGHT).clamp(0.3, 1.)
 }
+
+impl Tending {
+    fn caption(&self, held: bool) -> Option<String> {
+        if self.plants.is_empty() {
+            return None;
+        }
+        let mut text = if self.planted == 0 { String::new() } else { format!("Planted {} / ", self.planted) };
+        if self.percent == 100 {
+            text.push_str(if held { "Grown here / Release" } else { "Fully grown here" });
+        } else {
+            let hint = if held { "Keep holding" } else { "Hold to speed up" };
+            text.push_str(&format!("{}% grown here / {hint}", self.percent));
+        }
+        Some(text)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn hint(t: &Tray) -> String {
+    layout(t, Vec2::new(1920., 1080.)).into_iter().find(|b| b.style == Style::Hint).unwrap().label
+}
+
 pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     use Style::*;
     if !t.open {
@@ -304,7 +326,13 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
         }
         add(358., 144., 39., 37., Button, "", "all_parts", Some(Action::Grid), t.grid, "Snap to grid   G");
     }
-    let message = if t.status.is_empty() { hint } else { t.status.clone() };
+    let message = t.tending.as_ref().and_then(|g| g.caption(t.down)).unwrap_or_else(|| {
+        if t.status.is_empty() {
+            hint
+        } else {
+            t.status.clone()
+        }
+    });
     add(404., 143., 306., 39., Hint, &message, "", None, false, "");
     tiles
 }

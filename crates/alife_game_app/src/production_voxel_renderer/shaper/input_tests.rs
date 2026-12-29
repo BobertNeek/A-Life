@@ -271,6 +271,128 @@ fn a_building_keeps_showing_real_progress_after_the_hand_lets_go() {
 }
 
 #[test]
+fn grow_follows_real_progress_through_release_and_tending_an_occupied_spot() {
+    let mut world = island_world();
+    let berry = FLORA.iter().position(|&k| k == "sunberry_bush").unwrap() + 1;
+    let mut tray = Tray { open: true, tab: Tab::Grow, tool: Tool::Grow(berry), radius: 0.75, down: true, ..default() };
+    let at = (83..=94)
+        .flat_map(|x| (189..=192).map(move |z| Vec3::new(x as f32, 0., z as f32)))
+        .find(|&p| {
+            tray.aim(&world, p, true, false);
+            let action = tray.actions(&world).pop().unwrap();
+            let Ok(old) = world.shape_island(action) else { return false };
+            tray.planted(&world.village_snapshot(), &old, tray.growth.unwrap());
+            tray.record(old);
+            true
+        })
+        .unwrap();
+    let advance = |tray: &mut Tray, world: &mut alife_world::HeadlessWorld, seconds| {
+        tray.follow_growth(&world.village_snapshot());
+        world.advance_shaping(seconds, None, tray.growth).unwrap();
+        tray.tending.as_mut().unwrap().refresh(&world.village_snapshot());
+        tray::hint(tray)
+    };
+    let held = advance(&mut tray, &mut world, 0.4);
+    assert!(held.contains("Planted 1") && held.contains("25%") && held.contains("Keep holding"), "{held}");
+    tray.reset();
+    let passive = advance(&mut tray, &mut world, 8.);
+    assert!(passive.contains("50%") && passive.contains("Hold to speed up"), "{passive}");
+
+    // A mixed brush can't add another plant at the same point, but the
+    // current plant still gets the entire acceleration, even on its last tick.
+    tray.act(Action::Tool(Tool::Grow(0)));
+    tray.down = true;
+    tray.aim(&world, at, true, false);
+    let action = tray.actions(&world).pop().unwrap();
+    tray.rejected(world.shape_island(action).unwrap_err());
+    let tending = advance(&mut tray, &mut world, 0.4);
+    assert!(tending.contains("75%") && !tending.contains("Planted") && !tending.contains("ground"), "{tending}");
+    let done = advance(&mut tray, &mut world, 0.4);
+    assert!(done.contains("Grown here") && done.contains("Release"), "{done}");
+    assert_eq!(tray.undo.len(), 1);
+    tray.reset();
+    assert_eq!(tray::hint(&tray), "Fully grown here");
+    tray.act(Action::Erase);
+    assert!(tray::hint(&tray).contains("Uproot"));
+}
+
+#[test]
+fn grow_swipe_reports_the_slowest_plant_inside_the_current_brush() {
+    let mut village = Village::default();
+    for (id, x, kind, progress) in
+        [(1, 0., "hearth_oak", 0.1), (2, 4., "sunberry_bush", 0.76), (3, 5., "silver_birch", 0.38)]
+    {
+        village.pieces.insert(id, Piece { kind: kind.into(), x, z: 0., yaw: 0., scale: 1., born: 0 });
+        village.growth.insert(id, progress);
+    }
+    let mut tray = Tray { open: true, tab: Tab::Grow, tool: Tool::Grow(0), down: true, ..default() };
+    tray.growth = Some(([0., 0.], 1.));
+    tray.follow_growth(&village);
+    tray.tending.as_mut().unwrap().refresh(&village);
+    assert!(tray::hint(&tray).contains("10%"));
+    tray.growth = Some(([4., 0.], 1.));
+    tray.follow_growth(&village);
+    tray.tending.as_mut().unwrap().refresh(&village);
+    assert!(tray::hint(&tray).contains("35%"));
+    tray.reset();
+    village.growth.remove(&2);
+    tray.tending.as_mut().unwrap().refresh(&village);
+    assert!(tray::hint(&tray).contains("35%"));
+    village.growth.remove(&3);
+    tray.tending.as_mut().unwrap().refresh(&village);
+    assert_eq!(tray::hint(&tray), "Fully grown here");
+    tray.interrupt();
+    assert!(tray.tending.is_none() && !tray::hint(&tray).contains("grown"));
+}
+
+#[test]
+fn a_queued_grow_swipe_counts_both_ends_and_finishes_passively() {
+    let mut world = island_world();
+    let fern = FLORA.iter().position(|&k| k == "woodland_fern").unwrap() + 1;
+    let mut tray = Tray { open: true, tab: Tab::Grow, tool: Tool::Grow(fern), radius: 0.75, ..default() };
+    let mut sites = (83..=110).flat_map(|x| (189..=201).map(move |z| Vec3::new(x as f32, 0., z as f32))).filter(|p| {
+        let marker = Piece { kind: "wind_chime_arch".into(), x: p.x, z: p.z, yaw: 0., scale: 1., born: 0 };
+        world.preview_piece(&marker, None).is_ok() && world.terrain().unwrap().walkable(p.x, p.z)
+    });
+    let start = sites.next().unwrap();
+    let end = sites.find(|p| p.distance(start) > 2.).unwrap();
+    tray.queued = Some((start, false));
+    tray.release = Some(end);
+    let actions = tray.actions(&world);
+    assert_eq!(actions.len(), 2);
+    assert!(!tray.down && tray.growth.is_none());
+    for action in actions {
+        let Shape::Grow { center, radius, .. } = action else { panic!() };
+        let old = world.shape_island(action).unwrap();
+        tray.planted(&world.village_snapshot(), &old, (center, radius));
+        tray.record(old);
+    }
+    assert_eq!(tray.undo.len(), 1);
+    world.advance_shaping(32., None, tray.growth).unwrap();
+    tray.tending.as_mut().unwrap().refresh(&world.village_snapshot());
+    assert_eq!(tray::hint(&tray), "Planted 2 / Fully grown here");
+    tray.act(Action::Cancel);
+    assert!(!tray.open && tray.tending.is_none());
+}
+
+#[test]
+fn grow_keeps_real_rejections_and_water_guidance() {
+    let lotus = FLORA.iter().position(|&k| k == "lotus_pad_bloom").unwrap() + 1;
+    let mut tray = Tray { open: true, tab: Tab::Grow, tool: Tool::Grow(lotus), down: true, ..default() };
+    tray.growth = Some(([0., 0.], 1.));
+    tray.rejected("Needs open, suitable ground");
+    tray.follow_growth(&Village::default());
+    assert_eq!(tray::hint(&tray), "Try open water away from other plants");
+    tray.rejected("Put down the held object first");
+    tray.follow_growth(&Village::default());
+    assert_eq!(tray::hint(&tray), "Put down the held object first");
+    assert!(tray.tending.is_none());
+    tray.act(Action::Tool(Tool::Grow(0)));
+    tray.rejected("Needs open, suitable ground");
+    assert_eq!(tray::hint(&tray), "Needs open, suitable ground");
+}
+
+#[test]
 fn worker_gap_keeps_both_path_ends_shift_and_one_undo() {
     let mut app = path_app(86., true);
     let mut world = island_world();
