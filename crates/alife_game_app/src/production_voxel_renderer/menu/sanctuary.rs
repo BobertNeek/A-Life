@@ -410,6 +410,29 @@ pub(super) fn observe_queued_save(world: &mut World) {
     }
 }
 
+// Play enters the world already in memory. The launcher's first checkpoint
+// can make Continue available even before the player has met a resident.
+fn play_hint(world: &World) -> String {
+    let fallback = || main_hint(Action::Play).unwrap().to_owned();
+    let Some(frame) = world.get_resource::<LiveBrainPresentationFrameResource>() else {
+        return fallback();
+    };
+    if frame.current.authoritative_world_tick.raw() != 0 {
+        return island::atmosphere::world_climate(world)
+            .map_or_else(|| "Resume this island".to_owned(), |climate| format!("Resume day {}", climate.day));
+    }
+    let residents = frame
+        .current
+        .organisms()
+        .filter(|row| status_hud::valid_row(row.world_entity_id, row.organism_id, row))
+        .count();
+    match residents {
+        0 => fallback(),
+        1 => "Meet 1 creature".to_owned(),
+        n => format!("Meet {n} creatures"),
+    }
+}
+
 fn main_heading(world: &mut World, shelf: &Shelf) {
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
     let current = Path::new(&ux.settings.runtime_save_path);
@@ -429,23 +452,32 @@ fn main_heading(world: &mut World, shelf: &Shelf) {
     } else if !shelf.catalog.unavailable.is_empty() {
         "Retry latest save".to_owned()
     } else if let Some(slot) = shelf.catalog.slots.first() {
-        if slot.managed {
-            format!("Latest · {}", slot.name())
-        } else {
-            "Load latest save".to_owned()
+        match (slot.managed, same_path_identity(&slot.target.path, current)) {
+            (true, true) => format!("Reload · {}", slot.name()),
+            (true, false) => format!("Latest · {}", slot.name()),
+            (false, true) => "Reload last save".to_owned(),
+            (false, false) => "Load latest save".to_owned(),
         }
     } else {
         "No saves yet".to_owned()
     };
+    let play = play_hint(world);
+    let description = |action| match action {
+        Action::Play => Some(play.as_str()),
+        Action::Continue => Some(hint.as_str()),
+        _ => None,
+    };
     set_save_heading(world, Screen::Main, &heading);
     for (marker, mut text) in world.query::<(&MainHint, &mut Text)>().iter_mut(world) {
-        if marker.0 == Action::Continue && text.0 != hint {
-            text.0.clone_from(&hint);
+        if let Some(next) = description(marker.0).filter(|next| text.0 != *next) {
+            text.0 = next.to_owned();
         }
     }
     for (button, mut node) in world.query::<(&MenuButton, &mut AccessibilityNode)>().iter_mut(world) {
-        if button.screen == Screen::Main && button.action == Action::Continue {
-            node.set_description(hint.as_str());
+        if button.screen == Screen::Main {
+            if let Some(next) = description(button.action) {
+                node.set_description(next);
+            }
         }
     }
 }

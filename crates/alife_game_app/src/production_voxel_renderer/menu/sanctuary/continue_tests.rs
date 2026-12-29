@@ -124,6 +124,32 @@ fn first_session_explains_the_live_island_and_empty_shelf_without_renaming_actio
     assert_main_hint(&mut app, Action::Load, "Load", "Reload this island");
 }
 
+#[test]
+fn play_describes_the_live_world_even_with_a_launcher_save_on_disk() {
+    use alife_core::{FoundationWeightAsset, SensorProfile};
+    use alife_world::{create_canonical_new_game, CanonicalNewGameConfig};
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let current = root.join("island.json");
+    publish(root, &current, "launcher", 1);
+    let foundation = FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+    for (count, hint) in [(1, "Meet 1 creature"), (4, "Meet 4 creatures")] {
+        let mut game = create_canonical_new_game(&CanonicalNewGameConfig::phase3(240_824, count).unwrap(), &foundation)
+            .unwrap()
+            .world;
+        let mut base = super::super::load_tests::input_app();
+        base.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&game).unwrap());
+        let mut app = menu_with_shelf(base, root, &current);
+        assert_main_hint(&mut app, Action::Play, "Play", hint);
+        assert_main_hint(&mut app, Action::Continue, "Continue", "Reload last save");
+        game.try_advance_tick().unwrap();
+        app.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&game).unwrap());
+        app.world_mut().resource_mut::<Shelf>().dirty = true;
+        settle(&mut app);
+        assert_main_hint(&mut app, Action::Play, "Play", "Resume this island");
+    }
+}
+
 fn assert_recovery_menu(app: &mut App, name: &str) {
     app.update(); // Release the input gate before choosing a recovery slot.
     let world = app.world_mut();
@@ -319,7 +345,7 @@ fn invalid_newest_other_world_is_identified_and_does_not_block_a_later_good_save
     observe(&mut app, GpuManualCheckpointStatus::Complete { destination: current.clone(), checkpoint_tick: Tick(0) });
     settle(&mut app);
     assert_heading(&mut app, Screen::Main, "Sanctuary");
-    assert_main_hint(&mut app, Action::Continue, "Continue", "Latest · World 1");
+    assert_main_hint(&mut app, Action::Continue, "Continue", "Reload · World 1");
     click(&mut app, Action::Continue);
     assert_heading(&mut app, Screen::ConfirmLoad, "Load World 1?\nSeed 21\nTick 0");
     assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().digest, digest);
