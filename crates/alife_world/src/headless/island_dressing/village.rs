@@ -79,6 +79,31 @@ fn produce_source(label: &str) -> Option<u64> {
     label.strip_prefix("village-fruit-").or_else(|| label.strip_prefix("village-picked-"))?.parse().ok()
 }
 
+// A picked crop stays identifiable after its tree changes or disappears.
+// A rolled crop also records when its source was planted. Label collisions
+// can append dashes. An ordinary satchel label alone proves nothing.
+fn gathered_label(label: &str, id: WorldEntityId) -> bool {
+    let label = label.trim_end_matches('-');
+    if let Some(n) = label.strip_prefix("harvest-") {
+        return n.parse::<u64>().ok() == Some(id.raw());
+    }
+    if label.starts_with("village-picked-") {
+        return produce_source(label).is_some();
+    }
+    label
+        .strip_prefix("village-rolled-")
+        .and_then(|s| s.split_once('-'))
+        .is_some_and(|(piece, born)| piece.parse::<u64>().is_ok() && born.parse::<u64>().is_ok())
+}
+
+impl crate::WorldObject {
+    /// This food was collected from a Shaper planting. The original drop
+    /// still under the tree and orchard or basket meals are excluded.
+    pub fn is_gathered_produce(&self) -> bool {
+        self.kind == WorldObjectKind::Food && gathered_label(&self.label, self.id)
+    }
+}
+
 // A roll takes a world tick. Redo restores the planting tick, while a new
 // planting reusing this piece number after the roll gets its own crop.
 fn rolled_label(id: u64, p: &Piece) -> String {
@@ -88,7 +113,16 @@ fn rolled_label(id: u64, p: &Piece) -> String {
 fn authored(kind: &str) -> Option<&'static crate::island_dressing::IslandPlacement> {
     island_dressing().iter().find(|r| r.kind == kind)
 }
+fn pond_plant(kind: &str) -> bool {
+    matches!(kind, "marsh_reeds" | "lotus_pad_bloom")
+}
+
 impl Piece {
+    /// Growth can resume at this same root when the player refills the pond.
+    pub fn needs_water(&self, world: &HeadlessWorld) -> bool {
+        pond_plant(&self.kind) && world.island_water_at(self.x, self.z).is_none()
+    }
+
     pub fn plant(&self) -> bool {
         FLORA.contains(&self.kind.as_str())
     }
@@ -584,7 +618,7 @@ impl HeadlessWorld {
                         let (x, z) = (center[0] + angle.cos() * r, center[1] + angle.sin() * r);
                         let species =
                             if kind == "mixed" { FLORA[(rand() * FLORA.len() as f32) as usize] } else { kind.as_str() };
-                        let wet = matches!(species, "marsh_reeds" | "lotus_pad_bloom");
+                        let wet = pond_plant(species);
                         if x.abs() > 448.
                             || z.abs() > 448.
                             || self.island_water_at(x, z).is_some() != wet
@@ -878,18 +912,31 @@ impl HeadlessWorld {
         self.restore_relief()?;
         for &i in v.cleared.difference(&old.cleared) {
             let row = &island_dressing()[i];
-            for name in [format!("island-landmark-{}-{}", row.kind, row.id), format!("{}-food", row.id)] {
-                if let Some(id) = self.entity_id(&name) {
-                    if self.entity(id).is_some_and(|o| o.carried_by.is_none() && !o.consumed) {
-                        self.editor_remove_object(id)?;
-                    }
-                }
+            let drop = row.food_drop();
+            let name = if drop.is_some() {
+                format!("{}-food", row.id)
+            } else {
+                format!("island-landmark-{}-{}", row.kind, row.id)
+            };
+            let Some(o) = self.entity_id(&name).and_then(|id| self.entity(id)) else { continue };
+            // The label follows the fruit for regrowth. Only the drop still at
+            // its original X/Z belongs to the row, regardless of terrain height.
+            if o.carried_by.is_none()
+                && !o.consumed
+                && drop.is_none_or(|(_, at)| (o.position.x, o.position.z) == (at.x, at.z))
+            {
+                self.editor_remove_object(o.id)?;
             }
         }
         for &i in old.cleared.difference(&v.cleared) {
             let row = &island_dressing()[i];
             if row.food().is_some() || row.growing_food().is_some() {
-                if self.entity_id(&format!("{}-food", row.id)).is_none() {
+                let name = format!("{}-food", row.id);
+                // Packed food keeps its source and resumes its own clock on release.
+                let packed = self
+                    .island_dressing_state()
+                    .is_some_and(|s| s.satchel.values().any(|item| item.object.label == name));
+                if self.entity_id(&name).is_none() && !packed {
                     self.grow_dressed_food(i as u16)?;
                 }
             } else if row.kind.contains("boulder") || row.kind == "bramble_thicket" || is_tree(&row.kind) {
@@ -1088,7 +1135,7 @@ impl HeadlessWorld {
     fn grow_produce(&mut self, id: u64, p: &Piece) -> Result<(), ScaffoldContractError> {
         if let Some(variety) = produce(&p.kind) {
             let name = format!("village-fruit-{id}");
-            if self.entity_id(&name).is_none() && !self.has_harvest(id, p) {
+            if self.entity_id(&name).is_none() && !self.has_harvest(id, p) && !p.needs_water(self) {
                 let terrain = self.terrain().unwrap();
                 // Terrain walkability alone misses trunks, rocks and hearths.
                 // Only test solids when fruit is due. An obstructed site can
@@ -1384,7 +1431,12 @@ impl HeadlessWorld {
         growth: Option<([f32; 2], f32)>,
     ) -> Result<(), ScaffoldContractError> {
         let Some(current) = self.island_dressing_state().and_then(|s| s.village.as_ref()) else { return Ok(()) };
-        if !seconds.is_finite() || seconds <= 0. || current.forming.is_empty() && current.growth.is_empty() {
+        // A drained bed can stay dry for days. Avoid cloning the village
+        // every frame when there is nothing left to advance.
+        if !seconds.is_finite()
+            || seconds <= 0.
+            || (current.forming.is_empty() && current.growth.keys().all(|id| current.pieces[id].needs_water(self)))
+        {
             return Ok(());
         }
         let mut v = (**current).clone();
@@ -1397,6 +1449,11 @@ impl HeadlessWorld {
         }
         for (&id, t) in &mut v.growth {
             let p = &v.pieces[&id];
+            // The same water needed to plant a lotus or reeds must still be
+            // at the root. Draining leaves the plant and its progress intact.
+            if p.needs_water(self) {
+                continue;
+            }
             let accelerated = growth.is_some_and(|([x, z], r)| (p.x - x).hypot(p.z - z) <= r);
             *t += seconds
                 / if accelerated {
@@ -2859,6 +2916,36 @@ mod tests {
     }
 
     #[test]
+    fn shaper_lotus_waits_for_water_to_replace_a_packed_bulb() {
+        let mut w = HeadlessWorld::new(26);
+        w.enable_island_v2_for_new_game().unwrap();
+        let center = [90., 202.5];
+        let water = |tool| Shape::Paint { tool, center, radius: 2.8, strength: 0.15, softness: 0.65, target: 0. };
+        w.shape_island(water(Brush::Scoop)).unwrap();
+        w.shape_island(water(Brush::Spring)).unwrap();
+        w.shape_island(Shape::Grow { kind: "lotus_pad_bloom".into(), center, radius: 1., density: 0.24, erase: false })
+            .unwrap();
+        let pad = w.village_snapshot().latest();
+        w.advance_shaping(2., None, Some((center, 1.))).unwrap();
+        let label = format!("village-fruit-{pad}");
+        let bulb = w.entity_id(&label).unwrap();
+        w.begin_player_hold(bulb).unwrap();
+        w.store_held_item(bulb).unwrap();
+        let wet = w.shape_island(water(Brush::Drain)).unwrap();
+        assert!(w.island_water_at(center[0], center[1]).is_none());
+        w.tick = Tick::new(120);
+        w.advance_village().unwrap();
+        assert!(w.entity_id(&label).is_none());
+        w.restore_village(wet).unwrap();
+        w.tick = Tick::new(240);
+        w.advance_village().unwrap();
+        let next = w.entity_id(&label).unwrap();
+        assert_ne!(next, bulb);
+        assert_eq!(w.island_food(next).unwrap().variety, FoodVariety::LotusBulb);
+        assert!(w.island_dressing_state().unwrap().satchel.values().any(|i| i.object.id == bulb));
+    }
+
+    #[test]
     fn shaper_fruit_waits_for_physical_space_then_regrows_at_the_plant() {
         let mut w = world();
         let mut p = free(&w, "camp_lantern");
@@ -2954,6 +3041,124 @@ mod tests {
         let acorn = w.entity_id(&format!("village-fruit-{tree}")).unwrap();
         assert_eq!(w.island_food(acorn).unwrap().variety, FoodVariety::HearthAcorn);
         (before, tree, acorn)
+    }
+
+    fn wild_berry(w: &HeadlessWorld) -> (WorldEntityId, Shape) {
+        let resident = w.entity(w.organism_entity_ids()[0].1).unwrap().position;
+        island_dressing()
+            .iter()
+            .filter(|row| row.kind == "sunberry_bush")
+            .find_map(|row| {
+                let id = w.entity_id(&format!("{}-food", row.id))?;
+                let p = w.entity(id)?.position;
+                (w.terrain()?.walkable(p.x, p.z) && (p.x - resident.x).hypot(p.z - resident.z) > 10.)
+                    .then(|| (id, grow_at(&row.kind, [row.position[0], row.position[2]], true)))
+            })
+            .expect("walkable wild berry away from the nursery")
+    }
+
+    #[test]
+    fn authored_food_carried_away_survives_uproot_and_regrows_only_after_eating() {
+        let mut w = world();
+        let (id, uproot) = wild_berry(&w);
+        let berry = w.entity(id).unwrap().clone();
+        let food = w.island_food(id).unwrap();
+        let (org, body) = w.organism_entity_ids()[0];
+        let at = w.entity(body).unwrap().position;
+        w.begin_player_hold(id).unwrap();
+        w.move_player_hold(at).unwrap();
+        assert_eq!(w.release_player_hold().unwrap(), Some(id));
+        let mut w = reload(&w);
+        let before = w.shape_island(uproot).unwrap();
+        let cleared = w.village_snapshot();
+        assert_eq!(w.entity_id(&berry.label), Some(id));
+        w.restore_village(before.clone()).unwrap();
+        w.restore_village(cleared.clone()).unwrap();
+        let kept = w.entity(id).unwrap();
+        assert_eq!(kept.position, at);
+        assert_eq!(kept.tracking_key, berry.tracking_key);
+        assert_eq!(kept.grounded_physical.chemical, berry.grounded_physical.chemical);
+        assert_eq!(w.island_food(id), Some(food));
+
+        let eat = HeadlessWorldCommand::eat(org, id).unwrap();
+        assert!(w.apply_command(&eat).unwrap().execution.succeeded);
+        w.advance_island_food().unwrap();
+        assert_eq!(w.island_food(id).unwrap().stage, FoodStage::Composted);
+        for restored in [false, true] {
+            let mut w = w.clone();
+            if restored {
+                w.restore_village(before.clone()).unwrap();
+                assert_eq!(w.entity_id(&berry.label), Some(id));
+            }
+            w.tick = Tick::new(w.tick.raw() + crate::ISLAND_DAY_TICKS / 2);
+            w.advance_island_climate();
+            w.advance_island_food().unwrap();
+            assert!(w.entity(id).is_none());
+            let next = w.entity_id(&berry.label);
+            assert_eq!(next.is_some(), restored);
+            if let Some(next) = next {
+                assert_eq!(w.entity(next).unwrap().position, berry.position);
+                assert_eq!(w.island_food(next).unwrap().stage, FoodStage::Fresh);
+            }
+        }
+    }
+
+    #[test]
+    fn authored_food_packed_during_undo_keeps_one_drop_across_reload_and_redo() {
+        let mut w = world();
+        let (id, uproot) = wild_berry(&w);
+        let berry = w.entity(id).unwrap().clone();
+        let food = w.island_food(id);
+        w.begin_player_hold(id).unwrap();
+        w.store_held_item(id).unwrap();
+        let before = w.shape_island(uproot).unwrap();
+        let cleared = w.village_snapshot();
+        let mut w = reload(&w);
+        w.restore_village(before).unwrap();
+        assert!(w.entity_id(&berry.label).is_none());
+        let mut w = reload(&w);
+        let resident = w.entity(w.organism_entity_ids()[0].1).unwrap().position;
+        w.take_stored_item(id, Some(resident)).unwrap();
+        assert_eq!(w.release_player_hold().unwrap(), Some(id));
+        w.restore_village(cleared).unwrap();
+        assert_eq!(w.entity_id(&berry.label), Some(id));
+        assert_eq!(w.entity(id).unwrap().tracking_key, berry.tracking_key);
+        assert_eq!(w.island_food(id), food);
+    }
+
+    #[test]
+    fn authored_food_paving_spares_real_rolls_but_uproot_removes_stationary_drops() {
+        let mut w = world();
+        let (berry, uproot) = wild_berry(&w);
+        let original = w.entity(berry).unwrap().clone();
+        w.roll_player_toy(berry, [1., 0.]).unwrap();
+        let before = w.shape_island(uproot).unwrap();
+        assert!(w.entity(berry).is_none() && !w.toy_rolls.contains_key(&berry.raw()));
+        w.restore_village(before).unwrap();
+        let replacement = w.entity_id(&original.label).unwrap();
+        assert_eq!(w.entity(replacement).unwrap().position, original.position);
+
+        // Ground drops have no bush offset. Choose a clear first step on the real island.
+        let (id, center) = island_dressing()
+            .iter()
+            .filter(|row| row.food().is_some())
+            .find_map(|row| {
+                let id = w.entity_id(&format!("{}-food", row.id))?;
+                w.roll_player_toy(id, [6., 0.]).unwrap();
+                w.advance_toy_rolls();
+                (w.entity(id)?.position.x > row.position[0] + 0.5).then_some((id, [row.position[0], row.position[2]]))
+            })
+            .expect("a rollable wild ground drop");
+        let moving = w.entity(id).unwrap().clone();
+        let before =
+            w.shape_island(Shape::Path { tool: Brush::Stone, start: center, end: center, radius: 0.5 }).unwrap();
+        let paved = w.village_snapshot();
+        assert_eq!(w.entity_id(&moving.label), Some(id));
+        let mut w = reload(&w);
+        w.restore_village(before).unwrap();
+        w.restore_village(paved).unwrap();
+        assert_eq!(w.entity(id).unwrap().position, moving.position);
+        assert_eq!(w.entity(id).unwrap().tracking_key, moving.tracking_key);
     }
 
     #[test]
@@ -3073,6 +3278,25 @@ mod tests {
     }
 
     #[test]
+    fn shaper_crop_labels_distinguish_rolls_undo_and_unrelated_food() {
+        let id = WorldEntityId(19);
+        for label in ["village-picked-3", "village-rolled-3-0", "village-rolled-3-119-", "harvest-19"] {
+            assert!(gathered_label(label, id), "{label}");
+        }
+        for label in [
+            "village-fruit-3",
+            "village-rolled-3",
+            "village-picked-bad",
+            "harvest-3",
+            "satchel-item-19",
+            "player-food-t0-1",
+            "orchard-pear",
+        ] {
+            assert!(!gathered_label(label, id), "{label}");
+        }
+    }
+
+    #[test]
     fn shaper_acorn_from_satchel_survives_uproot_before_and_after_retry() {
         let mut w = world();
         let (_, tree, acorn) = grown_oak(&mut w);
@@ -3089,6 +3313,9 @@ mod tests {
             let label = format!("village-fruit-{tree}");
             if retry {
                 w.tick = Tick::new(120);
+                // This branch also reloads the detached harvest. Keep the
+                // climate at the same tick as the fruit retry, as in play.
+                w.advance_island_climate();
                 w.advance_village().unwrap();
             }
             let next = w.entity_id(&label);
@@ -3099,6 +3326,15 @@ mod tests {
             let at = w.entity(acorn).unwrap().position;
             assert_eq!(w.entity_id(&label), next);
             assert_eq!(w.entity_id(&format!("village-picked-{tree}")), (!retry).then_some(acorn));
+            assert!(w.entity(acorn).unwrap().is_gathered_produce());
+            if let Some(fresh) = next {
+                assert!(!w.entity(fresh).unwrap().is_gathered_produce());
+                assert_eq!(w.entity_id(&format!("harvest-{}", acorn.raw())), Some(acorn));
+                let recovered = reload(&w);
+                assert!(recovered.entity(acorn).unwrap().is_gathered_produce());
+                assert_eq!(recovered.entity(acorn).unwrap().tracking_key, key);
+                assert_eq!(recovered.entity_id(&label), Some(fresh));
+            }
             w.shape_island(grow_at("hearth_oak", [p.x, p.z], true)).unwrap();
             assert!(!w.village_snapshot().pieces.contains_key(&tree));
             assert!(next.is_none_or(|id| w.entity(id).is_none()));

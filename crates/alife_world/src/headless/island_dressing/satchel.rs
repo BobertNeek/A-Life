@@ -165,7 +165,13 @@ impl HeadlessWorld {
         let detached = staged.labels.contains_key(&object.label)
             || (entry.food.is_some() && staged.produce_slot_taken(&object.label));
         if detached {
-            object.label = format!("satchel-item-{}", id.raw());
+            // New produce can occupy the old tree slot while this fruit is
+            // packed. Use the same detached harvest identity as Undo.
+            object.label = if entry.food.is_some() && object.is_gathered_produce() {
+                format!("harvest-{}", id.raw())
+            } else {
+                format!("satchel-item-{}", id.raw())
+            };
         }
         if staged.labels.contains_key(&object.label) || staged.objects.contains_key(&id.raw()) {
             return Err(ScaffoldContractError::InvalidId);

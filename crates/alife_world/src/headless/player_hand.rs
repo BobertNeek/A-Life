@@ -372,7 +372,11 @@ impl HeadlessWorld {
             self.revalidate_original_chime_seat(hold.object_id, hold.last_ground, hold.last_ground, false)?;
         }
         if self.entity(hold.object_id).is_some() {
-            self.check_resident_landing(hold.object_id, hold.last_ground)?;
+            // Death grounds the body for its memorial before archival. New masonry
+            // can veto a living resident's landing, but must never abort that tick.
+            if self.organism_registry.get_by_world_entity_id(hold.object_id).is_none_or(|r| r.lifecycle().is_alive()) {
+                self.check_resident_landing(hold.object_id, hold.last_ground)?;
+            }
             self.set_player_object_position(hold.object_id, hold.last_ground)?;
             self.finish_village_pickup(hold.object_id, destination);
         }

@@ -39,6 +39,16 @@ impl IslandPlacement {
             _ => None,
         }
     }
+    pub(crate) fn food_drop(&self) -> Option<(FoodVariety, Vec3f)> {
+        let mut at = self.at();
+        if let Some(food) = self.food() {
+            return Some((food, at));
+        }
+        let food = self.growing_food()?;
+        at.x += 0.6 * self.yaw.cos();
+        at.z += 0.6 * self.yaw.sin();
+        Some((food, at))
+    }
     pub fn care(&self) -> Option<IslandCareKind> {
         IslandCareKind::from_asset(&self.kind)
     }

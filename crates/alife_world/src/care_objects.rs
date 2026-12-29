@@ -166,6 +166,11 @@ impl FoodVariety {
     }
 }
 
+enum PlaythingOffer<'a> {
+    Reuse(&'a WorldObject),
+    Spawn(&'static str),
+}
+
 impl HeadlessWorld {
     /// A planted harvest and a direct offering use the same existing physical food recipes.
     pub fn spawn_player_food(
@@ -234,23 +239,66 @@ impl HeadlessWorld {
         })
     }
 
-    /// Whether a bounded persistent plaything can be reused or spawned for
-    /// `recipient` without stealing a toy from another living creature or the Hand.
-    pub fn can_offer_player_play(&self, recipient: Option<OrganismId>) -> bool {
+    fn play_recipient(&self, id: OrganismId) -> Option<&WorldObject> {
+        self.organism_registry()
+            .get(id)
+            .filter(|record| record.lifecycle().is_alive())
+            .and_then(|record| self.entity(record.world_entity_id()))
+    }
+
+    fn plaything_offer(&self, actor: Option<&WorldObject>) -> Option<PlaythingOffer<'_>> {
         let free = self.ecology().config.max_world_objects.saturating_sub(self.object_count());
         let table = usize::from(self.entity_id("player-activity-toy").is_none());
         if free < table {
-            return false;
+            return None;
         }
-        let mut has_unspawned = false;
-        for label in PLAYER_PLAYTHING_LABELS {
-            match self.entity_id(label).and_then(|id| self.entity(id)) {
-                Some(toy) if plaything_is_reusable(self, toy, recipient) => return true,
-                Some(_) => {}
-                None => has_unspawned = true,
+
+        // Only loose world objects can be reused. Equal distances keep slot order.
+        let live = PLAYER_PLAYTHING_LABELS.map(|label| self.entity_id(label));
+        let recipient = actor.and_then(|o| o.organism_id);
+        let distance = |toy: &WorldObject| actor.map_or(0.0, |o| vec3_distance(o.position, toy.position));
+        let reusable = live
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.entity(id))
+            .filter(|toy| plaything_is_reusable(self, toy, recipient))
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        if let Some(toy) = reusable {
+            return Some(PlaythingOffer::Reuse(toy));
+        }
+        if free == table {
+            return None;
+        }
+
+        // Packing frees world capacity but reserves the label for unpacking.
+        // Count identities separately because older worlds can repeat a slot.
+        let mut occupied = live.map(|id| id.is_some());
+        let mut count = live.iter().flatten().count();
+        if let Some(dressing) = self.island_dressing_state() {
+            for item in dressing.satchel.values() {
+                if let Some(slot) = PLAYER_PLAYTHING_LABELS.iter().position(|&label| label == item.object.label) {
+                    occupied[slot] = true;
+                    count += 1;
+                }
             }
         }
-        has_unspawned && free > table
+        if count >= PLAYER_PLAYTHING_LABELS.len() {
+            return None;
+        }
+        let slot = occupied.iter().position(|&taken| !taken)?;
+        Some(PlaythingOffer::Spawn(PLAYER_PLAYTHING_LABELS[slot]))
+    }
+
+    /// Check pool and world capacity. The offer still needs a safe physical landing.
+    pub fn can_offer_player_play(&self, recipient: Option<OrganismId>) -> bool {
+        let actor = match recipient {
+            Some(id) => {
+                let Some(actor) = self.play_recipient(id) else { return false };
+                Some(actor)
+            }
+            None => None,
+        };
+        self.plaything_offer(actor).is_some()
     }
 
     /// Offer a bounded, persistent/reusable physical plaything to `organism`
@@ -258,57 +306,33 @@ impl HeadlessWorld {
     /// creature. This supplies physical inspection/contact only; it never sets
     /// intent, chemical reward, or social relationship.
     pub fn offer_player_play(&mut self, organism: OrganismId) -> Result<WorldEntityId, ScaffoldContractError> {
-        let object = self
-            .organism_registry()
-            .get(organism)
-            .filter(|record| record.lifecycle().is_alive())
-            .and_then(|record| self.entity(record.world_entity_id()))
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        let actor_position = object.position;
-        let actor_yaw = object.body_yaw;
-        if !self.can_offer_player_play(Some(organism)) {
-            return Err(ScaffoldContractError::InvalidActionDecision);
-        }
-        let mut staged = self.clone();
-        let reusable = PLAYER_PLAYTHING_LABELS
-            .into_iter()
-            .enumerate()
-            .filter_map(|(slot, label)| {
-                let id = staged.entity_id(label)?;
-                let toy = staged.entity(id)?;
-                plaything_is_reusable(&staged, toy, Some(organism)).then_some((
-                    vec3_distance(actor_position, toy.position),
-                    slot,
-                    label,
-                    id,
-                    toy.kind,
-                    toy.token_id,
-                ))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let position = staged
+        let actor = self.play_recipient(organism).ok_or(ScaffoldContractError::InvalidId)?;
+        let offer = self.plaything_offer(Some(actor)).ok_or(ScaffoldContractError::InvalidActionDecision)?;
+        let moving = match offer {
+            PlaythingOffer::Reuse(toy) => Some(toy.id),
+            PlaythingOffer::Spawn(_) => None,
+        };
+        let position = self
             .plaything_site(
-                actor_position,
-                [1.5 * actor_yaw.cos(), 1.5 * actor_yaw.sin()],
+                actor.position,
+                [1.5 * actor.body_yaw.cos(), 1.5 * actor.body_yaw.sin()],
                 BALL_RADIUS,
-                reusable.map(|r| r.3),
+                moving,
             )
             .ok_or(ScaffoldContractError::InvalidActionDecision)?;
-        let toy = if let Some((_, _, label, id, kind, token_id)) = reusable {
-            if kind == WorldObjectKind::Token && token_id == Some(1) {
+        let mut staged = self.clone();
+        let toy = match offer {
+            PlaythingOffer::Reuse(toy) if toy.kind == WorldObjectKind::Token => {
                 // Explicitly replace the old development prop on a new player
                 // offer; ordinary save/load leaves identities untouched.
-                staged.editor_remove_object(id)?;
-                staged.spawn_toy(label, position, true)?
-            } else {
-                staged.editor_move_object(id, position)?;
-                id
+                staged.editor_remove_object(toy.id)?;
+                staged.spawn_toy(&toy.label, position, true)?
             }
-        } else if let Some(label) = PLAYER_PLAYTHING_LABELS.into_iter().find(|label| staged.entity_id(label).is_none())
-        {
-            staged.spawn_toy(label, position, true)?
-        } else {
-            return Err(ScaffoldContractError::InvalidActionDecision);
+            PlaythingOffer::Reuse(toy) => {
+                staged.editor_move_object(toy.id, position)?;
+                toy.id
+            }
+            PlaythingOffer::Spawn(label) => staged.spawn_toy(label, position, true)?,
         };
         // The activity toy has a persistent fixed location after placement.
         if staged.entity_id("player-activity-toy").is_none() {
@@ -320,5 +344,107 @@ impl HeadlessWorld {
         staged.record_last_player_gift(toy);
         *self = staged;
         Ok(toy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn island() -> HeadlessWorld {
+        let config = crate::CanonicalNewGameConfig::phase3(93027, 1).unwrap();
+        let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut world = crate::create_canonical_new_game(&config, &foundation).unwrap().world;
+        world.enable_island_v2_for_new_game().unwrap();
+        world
+    }
+
+    fn pack(world: &mut HeadlessWorld, id: WorldEntityId) {
+        world.begin_player_hold(id).unwrap();
+        world.store_held_item(id).unwrap();
+        assert!(world.entity(id).is_none());
+        assert_eq!(world.last_player_gift(), Some(id));
+    }
+
+    #[test]
+    fn packed_rattle_keeps_its_slot_across_another_offer_and_unpack() {
+        let mut world = island();
+        let recipient = OrganismId(1);
+        let first = world.offer_player_play(recipient).unwrap();
+        let key = world.entity(first).unwrap().tracking_key;
+        let station = world.entity_id("player-activity-toy").unwrap();
+        let at = world.entity(station).unwrap().position;
+        pack(&mut world, first);
+
+        assert!(world.can_offer_player_play(Some(recipient)));
+        let second = world.offer_player_play(recipient).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(world.entity_id(PLAYER_PLAYTHING_LABELS[1]), Some(second));
+        assert!(world.entity(first).is_none());
+        world.take_stored_item(first, None).unwrap();
+        assert_eq!(world.player_held_object(), Some(first));
+        assert_eq!(world.entity_id(PLAYER_PLAYTHING_LABELS[0]), Some(first));
+        assert_eq!(world.entity(first).unwrap().tracking_key, key);
+        assert_eq!(world.last_player_gift(), Some(second));
+        assert_eq!(world.offer_player_play(recipient).unwrap(), second);
+        assert_eq!(world.release_player_hold().unwrap(), Some(first));
+        assert_eq!(world.entity_id("player-activity-toy"), Some(station));
+        assert_eq!(world.entity(station).unwrap().position, at);
+    }
+
+    #[test]
+    fn packed_rattles_fill_the_pool_until_one_is_released() {
+        let mut world = island();
+        let recipient = OrganismId(1);
+        let ids = PLAYER_PLAYTHING_LABELS.map(|label| {
+            assert!(world.can_offer_player_play(Some(recipient)));
+            let id = world.offer_player_play(recipient).unwrap();
+            assert_eq!(world.entity_id(label), Some(id));
+            pack(&mut world, id);
+            id
+        });
+        let before = world.canonical_signature_digest().unwrap();
+        assert!(!world.can_offer_player_play(Some(recipient)));
+        assert!(!world.can_offer_player_play(None));
+        assert!(world.offer_player_play(recipient).is_err());
+        assert_eq!(world.canonical_signature_digest().unwrap(), before);
+        assert_eq!(world.last_player_gift(), ids.last().copied());
+
+        let first = ids[0];
+        world.take_stored_item(first, None).unwrap();
+        assert!(!world.can_offer_player_play(Some(recipient)));
+        assert!(world.offer_player_play(recipient).is_err());
+        assert_eq!(world.release_player_hold().unwrap(), Some(first));
+        assert!(world.can_offer_player_play(Some(recipient)));
+        assert_eq!(world.offer_player_play(recipient).unwrap(), first);
+        assert_eq!(world.last_player_gift(), Some(first));
+    }
+
+    #[test]
+    fn old_duplicate_rattle_slots_count_both_identities_and_allow_retrieval() {
+        let mut world = island();
+        let recipient = OrganismId(1);
+        let first = world.offer_player_play(recipient).unwrap();
+        let at = world.entity(first).unwrap().position;
+        pack(&mut world, first);
+        // Reproduce the old second offer into the packed rattle's slot.
+        let duplicate = world.spawn_toy(PLAYER_PLAYTHING_LABELS[0], at, true).unwrap();
+        assert_eq!(world.offer_player_play(recipient).unwrap(), duplicate);
+        pack(&mut world, duplicate);
+        for label in &PLAYER_PLAYTHING_LABELS[1..3] {
+            let id = world.offer_player_play(recipient).unwrap();
+            assert_eq!(world.entity_id(label), Some(id));
+            pack(&mut world, id);
+        }
+        assert!(!world.can_offer_player_play(Some(recipient)));
+        assert!(world.offer_player_play(recipient).is_err());
+        let gift = world.last_player_gift();
+        for id in [first, duplicate] {
+            world.take_stored_item(id, None).unwrap();
+            assert_eq!(world.release_player_hold().unwrap(), Some(id));
+        }
+        assert_eq!(world.entity_id(PLAYER_PLAYTHING_LABELS[0]), Some(first));
+        assert!(world.entity(duplicate).is_some());
+        assert_eq!(world.last_player_gift(), gift);
     }
 }

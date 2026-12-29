@@ -372,6 +372,44 @@ fn death_and_retirement_with_pending_care_and_player_hold_restore_cleanly() {
 }
 
 #[test]
+fn death_in_hand_over_finished_masonry_preserves_archive_and_resume() {
+    let mut game = island_game(20261209, 4);
+    let world = &mut game.world;
+    let (resident, body) = world.organism_entity_ids()[0];
+    let village = world.village_snapshot();
+    let (&id, pavilion) = village.pieces.iter().find(|(_, p)| p.kind == "hearth_pavilion").unwrap();
+    let [x, z] = pavilion.hearth();
+    world.shape_island(Shape::Remove(id)).unwrap();
+    world.shape_island(Shape::Place(pavilion.clone(), None)).unwrap();
+    world.begin_player_hold(body).unwrap();
+    let raised = world.move_player_hold(Vec3f::new(x, 0., z)).unwrap();
+    world.advance_shaping(Village::duration(pavilion), None, None).unwrap();
+    assert!(matches!(world.release_player_hold(), Err(ScaffoldContractError::InvalidActionDecision)));
+    assert_eq!(world.player_held_object(), Some(body));
+    assert_eq!(world.entity(body).unwrap().position, raised);
+
+    kill_via_body_events(world, resident);
+    let ground = Vec3f::new(x, world.terrain().unwrap().surface().height(x, z).unwrap(), z);
+    assert_eq!(world.player_held_object(), None);
+    assert_eq!(world.entity(body).unwrap().position, ground);
+    let mut pending = roundtrip_portable(world, &game.creatures).unwrap();
+    assert_eq!(pending.canonical_signature_digest().unwrap(), world.canonical_signature_digest().unwrap());
+    assert!(pending.retire_dead_organism(resident).is_err());
+
+    let life = Blake3Digest::from_bytes([0x55; 32]);
+    pending.link_birth_manifest(resident, Blake3Digest::from_bytes([0x66; 32])).unwrap();
+    pending.link_life_manifest(resident, life).unwrap();
+    pending.retire_dead_organism(resident).unwrap();
+    let mut restored = roundtrip_portable(&pending, &game.creatures).unwrap();
+    assert_eq!(restored.canonical_signature_digest().unwrap(), pending.canonical_signature_digest().unwrap());
+    assert!(restored.entity(body).is_none());
+    assert_eq!(restored.player_held_object(), None);
+    let memorial = &restored.island_dressing_state().unwrap().memorial_archives[&resident.raw()];
+    assert_eq!(memorial.life_manifest_digest, life);
+    restored.try_advance_tick().unwrap();
+}
+
+#[test]
 fn kin_scent_history_survives_pregnancy_egg_and_hatch_after_resume() {
     use alife_core::{ContinuousLocus, KinScentLoci, KIN_SCENT_CHANNELS};
 

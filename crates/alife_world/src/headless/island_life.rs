@@ -1233,12 +1233,7 @@ impl HeadlessWorld {
     }
     pub(super) fn grow_dressed_food(&mut self, index: u16) -> Result<(), ScaffoldContractError> {
         let row = &crate::island_dressing::island_dressing()[usize::from(index)];
-        let food = row.food().or_else(|| row.growing_food()).ok_or(ScaffoldContractError::InvalidId)?;
-        let mut position = row.at();
-        if row.growing_food().is_some() {
-            position.x += 0.6 * row.yaw.cos();
-            position.z += 0.6 * row.yaw.sin();
-        }
+        let (food, position) = row.food_drop().ok_or(ScaffoldContractError::InvalidId)?;
         let fruit = self.grow_fruit(format!("{}-food", row.id), position, 0.20, food)?;
         fruit.placement_source = Some(index);
         Ok(())
