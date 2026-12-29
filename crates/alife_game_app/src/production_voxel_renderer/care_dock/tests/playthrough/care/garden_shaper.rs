@@ -38,7 +38,11 @@ pub(super) enum Step {
     Redo,
     Sculpt,
     Raise,
-    ChooseGrow,
+    RampStart(bool),
+    RampEnd(bool),
+    Graded,
+    RampRestored,
+    ChooseRamp,
     Oak,
     Soil,
     Planted(u64),
@@ -898,9 +902,9 @@ impl Walk {
                 let here = ground(w, 91., 191.);
                 self.height = here.y;
                 c.click(position(w, here));
-                ChooseGrow
+                ChooseRamp
             }
-            ChooseGrow => {
+            ChooseRamp => {
                 c.button = None;
                 if self.frames < 3 {
                     return wait;
@@ -915,6 +919,64 @@ impl Walk {
                     "previous path confirmation outlived a new sculpt stroke"
                 );
                 shot(w, "12-path-terrain");
+                self.before = Some(scene(w).village_snapshot());
+                c.click(button(w, "Ramp"));
+                RampStart(true)
+            }
+            RampStart(cancel) => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(w.resource::<shaper::Tray>().active());
+                assert!(scene(w).village_snapshot().terrain == self.before.as_ref().unwrap().terrain);
+                assert!(visible_hint(w, "Click where the ramp starts"));
+                c.click(position(w, ground(w, 91., 191.)));
+                RampEnd(cancel)
+            }
+            RampEnd(cancel) => {
+                c.button = None;
+                c.at = position(w, ground(w, 86., 191.));
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(visible_hint(w, "Click to finish") && visible_hint(w, "Esc cancels the ramp"));
+                assert!(visible_hint(w, "Span "));
+                assert!(scene(w).village_snapshot().terrain == self.before.as_ref().unwrap().terrain);
+                if cancel {
+                    shot(w, "12-ramp-preview");
+                    c.tap(KeyCode::Escape);
+                    RampStart(false)
+                } else {
+                    c.click(c.at);
+                    Graded
+                }
+            }
+            Graded => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                let now = scene(w).village_snapshot();
+                let before = self.before.as_ref().unwrap();
+                assert_ne!(now.terrain.heights, before.terrain.heights);
+                assert_eq!(now.terrain.finish, before.terrain.finish);
+                assert_eq!(now.revision, before.revision + 1, "ramp must be one edit");
+                assert!(visible_hint(w, "Ramp finished"));
+                shot(w, "12-ramp-finished");
+                c.tap(KeyCode::ControlLeft);
+                c.tap(KeyCode::KeyZ);
+                RampRestored
+            }
+            RampRestored => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(scene(w).village_snapshot().terrain == self.before.as_ref().unwrap().terrain);
+                assert_eq!(finish(w, 92.), Some(1));
+                assert!(ground(w, 91., 191.).y > self.height);
+                eprintln!("cancelled a ramp, graded open land, one undo restored hill and path");
+                shot(w, "12-ramp-undone");
                 c.click(button(w, "Grow"));
                 Oak
             }
