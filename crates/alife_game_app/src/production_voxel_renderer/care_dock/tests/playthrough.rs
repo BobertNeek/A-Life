@@ -5,8 +5,14 @@ mod care;
 use super::super::*;
 use crate::{ProductionFrontendProfileId, ProductionVoxelLaunchConfig, ProductionWorldSource};
 use bevy::{
+    input::{
+        keyboard::{Key, KeyboardInput},
+        mouse::MouseButtonInput,
+        ButtonState,
+    },
+    picking::PickingSystems,
     render::view::screenshot::{save_to_disk, Screenshot},
-    window::{FileDragAndDrop, PrimaryWindow},
+    window::{CursorMoved, FileDragAndDrop, PrimaryWindow, WindowEvent},
 };
 use bevy_ferracotta::{CreatureBlueprintComponent, CreatureVisualRig};
 use std::{
@@ -140,8 +146,9 @@ fn record_carry(world: &mut World, id: WorldEntityId) {
     std::fs::write(folder().join("carry-ball.json"), serde_json::to_vec(&report).unwrap()).unwrap();
 }
 
-#[derive(Default)]
+#[derive(Resource, Default)]
 struct Playback {
+    cursor: Option<Vec2>,
     frame: u32,
     founder: Option<WorldEntityId>,
     start: Option<Vec3>,
@@ -216,36 +223,48 @@ fn workshop_carry_waits_for_clear_ground_at_the_pavilion_hearth() {
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
-struct StudioInput<'w, 's> {
+struct WorkshopInput<'w, 's> {
     card: Option<Res<'w, WorkshopCard>>,
     bank: Option<Res<'w, bevy_ferracotta::StudioFormBank>>,
     drops: MessageWriter<'w, FileDragAndDrop>,
+    events: MessageWriter<'w, WindowEvent>,
+    motion: MessageWriter<'w, CursorMoved>,
+    mouse: MessageWriter<'w, MouseButtonInput>,
+    keys: MessageWriter<'w, KeyboardInput>,
     labels: Query<'w, 's, (&'static Text, &'static ComputedNode, &'static bevy::ui::UiGlobalTransform)>,
 }
 
-// The real desktop runner hands its runtime to a worker between updates.
-// Send camera and gameplay gestures only on a turn with world ownership.
-// The embedded editor uses Bevy's ordinary PreUpdate pointer, even between
-// simulation ticks. Keep all test focus and input inside this hidden window.
+// Gameplay advances in Update with world ownership. Studio counts window
+// frames independently, including while the worker owns the runtime.
 fn virtual_window(
     mut commands: Commands,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     studio: Res<bevy_ferracotta::StudioSession>,
     mut count: Local<usize>,
-    mut mouse: ResMut<ButtonInput<MouseButton>>,
-    mut editor: StudioInput,
+    state: Res<Playback>,
+    mut last: Local<(Option<Vec2>, Option<MouseButton>, bool)>,
+    mut input: WorkshopInput,
 ) {
     let (window, mut primary) = windows.single_mut().unwrap();
     let w = primary.bypass_change_detection();
+    assert!(!w.visible);
     w.focused = true;
+    let mut at = state.cursor;
+    let mut button = match state.frame {
+        37..=58 | 65 | 85..=91 => Some(MouseButton::Right),
+        // Keep set-down held through the frame 76 check, before mouse-up.
+        75..=76 | 131 | 134 => Some(MouseButton::Left),
+        _ => None,
+    };
     if studio.is_open() {
+        at = last.0;
         *count += 1;
-        if let Some(card) = editor.card.as_deref() {
+        if let Some(card) = input.card.as_deref() {
             if *count == 8 {
-                editor.drops.write(FileDragAndDrop::DroppedFile { window, path_buf: card.path.clone() });
+                input.drops.write(FileDragAndDrop::DroppedFile { window, path_buf: card.path.clone() });
             }
             if *count == 45 {
-                let bank = editor.bank.as_deref().expect("Studio form bank");
+                let bank = input.bank.as_deref().expect("Studio form bank");
                 assert!(bank.pack_for_save() == card.family, "Studio did not import the dropped family");
             }
         }
@@ -255,26 +274,123 @@ fn virtual_window(
         if (50..=55).contains(&*count) {
             // File buttons in a card-enabled session change the toolbar width.
             // Point at the actual label in physical pixels, then convert to the window's logical units.
-            let (_, _, button) = editor
+            let (_, _, button) = input
                 .labels
                 .iter()
                 .find(|(text, node, _)| text.as_str() == "Create ball" && node.size().min_element() > 0.)
                 .expect("visible Create ball button");
-            let cursor = button.translation / w.scale_factor();
-            w.set_cursor_position(Some(cursor));
+            at = Some(button.translation / w.scale_factor());
         }
-        if *count == 55 {
-            mouse.press(MouseButton::Left);
-        }
+        button = (*count == 55).then_some(MouseButton::Left);
         assert!(*count < 100, "Studio did not respond to Create ball");
     }
-    if *count == 55 && !studio.is_open() || *count == 56 {
-        mouse.release(MouseButton::Left);
-        *count = 57;
+    // Both Studio and the satchel can disappear on press. Finish the click
+    // at its origin before moving back into the world.
+    if last.1 == Some(MouseButton::Left) && button.is_none() {
+        at = last.0;
+    }
+    let Some(position) = at else { return };
+    w.set_cursor_position(Some(position));
+    // As in care.rs, picking reads ordered window events in First and
+    // InputPlugin derives ButtonInput from the typed messages in PreUpdate.
+    if last.0 != at {
+        let delta = last.0.replace(position).map(|p| position - p);
+        let movement = CursorMoved { window, position, delta };
+        input.events.write(WindowEvent::CursorMoved(movement.clone()));
+        input.motion.write(movement);
+    }
+    if last.1 != button {
+        for (edge, state) in [(last.1, ButtonState::Released), (button, ButtonState::Pressed)] {
+            if let Some(button) = edge {
+                let msg = MouseButtonInput { window, button, state };
+                input.events.write(WindowEvent::MouseButtonInput(msg));
+                input.mouse.write(msg);
+            }
+        }
+        last.1 = button;
+    }
+    // Lift with Shift already down, then release Shift in the same update
+    // as the press. Checking only the final key state would start a lead.
+    let shift = state.frame == 64;
+    if shift != last.2 {
+        let msg = KeyboardInput {
+            window,
+            key_code: KeyCode::ShiftLeft,
+            logical_key: Key::Shift,
+            state: if shift { ButtonState::Pressed } else { ButtonState::Released },
+            repeat: false,
+            text: None,
+        };
+        input.events.write(WindowEvent::KeyboardInput(msg.clone()));
+        input.keys.write(msg);
+        last.2 = shift;
     }
 }
 
-fn input(world: &mut World, mut state: Local<Playback>) {
+// First can run several times while the desktop worker owns the runtime.
+// Keep one projected position (and at most one edge) per gameplay update.
+fn prepare_pointer(world: &mut World) {
+    world.resource_scope(|world, mut state: Mut<Playback>| {
+        if state.cursor.is_none() {
+            state.cursor = workshop_cursor(world, &mut state);
+        }
+    });
+}
+
+fn workshop_cursor(world: &mut World, state: &mut Playback) -> Option<Vec2> {
+    let frame = state.frame;
+    let window = world.query_filtered::<&Window, With<PrimaryWindow>>().single(world).unwrap();
+    let size = window.size();
+    let scale = window.scale_factor();
+    let cursor = match frame {
+        34..=39 | 63..=65 => {
+            // A running founder can move out of the close-up while the camera settles.
+            // Reframe it and wait for a real hover before starting either gesture.
+            let (marker, pose) =
+                world.query::<(&Fvr04ProductionCreatureVisualMarker, &Transform)>().iter(world).next()?;
+            let id = marker.stable_id;
+            let at = pose.translation + Vec3::Y * 0.35;
+            if matches!(frame, 38 | 39) {
+                return Some(try_position(world, at).unwrap_or(size * 0.5));
+            }
+            let hit = world.resource::<Fvr03ProductionVoxelSelectionResource>().hovered;
+            let poised = !matches!(frame, 37 | 65) || hit.is_some_and(|h| h.stable_id == Some(id));
+            let Some(cursor) =
+                try_position(world, at).filter(|c| poised && (*c / size - Vec2::splat(0.5)).abs().max_element() < 0.36)
+            else {
+                state.refocus += 1;
+                assert!(state.refocus <= 12, "could not point at the founder, hovered {hit:?}");
+                aim(world, at, Vec3::new(0.4, 2.6, 4.5));
+                state.frame = if frame < 40 { 34 } else { 63 };
+                return None;
+            };
+            cursor
+        }
+        66..=68 => state.pickup_cursor.unwrap(),
+        40..=59 => size * Vec2::new(0.82, 0.58),
+        69..=80 => size * state.carry_cursor(frame, world.resource::<god_hand::HandInteraction>().placement_valid),
+        84..=88 => size * Vec2::new(0.76, 0.39),
+        89..=92 => size * Vec2::new(0.44, 0.61),
+        130..=131 => {
+            let (_, slot, _) = world
+                .query::<(&AccessibilityNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
+                .iter(world)
+                .find(|(a, _, v)| {
+                    v.get() && a.label().is_some_and(|s| s.starts_with("Take ") && s.contains("Awakening paused"))
+                })
+                .expect("visible stored clay ball in satchel");
+            slot.translation / scale
+        }
+        129 | 132..=135 => {
+            let sites = [[0.48, 0.59], [0.38, 0.68], [0.62, 0.56], [0.42, 0.74], [0.68, 0.69]];
+            size * Vec2::from(*sites.get(state.drop_site).expect("no clear place for the ball"))
+        }
+        _ => size * Vec2::new(0.66, 0.48),
+    };
+    Some(cursor)
+}
+
+fn advance_workshop(world: &mut World, mut state: Mut<Playback>) {
     if state.frame == 109 && world.resource::<bevy_ferracotta::StudioSession>().is_open() {
         return;
     }
@@ -309,46 +425,9 @@ fn input(world: &mut World, mut state: Local<Playback>) {
     let feet = scene.entity(id).map(|o| Vec2::new(o.position.x, o.position.z));
     let eggs = scene.island_dressing_state().unwrap().eggs.len();
     let stored = scene.island_dressing_state().unwrap().satchel.len();
+    let Some(cursor) = state.cursor.take() else { return };
     let frame = state.frame;
     state.frame += 1;
-    let window = world.query_filtered::<&Window, With<PrimaryWindow>>().single(world).unwrap();
-    let size = window.size();
-    let cursor = match frame {
-        34..=37 | 63..=65 => {
-            // A running founder can move out of the close-up while the camera settles.
-            // Reframe it and wait for a real hover before starting either gesture.
-            let at = p + Vec3::Y * 0.35;
-            let hit = world.resource::<Fvr03ProductionVoxelSelectionResource>().hovered;
-            let poised = !matches!(frame, 37 | 65) || hit.is_some_and(|h| h.stable_id == Some(id));
-            let Some(cursor) =
-                try_position(world, at).filter(|c| poised && (*c / size - Vec2::splat(0.5)).abs().max_element() < 0.36)
-            else {
-                state.refocus += 1;
-                assert!(state.refocus <= 12, "could not point at the founder, hovered {hit:?}");
-                aim(world, at, Vec3::new(0.4, 2.6, 4.5));
-                state.frame = if frame < 40 { 34 } else { 63 };
-                return;
-            };
-            cursor
-        }
-        38..=39 => try_position(world, p + Vec3::Y * 0.35).unwrap_or(size * 0.5),
-        66..=68 => state.pickup_cursor.unwrap(),
-        40..=59 => size * Vec2::new(0.82, 0.58),
-        69..=80 => size * state.carry_cursor(frame, world.resource::<god_hand::HandInteraction>().placement_valid),
-        84..=88 => size * Vec2::new(0.76, 0.39),
-        89..=92 => size * Vec2::new(0.44, 0.61),
-        129..=135 => {
-            let sites = [[0.48, 0.59], [0.38, 0.68], [0.62, 0.56], [0.42, 0.74], [0.68, 0.69]];
-            size * Vec2::from(*sites.get(state.drop_site).expect("no clear place for the ball"))
-        }
-        _ => size * Vec2::new(0.66, 0.48),
-    };
-    // Feed only Bevy's virtual input state. Winit never receives focus or
-    // position requests. The OS cursor remains on the user's own desktop.
-    let mut primary = world.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(world).unwrap();
-    let w = primary.bypass_change_detection();
-    w.focused = true;
-    w.set_cursor_position(Some(cursor));
     if frame == 0 {
         state.founder = Some(id);
         let mut clock = world.resource_mut::<ProductionGpuBrainTickScheduleResource>();
@@ -365,8 +444,6 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             "playthrough {frame} at {p:.2?} {animation:?}, lead {lead:?}, held {held:?}, balls {eggs}, stored {stored}"
         );
     }
-    let right = MouseButton::Right;
-    let left = MouseButton::Left;
     match frame {
         4 => {
             let mut live = world.non_send_mut::<ProductionGpuBrainRuntimeResource>();
@@ -417,12 +494,11 @@ fn input(world: &mut World, mut state: Local<Playback>) {
         }
         37 => {
             state.start = Some(p);
-            world.resource_mut::<ButtonInput<MouseButton>>().press(right);
         }
         38 => {
-            if lead != Some(id) {
-                state.errors.push("right press missed the creature");
-            }
+            assert_eq!(lead, Some(id), "right press did not start leading the founder");
+            assert_eq!(world.resource::<god_hand::HandInteraction>().leading, lead);
+            assert_eq!(held, None);
         }
         41..=58 => {
             if world
@@ -444,26 +520,22 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             if !state.walking || state.start.unwrap().distance(p) < 0.055 {
                 state.errors.push("leading did not move the rig");
             }
-            world.resource_mut::<ButtonInput<MouseButton>>().release(right);
         }
         61 => {
-            if lead.is_some() {
-                state.errors.push("leading stuck after release");
-            }
+            assert_eq!(lead, None, "leading stuck after release");
+            assert_eq!(world.resource::<god_hand::HandInteraction>().leading, None);
             aim(world, p + Vec3::Y * 0.4, CARRY_CAMERA);
         }
         65 => {
+            assert!(world.resource::<ButtonInput<KeyCode>>().just_released(KeyCode::ShiftLeft));
             state.pickup_cursor = Some(cursor);
             state.pickup_at = feet;
-            world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
-            world.resource_mut::<ButtonInput<MouseButton>>().press(right);
         }
         66 => {
-            if held != Some(id) {
-                state.errors.push("pickup missed the creature");
-            }
-            world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::ShiftLeft);
-            world.resource_mut::<ButtonInput<MouseButton>>().release(right);
+            assert!(!world.resource::<ButtonInput<KeyCode>>().pressed(KeyCode::ShiftLeft));
+            assert_eq!(held, Some(id), "Shift at right press did not lift the founder");
+            assert_eq!(world.resource::<god_hand::HandInteraction>().held, held);
+            assert_eq!(lead, None);
         }
         68 => {
             if state.pickup_at.unwrap().distance(feet.unwrap()) > 0.15 {
@@ -472,9 +544,8 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             shot(world, "lift");
         }
         72 => {
-            if held != Some(id) {
-                state.errors.push("a stationary Shift + right-click did not keep the creature in hand");
-            }
+            assert!(!world.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Right));
+            assert_eq!(held, Some(id), "stationary Shift + right-click did not pin the founder");
             shot(world, "carry");
         }
         75 => {
@@ -488,15 +559,14 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             assert!(Vec2::new(raised.x, raised.z).distance(ground.xz()) < 0.01, "hold missed {ground:?}");
             assert!(state.pickup_at.unwrap().distance(ground.xz()) > 0.15, "carry did not move the creature");
             eprintln!("set-down preview {} at {ground:.3?} via {cursor:.1?}", state.carry_site);
-            world.resource_mut::<ButtonInput<MouseButton>>().press(left);
         }
         76 => {
             // A pinned carry drops on press. Check both receivers before
             // mouse-up or the later right-click can mask a failed set-down.
+            assert!(world.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left));
             assert_eq!(held, None, "the world retained the creature after left press");
             assert_eq!(world.resource::<god_hand::HandInteraction>().held, None, "the hand retained the creature");
             eprintln!("playthrough 76 confirmed release before mouse-up");
-            world.resource_mut::<ButtonInput<MouseButton>>().release(left);
         }
         81 => {
             if held.is_some() {
@@ -508,15 +578,12 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             state.before = Some(
                 world.query_filtered::<&Transform, With<Fvr03ProductionVoxelCamera>>().single(world).unwrap().rotation,
             );
-            world.resource_mut::<ButtonInput<MouseButton>>().press(right);
         }
         92 => {
             let rot =
                 world.query_filtered::<&Transform, With<Fvr03ProductionVoxelCamera>>().single(world).unwrap().rotation;
-            if state.before.unwrap().angle_between(rot) < 0.08 {
-                state.errors.push("no camera orbit");
-            }
-            world.resource_mut::<ButtonInput<MouseButton>>().release(right);
+            assert!(state.before.unwrap().angle_between(rot) >= 0.08, "no camera orbit");
+            assert_eq!((lead, held), (None, None), "ground drag captured a creature");
         }
         94 => shot(world, "pavilion"),
         96 => {
@@ -567,21 +634,9 @@ fn input(world: &mut World, mut state: Local<Playback>) {
             let ground = scene.terrain().unwrap().surface().bed_height(94., 194.).unwrap();
             aim(world, Vec3::new(94., ground, 194.), Vec3::new(0.3, 2.9, 3.7));
         }
-        131 => {
-            let slot = world
-                .query::<(Entity, &AccessibilityNode, &UiPointer)>()
-                .iter(world)
-                .find_map(|(e, a, _)| {
-                    a.label().is_some_and(|s| s.starts_with("Take ") && s.contains("Awakening paused")).then_some(e)
-                })
-                .expect("stored clay ball in satchel");
-            world.entity_mut(slot).insert(UiPointer::Pressed);
-            world.resource_mut::<ButtonInput<MouseButton>>().press(left);
-        }
         132 => {
             assert_eq!(held, state.ball);
             assert_eq!(stored, 0);
-            world.resource_mut::<ButtonInput<MouseButton>>().release(left);
         }
         133 => {
             // The satchel captures the pointer through the release. A slow
@@ -621,8 +676,6 @@ fn input(world: &mut World, mut state: Local<Playback>) {
                 shot(world, "carry-ball");
             }
         }
-        134 => world.resource_mut::<ButtonInput<MouseButton>>().press(left),
-        135 => world.resource_mut::<ButtonInput<MouseButton>>().release(left),
         138 => {
             assert!(held.is_none());
             let scene = world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world();
@@ -714,8 +767,18 @@ fn workshop_playthrough() {
     let done = Finished::default();
     app.insert_resource(done.clone())
         .insert_resource(menu::MenuState::default())
-        .add_systems(PreUpdate, virtual_window.after(bevy::input::InputSystems))
-        .add_systems(Update, input.before(ProductionVoxelPresentationSet::Input))
+        .init_resource::<Playback>()
+        .add_systems(
+            First,
+            (prepare_pointer, virtual_window)
+                .chain()
+                .after(bevy::ecs::message::MessageUpdateSystems)
+                .before(PickingSystems::Input),
+        )
+        .add_systems(
+            Update,
+            (|w: &mut World| w.resource_scope(advance_workshop)).before(ProductionVoxelPresentationSet::Input),
+        )
         .add_systems(Last, |mut windows: Query<&mut Window, With<PrimaryWindow>>| {
             let mut primary = windows.single_mut().unwrap();
             let w = primary.bypass_change_detection();
