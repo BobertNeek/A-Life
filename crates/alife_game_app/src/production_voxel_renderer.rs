@@ -5034,7 +5034,22 @@ fn handle_fvr04_camera_follow_input(
         && (settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::UrgentCreature)
             || action == Some(Control::Urgent)))
         || gw.is_some_and(|g| g.consumed_action(GamepadAction::UrgentCreature));
-    let recover = settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::FindCreature)
+    let listener = match action {
+        #[cfg(feature = "gpu-runtime")]
+        Some(Control::FindListener(id, organism, _)) => {
+            let (Some(dock), Some(frame), Some(speech)) = (dock.as_deref(), frame.as_deref(), conversation.as_deref())
+            else {
+                return;
+            };
+            if dock.tools_suspended || dock.confirmed_listener(&frame.current, speech.last_player_emission) != action {
+                return;
+            }
+            Some((id, organism))
+        }
+        _ => None::<(WorldEntityId, OrganismId)>,
+    };
+    let recover = listener.is_some()
+        || settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::FindCreature)
         || action == Some(Control::Find);
     let follow_toggle = settings_runtime::is_action_just_pressed(s_ref, keyboard, GameAction::FollowToggle)
         || gw.is_some_and(|g| g.consumed_action(GamepadAction::FollowToggle))
@@ -5050,6 +5065,10 @@ fn handle_fvr04_camera_follow_input(
     if previous || next || urgent || recover || selected_creature.is_none() {
         let mut creatures: Vec<_> = roots
             .iter()
+            .filter(|(r, m)| {
+                listener
+                    .is_none_or(|(id, organism)| r.stable_id == id && r.organism_id == organism && m.stable_id == id)
+            })
             .map(|(r, m)| StableVoxelObjectRef {
                 kind: StableVoxelRefKind::Creature,
                 stable_id: Some(r.stable_id),
@@ -5058,7 +5077,8 @@ fn handle_fvr04_camera_follow_input(
             })
             .collect();
         creatures.sort_unstable_by_key(|c| c.stable_id.map(WorldEntityId::raw));
-        if urgent && creatures.is_empty() {
+        // A missing listener must never fall back to the portrait or first resident.
+        if (urgent || listener.is_some()) && creatures.is_empty() {
             return;
         }
         if !creatures.is_empty() {

@@ -1,4 +1,7 @@
 use super::*;
+use crate::production_conversation_lineage_ui::{speech_entry_text, SpeechInputCue};
+
+pub(super) const NEWBORN_NAME: &str = "Cinder";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
@@ -28,6 +31,10 @@ pub(super) enum Step {
     Awaken,
     Visit,
     Born,
+    TypeName,
+    CorrectName,
+    ConfirmName,
+    Named,
 }
 
 fn station(w: &World, kind: &str) -> Vec3 {
@@ -46,6 +53,20 @@ fn control(w: &mut World, label: &str) -> Vec2 {
     node.1.affine().transform_point2(Vec2::ZERO) / scale
 }
 
+// The floating locator can show the same text as the card.
+fn name_button(w: &mut World, name: &str) -> Vec2 {
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let (children, pose, visible) = w
+        .query_filtered::<(&Children, &bevy::ui::UiGlobalTransform, &InheritedVisibility), With<status_hud::RenameButton>>()
+        .single(w)
+        .unwrap();
+    assert!(
+        visible.get() && children.iter().any(|e| w.get::<Text>(e).is_some_and(|t| t.0 == name)),
+        "expected {name} on the selected creature's name button"
+    );
+    pose.affine().transform_point2(Vec2::ZERO) / scale
+}
+
 impl Walk {
     pub(super) fn workshop(&mut self, step: Step, w: &mut World, c: &mut Controls, tick: u64) -> Stage {
         use Step::*;
@@ -55,6 +76,10 @@ impl Walk {
         let kiln = w.resource::<hearthling::ferracotta::kiln::Kiln>().active();
         let studio = w.resource::<bevy_ferracotta::StudioSession>().is_open();
         let wait = self.stage;
+        if matches!(step, Visit | Born | TypeName | CorrectName | ConfirmName | Named) {
+            assert!(paused(w));
+            assert_eq!(tick, self.entered, "visiting and naming the newborn must leave the clock stopped");
+        }
         let next = match step {
             Studio | Kiln => {
                 assert!(!w.resource::<shaper::Tray>().active());
@@ -285,7 +310,6 @@ impl Walk {
                 return wait;
             }
             KeepDraft => {
-                use crate::production_conversation_lineage_ui::{speech_entry_text, SpeechInputCue};
                 if self.frames < 3 {
                     return wait;
                 }
@@ -462,6 +486,13 @@ impl Walk {
                 if self.frames < 3 {
                     return wait;
                 }
+                if !w
+                    .query::<(&Text, &InheritedVisibility)>()
+                    .iter(w)
+                    .any(|(text, visible)| visible.get() && text.0.contains("portrait") && text.0.contains("rename"))
+                {
+                    self.missed_cues.push("newborn welcome did not explain finding and naming");
+                }
                 click_portrait(w, c);
                 Born
             }
@@ -478,6 +509,55 @@ impl Walk {
                 let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
                 assert!(follow.enabled && follow.target_stable_id == Some(child), "portrait did not find newborn");
                 shot(w, "21-newborn");
+                let label = scene(w).entity(child).unwrap().label.clone();
+                assert_ne!(label, NEWBORN_NAME);
+                c.click(name_button(w, &label));
+                TypeName
+            }
+            TypeName => {
+                c.button = None;
+                let state = w.resource::<ProductionConversationLineageUiState>();
+                assert!(state.captures_menu_input());
+                assert_eq!(speech_entry_text(state), "|", "typing should replace the generated name");
+                c.keys.extend([
+                    (KeyCode::KeyC, Some('C')),
+                    (KeyCode::KeyI, Some('i')),
+                    (KeyCode::KeyN, Some('n')),
+                    (KeyCode::KeyD, Some('d')),
+                    (KeyCode::KeyR, Some('r')),
+                ]);
+                CorrectName
+            }
+            CorrectName => {
+                assert_eq!(speech_entry_text(w.resource()), "Cindr|");
+                c.tap(KeyCode::Backspace);
+                c.keys.extend([(KeyCode::KeyE, Some('e')), (KeyCode::KeyR, Some('r'))]);
+                c.at = control(w, "Confirm individual name");
+                ConfirmName
+            }
+            ConfirmName => {
+                assert_eq!(speech_entry_text(w.resource()), format!("{NEWBORN_NAME}|"));
+                shot(w, "21a-naming");
+                c.click(c.at);
+                Named
+            }
+            Named => {
+                // Release the confirmation button before checking the updated card and saving.
+                if c.button.take().is_some() {
+                    return wait;
+                }
+                let state = w.resource::<ProductionConversationLineageUiState>();
+                assert!(!state.blocks_world_shortcuts());
+                assert_eq!(state.speech_input_cue(), SpeechInputCue::None);
+                assert_eq!(
+                    state.last_player_emission.map(|(id, _)| id),
+                    self.utterance.as_ref().map(|u| u.utterance_id.raw()),
+                    "naming sent speech"
+                );
+                let child = scene(w).organism_registry().get(self.birth.unwrap()).unwrap().world_entity_id();
+                assert_eq!(scene(w).entity(child).unwrap().label, NEWBORN_NAME);
+                assert!(name_button(w, NEWBORN_NAME).is_finite());
+                shot(w, "21b-named");
                 authority(w);
                 return Stage::Save;
             }

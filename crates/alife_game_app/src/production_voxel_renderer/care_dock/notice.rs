@@ -1,5 +1,7 @@
 //! Short care captions. A request, a placement and a response are different events.
 use super::*;
+#[cfg(feature = "gpu-runtime")]
+use status_hud::Control;
 
 mod bites;
 #[cfg(feature = "gpu-runtime")]
@@ -245,31 +247,31 @@ pub(super) fn spawn(world: &mut World) {
 
 #[cfg(feature = "gpu-runtime")]
 #[derive(Component)]
-struct OfferButton(&'static str);
+struct FindButton(&'static str);
 
-// Give a new offer a fresh AccessKit target so a delayed click can't follow the next gift.
+// Never reuse an AccessKit target across gifts or utterances.
 #[cfg(feature = "gpu-runtime")]
-fn sync_offer_button(world: &mut World, offer: Option<(WorldEntityId, &'static str)>) {
-    use status_hud::Control;
-    if let Ok((entity, control, label)) = world.query::<(Entity, &Control, &OfferButton)>().single(world) {
-        if Some((*control, label.0)) == offer.map(|(id, name)| (Control::FindOffer(id), name)) {
+fn sync_find_button(world: &mut World, find: Option<(Control, &'static str)>) {
+    if let Ok((entity, control, label)) = world.query::<(Entity, &Control, &FindButton)>().single(world) {
+        if Some((*control, label.0)) == find {
             return;
         }
         world.despawn(entity);
     }
-    let Some((id, label)) = offer else { return };
+    let Some((control, label)) = find else { return };
+    let width = if matches!(control, Control::FindListener(..)) { 144. } else { 112. };
     let Ok(banner) = world.query_filtered::<Entity, With<Banner>>().single(world) else { return };
     let button = world
         .spawn((
-            OfferButton(label),
-            Control::FindOffer(id),
+            FindButton(label),
+            control,
             UiPointer::None,
             FocusPolicy::Block,
             skin::label(Role::Button, label),
             Node {
                 align_self: AlignSelf::Center,
                 margin: UiRect { left: px(6.), ..default() },
-                ..skin::button(112., 38.)
+                ..skin::button(width, 38.)
             },
             BackgroundColor(skin::WELL),
             BorderColor::all(skin::SEAM),
@@ -399,9 +401,15 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
         if message.is_empty() && !hidden && !world.resource::<State>().captured {
             message = orchard::bed_hint(world).unwrap_or("");
         }
-        let feedback = &world.resource::<State>().notice;
-        let offer = feedback.offer.filter(|_| !message.is_empty() && feedback.seconds > 0.);
-        sync_offer_button(world, offer);
+        let dock = world.resource::<State>();
+        let find = if message.is_empty() || dock.notice.seconds <= 0. {
+            None
+        } else if let Some((id, label)) = dock.notice.offer {
+            Some((Control::FindOffer(id), label))
+        } else {
+            dock.active_listener(world).map(|control| (control, "Find listener"))
+        };
+        sync_find_button(world, find);
     }
     let display = if message.is_empty() { Display::None } else { Display::Flex };
     for mut node in world.query_filtered::<&mut Node, With<Banner>>().iter_mut(world) {
@@ -659,7 +667,7 @@ mod tests {
         app.update();
         let w = app.world_mut();
         let (button, node, label) =
-            w.query_filtered::<(Entity, &ComputedNode, &AccessibilityNode), With<OfferButton>>().single(w).unwrap();
+            w.query_filtered::<(Entity, &ComputedNode, &AccessibilityNode), With<FindButton>>().single(w).unwrap();
         assert_eq!(label.label(), Some("Find pear"));
         assert!(!label.is_hidden() && node.size().x >= 100. && node.size().y >= 30.);
         // This layout fixture has no renderer. Supply the banner's paint order and
@@ -694,7 +702,7 @@ mod tests {
         assert_eq!((focus.gift, focus.guard), (Some(pear), selected));
         assert!(w.resource::<Fvr05ProductionUxStateResource>().settings.paused);
         sync(w, size, false);
-        assert!(w.get::<OfferButton>(button).is_none());
+        assert!(w.get::<FindButton>(button).is_none());
         assert!(!caption(w).contains("eaten"));
         // PostUpdate pan_camera interrupts a trip on any unclaimed press.
         // Even after the button disappears, its press must not hit the ground.
@@ -734,7 +742,7 @@ mod tests {
         w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
         w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
         sync(w, size, false);
-        let button = w.query_filtered::<Entity, With<OfferButton>>().single(w).unwrap();
+        let button = w.query_filtered::<Entity, With<FindButton>>().single(w).unwrap();
         w.entity_mut(button).insert(InheritedVisibility::VISIBLE);
         let click = |w: &mut World| {
             w.write_message(ActionRequest(accesskit::ActionRequest {
@@ -763,10 +771,10 @@ mod tests {
         w.resource_mut::<State>().garden_note("Couldn’t offer the fruit.");
         assert_eq!(click(w), None);
         sync(w, size, false);
-        assert!(w.get::<OfferButton>(button).is_none());
+        assert!(w.get::<FindButton>(button).is_none());
         w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
         sync(w, size, false);
-        let replacement = w.query_filtered::<Entity, With<OfferButton>>().single(w).unwrap();
+        let replacement = w.query_filtered::<Entity, With<FindButton>>().single(w).unwrap();
         w.entity_mut(replacement).insert(InheritedVisibility::VISIBLE);
         assert_eq!(click(w), None, "a delayed click must not activate a replacement button");
         let mut gone = scene.entity(pear).unwrap().clone();
@@ -775,7 +783,7 @@ mod tests {
             LiveBrainPresentationFrame::try_new(vec![], scene.tick(), vec![gone]).unwrap();
         sync(w, size, false);
         assert_eq!(caption(w), "");
-        assert_eq!(w.query_filtered::<Entity, With<OfferButton>>().iter(w).count(), 0);
+        assert_eq!(w.query_filtered::<Entity, With<FindButton>>().iter(w).count(), 0);
     }
 
     #[cfg(feature = "gpu-runtime")]
@@ -825,7 +833,7 @@ mod tests {
         sync(w, size, false);
         assert!(caption(w).starts_with("Food placed."));
         #[cfg(feature = "gpu-runtime")]
-        assert_eq!(w.query::<&OfferButton>().single(w).unwrap().0, "Find food");
+        assert_eq!(w.query::<&FindButton>().single(w).unwrap().0, "Find food");
         w.resource_mut::<State>().record(Action::Food, Evidence::Rejected);
         sync(w, size, false);
         assert!(caption(w).contains("clear patch"));

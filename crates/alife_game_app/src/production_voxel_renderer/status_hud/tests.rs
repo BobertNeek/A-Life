@@ -225,3 +225,78 @@ fn strip_corner_buttons_and_shortcut_labels_follow_player_settings() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn playback_targets_stay_put_and_explain_speed_changes_while_paused() {
+    use crate::player_settings::{BindingSlotIndex::Primary, GameAction};
+    use crate::production_voxel_renderer::settings_runtime;
+    use crate::ProductionRunMode::*;
+
+    let mut app = care_dock::tests::layout_app(Vec2::new(600.0, 480.0));
+    app.insert_resource(settings_runtime::tests::test_state(std::path::Path::new(".")));
+    let w = app.world_mut();
+    spawn(w);
+    // Reserve typical text widths in the layout harness without a font atlas.
+    w.query_filtered::<&mut Node, With<Day>>().single_mut(w).unwrap().min_width = Val::Px(60.0);
+    w.query_filtered::<&mut Node, With<PauseLabel>>().single_mut(w).unwrap().min_width = Val::Px(48.0);
+    let mut first = None;
+    for (paused, mode, key) in [
+        (false, OneX, "Space"),
+        (true, OneX, "Space"),
+        (true, TwoX, "Space"),
+        (true, FourX, "Space"),
+        (true, MaxSpeed, "Space"),
+        (true, MaxSpeed, "P"),
+        (false, MaxSpeed, "P"),
+    ] {
+        let w = app.world_mut();
+        if key == "P" {
+            let mut settings = w.resource_mut::<settings_runtime::PlayerSettingsState>();
+            settings.draft.kbm.clear_key(GameAction::PlayPause, Primary);
+            settings.draft.kbm.rebind_key(GameAction::SpeedMax, Primary, BindableKey::Digit8);
+        }
+        let mut ux = w.resource_mut::<Fvr05ProductionUxStateResource>();
+        ux.settings.paused = paused;
+        ux.settings.run_mode = Some(mode);
+        sync(w);
+        // Exercise the long-name alert alongside the controls even with no live frame.
+        let mut alert = w.query_filtered::<&mut Node, With<Alert>>().single_mut(w).unwrap();
+        alert.display = Display::Flex;
+        alert.width = Val::Px(180.0);
+        app.update();
+
+        let w = app.world_mut();
+        let (caption, parent) = w.query_filtered::<(&Text, &ChildOf), With<PauseLabel>>().single(w).unwrap();
+        let action = if paused { "Resume" } else { "Pause" };
+        assert_eq!(caption.0, action);
+        assert_eq!(w.get::<Control>(parent.parent()), Some(&Control::Pause));
+        let mut controls = w.query::<(&Control, &AccessibilityNode, &ComputedNode, &UiGlobalTransform, &BorderColor)>();
+        let mut tips = w.query::<(&PlaybackTip, &Text)>();
+        let targets = PLAYBACK.map(|(control, _, _)| {
+            let (_, acc, node, tf, border) = controls.iter(w).find(|(c, ..)| **c == control).unwrap();
+            let (_, tip) = tips.iter(w).find(|(tip, _)| tip.0 == control).unwrap();
+            assert!(acc.supports_action(AccessibleAction::Click));
+            assert_eq!(acc.label(), Some(tip.0.as_str()));
+            let active = if control == Control::Pause {
+                assert_eq!(tip.0, format!("{action} ({key})"));
+                assert_eq!(acc.description(), Some(if paused { "Paused" } else { "Playing" }));
+                paused
+            } else {
+                if control == Control::Speed(MaxSpeed) {
+                    let binding = if key == "P" { "8" } else { "]" };
+                    let label = if paused { "Max on resume" } else { "Set Max" };
+                    assert_eq!(tip.0, format!("{label} ({binding})"));
+                }
+                control == Control::Speed(mode)
+            };
+            assert_eq!(acc.toggled(), Some(if active { accesskit::Toggled::True } else { accesskit::Toggled::False }));
+            assert_eq!(*border, BorderColor::all(if active { skin::AMBER } else { Color::NONE }));
+            (tf.affine().transform_point2(Vec2::ZERO), node.size())
+        });
+        assert_eq!(*first.get_or_insert(targets), targets);
+        let (_, _, alert, tf, _) = controls.iter(w).find(|(c, ..)| **c == Control::Urgent).unwrap();
+        let center = tf.affine().transform_point2(Vec2::ZERO);
+        assert!(alert.size().x >= 96.0 && center.x + alert.size().x * 0.5 <= 588.0);
+        assert!(center.y + alert.size().y * 0.5 < 68.0);
+    }
+}

@@ -138,12 +138,16 @@ fn authority(w: &World) {
 }
 
 fn click_portrait(w: &mut World, c: &mut Controls) {
+    click_hud(w, c, status_hud::Control::Find);
+}
+
+fn click_hud(w: &mut World, c: &mut Controls, target: status_hud::Control) {
     let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
     let (_, pose, _) = w
         .query::<(&status_hud::Control, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
         .iter(w)
-        .find(|(a, _, v)| **a == status_hud::Control::Find && v.get())
-        .expect("selected creature has a visible portrait");
+        .find(|(a, _, v)| **a == target && v.get())
+        .unwrap_or_else(|| panic!("no visible HUD control {target:?}"));
     c.click(pose.affine().transform_point2(Vec2::ZERO) / scale);
 }
 
@@ -177,6 +181,7 @@ enum Stage {
     Save,
     Saved,
     Restored,
+    SetSpeed(crate::ProductionRunMode),
     Resume,
     Serve(serve::Step),
     Done,
@@ -259,6 +264,7 @@ impl Walk {
                 authority(w);
                 assert!(menu::is_open(w.resource::<menu::MenuState>()));
                 if w.resource::<Run>().reload {
+                    shot(w, "00b-return");
                     c.at = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size() * 0.5;
                     c.tap(KeyCode::Escape);
                     Island
@@ -356,6 +362,7 @@ impl Walk {
                     let child = fired_resident(&scene(w).organism_entity_ids(), pair)
                         .expect("the same kiln resident and entity after reload");
                     workshop::verify_rendered_card(w, child);
+                    assert_eq!(scene(w).entity(pair.1).unwrap().label, workshop::NEWBORN_NAME);
                 }
                 eprintln!("fresh-process reload matched {current}");
                 authority(w);
@@ -371,11 +378,31 @@ impl Walk {
                     at.distance(size * 0.5) < size.y * 0.25,
                     "Continue placed the opening resident at {at:?} for a {size:?} viewport"
                 );
+                if w.query_filtered::<Entity, With<live_care_feedback::CareCue>>().iter(w).next().is_some() {
+                    self.missed_cues.push("Continue replayed an old care response");
+                }
                 shot(w, "22-restored");
-                c.tap(KeyCode::Space);
-                Resume
+                click_hud(w, c, status_hud::Control::Speed(crate::ProductionRunMode::TwoX));
+                SetSpeed(crate::ProductionRunMode::TwoX)
+            }
+            SetSpeed(mode) => {
+                use crate::ProductionRunMode::{OneX, TwoX};
+                assert!(paused(w) && tick == self.entered, "changing speed must keep the save paused");
+                if c.button.take().is_some() {
+                    return wait;
+                }
+                assert_eq!(w.resource::<Fvr05ProductionUxStateResource>().settings.playback_mode(), mode);
+                if mode == TwoX {
+                    shot(w, "22a-paused-2x");
+                    click_hud(w, c, status_hud::Control::Speed(OneX));
+                    SetSpeed(OneX)
+                } else {
+                    c.click(button(w, "Resume"));
+                    Resume
+                }
             }
             Resume => {
+                c.button = None;
                 if tick < self.entered + 5 {
                     return wait;
                 }

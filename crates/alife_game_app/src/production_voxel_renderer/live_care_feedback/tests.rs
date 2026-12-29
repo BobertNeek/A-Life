@@ -286,4 +286,27 @@ fn care_receipt_validation_display_expiry_and_replacement_work() {
     advance(&mut app, 0);
     let c = cues(&mut app);
     assert!(c.len() == 1 && icon(&app, c[0]) == "touch");
+
+    // A paused Continue uses the saved tick. The receipt still exists, but
+    // the glyph cannot be replayed past its lifetime even with a fresh epoch.
+    let receipt = earlier.last_player_care(org2).unwrap().applied_tick;
+    for _ in 1..CARE_GLYPH_TICKS {
+        earlier.try_advance_tick().unwrap();
+    }
+    app.world_mut().resource_mut::<LiveBrainPresentationFrameResource>().reseed_from_loaded_world(&earlier).unwrap();
+    advance(&mut app, 0);
+    assert_eq!(cues(&mut app).len(), 1);
+    earlier.try_advance_tick().unwrap();
+    assert_eq!(earlier.last_player_care(org2).unwrap().applied_tick, receipt);
+    app.world_mut().resource_mut::<LiveBrainPresentationFrameResource>().reseed_from_loaded_world(&earlier).unwrap();
+    reset(app.world_mut());
+    advance(&mut app, 0);
+    assert!(cues(&mut app).is_empty());
+
+    earlier.queue_player_care(org2, earlier.entity(ent2).unwrap().position, true).unwrap();
+    earlier.try_advance_tick().unwrap();
+    app.world_mut().resource_mut::<LiveBrainPresentationFrameResource>().reseed_from_loaded_world(&earlier).unwrap();
+    advance(&mut app, 0);
+    let c = cues(&mut app);
+    assert!(c.len() == 1 && icon(&app, c[0]) == "praise");
 }

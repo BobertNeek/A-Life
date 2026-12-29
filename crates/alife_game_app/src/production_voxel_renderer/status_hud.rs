@@ -4,6 +4,7 @@ use super::{
     ui_kit::{set_display_if_changed, set_text_if_changed, set_width_pct_if_changed},
     *,
 };
+use crate::player_settings::BindableKey;
 use crate::production_voxel_renderer::ui_kit::UiPointer;
 use accesskit::{Action as AccessibleAction, Role};
 use alife_world::{HeadlessWorld, PlayerCareKind, PlayerCareReceipt, PlayerFamiliarity, PresentationEvidence};
@@ -165,6 +166,10 @@ struct WeatherBadge;
 struct WeatherTip;
 #[derive(Component)]
 struct PhaseTip;
+#[derive(Component)]
+struct PauseLabel;
+#[derive(Component)]
+struct PlaybackTip(Control);
 #[derive(Component)]
 struct Stage;
 #[derive(Component)]
@@ -345,6 +350,8 @@ pub(crate) enum Control {
     FindGift,
     #[cfg(feature = "gpu-runtime")]
     FindOffer(WorldEntityId),
+    #[cfg(feature = "gpu-runtime")]
+    FindListener(WorldEntityId, OrganismId, u64),
     #[cfg(feature = "production-voxel-frontend")]
     FindStation(workshop::Station),
     CloseGuide,
@@ -375,8 +382,21 @@ struct HudSyncCache {
     strip_desc: String,
     card_desc: String,
     alert_key: Option<(WorldEntityId, &'static str, String)>,
-    shortcut_sig: [&'static str; 14],
+    shortcut_sig: [&'static str; 10],
+    playback: Option<(bool, [Option<BindableKey>; PLAYBACK.len()])>,
 }
+
+const PLAYBACK: [(Control, crate::player_settings::GameAction, &str); 5] = {
+    use crate::player_settings::GameAction::*;
+    use crate::ProductionRunMode::*;
+    [
+        (Control::Pause, PlayPause, "Pause"),
+        (Control::Speed(OneX), Speed1x, "1x"),
+        (Control::Speed(TwoX), Speed2x, "2x"),
+        (Control::Speed(FourX), Speed4x, "4x"),
+        (Control::Speed(MaxSpeed), SpeedMax, "Max"),
+    ]
+};
 
 const EMBEDDED: &[(&str, &[u8])] = &[
     ("Hunger", include_bytes!("../../../../assets/ui/status_hud/hunger.png")),
@@ -433,7 +453,10 @@ fn control(
     } else if label != "Urgent" {
         world.spawn((skin::text(label, 13.0), ChildOf(entity)));
     }
-    skin::tooltip(world, entity, if action == Control::Help { "Field guide" } else { label }, below);
+    let tip = skin::tooltip(world, entity, if action == Control::Help { "Field guide" } else { label }, below);
+    if matches!(action, Control::Pause | Control::Speed(_)) {
+        world.entity_mut(tip).insert(PlaybackTip(action));
+    }
     entity
 }
 
@@ -526,14 +549,12 @@ pub(super) fn spawn(world: &mut World) {
         }
     }
     divider(world, strip);
-    use crate::ProductionRunMode::{FourX, OneX, TwoX};
-    for (act, lbl, acc) in [
-        (Control::Pause, "Pause", "Pause or resume. Space."),
-        (Control::Speed(OneX), "1x", "Normal speed. 1."),
-        (Control::Speed(TwoX), "2x", "Double speed. 2."),
-        (Control::Speed(FourX), "4x", "Quadruple speed. 4."),
-    ] {
-        control(world, strip, &icons, act, (lbl, acc), 26.0, true);
+    for (action, _, label) in PLAYBACK {
+        let button = control(world, strip, &icons, action, (label, label), strip_width(action, false), true);
+        if action == Control::Pause {
+            world.get_mut::<Node>(button).unwrap().column_gap = Val::Px(4.0);
+            world.spawn((PauseLabel, skin::text(label, 13.0), TextLayout::no_wrap(), ChildOf(button)));
+        }
     }
     divider(world, strip);
     for (act, lbl, acc) in [
@@ -879,6 +900,19 @@ pub(crate) fn collect_input(world: &mut World) {
                 && world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|ux| !ux.show_help))
             .then_some(Control::FindGift);
         }
+        #[cfg(feature = "gpu-runtime")]
+        if let Some(Control::FindListener(id, organism, _)) = action {
+            // Keep the press captured even if the caption or live body changed before input.
+            let current = world.get_resource::<care_dock::State>().and_then(|dock| dock.active_listener(world));
+            let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| r.runtime.world());
+            if current != action || (live.is_some() && selected_name(live, id, organism, None).is_none()) {
+                action = None;
+            }
+            #[cfg(feature = "production-voxel-frontend")]
+            if world.query_filtered::<Entity, With<shaper::notice::Notice>>().iter(world).next().is_some() {
+                action = None;
+            }
+        }
         #[cfg(feature = "production-voxel-frontend")]
         if let Some(Control::FindStation(station)) = action {
             input.action = None;
@@ -935,9 +969,68 @@ fn set_text<M: Component>(world: &mut World, value: &str) {
     }
 }
 
+fn sync_playback_labels(world: &mut World, paused: bool) {
+    let settings = world.get_resource::<super::settings_runtime::PlayerSettingsState>();
+    let keys = PLAYBACK.map(|(_, action, _)| {
+        let slot = settings.map_or_else(|| action.default_slot(), |s| s.live_preview().kbm.slot_for(action));
+        slot.primary.or(slot.secondary)
+    });
+    let signature = Some((paused, keys));
+    if world.resource::<HudSyncCache>().playback == signature {
+        return;
+    }
+    world.resource_mut::<HudSyncCache>().playback = signature;
+    let action = if paused { "Resume" } else { "Pause" };
+    set_text::<PauseLabel>(world, action);
+    let labels = std::array::from_fn::<_, { PLAYBACK.len() }, _>(|i| {
+        let (control, _, speed) = PLAYBACK[i];
+        let mut label = if control == Control::Pause {
+            action.to_owned()
+        } else if paused {
+            format!("{speed} on resume")
+        } else {
+            format!("Set {speed}")
+        };
+        if let Some(key) = keys[i] {
+            label.push_str(" (");
+            label.push_str(key.label());
+            label.push(')');
+        }
+        (control, label)
+    });
+    let label = |control: &Control| labels.iter().find(|(c, _)| c == control).map(|(_, text)| text.as_str());
+    for (PlaybackTip(control), mut tip) in world.query::<(&PlaybackTip, &mut Text)>().iter_mut(world) {
+        if let Some(text) = label(control) {
+            set_text_if_changed(&mut tip, text);
+        }
+    }
+    for (control, mut acc) in world.query::<(&Control, &mut AccessibilityNode)>().iter_mut(world) {
+        if let Some(text) = label(control) {
+            acc.set_label(text);
+            if *control == Control::Pause {
+                acc.set_description(if paused { "Paused" } else { "Playing" });
+            }
+        }
+    }
+}
+
+// Reserve the longer caption even while running so a click never moves the next target.
+fn strip_width(control: Control, compact: bool) -> f32 {
+    match control {
+        Control::Pause => 78.0,
+        Control::Speed(crate::ProductionRunMode::MaxSpeed) => 34.0,
+        _ if compact => 20.0,
+        _ => 27.0,
+    }
+}
+
 fn sync_strip(world: &mut World, size: Vec2, inset: Vec2) -> Option<Entity> {
     let margin = Vec2::splat(12.0) + inset;
-    let compact = size.x - 2.0 * margin.x < 425.0;
+    // Leave the urgent pill room on the first row, above the care notice.
+    let available = size.x - 2.0 * margin.x;
+    // Allow for the day counter growing to four digits, plus the 8px gap before the alert.
+    let compact = available < 730.0;
+    let alert_limit = Val::Px((available - 448.0).clamp(96.0, 180.0));
     let (strip, parent, mut node) =
         world.query_filtered::<(Entity, &ChildOf, &mut Node), With<Strip>>().iter_mut(world).next()?;
     let row = parent.parent();
@@ -954,10 +1047,14 @@ fn sync_strip(world: &mut World, size: Vec2, inset: Vec2) -> Option<Entity> {
         row.right = side;
         row.top = top;
     }
-    let width = Val::Px(if compact { 20.0 } else { 27.0 });
-    for (p, mut n) in world.query_filtered::<(&ChildOf, &mut Node), With<Control>>().iter_mut(world) {
-        if p.parent() == strip && n.width != width {
-            n.width = width;
+    for (control, p, mut n) in world.query::<(&Control, &ChildOf, &mut Node)>().iter_mut(world) {
+        if p.parent() == strip {
+            let width = Val::Px(strip_width(*control, compact));
+            if n.width != width {
+                n.width = width;
+            }
+        } else if *control == Control::Urgent && n.max_width != alert_limit {
+            n.max_width = alert_limit;
         }
     }
     Some(strip)
@@ -1218,6 +1315,8 @@ pub(super) fn sync(world: &mut World) {
     set_text::<Age>(world, &age);
     set_text::<NameText>(world, name.as_deref().unwrap_or(""));
 
+    sync_playback_labels(world, paused);
+
     // Shortcut labels (only update AccessKit labels when keybinds change!)
     use crate::player_settings::GameAction as GA;
     let kl = |a: GA, def: &'static str| {
@@ -1225,10 +1324,6 @@ pub(super) fn sync(world: &mut World) {
     };
     let shortcuts = [
         kl(GA::UrgentCreature, "N"),
-        kl(GA::PlayPause, "Space"),
-        kl(GA::Speed1x, "1"),
-        kl(GA::Speed2x, "2"),
-        kl(GA::Speed4x, "4"),
         kl(GA::OpenMap, "M"),
         kl(GA::OpenFamily, "Y"),
         kl(GA::GardenSurvey, "F6"),
@@ -1306,19 +1401,15 @@ pub(super) fn sync(world: &mut World) {
     {
         if shortcuts_changed {
             let lbl = match ctrl {
-                Control::Pause => Some(format!("Pause or resume. {}.", shortcuts[1])),
-                Control::Speed(crate::ProductionRunMode::OneX) => Some(format!("Normal speed. {}.", shortcuts[2])),
-                Control::Speed(crate::ProductionRunMode::TwoX) => Some(format!("Double speed. {}.", shortcuts[3])),
-                Control::Speed(crate::ProductionRunMode::FourX) => Some(format!("Quadruple speed. {}.", shortcuts[4])),
-                Control::Map => Some(format!("Island map. {}.", shortcuts[5])),
-                Control::Family => Some(format!("Family tree. {}.", shortcuts[6])),
-                Control::Garden => Some(format!("Garden survey. {}.", shortcuts[7])),
-                Control::Photos => Some(format!("Open photo album. Take a photo with {}.", shortcuts[8])),
-                Control::Follow => Some(format!("Follow selected creature. {}.", shortcuts[9])),
-                Control::Talk => Some(format!("Open speech composer. {}.", shortcuts[10])),
-                Control::Next => Some(format!("Next creature. {}.", shortcuts[11])),
-                Control::Find => Some(format!("Find selected creature. {}.", shortcuts[12])),
-                Control::Help => Some(format!("Open or close the field guide. {}.", shortcuts[13])),
+                Control::Map => Some(format!("Island map. {}.", shortcuts[1])),
+                Control::Family => Some(format!("Family tree. {}.", shortcuts[2])),
+                Control::Garden => Some(format!("Garden survey. {}.", shortcuts[3])),
+                Control::Photos => Some(format!("Open photo album. Take a photo with {}.", shortcuts[4])),
+                Control::Follow => Some(format!("Follow selected creature. {}.", shortcuts[5])),
+                Control::Talk => Some(format!("Open speech composer. {}.", shortcuts[6])),
+                Control::Next => Some(format!("Next creature. {}.", shortcuts[7])),
+                Control::Find => Some(format!("Find selected creature. {}.", shortcuts[8])),
+                Control::Help => Some(format!("Open or close the field guide. {}.", shortcuts[9])),
                 _ => None,
             };
             if let Some(l) = lbl { acc.set_label(l); }
@@ -1339,7 +1430,7 @@ pub(super) fn sync(world: &mut World) {
         }
         let active = match ctrl {
             Control::Pause => paused,
-            Control::Speed(m) => !paused && speed == *m,
+            Control::Speed(m) => speed == *m,
             Control::Follow => follow,
             Control::Help => guide_open,
             Control::Guide(page) => *page == guide_page,
@@ -1347,7 +1438,10 @@ pub(super) fn sync(world: &mut World) {
             _ => false,
         };
         if matches!(ctrl, Control::Pause | Control::Speed(_) | Control::Follow | Control::BioLens | Control::Help | Control::Guide(_)) {
-            acc.set_toggled(if active { accesskit::Toggled::True } else { accesskit::Toggled::False });
+            let toggled = if active { accesskit::Toggled::True } else { accesskit::Toggled::False };
+            if acc.toggled() != Some(toggled) {
+                acc.set_toggled(toggled);
+            }
         }
         let bg = if *ctrl == Control::Urgent && *i == UiPointer::None { skin::PANEL } else { skin::button_color(*i, active) };
         color.set_if_neq(BackgroundColor(bg));
@@ -1423,8 +1517,12 @@ fn stage_and_age(row: &WorldOrganismPresentationRow, tick: alife_core::Tick) -> 
 }
 
 pub(super) fn navigation_input_allowed(dock: Option<Res<care_dock::State>>, hud: Option<Res<HudInput>>) -> bool {
-    hud.is_some_and(|i| matches!(i.action, Some(Control::Find | Control::Follow | Control::Next | Control::Urgent)))
-        || care_dock::world_input_allowed(dock)
+    match hud.and_then(|i| i.action) {
+        Some(Control::Find | Control::Follow | Control::Next | Control::Urgent) => true,
+        #[cfg(feature = "gpu-runtime")]
+        Some(Control::FindListener(..)) => true,
+        _ => care_dock::world_input_allowed(dock),
+    }
 }
 
 #[cfg(test)]

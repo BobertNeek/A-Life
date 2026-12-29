@@ -5,6 +5,7 @@ use bevy::prelude::{Query, Rectangle};
 
 const MAX_CUES: usize = 8;
 const CARE_GLYPH_SECONDS: f32 = 3.0;
+const CARE_GLYPH_TICKS: u64 = (CARE_GLYPH_SECONDS * alife_world::WORLD_TICKS_PER_SECOND as f32) as u64;
 const GLYPH_WIDTH: f32 = 0.42;
 // Bring the billboard forward past nearby beams/posts along its own sightline.
 // Limit this in a close portrait, where the camera itself is inside the pavilion.
@@ -115,7 +116,11 @@ fn cared_receipt(
     root: &ProductionCreatureAssemblyRoot,
     visual: &Fvr04ProductionCreatureVisualMarker,
 ) -> Option<alife_world::PlayerCareReceipt> {
-    cared_row(root, visual, frame.object(root.stable_id), frame.organism(root.stable_id))
+    let receipt = cared_row(root, visual, frame.object(root.stable_id), frame.organism(root.stable_id))?;
+    // A restored resident remembers the last touch indefinitely. Rebuilding
+    // its visual must not make that old touch look like a new response.
+    let age = frame.authoritative_world_tick.raw().checked_sub(receipt.applied_tick.raw())?;
+    (age < CARE_GLYPH_TICKS).then_some(receipt)
 }
 
 pub(super) type CueCamera<'a> = (&'a Transform, &'a Projection, &'a Camera);

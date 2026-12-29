@@ -26,6 +26,49 @@ impl Hearing {
     }
 }
 
+impl State {
+    pub(in crate::production_voxel_renderer) fn confirmed_listener(
+        &self,
+        frame: &LiveBrainPresentationFrame,
+        spoken: Option<Emission>,
+    ) -> Option<Control> {
+        let hearing = &self.notice.hearing;
+        let Speech::Heard(who) = hearing.caption? else { return None };
+        if self.notice.seconds <= 0.
+            || self.picker_open()
+            || self.garden_armed
+            || spoken != hearing.seen
+            || frame.authoritative_world_tick.raw() < hearing.checked?
+        {
+            return None;
+        }
+        living(frame, who)?;
+        Some(Control::FindListener(who.0, who.1, spoken?.0))
+    }
+
+    pub(in crate::production_voxel_renderer) fn active_listener(&self, world: &World) -> Option<Control> {
+        let control = self.confirmed_listener(
+            &world.get_resource::<LiveBrainPresentationFrameResource>()?.current,
+            world.get_resource::<ProductionConversationLineageUiState>()?.last_player_emission,
+        )?;
+        let ux = world.get_resource::<Fvr05ProductionUxStateResource>()?;
+        if ux.show_help
+            || ux.pending_food_move.is_some()
+            || !ordinary_world_input(world)
+            || world
+                .get_resource::<god_hand::HandInteraction>()
+                .is_some_and(|h| h.held.is_some() || h.leading.is_some())
+            || world.get_resource::<settings_runtime::PlayerSettingsState>().is_some_and(|s| {
+                let l = s.live_preview();
+                !l.interface.show_care_dock || !l.gameplay.contextual_hints
+            })
+        {
+            return None;
+        }
+        Some(control)
+    }
+}
+
 fn matches_player(token: &HeardToken, (id, source): Emission, listener: OrganismId) -> bool {
     token.utterance_id.raw() == id
         && token.source_kind == UtteranceSourceKind::Player
@@ -94,7 +137,7 @@ impl Feedback {
         }
         match self.hearing.caption {
             Some(Speech::Spoken | Speech::Heard(_)) if self.seconds <= 0. => self.hearing.dismiss(),
-            Some(Speech::Heard(who)) if tick > previous && living(frame, who).is_none() => {
+            Some(Speech::Heard(who)) if living(frame, who).is_none() => {
                 self.hearing.dismiss();
                 self.seconds = 0.;
             }
@@ -216,6 +259,142 @@ mod tests {
         feedback.speech(&frame, spoken, Some(no_scan));
         feedback.speech(&frame, None, Some(no_scan));
         assert_eq!(feedback.seconds, 0.);
+    }
+
+    fn listener_app() -> (App, Listener) {
+        let mut app = super::super::super::tests::layout_app(Vec2::new(640., 360.));
+        let scene = authoritative_world();
+        let who = (scene.entity_id("agent").unwrap(), OrganismId(1));
+        let w = app.world_mut();
+        w.init_resource::<status_hud::HudInput>();
+        w.init_resource::<Messages<ActionRequest>>();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.init_resource::<ButtonInput<KeyCode>>();
+        w.init_resource::<ProductionConversationLineageUiState>();
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+        w.insert_resource(Fvr04ProductionCreatureFollowResource { enabled: false, target_stable_id: None });
+        (app, who)
+    }
+
+    fn confirm(w: &mut World, who: Listener, utterance: u64) -> Entity {
+        let size = Vec2::new(640., 360.);
+        let spoken = Some((utterance, Vec3f::ZERO));
+        w.resource_mut::<ProductionConversationLineageUiState>().last_player_emission = spoken;
+        super::super::sync(w, size, false);
+        assert!(w.query::<&FindButton>().iter(w).next().is_none());
+        // Stub only the sealed-patch lookup. Let the normal caption transition create the target.
+        w.resource_scope(|w, mut dock: Mut<State>| {
+            let mut frame = w.resource_mut::<LiveBrainPresentationFrameResource>();
+            frame.current.authoritative_world_tick = Tick::new(utterance);
+            dock.notice.speech(&frame.current, spoken, Some(|_, _, _| Some(who)));
+        });
+        super::super::sync(w, size, false);
+        let button = w.query_filtered::<Entity, With<FindButton>>().single(w).unwrap();
+        assert_eq!(w.get::<AccessibilityNode>(button).unwrap().label(), Some("Find listener"));
+        w.entity_mut(button).insert(InheritedVisibility::VISIBLE);
+        button
+    }
+
+    #[test]
+    fn listener_press_visits_only_the_confirmed_body_and_keeps_the_press() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, (id, organism)) = listener_app();
+        let w = app.world_mut();
+        let other = WorldEntityId(99);
+        let tile = VoxelTileCoord::new(1, 2);
+        let original = StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(other),
+            tile: Some(tile),
+            chunk: VoxelChunkCoord::for_tile(16, tile),
+        };
+        w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(original);
+        w.spawn((
+            ProductionCreatureAssemblyRoot { stable_id: other, organism_id: OrganismId(2), display_only: true },
+            Fvr03ProductionVoxelCreatureMarker { stable_id: other, tile },
+        ));
+        let root = w
+            .spawn((
+                ProductionCreatureAssemblyRoot { stable_id: id, organism_id: OrganismId(2), display_only: true },
+                Fvr03ProductionVoxelCreatureMarker { stable_id: id, tile },
+            ))
+            .id();
+        let button = confirm(w, (id, organism), 1);
+        let selected = |w: &World| w.resource::<Fvr03ProductionVoxelSelectionResource>().selected;
+        w.run_system_once(handle_fvr04_camera_follow_input).unwrap();
+        assert_eq!(selected(w), Some(original));
+        w.entity_mut(button).insert(UiPointer::Pressed);
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        status_hud::collect_input(w);
+        collect_input(w);
+        assert!(w.run_system_once(status_hud::navigation_input_allowed).unwrap());
+        assert!(!w.run_system_once(world_input_allowed).unwrap());
+        w.run_system_once(handle_fvr04_camera_follow_input).unwrap();
+        assert_eq!(selected(w), Some(original));
+        assert!(!w.resource::<Fvr04ProductionCreatureFollowResource>().enabled);
+        w.get_mut::<ProductionCreatureAssemblyRoot>(root).unwrap().organism_id = organism;
+        w.resource_mut::<ProductionConversationLineageUiState>().last_player_emission = None;
+        w.run_system_once(handle_fvr04_camera_follow_input).unwrap();
+        assert_eq!(selected(w), Some(original));
+        w.resource_mut::<ProductionConversationLineageUiState>().last_player_emission = Some((1, Vec3f::ZERO));
+        w.run_system_once(handle_fvr04_camera_follow_input).unwrap();
+        assert_eq!(selected(w).unwrap().stable_id, Some(id));
+        let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
+        assert!(follow.enabled && follow.target_stable_id == Some(id));
+        w.resource_mut::<State>().garden_note("Newer result");
+        super::super::sync(w, Vec2::new(640., 360.), false);
+        assert!(w.get::<FindButton>(button).is_none());
+        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        status_hud::collect_input(w);
+        collect_input(w);
+        assert!(!w.run_system_once(world_input_allowed).unwrap());
+        w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+        status_hud::collect_input(w);
+        collect_input(w);
+        assert!(w.run_system_once(world_input_allowed).unwrap());
+    }
+
+    #[test]
+    fn listener_accesskit_click_requires_the_current_visible_notice_and_free_hand() {
+        let (mut app, who) = listener_app();
+        let w = app.world_mut();
+        let click = |w: &mut World, button: Entity| {
+            w.write_message(ActionRequest(accesskit::ActionRequest {
+                action: AccessibleAction::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: accesskit::NodeId(button.to_bits()),
+                data: None,
+            }));
+            status_hud::collect_input(w);
+            w.resource::<status_hud::HudInput>().action
+        };
+        let old = confirm(w, who, 1);
+        assert_eq!(click(w, old), Some(Control::FindListener(who.0, who.1, 1)));
+        w.resource_mut::<ProductionConversationLineageUiState>().last_player_emission = Some((2, Vec3f::ZERO));
+        assert_eq!(click(w, old), None);
+        let current = confirm(w, who, 2);
+        assert_ne!(old, current);
+        assert_eq!(click(w, old), None);
+        w.init_resource::<god_hand::HandInteraction>();
+        w.resource_mut::<god_hand::HandInteraction>().pin(WorldEntityId(41));
+        assert_eq!(click(w, current), None);
+        w.resource_mut::<god_hand::HandInteraction>().stored();
+        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
+        assert_eq!(click(w, current), None);
+        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
+        assert_eq!(click(w, current), Some(Control::FindListener(who.0, who.1, 2)));
+        w.resource_mut::<State>().notice.seconds = 0.;
+        assert_eq!(click(w, current), None);
+        let last = confirm(w, who, 3);
+        super::super::sync(w, Vec2::new(640., 360.), true);
+        assert!(w.get::<FindButton>(last).is_none());
+        assert_eq!(click(w, last), None);
+        let gone = confirm(w, who, 4);
+        w.resource_mut::<LiveBrainPresentationFrameResource>().current =
+            LiveBrainPresentationFrame::try_new(vec![], Tick::new(4), vec![]).unwrap();
+        assert_eq!(click(w, gone), None);
+        super::super::sync(w, Vec2::new(640., 360.), false);
+        assert!(w.get::<FindButton>(gone).is_none());
     }
 
     #[test]

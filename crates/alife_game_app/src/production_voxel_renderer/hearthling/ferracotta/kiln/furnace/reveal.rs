@@ -125,7 +125,7 @@ pub(super) fn welcome(world: &mut World) {
         .is_none_or(|s| s.live_preview().interface.show_creature_panel);
     if let Some(mut dock) = world.get_resource_mut::<care_dock::State>() {
         dock.garden_note(if card {
-            "Your newborn has arrived. Click the portrait to find it."
+            "Your newborn has arrived. Click the portrait to find it or the name to rename it."
         } else {
             "Your newborn has arrived."
         });

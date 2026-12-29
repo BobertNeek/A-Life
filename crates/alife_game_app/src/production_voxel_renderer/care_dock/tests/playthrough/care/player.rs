@@ -25,6 +25,9 @@ pub(super) enum Step {
     Listen,
     Spoken,
     CheckHearing,
+    VisitListener(WorldEntityId),
+    CycleBack,
+    BackAtPortrait,
     Lift,
     Grab,
     Carry,
@@ -503,31 +506,76 @@ impl Walk {
                     .iter(w)
                     .filter(|(_, v)| v.get())
                     .find_map(|(t, _)| t.0.strip_suffix(" heard you."));
-                if let Some(name) = named {
-                    let emission = self.utterance.as_ref().unwrap();
-                    let rt = runtime(w);
-                    assert!(
-                        rt.last_sealed_patches().iter().chain(rt.sealed_patches()).any(|patch| {
-                            let Some(body) = scene(w).organism_registry().get(patch.header().organism_id) else {
-                                return false;
-                            };
-                            scene(w).entity(body.world_entity_id()).is_some_and(|o| o.label == name)
-                                && patch.pre_action().sensory().language_context.heard_tokens.iter().flatten().any(
-                                    |token| {
-                                        token.utterance_id == emission.utterance_id
-                                            && token.source_position == emission.source_position
-                                            && token.source_kind == alife_core::UtteranceSourceKind::Player
-                                            && token.confidence.raw() > 0.
-                                    },
-                                )
-                        }),
-                        "caption named an unverified listener"
-                    );
-                    eprintln!("listener {name} matched the recorded utterance");
-                } else {
+                let Some(name) = named else {
                     self.missed_cues.push("no named listener for the confirmed utterance");
-                }
+                    shot(w, "04c-listener");
+                    return Stage::Player(Lift);
+                };
+                let emission = self.utterance.as_ref().unwrap();
+                let rt = runtime(w);
+                let listener = rt
+                    .last_sealed_patches()
+                    .iter()
+                    .chain(rt.sealed_patches())
+                    .find_map(|patch| {
+                        let body = scene(w).organism_registry().get(patch.header().organism_id)?;
+                        let entity = body.world_entity_id();
+                        (scene(w).entity(entity)?.label == name
+                            && patch.pre_action().sensory().language_context.heard_tokens.iter().flatten().any(
+                                |token| {
+                                    token.utterance_id == emission.utterance_id
+                                        && token.source_position == emission.source_position
+                                        && token.source_kind == alife_core::UtteranceSourceKind::Player
+                                        && token.confidence.raw() > 0.
+                                },
+                            ))
+                        .then_some(entity)
+                    })
+                    .expect("caption named an unverified listener");
+                eprintln!("listener {name} matched the recorded utterance");
+                let selected = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id);
+                assert_eq!(selected, Some(id), "hearing alone changed the selection");
                 shot(w, "04c-listener");
+                c.click(button(w, "Find listener"));
+                VisitListener(listener)
+            }
+            VisitListener(listener) => {
+                c.button = None;
+                assert!(paused(w) && tick == self.entered && hand.is_none());
+                if self.frames < 10 {
+                    return wait;
+                }
+                let selected = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id);
+                let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
+                assert_eq!(selected, Some(listener));
+                assert!(follow.enabled && follow.target_stable_id == selected);
+                let at = position(w, feet(w, listener) + Vec3::Y * 0.45);
+                let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+                assert!(at.distance(size * 0.5) < size.y * 0.25, "listener off centre at {at:?}");
+                shot(w, "04d-visit");
+                CycleBack
+            }
+            CycleBack => {
+                // Find the original resident through the same on-screen card.
+                assert!(paused(w) && tick == self.entered);
+                if c.button.take().is_some() {
+                    return wait;
+                }
+                if w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id) != Some(id)
+                {
+                    assert!(self.frames < 2 * scene(w).organism_entity_ids().len() as u32);
+                    click_hud(w, c, status_hud::Control::Next);
+                    return wait;
+                }
+                click_portrait(w, c);
+                BackAtPortrait
+            }
+            BackAtPortrait => {
+                c.button = None;
+                assert!(paused(w) && tick == self.entered);
+                if self.frames < 10 {
+                    return wait;
+                }
                 Lift
             }
             Lift => {
