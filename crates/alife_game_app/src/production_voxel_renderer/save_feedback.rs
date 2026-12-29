@@ -145,7 +145,7 @@ const FREE_DISK_SPACE: &str = "Free disk space";
 // Checkpoint completion carries a display string across the worker boundary.
 // Compare the native message, including its OS code, in the current locale.
 // A filename containing "disk full" or a numeric suffix is not evidence.
-fn out_of_space(message: &str) -> bool {
+pub(super) fn out_of_space(message: &str) -> bool {
     let inner = message.strip_prefix("GPU runtime error: ").unwrap_or(message);
     let inner = inner.strip_prefix("persistence/config error: ").unwrap_or(inner);
     let Some(detail) = inner.strip_prefix("io error: ") else { return false };
@@ -157,12 +157,20 @@ fn out_of_space(message: &str) -> bool {
     codes.into_iter().any(|code| detail == std::io::Error::from_raw_os_error(code).to_string())
 }
 
+pub(super) fn file_busy(message: &str) -> bool {
+    message
+        .strip_prefix("invalid production voxel frontend launch: ")
+        .unwrap_or(message)
+        .starts_with("Another session is saving this profile")
+        || message.to_ascii_lowercase().contains("lock is busy")
+}
+
 pub(super) fn classify_save_failure_label(last_action: &str, last_error: Option<&str>) -> &'static str {
     if last_action == "UX settings save failed" {
         "Save failed: settings"
     } else if matches!(last_action, "Session stopped. Unable to save." | "Quit unavailable") {
         "Save unavailable: stopped"
-    } else if last_error.is_some_and(|e| e.to_ascii_lowercase().contains("lock is busy")) {
+    } else if last_error.is_some_and(file_busy) {
         "Save failed: file busy"
     } else if last_error.is_some_and(out_of_space) {
         FREE_DISK_SPACE

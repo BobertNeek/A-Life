@@ -60,6 +60,43 @@ pub(super) fn input_app() -> App {
     app
 }
 
+#[test]
+fn quit_failure_explains_the_next_step_inside_the_dialog_and_keeps_the_loss_warning() {
+    let mut app = input_fixture();
+    app.add_systems(Update, adapt_layout);
+    let code = if cfg!(windows) { 112 } else { 28 };
+    let full = format!("GPU runtime error: io error: {}", std::io::Error::from_raw_os_error(code));
+    for (why, prompt) in [
+        (full.as_str(), "Free disk space"),
+        (
+            "invalid production voxel frontend launch: Another session is saving this profile. Retry Save.",
+            "Save file busy",
+        ),
+        ("The save lock is busy. The previous save is unchanged.", "Save file busy"),
+        ("Unexpected fault in disk full.island", "Couldn’t save your world"),
+    ] {
+        app.world_mut().resource_scope(|world, mut state: Mut<MenuState>| {
+            let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
+            state.quit_failed(&mut ux, QuitPersistence::Idle, why.to_owned());
+        });
+        app.update();
+        let world = app.world_mut();
+        let (panel, accessible) = world
+            .query::<(Entity, &MenuPanel, &AccessibilityNode)>()
+            .iter(world)
+            .find_map(|(e, s, n)| (s.0 == Screen::QuitFailed).then(|| (e, n.label().unwrap().to_owned())))
+            .unwrap();
+        assert!(accessible.starts_with(prompt) && accessible.contains("Quitting"), "{accessible}");
+        assert!(world.query::<(&ChildOf, &Text)>().iter(world).any(|(p, t)| p.parent() == panel && t.0 == accessible));
+        assert_eq!(world.resource::<MenuState>().rows(), &QUIT_FAILED);
+    }
+    app.world_mut().resource_scope(|world, mut state: Mut<MenuState>| {
+        state.quit_failed(&mut world.resource_mut(), QuitPersistence::Stopped, full);
+    });
+    app.update();
+    assert_eq!(app.world().resource::<MenuState>().rows(), &QUIT_STOPPED);
+}
+
 #[cfg(feature = "gpu-runtime")]
 #[test]
 fn confirmed_startup_load_releases_input_and_respects_pause() {
