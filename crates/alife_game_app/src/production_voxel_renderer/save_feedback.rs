@@ -83,6 +83,7 @@ impl SaveFeedbackState {
         self.kind = SaveBannerKind::Failed;
         self.label = label;
         self.accessible = match last_error {
+            Some(err) if label == FREE_DISK_SPACE => format!("Save failed. Free disk space, then retry Save. {err}"),
             Some(err) if !err.trim().is_empty() => format!("{label}. {err}"),
             _ => label.to_owned(),
         };
@@ -139,6 +140,23 @@ pub(super) fn is_save_failure_action(last_action: &str) -> bool {
         || last_action.starts_with("Quit save failed")
 }
 
+const FREE_DISK_SPACE: &str = "Free disk space";
+
+// Checkpoint completion carries a display string across the worker boundary.
+// Compare the native message, including its OS code, in the current locale.
+// A filename containing "disk full" or a numeric suffix is not evidence.
+fn out_of_space(message: &str) -> bool {
+    let inner = message.strip_prefix("GPU runtime error: ").unwrap_or(message);
+    let inner = inner.strip_prefix("persistence/config error: ").unwrap_or(inner);
+    let Some(detail) = inner.strip_prefix("io error: ") else { return false };
+    // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED.
+    #[cfg(windows)]
+    let codes = [39, 112, 1295];
+    #[cfg(not(windows))]
+    let codes = [28]; // ENOSPC on Linux
+    codes.into_iter().any(|code| detail == std::io::Error::from_raw_os_error(code).to_string())
+}
+
 pub(super) fn classify_save_failure_label(last_action: &str, last_error: Option<&str>) -> &'static str {
     if last_action == "UX settings save failed" {
         "Save failed: settings"
@@ -146,6 +164,8 @@ pub(super) fn classify_save_failure_label(last_action: &str, last_error: Option<
         "Save unavailable: stopped"
     } else if last_error.is_some_and(|e| e.to_ascii_lowercase().contains("lock is busy")) {
         "Save failed: file busy"
+    } else if last_error.is_some_and(out_of_space) {
+        FREE_DISK_SPACE
     } else {
         "Save failed — retry Save"
     }
@@ -155,11 +175,7 @@ pub(super) fn layout_position(size: Vec2, safe_area_percent: u8) -> (f32, f32, f
     let safe = f32::from(safe_area_percent.clamp(85, 100));
     let inset = size * (((100.0 - safe) * 0.5) * 0.01);
     let safe_width = (size.x - 2.0 * inset.x).max(0.0);
-    let top = if safe_width >= COMPACT_SAFE_WIDTH_PX {
-        TOP_MARGIN_PX + inset.y
-    } else {
-        COMPACT_TOP_PX + inset.y
-    };
+    let top = if safe_width >= COMPACT_SAFE_WIDTH_PX { TOP_MARGIN_PX + inset.y } else { COMPACT_TOP_PX + inset.y };
     let right = EDGE_MARGIN_PX + inset.x;
     let max_width = (safe_width * 0.32).clamp(180.0, 280.0);
     (right, top, max_width)
@@ -261,12 +277,7 @@ pub(super) fn sync(world: &mut World) {
 
     let (kind, label, accessible, visible) = {
         let state = world.resource::<SaveFeedbackState>();
-        (
-            state.kind,
-            state.label,
-            state.accessible.clone(),
-            state.is_visible_for(debug_mode, in_station, quit_modal),
-        )
+        (state.kind, state.label, state.accessible.clone(), state.is_visible_for(debug_mode, in_station, quit_modal))
     };
 
     let (safe_pct, opacity, high_contrast, cb_mode, cb_amt) =
@@ -357,6 +368,44 @@ mod tests {
 
     #[cfg(feature = "gpu-runtime")]
     #[test]
+    fn disk_full_reports_a_remedy_for_the_actual_save_error_and_clears_on_retry() {
+        use std::io::Error;
+        #[cfg(windows)]
+        let codes = [39, 112, 1295];
+        #[cfg(not(windows))]
+        let codes = [28];
+        for code in codes {
+            let plain = crate::GameAppShellError::Io(Error::from_raw_os_error(code)).to_string();
+            let nested = crate::GameAppShellError::GpuRuntime(alife_runtime::GpuRuntimeError::Persistence(
+                alife_world::persistence::PersistenceError::Io(Error::from_raw_os_error(code)),
+            ))
+            .to_string();
+            for message in [&plain, &nested] {
+                let mut feedback = SaveFeedbackState::default();
+                feedback.mark_failed("Save failed", Some(message));
+                assert_eq!(feedback.label(), "Free disk space");
+                assert!(feedback.accessible.contains(message) && feedback.accessible.contains("retry Save"));
+                feedback.mark_saved();
+                assert_eq!(feedback.label(), "World saved");
+                assert!(!feedback.accessible.contains(message));
+            }
+            let label = |action, error: &str| classify_save_failure_label(action, Some(error));
+            assert_eq!(label("UX settings save failed", &nested), "Save failed: settings");
+            assert_eq!(label("Quit unavailable", &nested), "Save unavailable: stopped");
+            assert_eq!(label("Save failed", &format!("lock is busy {plain}")), "Save failed: file busy");
+            for other in [
+                format!("io error: folder/{plain}"),
+                format!("{plain}0"),
+                format!("io error: name (os error {code})"),
+                crate::GameAppShellError::Io(Error::from_raw_os_error(5)).to_string(),
+            ] {
+                assert_eq!(label("Save failed", &other), "Save failed — retry Save");
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
     fn save_status_transition_emits_chime_only_on_confirmed_complete_including_same_tick_repeat() {
         let mut ux = care_dock::tests::ux();
         let mut feedback = SaveFeedbackState::default();
@@ -364,7 +413,10 @@ mod tests {
         let tick = alife_core::Tick::new(14);
 
         // Idle -> Queued: visible pending state, no SaveChime.
-        assert_eq!(ux.poll_gpu_runtime_save_status(&crate::GpuManualCheckpointStatus::Idle), SaveStatusTransition::None);
+        assert_eq!(
+            ux.poll_gpu_runtime_save_status(&crate::GpuManualCheckpointStatus::Idle),
+            SaveStatusTransition::None
+        );
         let queued = crate::GpuManualCheckpointStatus::Queued { destination: path.clone(), checkpoint_tick: tick };
         let tr = ux.poll_gpu_runtime_save_status(&queued);
         assert_eq!(tr, SaveStatusTransition::Pending);
@@ -392,10 +444,7 @@ mod tests {
         let complete = crate::GpuManualCheckpointStatus::Complete { destination: path.clone(), checkpoint_tick: tick };
         let tr = ux.poll_gpu_runtime_save_status(&complete);
         assert_eq!(tr, SaveStatusTransition::Complete);
-        assert_eq!(
-            feedback.apply_transition(tr, &ux.last_action, ux.last_error.as_deref()),
-            Some(AudioCue::SaveChime)
-        );
+        assert_eq!(feedback.apply_transition(tr, &ux.last_action, ux.last_error.as_deref()), Some(AudioCue::SaveChime));
         assert_eq!(feedback.kind, SaveBannerKind::Saved);
         assert_eq!(feedback.label(), "World saved");
         assert!(ux.last_error.is_none());
@@ -408,10 +457,7 @@ mod tests {
         ux.last_manual_checkpoint_status = Some(queued);
         let tr = ux.poll_gpu_runtime_save_status(&complete);
         assert_eq!(tr, SaveStatusTransition::Complete);
-        assert_eq!(
-            feedback.apply_transition(tr, &ux.last_action, ux.last_error.as_deref()),
-            Some(AudioCue::SaveChime)
-        );
+        assert_eq!(feedback.apply_transition(tr, &ux.last_action, ux.last_error.as_deref()), Some(AudioCue::SaveChime));
     }
 
     #[test]
@@ -495,10 +541,8 @@ mod tests {
     }
 
     fn urgent_hunger_frame() -> LiveBrainPresentationFrameResource {
-        let mut world = alife_world::HeadlessScenarioBuilder::new(21)
-            .agent("hungry", OrganismId(1), Vec3f::ZERO)
-            .build()
-            .unwrap();
+        let mut world =
+            alife_world::HeadlessScenarioBuilder::new(21).agent("hungry", OrganismId(1), Vec3f::ZERO).build().unwrap();
         let entity = world.entity_id("hungry").unwrap();
         let genome = alife_core::CreatureGenome::early_mammal_founder(
             21,
@@ -547,12 +591,13 @@ mod tests {
                 let half = c.size() * 0.5;
                 (center - half, center + half)
             };
-            let (pill_node, pill_tf) = w
-                .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<SaveFeedbackRoot>>()
-                .single(w)
-                .unwrap();
+            let (pill_node, pill_tf) =
+                w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<SaveFeedbackRoot>>().single(w).unwrap();
             let (p_min, p_max) = rect_of(pill_node, pill_tf);
-            assert!(p_max.x <= size.x - 10.0 && p_min.x >= size.x * 0.65, "pill not upper-right at {size:?}: {p_min:?}..{p_max:?}");
+            assert!(
+                p_max.x <= size.x - 10.0 && p_min.x >= size.x * 0.65,
+                "pill not upper-right at {size:?}: {p_min:?}..{p_max:?}"
+            );
             // Must clear the centered care/hand notice band at y = 68.
             assert!(p_max.y < 64.0, "pill overlaps y=68 notice band at {size:?}: {p_min:?}..{p_max:?}");
             // Must clear both the top-left Sanctuary toolbar and the adjacent Urgent alert pill.
@@ -570,8 +615,7 @@ mod tests {
                     rect_of(w.get::<ComputedNode>(alert_ent).unwrap(), w.get::<UiGlobalTransform>(alert_ent).unwrap()),
                 ),
             ] {
-                let overlaps =
-                    p_min.x < rect.1.x && p_max.x > rect.0.x && p_min.y < rect.1.y && p_max.y > rect.0.y;
+                let overlaps = p_min.x < rect.1.x && p_max.x > rect.0.x && p_min.y < rect.1.y && p_max.y > rect.0.y;
                 assert!(!overlaps, "pill {p_min:?}..{p_max:?} overlapped {name} {rect:?} at {size:?}");
             }
         }
