@@ -1,7 +1,6 @@
 //! Exercise a real WindowCloseRequested with the continuous worker and a fresh-process reload.
 use super::*;
-use crate::bevy_shell::{build_production_voxel_frontend_app_shell, LiveBrainPresentationFrameResource};
-use bevy::window::WindowCloseRequested;
+use crate::bevy_shell::build_production_voxel_frontend_app_shell;
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -14,20 +13,21 @@ const SEED: u64 = 26122604;
 #[derive(Resource, Clone, Default)]
 struct ClosingTick(Arc<AtomicU64>);
 
-fn request_close(
-    view: Res<LiveBrainPresentationFrameResource>,
-    primary: Single<Entity, With<PrimaryWindow>>,
-    mut messages: MessageWriter<WindowCloseRequested>,
-    mut sent: Local<bool>,
-) {
-    if !*sent && view.current.authoritative_world_tick.raw() >= 4 {
-        *sent = true;
-        messages.write(WindowCloseRequested { window: *primary });
-    }
-}
+type Finish = std::collections::BTreeMap<u32, u8>;
 
-fn observe_close(menu: Res<MenuState>, tick: Res<ClosingTick>, mut exit: MessageWriter<AppExit>) {
+#[derive(Resource, Clone, Default)]
+struct ClosingPath(Arc<std::sync::OnceLock<Finish>>);
+
+fn observe_close(
+    menu: Res<MenuState>,
+    tick: Res<ClosingTick>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut exit: MessageWriter<AppExit>,
+) {
     if let Some(QuitRequest::Checkpoint { tick: requested, .. }) = &menu.quit {
+        if tick.0.load(Ordering::Relaxed) == 0 {
+            assert!(mouse.just_released(MouseButton::Left), "close missed the end of the drag");
+        }
         tick.0.store(requested.raw(), Ordering::Relaxed);
     } else if matches!(menu.screen, Screen::QuitFailed | Screen::QuitStopped) {
         exit.write(AppExit::error());
@@ -71,6 +71,11 @@ fn exercise(session: &Path, reload: bool) {
         assert_eq!(save.creatures.len(), 4);
         assert_eq!(save.config.brain_class, alife_core::BrainScaleTier::Standard2048);
         assert!(save.creatures.iter().all(|c| c.gpu_brain.as_ref().is_some_and(|b| b.exact_cognitive_state.is_some())));
+        let expected_path: Finish = serde_json::from_slice(&std::fs::read(session.join("path.json")).unwrap()).unwrap();
+        let dressing = save.world.island_life.as_ref().unwrap().dressing.as_ref().unwrap();
+        assert_eq!(dressing.village.as_ref().unwrap().terrain.finish, expected_path);
+        let restored = world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world().village_snapshot();
+        assert_eq!(restored.terrain.finish, expected_path);
         eprintln!("Restored all four Standard2048 founders at native close tick {expected}.");
         return;
     }
@@ -80,13 +85,17 @@ fn exercise(session: &Path, reload: bool) {
     win.focused = false;
     win.mode = bevy::window::WindowMode::Windowed;
     let closing = ClosingTick::default();
+    let path_at_press = ClosingPath::default();
+    held_recovery::install_shaper_close(&mut app);
     app.insert_resource(closing.clone())
+        .insert_resource(path_at_press.clone())
         .insert_resource(MenuState::default())
-        .add_systems(PreUpdate, request_close.before(native_close::collect_requests))
         .add_systems(Update, observe_close.after(handle_fvr05_production_ux_input).before(poll_quit));
     assert!(app.run().is_success());
     let expected = closing.0.load(Ordering::Relaxed);
     assert!(expected >= 4, "the window exited without queueing a live checkpoint");
+    let finish = path_at_press.0.get().expect("no committed path before close");
+    std::fs::write(session.join("path.json"), serde_json::to_vec(finish).unwrap()).unwrap();
     std::fs::write(session.join("closing-tick"), expected.to_string()).unwrap();
 }
 
@@ -474,6 +483,121 @@ mod held_recovery {
         assert!(!w.visible);
         w.focused = false;
         w.set_cursor_position(None);
+    }
+
+    // Share the hidden-window input and camera helpers with the held-newborn test.
+    pub(super) fn install_shaper_close(app: &mut App) {
+        app.init_resource::<Controls>()
+            .add_systems(First, send_input.before(PickingSystems::Input))
+            .add_systems(PreUpdate, send_held_native_close.before(native_close::collect_requests))
+            .add_systems(
+                Update,
+                drive_shaper_close
+                    .after(ProductionVoxelPresentationSet::Input)
+                    .before(ProductionVoxelPresentationSet::LiveGpuTick),
+            )
+            .add_systems(Last, clear_virtual_focus);
+    }
+
+    #[derive(Default)]
+    enum Stroke {
+        #[default]
+        Ready,
+        Open,
+        Layout,
+        Paths,
+        Lift,
+        Press,
+        Release,
+        Closing,
+    }
+
+    fn drive_shaper_close(w: &mut World, mut stage: Local<Stroke>) {
+        use crate::production_voxel_renderer::shaper::Tray;
+        use alife_world::shaping::at;
+        use bevy::prelude::{ButtonInput, ChildOf, InheritedVisibility, Text};
+        use Stroke::*;
+
+        let ground =
+            |w: &World, x| Vec3::new(x, runtime(w).world().terrain().unwrap().surface().height(x, 195.).unwrap(), 195.);
+        let cursor = |w: &mut World, x| {
+            let (cam, tf) =
+                w.query_filtered::<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>().single(w).unwrap();
+            let pos = cam.world_to_viewport(tf, ground(w, x)).unwrap();
+            assert!(cam.logical_viewport_rect().unwrap().contains(pos));
+            pos
+        };
+        *stage = match *stage {
+            Ready => {
+                if w.resource::<LiveBrainPresentationFrameResource>().current.authoritative_world_tick.raw() < 4
+                    || w.contains_resource::<island::Opening>()
+                {
+                    return;
+                }
+                let mut controls = w.resource_mut::<Controls>();
+                controls.focused = true;
+                controls.at = OFF_VIEWPORT;
+                Open
+            }
+            Open => {
+                assert!(!captures_input_state(w.resource::<MenuState>()));
+                let center = ground(w, 89.);
+                aim(w, center, Vec3::new(0., 25., 4.));
+                w.resource_mut::<Controls>().tap(KeyCode::F9);
+                Layout
+            }
+            Layout => {
+                assert!(w.resource::<Tray>().active());
+                Paths // PostUpdate draws and lays out the tray.
+            }
+            Paths => {
+                let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+                let (_, parent, _) = w
+                    .query::<(&Text, &ChildOf, &InheritedVisibility)>()
+                    .iter(w)
+                    .find(|(text, _, v)| v.get() && text.0 == "Paths")
+                    .expect("visible Paths tab");
+                let pose = w.get::<bevy::ui::UiGlobalTransform>(parent.parent()).unwrap();
+                let pos = pose.affine().transform_point2(Vec2::ZERO) / scale;
+                w.resource_mut::<Controls>().click(pos);
+                Lift
+            }
+            Lift => {
+                w.resource_mut::<Controls>().button = None;
+                Press
+            }
+            Press => {
+                assert!(!runtime(w).world().village_snapshot().terrain.finish.contains_key(&at(86., 195.)));
+                let pos = cursor(w, 86.);
+                w.resource_mut::<Controls>().click(pos);
+                Release
+            }
+            Release => {
+                let village = runtime(w).world().village_snapshot();
+                let finish = &village.terrain.finish;
+                assert!(w.resource::<Tray>().active());
+                assert!(w.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left));
+                assert_eq!(finish.get(&at(86., 195.)), Some(&1));
+                assert!(!finish.contains_key(&at(92., 195.)));
+                w.resource::<super::ClosingPath>().0.set(finish.clone()).unwrap();
+                // First delivers the far release. PreUpdate must capture it before Shaper can sweep the gap.
+                let pos = cursor(w, 92.);
+                let mut controls = w.resource_mut::<Controls>();
+                controls.at = pos;
+                controls.button = None;
+                controls.request_native_close = true;
+                Closing
+            }
+            Closing => {
+                let expected = w.resource::<super::ClosingPath>().0.get().unwrap();
+                assert_eq!(
+                    &runtime(w).world().village_snapshot().terrain.finish,
+                    expected,
+                    "path extended during quit"
+                );
+                Closing
+            }
+        };
     }
 
     fn lift_resident(w: &mut World, entity: WorldEntityId) -> (Vec3f, Tick) {

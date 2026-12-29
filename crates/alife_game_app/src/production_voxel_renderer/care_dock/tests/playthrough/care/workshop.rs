@@ -34,11 +34,18 @@ pub(super) enum Step {
     Keyframe,
     RemovedKey([u8; 32]),
     RestoredKey,
-    Create,
+    HoverCreate,
+    HoverCheckmark,
+    CloseStudio([u8; 32]),
+    DraftKept([u8; 32]),
+    FindDraft([u8; 32]),
+    Create([u8; 32]),
     Ball,
     GrabBall,
     DirectKiln,
     BackToBall,
+    HoverCancel,
+    CancelledEdit,
     BagBall,
     WaitBag,
     SpeakAfterStorage,
@@ -72,6 +79,14 @@ fn studio_family(w: &mut World) -> bevy_ferracotta::ferracotta_core::CreatureBlu
         w.query_filtered::<&CreatureBlueprintComponent, With<bevy_ferracotta::StudioCreatureRoot>>().single(w).unwrap();
     bank.store_current(&active.blueprint);
     bank.pack_for_save()
+}
+
+fn studio_preview_ready(w: &mut World) -> bool {
+    let bank = w.resource::<bevy_ferracotta::StudioFormBank>();
+    let current = bank.get_form(bank.active_form);
+    w.query_filtered::<&CreatureBlueprintComponent, (With<bevy_ferracotta::StudioCreatureRoot>, With<CreatureVisualRig>)>()
+        .single(w)
+        .is_ok_and(|bp| !bp.dirty && bp.blueprint == current)
 }
 
 fn station(w: &World, kind: &str) -> Vec3 {
@@ -150,6 +165,22 @@ impl Walk {
         ) {
             assert!(paused(w));
             assert_eq!(tick, self.entered, "visiting and naming the newborn must leave the clock stopped");
+        }
+        if matches!(
+            step,
+            HoverCreate
+                | HoverCheckmark
+                | CloseStudio(_)
+                | DraftKept(_)
+                | FindDraft(_)
+                | Create(_)
+                | Ball
+                | BackToBall
+                | HoverCancel
+                | CancelledEdit
+        ) {
+            assert!(paused(w) && hand.is_none());
+            assert_eq!(tick, self.entered, "Studio mouse input advanced the clock");
         }
         if matches!(step, Load | Unload | Reload(_) | Fire) {
             assert!(paused(w));
@@ -256,9 +287,7 @@ impl Walk {
                         return wait;
                     }
                     let family_digest = card.family.digest_hex();
-                    let current = bank.get_form(bank.active_form);
-                    let preview = w.query_filtered::<&CreatureBlueprintComponent, (With<bevy_ferracotta::StudioCreatureRoot>, With<CreatureVisualRig>)>().single(w);
-                    if !preview.is_ok_and(|bp| !bp.dirty && bp.blueprint == current) {
+                    if !studio_preview_ready(w) {
                         return wait;
                     }
                     eprintln!("Studio loaded editable family {family_digest}");
@@ -279,7 +308,7 @@ impl Walk {
                     c.click(button(w, "Rig"));
                     Joints
                 } else {
-                    Create
+                    HoverCreate
                 }
             }
             Joints | Clips | Keyframe | RemovedKey(_) | RestoredKey => {
@@ -313,7 +342,7 @@ impl Walk {
                         let clip = &form.design.rig.as_ref().unwrap().animations[0];
                         if clip.keys.len() < 2 {
                             c.click(button(w, "Build"));
-                            return Stage::Workshop(Create);
+                            return Stage::Workshop(HoverCreate);
                         }
                         let key = clip.keys.iter().find(|k| k.time > 0.).unwrap();
                         let family = &studio_source(w).unwrap().family;
@@ -351,24 +380,149 @@ impl Walk {
                         if w.remove_resource::<ClipSample>().is_some() {
                             Design
                         } else {
-                            Create
+                            HoverCreate
                         }
                     }
                     _ => unreachable!(),
                 }
             }
-            Create => {
+            HoverCreate | HoverCheckmark | HoverCancel => {
                 c.button = None;
+                if step == HoverCreate && self.frames < 3 {
+                    return wait;
+                }
+                assert!(studio && kiln);
+                assert_eq!(dressing.editing_ball, self.ball);
+                assert_eq!(dressing.eggs.len(), usize::from(self.ball.is_some()));
+                assert!(!w.contains_resource::<ClipSample>(), "animation sample must never enter the Kiln");
+
+                // The opening notice can be identical to the checkmark tip. First
+                // see the distinct Create ball hover after the notice expires.
+                // Icon-only centers share the Create tile's 44-unit centerline.
+                let create = button(w, "Create ball");
+                let icon = |x| Vec2::new(x, 44.) * (create.y / 44.);
+                let (at, tip) = match step {
+                    HoverCreate => {
+                        (create, "Make a new clay ball at this Studio. Keep the original unchanged.".to_owned())
+                    }
+                    HoverCheckmark => {
+                        let tip = match self.ball {
+                            Some(ball) => {
+                                format!("Checkmark or Enter updates ball #{}. Create ball makes a copy.", ball.raw())
+                            }
+                            None => {
+                                "Checkmark or Enter keeps a draft for this session. Create ball makes a copy.".into()
+                            }
+                        };
+                        (icon(49.), tip)
+                    }
+                    HoverCancel => (icon(119.), "Cancel and discard changes".to_owned()),
+                    _ => unreachable!(),
+                };
+                let moved = c.at != at;
+                c.at = at;
+                if moved || !revisit::visible(w, |s| s == tip) || (step == HoverCheckmark && !studio_preview_ready(w)) {
+                    assert!(
+                        w.resource::<Time<Real>>().elapsed_secs_f64() - self.since < 12.,
+                        "Studio preview or hover missing at {at:?}: {tip}"
+                    );
+                    return wait;
+                }
+                if step == HoverCreate {
+                    return Stage::Workshop(HoverCheckmark);
+                }
+                if step == HoverCancel {
+                    shot(w, "14c-cancel-ball-edit");
+                    c.click(c.at);
+                    return Stage::Workshop(CancelledEdit);
+                }
+                let family = studio_family(w);
+                if self.ball.is_some() {
+                    assert!(self.design.as_deref() == Some(&family), "Studio reopened the wrong ball family");
+                    shot(w, "14b-numbered-checkmark");
+                    HoverCancel
+                } else {
+                    if let Some(card) = w.get_resource::<WorkshopCard>() {
+                        assert!(family == card.family, "Studio changed the editable card");
+                    }
+                    shot(w, "13d-draft-checkmark");
+                    let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+                    w.write_message(bevy::window::WindowCloseRequested { window });
+                    CloseStudio(family.digest())
+                }
+            }
+            CloseStudio(digest) => {
+                c.button = None;
+                assert!(studio && kiln && dressing.eggs.is_empty() && dressing.editing_ball.is_none());
                 if self.frames < 4 {
                     return wait;
                 }
-                assert!(!w.contains_resource::<ClipSample>(), "animation sample must never enter the Kiln");
-                if w.contains_resource::<WorkshopCard>() {
-                    assert!(
-                        studio_family(w) == w.resource::<WorkshopCard>().family,
-                        "Studio changed the editable card"
-                    );
+                assert_eq!(studio_family(w).digest(), digest, "native close changed the draft");
+                assert!(revisit::visible(w, |s| s.contains("close again to quit")), "native close left Studio silent");
+                shot(w, "13d-studio-close");
+                c.click(c.at);
+                DraftKept(digest)
+            }
+            DraftKept(digest) => {
+                c.button = None;
+                assert!(dressing.eggs.is_empty() && dressing.editing_ball.is_none());
+                c.at = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size() * 0.5;
+                if self.frames < 2 {
+                    return wait;
                 }
+                assert!(!studio && !kiln);
+                assert!(
+                    revisit::visible(w, |s| s.starts_with("Draft kept for this session.") && s.contains("Find draft")),
+                    "missing Studio draft confirmation"
+                );
+                shot(w, "13e-draft-kept");
+                FindDraft(digest)
+            }
+            FindDraft(digest) => {
+                c.button = None;
+                assert!(!studio && !kiln && dressing.eggs.is_empty() && dressing.editing_ball.is_none());
+                match self.frames {
+                    1 => c.click(button(w, "?")),
+                    4 => c.click(button(w, "Island")),
+                    7 => {
+                        assert!(revisit::visible(w, |s| s == "Find draft"));
+                        assert!(!revisit::visible(w, |s| s == "Next draft"));
+                        shot(w, "13e-find-draft");
+                        c.click(control(w, "Find draft 1 of 1"));
+                    }
+                    12 => {
+                        assert!(!w.resource::<Fvr05ProductionUxStateResource>().show_help);
+                        assert_eq!(scene(w).island_dressing_state().unwrap().editing_ball, None);
+                        assert!(
+                            revisit::visible(w, |s| s.starts_with("Click the Studio to edit draft 1.")),
+                            "the guide must confirm which draft the Studio will open"
+                        );
+                        shot(w, "13e-draft-found");
+                        let center = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size() * 0.5;
+                        c.click(center);
+                        return Stage::Workshop(Create(digest));
+                    }
+                    _ => {}
+                }
+                return wait;
+            }
+            Create(digest) => {
+                c.button = None;
+                assert!(dressing.eggs.is_empty() && dressing.editing_ball.is_none());
+                if self.frames < 6 {
+                    return wait;
+                }
+                assert!(studio && kiln, "clicking the Studio did not reopen the draft");
+                if !studio_preview_ready(w) {
+                    return wait;
+                }
+                assert!(!w.contains_resource::<ClipSample>(), "animation sample must never enter the Kiln");
+                let family = studio_family(w);
+                assert_eq!(family.digest(), digest, "reopening Studio lost the accepted draft");
+                if let Some(card) = w.get_resource::<WorkshopCard>() {
+                    assert!(family == card.family, "reopened draft differs from the editable card");
+                }
+                shot(w, "13f-reopened-draft");
                 c.click(button(w, "Create ball"));
                 Ball
             }
@@ -461,11 +615,29 @@ impl Walk {
                 aim(w, center, view.offset);
                 BackToBall
             }
-            BackToBall => {
+            BackToBall | CancelledEdit => {
+                c.button = None;
+                let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+                c.at = size * 0.5;
                 if self.frames < 4 {
                     return wait;
                 }
-                assert_eq!(hover, self.ball);
+                let ball = self.ball.unwrap();
+                let dressing = scene(w).island_dressing_state().unwrap();
+                assert!(!studio && !kiln && dressing.editing_ball.is_none());
+                assert_eq!(dressing.eggs.len(), 1);
+                let egg = &dressing.eggs[&ball.raw()];
+                assert_eq!(egg.hatch_at.raw(), tick + self.remaining);
+                assert!(Arc::ptr_eq(egg.form.as_ref().unwrap(), self.design.as_ref().unwrap()));
+                assert_eq!(hover, Some(ball));
+                if step == BackToBall {
+                    // Click the exposed Studio wall above the ball, leaving the camera
+                    // and the original direct Find Kiln and interrupted carry intact.
+                    c.click(size * Vec2::new(0.5, 0.30));
+                    return Stage::Workshop(HoverCreate);
+                }
+                regressions::check_ball_position(w, ball);
+                shot(w, "14d-ball-after-cancel");
                 c.click(c.at);
                 BagBall
             }

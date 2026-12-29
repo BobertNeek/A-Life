@@ -26,6 +26,10 @@ pub(super) enum Step {
     Turned,
     Release,
     Foundation,
+    LeaveSite,
+    PauseSite,
+    CheckSite(u32),
+    ResumeSite(u32),
     Complete,
     Ready,
     Enter,
@@ -185,6 +189,10 @@ impl Walk {
             step,
             Resume
                 | Open
+                | LeaveSite
+                | PauseSite
+                | CheckSite(_)
+                | ResumeSite(_)
                 | Enter
                 | Editor
                 | Return
@@ -317,6 +325,55 @@ impl Walk {
                     self.missed_cues.push("no placement confirmation after short Studio click");
                 }
                 shot(w, "36-live-foundation");
+                c.tap(KeyCode::F9);
+                LeaveSite
+            }
+            LeaveSite => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(!paused(w) && !w.resource::<shaper::Tray>().active());
+                c.tap(KeyCode::Space);
+                PauseSite
+            }
+            PauseSite => {
+                if !paused(w) || self.frames < 3 {
+                    return wait;
+                }
+                let v = scene(w).village_snapshot();
+                let p = &v.pieces[&self.building];
+                let progress = v.progress(self.building);
+                assert!(progress < 1.);
+                c.click(position(w, ground(w, p.x, p.z) + Vec3::Y * 0.46));
+                CheckSite(progress.to_bits())
+            }
+            CheckSite(saved) => {
+                c.button = None;
+                assert!(paused(w) && tick == self.entered);
+                assert!(!w.resource::<bevy_ferracotta::StudioSession>().is_open());
+                assert!(!w.resource::<hearthling::ferracotta::kiln::Kiln>().active());
+                assert_eq!(scene(w).village_snapshot().progress(self.building).to_bits(), saved);
+                if self.frames < 5 {
+                    return wait;
+                }
+                check_no_studio_ball(w, step);
+                assert!(
+                    revisit::visible(w, |s| s.starts_with("Studio ")
+                        && s.contains("% built")
+                        && s.contains("Resume")
+                        && s.contains("Shaper")),
+                    "the unfinished Studio must explain how to resume construction"
+                );
+                shot(w, "36b-paused-studio");
+                c.tap(KeyCode::Space);
+                ResumeSite(saved)
+            }
+            ResumeSite(saved) => {
+                let v = scene(w).village_snapshot();
+                if paused(w) || tick < self.entered + 3 || v.progress(self.building) <= f32::from_bits(saved) {
+                    return wait;
+                }
+                c.tap(KeyCode::F9);
                 Complete
             }
             Complete => {
@@ -326,7 +383,11 @@ impl Walk {
                     return wait;
                 }
                 assert!(studio(w, &v.pieces[&self.building]), "finished Studio missing");
-                eprintln!("Studio {} finished at 1x after {} live ticks", self.building, tick - self.entered);
+                eprintln!(
+                    "Studio {} finished at 1x after {} live ticks since resuming",
+                    self.building,
+                    tick - self.entered
+                );
                 let p = &v.pieces[&self.building];
                 c.at = position(w, ground(w, p.x, p.z));
                 self.before = Some(v);

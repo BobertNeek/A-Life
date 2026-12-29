@@ -58,6 +58,11 @@ pub(super) enum Step {
     CheckRestored(bool),
     SelectPool,
     Pool,
+    PondPage(usize),
+    PlantLotus,
+    TendLotus(u64),
+    LotusBulb(u64),
+    RemovePool(u64, WorldEntityId),
     PaveSlope,
     ReselectBrick,
     EraseCard,
@@ -83,8 +88,9 @@ pub(super) enum Step {
     FindAcorn(Acorn),
     LiftAcorn(Acorn),
     DragAcorn(Acorn),
-    Dropped(Acorn),
-    UndoTree(Acorn),
+    Dropped(Acorn, Option<WorldEntityId>),
+    FocusCrop(Acorn, [u32; 3], Option<WorldEntityId>),
+    UndoTree(Acorn, [u32; 3]),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +155,7 @@ fn acorn_spot(w: &mut World) -> Vec2 {
     panic!("no open ground in the oak view west of Studio")
 }
 
-fn check_harvest(w: &mut World, acorn: Acorn, cursor: Vec2) {
+fn check_harvest(w: &World, acorn: Acorn) -> Vec3 {
     let world = scene(w);
     assert!(world.player_held_object().is_none() && w.resource::<god_hand::HandInteraction>().held.is_none());
     let object = world.entity(acorn.id).expect("gathered acorn vanished");
@@ -160,10 +166,8 @@ fn check_harvest(w: &mut World, acorn: Acorn, cursor: Vec2) {
     assert_eq!(food.variety, alife_world::FoodVariety::HearthAcorn);
     assert!(food.stage == alife_world::FoodStage::Fresh && food.bites_left > 0);
     let p = feet(w, acorn.id);
-    assert!(
-        (p.y - ground(w, p.x, p.z).y).abs() < 0.01 && position(w, p).distance(cursor) < 2.,
-        "bad set-down at {p:?}"
-    );
+    assert!((p.y - ground(w, p.x, p.z).y).abs() < 0.01, "bad set-down at {p:?}");
+    p
 }
 
 pub(super) fn finish(w: &World, x: f32) -> Option<u8> {
@@ -560,7 +564,19 @@ impl Walk {
                 assert_eq!(beds.last(), Some(&target));
                 let count = beds.len();
                 assert!(visible_hint(w, &format!("Bed {count} of {count}  ·  ")));
-                c.click(penultimate_pin(w));
+                // Aim at the adjacent pin found in the actual painted survey. Hover must
+                // describe that hit without moving the destination of Visit Bed.
+                c.at = penultimate_pin(w);
+                if self.frames < 6 {
+                    return wait;
+                }
+                let hint = format!("Bed {} · ", count - 1);
+                assert!(
+                    revisit::visible(w, |s| s.starts_with(&hint) && s.contains("Click to select")),
+                    "hover should identify the next bed before changing selection"
+                );
+                shot(w, "07c-bed-hover");
+                c.click(c.at);
                 Marked(target)
             }
             Marked(target) => {
@@ -573,6 +589,7 @@ impl Walk {
                     visible_hint(w, &format!("Bed {} of {count}  ·  ", count - 1)),
                     "clicking an adjacent orchard pin did not mark that bed"
                 );
+                assert!(!visible_hint(w, "Click to select"), "the old hover survived selecting its own bed");
                 eprintln!("marked a neighbouring bed with a map click");
                 shot(w, "07c-orchard");
                 c.click(survey_button(w, "Next planted bed"));
@@ -786,6 +803,34 @@ impl Walk {
                 let center = position(w, feet(w, id) + Vec3::Y * 0.45);
                 let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
                 assert!(center.distance(size * 0.5) < size.y * 0.25, "recipient off centre at {center:?}");
+                // Centering a neighbour behind someone else does not make
+                // them reachable. Cast the Hand's real picking ray at the face.
+                let actor = w.resource::<BevyEntityMap>().bevy_entity(id).unwrap();
+                use bevy::ecs::system::RunSystemOnce;
+                let root = *w.get::<Transform>(actor).unwrap();
+                let stage = w
+                    .get::<hearthling::HearthlingVisual>(actor)
+                    .map_or(1.0, hearthling::HearthlingVisual::portrait_scale);
+                let size = w
+                    .run_system_once(move |rigs: status_hud::PortraitRigs| rigs.follow(actor, root, stage.into()).size)
+                    .unwrap();
+                let face = root.translation + Vec3::Y * (0.87 * size);
+                let (camera, pose) = w
+                    .query_filtered::<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>()
+                    .single(w)
+                    .unwrap();
+                let at = camera.world_to_viewport(pose, face).unwrap();
+                let ray = camera.viewport_to_world(pose, at).unwrap();
+                let hit = pick_live_object_body_with_chime(
+                    &w.resource::<LiveBrainPresentationFrameResource>().current,
+                    true,
+                    w.resource::<creature_grounding::RenderedTerrainSurface>(),
+                    &ray,
+                    face,
+                    None,
+                );
+                assert_eq!(hit.map(|(_, id, _, _)| id), Some(id), "wrong creature in front of the pear recipient");
+                navigate::check_view(w, "pear recipient", face, 0.18 * size);
                 assert_eq!(w.resource::<State>().last_gift, Some(fruit));
                 eprintln!("found eligible neighbour {id:?} for loose pear {fruit:?}, no offer yet");
                 shot(w, "09c-neighbour");
@@ -1309,13 +1354,83 @@ impl Walk {
                         assert!(now.water.depth.get(&key).is_some_and(|d| *d > 0.));
                         assert_eq!(now.terrain.heights, hill.terrain.heights);
                         shot(w, "12-pool");
-                        CheckRestored(true)
+                        c.click(button(w, "Grow"));
+                        return Stage::Garden(PondPage(0));
                     }
                     _ => unreachable!(),
                 };
                 c.tap(KeyCode::ControlLeft);
                 c.tap(KeyCode::KeyZ);
                 next
+            }
+            PondPage(page) => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                if page < 3 {
+                    if page == 0 {
+                        c.at = button(w, "Mixed");
+                    }
+                    c.wheel = -1.;
+                    PondPage(page + 1)
+                } else {
+                    live_shaper::pictures(w, &["Marsh reeds", "Lotus"]);
+                    c.click(button(w, "Lotus"));
+                    PlantLotus
+                }
+            }
+            PlantLotus => {
+                c.button = None;
+                c.at = position(w, ground(w, 88., 195.));
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(visible_hint(w, "Click to plant in water"));
+                assert!(scene(w).island_water_at(88., 195.).is_some());
+                let pad = scene(w).village_snapshot().latest() + 1;
+                c.click(c.at);
+                TendLotus(pad)
+            }
+            TendLotus(pad) => {
+                let v = scene(w).village_snapshot();
+                let plant = &v.pieces[&pad];
+                assert_eq!(plant.kind, "lotus_pad_bloom");
+                assert!(scene(w).island_water_at(plant.x, plant.z).is_some());
+                assert_eq!(c.button, Some(MouseButton::Left));
+                if v.growth.contains_key(&pad) {
+                    return wait;
+                }
+                c.button = None;
+                LotusBulb(pad)
+            }
+            LotusBulb(pad) => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                let bulb = scene(w).entity_id(&format!("village-fruit-{pad}")).expect("bulb beside the planted lotus");
+                assert_eq!(scene(w).island_food(bulb).unwrap().variety, alife_world::FoodVariety::LotusBulb);
+                assert_eq!(finish(w, 88.), Some(1));
+                shot(w, "12-pool-lotus");
+                c.tap(KeyCode::ControlLeft);
+                c.tap(KeyCode::KeyZ);
+                RemovePool(pad, bulb)
+            }
+            RemovePool(pad, bulb) => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(!scene(w).village_snapshot().pieces.contains_key(&pad));
+                assert!(scene(w).entity(bulb).is_none(), "uncollected lotus bulb survived Undo");
+                assert!(scene(w).island_water_at(88., 195.).is_some());
+                assert_eq!(finish(w, 88.), Some(1));
+                eprintln!(
+                    "Lotus {pad} on the new pool produced {bulb:?}. Undo removed both and kept the pool over brick."
+                );
+                shot(w, "12-pool-restored");
+                c.tap(KeyCode::ControlLeft);
+                c.tap(KeyCode::KeyZ);
+                CheckRestored(true)
             }
             CheckRestored(water) => {
                 if self.frames < 4 {
@@ -1697,20 +1812,57 @@ impl Walk {
                 assert!(hit.x < 82. && hit.xz().distance(feet(w, acorn.id).xz()) < 0.12);
                 shot(w, "12e-acorn-drag");
                 c.button = None;
-                Dropped(acorn)
+                Dropped(acorn, w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id))
             }
-            Dropped(acorn) => {
-                check_harvest(w, acorn, c.at);
+            Dropped(acorn, selected) => {
+                let p = check_harvest(w, acorn);
+                // Landing is still under the cursor before any request to frame it.
+                assert!(position(w, p).distance(c.at) < 2., "unexpected focus or bad set-down at {p:?}");
                 assert_eq!(scene(w).entity_id(&format!("village-picked-{}", acorn.tree)), Some(acorn.id));
                 if self.frames < 2 {
                     return wait;
                 }
                 assert!(!revisit::visible(w, |s| s == "Hearth acorn"));
+                assert_eq!(w.resource::<State>().last_gift, Some(acorn.id));
+                assert!(w.resource::<State>().framing.is_none() && w.resource::<State>().hand_focus.is_none());
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id),
+                    selected
+                );
+                assert!(revisit::visible(w, |s| s == "Hearth acorn set down. Resume to watch."));
+                assert!(revisit::visible(w, |s| s == "Find acorn"));
                 shot(w, "12f-acorn-down");
-                c.tap(KeyCode::F9);
-                UndoTree(acorn)
+                click_hud(w, c, status_hud::Control::FindOffer(acorn.id));
+                FocusCrop(acorn, p.to_array().map(f32::to_bits), selected)
             }
-            UndoTree(acorn) => {
+            FocusCrop(acorn, landing, selected) => {
+                c.button = None;
+                let p = check_harvest(w, acorn);
+                assert_eq!(p.to_array().map(f32::to_bits), landing);
+                assert!(paused(w));
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id),
+                    selected
+                );
+                if self.frames == 0 {
+                    return wait;
+                }
+                let (target, age) = w.resource::<State>().framing.expect("find follows the hand-placed acorn");
+                assert_eq!(target.gift, Some(acorn.id));
+                if age < 0.85 || self.frames < 3 {
+                    return wait;
+                }
+                let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+                assert!(position(w, p).distance(size * 0.5) < size.y * 0.16, "acorn out of frame");
+                assert!(revisit::visible(w, |s| s.contains("Hearth acorn")
+                    && s.contains("Fresh")
+                    && s.contains("satchel")));
+                assert!(!revisit::visible(w, |s| s == "Find acorn"));
+                shot(w, "12g-found-acorn");
+                c.tap(KeyCode::F9);
+                UndoTree(acorn, landing)
+            }
+            UndoTree(acorn, landing) => {
                 let tree = acorn.tree;
                 assert!(w.resource::<shaper::Tray>().active());
                 if self.frames == 0 {
@@ -1731,7 +1883,7 @@ impl Walk {
                 assert!(scene(w).entity_id(&format!("village-{tree}")).is_none());
                 assert!(scene(w).entity_id(&format!("village-picked-{tree}")).is_none());
                 assert_eq!(scene(w).entity_id(&format!("harvest-{}", acorn.id.raw())), Some(acorn.id));
-                check_harvest(w, acorn, c.at);
+                assert_eq!(check_harvest(w, acorn).to_array().map(f32::to_bits), landing);
                 let pear = self.fruit.unwrap();
                 assert_eq!(scene(w).island_dressing_state().unwrap().satchel[&pear.raw()].object.id, pear);
                 assert_eq!(village.pieces[&self.building].kind, "wind_chime_arch");

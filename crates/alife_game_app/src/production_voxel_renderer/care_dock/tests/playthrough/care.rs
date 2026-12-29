@@ -188,6 +188,33 @@ fn click_hud(w: &mut World, c: &mut Controls, target: status_hud::Control) {
     c.click(pose.affine().transform_point2(Vec2::ZERO) / scale);
 }
 
+// Aim at the label as drawn. The next step checks the ID of the actual
+// hovered cell and the same target after the drawer is closed.
+fn bio_reading(w: &mut World) -> Vec2 {
+    assert!(w.resource::<status_hud::HudInput>().bio_lens_open);
+    let win = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap();
+    let scale = win.scale_factor();
+    let screen = win.physical_size().as_vec2();
+    let (_, pose, node, _) = w
+        .query::<(&Text, &bevy::ui::UiGlobalTransform, &ComputedNode, &InheritedVisibility)>()
+        .iter(w)
+        .find(|(label, _, _, visible)| visible.get() && label.0 == "Temperature stress")
+        .expect("missing temperature stress in Bio");
+    let center = pose.affine().transform_point2(Vec2::ZERO);
+    let half = node.size() * 0.5;
+    assert!(half.cmpgt(Vec2::ZERO).all() && (center - half).cmpge(Vec2::ZERO).all());
+    assert!((center + half).cmple(screen).all(), "Bio label clipped at {screen:?}");
+    center / scale
+}
+
+fn inspect_bio(w: &mut World, name: &'static str) {
+    assert!(
+        w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(text, vis)| vis.get() && text.0 == "n258 · Stress"),
+        "hover did not identify the temperature stress signal"
+    );
+    shot(w, name);
+}
+
 fn button(w: &mut World, label: &str) -> Vec2 {
     let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
     let (_, parent, _) = w
@@ -259,10 +286,21 @@ struct Walk {
 }
 
 fn walk(w: &mut World, mut s: Local<Walk>) {
-    if !w.get_resource::<island::IslandAssets>().is_some_and(|a| a.spawned)
-        || (s.stage == Stage::Menu
-            && w.query_filtered::<&Name, With<ImageNode>>().iter(w).any(|n| n.as_str() == "First light"))
+    if !w.get_resource::<island::IslandAssets>().is_some_and(|a| a.spawned) {
+        return;
+    }
+    if s.stage == Stage::Menu
+        && w.query_filtered::<&Name, With<ImageNode>>().iter(w).any(|n| n.as_str() == "First light")
     {
+        let run = w.resource::<Run>();
+        if !run.reload
+            && run.captures.is_empty()
+            && w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(text, visible)| {
+                visible.get() && text.0.starts_with("Preparing views") && text.0.contains(" s    •")
+            })
+        {
+            shot(w, "00a-opening");
+        }
         return;
     }
     let t = w.resource::<ProductionGpuBrainAuthorityResource>();

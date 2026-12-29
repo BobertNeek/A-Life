@@ -2,7 +2,7 @@
 //! and station rays are staged. No system cursor, desktop input or audio.
 use super::*;
 use crate::production_voxel_renderer::{hearthling::ferracotta::kiln::Kiln, live_food_projection::LiveCareObject};
-use alife_core::Tick;
+use alife_core::{GenomeId, Tick};
 use bevy::{camera::visibility::RenderLayers, window::WindowMode};
 use bevy_ferracotta::{ferracotta_core::CreatureBlueprint, StudioSession};
 
@@ -21,11 +21,20 @@ enum Phase {
     Reload,
     Fire,
     Skip,
-    CheckBirth,
+    CheckBirth(OrganismId, WorldEntityId),
+    CheckVisit(OrganismId, WorldEntityId),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Interrupt {
+    Escape,
+    WindowClose,
 }
 
 #[derive(Resource)]
 struct Trial {
+    interrupt: Interrupt,
+    genome: GenomeId,
     first: WorldEntityId,
     second: WorldEntityId,
     original: Vec3f,
@@ -68,6 +77,24 @@ fn check_identity(w: &mut World, id: WorldEntityId, ending: &str) {
     eprintln!("Kiln displayed {}", caption.0);
 }
 
+fn check_hatch(world: &HeadlessWorld, trial: &Trial) -> (OrganismId, WorldEntityId) {
+    let island = world.island_dressing_state().unwrap();
+    assert!(island.editing_ball.is_none());
+    assert!(world.entity(trial.first).is_none() && !island.satchel.contains_key(&trial.first.raw()));
+    assert_eq!(island.eggs.len(), 1, "only the unfired ball should remain");
+    let other = &island.eggs[&trial.second.raw()];
+    assert_eq!(other.hatch_at, trial.deadline);
+    assert!(other.form.as_ref() == Some(&trial.design));
+
+    let mut births = world.organism_registry().iter().filter(|r| r.birth_tick() > trial.tick);
+    let child = births.next().expect("accepted Fire did not hatch");
+    assert!(births.next().is_none(), "one Fire produced multiple births");
+    assert_eq!(child.birth_tick().raw(), trial.tick.raw() + 1);
+    assert_eq!(child.genome().id, trial.genome);
+    assert!(child.lifecycle().is_alive());
+    (child.organism_id(), child.world_entity_id())
+}
+
 fn check_paused_workshop(w: &mut World) {
     if !w.get_resource::<island::IslandAssets>().is_some_and(|a| a.spawned) {
         return;
@@ -85,7 +112,7 @@ fn check_paused_workshop(w: &mut World) {
         let tick = world.tick().raw();
         trial.frames += 1;
         assert!(trial.frames < 600, "stuck in {:?} at tick {tick}", trial.phase);
-        if !matches!(trial.phase, Skip | CheckBirth) {
+        if !matches!(trial.phase, Skip | CheckBirth(..) | CheckVisit(..)) {
             assert_eq!(world.tick(), trial.tick);
         }
         let next = match trial.phase {
@@ -184,35 +211,40 @@ fn check_paused_workshop(w: &mut World) {
                 if tick == trial.tick.raw() {
                     return;
                 }
-                // This runs after the hatch, before the next Update can
-                // publish the newborn. Escape must reach that exact Update.
-                assert!(active && island.editing_ball.is_none() && !island.eggs.contains_key(&trial.first.raw()));
+                // Interrupt after the hatch, before the next Update can publish the newborn.
+                assert!(active);
                 assert_eq!(tick, trial.tick.raw() + 1);
-                let child = world.organism_registry().iter().find(|r| r.birth_tick() > trial.tick).unwrap();
+                let (id, body) = check_hatch(world, &trial);
                 let frame = &w.resource::<LiveBrainPresentationFrameResource>().current;
-                assert!(frame.organism(child.world_entity_id()).is_none());
-                w.resource_mut::<Controls>().tap(KeyCode::Escape);
-                CheckBirth
+                assert!(frame.organism(body).is_none());
+                eprintln!("Interrupting Fire with {:?} before publication of {id:?}", trial.interrupt);
+                match trial.interrupt {
+                    Interrupt::Escape => w.resource_mut::<Controls>().tap(KeyCode::Escape),
+                    Interrupt::WindowClose => {
+                        let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+                        w.write_message(bevy::window::WindowCloseRequested { window });
+                    }
+                }
+                CheckBirth(id, body)
             }
-            CheckBirth => {
+            CheckBirth(id, body) | CheckVisit(id, body) => {
                 assert!(tick <= trial.tick.raw() + 2, "extra paused tick");
-                assert!(!active, "Escape did not dismiss the Kiln before the first newborn frame");
+                assert!(!active, "{:?} did not dismiss the Kiln before publication", trial.interrupt);
+                let menu = w.resource::<menu::MenuState>();
+                assert!(!menu::quit_captures_input(menu) && !menu::is_open(menu), "Kiln close deferred Quit");
+                assert_eq!(check_hatch(world, &trial), (id, body));
                 if trial.frames < 12 {
                     return;
                 }
                 assert_eq!(tick, trial.tick.raw() + 2);
-                let child = world.organism_registry().iter().find(|r| r.birth_tick() > trial.tick).unwrap();
-                let id = child.organism_id();
-                assert!(child.lifecycle().is_alive());
+                assert_eq!(runtime(w).residency_summary().resident_count, 2, "founder and newborn");
                 assert!(island.clay_forms.get(&id.raw()) == Some(&trial.design));
-                assert_eq!(island.eggs[&trial.second.raw()].hatch_at, trial.deadline);
                 let frame = &w.resource::<LiveBrainPresentationFrameResource>().current;
                 assert_eq!(frame.authoritative_world_tick, world.tick());
-                assert!(frame.organism(child.world_entity_id()).is_some());
-                let subject = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.expect("newborn portrait after Escape");
-                assert_eq!(subject.stable_id, Some(child.world_entity_id()), "skipping the reveal lost the newborn");
+                assert!(status_hud::valid_row(body, id, frame.organism(body).expect("published newborn")));
+                let subject = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.expect("newborn portrait");
+                assert_eq!(subject.stable_id, Some(body), "skipping the reveal lost the newborn");
                 assert_eq!(subject.kind, StableVoxelRefKind::Creature);
-                eprintln!("Early Kiln close returned to the published newborn {id:?}");
                 assert!(frame.object(trial.first).is_none());
                 assert!(!w.query::<&LiveCareObject>().iter(w).any(|o| o.0 == trial.first));
                 let mut rigs = w.query_filtered::<(&Fvr04ProductionCreatureVisualMarker, &CreatureBlueprintComponent), With<CreatureVisualRig>>();
@@ -221,10 +253,22 @@ fn check_paused_workshop(w: &mut World) {
                 let layer = RenderLayers::layer(27);
                 assert!(!w.query_filtered::<&RenderLayers, With<Mesh3d>>().iter(w).any(|l| *l == layer));
                 check_ball_position(w, trial.second);
-                authority(w);
-                w.resource::<Finished>().0.store(true, Ordering::Relaxed);
-                w.write_message(AppExit::Success);
-                return;
+                let cue = care_caption(w);
+                if matches!(trial.phase, CheckBirth(..)) {
+                    // Welcome can already target the newborn. Require the real Find action to advance its cue.
+                    assert!(cue.contains("portrait") && cue.contains("find"), "missing newborn welcome: {cue}");
+                    w.resource_scope(|w, mut c: Mut<Controls>| click_portrait(w, &mut c));
+                    CheckVisit(id, body)
+                } else {
+                    let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
+                    assert!(follow.enabled && follow.target_stable_id == Some(body), "portrait did not find newborn");
+                    assert!(cue.contains("rename") && !cue.contains("find"), "Find did not advance the welcome: {cue}");
+                    authority(w);
+                    eprintln!("{:?} after Fire: visited the published newborn {id:?}", trial.interrupt);
+                    w.resource::<Finished>().0.store(true, Ordering::Relaxed);
+                    w.write_message(AppExit::Success);
+                    return;
+                }
             }
         };
         trial.phase = next;
@@ -232,33 +276,45 @@ fn check_paused_workshop(w: &mut World) {
     });
 }
 
+// Each interruption gets fresh Bevy state and an independent profile.
+fn run_isolated(arm: &str) {
+    let session = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = session.path();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "paused_kiln_fire_interrupted_by_close_still_publishes_newborn_and_clears_ball",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .current_dir(root)
+        .env("QUALIA_KILN_TEST_CHILD", arm)
+        .env("LOCALAPPDATA", root.join("local"))
+        .env("APPDATA", root.join("roaming"))
+        .env("ALIFE_SLM_PRIOR", "off")
+        .env_remove("ALIFE_GRAPHICS_CAPTURE_DIR")
+        .env_remove("ALIFE_RENDER_BENCHMARK_PATH")
+        .env_remove("ALIFE_ACTION_TRACE_PATH")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{arm} walkthrough failed: {status}");
+}
+
 #[test]
 #[ignore = "Hidden, silent Vulkan workshop walkthrough. Run alone with --ignored --test-threads=1."]
 fn paused_kiln_fire_interrupted_by_close_still_publishes_newborn_and_clears_ball() {
+    let interrupt = match std::env::var("QUALIA_KILN_TEST_CHILD").as_deref() {
+        Ok("escape") => Interrupt::Escape,
+        Ok("window-close") => Interrupt::WindowClose,
+        Err(std::env::VarError::NotPresent) => {
+            run_isolated("escape");
+            run_isolated("window-close");
+            return;
+        }
+        value => panic!("unexpected QUALIA_KILN_TEST_CHILD: {value:?}"),
+    };
     let session = alife_storage::TemporaryDirectory::new().unwrap();
     let root = session.path();
-    // Isolate the player's profile and any environment-directed captures.
-    if std::env::var_os("QUALIA_KILN_TEST_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "paused_kiln_fire_interrupted_by_close_still_publishes_newborn_and_clears_ball",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .current_dir(root)
-            .env("QUALIA_KILN_TEST_CHILD", "1")
-            .env("LOCALAPPDATA", root.join("local"))
-            .env("APPDATA", root.join("roaming"))
-            .env("ALIFE_SLM_PRIOR", "off")
-            .env_remove("ALIFE_GRAPHICS_CAPTURE_DIR")
-            .env_remove("ALIFE_RENDER_BENCHMARK_PATH")
-            .env_remove("ALIFE_ACTION_TRACE_PATH")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
     let mut launch = ProductionVoxelLaunchConfig::from_manifest(
         crate::default_environment_manifest_path(),
         None,
@@ -311,6 +367,8 @@ fn paused_kiln_fire_interrupted_by_close_still_publishes_newborn_and_clears_ball
         let world = runtime.world();
         frame.refresh_world_objects(world);
         Trial {
+            interrupt,
+            genome: world.island_dressing_state().unwrap().eggs[&first.raw()].genome.id,
             first,
             second,
             original: world.entity(second).unwrap().position,

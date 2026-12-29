@@ -49,7 +49,7 @@ pub(super) enum Step {
     CloseGuide,
     OpenMap,
     AimPin,
-    ReadPin(Entity),
+    ReadPin(Entity, bool),
     CloseMap(Entity),
     MapClosed,
     NextCreature,
@@ -64,6 +64,9 @@ pub(super) enum Step {
     CheckRoot,
     FindRoot(WorldEntityId),
     VisitRoot(WorldEntityId),
+    InspectBio,
+    ReadBio,
+    CloseBio,
 }
 
 #[derive(Default)]
@@ -133,6 +136,51 @@ fn map_view(w: &mut World) -> MapView {
     }
 }
 
+// Check the final UI geometry, including font scale and pixel rounding. Pins
+// for nearby residents may share coordinates, but a place should cover none.
+fn check_chart_labels(w: &mut World, chart: Entity, screen: Vec2) -> (Entity, Vec2) {
+    use crate::production_voxel_renderer::ui_kit::UiPointer;
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let bounds = |e: Entity| {
+        let center = w.get::<bevy::ui::UiGlobalTransform>(e).unwrap().affine().transform_point2(Vec2::ZERO);
+        Rect::from_center_size(center, w.get::<ComputedNode>(e).unwrap().size())
+    };
+    let buttons: Vec<_> = w
+        .get::<Children>(chart)
+        .unwrap()
+        .iter()
+        .filter(|&e| w.get::<UiPointer>(e).is_some())
+        .map(|e| (e, bounds(e)))
+        .collect();
+    let mut places = vec![];
+    for &(e, rect) in &buttons {
+        let Some(label) = w.get::<Children>(e).and_then(|c| c.iter().find(|&child| w.get::<Text>(child).is_some()))
+        else {
+            continue;
+        };
+        let name = w.get::<AccessibilityNode>(e).unwrap().label().unwrap();
+        assert!(!name.is_empty() && !rect.is_empty());
+        assert!(rect.min.cmpge(Vec2::ZERO).all() && rect.max.cmple(screen).all(), "{name} leaves the window");
+        for &(other, target) in &buttons {
+            assert!(e == other || rect.intersect(target).is_empty(), "{name} at {rect:?} covers {target:?}");
+        }
+        let text = bounds(label);
+        if !text.is_empty() {
+            assert!(text.size().x <= rect.width() + 1., "{name} exceeds its button");
+        }
+        places.push((e, rect.center() / scale, text.is_empty()));
+    }
+    assert_eq!(places.len(), 14);
+    let named = places.iter().filter(|(_, _, dot)| !dot).count();
+    assert!(named > 0);
+    eprintln!(
+        "Compact chart fits {named} full names and {} place markers clear of all other pins",
+        places.len() - named
+    );
+    let &(target, at, _) = places.iter().find(|(_, _, dot)| *dot).unwrap_or(&places[0]);
+    (target, at)
+}
+
 // A crowded nursery can put several residents at the same chart position.
 fn front_resident(w: &mut World) -> (Entity, Vec2) {
     let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
@@ -162,13 +210,17 @@ fn front_resident(w: &mut World) -> (Entity, Vec2) {
         .expect("named resident on the map")
 }
 
-fn guide_text_top(w: &mut World) -> f32 {
-    let (_, pose, _, node) = w
-        .query::<(&Text, &bevy::ui::UiGlobalTransform, &InheritedVisibility, &ComputedNode)>()
+fn guide_text(w: &mut World) -> (f32, bool) {
+    let (text, pose, _, node, clip) = w
+        .query::<(&Text, &bevy::ui::UiGlobalTransform, &InheritedVisibility, &ComputedNode, &bevy::ui::CalculatedClip)>(
+        )
         .iter(w)
-        .find(|(text, _, visible, _)| visible.get() && text.0.contains("pick a food"))
+        .find(|(text, _, visible, _, _)| visible.get() && text.0.contains("pick a food"))
         .expect("Care instructions");
-    pose.affine().transform_point2(Vec2::ZERO).y - node.size().y * 0.5
+    assert!(text.0.ends_with("pauses or resumes life on the island."));
+    let center = pose.affine().transform_point2(Vec2::ZERO);
+    let half = node.size().y * 0.5;
+    (center.y - half, clip.contains_point(center + Vec2::Y * (half - 1.)))
 }
 
 impl Walk {
@@ -286,7 +338,9 @@ impl Walk {
                 if self.frames < 6 {
                     return wait;
                 }
-                self.camera.guide_start = guide_text_top(w);
+                let (top, bottom_visible) = guide_text(w);
+                self.camera.guide_start = top;
+                assert!(!bottom_visible && revisit::visible(w, |s| s == "Top of page"));
                 self.camera.zoom = camera(w).1;
                 shot(w, "30-guide-compact");
                 c.wheel = -1.;
@@ -297,7 +351,7 @@ impl Walk {
                     return wait;
                 }
                 assert_eq!(self.camera.zoom, camera(w).1, "the guide wheel also zoomed the world");
-                let top = guide_text_top(w);
+                let (top, _) = guide_text(w);
                 assert!(top + 5. < self.camera.guide_start, "wheel did not reveal more guide text");
                 self.camera.guide_start = top;
                 let down = button(w, "Scroll down");
@@ -307,11 +361,19 @@ impl Walk {
             }
             PageGuide => {
                 c.button = None;
-                if self.frames < 4 {
+                if self.frames < 4 || !self.frames.is_multiple_of(4) {
                     return wait;
                 }
-                assert!(guide_text_top(w) < self.camera.guide_start, "guide button did not advance");
+                let (top, bottom_visible) = guide_text(w);
+                assert!(top < self.camera.guide_start, "guide button did not advance");
                 assert_eq!(self.camera.zoom, camera(w).1);
+                if !revisit::visible(w, |s| s == "End of page") {
+                    assert!(self.frames < 24, "could not reach the end of Care");
+                    self.camera.guide_start = top;
+                    c.click(button(w, "Scroll down"));
+                    return wait;
+                }
+                assert!(bottom_visible, "Care's last line is still clipped");
                 shot(w, "31-guide-end");
                 c.tap(KeyCode::Escape);
                 CloseGuide
@@ -358,9 +420,9 @@ impl Walk {
                 assert!(menu::is_open(w.resource::<menu::MenuState>()));
                 let (pin, at) = front_resident(w);
                 c.at = at;
-                ReadPin(pin)
+                ReadPin(pin, false)
             }
-            ReadPin(pin) => {
+            ReadPin(pin, place) => {
                 use bevy::picking::{hover::HoverMap, pointer::PointerId};
                 if self.frames < 4 {
                     return wait;
@@ -386,7 +448,13 @@ impl Walk {
                 let half = node.size() * 0.5;
                 assert!((center - half).cmpge(Vec2::ZERO).all() && (center + half).cmple(screen).all());
                 eprintln!("Map pin {name} at {:?} in {size:?}", c.at);
-                shot(w, "31c-map-pin");
+                if !place {
+                    shot(w, "31c-map-pin");
+                    let (target, at) = check_chart_labels(w, chart, screen);
+                    c.at = at;
+                    return Stage::Navigate(ReadPin(target, true));
+                }
+                shot(w, "31c-map-place");
                 c.at = button(w, "Close");
                 CloseMap(line)
             }
@@ -565,6 +633,34 @@ impl Walk {
                 assert!((middle + half).cmple(size).all(), "Find food clipped at {size:?}");
                 assert_eq!(Some(selected_creature(w)), self.camera.cycled_to);
                 shot(w, "33b-found-root-compact");
+                click_hud(w, c, status_hud::Control::BioLens);
+                InspectBio
+            }
+            InspectBio => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                c.at = bio_reading(w);
+                ReadBio
+            }
+            ReadBio => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert_eq!(size, Vec2::new(640., 360.));
+                assert_eq!(Some(selected_creature(w)), self.camera.cycled_to);
+                inspect_bio(w, "33c-bio-compact");
+                click_hud(w, c, status_hud::Control::BioLens);
+                CloseBio
+            }
+            CloseBio => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(!w.resource::<status_hud::HudInput>().bio_lens_open);
+                assert_eq!(Some(selected_creature(w)), self.camera.cycled_to);
                 set_display_scale(w, self.camera.display_scale);
                 return Stage::LiveShaper(live_shaper::Step::Resume);
             }

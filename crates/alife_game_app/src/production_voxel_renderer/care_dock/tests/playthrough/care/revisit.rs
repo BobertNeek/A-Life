@@ -9,6 +9,10 @@ pub(super) enum Step {
     Pause { offered: u64 },
     Inspect { offered: u64 },
     Menu { retry: bool },
+    Browse,
+    CardWarning,
+    CardBack,
+    ResumeMenu,
     Warning { retry: bool, hovered: bool },
     Loaded,
     Back,
@@ -193,8 +197,61 @@ impl Walk {
                 assert_eq!(tick, self.entered);
                 assert!(scene(w).island_dressing_state().unwrap().satchel.is_empty());
                 assert_eq!(w.resource::<State>().last_gift, Some(pear));
+                if retry {
+                    c.click(visible_button(w, "Worlds"));
+                    Browse
+                } else {
+                    c.click(visible_button(w, "Continue"));
+                    Warning { retry, hovered: false }
+                }
+            }
+            Browse | CardBack => {
+                c.button = None;
+                assert!(paused(w) && tick == self.entered);
+                assert_eq!(w.resource::<State>().last_gift, Some(pear));
+                if self.frames < 5 || !visible(w, |s| s.starts_with("Current Island\nDay ")) {
+                    assert!(self.frames < 400, "no current world on shelf: {:?}", visible_texts(w));
+                    return wait;
+                }
+                let back = visible_button(w, "Back");
+                let load = visible_button(w, "Load");
+                assert!(load.y < back.y);
+                assert!(!visible(w, |s| s == "Delete"), "current island offered for deletion");
+                if step == Browse {
+                    shot(w, "27a-worlds-compact");
+                    c.click(load);
+                    CardWarning
+                } else {
+                    c.click(back);
+                    ResumeMenu
+                }
+            }
+            CardWarning => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                let target = w
+                    .resource::<menu::MenuState>()
+                    .slot_to_load
+                    .as_ref()
+                    .expect("clicking a World must open its own confirmation");
+                let ux = w.resource::<Fvr05ProductionUxStateResource>();
+                assert_eq!(target.path, Path::new(&ux.settings.runtime_save_path));
+                assert!(visible(w, |s| s.starts_with("Load Current Island?") && s.contains(&format!("Seed {SEED}"))));
+                assert!(paused(w) && tick == self.entered);
+                c.click(visible_button(w, "Cancel"));
+                CardBack
+            }
+            ResumeMenu => {
+                c.button = None;
+                if self.frames < 5 || !visible(w, |s| s == "Reload last save") {
+                    return wait;
+                }
+                assert!(paused(w) && tick == self.entered);
+                assert_eq!(w.resource::<State>().last_gift, Some(pear));
                 c.click(visible_button(w, "Continue"));
-                Warning { retry, hovered: false }
+                Warning { retry: true, hovered: false }
             }
             Warning { retry, hovered } => {
                 c.button = None;

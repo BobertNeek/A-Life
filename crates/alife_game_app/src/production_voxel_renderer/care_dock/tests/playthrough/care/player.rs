@@ -15,6 +15,9 @@ pub(super) enum Step {
     CloseGuide,
     Portrait,
     Approach,
+    InspectBio,
+    ReadBio,
+    CloseBio,
     Stroke,
     Reverse,
     Release,
@@ -239,6 +242,34 @@ impl Walk {
                     _ => panic!("unexpected island projection"),
                 }
                 shot(w, "01-portrait");
+                click_hud(w, c, status_hud::Control::BioLens);
+                InspectBio
+            }
+            InspectBio => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                c.at = bio_reading(w);
+                ReadBio
+            }
+            ReadBio => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                inspect_bio(w, "01a-bio");
+                click_hud(w, c, status_hud::Control::BioLens);
+                CloseBio
+            }
+            CloseBio => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(!w.resource::<status_hud::HudInput>().bio_lens_open);
+                let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
+                assert!(follow.enabled && follow.target_stable_id == Some(id), "Bio lost the portrait target");
+                assert!(paused(w) && hand.is_none());
                 c.at = position(w, p + Vec3::Y * 0.43);
                 Stroke
             }
@@ -864,6 +895,11 @@ impl Walk {
                 Free
             }
             Free => {
+                if self.frames == 0 {
+                    let released = format!("You let go of {}.", scene(w).entity(id).unwrap().label);
+                    assert!(revisit::visible(w, |s| s == released), "missing release caption {released}");
+                    assert!(lead_marker(w).is_none(), "lead target survived mouse-up");
+                }
                 if tick <= self.entered + 2 {
                     return wait;
                 }
