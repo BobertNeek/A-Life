@@ -41,6 +41,23 @@ pub(super) fn fit_rails(
     }
 }
 
+// The shared ripe crop also dresses melon patches in the landscape. On a
+// player's bed keep its vines and flowers, but show the one harvestable pear
+// separately. Scope this to the crop instance so even its stalk stays intact
+// in the landscape, and the pear's own Orchard material is never hidden.
+pub(super) fn pear_vines(
+    ready: On<WorldInstanceReady>,
+    children: Query<&Children>,
+    mut parts: Query<(&GltfMaterialName, &mut Visibility)>,
+) {
+    for id in children.iter_descendants(ready.entity) {
+        let Ok((name, mut vis)) = parts.get_mut(id) else { continue };
+        if name.0 == "Melon" || name.0 == "Orchard" {
+            *vis = Visibility::Hidden;
+        }
+    }
+}
+
 fn frame_mesh() -> Mesh {
     let mut wood = Wood::default();
     for (i, out) in [Vec3::Z, Vec3::X, Vec3::NEG_Z, Vec3::NEG_X].into_iter().enumerate() {

@@ -29,6 +29,10 @@ pub(super) enum Step {
     Roof,
     RemovedKiln,
     RestoredKiln,
+    ReturnGarden,
+    AimPear,
+    PickPear,
+    BagPear(WorldEntityId),
 }
 
 pub(super) fn pictures(w: &mut World, labels: &[&str]) {
@@ -128,11 +132,40 @@ fn path(w: &World, finish: u8) {
     }
 }
 
+// Aim at the visible model itself, without consulting any picking bounds.
+// A stock melon still visible in the vines must fail the same check.
+fn ripe_pear(w: &mut World, tile: VoxelTileCoord) -> Option<Vec3> {
+    let center = Vec2::new(tile.x as f32 + 0.5, tile.z as f32 + 0.5);
+    let bed = w
+        .query_filtered::<(Entity, &GlobalTransform), With<island::RaisedBed>>()
+        .iter(w)
+        .find(|(_, p)| p.translation().xz().distance(center) < 0.7)
+        .expect("raised bed")
+        .0;
+    let mut stack = vec![bed];
+    let mut fruit = None;
+    while let Some(e) = stack.pop() {
+        if let Some(children) = w.get::<Children>(e) {
+            stack.extend(children.iter());
+        }
+        if !w.get::<InheritedVisibility>(e).is_some_and(|vis| vis.get()) {
+            continue;
+        }
+        let Some(material) = w.get::<bevy::gltf::GltfMaterialName>(e) else { continue };
+        assert_ne!(material.0, "Melon", "melon visible instead of ripe pear");
+        if material.0 == "OrchardPear" {
+            assert!(fruit.is_none(), "more than one pear shown for a single harvest");
+            fruit = Some(w.get::<GlobalTransform>(e).unwrap().transform_point(Vec3::Y * 0.20));
+        }
+    }
+    fruit
+}
+
 impl Walk {
     pub(super) fn live_shaper(&mut self, step: Step, w: &mut World, c: &mut Controls, tick: u64) -> Stage {
         use Step::*;
         let wait = Stage::LiveShaper(step);
-        if !matches!(step, Resume | Open | Enter | Editor | Return) {
+        if !matches!(step, Resume | Open | Enter | Editor | Return | ReturnGarden | AimPear | PickPear | BagPear(_)) {
             assert!(!paused(w));
             assert_eq!(
                 w.resource::<Fvr05ProductionUxStateResource>().settings.playback_mode(),
@@ -424,6 +457,89 @@ impl Walk {
                 assert_eq!(scene(w).village_snapshot().pieces, self.before.as_ref().unwrap().pieces);
                 eprintln!("Kiln roof selected over the Studio and restored with one Undo");
                 shot(w, "43-kiln-restored");
+                c.tap(KeyCode::F9);
+                ReturnGarden
+            }
+            ReturnGarden => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(!w.resource::<shaper::Tray>().active());
+                // The original pear is in the satchel after Continue. Visit
+                // its next crop and pick a second one directly on the vine.
+                let tile = self.bed.unwrap();
+                let center = ground(w, tile.x as f32 + 0.5, tile.z as f32 + 0.5);
+                assert_eq!(scene(w).orchard_gesture(tile), Some(alife_world::orchard::OrchardGesture::Pick));
+                aim(w, center + Vec3::Y * 0.38, Vec3::new(0.25, 1.78, 5.6));
+                c.tap(KeyCode::Space);
+                AimPear
+            }
+            AimPear => {
+                if self.frames < 6 {
+                    return wait;
+                }
+                assert!(paused(w));
+                let tile = self.bed.unwrap();
+                let p = ripe_pear(w, tile).expect("one ripe pear on the visited bed");
+                c.at = position(w, p);
+                if self.frames < 9 {
+                    return wait;
+                }
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().hovered,
+                    Some(orchard::selected_soil(tile))
+                );
+                shot(w, "44-ripe-pear");
+                c.click(c.at);
+                PickPear
+            }
+            PickPear => {
+                assert!(paused(w) && tick == self.entered);
+                let Some(fruit) = scene(w).player_held_object() else {
+                    assert!(self.frames < 120, "holding the rendered pear did not harvest it");
+                    return wait;
+                };
+                assert_ne!(Some(fruit), self.fruit);
+                assert_eq!(w.resource::<State>().last_gift, Some(fruit));
+                assert_eq!(w.resource::<god_hand::HandInteraction>().held, Some(fruit));
+                if self.frames < 4 || ripe_pear(w, self.bed.unwrap()).is_some() {
+                    return wait;
+                }
+                assert!(scene(w)
+                    .ecology()
+                    .orchard_beds
+                    .iter()
+                    .any(|b| Some(b.tile) == self.bed && b.last_fruit == Some(fruit)));
+                shot(w, "45-picked-pear");
+                let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+                let icon = w.query_filtered::<&bevy::ui::UiGlobalTransform, With<satchel::Bag>>().single(w).unwrap();
+                c.at = icon.affine().transform_point2(Vec2::ZERO) / scale;
+                BagPear(fruit)
+            }
+            BagPear(fruit) => {
+                // Drag to the satchel with the same uninterrupted button press.
+                if self.frames < 2 {
+                    assert_eq!(scene(w).player_held_object(), Some(fruit));
+                    return wait;
+                }
+                if self.frames == 2 {
+                    assert!(w.resource::<State>().captured, "satchel missed the dragged pear");
+                    assert_eq!(c.button, Some(MouseButton::Left));
+                }
+                c.button = None;
+                if self.frames < 6 {
+                    return wait;
+                }
+                assert!(paused(w) && tick == self.entered);
+                assert!(scene(w).player_held_object().is_none());
+                let first = self.fruit.unwrap();
+                let bag = &scene(w).island_dressing_state().unwrap().satchel;
+                for id in [first, fruit] {
+                    assert_eq!(bag[&id.raw()].object.id, id);
+                    assert!(scene(w).entity(id).is_none());
+                }
+                eprintln!("held a second ripe pear {fruit:?} and stored it alongside {first:?}");
+                shot(w, "46-two-pears");
                 authority(w);
                 return Stage::Done;
             }

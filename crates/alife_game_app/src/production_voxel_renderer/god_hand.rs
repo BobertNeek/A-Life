@@ -549,7 +549,11 @@ fn ripe_garden_tile(
         return None;
     }
     let tile = hovered.filter(|s| s.kind == StableVoxelRefKind::Tile).and_then(|s| s.tile)?;
-    (world.orchard_gesture(tile) == Some(alife_world::orchard::OrchardGesture::Pick)).then_some(tile)
+    // A ripe bed with no clear landing is still a bed. Let tending
+    // explain the obstruction rather than silently starting a camera pan.
+    world.ecology().orchard_beds.iter().find_map(|bed| {
+        (bed.tile == tile && bed.stage(world.tick()) == alife_world::orchard::OrchardStage::Ripe).then_some(tile)
+    })
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -1611,30 +1615,46 @@ pub(super) fn input(
                 hand.pressed = None;
             }
         } else if let Some((tile, started)) = hand.pending_pluck {
-            let pluck_delay = settings.as_deref().map_or_else(
-                || hold_activation_delay_secs(StableVoxelRefKind::Resource),
-                |s| s.live_preview().accessibility.hold_to_grab_timing.delay_seconds(true),
-            );
-            if hand.held.is_none() && now - started >= pluck_delay {
-                if let Ok(receipt @ alife_world::orchard::OrchardReceipt::Picked(fruit_id)) =
-                    runtime.runtime.tend_player_orchard(tile)
-                {
+            // A bed is also a ground selection. Give an ordinary click time
+            // to end before picking, retaining Short and Instant hand timing.
+            let timing =
+                settings.as_deref().map(|s| s.live_preview().accessibility.hold_to_grab_timing).unwrap_or_default();
+            if mouse.pressed(MouseButton::Right)
+                || window.cursor_position().is_none()
+                || ripe_garden_tile(selection.hovered, Some(runtime.runtime.world())) != Some(tile)
+            {
+                hand.pending_pluck = None;
+            } else if hand.held.is_none() && now - started >= timing.delay_seconds(false) {
+                hand.pending_pluck = None;
+                if let Ok(receipt) = runtime.runtime.tend_player_orchard(tile) {
+                    if let alife_world::orchard::OrchardReceipt::Picked(fruit_id) = receipt {
+                        if runtime.runtime.begin_player_hold(fruit_id).is_ok() {
+                            hand.carry = CarryGesture::Left;
+                            hand.held = Some(fruit_id);
+                            hand.flick = None;
+                            hand.restored_hold = None;
+                            hand.pending_menu_cancel = false;
+                            hand.awaiting_valid_drop = false;
+                            // As with loose fruit, don't project a stationary
+                            // hand through the plant, behind the raised bed.
+                            let world = runtime.runtime.world();
+                            hand.lifted_from = window.cursor_position().and_then(|p| {
+                                world.island_dressing_state()?;
+                                let at = world.entity(fruit_id)?.position;
+                                Some((p, Vec3::new(at.x, at.y, at.z)))
+                            });
+                        }
+                    }
                     if let Some(dock) = dock.as_deref_mut() {
                         let paused = ux.as_deref().is_some_and(|ux| ux.settings.paused);
                         orchard::show_tending(dock, runtime.runtime.world(), tile, receipt, paused);
                     }
-                    if runtime.runtime.begin_player_hold(fruit_id).is_ok() {
-                        hand.carry = CarryGesture::Left;
-                        hand.held = Some(fruit_id);
-                        hand.restored_hold = None;
-                        hand.pending_menu_cancel = false;
-                        hand.awaiting_valid_drop = false;
-                    }
                     if let Some(frame) = frame.as_deref_mut() {
                         frame.refresh_world_objects(runtime.runtime.world());
                     }
+                } else if let Some(dock) = dock.as_deref_mut() {
+                    dock.garden_note("Couldn't pick the pear. Try clearing space beside the bed.");
                 }
-                hand.pending_pluck = None;
             }
         }
         if hand.held.is_some() {

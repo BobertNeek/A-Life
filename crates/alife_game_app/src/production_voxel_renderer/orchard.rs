@@ -81,7 +81,9 @@ pub(super) fn bed_hint(world: &World) -> Option<&'static str> {
     }
     match gesture {
         OrchardGesture::Water => Some("The pear has sprouted. Click the water drop on the toolbar."),
-        OrchardGesture::Pick => Some("The pear is ripe. Click the pear on the toolbar to pick it."),
+        OrchardGesture::Pick => {
+            Some("Hold the ripe pear to pick it. Click the pear on the toolbar to set it beside the bed.")
+        }
         _ => None,
     }
 }
@@ -114,6 +116,12 @@ impl BedPicker<'_, '_> {
         // GardenScene is a unit-scale root. Its pose includes authored offsets, slope and turn.
         // Match the outer rails and board heights in planter::frame_mesh.
         let frame = Aabb3d::from_min_max(Vec3::new(-1.09, -0.085, -0.75), Vec3::new(1.09, 0.25, 0.75));
+        // A shallow ray can go over both rails and through the ripe pear.
+        // Use the same bed-local origin as the model and include its stalk.
+        let pear = Aabb3d::from_min_max(
+            plants::PEAR_BASE + Vec3::new(-0.16, 0., -0.16),
+            plants::PEAR_BASE + Vec3::new(0.16, 0.40, 0.16),
+        );
         let limit = ray.origin.distance(ground);
         let hit = self
             .beds
@@ -122,7 +130,11 @@ impl BedPicker<'_, '_> {
             .filter_map(|(bed, pose, _)| {
                 let local = pose.rotation.inverse();
                 let cast = RayCast3d::new(local * (ray.origin - pose.translation), local * ray.direction, limit);
-                cast.aabb_intersection_at(&frame).map(|depth| (depth, bed.0))
+                let rail = cast.aabb_intersection_at(&frame);
+                let fruit = (bed.1 == alife_world::orchard::OrchardStage::Ripe)
+                    .then(|| cast.aabb_intersection_at(&pear))
+                    .flatten();
+                rail.into_iter().chain(fruit).min_by(f32::total_cmp).map(|depth| (depth, bed.0))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let Some((depth, bed)) = hit.filter(|(_, bed)| *bed != tile) else { return original };
@@ -577,7 +589,10 @@ mod plants {
     #[derive(Component)]
     pub(in crate::production_voxel_renderer) struct Plant(VoxelTileCoord, OrchardStage);
     #[derive(Component)]
-    pub(in crate::production_voxel_renderer) struct GardenScene(pub(super) VoxelTileCoord, OrchardStage);
+    pub(in crate::production_voxel_renderer) struct GardenScene(pub(super) VoxelTileCoord, pub(super) OrchardStage);
+    // Local soil level, between the two front runners. This is one fruit
+    // still on the vine, not a loose object until the world seals a harvest.
+    pub(super) const PEAR_BASE: Vec3 = Vec3::new(0., 0.19, -0.16);
     #[derive(Component)]
     pub(in crate::production_voxel_renderer) struct CropScene(OrchardStage);
     impl CropScene {
@@ -741,9 +756,9 @@ mod plants {
         for (x, y, tx, tz, inside) in [
             (960., 540., 93, 179, true),  // original center
             (800., 510., 92, 178, true),  // left soil
-            (832., 615., 92, 179, true),  // left fruit
-            (1076., 627., 94, 179, true), // right fruit
-            (1000., 507., 93, 178, true), // rear fruit
+            (832., 615., 92, 179, true),  // left runner
+            (1076., 627., 94, 179, true), // right runner
+            (1000., 507., 93, 178, true), // rear flowers
             (943., 690., 93, 180, true),  // front rail
             (720., 555., 92, 179, false),
             (1185., 595., 94, 179, false),
@@ -759,6 +774,29 @@ mod plants {
             let expected = if inside { selected_soil(tile) } else { raw };
             assert_eq!(picker.target(&ray, ground, raw), expected, "{cursor:?}");
         }
+    }
+
+    #[test]
+    fn low_orbit_hits_the_ripe_pear_above_the_rail_until_picked() {
+        use bevy::{ecs::system::SystemState, shape::Ray3d};
+        let mut world = World::new();
+        let tile = VoxelTileCoord::new(15, 7);
+        let other = selected_soil(VoxelTileCoord::new(15, 11));
+        let bed =
+            Transform::from_xyz(15.5, 2., 7.5).with_rotation(Quat::from_rotation_y(2.7) * Quat::from_rotation_x(0.11));
+        let root = world.spawn((GardenScene(tile, OrchardStage::Ripe), bed, InheritedVisibility::VISIBLE)).id();
+        let mut state = SystemState::<BedPicker>::new(&mut world);
+        let center = bed.transform_point(PEAR_BASE + Vec3::Y * 0.21);
+        let dz = bed.rotation * Vec3::Z;
+        let mut look = |w: &mut World, at: Vec3, distance: f32| {
+            let ray = Ray3d::new(at + dz * 4., Dir3::new(-dz).unwrap());
+            state.get_mut(w).unwrap().target(&ray, ray.get_point(distance), other)
+        };
+        assert_eq!(look(&mut world, center, 8.), selected_soil(tile));
+        assert_eq!(look(&mut world, center, 2.), other);
+        assert_eq!(look(&mut world, center + bed.rotation * Vec3::X * 0.26, 8.), other);
+        world.get_mut::<GardenScene>(root).unwrap().1 = OrchardStage::Seed;
+        assert_eq!(look(&mut world, center, 8.), other);
     }
 
     #[test]
@@ -832,6 +870,7 @@ mod plants {
             (OrchardStage::Bloom, scene("crop_bloom")),
             (OrchardStage::Ripe, scene("crop_ripe")),
         ];
+        let pear = scene("lantern_pear");
         for (tile, stage) in beds {
             let authored = alife_world::island_dressing::island_dressing().iter().find(|r| {
                 r.kind == "garden_bed_wood"
@@ -870,9 +909,22 @@ mod plants {
                             .with_scale(Vec3::new(sp, h, sp));
                         for (kind, handle) in &stages {
                             let c = CropScene(*kind);
-                            parent.spawn((c.visibility(stage), c, WorldAssetRoot(handle.clone()), pose));
+                            let mut crop = parent.spawn((c.visibility(stage), c, WorldAssetRoot(handle.clone()), pose));
+                            if *kind == OrchardStage::Ripe {
+                                crop.observe(planter::pear_vines);
+                            }
                         }
                     }
+                    // Keep the pear separate from the three vine roots. This
+                    // leaves the orchard soil and vine dressing off its leaf.
+                    let fruit = CropScene(OrchardStage::Ripe);
+                    parent
+                        .spawn((
+                            fruit.visibility(stage),
+                            fruit,
+                            Transform::from_translation(PEAR_BASE).with_rotation(Quat::from_rotation_y(0.54 * bias)),
+                        ))
+                        .with_child(WorldAssetRoot(pear.clone()));
                 });
         }
     }

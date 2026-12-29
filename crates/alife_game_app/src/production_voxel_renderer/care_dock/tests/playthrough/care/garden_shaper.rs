@@ -603,7 +603,7 @@ impl Walk {
                         c.at = position(w, soil + Vec3::new(-0.76, 0.22, 0.12));
                     }
                     4 => {
-                        assert_eq!(picked.hovered, bed, "missed fruit at the edge of the bed");
+                        assert_eq!(picked.hovered, bed, "missed plant at the edge of the bed");
                         c.click(c.at);
                     }
                     6 => assert_eq!(picked.selected, bed, "release lost the selected bed"),
@@ -622,6 +622,11 @@ impl Walk {
                 if !visible_hint(w, "Click the pear on the toolbar") {
                     self.missed_cues.push("no harvest hint over the ripe bed");
                 }
+                assert!(visible_hint(w, "Hold the ripe pear to pick it"));
+                assert!(scene(w).player_held_object().is_none());
+                let fresh = planted_bed(w, tile);
+                assert!(fresh.last_fruit.is_none(), "short bed selection picked the fruit");
+                assert_eq!(scene(w).orchard_gesture(tile), Some(OrchardGesture::Pick));
                 shot(w, "09-ripe");
                 let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
                 let (pose, visible) = w
