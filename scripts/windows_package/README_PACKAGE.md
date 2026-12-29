@@ -5,7 +5,8 @@ Private, unsigned test build. Keep it local.
 ## Play
 
 Extract the entire ZIP into a new, writable folder. Spaces in the path are fine.
-Double-click **Play Qualia.cmd**. Keep its console open until the game exits.
+Double-click **Play Qualia.cmd** once. Keep its console open until the game exits.
+If you see “already opening or running”, return to the original window.
 The first launch creates an Island with two Hearthkin and two Bramblekin.
 They share the embedded R86 Standard2048 brain and have different inherited
 chemistry. On later launches the same shortcut opens the most recently saved
@@ -32,18 +33,26 @@ Open **?** for the field guide and your current keys.
   **? → Care → Find last gift** to check where an offering went.
 - Open the speech bubble, type a word and press **Enter**. When a creature
   hears you, click **Find listener** to see how it responds.
-- Click open soil, then the garden tool. Use it again to water the sprout
-  and harvest a ripe pear. Select a nearby creature to offer the harvest.
+- Click open soil, then the garden tool. Open **Garden** on the top bar
+  to check each bed. Choose **Visit Bed** to go back. Use the water drop
+  on sprouts and the pear icon to harvest. If the sides are crowded,
+  move loose items away from the frame and try again.
+- For a fresh harvest, select a nearby creature and click the garden tool
+  to offer it the pear. To keep it for later, hold the left button on the
+  pear and press **X**. Open the satchel and click the pear to take it out.
 - Use **? → Island → Find Studio**, click the building, then choose **Create
   ball**. Use **Find Kiln** on the same guide page and click the Kiln.
   Choose the ball, **Load ball** and **Fire**. Click the newborn’s portrait
   after the close-up or click its name to rename it.
 - Open **Shaper** (**F9** by default) to build, lay paths or reshape terrain.
-  Use the curved arrows to undo and redo a change.
+  Click once to start building or hold to finish faster. Use the curved
+  arrows to undo and redo a change.
 
 Press **Esc** for **Save**, **Worlds**, **Settings** and **Quit**. **Worlds**
-lists your saves. **Load** reloads the current island. Save before quitting
-and wait for the game to finish.
+lists your saves. **Play** takes you back to the current island. **Load**
+reloads that island from disk. **Continue** reloads the last save. Cancel
+the warning to keep unsaved changes. Save before quitting and wait for
+the game to finish.
 
 ## Choose a world
 
