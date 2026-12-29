@@ -153,7 +153,7 @@ impl Default for Tray {
 pub(super) fn install(app: &mut App) {
     models::install(app);
     app.init_resource::<Tray>()
-        .add_systems(Update, notice::fade)
+        .add_systems(Update, notice::fade.after(edit))
         .add_systems(
             Update,
             interrupt
@@ -402,7 +402,7 @@ impl Tray {
                             format!("Move {}   /   Clears {}   /   Click to set", tray::name(&p.kind), n)
                         }
                         Ok(n) => format!(
-                            "{}   /   Clears {}   /   {:.0}s   /   Hold to fire",
+                            "{} / Clears {} / {:.0}s / Hold to speed up",
                             tray::name(&p.kind),
                             n,
                             Village::duration(&p)
@@ -421,15 +421,18 @@ impl Tray {
                 );
                 if let Some((&id, p)) = selected {
                     self.preview = Some((p.clone(), self.tool != Tool::Remove));
-                    self.status = format!(
-                        "{}   /   {}",
-                        tray::name(&p.kind),
-                        match self.tool {
-                            Tool::Remove => "Click to remove",
-                            Tool::Copy => "Click to copy",
-                            _ => "Click to move",
-                        }
-                    );
+                    let action = match self.tool {
+                        Tool::Remove => "remove",
+                        Tool::Copy => "copy",
+                        _ => "move",
+                    };
+                    let name = tray::name(&p.kind);
+                    self.status = if let Some(progress) = v.forming.get(&id) {
+                        let percent = (progress * 100.).floor();
+                        format!("{name}   /   {percent:.0}% built   /   Click to {action}")
+                    } else {
+                        format!("{name}   /   Click to {action}")
+                    };
                     if press {
                         if self.tool == Tool::Remove {
                             self.pending = Some(Shape::Remove(id))
@@ -805,7 +808,7 @@ fn edit(
     if let Some(request) = t.history.pop_front() {
         let current = rt.world().village_snapshot();
         let caption = t.step_history(request, current, |entry| rt.restore_village(entry));
-        notice::show(&mut commands, caption);
+        notice::history(&mut commands, caption);
     }
     for a in t.actions(rt.world()) {
         let place = matches!(&a, Shape::Place(_, None));

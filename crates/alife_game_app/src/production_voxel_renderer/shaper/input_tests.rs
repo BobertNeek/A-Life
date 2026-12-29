@@ -215,6 +215,62 @@ fn island_world() -> alife_world::HeadlessWorld {
 }
 
 #[test]
+fn history_feedback_ends_with_the_next_stroke_or_exit_but_a_workshop_message_survives() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut app = app();
+    let w = app.world_mut();
+    let shown = |w: &mut World| {
+        w.flush();
+        w.run_system_once(notice::fade).unwrap();
+        w.query_filtered::<Entity, With<notice::Notice>>().iter(w).next().is_some()
+    };
+    w.resource_mut::<Tray>().act(Action::Toggle);
+    notice::history(&mut w.commands(), "Edit restored.");
+    assert!(shown(w));
+    w.resource_mut::<Tray>().down = true;
+    assert!(!shown(w));
+    w.resource_mut::<Tray>().reset();
+    notice::history(&mut w.commands(), "Last edit undone.");
+    assert!(shown(w));
+    w.resource_mut::<Tray>().act(Action::Cancel);
+    assert!(!shown(w));
+    notice::show(&mut w.commands(), "Clay ball created.");
+    assert!(shown(w));
+}
+
+#[test]
+fn a_building_keeps_showing_real_progress_after_the_hand_lets_go() {
+    let mut world = island_world();
+    let p = (83..=94)
+        .flat_map(|x| (189..=192).map(move |z| (x, z)))
+        .map(|(x, z)| Piece {
+            kind: "wind_chime_arch".into(),
+            x: x as f32,
+            z: z as f32,
+            yaw: std::f32::consts::PI / 12.,
+            scale: 1.,
+            born: 0,
+        })
+        .find(|p| world.preview_piece(p, None).is_ok())
+        .unwrap();
+    let duration = Village::duration(&p);
+    let at = Vec3::new(p.x, 0., p.z);
+    world.shape_island(Shape::Place(p, None)).unwrap();
+    let id = world.village_snapshot().latest();
+    let mut tray = Tray { open: true, tool: Tool::Move, ..default() };
+    world.advance_shaping(0.6, Some(id), None).unwrap();
+    tray.aim(&world, at, false, false);
+    assert!(tray.status.contains("25% built"), "{}", tray.status);
+    world.advance_shaping(duration * 0.25, None, None).unwrap();
+    tray.aim(&world, at, false, false);
+    assert!(tray.status.contains("50% built") && tray.status.contains("Click to move"));
+    world.advance_shaping(duration, None, None).unwrap();
+    tray.aim(&world, at, false, false);
+    assert!(!tray.status.contains('%') && tray.status.contains("Click to move"));
+    assert!(tray.pending.is_none() && tray.picked.is_none());
+}
+
+#[test]
 fn worker_gap_keeps_both_path_ends_shift_and_one_undo() {
     let mut app = path_app(86., true);
     let mut world = island_world();

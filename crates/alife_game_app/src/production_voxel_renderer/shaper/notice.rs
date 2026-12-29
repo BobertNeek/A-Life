@@ -3,10 +3,20 @@ use super::*;
 use bevy::ui::FocusPolicy;
 
 #[derive(Component)]
-pub(crate) struct Notice(f32);
+pub(crate) struct Notice {
+    seconds: f32,
+    history: bool,
+}
 
 pub(crate) fn show(commands: &mut Commands, label: impl Into<String>) {
-    let label = label.into();
+    enqueue(commands, label.into(), false);
+}
+
+pub(super) fn history(commands: &mut Commands, label: &str) {
+    enqueue(commands, label.into(), true);
+}
+
+fn enqueue(commands: &mut Commands, label: String, history: bool) {
     commands.queue(move |world: &mut World| {
         let old = world.query_filtered::<Entity, With<Notice>>().iter(world).next();
         if let Some(e) = old {
@@ -15,7 +25,7 @@ pub(crate) fn show(commands: &mut Commands, label: impl Into<String>) {
         let font = world.get_resource::<bevy_ferracotta::editor::StudioFonts>().cloned().unwrap_or_default().bold;
         let rail = world
             .spawn((
-                Notice(3.4),
+                Notice { seconds: 3.4, history },
                 Pickable::IGNORE,
                 FocusPolicy::Pass,
                 Node {
@@ -51,12 +61,16 @@ pub(crate) fn show(commands: &mut Commands, label: impl Into<String>) {
 pub(super) fn fade(
     mut commands: Commands,
     time: Res<Time<Real>>,
+    tray: Res<Tray>,
     mut notices: Query<(Entity, &mut Notice)>,
     workshop: Res<hearthling::ferracotta::kiln::Kiln>,
 ) {
     for (e, mut n) in &mut notices {
-        n.0 -= time.delta_secs();
-        if n.0 <= 0. || workshop.active() {
+        n.seconds -= time.delta_secs();
+        // A redo message must not mask the next brush stroke or a care
+        // response after Shaper closes. Workshop notices have their own lifetime.
+        let superseded = n.history && (!tray.active() || tray.down || tray.stroke);
+        if n.seconds <= 0. || workshop.active() || superseded {
             commands.entity(e).try_despawn();
         }
     }

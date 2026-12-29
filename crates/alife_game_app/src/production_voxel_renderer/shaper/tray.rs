@@ -216,7 +216,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             Tool::Remove => "Click a building to remove it.".into(),
             Tool::Copy => "Click a building to copy it.".into(),
             _ if t.picked.is_some() => "Click to move. Esc to cancel.".into(),
-            _ => "Click to place. Hold to fire.".into(),
+            _ => "Click to place. Hold to build faster.".into(),
         },
         Tab::Paths if t.alternate => "Restore ground   /   Release Shift to lay path".into(),
         Tab::Paths => "Drag to lay a path. Shift to restore.".into(),

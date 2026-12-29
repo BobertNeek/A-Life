@@ -126,7 +126,7 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
         Page::Island => format!(
             "Choose Create ball in Studio. Set it down if held. At the Kiln, choose Load ball, then Fire to awaken a creature.\n\n\
              Drag items to the satchel. {} to open it. Stored balls wait for you.\n\n\
-             {} to open Shaper. Click to build or drag to lay paths and shape land. Middle-drag pans. R turns a building. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
+             {} to open Shaper. Click to build. Hold to finish faster. Drag to lay paths or shape land. Middle-drag pans. R turns a building. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
             match key(Inventory) {
                 "Unbound" => "Click the satchel".to_owned(),
                 k => format!("Click it or press {k}"),

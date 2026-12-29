@@ -24,6 +24,7 @@ pub(super) enum Step {
     Build,
     Rotate,
     FireBuilding,
+    FinishBuilding,
     Paths,
     StartPath,
     EndPath,
@@ -447,11 +448,32 @@ impl Walk {
                 let built = &village.pieces[&self.building];
                 assert_eq!(built.kind, "wind_chime_arch");
                 assert!((built.yaw - std::f32::consts::PI / 12.).abs() < 0.001);
+                if village.progress(self.building) < 0.3 {
+                    return wait;
+                }
+                // A quick release lets the arch finish at its ordinary pace.
+                c.button = None;
+                FinishBuilding
+            }
+            FinishBuilding => {
+                let village = scene(w).village_snapshot();
+                let built = &village.pieces[&self.building];
+                if self.frames == 5 {
+                    assert!(village.progress(self.building) < 1.);
+                    assert!(w
+                        .query::<(&Text, &InheritedVisibility)>()
+                        .iter(w)
+                        .any(|(text, v)| v.get() && text.0.contains("% built")));
+                    eprintln!(
+                        "released the arch at {:.0}% with progress still visible",
+                        village.progress(self.building) * 100.
+                    );
+                    shot(w, "10b-arch-building");
+                }
                 if village.progress(self.building) < 1. {
                     return wait;
                 }
                 eprintln!("constructed {} {built:?}", self.building);
-                c.button = None;
                 shot(w, "11-arch");
                 Paths
             }
@@ -523,6 +545,12 @@ impl Walk {
                 let h = ground(w, 91., 191.).y;
                 eprintln!("raised terrain height {} -> {h}, path endpoint {:?}", self.height, finish(w, 92.));
                 assert!(h > self.height);
+                assert!(
+                    !w.query::<(&Text, &InheritedVisibility)>()
+                        .iter(w)
+                        .any(|(text, v)| v.get() && text.0 == "Edit restored."),
+                    "previous path confirmation outlived a new sculpt stroke"
+                );
                 shot(w, "12-path-terrain");
                 c.tap(KeyCode::Escape);
                 return Stage::Workshop(workshop::Step::Studio);
