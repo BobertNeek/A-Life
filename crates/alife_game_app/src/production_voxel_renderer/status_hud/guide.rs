@@ -166,9 +166,9 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
         Page::Island => format!(
             "Choose Create ball in Studio. Set it down if held. Use Find Kiln and click the Kiln. Match the number, then choose Load ball and Fire.\n\n\
              Drag items to the satchel. {} to open it. Stored balls wait for you.\n\n\
-             {} to open Shaper. R rotates. Click to place or hold to build faster. To help again, select Move and hold Shift + left mouse on the building.\n\n\
+             {} to open Shaper. You can build and plant while paused. R rotates. Click to place or hold to build faster. To help later, select Move and hold Shift + left mouse on the building.\n\n\
              In Grow, plant a Hearth oak for acorns. Hold the young stem to speed up growth. Point at its base to find an acorn. Press Esc, then drag an acorn near a creature or to the satchel.\n\n\
-             Drag to lay paths. Shift erases paving. In Sculpt, click both ends of a ramp. Middle-drag pans. Right-drag orbits. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
+             Drag to lay paths. Shift erases paving. In Sculpt, click both ends of a ramp. On page two, Scoop clay, then hold Shift to pour it. Middle-drag pans. Right-drag orbits. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
             match key(Inventory) {
                 "Unbound" => "Click the satchel".to_owned(),
                 k => format!("Click it or press {k}"),
@@ -578,6 +578,7 @@ mod tests {
         assert!(island.contains("Hearth oak for acorns") && island.contains("Point at its base"));
         assert!(island.contains("Hold the young stem") && island.contains("Right-drag orbits. Right-click cancels."));
         assert!(island.contains("Find Kiln") && island.contains("Match the number"));
+        assert!(island.contains("build and plant while paused") && island.contains("Scoop clay, then hold Shift"));
         assert!(island.contains("hold Shift + left mouse") && island.contains("Press Esc, then drag an acorn"));
         assert!(contents(Page::Hand, remap).contains("arrow beside the portrait"));
         assert!(guide_text(Page::Hand, None).contains("Shift+Tab goes back"));

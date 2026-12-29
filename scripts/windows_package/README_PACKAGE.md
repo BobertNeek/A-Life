@@ -47,15 +47,18 @@ Open **?** for the field guide and your current keys.
 - In **Shaper** (**F9** by default), click to start building. Hold the mouse button to
   finish faster. To help again later, select **Move**, then hold **Shift**
   and the left button on the unfinished building. Middle-drag to pan,
-  right-drag to orbit or right-click to cancel.
+  right-drag to orbit or right-click to cancel. You can build and plant
+  in Shaper while the island is paused.
 - In **Grow**, select **Hearth oak** and click clear ground. Watch it branch
   and leaf out. Hold the young stem or the base in Grow to speed it up.
   Point at the base of the grown oak to find a fresh
   acorn, then press **Esc** and drag it from the marker to the satchel.
 - Drag to lay **Paths**. Brick and Stone clear plants. **Erase** removes
   paving and keeps the slope and water. In **Sculpt**, choose **Ramp**
-  and click each end. **Restore** resets ground, paths and water.
-  Use the curved arrows to undo and redo changes.
+  and click each end. On page two, **Scoop** digs up clay and **Pour**
+  puts it down. Hold **Shift** to swap those brushes, Raise and Lower,
+  or Water and Drain. Shift with Spring drains. **Restore** resets
+  ground, paths and water. Use the curved arrows to undo and redo.
 - Use **? → Island → Find Studio**. Click the building and choose **Create
   ball**. Note the number. Choose **Find Kiln** beside it or in **? → Island**,
   then click the Kiln. Match the number before choosing **Load ball** and
