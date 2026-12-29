@@ -13,6 +13,14 @@ fn act(a: A) -> Act {
 fn choice(icon: &'static str, label: impl Into<String>) -> Art {
     Art::Choice { icon, label: label.into() }
 }
+// Keep distinct f32 times readable even when they share the same millisecond.
+fn key_time(seconds: f32) -> String {
+    if seconds > 0. && seconds < 0.001 {
+        format!("{seconds:e}")
+    } else {
+        seconds.to_string()
+    }
+}
 fn shorten(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.into()
@@ -68,6 +76,10 @@ struct Pane<'a> {
     y: f32,
 }
 impl Pane<'_> {
+    fn current_key(&self) -> Option<usize> {
+        // Recording and deleting both use exact time equality in Rig::key.
+        self.w.clip(self.bp)?.keys.iter().position(|key| key.time == self.w.seconds)
+    }
     fn row(&mut self, y: f32, art: Art, action: A, tip: &str, active: bool) {
         self.l.add(self.x, self.y + y, 232., 40., Shape::Tile, art, act(action), tip, active);
     }
@@ -89,7 +101,7 @@ impl Pane<'_> {
     fn meter(&mut self, y: f32, field: F, name: &str) {
         let v = self.w.field_value(self.bp, field).unwrap_or_default();
         let text = match field {
-            F::Seconds => format!("{name}   {v:.3} s"),
+            F::Seconds => format!("{name}   {} s", key_time(v)),
             F::Channel(_) | F::Detail | F::Passes => format!("{name}   {v:.0}"),
             F::Stretch(_) => format!("{name}   {v:.2}×"),
             F::Bend(_) | F::Turn(_) => format!("{name}   {v:.1}°"),
@@ -305,10 +317,10 @@ impl Pane<'_> {
                 "Drag the ring or scroll over a joint. Open Clips to save a pose.",
             );
         } else {
-            let saved = w.clip(self.bp).is_some_and(|c| c.keys.iter().any(|k| (k.time - w.seconds).abs() < 0.0001));
+            let verb = if self.current_key().is_some() { "Replace" } else { "Save" };
             self.row(
                 403.,
-                choice("check", format!("{} at {:.2} s", if saved { "Replace" } else { "Save" }, w.seconds)),
+                choice("check", format!("{verb} at {} s", key_time(w.seconds))),
                 A::Record,
                 "Record this pose in the active clip",
                 false,
@@ -383,7 +395,11 @@ impl Pane<'_> {
             self.y + 164.,
             232.,
             104.,
-            if error.is_some() { "Cannot apply hold".into() } else { format!("Preview   {:.2} s", hold.seconds) },
+            if error.is_some() {
+                "Cannot apply hold".into()
+            } else {
+                format!("Preview   {} s", key_time(hold.seconds))
+            },
             describe,
         );
         self.pair(
@@ -747,6 +763,9 @@ pub(super) fn workspace(l: &mut Rail, y: f32, state: &StudioState, bp: &Creature
         if w.mode == M::Clips {
             Pane { l, w, bp, x, y }.key_list();
             Pane { l, w, bp, x: right + 16., y }.clips();
+            if w.field.is_some() {
+                confirm(l, w);
+            }
             return;
         }
         let n = rig.bones.len();

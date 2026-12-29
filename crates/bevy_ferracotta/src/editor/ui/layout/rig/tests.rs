@@ -855,6 +855,99 @@ fn mouse_mesh_tools_match_the_command_edit_and_undo_the_whole_stroke() {
 }
 
 #[test]
+fn key_labels_round_trip_adjacent_times_without_merging_them() {
+    for time in [0.0_f32, 0.055, 0.11, 59.] {
+        let next = f32::from_bits(time.to_bits() + 1);
+        assert_eq!(key_time(time).parse::<f32>().unwrap(), time);
+        assert_eq!(key_time(next).parse::<f32>().unwrap(), next);
+    }
+}
+
+#[test]
+fn mouse_distinguishes_nearby_keys_and_leaves_the_playhead_between_keys_after_delete() {
+    use ferracotta_core::rig::apply;
+
+    let (mut app, win, actor, _) = pointer_fixture();
+    let w = app.world_mut();
+    let mut bp = CreatureBlueprint::preset_blank();
+    apply(&mut bp, &Change::New { shape: Primitive::Ball }).unwrap();
+    for time in [0., 0.055, 0.11] {
+        apply(&mut bp, &Change::Key { name: "Step".into(), time }).unwrap();
+    }
+    w.get_mut::<CreatureBlueprintComponent>(actor).unwrap().blueprint = bp;
+    let step = mouse_driver(w, win, actor);
+    let click = |w: &mut World, a: A| {
+        let p = button(w, actor, act(a));
+        step(w, p, true);
+        step(w, p, false);
+    };
+    let controls = |w: &World| items(w, actor, Vec2::new(1280., 760.));
+    let check_time = |w: &World, seconds: f32, selected: Option<usize>| {
+        assert_eq!(w.resource::<StudioState>().tools.rig.seconds, seconds);
+        let cells = controls(w);
+        assert!(cells
+            .iter()
+            .any(|c| matches!(&c.art, Some(Art::Meter(text, _)) if text == &format!("Time   {seconds} s"))));
+        assert_eq!(cells.iter().any(|c| c.action == Some(act(A::EraseKey))), selected.is_some());
+        for c in &cells {
+            if let Some(Act::Tool(Cmd::Rig(A::GoKey(i)))) = c.action {
+                assert_eq!(c.active, selected == Some(i));
+            }
+        }
+        if selected.is_none() {
+            assert!(cells.iter().any(|c| c.action.is_none() && c.art == Some(Art::Label("No key here".into()))));
+        }
+    };
+    let check_record = |w: &World, label: &str| {
+        let cells = controls(w);
+        let record = cells.iter().find(|c| c.action == Some(act(A::Record))).unwrap();
+        assert_eq!(record.art, Some(choice("check", label)));
+    };
+    let times = |w: &World| {
+        blueprint(w, actor).design.rig.as_ref().unwrap().animations[0].keys.iter().map(|k| k.time).collect::<Vec<_>>()
+    };
+    for a in [A::Toggle, A::Mode(M::Clips), A::GoKey(1)] {
+        click(w, a);
+    }
+    check_time(w, 0.055, Some(1));
+    click(w, A::Edit(F::Seconds));
+    assert_eq!(w.resource::<StudioState>().tools.rig.field.as_ref().unwrap().buffer, "0.055");
+    w.resource_mut::<StudioState>().tools.rig.field.as_mut().unwrap().buffer = "0.05501".into();
+    click(w, A::Confirm);
+    check_time(w, 0.05501, None);
+    click(w, A::ShowPose);
+    check_record(w, "Save key");
+    click(w, A::LoadPose);
+    check_record(w, "Save at 0.05501 s");
+    click(w, A::Record);
+    assert_eq!(times(w), [0., 0.055, 0.05501, 0.11]);
+    check_record(w, "Replace at 0.05501 s");
+    click(w, A::Mode(M::Clips));
+    check_record(w, "Replace key");
+    let cells = controls(w);
+    let near = cells.iter().find(|c| c.action == Some(act(A::GoKey(2)))).unwrap();
+    assert_eq!(near.art, Some(choice("rotate", "Key 3    0.05501 s")));
+    click(w, A::Record);
+    assert_eq!(times(w), [0., 0.055, 0.05501, 0.11]);
+    click(w, A::StepKey(false));
+    check_time(w, 0.055, Some(1));
+    click(w, A::StepKey(true));
+    check_time(w, 0.05501, Some(2));
+    let delete = button(w, actor, act(A::EraseKey));
+    click(w, A::EraseKey);
+    check_time(w, 0.05501, None);
+    step(w, delete, true);
+    step(w, delete, false);
+    assert_eq!(times(w), [0., 0.055, 0.11]);
+    click(w, A::StepKey(false));
+    click(w, A::EraseKey);
+    assert_eq!(times(w), [0., 0.11]);
+    check_time(w, 0.055, None);
+    click(w, A::StepKey(true));
+    check_time(w, 0.11, Some(1));
+}
+
+#[test]
 fn mouse_changes_parent_removes_a_joint_and_deletes_only_the_selected_key() {
     let (mut app, win, actor, _) = pointer_fixture();
     let w = app.world_mut();

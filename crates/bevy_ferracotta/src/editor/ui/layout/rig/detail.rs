@@ -127,6 +127,7 @@ impl Pane<'_> {
     pub(super) fn key_list(&mut self) {
         let w = self.w;
         if let Some(clip) = w.clip(self.bp) {
+            let current = self.current_key();
             let pages = clip.keys.len().div_ceil(PAGE);
             let page = w.key_page.min(pages.saturating_sub(1));
             for (i, icon) in ["back", "next"].into_iter().enumerate().filter(|_| pages > 1) {
@@ -161,10 +162,10 @@ impl Pane<'_> {
                     232.,
                     37.,
                     Shape::Tile,
-                    choice("rotate", format!("Key {}    {:.3} s", i + 1, key.time)),
+                    choice("rotate", format!("Key {}    {} s", i + 1, key_time(key.time))),
                     act(A::GoKey(i)),
                     "Preview this exact pose. Edit pose opens its joints",
-                    (w.seconds - key.time).abs() < 0.0001,
+                    current == Some(i),
                 );
             }
         } else {
@@ -193,7 +194,7 @@ impl Pane<'_> {
         let w = self.w;
         let clip = w.clip(self.bp);
         let count = clip.map_or(0, |c| c.keys.len());
-        let at_key = clip.is_some_and(|c| c.keys.iter().any(|k| (w.seconds - k.time).abs() < 0.0001));
+        let at_key = self.current_key().is_some();
         self.row(
             12.,
             choice("rename", shorten(&w.clip_name, 18)),
@@ -217,20 +218,39 @@ impl Pane<'_> {
         );
         self.l.line(self.x, self.y + 155., 232.);
         self.meter(166., F::Seconds, "Time");
-        self.pair(
-            216.,
-            [
-                ("Prev key", A::StepKey(false), "Go back one key", false),
-                ("Next key", A::StepKey(true), "Advance one key", false),
-            ],
-        );
-        self.pair(
-            262.,
-            [
-                ("Edit pose", A::LoadPose, "Copy this frame to Pose for editing", false),
-                ("Delete key", A::EraseKey, "Remove the key at the current time", false),
-            ],
-        );
+        if clip.is_some() {
+            self.pair(
+                216.,
+                [
+                    ("Prev key", A::StepKey(false), "Go to the previous saved key", false),
+                    ("Next key", A::StepKey(true), "Go to the next saved key", false),
+                ],
+            );
+            self.l.add(
+                self.x,
+                self.y + 262.,
+                113.,
+                39.,
+                Shape::Tile,
+                Art::Label("Edit pose".into()),
+                act(A::LoadPose),
+                "Copy this frame to Pose for editing",
+                false,
+            );
+            self.l.items.push(Cell {
+                rect: self.l.rect(self.x + 119., self.y + 262., 113., 39.),
+                shape: if at_key { Shape::Tile } else { Shape::Flat },
+                art: Some(Art::Label(if at_key { "Delete key" } else { "No key here" }.into())),
+                action: at_key.then(|| act(A::EraseKey)),
+                tip: if at_key {
+                    "Remove the key at this time"
+                } else {
+                    "Use Prev key or Next key to select a saved pose"
+                }
+                .into(),
+                active: false,
+            });
+        }
         if w.preview_clip && clip.is_some() {
             self.row(
                 309.,
@@ -241,7 +261,7 @@ impl Pane<'_> {
             );
         } else {
             self.row(
-                309.,
+                if clip.is_some() { 309. } else { 216. },
                 choice("check", if at_key { "Replace key" } else { "Save key" }),
                 A::Record,
                 "Record the joint angles from Pose at the current time",
@@ -302,7 +322,7 @@ impl Pane<'_> {
         caption(
             self.l,
             self.x,
-            self.y + if clip.is_some() { 448. } else { 362. },
+            self.y + if clip.is_some() { 448. } else { 269. },
             232.,
             if clip.is_some() { 70. } else { 151. },
             format!(
