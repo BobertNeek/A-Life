@@ -46,11 +46,18 @@ pub(super) struct AwaitingCare {
     sent_tick: u64,
 }
 
-// A ground placement can leave a sleeper selected on the card. Only
-// give sleep advice for a basket aimed at that exact resident.
+// Orchard offers have their own receipt and must not update the basket button.
+#[cfg(feature = "gpu-runtime")]
+#[derive(Clone, Copy)]
+enum FoodSource {
+    Basket,
+    Pear,
+}
+
 #[cfg(feature = "gpu-runtime")]
 #[derive(Clone, Copy)]
 struct SleepingOffer {
+    source: FoodSource,
     recipient: AwaitingCare,
     food: alife_world::PhysicalTrackingKey,
     body: alife_world::PhysicalTrackingKey,
@@ -58,6 +65,28 @@ struct SleepingOffer {
 
 #[cfg(feature = "gpu-runtime")]
 impl SleepingOffer {
+    fn new(
+        source: FoodSource,
+        gift: WorldEntityId,
+        id: WorldEntityId,
+        selected: Option<StableVoxelObjectRef>,
+        frame: &LiveBrainPresentationFrame,
+    ) -> Option<Self> {
+        let food = frame.object(gift).filter(|o| o.kind == WorldObjectKind::Food)?;
+        let row = frame.organism(id)?;
+        let organism = row.organism_id;
+        let sent_tick = frame.authoritative_world_tick.raw();
+        (selected.is_some_and(|s| s.kind == StableVoxelRefKind::Creature && s.stable_id == Some(id))
+            && status_hud::valid_row(id, organism, row)
+            && row.body.sleeping)
+            .then_some(Self {
+                source,
+                recipient: AwaitingCare { id, organism, sent_tick },
+                food: food.tracking_key,
+                body: row.object.tracking_key,
+            })
+    }
+
     fn current(self, world: &World) -> bool {
         let dock = world.resource::<State>();
         let AwaitingCare { id, organism, sent_tick } = self.recipient;
@@ -66,7 +95,8 @@ impl SleepingOffer {
         let frame = &world.resource::<LiveBrainPresentationFrameResource>().current;
         let Some(row) = frame.organism(id) else { return false };
         selected.is_some_and(|s| s.kind == StableVoxelRefKind::Creature && s.stable_id == Some(id))
-            && dock.evidence[Action::Food.index()] == Evidence::Placed(gift)
+            && (matches!(self.source, FoodSource::Pear)
+                || dock.evidence[Action::Food.index()] == Evidence::Placed(gift))
             && frame.authoritative_world_tick.raw() >= sent_tick
             && frame.object(gift).is_some_and(|o| {
                 o.kind == WorldObjectKind::Food && o.tracking_key == self.food && o.carried_by.is_none()
@@ -129,6 +159,20 @@ impl State {
     }
 
     #[cfg(feature = "gpu-runtime")]
+    pub(in super::super) fn pear_offered_to(
+        &mut self,
+        pear: WorldEntityId,
+        recipient: WorldEntityId,
+        world: &alife_world::HeadlessWorld,
+        frame: &LiveBrainPresentationFrame,
+    ) {
+        self.pear_offered(pear, world);
+        if frame.authoritative_world_tick == world.tick() {
+            self.notice.sleeping_offer = SleepingOffer::new(FoodSource::Pear, pear, recipient, self.selected, frame);
+        }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
     pub(in super::super) fn pear_offered(&mut self, id: WorldEntityId, world: &alife_world::HeadlessWorld) {
         self.notice.show("Pear placed nearby. Watch for a bite.");
         self.notice.when_paused = Some("Pear placed nearby. Resume to see if anyone eats.".into());
@@ -163,24 +207,8 @@ impl State {
             let sent_tick = frame.authoritative_world_tick.raw();
             self.notice.bites = bites::Watch::starting_at(gift, sent_tick);
             #[cfg(feature = "gpu-runtime")]
-            {
-                let Some(food) = frame.object(gift).filter(|o| o.kind == WorldObjectKind::Food) else { return };
-                let Some(id) = target.filter(|t| t.kind == StableVoxelRefKind::Creature).and_then(|t| t.stable_id)
-                else {
-                    return;
-                };
-                let Some(row) = frame.organism(id) else { return };
-                let organism = row.organism_id;
-                if self.selected.is_some_and(|s| s.kind == StableVoxelRefKind::Creature && s.stable_id == Some(id))
-                    && status_hud::valid_row(id, organism, row)
-                    && row.body.sleeping
-                {
-                    self.notice.sleeping_offer = Some(SleepingOffer {
-                        recipient: AwaitingCare { id, organism, sent_tick },
-                        food: food.tracking_key,
-                        body: row.object.tracking_key,
-                    });
-                }
+            if let Some(id) = target.filter(|t| t.kind == StableVoxelRefKind::Creature).and_then(|t| t.stable_id) {
+                self.notice.sleeping_offer = SleepingOffer::new(FoodSource::Basket, gift, id, self.selected, frame);
             }
         }
         if !matches!(evidence, Evidence::Queued | Evidence::Asleep) {
@@ -223,7 +251,7 @@ impl State {
                 Action::Pet => (PlayerCareKind::Pet, "felt your touch"),
                 Action::Praise => (PlayerCareKind::Praise, "heard your praise"),
                 Action::Scold => (PlayerCareKind::Scold, "heard you scold"),
-                Action::Slap => (PlayerCareKind::Slap, "felt the tap"),
+                Action::Slap => (PlayerCareKind::Slap, "felt the slap"),
                 _ => continue,
             };
             if receipt.applied_tick.raw() <= request.sent_tick
@@ -329,6 +357,7 @@ impl Feedback {
             (Action::Pet, Evidence::Queued) => "Pet offered.",
             (Action::Praise, Evidence::Queued) => "Praise offered.",
             (Action::Scold, Evidence::Queued) => "Scolding offered.",
+            (Action::Slap, Evidence::Queued) => "Slap queued.",
             (_, Evidence::Queued) => "Touch offered.",
         };
         self.show(msg);
@@ -625,11 +654,12 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
                 shown = feedback.when_paused.as_ref().filter(|_| paused).unwrap_or(&feedback.text).clone();
                 message = &shown;
                 #[cfg(feature = "gpu-runtime")]
-                if feedback.sleeping_offer.is_some() {
-                    message = if paused {
-                        "Food placed. Your creature is asleep. Resume time."
-                    } else {
-                        "Food placed. Wait for your creature to wake."
+                if let Some(offer) = feedback.sleeping_offer {
+                    message = match (offer.source, paused) {
+                        (FoodSource::Basket, true) => "Food placed. Your creature is asleep. Resume time.",
+                        (FoodSource::Basket, false) => "Food placed. Wait for your creature to wake.",
+                        (FoodSource::Pear, true) => "Pear placed nearby. Your creature is asleep. Resume time.",
+                        (FoodSource::Pear, false) => "Pear placed nearby. Wait for your creature to wake.",
                     };
                 }
                 #[cfg(feature = "production-voxel-frontend")]
@@ -664,10 +694,15 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
         } else if let Some((id, label)) = dock.notice.offer {
             Some((Control::FindOffer(id), label))
         } else {
-            dock.active_listener(world).map(|control| (control, "Find listener"))
+            dock.active_listener(world).map(|control| (control, dock.notice.hearing.button_label()))
         };
         sync_find_button(world, find);
     }
+    // A roll has no care target. Compose it only after resolving the original caption and Find button.
+    #[cfg(feature = "gpu-runtime")]
+    let roll = toy_play::roll_caption(world, paused, hidden, message);
+    #[cfg(feature = "gpu-runtime")]
+    let message = roll.as_deref().unwrap_or(message);
     let display = if message.is_empty() { Display::None } else { Display::Flex };
     for mut node in world.query_filtered::<&mut Node, With<Banner>>().iter_mut(world) {
         set_display_if_changed(&mut node, display);
@@ -928,6 +963,17 @@ mod tests {
         dock.confirm_care(&felt);
         assert!(dock.notice.text.contains("clear patch"));
         assert_eq!(dock.evidence[Action::Pet.index()], Evidence::Received);
+
+        dock.record_targeted(Action::Slap, Evidence::Queued, Some(target), &later);
+        assert_eq!(&*dock.notice.text, "Slap queued.");
+        dock.confirm_care(&later);
+        assert_eq!(dock.evidence[Action::Slap.index()], Evidence::Queued);
+        scene.queue_player_interaction_v1(OrganismId(1), Vec3f::ZERO, alife_world::PlayerInteractionV1::Slap).unwrap();
+        scene.try_advance_tick().unwrap();
+        let slapped = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
+        dock.confirm_care(&slapped);
+        assert_eq!(dock.evidence[Action::Slap.index()], Evidence::Received);
+        assert_eq!(&*dock.notice.text, "agent felt the slap.");
     }
 
     fn bite_summary(
@@ -1026,6 +1072,82 @@ mod tests {
         sync(w, size, false);
         assert_eq!(caption(w), "Pear placed nearby. Watch for a bite.");
         assert_eq!(w.query::<&FindButton>().single(w).unwrap().0, "Find pear");
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn pear_guidance_follows_only_the_selected_sleeping_recipient() {
+        use alife_core::BodyEventDelta;
+        use alife_world::orchard::OrchardReceipt::Picked;
+        let size = Vec2::new(640., 360.);
+        let mut app = super::super::tests::layout_app(size);
+        let w = app.world_mut();
+        let mut scene = super::super::tests::authoritative_world();
+        let bed = VoxelTileCoord::new(4, 4);
+        scene.tend_orchard(bed).unwrap();
+        for _ in 0..440 {
+            scene.try_advance_tick().unwrap();
+        }
+        let Picked(fruit) = scene.tend_orchard(bed).unwrap() else { panic!("expected ripe pear") };
+        let events = BTreeMap::from([(1, BodyEventDelta { sleep_recovery: 1., ..BodyEventDelta::zero() })]);
+        scene.try_advance_tick_with_body_events(&events).unwrap();
+        let recipient = StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: scene.entity_id("agent"),
+            chunk: VoxelChunkCoord { x: 0, z: 0 },
+            tile: None,
+        };
+        let target = Some(recipient);
+        let orchard::Plan::Offer(id) = orchard::plan(&scene, target) else { panic!("expected an offer") };
+        let tile = super::super::harvest_tile(&scene, id).unwrap();
+        let pear = scene.offer_orchard_fruit(id, tile).unwrap();
+        assert_eq!(pear, fruit);
+        let frame = LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap();
+        w.insert_resource(frame.clone());
+        let other = Some(StableVoxelObjectRef { stable_id: scene.entity_id("unregistered"), ..recipient });
+        let select = |w: &mut World, selected| {
+            w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = selected;
+            w.resource_mut::<State>().observe_selection(selected);
+        };
+        let offer = |w: &mut World, recipient| {
+            w.resource_mut::<State>().pear_offered_to(pear, recipient, &scene, &frame.current);
+            sync(w, size, false);
+        };
+        select(w, target);
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        offer(w, scene.entity_id("unregistered").unwrap());
+        assert_eq!(caption(w), "Pear placed nearby. Resume to see if anyone eats.");
+        offer(w, id);
+        assert_eq!(caption(w), "Pear placed nearby. Your creature is asleep. Resume time.");
+        let (button, control) = w.query::<(&FindButton, &Control)>().single(w).unwrap();
+        assert_eq!(button.0, "Find pear");
+        assert_eq!(*control, Control::FindOffer(pear));
+        assert_eq!(w.resource::<State>().last_gift, Some(pear));
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = false;
+        sync(w, size, false);
+        assert_eq!(caption(w), "Pear placed nearby. Wait for your creature to wake.");
+        select(w, other);
+        sync(w, size, false);
+        assert_eq!(caption(w), "Pear placed nearby. Watch for a bite.");
+        select(w, target);
+        sync(w, size, false);
+        assert_eq!(caption(w), "Pear placed nearby. Watch for a bite.");
+        offer(w, id);
+        w.resource_mut::<State>().record(Action::Praise, Evidence::Queued);
+        sync(w, size, false);
+        assert_eq!(caption(w), "Praise offered.");
+        offer(w, id);
+        assert_eq!(caption(w), "Pear placed nearby. Wait for your creature to wake.");
+        scene.try_advance_tick().unwrap();
+        let awake = LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap();
+        assert!(!awake.current.organism(id).unwrap().body.sleeping);
+        w.insert_resource(awake);
+        sync(w, size, false);
+        assert_eq!(caption(w), "Pear placed nearby. Watch for a bite.");
+        scene.try_advance_tick_with_body_events(&events).unwrap();
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+        sync(w, size, false);
+        assert_eq!(caption(w), "Pear placed nearby. Watch for a bite.");
     }
 
     #[test]

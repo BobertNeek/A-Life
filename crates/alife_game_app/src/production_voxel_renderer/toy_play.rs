@@ -40,7 +40,7 @@ pub(super) fn claim_roll(
 }
 
 #[cfg(feature = "gpu-runtime")]
-pub(super) use live::install;
+pub(super) use live::{install, roll_caption};
 #[cfg(feature = "gpu-runtime")]
 mod live {
     use super::*;
@@ -49,7 +49,52 @@ mod live {
     struct Gesture {
         anchor: Option<(WorldEntityId, Vec2)>,
         preview: Option<(Vec3, Vec2)>,
+        notice: Option<(RollNotice, f32)>,
     }
+
+    enum RollNotice {
+        Queued(&'static str),
+        Rejected,
+    }
+
+    impl Gesture {
+        fn report(&mut self, world: &alife_world::HeadlessWorld, id: WorldEntityId, accepted: bool, paused: bool) {
+            self.notice = if !accepted {
+                Some((RollNotice::Rejected, 3.))
+            } else if paused {
+                let subject = if world.entity(id).is_some_and(|o| o.kind == WorldObjectKind::Food) {
+                    world.island_food(id).map_or("Food", |food| care_dock::food_name(food.visible_variety()))
+                } else {
+                    "Toy"
+                };
+                Some((RollNotice::Queued(subject), 3.))
+            } else {
+                None
+            };
+        }
+    }
+
+    pub(in crate::production_voxel_renderer) fn roll_caption(
+        world: &mut World,
+        paused: bool,
+        hidden: bool,
+        current: &str,
+    ) -> Option<String> {
+        let dt = world.get_resource::<Time<Real>>().map_or(0., |time| time.delta_secs().min(0.25));
+        let mut gesture = world.get_resource_mut::<Gesture>()?;
+        let (notice, seconds) = gesture.notice.as_mut()?;
+        *seconds -= dt;
+        if hidden || *seconds <= 0. || (!paused && matches!(notice, RollNotice::Queued(_))) {
+            gesture.notice = None;
+            return None;
+        }
+        let line = match notice {
+            RollNotice::Queued(subject) => format!("{subject} roll queued. Resume time."),
+            RollNotice::Rejected => "Roll rejected. Try aiming farther away.".to_owned(),
+        };
+        Some(if current.is_empty() { line } else { format!("{current}\n{line}") })
+    }
+
     #[derive(Component)]
     enum Sign {
         Pearl(u8),
@@ -286,6 +331,7 @@ mod live {
         keys: Res<ButtonInput<KeyCode>>,
         windows: Query<(Entity, &Window), With<PrimaryWindow>>,
         selection: Res<Fvr03ProductionVoxelSelectionResource>,
+        ux: Option<Res<Fvr05ProductionUxStateResource>>,
         hand: Res<god_hand::HandInteraction>,
         runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
         mut events: MessageReader<bevy::window::WindowEvent>,
@@ -330,7 +376,8 @@ mod live {
             return;
         };
         if let Some((id, aim)) = state.advance(runtime.runtime.world(), &hand, hovered, &mouse, cursor, ground) {
-            let _ = runtime.runtime.roll_player_toy(id, aim.to_array());
+            let accepted = runtime.runtime.roll_player_toy(id, aim.to_array()).is_ok();
+            state.report(runtime.runtime.world(), id, accepted, ux.is_some_and(|ux| ux.settings.paused));
         }
     }
 
@@ -539,6 +586,45 @@ mod live {
             assert!(throws[1].distance(Vec2::new(2., 1.)) < 0.001);
             assert_eq!(throws[1], throws[2]);
             assert_eq!(throws[1], throws[3]);
+        }
+
+        #[test]
+        fn roll_feedback_keeps_the_pear_offer_and_only_reports_world_acceptance() {
+            let mut scene = alife_world::HeadlessScenarioBuilder::new(17)
+                .toy("ball", Vec3f::new(2., 0., 2.), true)
+                .build()
+                .unwrap();
+            scene.enable_island_v2_for_new_game().unwrap();
+            let ball = scene.entity_id("ball").unwrap();
+            let pear =
+                scene.spawn_player_food(Vec3f::new(97.5, 0., 186.5), alife_world::FoodVariety::LanternPear).unwrap();
+            let mut app = care_dock::tests::layout_app(Vec2::new(1280., 720.));
+            let w = app.world_mut();
+            w.init_resource::<Gesture>();
+            w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+            w.resource_mut::<care_dock::State>().pear_offered(pear, &scene);
+            for (id, aim, paused, expected) in [
+                (pear, [1., 0.], true, "Lantern pear roll queued. Resume time."),
+                (ball, [1., 0.], true, "Toy roll queued. Resume time."),
+                (ball, [0., 0.], true, "Roll rejected. Try aiming farther away."),
+                (ball, [0., 0.], false, "Roll rejected. Try aiming farther away."),
+                (ball, [1., 0.], false, ""),
+            ] {
+                let accepted = scene.roll_player_toy(id, aim).is_ok();
+                w.resource_mut::<Gesture>().report(&scene, id, accepted, paused);
+                w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = paused;
+                care_dock::sync(w);
+                let caption = w.query::<&Text>().iter(w).find(|t| t.0.starts_with("Pear placed nearby.")).unwrap();
+                assert_eq!(caption.0.lines().nth(1).unwrap_or_default(), expected);
+                assert_eq!(w.resource::<care_dock::State>().active_offer(w), Some(pear));
+                assert!(w.query::<&status_hud::Control>().iter(w).any(|c| *c == status_hud::Control::FindOffer(pear)));
+                assert_eq!(scene.last_player_gift(), Some(pear));
+                if accepted && paused {
+                    w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = false;
+                    care_dock::sync(w);
+                    assert!(w.resource::<Gesture>().notice.is_none());
+                }
+            }
         }
 
         #[test]

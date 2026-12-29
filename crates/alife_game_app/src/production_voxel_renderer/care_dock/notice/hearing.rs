@@ -12,14 +12,20 @@ pub(super) struct Hearing {
     caption: Option<Speech>,
 }
 
-#[derive(Clone, Copy)]
 enum Speech {
     Waiting { through: u64 },
     Spoken,
-    Heard(Listener),
+    Heard(Audience),
 }
 
 impl Hearing {
+    pub(super) fn button_label(&self) -> &'static str {
+        match &self.caption {
+            Some(Speech::Heard(group)) if group.next > 0 => "Next listener",
+            _ => "Find listener",
+        }
+    }
+
     // Remember the emission even when another caption takes its place.
     pub(super) fn dismiss(&mut self) {
         self.caption = None;
@@ -33,7 +39,8 @@ impl State {
         spoken: Option<Emission>,
     ) -> Option<Control> {
         let hearing = &self.notice.hearing;
-        let Speech::Heard(who) = hearing.caption? else { return None };
+        let Speech::Heard(group) = hearing.caption.as_ref()? else { return None };
+        let who = group.current()?;
         if self.notice.seconds <= 0.
             || self.picker_open()
             || self.garden_armed
@@ -44,6 +51,26 @@ impl State {
         }
         living(frame, who)?;
         Some(Control::FindListener(who.0, who.1, spoken?.0))
+    }
+
+    // Only called after the camera handler selects the exact assembly root.
+    pub(in crate::production_voxel_renderer) fn visited_listener(&mut self, frame: &LiveBrainPresentationFrame) {
+        let feedback = &mut self.notice;
+        let Some(Speech::Heard(group)) = &mut feedback.hearing.caption else { return };
+        let Some(name) = group.current().and_then(|who| living(frame, who)) else { return };
+        // Skip missing bodies only while preparing a fresh button. Never redirect a press.
+        group.next += 1;
+        while let Some(who) = group.current() {
+            if let Some(next) = living(frame, who) {
+                feedback.text = format!("Found {name}. Next is {next}.").into();
+                feedback.seconds = 4.5;
+                return;
+            }
+            group.next += 1;
+        }
+        feedback.hearing.caption = Some(Speech::Spoken);
+        feedback.text = format!("Found {name}.").into();
+        feedback.seconds = 3.;
     }
 
     pub(in crate::production_voxel_renderer) fn active_listener(&self, world: &World) -> Option<Control> {
@@ -85,10 +112,10 @@ fn living(frame: &LiveBrainPresentationFrame, (id, organism): Listener) -> Optio
     status_hud::valid_row(id, organism, row).then_some(row.object.label.as_str())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Audience {
-    primary: Listener,
-    others: usize,
+    listeners: Vec<Listener>,
+    next: usize,
 }
 
 impl Audience {
@@ -98,11 +125,15 @@ impl Audience {
         let mut heard: Vec<_> = receipts.collect();
         heard.sort_unstable_by_key(|(id, _)| (Some(*id) != selected, id.raw()));
         heard.dedup();
-        Some(Self { primary: *heard.first()?, others: heard.len() - 1 })
+        (!heard.is_empty()).then_some(Self { listeners: heard, next: 0 })
     }
 
-    fn caption(self, name: &str) -> String {
-        match self.others {
+    fn current(&self) -> Option<Listener> {
+        self.listeners.get(self.next).copied()
+    }
+
+    fn caption(&self, name: &str) -> String {
+        match self.listeners.len() - 1 {
             0 => format!("{name} heard you."),
             1 => format!("{name} and one other heard you."),
             n => format!("{name} and {n} others heard you."),
@@ -162,13 +193,14 @@ impl Feedback {
             self.hearing.caption =
                 Some(Speech::Waiting { through: tick.saturating_add(alife_world::DEFAULT_UTTERANCE_LIFETIME_TICKS) });
         }
-        match self.hearing.caption {
+        match &self.hearing.caption {
             Some(Speech::Spoken | Speech::Heard(_)) if self.seconds <= 0. => self.hearing.dismiss(),
-            Some(Speech::Heard(who)) if living(frame, who).is_none() => {
+            Some(Speech::Heard(group)) if group.current().and_then(|who| living(frame, who)).is_none() => {
                 self.hearing.dismiss();
                 self.seconds = 0.;
             }
             Some(Speech::Waiting { through }) if tick > previous => {
+                let through = *through;
                 // Allow a short catch-up batch, never search back through a long absence.
                 let from = previous.max(tick.saturating_sub(12));
                 if from <= through {
@@ -179,10 +211,10 @@ impl Feedback {
                     };
                     let heard = sample(emission, from, through.min(tick - 1));
                     if let Some((group, name)) =
-                        heard.and_then(|group| living(frame, group.primary).map(|name| (group, name)))
+                        heard.and_then(|group| living(frame, group.current()?).map(|name| (group, name)))
                     {
                         self.show(group.caption(name));
-                        self.hearing.caption = Some(Speech::Heard(group.primary));
+                        self.hearing.caption = Some(Speech::Heard(group));
                         return;
                     }
                 }
@@ -270,13 +302,13 @@ mod tests {
         let preferred = Some(b.0);
         for receipts in [[a, c, b, c, a], [b, c, a, b, b]] {
             let group = Audience::confirmed(receipts.into_iter(), preferred).unwrap();
-            assert_eq!(group.primary, b);
+            assert_eq!(group.listeners, [b, a, c]);
             assert_eq!(group.caption("Oak"), "Oak and 2 others heard you.");
         }
         // The selected creature didn't hear this time. A different verified
         // listener remains available to visit, with no invented credit.
         let other = Audience::confirmed([c, a, c].into_iter(), preferred).unwrap();
-        assert_eq!(other.primary, a);
+        assert_eq!(other.current(), Some(a));
         assert_eq!(other.caption("Pip"), "Pip and one other heard you.");
         assert_eq!(Audience::confirmed([a, a].into_iter(), None).unwrap().caption("Pip"), "Pip heard you.");
         assert_eq!(Audience::confirmed([].into_iter(), preferred), None);
@@ -306,7 +338,7 @@ mod tests {
             Some(|event, from, through| {
                 assert_eq!(Some(event), spoken);
                 assert_eq!((from, through), (0, 1));
-                Some(Audience { primary: who, others: 0 })
+                Audience::confirmed([who].into_iter(), None)
             }),
         );
         assert_eq!(&*feedback.text, "agent heard you.");
@@ -333,6 +365,10 @@ mod tests {
     }
 
     fn confirm(w: &mut World, who: Listener, utterance: u64) -> Entity {
+        confirm_group(w, &[who], utterance)
+    }
+
+    fn confirm_group(w: &mut World, listeners: &[Listener], utterance: u64) -> Entity {
         let size = Vec2::new(640., 360.);
         let spoken = Some((utterance, Vec3f::ZERO));
         w.resource_mut::<ProductionConversationLineageUiState>().last_player_emission = spoken;
@@ -342,7 +378,11 @@ mod tests {
         w.resource_scope(|w, mut dock: Mut<State>| {
             let mut frame = w.resource_mut::<LiveBrainPresentationFrameResource>();
             frame.current.authoritative_world_tick = Tick::new(utterance);
-            dock.notice.speech(&frame.current, spoken, Some(|_, _, _| Some(Audience { primary: who, others: 0 })));
+            dock.notice.speech(
+                &frame.current,
+                spoken,
+                Some(|_, _, _| Audience::confirmed(listeners.iter().copied(), None)),
+            );
         });
         super::super::sync(w, size, false);
         let button = w.query_filtered::<Entity, With<FindButton>>().single(w).unwrap();
@@ -397,6 +437,9 @@ mod tests {
         assert_eq!(selected(w).unwrap().stable_id, Some(id));
         let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
         assert!(follow.enabled && follow.target_stable_id == Some(id));
+        super::super::sync(w, Vec2::new(640., 360.), false);
+        assert_eq!(&*w.resource::<State>().notice.text, "Found agent.");
+        assert!(w.query::<&FindButton>().iter(w).next().is_none());
         w.resource_mut::<State>().garden_note("Newer result");
         super::super::sync(w, Vec2::new(640., 360.), false);
         assert!(w.get::<FindButton>(button).is_none());
@@ -410,20 +453,106 @@ mod tests {
         assert!(w.run_system_once(world_input_allowed).unwrap());
     }
 
+    fn click(w: &mut World, button: Entity) -> Option<Control> {
+        w.write_message(ActionRequest(accesskit::ActionRequest {
+            action: AccessibleAction::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(button.to_bits()),
+            data: None,
+        }));
+        status_hud::collect_input(w);
+        w.resource::<status_hud::HudInput>().action
+    }
+
+    fn two_listeners(w: &mut World, a: Listener) -> Listener {
+        use alife_core::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity};
+        let mut scene = authoritative_world();
+        let b = (scene.entity_id("unregistered").unwrap(), OrganismId(2));
+        let genome = CreatureGenome::early_mammal_founder(
+            21,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
+        )
+        .unwrap();
+        let phenotype = genome.express().unwrap();
+        let chemistry = alife_core::BiochemistryState::new_with_age(&phenotype, Tick::ZERO, Tick::ZERO).unwrap();
+        scene
+            .register_organism_record(
+                alife_world::WorldOrganismRecord::new(b.1, b.0, genome, phenotype, chemistry, Tick::ZERO).unwrap(),
+            )
+            .unwrap();
+        scene.rename_agent(a.0, "Oak").unwrap();
+        scene.rename_agent(b.0, "Pip").unwrap();
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+        for (id, organism) in [a, b] {
+            w.spawn((
+                ProductionCreatureAssemblyRoot { stable_id: id, organism_id: organism, display_only: true },
+                Fvr03ProductionVoxelCreatureMarker { stable_id: id, tile: VoxelTileCoord::new(1, 2) },
+            ));
+        }
+        b
+    }
+
+    #[test]
+    fn listener_visits_distinct_bodies_only_on_fresh_clicks() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, a) = listener_app();
+        let w = app.world_mut();
+        let b = two_listeners(w, a);
+        let size = Vec2::new(640., 360.);
+        let selected = |w: &World| w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap().stable_id;
+        let first = confirm_group(w, &[a, b, a], 1);
+        assert_eq!(&*w.resource::<State>().notice.text, "Oak and one other heard you.");
+        w.entity_mut(first).insert(UiPointer::Pressed);
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        status_hud::collect_input(w);
+        collect_input(w);
+        w.run_system_once(handle_fvr04_camera_follow_input).unwrap();
+        assert_eq!(selected(w), Some(a.0));
+        super::super::sync(w, size, false);
+        let next = w.query_filtered::<Entity, With<FindButton>>().single(w).unwrap();
+        assert_ne!(first, next);
+        assert_eq!(w.get::<AccessibilityNode>(next).unwrap().label(), Some("Next listener"));
+        assert_eq!(w.get::<Text>(w.get::<Children>(next).unwrap()[0]).unwrap().0, "Next listener");
+        let caption = w.query_filtered::<&AccessibilityNode, With<Caption>>().single(w).unwrap();
+        assert_eq!(caption.label(), Some("Found Oak. Next is Pip."));
+        // Neither the queued action nor a held press on the replacement can advance again.
+        w.run_system_once(handle_fvr04_camera_follow_input).unwrap();
+        w.entity_mut(next).insert((InheritedVisibility::VISIBLE, UiPointer::Pressed));
+        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        assert_eq!(click(w, first), None);
+        collect_input(w);
+        assert!(!w.run_system_once(world_input_allowed).unwrap());
+        w.run_system_once(handle_fvr04_camera_follow_input).unwrap();
+        assert_eq!(selected(w), Some(a.0));
+        w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+        status_hud::collect_input(w);
+        collect_input(w);
+        // Losing the second row between capture and activation must not revisit the first.
+        assert_eq!(click(w, next), Some(Control::FindListener(b.0, b.1, 1)));
+        w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = None;
+        w.resource_mut::<Fvr04ProductionCreatureFollowResource>().enabled = false;
+        let mut missing = LiveBrainPresentationFrame::from_authoritative_world(vec![], &authoritative_world()).unwrap();
+        missing.authoritative_world_tick = Tick::new(1);
+        let original = std::mem::replace(&mut w.resource_mut::<LiveBrainPresentationFrameResource>().current, missing);
+        w.run_system_once(handle_fvr04_camera_follow_input).unwrap();
+        assert!(w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.is_none());
+        assert!(!w.resource::<Fvr04ProductionCreatureFollowResource>().enabled);
+        assert_eq!(click(w, next), None);
+        w.resource_mut::<LiveBrainPresentationFrameResource>().current = original;
+        assert_eq!(click(w, next), Some(Control::FindListener(b.0, b.1, 1)));
+        w.run_system_once(handle_fvr04_camera_follow_input).unwrap();
+        assert_eq!(selected(w), Some(b.0));
+        assert_eq!(w.resource::<Fvr04ProductionCreatureFollowResource>().target_stable_id, Some(b.0));
+        super::super::sync(w, size, false);
+        assert_eq!(&*w.resource::<State>().notice.text, "Found Pip.");
+        assert!(w.query::<&FindButton>().iter(w).next().is_none());
+        assert_eq!(click(w, next), None);
+    }
+
     #[test]
     fn listener_accesskit_click_requires_the_current_visible_notice_and_free_hand() {
         let (mut app, who) = listener_app();
         let w = app.world_mut();
-        let click = |w: &mut World, button: Entity| {
-            w.write_message(ActionRequest(accesskit::ActionRequest {
-                action: AccessibleAction::Click,
-                target_tree: accesskit::TreeId::ROOT,
-                target_node: accesskit::NodeId(button.to_bits()),
-                data: None,
-            }));
-            status_hud::collect_input(w);
-            w.resource::<status_hud::HudInput>().action
-        };
         let old = confirm(w, who, 1);
         assert_eq!(click(w, old), Some(Control::FindListener(who.0, who.1, 1)));
         w.resource_mut::<ProductionConversationLineageUiState>().last_player_emission = Some((2, Vec3f::ZERO));

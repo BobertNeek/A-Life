@@ -5357,12 +5357,19 @@ fn handle_fvr04_camera_follow_input(
     if let Some(id) = selected_creature {
         // Find is an explicit request for a close view. Cycling or following
         // alone must preserve the player's current zoom level.
-        if recover && terrain.is_some_and(|t| island::is_v2(&t.0)) {
+        let close_view = recover && terrain.is_some_and(|t| island::is_v2(&t.0));
+        if close_view {
             for mut projection in &mut cameras {
                 camera_navigation::frame_creature(&mut projection);
             }
-            if let Some(mut dock) = dock {
+        }
+        if let Some(mut dock) = dock {
+            if close_view {
                 dock.found_creature();
+            }
+            #[cfg(feature = "gpu-runtime")]
+            if let (Some(_), Some(frame)) = (listener, frame.as_deref()) {
+                dock.visited_listener(&frame.current);
             }
         }
         follow.enabled = if follow_toggle {

@@ -68,16 +68,24 @@ impl Action {
         use crate::player_settings::GameAction as GA;
         [GA::PlaceFood, GA::Pet, GA::OfferToy, GA::Praise, GA::Scold, GA::Slap, GA::OpenSpeech][self as usize]
     }
-    fn accessible_label(self) -> &'static str {
-        [
-            "Place food near a creature or on selected ground. E.",
-            "Offer a pet. Select a living creature first. C.",
-            "Offer a toy to a selected creature, or roll a selected ball toward its chime table. J.",
-            "Offer praise. Select a living creature first. K.",
-            "Offer a scold. Select a living creature first. V.",
-            "Offer a slap. Select a living creature first. B.",
-            "Open speech composer. Enter.",
-        ][self as usize]
+    fn accessible_label(self, key: &str, ball: bool) -> String {
+        let label = match self {
+            Self::Food => "Place food near a creature or on selected ground.",
+            Self::Pet => "Pet.",
+            Self::Toy if ball => "Roll this ball toward its chime table.",
+            Self::Toy => "Offer a toy to a selected creature, or roll a selected ball toward its chime table.",
+            Self::Praise => "Praise.",
+            Self::Scold => "Scold.",
+            Self::Slap => "Slap. Can hurt even a sleeping creature.",
+            Self::Speech => "Open speech composer.",
+        };
+        if key == "Unbound" {
+            label.to_owned()
+        } else if matches!(self, Self::Pet | Self::Praise | Self::Scold | Self::Slap) {
+            format!("{label} {key}. With no creature selected, keys check under the pointer first, then the creature you follow.")
+        } else {
+            format!("{label} {key}.")
+        }
     }
     pub(super) fn queued_status(self) -> String {
         format!("{} offered; queued stimulus, effect unconfirmed", self.label())
@@ -303,8 +311,10 @@ struct Icons(BTreeMap<&'static str, Handle<Image>>);
 struct DockLabelCache {
     keys: [&'static str; 9],
     ball: bool,
+    button_target: Option<String>,
     retarget: bool,
-    evidence: [Option<&'static str>; 7],
+    // None forces the first refresh, including when the button target changes.
+    evidence: Option<[Option<&'static str>; 7]>,
 }
 
 fn accessible(role: Role, label: &str) -> AccessibilityNode {
@@ -322,7 +332,7 @@ const HEIGHT: f32 = 78.0;
 const BOTTOM: f32 = 12.0;
 const WIDTH: f32 = 608.0;
 const KEY: f32 = 62.0;
-const CARE_LABELS: [&str; 7] = ["Feed", "Pet", "Toy", "Praise", "Scold", "Tap", "Talk"];
+const CARE_LABELS: [&str; 7] = ["Feed", "Pet", "Toy", "Praise", "Scold", "Slap", "Talk"];
 // These describe the fresh food, never a prediction of what an animal will choose.
 const BASKET: [(&str, alife_world::FoodVariety, &str); 3] = [
     ("Pear", alife_world::FoodVariety::LanternPear, "Warming"),
@@ -545,11 +555,15 @@ pub(super) fn spawn(world: &mut World) {
         .id();
     spawn_feed_picker(world, root);
     for (action, label) in ACTIONS.into_iter().zip(CARE_LABELS) {
+        let key = world.get_resource::<settings_runtime::PlayerSettingsState>().map_or_else(
+            || action.binding().default_slot().primary.map_or("Unbound", crate::player_settings::BindableKey::label),
+            |s| s.first_key_label(action.binding()),
+        );
         let button = world
             .spawn((
                 Name::new(format!("Player {label}")),
                 key_frame(),
-                skin::label(Role::Button, action.accessible_label()),
+                skin::label(Role::Button, action.accessible_label(key, false)),
                 action,
                 ChildOf(root),
             ))
@@ -1351,7 +1365,7 @@ pub(super) fn sync(world: &mut World) {
     #[cfg(not(feature = "gpu-runtime"))]
     let selected_ball = None::<bool>;
     #[cfg(feature = "gpu-runtime")]
-    let (availability, destination) = world
+    let (availability, destination, button_target) = world
         .get_non_send::<ProductionGpuBrainRuntimeResource>()
         .map(|r| {
             let live = r.runtime.world();
@@ -1375,11 +1389,20 @@ pub(super) fn sync(world: &mut World) {
                     world.contains_resource::<ProductionConversationLineageUiState>(),
                 ],
                 destination,
+                care_creature.and_then(|c| live.entity(c.stable_id?)).map(|o| o.label.as_str()),
             )
         })
-        .unwrap_or(([false; 7], None));
+        .unwrap_or(([false; 7], None, None));
     #[cfg(not(feature = "gpu-runtime"))]
-    let (availability, destination) = ([false; 7], None::<VoxelTileCoord>);
+    let (availability, destination, button_target) = ([false; 7], None::<VoxelTileCoord>, None::<&str>);
+
+    // Dock clicks ignore world hover. A keyboard shortcut can reach a different creature.
+    if world.resource::<DockLabelCache>().button_target.as_deref() != button_target {
+        let name = button_target.map(str::to_owned);
+        let mut cache = world.resource_mut::<DockLabelCache>();
+        cache.button_target = name;
+        cache.evidence = None;
+    }
 
     // Reuse the availability probe. The world still resolves and validates
     // the request at choice time, including movement since the last frame.
@@ -1452,12 +1475,7 @@ pub(super) fn sync(world: &mut World) {
                 }
             }
             for (act, mut node) in world.query::<(&Action, &mut AccessibilityNode)>().iter_mut(world) {
-                let base = if *act == Action::Toy && ball {
-                    "Roll this ball toward its chime table."
-                } else {
-                    act.accessible_label().rsplit_once(' ').unwrap().0
-                };
-                let lbl = format!("{base} {}.", cur_keys[act.index()]);
+                let lbl = act.accessible_label(cur_keys[act.index()], ball);
                 if node.label() != Some(lbl.as_str()) {
                     node.set_label(lbl);
                 }
@@ -1542,23 +1560,40 @@ fn apply_feedback(world: &mut World, availability: [bool; 7], evidence: [Evidenc
         }
     }
     let ev_labels = evidence.map(Evidence::label);
-    let ev_changed = {
-        let mut c = world.resource_mut::<DockLabelCache>();
-        if c.evidence != ev_labels {
-            c.evidence = ev_labels;
-            true
-        } else {
-            false
-        }
-    };
-    if ev_changed {
+    if world.resource::<DockLabelCache>().evidence != Some(ev_labels) {
+        let mut cache = world.resource_mut::<DockLabelCache>();
+        let target_changed = cache.evidence.is_none();
+        cache.evidence = Some(ev_labels);
+        let target = cache.button_target.clone();
         for (tip, mut text) in world.query::<(&CareTooltip, &mut Text)>().iter_mut(world) {
             let i = tip.0.index();
             let lbl = match (tip.0, evidence[i]) {
                 (Action::Food, Evidence::Placed(_)) => "Food placed".to_owned(),
+                (Action::Scold | Action::Slap, _) => {
+                    let risk = if tip.0 == Action::Slap { " (can hurt)" } else { "" };
+                    // A previous shortcut may have targeted someone else.
+                    let action = CARE_LABELS[i];
+                    match (ev_labels[i], target.as_deref()) {
+                        (Some(status), _) => format!("{action}{risk} · {status}"),
+                        (_, Some(name)) if name.chars().count() > 12 => format!("{action} {name:.11}…{risk}"),
+                        (_, Some(name)) => format!("{action} {name}{risk}"),
+                        _ => format!("{action}{risk} · No target"),
+                    }
+                }
                 _ => ev_labels[i].map_or_else(|| CARE_LABELS[i].to_string(), |v| format!("{} {v}", CARE_LABELS[i])),
             };
             set_text_if_changed(&mut text, &lbl);
+        }
+        if target_changed {
+            let description = target.map_or_else(
+                || "Select a creature for this button.".to_owned(),
+                |name| format!("Button targets {name}."),
+            );
+            for (act, mut node) in world.query::<(&Action, &mut AccessibilityNode)>().iter_mut(world) {
+                if matches!(act, Action::Pet | Action::Praise | Action::Scold | Action::Slap) {
+                    node.set_description(description.as_str());
+                }
+            }
         }
     }
     for (act, mut node) in world.query::<(&Action, &mut AccessibilityNode)>().iter_mut(world) {
@@ -1576,5 +1611,8 @@ fn apply_feedback(world: &mut World, availability: [bool; 7], evidence: [Evidenc
     }
 }
 
+#[cfg(test)]
+#[path = "care_dock/tests/button_labels.rs"]
+mod button_labels;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -626,7 +626,7 @@ game_actions! {
     OfferToy          => (Care, "Offer / Roll Toy", KeyJ),
     Praise            => (Care, "Praise Creature", KeyK),
     Scold             => (Care, "Scold Creature", KeyV),
-    Slap              => (Care, "Boundary Tap", KeyB),
+    Slap              => (Care, "Slap (hurts)", KeyB),
     OpenSpeech        => (Care, "Open Speech Bar", Enter, NumpadEnter),
     GardenTool        => (Care, "Garden Tool", KeyU),
     Inventory         => (Care, "Satchel / Store Held Item", KeyX),

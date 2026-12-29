@@ -585,16 +585,17 @@ pub(super) fn drive_with_shortcut(
             return;
         }
         let soil = if let Plan::Soil(t, _) = p { Some(t) } else { None };
-        if let (true, false, Plan::Offer(id)) = (tool, dock.garden_armed, p) {
-            let Some(tile) = care_dock::harvest_tile(runtime.world(), id) else {
+        if let (true, false, Plan::Offer(recipient)) = (tool, dock.garden_armed, p) {
+            let Some(tile) = care_dock::harvest_tile(runtime.world(), recipient) else {
                 dock.garden_note("Pear not moved. Try again when the creature is on open ground.");
                 ux.last_error = Some("No clear place for this offering".into());
                 return;
             };
-            match runtime.offer_orchard_fruit(id, tile) {
-                Ok(id) => {
-                    dock.pear_offered(id, runtime.world());
+            match runtime.offer_orchard_fruit(recipient, tile) {
+                Ok(pear) => {
                     frame.refresh_world_objects(runtime.world());
+                    dock.observe_selection(selection.selected);
+                    dock.pear_offered_to(pear, recipient, runtime.world(), &frame.current);
                     ux.last_error = None;
                 }
                 Err(e) => {

@@ -151,9 +151,9 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
         Page::Care => format!(
             "Select a creature or the ground. Open the apple and pick a food.{}\n\n\
              Select soil. Use the button beside the satchel to plant, water and pick. Select a nearby creature and click the pear to offer it. Or hold the ripe pear on the plant and drag it to the satchel.\n\n\
-             Click the sprout on the top bar{} to open Garden. Click a pin on the left to zoom in. Choose a bed in the middle or use the arrows, then click Visit Bed.\n\n\
+             Click the sprout on the top bar{} to open Garden. Click a pin on the left to zoom in. Choose a bed or use Next Ready to find one to water or pick. Click Visit Bed.\n\n\
              Select a creature and click the striped ball to give it a toy. Right-drag a loose toy ball or fruit. Aim the dots at a chime arch and release. Ripples show a hit.\n\n\
-             Type or pick words in the speech bubble. Tab changes who you address. Enter speaks from the selected spot. Click Find listener to see who heard you.\n\n\
+             Type or pick words in the speech bubble. Tab changes who you address. Enter speaks from the selected spot. Click Find listener to see who heard you. Next listener visits the others.\n\n\
              {} pauses or resumes life on the island.",
             match key(Fieldglass) {
                 "Unbound" => String::new(),
@@ -165,9 +165,9 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
             },
             shortcut(PlayPause, "The pause button")),
         Page::Island => format!(
-            "Choose Create ball in Studio. Set it down if held. Use Find Kiln and click the Kiln. Match the number, then choose Load ball and Fire.\n\n\
+            "Choose Create ball in Studio. Set it down if held. Use Find Kiln and click the Kiln. Match the number. Choose Load ball, then Fire to awaken or Unload to switch.\n\n\
              Drag items to the satchel. {} to open it. Stored balls wait for you.\n\n\
-             {} to open Shaper. You can build and plant while paused. R rotates. Click to place or hold to build faster. To help later, select Move and hold Shift + left mouse on the building.\n\n\
+             {} to open Shaper. Scroll over cards to browse or over land to zoom. While paused, trees and buildings grow only with Shaper open. R rotates. Click to place or hold to build faster. To help later, select Move and hold Shift + left mouse on the building.\n\n\
              In Grow, plant a Hearth oak for acorns. Hold the young stem to speed up growth. Point at its base to find an acorn. Press Esc, then drag an acorn near a creature or to the satchel.\n\n\
              Drag to lay paths. Shift erases paving. In Sculpt, click both ends of a ramp. On page two, Scoop clay, then hold Shift to pour it. Middle-drag pans. Right-drag orbits. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
             match key(Inventory) {
@@ -181,7 +181,7 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
         Page::Keys => format!(
             "{} Pause    {} 1x    {} 2x    {} 4x    {} Max\n{} Save    {} Load    Esc Menu\n\n\
              {} Find    {} Follow    {} Urgent\n{} Previous    {} Next    F2 Rename\n{} Isometric    {} Orbit    {} Reset\n\n\
-             {} Feed    {} Move food    {} Pet    {} Play\n{} Praise    {} Scold    {} Tap    {} Talk\n{} Plant    {} Satchel    {} Find gift\n\n\
+             {} Feed    {} Move food    {} Pet    {} Play\n{} Praise    {} Scold    {} Slap (hurts)    {} Talk\n{} Plant    {} Satchel    {} Find gift\n\n\
              {} Map    {} Family    {} Garden    {} Shaper\n{} Photo    F12 Screenshot    {} Guide\n{} Narration    {} Translation",
             key(PlayPause), key(Speed1x), key(Speed2x), key(Speed4x), key(SpeedMax), key(QuickSave), key(QuickLoad),
             key(FindCreature), key(FollowToggle), key(UrgentCreature), key(PrevCreature), key(NextCreature),
@@ -579,7 +579,8 @@ mod tests {
         assert!(island.contains("Hearth oak for acorns") && island.contains("Point at its base"));
         assert!(island.contains("Hold the young stem") && island.contains("Right-drag orbits. Right-click cancels."));
         assert!(island.contains("Find Kiln") && island.contains("Match the number"));
-        assert!(island.contains("build and plant while paused") && island.contains("Scoop clay, then hold Shift"));
+        assert!(island.contains("Unload to switch"));
+        assert!(island.contains("only with Shaper open") && island.contains("Scoop clay, then hold Shift"));
         assert!(island.contains("hold Shift + left mouse") && island.contains("Press Esc, then drag an acorn"));
         assert!(contents(Page::Hand, remap).contains("arrow beside the portrait"));
         assert!(guide_text(Page::Hand, None).contains("Shift+Tab goes back"));
@@ -605,6 +606,8 @@ mod tests {
                 && care.contains("Visit Bed")
                 && care.contains("pin on the left")
                 && care.contains("Find listener")
+                && care.contains("Next listener")
+                && care.contains("Next Ready")
         );
         let care = contents(Page::Care, |a| if a == GameAction::GardenSurvey { "Q" } else { "Unbound" });
         assert!(care.contains("sprout on the top bar or press Q"));
@@ -614,6 +617,7 @@ mod tests {
     fn guide_labels_follow_key_changes_and_the_panel_respects_the_viewport() {
         let keys = contents(Page::Keys, |action| if action == GameAction::QuickSave { "Q" } else { "Unbound" });
         assert!(keys.contains("Q Save") && keys.contains("Unbound Feed"));
+        assert!(keys.contains("Unbound Slap (hurts)"));
         for size in [Vec2::new(360., 640.), Vec2::new(1280., 720.), Vec2::new(1920., 1080.)] {
             let mut app = care_dock::tests::layout_app(size);
             super::super::spawn(app.world_mut());
