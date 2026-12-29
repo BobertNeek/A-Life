@@ -158,7 +158,7 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
              Select soil. Use the button beside the satchel to plant, water and pick. Select a nearby creature and click the pear to offer it. Or hold the ripe pear on the plant and drag it to the satchel.\n\n\
              Click the sprout on the top bar{} to open Garden. Click a pin on the left to zoom in. Choose a bed or use Next Ready to find one to water or pick. Click Visit Bed.\n\n\
              Select a creature and click the striped ball to give it a toy. Right-drag a loose toy ball or fruit. Aim the dots at a chime arch and release. Ripples show a hit.\n\n\
-             Type or pick words in the speech bubble. Tab changes who you address. Enter speaks from the selected spot. Click Find listener to see who heard you. Next listener visits the others.\n\n\
+             Type or pick words in the speech bubble. Use the first button or Tab to choose who you address. Click Say or press Enter. Find listener shows who heard you. Next listener visits the others.\n\n\
              {} pauses or resumes life on the island.",
             match key(Fieldglass) {
                 "Unbound" => String::new(),
@@ -660,6 +660,7 @@ mod tests {
         assert!(care.contains("beside the satchel") && care.contains("click the pear to offer it"));
         assert!(care.contains("hold the ripe pear") && care.contains("drag it to the satchel"));
         assert!(care.contains("Right-drag a loose toy ball") && care.contains("chime arch and release"));
+        assert!(care.contains("Click Say or press Enter") && care.contains("first button or Tab"));
         assert!(
             care.contains("sprout on the top bar to open Garden")
                 && care.contains("Click a pin")

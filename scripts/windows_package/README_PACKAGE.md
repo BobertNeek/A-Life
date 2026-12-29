@@ -38,11 +38,11 @@ The open hand pets. **Slap** (**B** by default) can hurt even a sleeping creatur
   With Shaper closed, right-drag loose fruit or a ball. Aim the dots at a
   finished chime arch and release. Resume time to see it roll. Ripples
   show a hit.
-- Open the speech bubble and type a word. **Tab** switches between the
-  selected creature and everyone nearby. A name in the message takes
-  priority. Press **Enter** to speak. Click **Find listener** to visit
-  the named creature that heard you. Choose **Next listener** to visit
-  another creature that heard the same words.
+- Open the speech bubble and type or pick words. Click the first button
+  or press **Tab** to address the selected creature or everyone nearby.
+  A matching name at the start takes priority. Click **Say** or press
+  **Enter** to speak. **Find listener** visits a creature that heard you.
+  Choose **Next listener** to visit the others.
 - Click the sprout above to open **Garden**. Point at a pin to see its bed
   number and what it needs. Click a pin on the left to zoom in. Choose a bed
   in the middle or use the arrows, then click **Visit Bed**. **Next Ready**
