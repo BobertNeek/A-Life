@@ -790,9 +790,15 @@ impl HeadlessWorld {
     // inside store_held_item. A failed pickup never changes ownership.
     pub(in crate::headless) fn finish_village_pickup(&mut self, item: WorldEntityId, destination: ReleaseTo) {
         let Some(o) = self.entity(item) else { return };
-        if let Some(care) =
-            self.island_care(item).filter(|c| matches!(c.kind, IslandCareKind::Lantern | IslandCareKind::Nest))
-        {
+        let care = self.island_care(item);
+        if care.is_some_and(|c| c.kind == IslandCareKind::LeafBoat) {
+            // Resolve the approved X/Z now, before a paused save or satchel transfer.
+            if let Some(y) = self.terrain().and_then(|t| Self::leaf_boat_height(t, o.position.x, o.position.z)) {
+                self.objects.get_mut(&item.raw()).unwrap().position.y = y;
+            }
+            return;
+        }
+        if let Some(care) = care.filter(|c| matches!(c.kind, IslandCareKind::Lantern | IslandCareKind::Nest)) {
             // Like storage, carrying a finished prop away releases its footprint.
             // A lift and release in place still belongs to the building.
             let Some(v) = self.village() else { return };
@@ -907,7 +913,7 @@ impl HeadlessWorld {
     }
     fn apply_design(&mut self, old: &Village, v: Arc<Village>) -> Result<(), ScaffoldContractError> {
         let err = ScaffoldContractError::InvalidActionDecision;
-        let old_surface = self.terrain().ok_or(ScaffoldContractError::InvalidId)?.surface().clone();
+        let old_terrain = self.terrain().ok_or(ScaffoldContractError::InvalidId)?.clone();
         self.dressing_mut().village = Some(v.clone());
         self.restore_relief()?;
         for &i in v.cleared.difference(&old.cleared) {
@@ -999,7 +1005,7 @@ impl HeadlessWorld {
                 self.activate_piece(id, p)?;
             }
         }
-        self.reseat_grounded(&v, Some(&old_surface))?;
+        self.reseat_grounded(&v, Some(&old_terrain))?;
         let primary = Building::ALL
             .into_iter()
             .filter_map(|b| {
@@ -1341,10 +1347,11 @@ impl HeadlessWorld {
     fn reseat_grounded(
         &mut self,
         v: &Village,
-        old_surface: Option<&crate::TerrainSurface>,
+        old_terrain: Option<&crate::WorldTerrain>,
     ) -> Result<(), ScaffoldContractError> {
-        let s = self.terrain().unwrap().surface().clone();
-        let flood_only = old_surface.is_none();
+        let terrain = self.terrain().ok_or(ScaffoldContractError::InvalidId)?;
+        let s = terrain.surface();
+        let flood_only = old_terrain.is_none();
         let fixed = self.fixed_piece_entities(v);
         let editing = self.island_dressing_state().and_then(|s| s.editing_ball);
         let moves = self
@@ -1364,9 +1371,23 @@ impl HeadlessWorld {
                 if flood_only && !flood {
                     return None;
                 }
+                if self.island_care(o.id).is_some_and(|c| c.kind == IslandCareKind::LeafBoat) {
+                    // Both a masked dry cell and the unedited river have no
+                    // flood height. Compare their actual supports on edit/undo.
+                    let y = Self::leaf_boat_height(terrain, pos.x, pos.z)?;
+                    if old_terrain.is_some_and(|old| Self::leaf_boat_height(old, pos.x, pos.z) == Some(y)) {
+                        return None;
+                    }
+                    if (y - pos.y).abs() > 0.001 {
+                        pos.y = y;
+                        return Some((o.id, Some(pos)));
+                    }
+                    return None;
+                }
                 let contact = s.height(pos.x, pos.z)?;
                 let new_water = s.water_height_at(pos.x, pos.z);
-                let (surface_changed, water_changed, became_unwalkable) = if let Some(old_s) = old_surface {
+                let (surface_changed, became_unwalkable) = if let Some(old) = old_terrain {
+                    let old_s = old.surface();
                     let old_contact = old_s.height(pos.x, pos.z).unwrap_or(contact);
                     let old_water = old_s.water_height_at(pos.x, pos.z);
                     let surface_changed = (contact - old_contact).abs() > 0.001;
@@ -1379,20 +1400,10 @@ impl HeadlessWorld {
                     if !surface_changed && !water_changed && !became_unwalkable {
                         return None;
                     }
-                    (surface_changed, water_changed, became_unwalkable)
+                    (surface_changed, became_unwalkable)
                 } else {
-                    (false, flood, false)
+                    (false, false)
                 };
-                if self.island_care(o.id).is_some_and(|c| c.kind == IslandCareKind::LeafBoat) {
-                    if surface_changed || water_changed {
-                        let float_y = new_water.unwrap_or(contact).max(contact);
-                        if (float_y - pos.y).abs() > 0.001 {
-                            pos.y = float_y;
-                            return Some((o.id, Some(pos)));
-                        }
-                    }
-                    return None;
-                }
                 let loose = self.is_loose_relocatable(&fixed, o);
                 let deep_flood = flood && new_water.is_some_and(|h| h > contact + 0.22);
                 let unsafe_site = loose && (deep_flood || (!flood_only && became_unwalkable));
@@ -1498,8 +1509,28 @@ impl HeadlessWorld {
         if (!v.water.depth.is_empty() || !v.terrain.springs.is_empty())
             && Arc::make_mut(&mut Arc::make_mut(&mut v).water).step(self.terrain().unwrap().surface())
         {
+            // A stationary Hand gets no new mouse sample. Keep both halves of
+            // the hold in step with the changing river before a save can see it.
+            let floating = self.player_hold.as_ref().and_then(|hold| {
+                let p = hold.last_ground;
+                if !v.water.depth.contains_key(&land::at(p.x, p.z))
+                    || self.island_care(hold.object_id)?.kind != IslandCareKind::LeafBoat
+                {
+                    return None;
+                }
+                Some((hold.object_id, p, Self::leaf_boat_height(self.terrain()?, p.x, p.z)?))
+            });
             self.dressing_mut().village = Some(v.clone());
             self.restore_relief()?;
+            if let Some((id, p, before)) = floating {
+                let y = Self::leaf_boat_height(self.terrain().unwrap(), p.x, p.z)
+                    .ok_or(ScaffoldContractError::InvalidId)?;
+                if before != y {
+                    let o = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+                    o.position.y = y + 1.3;
+                    self.player_hold.as_mut().unwrap().last_ground.y = y;
+                }
+            }
             self.reseat_grounded(&v, None)?;
         }
         Ok(())
@@ -2484,16 +2515,131 @@ mod tests {
         assert!(!w.village().unwrap().water.depth.contains_key(&land::at(sp.x, sp.z)));
     }
 
-    #[test]
-    fn unrelated_objects_and_leaf_boat_are_not_reseated() {
-        let mut w = world();
-        let boat_id = w
-            .island_dressing_state()
+    fn leaf_boat(w: &HeadlessWorld) -> WorldEntityId {
+        w.island_dressing_state()
             .unwrap()
             .care
             .iter()
             .find_map(|(&id, c)| (c.kind == IslandCareKind::LeafBoat).then_some(WorldEntityId(id)))
-            .expect("authored leaf boat");
+            .expect("authored leaf boat")
+    }
+
+    #[test]
+    fn leaf_boat_drift_tracks_the_downstream_stage_without_changing_velocity() {
+        let mut w = world();
+        let boat = leaf_boat(&w);
+        let start = w.entity(boat).unwrap().position;
+        let velocity = Vec3f::new(0.1, 0., 0.2);
+        w.objects.get_mut(&boat.raw()).unwrap().grounded_physical.velocity = velocity;
+        let z = start.z + 0.035;
+        let stage = crate::island_climate::fresh_stage(w.terrain().unwrap(), start.x, z).unwrap();
+        assert!(stage < crate::island_climate::fresh_stage(w.terrain().unwrap(), start.x, start.z).unwrap());
+        w.advance_island_dressing().unwrap();
+        let o = w.entity(boat).unwrap();
+        assert_eq!(o.position, Vec3f::new(start.x, stage, z));
+        assert_eq!(o.grounded_physical.velocity, velocity);
+
+        let held = w.begin_player_hold(boat).unwrap();
+        w.advance_island_dressing().unwrap();
+        assert_eq!(w.entity(boat).unwrap().position, held);
+        assert_eq!(w.player_held_object(), Some(boat));
+    }
+
+    #[test]
+    fn leaf_boat_follows_river_drain_and_undo_while_paused() {
+        let mut w = world();
+        let boat = leaf_boat(&w);
+        let at = w.entity(boat).unwrap().position;
+        let stage = crate::island_climate::fresh_stage(w.terrain().unwrap(), at.x, at.z).unwrap();
+        let tick = w.tick;
+        let before = w
+            .shape_island(Shape::Paint {
+                tool: Brush::Drain,
+                center: [at.x, at.z],
+                radius: 2.,
+                strength: 1.,
+                softness: 0.5,
+                target: 0.,
+            })
+            .unwrap();
+        let bed = w.terrain().unwrap().surface().height(at.x, at.z).unwrap();
+        assert!(bed < stage);
+        assert!(crate::island_climate::water_column(w.terrain().unwrap(), at.x, at.z).is_none());
+        assert_eq!(w.entity(boat).unwrap().position, Vec3f::new(at.x, bed, at.z));
+        let mut w = reload(&w);
+        w.restore_village(before).unwrap();
+        assert_eq!(w.tick, tick);
+        assert_eq!(w.entity(boat).unwrap().position, Vec3f::new(at.x, stage, at.z));
+    }
+
+    #[test]
+    fn leaf_boat_stays_in_hand_while_edited_water_settles_and_reopens() {
+        let mut w = world();
+        let boat = leaf_boat(&w);
+        let at = w.entity(boat).unwrap().position;
+        w.shape_island(Shape::Paint {
+            tool: Brush::Water,
+            center: [at.x, at.z],
+            radius: 2.,
+            strength: 1.,
+            softness: 0.5,
+            target: 0.,
+        })
+        .unwrap();
+        let level = |w: &HeadlessWorld| w.terrain().unwrap().surface().water_height_at(at.x, at.z).unwrap();
+        let start = level(&w);
+        w.begin_player_hold(boat).unwrap();
+        // No new cursor sample. The support still moves every water step.
+        w.advance_village().unwrap();
+        let now = level(&w);
+        assert_ne!(start, now);
+        let grip = Vec3f::new(at.x, now + 1.3, at.z);
+        assert_eq!(w.entity(boat).unwrap().position, grip);
+        let mut restored = reload(&w);
+        assert_eq!(restored.player_held_object(), Some(boat));
+        assert_eq!(restored.entity(boat).unwrap().position, grip);
+        assert_eq!(restored.release_player_hold().unwrap(), Some(boat));
+        assert_eq!(restored.entity(boat).unwrap().position, Vec3f::new(at.x, now, at.z));
+    }
+
+    #[test]
+    fn leaf_boat_from_satchel_lands_on_edited_water_before_the_next_tick() {
+        let mut w = world();
+        let boat = leaf_boat(&w);
+        let at = w.entity(boat).unwrap().position;
+        let tick = w.tick;
+        w.begin_player_hold(boat).unwrap();
+        w.store_held_item(boat).unwrap();
+        let site = free(&w, "camp_lantern");
+        w.shape_island(Shape::Paint {
+            tool: Brush::Water,
+            center: [at.x, at.z],
+            radius: 2.,
+            strength: 1.,
+            softness: 0.5,
+            target: 0.,
+        })
+        .unwrap();
+        assert!(w.entity(boat).is_none());
+        let mut w = reload(&w);
+        let level = w.terrain().unwrap().surface().water_height_at(at.x, at.z).unwrap();
+        assert!(level > at.y);
+        w.take_stored_item(boat, Some(Vec3f::new(site.x, 0., site.z))).unwrap();
+        w.move_player_hold(at).unwrap();
+        assert_eq!(w.release_player_hold().unwrap(), Some(boat));
+        let mut w = reload(&w);
+        assert_eq!(w.tick, tick);
+        assert_eq!(w.entity(boat).unwrap().position, Vec3f::new(at.x, level, at.z));
+        w.advance_village().unwrap();
+        let next = w.terrain().unwrap().surface().water_height_at(at.x, at.z).unwrap();
+        assert!((w.entity(boat).unwrap().position.y - next).abs() <= 0.001);
+        assert_eq!(w.entity(boat).unwrap().grounded_physical.velocity, Vec3f::ZERO);
+    }
+
+    #[test]
+    fn unrelated_objects_and_leaf_boat_are_not_reseated() {
+        let mut w = world();
+        let boat_id = leaf_boat(&w);
         let boat_before = w.entity(boat_id).unwrap().position;
         let agent_id = w.objects.values().find(|o| o.organism_id == Some(OrganismId(1))).unwrap().id;
         let agent_before = w.entity(agent_id).unwrap().position;

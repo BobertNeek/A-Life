@@ -172,11 +172,29 @@ impl HeadlessWorld {
     pub fn move_player_hold(&mut self, ground: Vec3f) -> Result<Vec3f, ScaffoldContractError> {
         self.move_player_hold_to(ground, false)
     }
-    fn is_leaf_boat(&self, id: WorldEntityId) -> bool {
+    fn is_leaf_boat_token(&self, id: WorldEntityId) -> bool {
         self.island_care(id).is_some_and(|care| care.kind == crate::island_dressing::IslandCareKind::LeafBoat)
+            && self.entity(id).is_some_and(|o| o.kind == WorldObjectKind::Token)
     }
-    fn is_island_egg_care(&self, id: WorldEntityId) -> bool {
-        self.island_care(id).is_some_and(|care| care.kind == crate::island_dressing::IslandCareKind::Egg)
+    fn held_boat_water_height(&self, id: WorldEntityId, at: Vec3f) -> Option<f32> {
+        if !self.is_leaf_boat_token(id) {
+            return None;
+        }
+        self.island_water_at(at.x, at.z)?;
+        Self::leaf_boat_height(self.terrain()?, at.x, at.z)
+    }
+    fn can_lift_stranded(&self, id: WorldEntityId, at: Vec3f) -> bool {
+        if self.island_care(id).is_some_and(|care| care.kind == crate::island_dressing::IslandCareKind::Egg) {
+            return true;
+        }
+        // A receding pond can leave the boat on a bank too steep to walk.
+        // Ignore only slope for the lift and its saved pose, never a new aim.
+        self.is_leaf_boat_token(id)
+            && self.terrain().is_some_and(|terrain| {
+                let mut limits = terrain.limits();
+                limits.max_slope = f32::MAX;
+                terrain.surface().walkable_with(at.x, at.z, limits)
+            })
     }
     fn canonical_player_hold_ground_for(
         &self,
@@ -186,8 +204,8 @@ impl HeadlessWorld {
         if let Some(terrain) = &self.terrain {
             // Portable floating leaf boats may be picked up from or placed onto
             // island water as well as walkable land.
-            if self.is_leaf_boat(id) && self.island_water_at(ground.x, ground.z).is_some() {
-                ground.y = terrain.surface().water_level.unwrap_or(ground.y);
+            if let Some(y) = self.held_boat_water_height(id, ground) {
+                ground.y = y;
                 return Ok(ground);
             }
             // A release location must support the object. Moving through the air
@@ -266,9 +284,7 @@ impl HeadlessWorld {
         let chime = self.player_holds_original_chime();
         let ground = match self.canonical_player_hold_ground(ground) {
             Ok(ground) => ground,
-            Err(_) if initial_pickup && !chime && self.is_island_egg_care(id) => {
-                // Allow rescuing an egg stranded on unwalkable ground by an earlier save;
-                // moving/placing it still requires valid walkable ground.
+            Err(_) if initial_pickup && !chime && self.can_lift_stranded(id, ground) => {
                 if let Some(terrain) = &self.terrain {
                     let y = terrain.surface().height(ground.x, ground.z).ok_or(ScaffoldContractError::InvalidId)?;
                     Vec3f::new(ground.x, y, ground.z)
@@ -399,15 +415,15 @@ impl HeadlessWorld {
         // does not invalidate the recorded, geometrically supported hold.
         let mut expected = ground;
         if let Some(terrain) = &self.terrain {
-            let valid_leaf_boat_water = self.is_leaf_boat(hold.object_id)
-                && self.island_water_at(ground.x, ground.z).is_some()
-                && terrain.surface().water_level.is_none_or(|level| (level - ground.y).abs() <= 0.001);
-            let valid_stranded_egg_rescue = self.is_island_egg_care(hold.object_id)
-                && terrain.surface().height(ground.x, ground.z).is_some_and(|h| (h - ground.y).abs() <= 0.001);
-            if !valid_leaf_boat_water
-                && !valid_stranded_egg_rescue
-                && (!terrain.walkable(ground.x, ground.z)
-                    || terrain.surface().height(ground.x, ground.z).is_none_or(|h| (h - ground.y).abs() > 0.001))
+            if let Some(y) = self.held_boat_water_height(hold.object_id, ground) {
+                // Earlier Island saves used sea level even on high rivers.
+                // Preserve that exact ground for the raised-pose check below.
+                let legacy = ground.y == 0. && terrain.surface().water_level == Some(0.);
+                if ground.y != y && !legacy {
+                    return Err(ScaffoldContractError::InvalidId);
+                }
+            } else if (!terrain.walkable(ground.x, ground.z) && !self.can_lift_stranded(hold.object_id, ground))
+                || terrain.surface().height(ground.x, ground.z).is_none_or(|h| (h - ground.y).abs() > 0.001)
             {
                 return Err(ScaffoldContractError::InvalidId);
             }
@@ -448,5 +464,183 @@ impl HeadlessWorld {
         }
         self.rebuild_ecology_metrics();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{create_canonical_new_game, island_dressing::IslandCareKind, CanonicalNewGameConfig};
+
+    fn river_boat() -> (HeadlessWorld, WorldEntityId, Vec3f) {
+        let config = CanonicalNewGameConfig::phase3(20261209, 4).unwrap();
+        let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut world = create_canonical_new_game(&config, &foundation).unwrap().world;
+        world.enable_island_v2_for_new_game().unwrap();
+        let boat = world.entity_id("v2-0033").unwrap();
+        assert_eq!(world.island_care(boat).unwrap().kind, IslandCareKind::LeafBoat);
+        let at = world.entity(boat).unwrap().position;
+        let stage = crate::island_climate::fresh_stage(world.terrain().unwrap(), at.x, at.z).unwrap();
+        assert!(stage > 12.);
+        (world, boat, Vec3f::new(at.x, stage, at.z))
+    }
+
+    fn reload(world: &HeadlessWorld) -> HeadlessWorld {
+        let bytes = serde_json::to_vec(&world.save_state()).unwrap();
+        HeadlessWorld::from_portable_world(&serde_json::from_slice(&bytes).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn leaf_boat_hand_follows_river_through_pickup_drag_reload_and_release() {
+        let (mut world, boat, start) = river_boat();
+        let tick = world.tick;
+        let lift = Vec3f::new(start.x, start.y + 1.3, start.z);
+        assert_eq!(world.begin_player_hold(boat).unwrap(), lift);
+        assert_eq!(world.entity(boat).unwrap().position, lift);
+        assert_eq!(world.player_hold.as_ref().unwrap().last_ground, start);
+        let mut world = reload(&world);
+        assert_eq!(world.entity(boat).unwrap().position, lift);
+
+        // The downstream bank knot is exactly 12 m. Ignore the cursor's Y.
+        let end = Vec3f::new(start.x, 12., 106.);
+        assert_eq!(crate::island_climate::fresh_stage(world.terrain().unwrap(), end.x, end.z), Some(end.y));
+        let raised = Vec3f::new(end.x, end.y + 1.3, end.z);
+        assert_eq!(world.move_player_hold(Vec3f::new(end.x, -7., end.z)).unwrap(), raised);
+        let mut world = reload(&world);
+        assert_eq!(world.player_held_object(), Some(boat));
+        assert_eq!(world.player_hold.as_ref().unwrap().last_ground, end);
+        assert_eq!(world.entity(boat).unwrap().position, raised);
+        assert_eq!(world.release_player_hold().unwrap(), Some(boat));
+        assert_eq!(world.player_held_object(), None);
+        assert_eq!(world.entity(boat).unwrap().position, end);
+        assert_eq!(world.tick, tick);
+    }
+
+    #[test]
+    fn leaf_boat_hand_lifts_from_steep_dry_ground_after_sculpt_and_undo() {
+        use crate::{shaping::Brush, Shape};
+
+        let (mut world, boat, start) = river_boat();
+        let tick = world.tick;
+        // Pull to the nearest river grid vertex so a narrow stroke has a steep edge.
+        let [x, z] = crate::shaping::point(crate::shaping::at(start.x, start.z));
+        let paint =
+            |tool| Shape::Paint { tool, center: [x, z], radius: 0.75, strength: 1.2, softness: 0.65, target: 0. };
+        world.begin_player_hold(boat).unwrap();
+        world.move_player_hold(Vec3f::new(x, 0., z)).unwrap();
+        world.release_player_hold().unwrap();
+        let river = world.entity(boat).unwrap().position;
+
+        let original = world.shape_island(paint(Brush::Lower)).unwrap();
+        let level = world.terrain().unwrap().surface().water_height_at(x, z).unwrap();
+        assert!(level < river.y);
+        assert_eq!(world.entity(boat).unwrap().position, Vec3f::new(x, level, z));
+        let wet = world.shape_island(paint(Brush::Drain)).unwrap();
+        let terrain = world.terrain().unwrap();
+        let bed = terrain.surface().height(x, z).unwrap();
+        assert!(bed < level && !terrain.walkable(x, z));
+        assert_eq!(world.island_water_at(x, z), None);
+        assert_eq!(world.entity(boat).unwrap().position, Vec3f::new(x, bed, z));
+
+        let grip = Vec3f::new(x, bed + 1.3, z);
+        assert_eq!(world.begin_player_hold(boat).unwrap(), grip);
+        let mut unsupported = world.save_state();
+        unsupported.player_hold.as_mut().unwrap().last_ground.y += 0.25;
+        unsupported.objects.iter_mut().find(|o| o.id == boat).unwrap().position.y += 0.25;
+        assert!(HeadlessWorld::from_portable_world(&unsupported).is_err());
+        let mut world = reload(&world);
+        assert_eq!(world.player_held_object(), Some(boat));
+        // Lifting here must not authorize a new aim farther up the dry slope.
+        assert!(world.move_player_hold(Vec3f::new(x, 0., z + 0.1)).is_err());
+        assert_eq!(world.entity(boat).unwrap().position, grip);
+        assert_eq!(world.release_player_hold().unwrap(), Some(boat));
+        assert_eq!(world.entity(boat).unwrap().position, Vec3f::new(x, bed, z));
+
+        world.restore_village(wet).unwrap();
+        assert_eq!(world.entity(boat).unwrap().position, Vec3f::new(x, level, z));
+        world.restore_village(original).unwrap();
+        assert_eq!(world.entity(boat).unwrap().position, river);
+        let before_raise = world.shape_island(paint(Brush::Raise)).unwrap();
+        let crest = world.terrain().unwrap().surface().height(x, z).unwrap();
+        assert!(crest > river.y && !world.terrain().unwrap().walkable(x, z));
+        assert_eq!(world.entity(boat).unwrap().position, Vec3f::new(x, crest, z));
+        assert_eq!(world.begin_player_hold(boat).unwrap(), Vec3f::new(x, crest + 1.3, z));
+        world.release_player_hold().unwrap();
+        world.restore_village(before_raise).unwrap();
+        assert_eq!(world.entity(boat).unwrap().position, river);
+        assert_eq!(world.begin_player_hold(boat).unwrap(), Vec3f::new(x, river.y + 1.3, z));
+        assert_eq!(world.entity(boat).unwrap().grounded_physical.velocity, Vec3f::ZERO);
+        assert_eq!(world.tick, tick);
+    }
+
+    #[test]
+    fn leaf_boat_hand_preserves_legacy_sea_level_until_move_or_release() {
+        let (mut world, boat, start) = river_boat();
+        world.begin_player_hold(boat).unwrap();
+        // Exact earlier wire pair, including the actual raised token.
+        world.player_hold.as_mut().unwrap().last_ground.y = 0.;
+        world.objects.get_mut(&boat.raw()).unwrap().position.y = 1.3;
+        let mut restored = reload(&world);
+        assert_eq!(restored.player_hold, world.player_hold);
+        assert_eq!(restored.entity(boat).unwrap().position, Vec3f::new(start.x, 1.3, start.z));
+        assert_eq!(restored.release_player_hold().unwrap(), Some(boat));
+        assert_eq!(restored.entity(boat).unwrap().position, start);
+
+        let mut restored = reload(&world);
+        assert_eq!(restored.move_player_hold(start).unwrap(), Vec3f::new(start.x, start.y + 1.3, start.z));
+        assert_eq!(restored.player_hold.as_ref().unwrap().last_ground, start);
+    }
+
+    #[test]
+    fn leaf_boat_hand_reloads_over_edited_water_before_the_next_tick() {
+        let (mut world, boat, start) = river_boat();
+        world
+            .shape_island(crate::headless::Shape::Paint {
+                tool: crate::shaping::Brush::Water,
+                center: [start.x, start.z],
+                radius: 2.,
+                strength: 1.,
+                softness: 0.5,
+                target: 0.,
+            })
+            .unwrap();
+        let level = world.terrain().unwrap().surface().water_height_at(start.x, start.z).unwrap();
+        assert!(level > start.y);
+        let raised = Vec3f::new(start.x, level + 1.3, start.z);
+        assert_eq!(world.begin_player_hold(boat).unwrap(), raised);
+        let mut restored = reload(&world);
+        assert_eq!(restored.entity(boat).unwrap().position, raised);
+        assert_eq!(restored.release_player_hold().unwrap(), Some(boat));
+        assert_eq!(restored.entity(boat).unwrap().position, Vec3f::new(start.x, level, start.z));
+    }
+
+    #[test]
+    fn leaf_boat_hand_rejects_false_support_displaced_token_and_non_boat() {
+        let (mut world, boat, start) = river_boat();
+        let bed = world.terrain().unwrap().surface().height(start.x, start.z).unwrap();
+        let nest = world
+            .objects
+            .values()
+            .find(|o| world.island_care(o.id).is_some_and(|c| c.kind == IslandCareKind::Nest))
+            .unwrap()
+            .id;
+        world.begin_player_hold(boat).unwrap();
+        let original = world.save_state();
+        let accepts = |id, y, position| {
+            let mut saved = original.clone();
+            saved.player_hold = Some(PlayerHold { object_id: id, last_ground: Vec3f::new(start.x, y, start.z) });
+            saved.objects.iter_mut().find(|o| o.id == id).unwrap().position = position;
+            HeadlessWorld::from_portable_world(&saved).is_ok()
+        };
+        for y in [bed, start.y - 0.25, 0.25] {
+            assert!(!accepts(boat, y, Vec3f::new(start.x, y + 1.3, start.z)));
+        }
+        for y in [start.y, 0.] {
+            let position = Vec3f::new(start.x, y + 1.3, start.z);
+            assert!(accepts(boat, y, position));
+            assert!(!accepts(boat, y, Vec3f::new(start.x + 0.05, position.y, start.z)));
+            assert!(!accepts(boat, y, Vec3f::new(start.x, position.y + 0.05, start.z)));
+            assert!(!accepts(nest, y, position));
+        }
     }
 }

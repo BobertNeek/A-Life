@@ -595,6 +595,13 @@ impl HeadlessWorld {
             .and_then(|state| state.wildlife.iter().find(|animal| animal.prey == Some(id)))
             .is_none_or(|animal| distance(at, animal.home) < 14. && self.in_wildlife_zone(animal.zone, at))
     }
+    // The river and edited floods have local stages. A dry bed, rain puddle
+    // or deck above the water still supports the boat at the solid surface.
+    pub(super) fn leaf_boat_height(terrain: &crate::WorldTerrain, x: f32, z: f32) -> Option<f32> {
+        let contact = terrain.surface().height(x, z)?;
+        Some(crate::island_climate::water_column(terrain, x, z).map_or(contact, |(_, y)| y.max(contact)))
+    }
+
     pub(super) fn advance_island_dressing(&mut self) -> Result<(), ScaffoldContractError> {
         if self.island_climate.is_none() {
             return Ok(());
@@ -607,9 +614,10 @@ impl HeadlessWorld {
         let tick = self.tick;
         for (id, previous) in care {
             let id = WorldEntityId(id);
-            let Some(position) = self.entity(id).map(|object| object.position) else {
+            let Some(object) = self.entity(id) else {
                 continue;
             };
+            let position = object.position;
             let mut care = previous;
             match care.kind {
                 IslandCareKind::SingingStone
@@ -632,10 +640,14 @@ impl HeadlessWorld {
                         care.struck_at = Some(tick);
                     }
                 }
-                IslandCareKind::LeafBoat if self.player_held_object() != Some(id) => {
+                IslandCareKind::LeafBoat
+                    if !object.consumed && object.carried_by.is_none() && self.player_held_object() != Some(id) =>
+                {
                     let z = position.z + 0.035;
                     if self.island_water_at(position.x, z) == Some(crate::IslandWater::Fresh) {
-                        self.objects.get_mut(&id.raw()).unwrap().position.z = z;
+                        if let Some(y) = self.terrain().and_then(|t| Self::leaf_boat_height(t, position.x, z)) {
+                            self.objects.get_mut(&id.raw()).unwrap().position = Vec3f::new(position.x, y, z);
+                        }
                     }
                 }
                 _ => {}
