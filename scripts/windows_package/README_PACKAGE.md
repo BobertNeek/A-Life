@@ -38,12 +38,19 @@ Open **?** for the field guide and your current keys.
   The button beside the satchel changes as you tend a bed. Use it to sow,
   water sprouts and pick ripe pears. Resume play to let the plants grow.
   If the bed is crowded, move loose items away from the frame.
-- To offer a fresh pear, select a creature near it and click the pear beside
-  the satchel. To save the pear for later, hold the left button on the fruit
-  and press **X**. Open the satchel and click the pear to take it out.
-- Open **Shaper** (**F9** by default). Click to start building or hold to
-  finish faster. Drag to lay paths or shape land. In **Grow**, choose a
-  Hearth oak and hold on clear ground to grow it and watch for an acorn.
+- After picking a pear, click **Find creature** if it appears or select a
+  nearby creature. Click the pear beside the satchel to offer it. To keep it
+  for later, hold the left button on the fruit and press **X**. Open the
+  satchel and click the pear to take it out.
+- In **Shaper** (**F9** by default), click to start building. Hold the mouse button to
+  finish faster. To help again later, select **Move**, then hold **Shift**
+  and the left button on the unfinished building.
+- In **Grow**, select **Hearth oak** and click clear ground. Watch it branch
+  and leaf out, or hold the left button to speed it up. When an acorn
+  drops, press **Esc** and drag it from the marker to the satchel.
+- Drag to lay **Paths**. Brick and Stone clear plants. **Erase** removes
+  paving and keeps the slope and water. In **Sculpt**, choose **Ramp**
+  and click each end. **Restore** resets ground, paths and water.
   Use the curved arrows to undo and redo changes.
 - Use **? → Island → Find Studio**. Click the building and choose **Create
   ball**. Note the ball number. Use **Find Kiln** on the same guide page

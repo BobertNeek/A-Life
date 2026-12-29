@@ -34,7 +34,7 @@ Choose **Play** to enter the island in front of you. **Continue** loads the late
 
 - Hold the left mouse button over a creature and rub side to side for a second. Watch the needs panel and the creature itself. Click its name to rename it.
 - Select a creature or a patch of ground and open the apple. The teal ring shows where the food will land. Pick a food, then click **Find food** to watch. Each creature decides whether to eat. Later, use **? → Care → Find last gift** or press **Z**.
-- Select open soil and click the seedling to plant a lantern pear. If the spot is blocked, click where the green ring appears or press **Escape** to cancel. Click the water drop when the plant sprouts. When the tool changes to a pear, click it to harvest. Select a nearby creature and use the same tool to offer the fruit.
+- Select open soil and click the seedling to plant a lantern pear. If the spot is blocked, click where the green ring appears or press **Escape** to cancel. Click the water drop when the plant sprouts. When the tool changes to a pear, click it to harvest. Choose **Find creature** if it appears, or select a nearby creature yourself. Click the pear beside the satchel to offer it.
 - Click the speech bubble and type or choose words. **Enter** speaks from the selected spot. The ring shows how far your voice travels. When a creature hears you, click **Find listener** beside its name to see what it does. If you have nowhere to speak from, choose **Keep draft**, select a spot and reopen the bubble.
 
 ## Clay families and buildings
@@ -62,10 +62,10 @@ Drag empty ground with the **left button** to pan or the **right button** to tur
 
 Click **Shaper** or press **F9** by default. You can change its shortcut in Settings. All designs are available. Use the arrows to browse model previews. Select a building to see it on the island before placing it. **Studio** and **Kiln** are separate buildings. With rotation snapping on and grid snapping off, a kiln snaps against either side wall of a Studio. You can still move them independently.
 
-- **Buildings** shows the footprint and what will be cleared. Turn with **R** or **Shift+R**. Click to let a structure form over 10 to 40 seconds or hold the mouse button to fire it in about 2.4 seconds. Use Move, Copy, Remove or Repeat to revise the village.
-- **Paths** offers Brick, Stone, Sand and Grass. Hold **Shift** to restore the ground.
-- **Grow** sprouts plants immediately. Keep the brush over them to speed up growth, or hold **Shift** to uproot the selected kind. Mature food plants supply the island.
-- **Sculpt** raises, lowers, levels and smooths the terrain. Choose both ends to make a ramp. Scoop stores clay in the hand for Pour. The other sculpting tools work without a clay supply. Water adds a pool, Spring keeps adding water and Drain removes it.
+- **Buildings** shows the footprint and what will be cleared. Turn with **R** or **Shift+R**. Click to let a structure form over 10 to 40 seconds or hold the mouse button to fire it in about 2.4 seconds. To help finish it later, select **Move**, then hold **Shift** and the left mouse button on the building. Use Move, Copy, Remove or Repeat to revise the village.
+- **Paths** shows the full width of the strip you paint. Brick and Stone clear plants and small rocks. Sand and Grass leave them in place. Choose **Erase** or hold **Shift** and drag to remove paving while keeping the slope and water. Use **Undo** to recover plants cleared by your last stroke.
+- **Grow** plants a seedling when you click. Watch branches emerge and leaves unfold, or hold the left button over the seedling to speed up growth. A mature Hearth oak can drop a real acorn. Press **Esc** to leave Grow, then hold the left button at the marker and drag the acorn near a creature or onto the satchel. Hold **Shift** in Grow to uproot the selected kind.
+- **Sculpt** raises, lowers, levels and smooths the terrain. Choose **Ramp**, click the first end and move the pointer to see the width, span and height change. Click the other end to finish or press **Esc** to cancel. **Restore** resets the ground, paths and water. Scoop stores clay in the hand for Pour. The other sculpting tools work without a clay supply. Water adds a pool, Spring keeps adding water and Drain removes it.
 
 Use **[** and **]** to resize the brush. **Ctrl+Z** and **Ctrl+Y** undo and redo design changes. **Esc** or right-click cancels a selection or closes the tray. Save the island to keep the layout, landscape and work in progress.
 
