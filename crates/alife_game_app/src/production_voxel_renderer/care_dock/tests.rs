@@ -629,6 +629,44 @@ fn basket_skips_the_kiln_but_keeps_explicit_aim_and_dispatches_the_preview() {
 }
 
 #[test]
+fn pavilion_offers_skip_the_east_bench_but_keep_the_aisle_and_explicit_aim() {
+    let mut port = TestPort::new();
+    port.world.enable_island_v2_for_new_game().unwrap();
+    let id = port.world.entity_id("agent").unwrap();
+    let bench = VoxelTileCoord::new(98, 185);
+    let aisle = VoxelTileCoord::new(97, 186);
+    // The recorded recipient was on (97,186). Soil and masonry alone
+    // admit the pear at (98.5,185.5), against the end of the east bench.
+    port.world.editor_move_object(id, Vec3f::new(97.5, 0., 186.5)).unwrap();
+    let start = port.world.entity(id).unwrap().position;
+    assert!(tile_accepts_offering(&port.world, bench));
+    assert!(port.world.grounded_unladen_endpoint(start, Vec3f::new(98.5, start.y, 185.5)).is_some());
+    for tile in [bench, VoxelTileCoord::new(98, 187)] {
+        assert!(!clear_basket_spot(&port.world, start, tile));
+        assert!(port.world.orchard_fruit_landing(id, tile).is_none());
+    }
+
+    // Face the same bench tile head-on so both searches must skip it.
+    port.world.editor_move_object(id, Vec3f::new(97.15, 0., 185.92)).unwrap();
+    assert_eq!(near_creature(97.15, 185.92, 0.).next(), Some(bench));
+    let selected = Some(reference(StableVoxelRefKind::Creature, Some(id)));
+    let ground = StableVoxelObjectRef {
+        tile: Some(bench),
+        chunk: VoxelChunkCoord::for_tile(16, bench),
+        ..reference(StableVoxelRefKind::Tile, None)
+    };
+    assert_eq!(contextual_target(Action::Food, selected, Some(ground), None, &port.world), Some(ground));
+    let target = contextual_target(Action::Food, selected, None, None, &port.world);
+    assert_eq!(food_tile(target), Some(aisle));
+    assert_eq!(harvest_tile(&port.world, id), Some(aisle));
+    dispatch_core_with_feed(&mut port, Action::Food, target, Some(BASKET[0].1)).unwrap();
+    let [Call::Food(at)] = port.calls.as_slice() else { panic!() };
+    let gift = port.world.spawn_player_food(*at, BASKET[0].1).unwrap();
+    let placed = port.world.entity(gift).unwrap().position;
+    assert_eq!((placed.x, placed.z), (97.5, 186.5));
+}
+
+#[test]
 fn basket_skips_a_clear_endpoint_across_a_rock() {
     let world = HeadlessScenarioBuilder::new(21).obstacle("rock", Vec3f::new(0.75, 0.25, 0.), 0.2).build().unwrap();
     let first = VoxelTileCoord::new(1, 0);

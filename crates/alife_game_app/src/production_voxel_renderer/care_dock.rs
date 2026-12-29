@@ -951,28 +951,19 @@ pub(super) fn harvest_tile(world: &alife_world::HeadlessWorld, id: WorldEntityId
 
 #[cfg(any(feature = "gpu-runtime", test))]
 fn clear_basket_spot(world: &alife_world::HeadlessWorld, start: Vec3f, tile: VoxelTileCoord) -> bool {
-    tile_accepts_offering(world, tile) && clear_food_approach(world, start, tile)
+    let end = Vec3f::new(tile.x as f32 + 0.5, start.y, tile.z as f32 + 0.5);
+    tile_accepts_offering(world, tile)
+        && world.food_offer_clears_fixtures(start, end)
+        && clear_food_approach(world, start, tile)
 }
 
-// Only creature-directed offers need a clear approach. The basket and
-// orchard each validate the landing first. Explicit ground aims stay put.
+// Only creature-directed offers need a clear approach. Both landings
+// already check fixtures. The grounded sweep includes Kiln and hearth masonry.
 #[cfg(any(feature = "gpu-runtime", test))]
 fn clear_food_approach(world: &alife_world::HeadlessWorld, start: Vec3f, tile: VoxelTileCoord) -> bool {
     let (x, z) = (tile.x as f32 + 0.5, tile.z as f32 + 0.5);
     if world.terrain().is_none() {
         return world.route_segment_is_clear(start, Vec3f::new(x, z, 0.));
-    }
-    // Keep food clear of rotated fixtures, but allow open floors. The
-    // grounded sweep below checks the Kiln base and hearth stones.
-    let village = world.island_dressing_state().and_then(|s| s.village.as_deref());
-    if village.is_some_and(|v| {
-        v.pieces.values().any(|p| {
-            !p.plant()
-                && !matches!(p.kind.as_str(), "hearth_pavilion" | "wooden_bridge" | "stepping_stones")
-                && p.distance(x, z) < 0.5
-        })
-    }) {
-        return false;
     }
     world.grounded_unladen_endpoint(start, Vec3f::new(x, start.y, z)).is_some()
 }

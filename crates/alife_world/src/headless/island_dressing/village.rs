@@ -1262,6 +1262,61 @@ mod tests {
     }
 
     #[test]
+    fn pavilion_offers_keep_the_picked_pear_until_there_is_room() {
+        use crate::orchard::OrchardReceipt;
+        let mut w = world();
+        let recipient = w.organism_entity_ids()[0].1;
+        w.editor_move_object(recipient, Vec3f::new(97.5, 0., 186.5)).unwrap();
+        w.tick = Tick::new(440);
+        let OrchardReceipt::Picked(pear) = w.tend_orchard(VoxelTileCoord::new(101, 187)).unwrap() else {
+            panic!("expected ripe nursery pear");
+        };
+        let at = w.entity(pear).unwrap().position;
+        for tile in [VoxelTileCoord::new(98, 185), VoxelTileCoord::new(98, 187)] {
+            assert!(w.offer_orchard_fruit(recipient, tile).is_err());
+            assert_eq!(w.entity(pear).unwrap().position, at);
+            assert_eq!(w.orchard_offering(recipient), Some(pear));
+        }
+        assert_eq!(w.offer_orchard_fruit(recipient, VoxelTileCoord::new(98, 186)).unwrap(), pear);
+        let placed = w.entity(pear).unwrap();
+        assert_eq!((placed.position.x, placed.position.z), (98.5, 186.5));
+        assert!(!placed.consumed);
+        assert_eq!(w.orchard_offering(recipient), None);
+    }
+
+    #[test]
+    fn pavilion_offers_follow_rotated_benches_and_post_bases() {
+        let mut w = world();
+        let mut p = free(&w, "hearth_pavilion");
+        p.scale = 0.8;
+        let at = |x: f32, z: f32| {
+            let (s, c) = p.yaw.sin_cos();
+            Vec3f::new(p.x + (x * c + z * s) * p.scale, 0., p.z + (z * c - x * s) * p.scale)
+        };
+        w.shape_island(Shape::Place(p.clone(), None)).unwrap();
+        let id = w.village().unwrap().latest();
+        let (near, far) = (at(-2.1, 0.), at(-4.1, 0.));
+        assert!(w.food_offer_clears_fixtures(near, far));
+        w.advance_shaping(3., Some(id), None).unwrap();
+        let mut w = reload(&w);
+        assert!(w.food_offer_clears_fixtures(near, at(0., 0.)));
+        assert!(w.food_offer_clears_fixtures(at(-4.2, 0.), far));
+        assert!(!w.food_offer_clears_fixtures(near, far));
+        assert!(w.food_offer_clears_fixtures(at(-3., 0.), near));
+        for side in [-1., 1.] {
+            assert!(!w.food_offer_clears_fixtures(at(0., 0.), at(side * 3.12, -1.6)));
+            for row in [-1., 1.] {
+                let inside = at(side * 2., row * 2.84);
+                let outside = at(side * 4.85, row * 2.84);
+                assert!(!w.food_offer_clears_fixtures(inside, at(side * 3.45, row * 2.84)));
+                assert!(!w.food_offer_clears_fixtures(inside, outside));
+            }
+        }
+        w.shape_island(Shape::Remove(id)).unwrap();
+        assert!(w.food_offer_clears_fixtures(near, far));
+    }
+
+    #[test]
     fn masonry_stops_leading_and_voluntary_steps_on_island_ground() {
         let mut w = world();
         let (org, body) = w.organism_entity_ids()[0];

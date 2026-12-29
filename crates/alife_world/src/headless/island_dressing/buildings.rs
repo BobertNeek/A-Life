@@ -1,7 +1,77 @@
 use super::*;
 use crate::sanctuary::Building;
 
+// The basket's pear, root and seed and the orchard's pear all spawn with this radius.
+const OFFER_RADIUS: f32 = 0.5;
+
+impl Piece {
+    fn pavilion_blocks_offer(&self, start: Vec3f, end: Vec3f, body: f32) -> bool {
+        let (s, c) = self.yaw.sin_cos();
+        let local = |at: Vec3f| {
+            let (x, z) = (at.x - self.x, at.z - self.z);
+            Vec3f::new(x * c - z * s, 0., x * s + z * c)
+        };
+        let (a, b) = (local(start), local(end));
+        let k = self.scale;
+        for side in [-1., 1.] {
+            // hearth_pavilion.glb Frame_Timber below 1 m: |x|=2.8455..3.3945,
+            // z=-1.735..0.840. Check the food disk and the walk to it separately.
+            let x = side * 3.12 * k;
+            let z = -0.4475 * k;
+            let (w, h) = (0.2745 * k, 1.2875 * k);
+            let (ax, az) = (a.x - x, a.z - z);
+            let (bx, bz) = (b.x - x, b.z - z);
+            if (bx.abs() - w).max(0.).hypot((bz.abs() - h).max(0.)) < OFFER_RADIUS {
+                return true;
+            }
+            // Allow escape from an old overlap. Inside the bench, leave by
+            // a nearest face. Outside, use the normal to the nearest edge or corner.
+            let (dx, dz) = (bx - ax, bz - az);
+            let outward = |x: f32, z: f32| (x - x.clamp(-w, w)) * dx + (z - z.clamp(-h, h)) * dz;
+            let leaving = if ax.abs() <= w && az.abs() <= h {
+                (w - ax.abs() <= h - az.abs() && ax * dx >= 0.) || (h - az.abs() <= w - ax.abs() && az * dz >= 0.)
+            } else {
+                outward(ax, az) >= 0.
+            };
+            // Only an interior minimum needs the line test. Project the bench
+            // and the walking radius onto the normal (-dz, dx).
+            if !leaving
+                && outward(bx, bz) > 0.
+                && (ax * dz - az * dx).abs() <= w * dz.abs() + h * dx.abs() + body * dx.hypot(dz)
+            {
+                return true;
+            }
+            // The four low RiverShingle/Granite plinths extend up to 0.619 m from their posts.
+            for row in [-1., 1.] {
+                let center = Vec3f::new(side * 3.45 * k, 0., row * 2.84 * k);
+                if (b.x - center.x).hypot(b.z - center.z) < 0.62 * k + OFFER_RADIUS
+                    || motion_sphere_entry(a, b, center, 0.62 * k + body).is_some()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 impl HeadlessWorld {
+    /// Room for a creature-directed basket or harvested pear. Explicit ground
+    /// aims and ordinary movement keep their own rules.
+    pub fn food_offer_clears_fixtures(&self, start: Vec3f, end: Vec3f) -> bool {
+        if self.island_dressing_state().is_none() {
+            return true;
+        }
+        let village = self.village_snapshot();
+        !village.pieces.iter().any(|(id, p)| match p.kind.as_str() {
+            "hearth_pavilion" => {
+                !village.forming.contains_key(id) && p.pavilion_blocks_offer(start, end, self.locomotion_body_radius())
+            }
+            "wooden_bridge" | "stepping_stones" => false,
+            _ => !p.plant() && p.distance(end.x, end.z) < OFFER_RADIUS,
+        })
+    }
+
     /// Feet follow the terrain. Test only the masonry in XZ, leaving the open
     /// pavilion floor, the hearth's heat source and the Kiln's clay socket intact.
     /// Transform to a unit circle so movement retains the ordinary swept entry

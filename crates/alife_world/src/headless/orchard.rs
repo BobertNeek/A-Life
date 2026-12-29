@@ -243,7 +243,9 @@ impl HeadlessWorld {
         let person = self.entity(recipient)?;
         let depth =
             if self.terrain().is_some() { position.z - person.position.z } else { position.y - person.position.y };
-        ((position.x - person.position.x).hypot(depth) <= 3.6).then_some(position)
+        ((position.x - person.position.x).hypot(depth) <= 3.6
+            && self.food_offer_clears_fixtures(person.position, position))
+        .then_some(position)
     }
 
     pub fn offer_orchard_fruit(
