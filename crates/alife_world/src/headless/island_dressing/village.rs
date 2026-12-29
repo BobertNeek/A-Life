@@ -439,7 +439,8 @@ impl HeadlessWorld {
                     }
                 }
                 v.pieces.retain(|_, q| !q.plant() || p.distance(q.x, q.z) >= 0.45);
-                p.born = self.tick.raw();
+                // Move supplies a new pose, but the construction began at placement.
+                p.born = id.map_or(self.tick.raw(), |key| old.pieces[&key].born);
                 let key = id.unwrap_or_else(|| {
                     v.next += 1;
                     v.next - 1
@@ -758,22 +759,29 @@ impl HeadlessWorld {
         v.revision = old.revision.wrapping_add(1);
         v.growth.retain(|id, _| v.pieces.contains_key(id));
         v.forming.retain(|id, _| v.pieces.contains_key(id));
-        // Undo an edit without making an unrelated finished building wet again.
         for (&id, p) in &v.pieces {
-            if old.pieces.get(&id) == Some(p) {
-                for (map, existing) in [(&mut v.growth, &old.growth), (&mut v.forming, &old.forming)] {
-                    if let Some(t) = map.get_mut(&id) {
-                        if let Some(progress) = existing.get(&id) {
-                            *t = *progress;
-                        } else {
-                            map.remove(&id);
-                        }
-                    }
-                }
-            } else if self.overlaps_orchard(p) {
-                // Undo/redo can restore a piece over a newer bed. Unchanged
-                // pieces, including old overlaps, never block unrelated edits.
+            let current = old.pieces.get(&id);
+            // A moved footprint still has to clear beds planted since the edit.
+            if current != Some(p) && self.overlaps_orchard(p) {
                 return Err("Protected landmark or garden");
+            }
+            // Restore the pose while keeping work done since the edit. Piece
+            // numbers can be reused after undo. Plants have no Move operation.
+            let (target, live) = if p.plant() {
+                if current != Some(p) || !v.growth.contains_key(&id) {
+                    continue;
+                }
+                (&mut v.growth, &old.growth)
+            } else {
+                if current.is_none_or(|q| q.kind != p.kind || q.scale != p.scale || q.born != p.born) {
+                    continue;
+                }
+                (&mut v.forming, &old.forming)
+            };
+            if let Some(&progress) = live.get(&id) {
+                target.insert(id, progress);
+            } else {
+                target.remove(&id);
             }
         }
         if old.cleared.difference(&v.cleared).any(|&i| {
@@ -2445,6 +2453,119 @@ mod tests {
         assert_eq!(w.village_shelter(inside2), Some(crate::IslandShelter::Pavilion));
         let near_old = Vec3f::new(orig_hearth[0] + 0.9, 0., orig_hearth[1]);
         assert!(!w.village_warmth(near_old, crate::headless::island_life::PAVILION_HEARTH_WARMTH_RADIUS));
+    }
+
+    #[test]
+    fn shaper_move_history_keeps_live_work_and_the_same_working_kiln() {
+        let mut w = world();
+        let first = free(&w, "egg_incubator_cradle");
+        w.shape_island(Shape::Place(first.clone(), None)).unwrap();
+        let id = w.village_snapshot().latest();
+        let label = piece_label(id, &first);
+        w.advance_shaping(0.6, Some(id), None).unwrap();
+        w.try_advance_tick().unwrap();
+        let next = free(&w, &first.kind);
+        let undo = w.shape_island(Shape::Place(next.clone(), Some(id))).unwrap();
+        assert_eq!(w.village_snapshot().pieces[&id].born, undo.pieces[&id].born);
+        assert_eq!(w.village_snapshot().progress(id), 0.25);
+        w.advance_shaping(Village::duration(&next) * 0.25, None, None).unwrap();
+        let redo = w.village_snapshot();
+        w.restore_village(undo).unwrap();
+        assert_eq!(w.village_snapshot().forming[&id], 0.5);
+        assert_eq!(w.entity_id(&label), None);
+        // Even a destination snapshot without a timer cannot finish live work.
+        let mut finished = redo.clone();
+        Arc::make_mut(&mut finished).forming.remove(&id);
+        let mut earlier = w.clone();
+        earlier.restore_village(finished).unwrap();
+        assert_eq!(earlier.village_snapshot().forming[&id], 0.5);
+        assert_eq!(earlier.entity_id(&label), None);
+
+        w.advance_shaping(0.6, Some(id), None).unwrap();
+        let undo = w.village_snapshot();
+        w.restore_village(redo).unwrap();
+        assert_eq!(w.village_snapshot().forming[&id], 0.75);
+        assert_eq!(w.entity_id(&label), None);
+
+        let org = OrganismId(1);
+        let genome = w.organism_registry.get(org).unwrap().genome().clone();
+        let habitat = w.habitats.membership(org).unwrap().habitat_id;
+        let ball = w.lay_island_egg(Vec3f::new(first.x, 0., first.z), habitat, genome, None, 0.).unwrap();
+        assert!(!w.load_station_ball(ball, id));
+        w.advance_shaping(0.6, Some(id), None).unwrap();
+        let kiln = w.entity_id(&label).unwrap();
+        let redo = w.village_snapshot();
+        let mut w = reload(&w);
+        for (design, site) in [(undo, first), (redo, next)] {
+            w.restore_village(design).unwrap();
+            assert!(!w.village_snapshot().forming.contains_key(&id));
+            assert_eq!(w.entity_id(&label), Some(kiln));
+            let pos = w.entity(kiln).unwrap().position;
+            assert_eq!((pos.x, pos.z), (site.x, site.z));
+            assert_eq!(w.entity(kiln).unwrap().grounded_physical.velocity, Vec3f::ZERO);
+            assert_eq!(w.island_care_at(pos, IslandCareKind::Incubator, 0.2), Some(kiln));
+            let loose = w.entity(ball).unwrap();
+            assert!(site.distance(loose.position.x, loose.position.z) >= loose.radius);
+            assert!(w.terrain().unwrap().walkable(loose.position.x, loose.position.z));
+            assert!(w.load_station_ball(ball, id));
+            assert!(w.ball_at_kiln(ball));
+            assert!(w.reserve_clay_ball(None));
+        }
+    }
+
+    #[test]
+    fn shaper_move_history_keeps_a_lantern_finished_between_rotation_undo_and_redo() {
+        let mut w = world();
+        let p = free(&w, "camp_lantern");
+        w.shape_island(Shape::Place(p.clone(), None)).unwrap();
+        let id = w.village_snapshot().latest();
+        w.advance_shaping(0.6, Some(id), None).unwrap();
+        let rotated = Piece { yaw: p.yaw + std::f32::consts::PI, ..p.clone() };
+        let undo = w.shape_island(Shape::Place(rotated.clone(), Some(id))).unwrap();
+        let redo = w.village_snapshot();
+        w.restore_village(undo).unwrap();
+        let undo = w.village_snapshot();
+        w.advance_shaping(Village::duration(&p), None, None).unwrap();
+        let label = piece_label(id, &p);
+        let lamp = w.entity_id(&label).unwrap();
+        w.restore_village(redo).unwrap();
+        assert_eq!(w.island_care(lamp).unwrap().yaw, rotated.yaw);
+        w.begin_player_hold(lamp).unwrap();
+        assert_eq!(w.restore_village(undo.clone()), Err("Put down the held object first"));
+        assert_eq!(w.release_player_hold().unwrap(), Some(lamp));
+        w.restore_village(undo).unwrap();
+        w.advance_shaping(40., None, None).unwrap();
+        assert_eq!(w.entity_id(&label), Some(lamp));
+        assert_eq!(w.island_care(lamp).unwrap().yaw, p.yaw);
+        assert_eq!(w.objects.values().filter(|o| o.label == label).count(), 1);
+    }
+
+    #[test]
+    fn shaper_move_history_does_not_share_work_with_a_reused_piece_number() {
+        let mut w = world();
+        let p = free(&w, "camp_lantern");
+        let empty = w.shape_island(Shape::Place(p.clone(), None)).unwrap();
+        let id = w.village_snapshot().latest();
+        w.advance_shaping(0.6, Some(id), None).unwrap();
+        let partial = w.shape_island(Shape::Remove(id)).unwrap();
+        assert!(!w.village_snapshot().forming.contains_key(&id));
+        w.restore_village(partial.clone()).unwrap();
+        assert_eq!(w.village_snapshot().forming[&id], 0.25);
+        let other = free(&w, &p.kind);
+        w.restore_village(empty.clone()).unwrap();
+        w.shape_island(Shape::Place(free(&w, "woven_nest_bed"), None)).unwrap();
+        assert_eq!(w.village_snapshot().latest(), id);
+        w.restore_village(partial.clone()).unwrap();
+        assert_eq!(w.village_snapshot().forming[&id], 0.25);
+        w.restore_village(empty).unwrap();
+        w.try_advance_tick().unwrap();
+        w.shape_island(Shape::Place(other, None)).unwrap();
+        assert_eq!(w.village_snapshot().latest(), id);
+        w.advance_shaping(2.4, Some(id), None).unwrap();
+        let replacement = w.entity_id(&piece_label(id, &p)).unwrap();
+        w.restore_village(partial).unwrap();
+        assert_eq!(w.village_snapshot().forming[&id], 0.25);
+        assert!(w.entity(replacement).is_none());
     }
 
     #[test]
