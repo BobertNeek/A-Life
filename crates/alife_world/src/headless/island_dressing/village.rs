@@ -250,6 +250,29 @@ impl HeadlessWorld {
         self.ecology.orchard_beds.iter().any(|bed| p.overlaps_rect(bed_center(bed.tile), 0., BED_HALF))
     }
 
+    pub(in crate::headless) fn orchard_side_clear(&self, at: Vec3f) -> bool {
+        use super::buildings::OFFER_RADIUS;
+        if self.island_dressing_state().is_none() {
+            return true;
+        }
+        // The loose pear reaches 0.165 m from its center. Leave room for
+        // rail tilt while keeping a centered bed's 1 m front/back drops.
+        const RAIL_GAP: f32 = 0.20;
+        if self.ecology.orchard_beds.iter().any(|bed| {
+            let [x, z] = bed_center(bed.tile);
+            (at.x - x).abs() < BED_HALF[0] + RAIL_GAP && (at.z - z).abs() < BED_HALF[1] + RAIL_GAP
+        }) {
+            return false;
+        }
+        // A new fruit has no incoming path. Check just its resting disk,
+        // including the Kiln and hearth beyond their smaller object markers.
+        self.terrain().is_some_and(|t| !t.surface().obstacle_at(at.x, at.z, OFFER_RADIUS))
+            && self.food_offer_clears_fixtures(at, at)
+            && self
+                .masonry_hit(at, at, OFFER_RADIUS, |_, p| (sphere_distance_squared(p, Vec3f::ZERO) <= 1.).then_some(0.))
+                .is_none()
+    }
+
     pub fn village_snapshot(&self) -> Arc<Village> {
         if let Some(v) = self.island_dressing_state().and_then(|s| s.village.as_ref()) {
             return v.clone();
@@ -1174,6 +1197,83 @@ mod tests {
     fn brush(tool: Brush, p: &Piece) -> Shape {
         Shape::Paint { tool, center: [p.x, p.z], radius: 3., strength: 0.8, softness: 0.7, target: 0. }
     }
+
+    #[test]
+    fn harvest_clears_the_authored_rail_before_first_hand_pickup() {
+        use crate::orchard::OrchardReceipt;
+        let mut w = HeadlessWorld::new(26);
+        w.enable_island_v2_for_new_game().unwrap();
+        w.tick = Tick::new(440);
+        let tile = VoxelTileCoord::new(116, 83);
+        // The first tile center (116.5, 84.5) is 0.725 m south of this
+        // off-center bed, inside its 0.61..0.75 m timber rail.
+        let OrchardReceipt::Picked(pear) = w.tend_orchard(tile).unwrap() else { panic!("expected a pear") };
+        let at = w.entity(pear).unwrap().position;
+        assert_eq!((at.x, at.z), (116.5, 82.5));
+        assert_eq!(Some(at.y), w.terrain().unwrap().surface().height(at.x, at.z));
+        let bed = *w.ecology.orchard_beds.iter().find(|b| b.tile == tile).unwrap();
+        assert_eq!(bed.last_fruit, Some(pear));
+        assert!(!w.orchard_crop_clears_planter(bed, tile));
+        assert_eq!(w.player_held_object(), None);
+        w.begin_player_hold(pear).unwrap();
+        assert_eq!(w.player_held_object(), Some(pear));
+    }
+
+    #[test]
+    fn harvest_skips_end_rails_and_retries_after_shaper_removal() {
+        use crate::orchard::{OrchardGesture, OrchardReceipt};
+        let mut w = HeadlessWorld::new(26);
+        w.enable_island_v2_for_new_game().unwrap();
+        let tile = VoxelTileCoord::new(110, 83);
+        assert_eq!(w.tend_orchard(tile), Ok(OrchardReceipt::Sown));
+        w.tick = Tick::new(440);
+        // With south occupied, the old second choice was inside the east rail.
+        let mut busy = w.clone();
+        busy.spawn_toy("south", Vec3f::new(110.5, 0., 84.5), true).unwrap();
+        let OrchardReceipt::Picked(pear) = busy.tend_orchard(tile).unwrap() else { panic!("expected a pear") };
+        let at = busy.entity(pear).unwrap().position;
+        assert_eq!((at.x, at.z), (110.5, 82.5));
+        busy.begin_player_hold(pear).unwrap();
+        assert_eq!(busy.player_held_object(), Some(pear));
+
+        // A forming lamp can occupy that same landing without an object yet.
+        let lamp = Piece {
+            kind: "camp_lantern".into(),
+            x: 110.5,
+            z: 84.85,
+            yaw: std::f32::consts::FRAC_PI_4,
+            scale: 1.,
+            born: 0,
+        };
+        w.shape_island(Shape::Place(lamp, None)).unwrap();
+        let id = w.village_snapshot().latest();
+        for (x, z) in [(110.5, 82.5), (109.5, 82.5), (111.5, 82.5), (109.5, 84.5), (111.5, 84.5)] {
+            w.spawn_toy(&format!("block-{x}-{z}"), Vec3f::new(x, 0., z), true).unwrap();
+        }
+        let before = (w.ecology.orchard_beds.clone(), w.object_count());
+        assert_eq!(w.orchard_gesture(tile), Some(OrchardGesture::Watch));
+        assert_eq!(w.tend_orchard(tile), Ok(OrchardReceipt::Watching));
+        assert_eq!((w.ecology.orchard_beds.clone(), w.object_count()), before);
+        w.shape_island(Shape::Remove(id)).unwrap();
+        assert_eq!(w.orchard_gesture(tile), Some(OrchardGesture::Pick));
+        let OrchardReceipt::Picked(pear) = w.tend_orchard(tile).unwrap() else { panic!("expected a pear") };
+        let at = w.entity(pear).unwrap().position;
+        assert_eq!((at.x, at.z), (110.5, 84.5));
+    }
+
+    #[test]
+    fn harvest_avoids_the_stone_beyond_a_boulder_core() {
+        use crate::orchard::OrchardReceipt;
+        let mut w = HeadlessWorld::new(26);
+        w.enable_island_v2_for_new_game().unwrap();
+        let tile = VoxelTileCoord::new(88, 76);
+        assert_eq!(w.tend_orchard(tile), Ok(OrchardReceipt::Sown));
+        w.tick = Tick::new(440);
+        let OrchardReceipt::Picked(pear) = w.tend_orchard(tile).unwrap() else { panic!("expected a pear") };
+        let at = w.entity(pear).unwrap().position;
+        assert_eq!((at.x, at.z), (88.5, 75.5));
+    }
+
     #[test]
     fn orchard_rejects_pavilion_post_and_frame_overlap_but_keeps_old_beds_tendable() {
         use crate::orchard::{OrchardGesture, OrchardReceipt};

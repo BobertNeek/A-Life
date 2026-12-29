@@ -2,7 +2,7 @@ use super::*;
 use crate::sanctuary::Building;
 
 // The basket's pear, root and seed and the orchard's pear all spawn with this radius.
-const OFFER_RADIUS: f32 = 0.5;
+pub(super) const OFFER_RADIUS: f32 = 0.5;
 
 impl Piece {
     fn pavilion_blocks_offer(&self, start: Vec3f, end: Vec3f, body: f32) -> bool {

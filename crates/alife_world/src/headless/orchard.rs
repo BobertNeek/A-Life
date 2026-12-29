@@ -9,6 +9,20 @@ const ORCHARD_SIDE_OFFSETS: [(i32, i32); 8] = [(0, 1), (1, 0), (0, -1), (-1, 0),
 const ORCHARD_SIDE_MARGIN: f32 = 0.35;
 const ORCHARD_PASSAGE_RADIUS: f32 = 0.55;
 
+// The tilted boulder meshes reach 1.67 and 1.96 m from their origins at
+// unit scale. Their 0.92 m movement cores follow the same authored scale.
+fn harvest_radius(object: &WorldObject) -> f32 {
+    if object.kind == WorldObjectKind::Obstacle {
+        if object.label.starts_with("island-landmark-mossy_boulder_a-") {
+            return object.radius * (1.67 / 0.92);
+        }
+        if object.label.starts_with("island-landmark-mossy_boulder_b-") {
+            return object.radius * (1.96 / 0.92);
+        }
+    }
+    object.radius
+}
+
 impl HeadlessWorld {
     fn soil_position(&self, tile: VoxelTileCoord) -> Option<Vec3f> {
         if !valid_coordinate(tile) {
@@ -188,6 +202,7 @@ impl HeadlessWorld {
         if let Some(receiving) = court.filter(|s| s.bed == tile && s.open) {
             return Some(receiving.landing_ground);
         }
+        let island = self.island_dressing_state().is_some();
         ORCHARD_SIDE_OFFSETS
             .into_iter()
             .map(|(x, z)| VoxelTileCoord::new(tile.x + x, tile.z + z))
@@ -196,10 +211,12 @@ impl HeadlessWorld {
                     && self.ecology.orchard_beds.binary_search_by_key(t, |b| b.tile).is_err()
             })
             .filter_map(|t| self.soil_position(t))
+            .filter(|p| self.orchard_side_clear(*p))
             .find(|p| {
                 !self.objects.values().any(|o| {
                     let depth = if self.terrain().is_some() { o.position.z - p.z } else { o.position.y - p.y };
-                    !o.consumed && (o.position.x - p.x).hypot(depth) < o.radius + ORCHARD_SIDE_MARGIN
+                    let radius = if island { harvest_radius(o) } else { o.radius };
+                    !o.consumed && (o.position.x - p.x).hypot(depth) < radius + ORCHARD_SIDE_MARGIN
                 })
             })
     }
