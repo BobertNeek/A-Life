@@ -150,7 +150,7 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
             }),
         Page::Care => format!(
             "Select a creature or the ground. Open the apple and pick a food.{}\n\n\
-             The button beside the satchel changes as you garden. Select soil to plant, then water and pick. Select a nearby creature and click the pear to offer it.\n\n\
+             Select soil. Use the button beside the satchel to plant, water and pick. Select a nearby creature and click the pear to offer it. Or hold the ripe pear on the plant and drag it to the satchel.\n\n\
              Click the sprout on the top bar{} to open Garden. Click a pin or use the arrows, then click Visit Bed.\n\n\
              Open the speech bubble to type or pick words. Enter sends from the selected spot. Nearby creatures can hear you.\n\n\
              {} pauses or resumes life on the island.",
@@ -594,6 +594,7 @@ mod tests {
         assert!(hand.contains("portrait") && hand.contains("rename"));
         let care = contents(Page::Care, remap);
         assert!(care.contains("beside the satchel") && care.contains("click the pear to offer it"));
+        assert!(care.contains("hold the ripe pear") && care.contains("drag it to the satchel"));
         assert!(
             care.contains("sprout on the top bar to open Garden")
                 && care.contains("Click a pin")

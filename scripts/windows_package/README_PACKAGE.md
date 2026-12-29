@@ -36,12 +36,14 @@ Open **?** for the field guide and your current keys.
 - Click the sprout above to open **Garden**. Pick a pin or use the arrows,
   then click **Visit Bed**. **Find Soil** takes you to a planting spot.
   The button beside the satchel changes as you tend a bed. Use it to sow,
-  water sprouts and pick ripe pears. Resume play to let the plants grow.
-  If the bed is crowded, move loose items away from the frame.
+  water sprouts and pick the ripe pear. Resume play to let the plants grow.
+  Hold the pear on the plant to lift it, or click the pear on the toolbar
+  to set it beside the bed. Clear a landing spot if the bed is crowded.
 - After picking a pear, click **Find creature** if it appears or select a
-  nearby creature. Click the pear beside the satchel to offer it. To keep it
-  for later, hold the left button on the fruit and press **X**. Open the
-  satchel and click the pear to take it out.
+  nearby creature. Click the pear beside the satchel to offer it. If it stays
+  on the ground, use **Find pear** to look again. To save it for later, hold
+  the left button on the fruit and drag it to the satchel or press **X**.
+  Open the satchel and click the pear to take it out.
 - In **Shaper** (**F9** by default), click to start building. Hold the mouse button to
   finish faster. To help again later, select **Move**, then hold **Shift**
   and the left button on the unfinished building.
