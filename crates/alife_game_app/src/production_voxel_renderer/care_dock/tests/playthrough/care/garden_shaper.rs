@@ -47,7 +47,91 @@ pub(super) enum Step {
     Crown(u64),
     Mature(u64),
     Grown(u64),
-    UndoTree(u64),
+    ReleaseOak(Acorn),
+    FindAcorn(Acorn),
+    LiftAcorn(Acorn),
+    DragAcorn(Acorn),
+    Dropped(Acorn),
+    UndoTree(Acorn),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Acorn {
+    tree: u64,
+    id: WorldEntityId,
+    key: alife_world::PhysicalTrackingKey,
+}
+
+// Click the bottom of the visible landing tag, where its diamond points.
+// Compare in window coordinates against the same food projection used by the hand.
+fn acorn_tip(w: &mut World, id: WorldEntityId) -> Vec2 {
+    assert!(revisit::visible(w, |s| s == "Hearth acorn"), "missing acorn in hand view");
+    let window = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap();
+    let (scale, size) = (window.scale_factor(), window.size());
+    let (_, pose, node, _, _) = w
+        .query::<(&Name, &bevy::ui::UiGlobalTransform, &ComputedNode, &InheritedVisibility, &Children)>()
+        .iter(w)
+        .find(|(name, _, n, vis, children)| {
+            name.as_str() == "Grow landing"
+                && vis.get()
+                && !n.is_empty()
+                && children.iter().any(|e| w.get::<Text>(e).is_some_and(|t| t.0 == "Hearth acorn"))
+        })
+        .expect("visible Hearth acorn landing tag");
+    let tip = pose.affine().transform_point2(Vec2::Y * node.size().y * 0.5) / scale;
+    let center = live_food_projection::care_object_center(
+        scene(w).entity(id).unwrap(),
+        true,
+        w.resource::<creature_grounding::RenderedTerrainSurface>(),
+    );
+    let projected = position(w, center);
+    assert!(tip.cmpge(Vec2::ZERO).all() && tip.cmplt(size).all());
+    assert!(tip.distance(projected) < 2., "marker {tip:?} missed acorn {id:?} at {projected:?}");
+    tip
+}
+
+// Stay west of the Studio search area and the brick path, in the same oak shot.
+fn acorn_spot(w: &mut World) -> Vec2 {
+    let (cam, pose) =
+        w.query_filtered::<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>().single(w).unwrap();
+    let view = cam.logical_viewport_rect().unwrap();
+    let world = scene(w);
+    let objects = world.object_snapshot_map();
+    let village = world.village_snapshot();
+    for x in (78..=81).rev() {
+        for z in (189..=194).rev() {
+            let (x, z) = (x as f32 + 0.5, z as f32 + 0.5);
+            if world.terrain().unwrap().walkable(x, z)
+                && world.island_water_at(x, z).is_none()
+                && village.pieces.values().all(|p| p.distance(x, z) > 0.8)
+                && objects.values().all(|o| o.consumed || (o.position.x - x).hypot(o.position.z - z) > o.radius + 0.8)
+            {
+                let Ok(pixel) = cam.world_to_viewport(pose, ground(w, x, z)) else { continue };
+                let uv = (pixel - view.min) / view.size();
+                if (0.12..0.88).contains(&uv.x) && (0.15..0.80).contains(&uv.y) {
+                    return pixel;
+                }
+            }
+        }
+    }
+    panic!("no open ground in the oak view west of Studio")
+}
+
+fn check_harvest(w: &mut World, acorn: Acorn, cursor: Vec2) {
+    let world = scene(w);
+    assert!(world.player_held_object().is_none() && w.resource::<god_hand::HandInteraction>().held.is_none());
+    let object = world.entity(acorn.id).expect("gathered acorn vanished");
+    assert_eq!(object.tracking_key, acorn.key);
+    assert_eq!(object.kind, WorldObjectKind::Food);
+    assert!(!object.consumed && object.carried_by.is_none());
+    let food = world.island_food(acorn.id).unwrap();
+    assert_eq!(food.variety, alife_world::FoodVariety::HearthAcorn);
+    assert!(food.stage == alife_world::FoodStage::Fresh && food.bites_left > 0);
+    let p = feet(w, acorn.id);
+    assert!(
+        (p.y - ground(w, p.x, p.z).y).abs() < 0.01 && position(w, p).distance(cursor) < 2.,
+        "bad set-down at {p:?}"
+    );
 }
 
 pub(super) fn finish(w: &World, x: f32) -> Option<u8> {
@@ -886,6 +970,7 @@ impl Walk {
                 assert_eq!(world.village_snapshot().latest(), tree);
                 let acorn = world.entity_id(&format!("village-fruit-{tree}")).expect("oak dropped food");
                 assert_eq!(world.island_food(acorn).unwrap().visible_variety(), alife_world::FoodVariety::HearthAcorn);
+                let harvest = Acorn { tree, id: acorn, key: world.entity(acorn).unwrap().tracking_key };
                 if !visible_hint(w, "Acorn dropped / Release") {
                     self.missed_cues.push("mature oak dropped an acorn without a harvest and release hint");
                 }
@@ -895,10 +980,83 @@ impl Walk {
                 eprintln!("held Grow through maturity for oak {tree}, food {acorn:?}");
                 oak_shot(w, tree, "12b-acorn");
                 c.button = None;
-                UndoTree(tree)
+                ReleaseOak(harvest)
             }
-            UndoTree(tree) => {
+            ReleaseOak(acorn) => {
+                if self.frames < 2 {
+                    return wait;
+                }
+                assert!(w.resource::<shaper::Tray>().active() && c.button.is_none());
+                if !revisit::visible(w, |s| s.contains("Esc") && s.contains("drag")) {
+                    self.missed_cues.push("released oak missing Esc and drag instructions");
+                }
+                acorn_tip(w, acorn.id);
+                shot(w, "12c-acorn-release");
+                c.tap(KeyCode::Escape);
+                FindAcorn(acorn)
+            }
+            FindAcorn(acorn) => {
+                if self.frames < 2 {
+                    return wait;
+                }
+                assert!(
+                    paused(w)
+                        && !w.resource::<shaper::Tray>().active()
+                        && !menu::is_open(w.resource::<menu::MenuState>())
+                );
+                assert_eq!(scene(w).entity_id(&format!("village-fruit-{}", acorn.tree)), Some(acorn.id));
+                c.at = acorn_tip(w, acorn.id);
+                if self.frames == 2 {
+                    return wait;
+                }
+                assert_eq!(hover, Some(acorn.id), "landing tip did not pick its acorn");
+                shot(w, "12d-acorn-hand");
+                c.click(c.at);
+                LiftAcorn(acorn)
+            }
+            LiftAcorn(acorn) => {
+                if hand.is_none() {
+                    return wait;
+                }
+                assert_eq!(hand, Some(acorn.id));
+                assert_eq!(w.resource::<god_hand::HandInteraction>().held, hand);
+                DragAcorn(acorn)
+            }
+            DragAcorn(acorn) => {
+                assert_eq!(c.button, Some(MouseButton::Left));
+                assert_eq!(hand, Some(acorn.id));
+                if self.frames < 3 {
+                    if self.frames == 1 {
+                        assert!(!revisit::visible(w, |s| s == "Hearth acorn"), "marker survived pickup");
+                        c.at = acorn_spot(w);
+                    }
+                    return wait;
+                }
+                let grip = w.resource::<god_hand::HandInteraction>();
+                assert_eq!(grip.placement_valid, Some(true), "invalid acorn preview at {:?}", grip.ground);
+                let hit = grip.ground.unwrap();
+                assert!(hit.x < 82. && hit.xz().distance(feet(w, acorn.id).xz()) < 0.12);
+                shot(w, "12e-acorn-drag");
+                c.button = None;
+                Dropped(acorn)
+            }
+            Dropped(acorn) => {
+                check_harvest(w, acorn, c.at);
+                assert_eq!(scene(w).entity_id(&format!("village-picked-{}", acorn.tree)), Some(acorn.id));
+                if self.frames < 2 {
+                    return wait;
+                }
+                assert!(!revisit::visible(w, |s| s == "Hearth acorn"));
+                shot(w, "12f-acorn-down");
+                c.tap(KeyCode::F9);
+                UndoTree(acorn)
+            }
+            UndoTree(acorn) => {
+                let tree = acorn.tree;
+                assert!(w.resource::<shaper::Tray>().active());
                 if self.frames == 0 {
+                    assert_eq!(scene(w).village_snapshot().pieces[&tree].kind, "hearth_oak");
+                    assert!(scene(w).entity_id(&format!("village-{tree}")).is_some());
                     c.tap(KeyCode::ControlLeft);
                     c.tap(KeyCode::KeyZ);
                     return wait;
@@ -911,6 +1069,13 @@ impl Walk {
                 }
                 assert!(!revisit::visible(w, |s| s == "Hearth acorn"));
                 assert!(scene(w).entity_id(&format!("village-fruit-{tree}")).is_none());
+                assert!(scene(w).entity_id(&format!("village-{tree}")).is_none());
+                assert!(scene(w).entity_id(&format!("village-picked-{tree}")).is_none());
+                assert_eq!(scene(w).entity_id(&format!("harvest-{}", acorn.id.raw())), Some(acorn.id));
+                check_harvest(w, acorn, c.at);
+                let pear = self.fruit.unwrap();
+                assert_eq!(scene(w).island_dressing_state().unwrap().satchel[&pear.raw()].object.id, pear);
+                assert_eq!(village.pieces[&self.building].kind, "wind_chime_arch");
                 assert_eq!(finish(w, 92.), Some(1));
                 assert!(ground(w, 91., 191.).y > self.height);
                 c.tap(KeyCode::Escape);
