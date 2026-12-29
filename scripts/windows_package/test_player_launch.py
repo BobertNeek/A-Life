@@ -22,13 +22,13 @@ class PlayerLaunch(unittest.TestCase):
         self.root = self.package / "player data"
         self.root.mkdir()
 
-    def command(self, *args, host=(), reject=False):
+    def command(self, *args, host=(), reject=False, dry=True):
         env = os.environ.copy()
         for name in ("ALIFE_RENDER_BENCHMARK_PATH", "ALIFE_GRAPHICS_CAPTURE_DIR", "ALIFE_BACKGROUND_RENDER"):
             env.pop(name, None)
         shell = [SHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", *host]
         result = subprocess.run(
-            [*shell, "-File", str(self.script), "-DryRun", "-UiSettings", str(self.root / "ux.json"), *args],
+            [*shell, "-File", str(self.script), *(["-DryRun"] if dry else []), "-UiSettings", str(self.root / "ux.json"), *args],
             cwd=self.package, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=30, check=False,
         )
@@ -38,6 +38,32 @@ class PlayerLaunch(unittest.TestCase):
             return output
         self.assertEqual(result.returncode, 0, output)
         return next(line for line in output.splitlines() if line.startswith("& "))
+
+    def test_play_announces_the_actual_world_choice_before_startup(self):
+        # The empty fixture has no executable. Exercise ordinary Play through
+        # its first message without starting a renderer or creating a save.
+        def opening(*args):
+            lines = self.command("-Play", *args, reject=True, dry=False)
+            self.assertIn("package executable is missing", lines)
+            return lines.split("package executable is missing")[0]
+
+        first = opening()
+        self.assertIn("Creating your first Island", first)
+        self.assertIn("Keep this window open", first)
+        self.assertIn("Press ? for the field guide", first)
+        self.assertNotIn("failure stops learned actions", first)
+        self.assertNotIn("Package command:", first)
+        self.assertFalse(list(self.root.iterdir()))
+
+        (self.root / "world-slots").mkdir()
+        missing = opening()
+        self.assertIn("Looking for saved Worlds", missing)
+        self.assertNotIn("Creating your first Island", missing)
+        (self.root / "phase3-new-game-22.json").write_bytes(b"preserve")
+        self.assertIn("Opening your last saved Island", opening())
+        smoke = opening("-SmokeSeconds", "1")
+        self.assertNotIn("Keep this window open", smoke)
+        self.assertIn("Package command:", smoke)
 
     def test_ordinary_play_marks_only_automatic_resume(self):
         self.assertIn("--new-game --seed ", self.command("-Play"))

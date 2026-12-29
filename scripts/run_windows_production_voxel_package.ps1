@@ -109,6 +109,7 @@ if ($PSBoundParameters.ContainsKey("ResumeSeed") -and $ResumeSeed -eq 0) {
     throw "-ResumeSeed must be nonzero."
 }
 $PlayerLaunch = $false
+$InteractivePlay = $false
 if ($Play) {
     if ($NewGame -or $ResumeSeed -or $Seed -or $Founder -or $Population) {
         throw "-Play automatically selects the last Island. Use -NewGame or -ResumeSeed separately."
@@ -134,11 +135,12 @@ if ($Play) {
         }
         $NewGame = -not $PriorIsland -and -not (Test-Path -LiteralPath (Join-Path $DataRoot 'world-slots'))
     }
-    $PlayerLaunch = -not $NewGame -and -not $Preflight -and -not $RecordPerformance -and
+    $InteractivePlay = -not $Preflight -and -not $RecordPerformance -and
         $SmokeSeconds -eq 0 -and $RunMode -ne 'headless-max' -and
         -not $env:ALIFE_RENDER_BENCHMARK_PATH -and -not $env:ALIFE_GRAPHICS_CAPTURE_DIR -and
         $env:ALIFE_BACKGROUND_RENDER -ne '1' -and
         -not ([Environment]::GetCommandLineArgs() -match '^([-/]noni(nteractive)?|Hidden)$')
+    $PlayerLaunch = $InteractivePlay -and -not $NewGame
     if (-not $NewGame -and -not $ResumeSeed -and -not $PlayerLaunch) {
         throw "Launcher Island is missing. Use interactive Play to choose a saved World."
     }
@@ -212,22 +214,37 @@ if ($Preflight) {
     $AppArgs += "--dry-run"
 }
 
-Write-Host "Qualia - private Windows candidate"
-Write-Host "Executable: $Exe"
-Write-Host "Manifest: $Manifest"
 if (-not $ProfileLabel) { $ProfileLabel = $Profile }
-Write-Host "Profile: $ProfileLabel"
-Write-Host "Minimum fallback profile: $FallbackProfile"
-Write-Host "Brain policy requested: $BrainPolicy"
-Write-Host "GPU authority diagnostics: failure stops learned actions"
-Write-Host "Island save directory: $DataRoot"
-Write-Host "Player settings: $PlayerSettings"
-Write-Host "Crash summary path on failure: $CrashSummaryPath"
-Write-Host "Package command:"
-$Quoted = (@($Exe) + $AppArgs) | ForEach-Object {
-    if ($_ -match "[\s'`"]") { "'" + ($_ -replace "'", "''") + "'" } else { $_ }
+if ($InteractivePlay -and -not $DryRun) {
+    Write-Host "Qualia"
+    if ($NewGame) {
+        Write-Host "Creating your first Island with four creatures..."
+    } elseif ($ResumeSeed) {
+        Write-Host "Opening your last saved Island..."
+    } else {
+        Write-Host "Looking for saved Worlds..."
+    }
+    Write-Host "Keep this window open while you play. The game opens in a separate window."
+    if ($NewGame -or $ResumeSeed) {
+        Write-Host "Choose Play to enter the Island. Press ? for the field guide."
+    }
+} else {
+    Write-Host "Qualia - private Windows candidate"
+    Write-Host "Executable: $Exe"
+    Write-Host "Manifest: $Manifest"
+    Write-Host "Profile: $ProfileLabel"
+    Write-Host "Minimum fallback profile: $FallbackProfile"
+    Write-Host "Brain policy requested: $BrainPolicy"
+    Write-Host "GPU authority diagnostics: failure stops learned actions"
+    Write-Host "Island save directory: $DataRoot"
+    Write-Host "Player settings: $PlayerSettings"
+    Write-Host "Crash summary path on failure: $CrashSummaryPath"
+    Write-Host "Package command:"
+    $Quoted = (@($Exe) + $AppArgs) | ForEach-Object {
+        if ($_ -match "[\s'`"]") { "'" + ($_ -replace "'", "''") + "'" } else { $_ }
+    }
+    Write-Host ("& " + ($Quoted -join " "))
 }
-Write-Host ("& " + ($Quoted -join " "))
 
 if ($DryRun) {
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
@@ -266,10 +283,10 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
         [System.Runtime.InteropServices.OSPlatform]::Windows
     )) {
     if ($EffectiveGraphicsBackend -eq "existing") {
-        Write-Host "Graphics backend: respecting existing WGPU_BACKEND=$env:WGPU_BACKEND"
+        if (-not $InteractivePlay) { Write-Host "Graphics backend: respecting existing WGPU_BACKEND=$env:WGPU_BACKEND" }
     } elseif ($EffectiveGraphicsBackend -ne "auto") {
         $env:WGPU_BACKEND = $EffectiveGraphicsBackend
-        Write-Host "Graphics backend: WGPU_BACKEND=$EffectiveGraphicsBackend"
+        if (-not $InteractivePlay) { Write-Host "Graphics backend: WGPU_BACKEND=$EffectiveGraphicsBackend" }
     }
 }
 
