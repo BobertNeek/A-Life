@@ -18,8 +18,10 @@ pub(super) struct Stage {
     motes: Vec<Entity>,
     bead: Option<Handle<Mesh>>,
     wet: BTreeMap<Entity, firing::Batch>,
+    nursery: growth::Nursery,
 }
 mod firing;
+mod growth;
 pub(super) fn install(app: &mut App) {
     firing::install(app);
 }
@@ -63,7 +65,7 @@ fn pose(p: &Piece, s: &alife_world::TerrainSurface, progress: f32) -> Transform 
         y
     };
     let ease = progress * progress * (3. - 2. * progress);
-    let scale = if p.plant() {
+    let scale = if p.plant() && !p.tree() {
         let bud = (progress * std::f32::consts::PI).sin();
         let h = 0.13 + 0.87 * ease;
         rotation *= Quat::from_rotation_z(0.12 * bud * (progress * 11. + p.x).sin());
@@ -182,6 +184,7 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
             true
         } else {
             stage.wet.remove(e);
+            stage.nursery.discard(*e);
             let _ = world.despawn(*e);
             false
         }
@@ -234,6 +237,9 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
                     stage.wet.remove(e);
                 }
             }
+            if p.tree() {
+                stage.nursery.project(world, *e, &p.kind, progress);
+            }
             if p.plant() && progress < 1. {
                 for i in 0..3 {
                     let u = (clock * 0.65 + i as f32 * 0.618 + id as f32 * 0.13).fract();
@@ -245,6 +251,7 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
             }
         }
     }
+    stage.nursery.finish_frame();
     let t = world.resource::<Tray>();
     let open = t.open
         && !t.block
@@ -305,7 +312,20 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
     }
     let plant = point.and_then(|at| match tool {
         Tool::Grow(i) if growing => {
-            Some(Piece { kind: FLORA[i.saturating_sub(1)].into(), x: at.x, z: at.z, yaw: 0., scale: 1., born: 0 })
+            // Hovering a planted spot tends the existing plant. Leave it
+            // visible instead of laying a second preview on top of it.
+            let covered = stage
+                .village
+                .as_ref()
+                .is_some_and(|v| v.pieces.values().any(|p| p.plant() && p.distance(at.x, at.z) < 0.4));
+            (!covered).then(|| Piece {
+                kind: FLORA[i.saturating_sub(1)].into(),
+                x: at.x,
+                z: at.z,
+                yaw: 0.,
+                scale: 1.,
+                born: 0,
+            })
         }
         _ => None,
     });
@@ -318,7 +338,8 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
     }
     if let Some(p) = model {
         if stage.ghost.is_none() {
-            stage.ghost = asset(world, p).map(|e| (e, p.kind.clone()));
+            let root = if p.tree() { Some(stage.nursery.preview(world, &p.kind)) } else { asset(world, p) };
+            stage.ghost = root.map(|e| (e, p.kind.clone()));
         }
         if let Some((e, _)) = &stage.ghost {
             let mut tf = pose(p, &s, 1.);

@@ -83,6 +83,9 @@ impl Piece {
     pub fn plant(&self) -> bool {
         FLORA.contains(&self.kind.as_str())
     }
+    pub fn tree(&self) -> bool {
+        is_tree(&self.kind)
+    }
     pub fn care(&self) -> Option<IslandCareKind> {
         authored(&self.kind)?.care()
     }
