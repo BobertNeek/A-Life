@@ -1002,6 +1002,7 @@ fn rejected_close_retains_retry_after_an_older_save_finishes_at_the_same_tick() 
     };
     assert_eq!(saved_name(), "Cedar");
     assert_eq!(app.world().resource::<Fvr05ProductionUxStateResource>().last_error, Some(error));
+    assert_heading(&mut app, Screen::QuitFailed, "Save file busy");
     click(&mut app, Action::Back);
     assert_eq!(app.world().resource::<MenuState>().screen, Screen::Main);
     assert_eq!(app.world().resource::<SaveFeedbackState>().kind, SaveBannerKind::Failed);
@@ -1241,6 +1242,116 @@ fn verified_manifest_rejects_directories_and_reparse_links() {
         assert_eq!(cat.slots.len(), 1);
         assert!(cat.unavailable.iter().any(|name| name == "World 2"), "{:?}", cat.unavailable);
     }
+}
+
+// Read-only observations for the fresh-process GPU playtest. Let the menu start and poll its own scan.
+#[cfg(feature = "production-voxel-frontend")]
+impl Shelf {
+    pub(in crate::production_voxel_renderer::menu) fn admitted_resume_digest(
+        &self,
+        seed: u64,
+        tick: Tick,
+    ) -> crate::GpuSaveManifestDigest {
+        assert_eq!(self.scans_started, 0);
+        assert!(self.catalog.slots.is_empty());
+        let [entry] = self.verified.entries.as_slice() else {
+            panic!("Resume admission must seed exactly one launcher proof before the first frame");
+        };
+        assert_eq!(entry.launcher_seed, Some(seed));
+        assert_eq!((entry.summary.seed, entry.summary.tick), (seed, tick.raw()));
+        entry.summary.digest.clone()
+    }
+
+    pub(in crate::production_voxel_renderer::menu) fn first_main_card(
+        &self,
+        newborn: alife_core::OrganismId,
+    ) -> Option<&SelectedSave> {
+        if self.scans_started == 0 || self.scan.is_some() {
+            return None;
+        }
+        assert_eq!(self.screen, Screen::Main);
+        assert_eq!(self.scans_started, 1);
+        assert_eq!((self.verified.cold_verifications, self.verified.fast_hits), (0, 1));
+        assert!(self.available(Action::Continue));
+        let [card] = self.catalog.slots.as_slice() else {
+            panic!("first Main scan must offer the reopened Island");
+        };
+        assert!(!card.managed);
+        assert!(card.residents.iter().any(|(id, _)| *id == newborn));
+        Some(&card.target)
+    }
+}
+
+// Exercise the launcher admission and real first Main scan without starting a GPU runtime.
+fn admitted_menu(root: &Path, current: &Path, save: &PortableSaveFile) -> App {
+    let mut launch =
+        crate::ProductionVoxelLaunchConfig::default_from_manifest(crate::default_environment_manifest_path()).unwrap();
+    launch.ui_settings_path = Some(root.join("settings.json"));
+    launch.app_launch.asset_root = root.to_owned();
+    launch.resume_island(save.deterministic_seed).unwrap();
+    assert_eq!(launch.app_launch.save_path, current);
+    let mut app = super::super::load_tests::input_app();
+    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().save_metadata.save_id.clone_from(&save.save_id);
+    configure_shelf(&mut app, root, current);
+    let mut resume = crate::production_voxel_frontend::open_verified_resume(&launch, root).unwrap();
+    VerifiedEntry::take_from_resume(&mut resume)
+        .expect("ordinary launcher save should produce a proof")
+        .install(&mut app);
+    app
+}
+
+#[test]
+fn first_main_scan_revalidates_the_admitted_island_without_cold_redecode() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let current = root.join("phase3-new-game-21.json");
+    let save = fixture_with_identity("original", 21, "phase3-new-game-21");
+    let digest = GpuDurableSaveManifest::publish_snapshot(&current, root, &save).unwrap().digest;
+    let mut app = admitted_menu(root, &current, &save);
+    settle(&mut app);
+    let shelf = app.world().resource::<Shelf>();
+    assert_eq!(shelf.catalog.slots[0].target.digest, digest);
+    assert_eq!((shelf.verified.cold_verifications, shelf.verified.fast_hits), (0, 1));
+    click(&mut app, Action::Continue);
+    let state = app.world().resource::<MenuState>();
+    assert_eq!(state.screen, Screen::ConfirmLoad);
+    assert_eq!(state.slot_to_load.as_ref().unwrap().digest, digest);
+    let verified = &app.world().resource::<Shelf>().verified;
+    assert_eq!((verified.cold_verifications, verified.fast_hits), (0, 2));
+}
+
+#[test]
+fn first_main_scan_cold_opens_a_replaced_or_damaged_launcher_after_admission() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let current = root.join("phase3-new-game-21.json");
+    let save = fixture_with_identity("original", 21, "phase3-new-game-21");
+    let original = GpuDurableSaveManifest::publish_snapshot(&current, root, &save).unwrap().digest;
+    modified(&current, 1);
+    let mut app = admitted_menu(root, &current, &save);
+    let replacement = GpuDurableSaveManifest::publish_snapshot(&current, root, &save).unwrap().digest;
+    assert_ne!(original, replacement);
+    modified(&current, 1);
+    settle(&mut app);
+    let shelf = app.world().resource::<Shelf>();
+    assert_eq!((shelf.verified.cold_verifications, shelf.verified.fast_hits), (1, 0));
+    assert_eq!(shelf.catalog.slots[0].target.digest, replacement);
+    drop(app);
+
+    let mut app = admitted_menu(root, &current, &save);
+    // Keep the pointer unchanged and preserve both journal length and mtime.
+    let header: serde_json::Value = serde_json::from_slice(&fs::read(&current).unwrap()).unwrap();
+    let journal = root.join(header["gpu_checkpoint_authority"]["journal"]["file_name"].as_str().unwrap());
+    let stamp = fs::metadata(&journal).unwrap().modified().unwrap();
+    let mut bytes = fs::read(&journal).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&journal, bytes).unwrap();
+    fs::File::options().write(true).open(&journal).unwrap().set_modified(stamp).unwrap();
+    settle(&mut app);
+    let shelf = app.world().resource::<Shelf>();
+    assert_eq!((shelf.verified.cold_verifications, shelf.verified.fast_hits), (1, 0));
+    assert!(shelf.catalog.slots.is_empty());
+    assert!(shelf.catalog.active_unavailable);
 }
 
 #[test]

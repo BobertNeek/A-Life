@@ -1172,23 +1172,38 @@ pub fn build_production_voxel_frontend_app_shell(
 }
 
 #[cfg(feature = "gpu-runtime")]
+struct AdmittedScene {
+    save: PortableSaveFile,
+    resume_card: Option<crate::production_voxel_renderer::menu::VerifiedEntry>,
+}
+
+#[cfg(feature = "gpu-runtime")]
 fn prepare_production_runtime(
     launch: &ProductionVoxelLaunchConfig,
 ) -> Result<
-    (ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, crate::GpuLiveBrainRuntime, PortableSaveFile),
+    (ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, crate::GpuLiveBrainRuntime, AdmittedScene),
     GameAppShellError,
 > {
     if matches!(launch.world_source, crate::ProductionWorldSource::NewGame { .. }) {
-        return crate::production_voxel_frontend::admit_production_new_game_with_save(launch, None);
+        let (admitted, summary, runtime, save) =
+            crate::production_voxel_frontend::admit_production_new_game_with_save(launch, None)?;
+        return Ok((admitted, summary, runtime, AdmittedScene { save, resume_card: None }));
     }
 
     if matches!(launch.world_source, crate::ProductionWorldSource::Resume { .. }) {
-        let (summary, save, durable, loaded) = crate::production_voxel_frontend::preflight_resume_with_durable(launch)?;
+        let (summary, save, mut resume) = crate::production_voxel_frontend::preflight_resume_with_durable(launch)?;
+        let resume_card = crate::production_voxel_renderer::menu::VerifiedEntry::take_from_resume(&mut resume);
         let mut runtime_launch = launch.app_launch.clone();
         runtime_launch.asset_root = summary.asset_root.clone();
-        let runtime =
-            restore_production_runtime_from_loaded(&runtime_launch, &save.config, &summary, durable, loaded, None)?;
-        return Ok((launch.clone(), summary, runtime, save));
+        let runtime = restore_production_runtime_from_loaded(
+            &runtime_launch,
+            &save.config,
+            &summary,
+            resume.durable,
+            resume.loaded,
+            None,
+        )?;
+        return Ok((launch.clone(), summary, runtime, AdmittedScene { save, resume_card }));
     }
 
     let (mut summary, save) = crate::production_voxel_frontend::preflight_with_save(launch)?;
@@ -1208,7 +1223,7 @@ fn prepare_production_runtime(
         }
         None => restore_production_runtime(&runtime_launch, &world_config, &summary, None)?,
     };
-    Ok((launch.clone(), summary, runtime, scene_save))
+    Ok((launch.clone(), summary, runtime, AdmittedScene { save: scene_save, resume_card: None }))
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -1346,7 +1361,7 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
     #[cfg_attr(not(feature = "gpu-runtime"), allow(unused_mut))] mut summary: crate::ProductionVoxelLaunchSummary,
     #[cfg(feature = "gpu-runtime")] mut runtime: crate::GpuLiveBrainRuntime,
     #[cfg(feature = "gpu-runtime")] confirmed_save: Option<PortableSaveFile>,
-    #[cfg(feature = "gpu-runtime")] preloaded_scene_save: Option<PortableSaveFile>,
+    #[cfg(feature = "gpu-runtime")] preloaded_scene_save: Option<AdmittedScene>,
 ) -> Result<(App, crate::ProductionVoxelLaunchSummary), GameAppShellError> {
     #[cfg(feature = "gpu-runtime")]
     let initial_runtime_settings = {
@@ -1508,11 +1523,12 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
     #[cfg(feature = "gpu-runtime")]
     let is_cold_confirmed = confirmed_save.is_some();
     #[cfg(feature = "gpu-runtime")]
-    let scene_save = confirmed_save
-        // Use the confirmed generation for presentation as well as cognition.
-        // Another writer may already have advanced the on-disk pointer.
-        .or(preloaded_scene_save)
-        .or_else(|| runtime.published_save_for_path(&summary.save_path).cloned());
+    let (scene_save, resume_card) = match (confirmed_save, preloaded_scene_save) {
+        // A confirmed generation wins even if the on-disk pointer has advanced.
+        (Some(save), _) => (Some(save), None),
+        (None, Some(scene)) => (Some(scene.save), scene.resume_card),
+        (None, None) => (runtime.published_save_for_path(&summary.save_path).cloned(), None),
+    };
     #[cfg(feature = "gpu-runtime")]
     {
         app.add_message::<ProductionCuratedFounderResetCommand>()
@@ -1559,6 +1575,10 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
     }
     #[cfg(not(feature = "gpu-runtime"))]
     crate::spawn_fvr03_production_voxel_scene(&mut app, &summary)?;
+    #[cfg(feature = "gpu-runtime")]
+    if let Some(card) = resume_card {
+        card.install(&mut app);
+    }
     #[cfg(feature = "gpu-runtime")]
     if !summary.dry_run && !launch.record_performance {
         live_tick_worker::install(&mut app);
@@ -1771,7 +1791,7 @@ fn run_prepared_window_with_scene_save(
     #[cfg(feature = "gpu-runtime")] summary: ProductionVoxelLaunchSummary,
     #[cfg(feature = "gpu-runtime")] runtime: crate::GpuLiveBrainRuntime,
     #[cfg(feature = "gpu-runtime")] confirmed_save: Option<PortableSaveFile>,
-    #[cfg(feature = "gpu-runtime")] preloaded_scene_save: Option<PortableSaveFile>,
+    #[cfg(feature = "gpu-runtime")] preloaded_scene_save: Option<AdmittedScene>,
 ) -> Result<crate::ProductionVoxelLaunchSummary, GameAppShellError> {
     #[cfg(feature = "gpu-runtime")]
     let (mut app, mut summary) = {

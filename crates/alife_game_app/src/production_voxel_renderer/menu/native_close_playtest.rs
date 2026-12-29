@@ -141,7 +141,7 @@ fn paused_quicksave_held_newborn_recovers_in_fresh_gpu_process_without_opening_d
 mod held_recovery {
     use super::super::{
         captures_input_state, handle_fvr05_production_ux_input, is_open, island_map, native_close, poll_quit,
-        MenuState, QuitRequest, Screen,
+        sanctuary::Shelf, MenuState, QuitRequest, Screen,
     };
     use crate::bevy_shell::{
         build_production_voxel_frontend_app_shell, LiveBrainPresentationFrameResource,
@@ -237,6 +237,7 @@ mod held_recovery {
     #[derive(Serialize, Deserialize)]
     struct NativeCloseReceipt {
         checkpoint: HeldReceipt,
+        save_content_digest: String,
         pre_close_quicksave_generation: u64,
         final_authority_generation: u64,
         expected_learning_tx: u64,
@@ -327,6 +328,8 @@ mod held_recovery {
     struct NativeCloseReopenDriver {
         session: PathBuf,
         receipt: NativeCloseReceipt,
+        save_path: PathBuf,
+        admitted_digest: crate::GpuSaveManifestDigest,
         opening_frames: u32,
         gameplay_frames: u32,
         stage: ReopenStage,
@@ -682,6 +685,7 @@ mod held_recovery {
         if reload {
             launch.world_source = crate::ProductionWorldSource::LoadExisting;
             launch.resume_island(HELD_SEED).unwrap();
+            assert_eq!(launch.world_source, crate::ProductionWorldSource::Resume { seed: HELD_SEED });
             assert!(same_path(&launch.app_launch.save_path, &save_path));
         } else {
             let manifest = alife_world::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path).unwrap();
@@ -1313,6 +1317,11 @@ mod held_recovery {
                     if state.opening_frames < 3 {
                         return;
                     }
+                    let Some(card) = w.resource::<Shelf>().first_main_card(state.receipt.checkpoint.organism_id) else {
+                        return;
+                    };
+                    assert!(same_path(&card.path, &state.save_path));
+                    assert_eq!(card.digest, state.admitted_digest);
                     let restored_tx = verify_restored_checkpoint(w, &state.receipt.checkpoint);
                     assert!(
                         restored_tx >= state.receipt.expected_learning_tx,
@@ -1574,6 +1583,7 @@ mod held_recovery {
                 creature_digests: saved.creatures.iter().map(|c| (c.organism_id, digest(c))).collect(),
                 assets_digest: digest(&saved.assets),
             },
+            save_content_digest: verified.digest.as_str().to_owned(),
             pre_close_quicksave_generation: pre_close_gen,
             final_authority_generation: final_gen,
             expected_learning_tx: nb_brain.learning_transaction_generation,
@@ -1596,7 +1606,7 @@ mod held_recovery {
             serde_json::from_slice(&std::fs::read(session.join("native-close-receipt.json")).unwrap()).unwrap();
         assert!(receipt.final_authority_generation > receipt.pre_close_quicksave_generation);
         assert_ne!(receipt.checkpoint.saved_ground_bits, receipt.checkpoint.raised_position_bits);
-        let (mut app, summary, _) = open_hidden_app(session, true);
+        let (mut app, summary, save_path) = open_hidden_app(session, true);
         assert!(summary.diagnostics.authoritative && summary.real_save_loaded && !summary.mock_data_source);
         assert!(summary.ui_settings.paused, "native close must persist paused launch settings");
         let world = app.world_mut();
@@ -1604,6 +1614,10 @@ mod held_recovery {
             is_open(world.resource::<MenuState>()),
             "fresh launch after native close must keep the normal opening menu"
         );
+        // Read the actual shell handoff before any menu update. The prior process already verified this save.
+        let admitted_digest =
+            world.resource::<Shelf>().admitted_resume_digest(HELD_SEED, receipt.checkpoint.saved_tick);
+        assert_eq!(admitted_digest.as_str(), receipt.save_content_digest);
         assert_released_native_close_state(world, &receipt.checkpoint, "post-load before first frame");
         assert_eq!(runtime(world).world().canonical_signature_digest().unwrap(), receipt.checkpoint.canonical_digest);
         let done = Finished::default();
@@ -1612,6 +1626,8 @@ mod held_recovery {
             .insert_resource(NativeCloseReopenDriver {
                 session: session.to_path_buf(),
                 receipt,
+                save_path,
+                admitted_digest,
                 opening_frames: 0,
                 gameplay_frames: 0,
                 stage: ReopenStage::OpeningMenu,

@@ -306,7 +306,8 @@ fn cold_load_then_confirm_another_world_with_a_malformed_profile() {
     drop(runtime);
     let launcher = original.save_path;
     let (_, loaded) = GpuDurableSaveManifest::open_loaded(&launcher, &assets).unwrap();
-    assert_eq!(scene_save, loaded.save, "New Game must hand the exact committed save to the scene");
+    assert!(scene_save.resume_card.is_none());
+    assert_eq!(scene_save.save, loaded.save, "New Game must hand the exact committed save to the scene");
     drop(scene_save);
     let first = slot(root.path(), 2);
     GpuDurableSaveManifest::publish_snapshot(&first, &assets, &loaded.save).unwrap();

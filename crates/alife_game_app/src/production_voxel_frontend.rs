@@ -1531,31 +1531,24 @@ fn is_unadmitted_birth_tick_newborn(world_tick: Tick, record: &alife_world::Worl
         && record.sleep_cycle_id() == 0
 }
 
-#[cfg(feature = "gpu-runtime")]
-fn open_verified_durable_save(
-    save_path: &Path,
-    asset_root: &Path,
-) -> Result<(GpuDurableSaveManifest, GpuLoadedSaveManifest), GameAppShellError> {
+fn check_save_pointer(save_path: &Path) -> Result<(), GameAppShellError> {
     let metadata = fs::symlink_metadata(save_path)?;
     if is_reparse_point(&metadata) || !metadata.is_file() {
         return Err(invalid("saved world pointer must be a regular file"));
     }
-    let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(save_path, asset_root)?;
-    manifest.published_journal_len(&loaded)?;
-    Ok((manifest, loaded))
+    Ok(())
 }
 
 fn read_verified_save(save_path: &Path, asset_root: &Path) -> Result<PortableSaveFile, GameAppShellError> {
+    check_save_pointer(save_path)?;
     #[cfg(feature = "gpu-runtime")]
     {
-        Ok(open_verified_durable_save(save_path, asset_root)?.1.into_save())
+        let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(save_path, asset_root)?;
+        manifest.published_journal_len(&loaded)?;
+        Ok(loaded.into_save())
     }
     #[cfg(not(feature = "gpu-runtime"))]
     {
-        let metadata = fs::symlink_metadata(save_path)?;
-        if is_reparse_point(&metadata) || !metadata.is_file() {
-            return Err(invalid("saved world pointer must be a regular file"));
-        }
         let _ = asset_root;
         Ok(PortableSaveFile::from_json_file(save_path)?)
     }
@@ -1611,35 +1604,48 @@ fn preflight_at(
     })
 }
 
+#[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
+pub(crate) struct VerifiedResume {
+    pub(crate) durable: GpuDurableSaveManifest,
+    pub(crate) loaded: GpuLoadedSaveManifest,
+    pub(crate) proof: Option<GpuVerifiedManifestProof>,
+}
+
+#[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
+pub(crate) fn open_verified_resume(
+    launch: &ProductionVoxelLaunchConfig,
+    asset_root: &Path,
+) -> Result<VerifiedResume, GameAppShellError> {
+    if !matches!(launch.world_source, ProductionWorldSource::Resume { .. }) {
+        return Err(invalid("Resume admission requires a launcher Island"));
+    }
+    let path = &launch.app_launch.save_path;
+    // Capture the proof from the same reads that validate the generation and its
+    // journal (including the legacy sibling). Never reopen to construct a card.
+    let (durable, loaded, proof) = check_save_pointer(path)
+        .and_then(|()| GpuDurableSaveManifest::open_verified_with_proof(path, asset_root).map_err(Into::into))
+        .map_err(|error| resume_pointer_mismatch_error(launch, path).unwrap_or(error))?;
+    launch.validate_resume(path, &loaded.save)?;
+    Ok(VerifiedResume { durable, loaded, proof })
+}
+
 /// Opens and validates a Resume target once through the durable manifest so
 /// preflight, GPU restore, and scene spawning reuse the same validated save.
 #[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
 pub(crate) fn preflight_resume_with_durable(
     launch: &ProductionVoxelLaunchConfig,
-) -> Result<
-    (ProductionVoxelLaunchSummary, PortableSaveFile, GpuDurableSaveManifest, GpuLoadedSaveManifest),
-    GameAppShellError,
-> {
+) -> Result<(ProductionVoxelLaunchSummary, PortableSaveFile, VerifiedResume), GameAppShellError> {
     let resolved_asset_root =
         crate::resolve_save_asset_root(&launch.app_launch.save_path, &launch.app_launch.asset_root);
     let mut opened = None;
     let (summary, production_save) = preflight_source_inner(launch, &resolved_asset_root, true, false, || {
-        let (durable, loaded) = match open_verified_durable_save(&launch.app_launch.save_path, &resolved_asset_root) {
-            Ok(pair) => pair,
-            Err(error) => {
-                if let Some(mismatch) = resume_pointer_mismatch_error(launch, &launch.app_launch.save_path) {
-                    return Err(mismatch);
-                }
-                return Err(error);
-            }
-        };
-        launch.validate_resume(&launch.app_launch.save_path, &loaded.save)?;
-        let save = loaded.save.clone();
-        opened = Some((durable, loaded));
+        let resume = open_verified_resume(launch, &resolved_asset_root)?;
+        let save = resume.loaded.save.clone();
+        opened = Some(resume);
         Ok(save)
     })?;
-    let (durable, loaded) = opened.ok_or_else(|| invalid("Resume preflight did not load a durable save"))?;
-    Ok((summary, production_save, durable, loaded))
+    let resume = opened.ok_or_else(|| invalid("Resume preflight did not load a durable save"))?;
+    Ok((summary, production_save, resume))
 }
 
 #[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
@@ -3023,7 +3029,9 @@ mod tests {
             } else {
                 GpuDurableSaveManifest::publish_snapshot(path, &owned, &empty).unwrap();
             }
-            let (summary, scene, _durable, loaded) = preflight_resume_with_durable(&launch).unwrap();
+            let (summary, scene, resume) = preflight_resume_with_durable(&launch).unwrap();
+            assert!(resume.proof.is_some());
+            let loaded = resume.loaded;
             assert_eq!(summary.asset_root, owned);
             assert_eq!(loaded.save, empty);
             assert_eq!(summary.effective_population, 0);

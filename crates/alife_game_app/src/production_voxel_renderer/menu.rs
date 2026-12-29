@@ -22,7 +22,7 @@ use bevy::input::{keyboard::KeyboardInput, ButtonState};
 use bevy::prelude::*;
 use bevy::ui::{BorderColor, BorderRadius, FocusPolicy, UiRect};
 #[cfg(feature = "gpu-runtime")]
-pub(crate) use sanctuary::{breed_eligible, promote_breed, recovery_world_paths};
+pub(crate) use sanctuary::{breed_eligible, promote_breed, recovery_world_paths, VerifiedEntry};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Screen {
@@ -341,6 +341,7 @@ pub(crate) struct MenuState {
     load_phase: LoadPhase,
     load_origin: Screen,
     delete_origin: Screen,
+    quit_failure_heading: Option<&'static str>,
     pointer_confirm_armed: bool,
     nav_stick_held: bool,
     key_reader: MessageCursor<KeyboardInput>,
@@ -445,6 +446,15 @@ impl MenuState {
             self.quit = None;
             ux.manual_save_rejected = true;
         }
+        // The ordinary save banner is hidden behind the quit dialog.
+        // Keep the reason tied to the same request even if a prior save finishes.
+        self.quit_failure_heading = if super::save_feedback::out_of_space(&message) {
+            Some("Free disk space, then try again.\nQuitting now loses unsaved changes.")
+        } else if super::save_feedback::file_busy(&message) {
+            Some("Save file busy. Try again shortly.\nQuitting now loses unsaved changes.")
+        } else {
+            None
+        };
         ux.last_error = Some(message);
         if persistence == QuitPersistence::Stopped {
             ux.last_action = "Session stopped. Unable to save.".into();
@@ -1267,7 +1277,7 @@ fn spawn_ui(world: &mut World) {
                         }
                         Screen::Garden => garden_survey::mount(panel, &glyphs.sow),
                         Screen::Photos => field_camera::paper(panel, &glyphs.shutter),
-                        Screen::Recovery => {
+                        Screen::Recovery | Screen::QuitFailed => {
                             panel.spawn((
                                 SaveHeading(screen),
                                 paper::text(title, 16.0),
@@ -1275,7 +1285,7 @@ fn spawn_ui(world: &mut World) {
                                 TextLayout::justify(Justify::Center),
                             ));
                         }
-                        Screen::QuitSaving | Screen::QuitFailed | Screen::QuitStopped | Screen::Stopped => {
+                        Screen::QuitSaving | Screen::QuitStopped | Screen::Stopped => {
                             panel.spawn((
                                 paper::text(title, 16.0),
                                 Node { width: Val::Percent(100.0), ..default() },
@@ -2512,6 +2522,10 @@ pub(crate) fn ui_layout_size(world: &mut World) -> Vec2 {
 fn adapt_layout(world: &mut World, mut cached: Local<Option<(Screen, MenuLayout)>>) {
     let size = ui_layout_size(world);
     let screen = world.resource::<MenuState>().screen;
+    if screen == Screen::QuitFailed {
+        let heading = world.resource::<MenuState>().quit_failure_heading.unwrap_or(QUIT_WARNING);
+        set_save_heading(world, screen, heading);
+    }
     if matches!(
         screen,
         Screen::Closed

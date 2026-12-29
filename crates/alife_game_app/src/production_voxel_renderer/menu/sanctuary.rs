@@ -65,10 +65,10 @@ struct VerifiedSummary {
 
 #[cfg(feature = "gpu-runtime")]
 impl VerifiedSummary {
-    fn from_loaded(loaded: crate::GpuLoadedSaveManifest) -> Self {
+    fn from_loaded(loaded: &crate::GpuLoadedSaveManifest) -> Self {
         let (day, residents) = slot_details(&loaded.save);
         let (seed, tick) = (loaded.save.deterministic_seed, loaded.save.world.tick.raw());
-        Self { seed, tick, digest: loaded.digest, day, residents }
+        Self { seed, tick, digest: loaded.digest.clone(), day, residents }
     }
 
     fn into_slot(self, path: &Path, managed: bool, name: String) -> Slot {
@@ -79,10 +79,25 @@ impl VerifiedSummary {
 
 #[cfg(feature = "gpu-runtime")]
 #[derive(Clone)]
-struct VerifiedEntry {
+pub(crate) struct VerifiedEntry {
     launcher_seed: Option<u64>,
     proof: crate::GpuVerifiedManifestProof,
     summary: VerifiedSummary,
+}
+
+#[cfg(feature = "gpu-runtime")]
+impl VerifiedEntry {
+    pub(crate) fn take_from_resume(resume: &mut crate::production_voxel_frontend::VerifiedResume) -> Option<Self> {
+        let proof = resume.proof.take()?;
+        let summary = VerifiedSummary::from_loaded(&resume.loaded);
+        Some(Self { launcher_seed: Some(summary.seed), proof, summary })
+    }
+
+    pub(crate) fn install(self, app: &mut App) {
+        // Seed only the cache. The first scan still ranks all paths and must
+        // revalidate this proof and launcher seed before offering Continue.
+        app.world_mut().resource_mut::<Shelf>().verified.upsert(self);
+    }
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -137,7 +152,7 @@ impl VerifiedSaves {
             self.evict(path);
             return None;
         }
-        let summary = VerifiedSummary::from_loaded(loaded);
+        let summary = VerifiedSummary::from_loaded(&loaded);
         if let Some(proof) = proof {
             self.upsert(VerifiedEntry { proof, launcher_seed, summary: summary.clone() });
         } else {
@@ -501,7 +516,7 @@ fn slot_details(save: &PortableSaveFile) -> (u64, Vec<(alife_core::OrganismId, S
 #[cfg(feature = "gpu-runtime")]
 fn verified_save(path: &Path, managed: bool, assets: &Path) -> Result<SelectedSave, String> {
     let loaded = verified_manifest(path, assets).map_err(|e| e.to_string())?;
-    let save = VerifiedSummary::from_loaded(loaded);
+    let save = VerifiedSummary::from_loaded(&loaded);
     let name = slot_name(path, managed, true);
     Ok(selected_save(path, &name, save.seed, save.tick, save.day, save.residents.len(), save.digest))
 }
