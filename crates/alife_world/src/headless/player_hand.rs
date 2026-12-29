@@ -13,6 +13,12 @@ pub struct PlayerHold {
     pub last_ground: Vec3f,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReleaseTo {
+    Ground,
+    Satchel,
+}
+
 fn is_original_player_chime(object: &WorldObject, registered_id: Option<WorldEntityId>) -> bool {
     object.kind == WorldObjectKind::ActivityToy
         && object.label == ORIGINAL_CHIME
@@ -334,6 +340,12 @@ impl HeadlessWorld {
         Ok(raised)
     }
     pub fn release_player_hold(&mut self) -> Result<Option<WorldEntityId>, ScaffoldContractError> {
+        self.release_player_hold_to(ReleaseTo::Ground)
+    }
+    pub(super) fn release_player_hold_to(
+        &mut self,
+        destination: ReleaseTo,
+    ) -> Result<Option<WorldEntityId>, ScaffoldContractError> {
         let Some(hold) = self.player_hold.clone() else {
             return Ok(None);
         };
@@ -344,7 +356,7 @@ impl HeadlessWorld {
         }
         if self.entity(hold.object_id).is_some() {
             self.set_player_object_position(hold.object_id, hold.last_ground)?;
-            self.mark_picked_produce(hold.object_id);
+            self.finish_village_pickup(hold.object_id, destination);
         }
         self.player_hold = None;
         Ok(Some(hold.object_id))

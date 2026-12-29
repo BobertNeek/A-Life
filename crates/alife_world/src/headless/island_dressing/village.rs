@@ -1,5 +1,6 @@
 //! Saved instances, earthworks and planting. Undo reconciles a design with
 //! the living world. It never loads an old simulation or restores a brain.
+use super::super::player_hand::ReleaseTo;
 use super::*;
 use crate::sanctuary::Building;
 use crate::shaping::{self as land, Brush, Relief, Span, Water};
@@ -728,11 +729,32 @@ impl HeadlessWorld {
 
     // Record the transfer on successful set-down, including the release
     // inside store_held_item. A failed pickup never changes ownership.
-    pub(in crate::headless) fn mark_picked_produce(&mut self, fruit: WorldEntityId) {
-        let Some(o) = self.entity(fruit).filter(|o| o.kind == WorldObjectKind::Food) else { return };
+    pub(in crate::headless) fn finish_village_pickup(&mut self, item: WorldEntityId, destination: ReleaseTo) {
+        let Some(o) = self.entity(item) else { return };
+        if let Some(care) =
+            self.island_care(item).filter(|c| matches!(c.kind, IslandCareKind::Lantern | IslandCareKind::Nest))
+        {
+            // Like storage, carrying a finished prop away releases its footprint.
+            // A lift and release in place still belongs to the building.
+            let Some(v) = self.village() else { return };
+            let Some((&id, _)) = v.pieces.iter().find(|&(&id, p)| {
+                p.kind == care.kind.asset()
+                    && (destination == ReleaseTo::Satchel || (p.x, p.z) != (o.position.x, o.position.z))
+                    && piece_label(id, p) == o.label
+            }) else {
+                return;
+            };
+            let v = Arc::make_mut(self.dressing_mut().village.as_mut().unwrap());
+            v.pieces.remove(&id);
+            v.revision = v.revision.wrapping_add(1);
+            return;
+        }
+        if o.kind != WorldObjectKind::Food {
+            return;
+        }
         let Some(id) = o.label.strip_prefix("village-fruit-").and_then(|s| s.parse::<u64>().ok()) else { return };
         if self.village().is_some_and(|v| v.pieces.contains_key(&id)) {
-            self.relabel_produce(fruit, format!("village-picked-{id}"));
+            self.relabel_produce(item, format!("village-picked-{id}"));
         }
     }
 
@@ -749,14 +771,34 @@ impl HeadlessWorld {
     }
 
     pub fn restore_village(&mut self, design: Arc<Village>) -> Result<(), &'static str> {
-        if self.island_dressing_state().is_none_or(|s| s.editing_ball.is_some()) || self.player_held_object().is_some()
-        {
-            return Err("Put down the held object first");
-        }
+        let state = self
+            .island_dressing_state()
+            .filter(|s| s.editing_ball.is_none() && self.player_held_object().is_none())
+            .ok_or("Put down the held object first")?;
         let mut staged = self.clone();
         let mut v = (*design).clone();
         let old = self.village_snapshot();
         v.revision = old.revision.wrapping_add(1);
+        // A collected prop still owns its label, whether loose or packed.
+        // History must neither pull it back nor build a second copy.
+        v.pieces.retain(|&id, p| {
+            if old.pieces.contains_key(&id) || !matches!(p.kind.as_str(), "camp_lantern" | "woven_nest_bed") {
+                return true;
+            }
+            let label = piece_label(id, p);
+            self.entity_id(&label).is_none() && !state.satchel.values().any(|item| item.object.label == label)
+        });
+        // Undoing the original placement must not give the next build the
+        // loose object's label. Ordinary removed pieces can still reuse IDs.
+        if v.next < old.next {
+            let live = state.care.keys().filter_map(|id| self.objects.get(id).map(|o| &o.label));
+            let packed = state.satchel.values().map(|item| &item.object.label);
+            for id in live.chain(packed).filter_map(|label| label.strip_prefix("village-")?.parse::<u64>().ok()) {
+                if id < old.next && !old.pieces.contains_key(&id) {
+                    v.next = v.next.max(id + 1);
+                }
+            }
+        }
         v.growth.retain(|id, _| v.pieces.contains_key(id));
         v.forming.retain(|id, _| v.pieces.contains_key(id));
         for (&id, p) in &v.pieces {
@@ -2600,6 +2642,76 @@ mod tests {
             let restored = loaded.entity(entity).unwrap();
             assert_eq!((restored.position.x, restored.position.z), (original.x, original.z));
             assert_eq!(restored.grounded_physical.velocity, Vec3f::ZERO);
+        }
+    }
+
+    #[test]
+    fn packing_an_original_prop_without_moving_it_releases_its_plot_across_history() {
+        let mut w = world();
+        for kind in ["camp_lantern", "woven_nest_bed"] {
+            let original = w.village_snapshot();
+            let (&piece, p) = original.pieces.iter().find(|(_, p)| p.kind == kind).unwrap();
+            let label = piece_label(piece, p);
+            let id = w.entity_id(&label).unwrap();
+            let key = w.entity(id).unwrap().tracking_key;
+            w.begin_player_hold(id).unwrap();
+            w.store_held_item(id).unwrap();
+            assert!(!w.village_snapshot().pieces.contains_key(&piece));
+            w.restore_village(original).unwrap();
+            assert!(!w.village_snapshot().pieces.contains_key(&piece));
+            assert!(w.entity_id(&label).is_none());
+            assert_eq!(w.island_dressing_state().unwrap().satchel[&id.raw()].object.tracking_key, key);
+        }
+    }
+
+    #[test]
+    fn shaper_history_does_not_reclaim_loose_or_stored_care() {
+        for (kind, pack) in [("camp_lantern", true), ("woven_nest_bed", false)] {
+            let mut w = world();
+            let p = free(&w, kind);
+            let before = w.shape_island(Shape::Place(p.clone(), None)).unwrap();
+            let id = w.village_snapshot().latest();
+            w.advance_shaping(Village::duration(&p), None, None).unwrap();
+            let label = piece_label(id, &p);
+            let item = w.entity_id(&label).unwrap();
+            let key = w.entity(item).unwrap().tracking_key;
+            w.begin_player_hold(item).unwrap();
+            assert_eq!(w.release_player_hold().unwrap(), Some(item));
+            let turned = Piece { yaw: p.yaw + std::f32::consts::PI, ..p.clone() };
+            let undo = w.shape_island(Shape::Place(turned, Some(id))).unwrap();
+            let rotated = w.village_snapshot();
+            let resident = w.entity(w.organism_entity_ids()[0].1).unwrap().position;
+            let at = w.safe_spot(&w.village_snapshot(), item, resident, w.entity(item).unwrap().radius).unwrap();
+
+            w.begin_player_hold(item).unwrap();
+            if pack {
+                w.store_held_item(item).unwrap();
+                w.restore_village(undo.clone()).unwrap();
+                assert!(w.entity_id(&label).is_none());
+                assert!(!w.village_snapshot().pieces.contains_key(&id));
+                w.take_stored_item(item, Some(at)).unwrap();
+            }
+            assert_eq!(w.player_held_object(), Some(item));
+            w.move_player_hold(at).unwrap();
+            assert_eq!(w.release_player_hold().unwrap(), Some(item));
+            assert!(w.preview_piece(&p, None).is_ok());
+            if !pack {
+                w.restore_village(undo).unwrap();
+            }
+            assert!(!w.village_snapshot().pieces.contains_key(&id));
+            assert_eq!(w.entity(item).unwrap().position, at);
+
+            w.restore_village(rotated).unwrap();
+            assert!(!w.village_snapshot().pieces.contains_key(&id));
+            assert_eq!(w.entity_id(&label), Some(item));
+            assert_eq!(w.entity(item).unwrap().position, at);
+            w.restore_village(before).unwrap();
+            w.shape_island(Shape::Place(p.clone(), None)).unwrap();
+            let replacement = w.village_snapshot().latest();
+            w.advance_shaping(Village::duration(&p), None, None).unwrap();
+            assert_ne!(w.entity_id(&piece_label(replacement, &p)).unwrap(), item);
+            assert_eq!(w.entity(item).unwrap().tracking_key, key);
+            assert_eq!(w.entity(item).unwrap().position, at);
         }
     }
 

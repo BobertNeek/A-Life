@@ -117,7 +117,7 @@ impl HeadlessWorld {
         // As with village edits, commit only after all physical side records
         // have transferred. A rejected move leaves the same hold in place.
         let mut staged = self.clone();
-        staged.release_player_hold()?;
+        staged.release_player_hold_to(super::super::player_hand::ReleaseTo::Satchel)?;
         let food = staged.island_food(id);
         let care = staged.island_care(id);
         let egg = staged.dressing_mut().eggs.remove(&id.raw());
@@ -129,19 +129,6 @@ impl HeadlessWorld {
         let object = staged.editor_remove_object(id)?;
         if let Some((index, bed)) = crop {
             staged.ecology.orchard_beds[index] = bed;
-        }
-        // Lanterns and nest beds may have started as placeable pieces.
-        // Once collected, the loose prop no longer reserves that footprint.
-        if care.is_some_and(|c| matches!(c.kind, IslandCareKind::Nest | IslandCareKind::Lantern)) {
-            if let Some(v) = staged.dressing_mut().village.as_mut() {
-                let piece =
-                    v.pieces.iter().find_map(|(&n, p)| (village::piece_label(n, p) == object.label).then_some(n));
-                if let Some(n) = piece {
-                    let v = std::sync::Arc::make_mut(v);
-                    v.pieces.remove(&n);
-                    v.revision = v.revision.wrapping_add(1);
-                }
-            }
         }
         let item = StoredItem { object: object.into(), food, egg, care, resource, stored_at: staged.tick };
         staged.dressing_mut().satchel.insert(id.raw(), item);
