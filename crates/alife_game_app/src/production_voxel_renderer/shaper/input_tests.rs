@@ -138,8 +138,7 @@ pub(in crate::production_voxel_renderer) fn path_app(x: f32, focused: bool) -> A
     app
 }
 
-#[test]
-fn closed_shaper_queues_the_button_down_ray_even_with_stale_creature_hover() {
+fn station_press_and_move() -> (App, Vec2) {
     use bevy::window::WindowEvent;
     let mut app = path_app(92., true);
     let w = app.world_mut();
@@ -168,9 +167,127 @@ fn closed_shaper_queues_the_button_down_ray_even_with_stale_creature_hover() {
         window,
     }));
     w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    (app, start)
+}
+
+#[test]
+fn closed_shaper_queues_the_button_down_ray_even_with_stale_creature_hover() {
+    let (mut app, _) = station_press_and_move();
     app.update();
     let ray = app.world().resource::<hearthling::ferracotta::kiln::Kiln>().pending_pick.unwrap();
     assert!(ray.direction.y < -0.9999, "station sampled the end of the drag: {ray:?}");
+}
+
+#[test]
+fn press_leaving_a_hud_control_neither_picks_a_station_nor_starts_a_build() {
+    use bevy::ui::{ComputedNode, UiGlobalTransform};
+
+    for open in [false, true] {
+        let (mut app, start) = station_press_and_move();
+        let w = app.world_mut();
+        if open {
+            let mut tray = w.resource_mut::<Tray>();
+            tray.act(Action::Toggle);
+            tray.act(Action::Tab(Tab::Build));
+        }
+        // A pillarboxed view puts the HUD origin inside the window.
+        let offset = UVec2::new(160, 0);
+        w.query_filtered::<&mut Camera, With<Fvr03ProductionVoxelCamera>>().single_mut(w).unwrap().viewport =
+            Some(bevy::camera::Viewport {
+                physical_position: offset,
+                physical_size: UVec2::new(960, 720),
+                ..default()
+            });
+        w.spawn((
+            UiPointer::None,
+            ComputedNode { size: Vec2::splat(40.), ..default() },
+            UiGlobalTransform::from_translation(start - offset.as_vec2()),
+            InheritedVisibility::VISIBLE,
+        ));
+        app.update();
+        let tray = app.world().resource::<Tray>();
+        assert_eq!(tray.block, open, "closed Shaper must yield to the HUD");
+        assert!(!tray.down && tray.queued.is_none() && tray.pointer.is_none());
+        assert!(app.world().resource::<hearthling::ferracotta::kiln::Kiln>().pending_pick.is_none());
+    }
+}
+
+#[test]
+fn shaper_right_press_on_a_control_cannot_orbit_or_cancel_after_leaving_it() {
+    use bevy::input::{mouse::MouseButtonInput, ButtonState};
+    use bevy::ui::{CalculatedClip, ComputedNode, UiGlobalTransform};
+    use bevy::window::{CursorMoved, WindowEvent};
+
+    let edge = Vec2::new(640., 240.);
+    let ground = edge + Vec2::X * 80.;
+    for (start, visibility, clipped, hud) in [
+        (edge, InheritedVisibility::VISIBLE, false, true),
+        (edge, InheritedVisibility::VISIBLE, true, false),
+        (edge, InheritedVisibility::HIDDEN, false, false),
+        (ground, InheritedVisibility::VISIBLE, false, false),
+    ] {
+        for (distance, picked) in [(2., None), (2., Some(42)), (80., Some(42))] {
+            let mut app = path_app(92., true);
+            app.insert_resource(bevy::ui::UiScale(1.5));
+            let w = app.world_mut();
+            let mut t = w.resource_mut::<Tray>();
+            t.act(Action::Tab(Tab::Build));
+            t.picked = picked;
+            let piece = Piece { kind: STRUCTURES[0].into(), x: 92., z: 195., yaw: 0., scale: 1., born: 0 };
+            t.preview = Some((piece.clone(), true));
+
+            // The last logical pixel of the button is inside a scaled, inset
+            // viewport. Even the two-pixel tap ends outside the button.
+            let offset = UVec2::new(320, 0);
+            let mut camera = w.query_filtered::<&mut Camera, With<Fvr03ProductionVoxelCamera>>().single_mut(w).unwrap();
+            camera.computed.target_info =
+                Some(bevy::camera::RenderTargetInfo { physical_size: UVec2::new(2560, 1440), scale_factor: 2. });
+            camera.viewport = Some(bevy::camera::Viewport {
+                physical_position: offset,
+                physical_size: UVec2::new(1920, 1440),
+                ..default()
+            });
+            w.spawn((
+                UiPointer::None,
+                ComputedNode { size: Vec2::splat(80.), ..default() },
+                UiGlobalTransform::from_translation(edge * 2. - offset.as_vec2() - Vec2::X * 38.),
+                visibility,
+                if clipped { CalculatedClip::FullyClipped } else { default() },
+            ));
+            let (window, mut win) = w.query::<(Entity, &mut Window)>().single_mut(w).unwrap();
+            let end = start + Vec2::X * distance;
+            win.set_cursor_position(Some(end));
+            let button =
+                |state| WindowEvent::MouseButtonInput(MouseButtonInput { button: MouseButton::Right, state, window });
+            w.write_message(button(ButtonState::Pressed));
+            w.write_message(WindowEvent::CursorMoved(CursorMoved { window, position: end, delta: Some(end - start) }));
+            w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+            // Split the move-tool tap across updates. Batch the ordinary tap and drag.
+            if distance < 4. && picked.is_some() {
+                app.update();
+                assert_eq!(app.world().resource::<Tray>().right.is_none(), hud);
+            }
+            let w = app.world_mut();
+            w.write_message(button(ButtonState::Released));
+            w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+            app.update();
+            let mut t = app.world_mut().resource_mut::<Tray>();
+            assert_eq!(t.turn_sample(Some(end)), (!hud && distance >= 4.).then_some((start, end)));
+            assert!(t.right.is_none() && t.pending.is_none() && t.queued.is_none());
+            if hud || distance >= 4. {
+                assert!(t.open);
+                assert_eq!((t.tool, t.picked), (Tool::Build(0), picked));
+                assert_eq!(t.preview, Some((piece, true)));
+            } else {
+                assert_eq!(t.open, picked.is_some());
+                assert!(t.picked.is_none());
+                if picked.is_some() {
+                    assert_eq!(t.tool, Tool::Move);
+                }
+                assert!(t.preview.is_none());
+            }
+        }
+    }
 }
 
 #[test]
@@ -1009,6 +1126,178 @@ fn grow_keeps_real_rejections_and_water_guidance() {
     assert_eq!(tray::hint(&tray), "Needs open, suitable ground");
 }
 
+fn left_edge(w: &mut World, down: bool) {
+    use bevy::input::{mouse::MouseButtonInput, ButtonState};
+    let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+    let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+    let button = MouseButton::Left;
+    let state = if down {
+        mouse.press(button);
+        ButtonState::Pressed
+    } else {
+        mouse.release(button);
+        ButtonState::Released
+    };
+    w.write_message(bevy::window::WindowEvent::MouseButtonInput(MouseButtonInput { window, button, state }));
+}
+
+fn shift_edge(w: &mut World, down: bool) {
+    use bevy::input::{
+        keyboard::{Key, KeyboardInput, NativeKey},
+        ButtonState,
+    };
+    let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+    let mut keys = w.resource_mut::<ButtonInput<KeyCode>>();
+    let key_code = KeyCode::ShiftRight;
+    let state = if down {
+        keys.press(key_code);
+        ButtonState::Pressed
+    } else {
+        keys.release(key_code);
+        ButtonState::Released
+    };
+    w.write_message(bevy::window::WindowEvent::KeyboardInput(KeyboardInput {
+        key_code,
+        logical_key: Key::Unidentified(NativeKey::Unidentified),
+        state,
+        text: None,
+        repeat: false,
+        window,
+    }));
+}
+
+fn tap_then_change_shift(app: &mut App, world: &mut HeadlessWorld, shift: bool) {
+    let w = app.world_mut();
+    w.resource_mut::<ButtonInput<MouseButton>>().clear();
+    assert_eq!(w.resource::<ButtonInput<KeyCode>>().pressed(KeyCode::ShiftRight), shift);
+    left_edge(w, true);
+    left_edge(w, false);
+    shift_edge(w, !shift);
+    app.update();
+    let mut tray = app.world_mut().resource_mut::<Tray>();
+    assert_eq!(tray.queued.unwrap().1, shift);
+    for action in tray.actions(world) {
+        tray.record(world.shape_island(action).unwrap());
+    }
+    assert!(!tray.down && tray.growth.is_none() && tray.actions(world).is_empty());
+}
+
+#[test]
+fn quick_grow_taps_tend_uproot_and_replant_at_the_pressed_root() {
+    let mut world = island_world();
+    let (mut tray, oak, at) = plant_clear(&mut world, "hearth_oak");
+    tray.interrupt();
+    tray.grid = true;
+    let mut app = path_app(at.x, true);
+    let w = app.world_mut();
+    *w.query_filtered::<&mut GlobalTransform, With<Camera3d>>().single_mut(w).unwrap() =
+        GlobalTransform::from(Transform::from_translation(at + Vec3::Y * 80.).looking_at(at, Vec3::NEG_Z));
+    w.insert_resource(tray);
+    let before = world.village_snapshot();
+    tap_then_change_shift(&mut app, &mut world, false);
+    assert_eq!(world.village_snapshot().revision, before.revision);
+    assert!(app.world().resource::<Tray>().tend_only);
+    tap_then_change_shift(&mut app, &mut world, true);
+    assert!(!world.village_snapshot().pieces.contains_key(&oak));
+    tap_then_change_shift(&mut app, &mut world, false);
+    let v = world.village_snapshot();
+    let tree = &v.pieces[&v.latest()];
+    assert_eq!((tree.kind.as_str(), tree.x, tree.z), ("hearth_oak", at.x, at.z));
+    assert_eq!(app.world().resource::<Tray>().undo.len(), 3);
+}
+
+#[test]
+fn quick_path_taps_lay_and_erase_without_switching_the_selected_finish() {
+    let mut world = island_world();
+    let mut app = path_app(86., true);
+    let tile = alife_world::shaping::at(86., 195.);
+    for shift in [false, true] {
+        tap_then_change_shift(&mut app, &mut world, shift);
+        assert_eq!(world.village_snapshot().terrain.finish.get(&tile).copied(), (!shift).then_some(1));
+        assert_eq!(app.world().resource::<Tray>().tool, Tool::Brush(Brush::Soil));
+    }
+}
+
+#[test]
+fn grow_and_paths_keep_the_held_tool_and_stop_at_button_up() {
+    use bevy::window::{CursorMoved, WindowEvent};
+    let world = island_world();
+    for tab in [Tab::Grow, Tab::Paths] {
+        for queued in [false, true] {
+            let mut app = path_app(86., true);
+            let w = app.world_mut();
+            let mut tray = w.resource_mut::<Tray>();
+            tray.act(Action::Tab(tab));
+            tray.grid = true;
+            shift_edge(w, true);
+            left_edge(w, true);
+            shift_edge(w, false);
+            app.update();
+            let w = app.world_mut();
+            let mut batch = Vec::new();
+            if !queued {
+                batch.extend(w.resource_mut::<Tray>().actions(&world));
+            }
+            // One genuine unshifted hold while the start may still be queued.
+            w.resource_mut::<ButtonInput<MouseButton>>().clear();
+            app.update();
+            let w = app.world_mut();
+            let (window, mut win) = w.query::<(Entity, &mut Window)>().single_mut(w).unwrap();
+            let start = win.cursor_position().unwrap();
+            let end = start + Vec2::X * 85.;
+            let after = end + Vec2::X * 100.;
+            win.set_cursor_position(Some(after));
+            let moved = |from, position| {
+                WindowEvent::CursorMoved(CursorMoved { window, position, delta: Some(position - from) })
+            };
+            w.write_message(moved(start, end));
+            shift_edge(w, true);
+            left_edge(w, false);
+            w.write_message(moved(end, after));
+            app.update();
+            let mut tray = app.world_mut().resource_mut::<Tray>();
+            let to = tray.release.unwrap().xz();
+            assert!(to.x > 90. && to.x < 95. && to == to.round());
+            batch.extend(tray.actions(&world));
+            let endpoint = match (tab, batch.as_slice()) {
+                (Tab::Grow, [Shape::Grow { erase: true, .. }, Shape::Grow { erase: false, center, .. }]) => center,
+                (
+                    Tab::Paths,
+                    [Shape::Path { tool: Brush::Restore, .. }, Shape::Path { tool: Brush::Soil, end, .. }],
+                ) => end,
+                _ => panic!("unexpected {tab:?} drag, queued={queued}, {batch:?}"),
+            };
+            assert_eq!(*endpoint, to.to_array());
+            assert!(!tray.down && tray.growth.is_none() && tray.actions(&world).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_move_only_after_release_never_extends_a_queued_stroke() {
+    use bevy::window::{CursorMoved, WindowEvent};
+    let world = island_world();
+    for tab in [Tab::Grow, Tab::Paths] {
+        for delta in [Some(Vec2::X * 100.), None] {
+            let mut app = path_app(86., true);
+            app.world_mut().resource_mut::<Tray>().act(Action::Tab(tab));
+            left_edge(app.world_mut(), true);
+            app.update();
+            let w = app.world_mut();
+            w.resource_mut::<ButtonInput<MouseButton>>().clear();
+            left_edge(w, false);
+            let (window, mut win) = w.query::<(Entity, &mut Window)>().single_mut(w).unwrap();
+            let position = win.cursor_position().unwrap() + Vec2::X * 100.;
+            win.set_cursor_position(Some(position));
+            w.write_message(WindowEvent::CursorMoved(CursorMoved { window, position, delta }));
+            app.update();
+            let mut tray = app.world_mut().resource_mut::<Tray>();
+            assert!(tray.release.is_none());
+            assert_eq!(tray.actions(&world).len(), 1);
+        }
+    }
+}
+
 #[test]
 fn worker_gap_keeps_both_path_ends_shift_and_one_undo() {
     let mut app = path_app(86., true);
@@ -1092,6 +1381,103 @@ fn shift_only_erases_finishes_or_uses_an_explicit_sculpt_pair() {
     }
     for path in [Soil, Stone, Sand, Grass] {
         assert_eq!(Tool::Brush(path).modified(true), Tool::Brush(Restore));
+    }
+}
+
+#[test]
+fn releasing_a_stationary_scoop_cannot_pour_the_clay_back_as_the_ground_sinks() {
+    use bevy::input::{mouse::MouseButtonInput, ButtonState};
+    use bevy::window::WindowEvent;
+
+    // The camera, brushed spot and path width from the garden walkthrough.
+    let mut scene = island_world();
+    scene.shape_island(Shape::Path { tool: Brush::Soil, start: [86., 195.], end: [92., 195.], radius: 1.4 }).unwrap();
+    let mut app = path_app(88., true);
+    let w = app.world_mut();
+    let ground = |x, z| Vec3::new(x, scene.terrain().unwrap().surface().height(x, z).unwrap(), z);
+    let eye = ground(89., 193.) + Vec3::new(0.2, 15., 11.);
+    let pose = Transform::from_translation(eye).looking_at(ground(88., 195.), Vec3::Y);
+    *w.query_filtered::<&mut GlobalTransform, With<Fvr03ProductionVoxelCamera>>().single_mut(w).unwrap() =
+        GlobalTransform::from(pose);
+    w.insert_resource(creature_grounding::SelectedTerrain(scene.terrain().unwrap().clone()));
+    let mut t = w.resource_mut::<Tray>();
+    t.act(Action::Tab(Tab::Sculpt));
+    t.act(Action::Tool(Tool::Brush(Brush::Pour)));
+    w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    app.update();
+    let w = app.world_mut();
+    let mut t = w.resource_mut::<Tray>();
+    let first = t.actions(&scene);
+    assert!(matches!(first.as_slice(), [Shape::Paint { tool: Brush::Scoop, .. }]));
+    for action in first {
+        t.record(scene.shape_island(action).unwrap());
+    }
+    let start = t.last.unwrap();
+    let load = scene.village_snapshot().clay;
+    assert!(load > 0.1);
+
+    // Publish the changed bed before button-up. The cursor hasn't moved,
+    // but the ray now reaches the lower surface further from the camera.
+    w.insert_resource(creature_grounding::SelectedTerrain(scene.terrain().unwrap().clone()));
+    let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+    w.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::ShiftLeft);
+    let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.clear();
+    mouse.release(MouseButton::Left);
+    w.write_message(WindowEvent::MouseButtonInput(MouseButtonInput {
+        window,
+        button: MouseButton::Left,
+        state: ButtonState::Released,
+    }));
+    app.update();
+    let mut t = app.world_mut().resource_mut::<Tray>();
+    let extra = t.actions(&scene);
+    let count = extra.len();
+    for action in extra {
+        scene.shape_island(action).unwrap();
+    }
+    assert_eq!(scene.village_snapshot().clay, load, "button-up added {count} edits, {start:?} to {:?}", t.pointer);
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn releasing_shift_then_mouse_before_moving_cannot_extend_a_sculpt_stroke() {
+    use bevy::input::{mouse::MouseButtonInput, ButtonState};
+    use bevy::window::{CursorMoved, WindowEvent};
+
+    let scene = island_world();
+    for queued in [false, true] {
+        let mut app = path_app(92., true);
+        let w = app.world_mut();
+        let mut t = w.resource_mut::<Tray>();
+        t.act(Action::Tab(Tab::Sculpt));
+        t.act(Action::Tool(Tool::Brush(Brush::Raise)));
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        app.update();
+        let w = app.world_mut();
+        let mut batch = Vec::new();
+        if !queued {
+            batch.extend(w.resource_mut::<Tray>().actions(&scene));
+        }
+        let (window, mut win) = w.query::<(Entity, &mut Window)>().single_mut(w).unwrap();
+        let start = win.cursor_position().unwrap();
+        let position = start + Vec2::X * 100.;
+        win.set_cursor_position(Some(position));
+        w.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::ShiftLeft);
+        let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+        mouse.clear();
+        mouse.release(MouseButton::Left);
+        w.write_message(WindowEvent::MouseButtonInput(MouseButtonInput {
+            window,
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+        }));
+        w.write_message(WindowEvent::CursorMoved(CursorMoved { window, position, delta: Some(position - start) }));
+        app.update();
+        batch.extend(app.world_mut().resource_mut::<Tray>().actions(&scene));
+        assert!(matches!(batch.as_slice(), [Shape::Paint { tool: Brush::Lower, .. }]));
     }
 }
 

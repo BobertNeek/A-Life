@@ -27,6 +27,7 @@ const SEED: u64 = 1797992995685;
 #[derive(Resource, Default)]
 struct Controls {
     at: Vec2,
+    repress_right: bool,
     drag_to: Option<Vec2>,
     button: Option<MouseButton>,
     wheel: f32,
@@ -59,6 +60,13 @@ fn send_input(
     let w = primary.bypass_change_detection();
     assert!(!w.visible);
     w.focused = true;
+    if std::mem::take(&mut controls.repress_right) {
+        assert_eq!(last.0.take(), Some(MouseButton::Right));
+        assert_eq!(controls.button, Some(MouseButton::Right));
+        let up = MouseButtonInput { button: MouseButton::Right, state: ButtonState::Released, window };
+        events.write(WindowEvent::MouseButtonInput(up));
+        mouse.write(up);
+    }
     w.set_cursor_position(Some(controls.at));
     if last.2 != Some(controls.at) {
         let delta = last.2.replace(controls.at).map(|p| controls.at - p);

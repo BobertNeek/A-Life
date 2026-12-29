@@ -784,6 +784,11 @@ pub(super) fn pan_camera(
         travel.interrupt();
     }
     let alt = keyboard.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    // A fresh press cannot inherit the last right drag's pivot, even
+    // when the intervening release arrived in this same input batch.
+    if button(MouseButton::Right) && drag.orbit.as_ref().is_some_and(|o| o.button == MouseButton::Right) {
+        *drag.orbit = None;
+    }
     let right_on_ground = button(MouseButton::Right)
         && !fvr05_overlay_modifier_pressed(&keyboard)
         && drag.hand.as_ref().is_none_or(|h| !h.right_claimed)

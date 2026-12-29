@@ -1135,7 +1135,7 @@ impl Walk {
                 }
                 let now = scene(w).village_snapshot();
                 let hill = self.before.as_ref().unwrap();
-                assert!(now.clay > hill.clay);
+                assert!(now.clay > hill.clay + 0.1, "stationary scoop left only {} clay", now.clay - hill.clay);
                 assert_ne!(now.terrain.heights, hill.terrain.heights);
                 assert_eq!(now.terrain.finish, hill.terrain.finish);
                 assert!(visible_hint(w, "Pour raises ground"));
@@ -1153,7 +1153,16 @@ impl Walk {
                 assert_eq!(now.terrain.finish, hill.terrain.finish);
                 let next = match step {
                     Poured(load) => {
-                        assert!(now.clay < f32::from_bits(load));
+                        assert!(
+                            now.clay + 0.1 < f32::from_bits(load),
+                            "pour failed with {} clay",
+                            f32::from_bits(load)
+                        );
+                        eprintln!(
+                            "poured {} clay from a scoop of {}",
+                            f32::from_bits(load) - now.clay,
+                            f32::from_bits(load)
+                        );
                         shot(w, "12-pour");
                         RecoverClay(load)
                     }

@@ -97,6 +97,63 @@ fn brush(b: Brush) -> (&'static str, &'static str) {
     }
 }
 
+// Paging changes the visible cards, but the previous tool still owns the next island click.
+fn selection(t: &Tray) -> String {
+    let label = match t.tool {
+        Tool::Build(i) if t.picked.is_some() => return format!("Moving {}", name(STRUCTURES[i])),
+        Tool::Build(i) => name(STRUCTURES[i]),
+        Tool::Grow(i) => {
+            let plant = if i == 0 { "Mixed".into() } else { name(FLORA[i - 1]) };
+            if t.erase || t.alternate {
+                return if i == 0 { "Uproot all plants".into() } else { format!("Uproot {plant}") };
+            }
+            plant
+        }
+        Tool::Brush(Brush::Restore) if t.tab == Tab::Paths => "Erase".into(),
+        Tool::Brush(b) => brush(b).0.into(),
+        Tool::Move => "Move".into(),
+        Tool::Copy => "Copy".into(),
+        Tool::Remove => "Remove".into(),
+    };
+    format!("{label} selected")
+}
+
+fn build_hint(t: &Tray) -> String {
+    let action = match t.tool {
+        Tool::Move => "Click a building to move it.",
+        Tool::Remove => "Click a building to remove it.",
+        Tool::Copy => "Click a building to copy it.",
+        _ if t.picked.is_some() => "Click ground to set. Esc cancels.",
+        _ => "Click ground to place. Hold to build faster.",
+    };
+    format!("{}\n{action}", selection(t))
+}
+
+fn hover_hint(t: &Tray, tile: &Tile) -> Option<String> {
+    // Cards without a tooltip previously left the Grow receipt and its landing marker visible.
+    if tile.tip.is_empty() && t.tending.is_some() {
+        return None;
+    }
+    match tile.action? {
+        Action::Page | Action::Previous => Some(format!("{} / {}", selection(t), tile.tip)),
+        Action::Tool(_) if tile.style == Style::Item && !tile.lit => {
+            let active = selection(t);
+            let target = &tile.label;
+            Some(if tile.tip.is_empty() {
+                format!("{active}\nClick to select {target}")
+            } else {
+                format!("{active} / Click for {target}\n{}", tile.tip)
+            })
+        }
+        Action::Tool(_) if tile.lit && tile.style == Style::Item && t.tab == Tab::Build => Some(build_hint(t)),
+        Action::Tool(_) if tile.style == Style::Item && !tile.tip.is_empty() => {
+            Some(format!("{}\n{}", selection(t), tile.tip))
+        }
+        _ if !tile.tip.is_empty() => Some(tile.tip.into()),
+        _ => None,
+    }
+}
+
 fn sculpt_hint(t: &Tray, active: Brush) -> String {
     let action = match active {
         Brush::Raise => "Drag to raise the ground.".into(),
@@ -312,13 +369,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
         );
     }
     let hint = match t.tab {
-        Tab::Build => match t.tool {
-            Tool::Move => "Click a building to move it.".into(),
-            Tool::Remove => "Click a building to remove it.".into(),
-            Tool::Copy => "Click a building to copy it.".into(),
-            _ if t.picked.is_some() => "Click to move. Esc to cancel.".into(),
-            _ => "Click to place. Hold to build faster.".into(),
-        },
+        Tab::Build => build_hint(t),
         Tab::Paths if t.tool == Tool::Brush(Brush::Restore) => "Erase paths. Slopes and water stay.".into(),
         Tab::Paths if t.alternate => "Erase paths. Release Shift to lay a path.".into(),
         Tab::Paths => "Drag to lay a path. Shift erases paths.".into(),
@@ -516,9 +567,9 @@ pub(super) fn draw(world: &mut World) {
     let scale = if t.open { factor(size) } else { 1. };
     let mut tiles = if visible { interactive_layout(t, size, world.get_resource()) } else { vec![] };
     let hover = cursor.and_then(|p| tiles.iter().rposition(|b| b.rect.contains(p / ui) && b.action.is_some()));
-    if let Some(tip) = hover.map(|i| tiles[i].tip).filter(|tip| !tip.is_empty()) {
+    if let Some(tip) = hover.and_then(|i| hover_hint(t, &tiles[i])) {
         if let Some(h) = tiles.iter_mut().find(|b| b.style == Style::Hint) {
-            h.label = tip.into();
+            h.label = tip;
             h.lit = false;
         }
     }
@@ -571,9 +622,9 @@ pub(super) fn draw(world: &mut World) {
             let hot = hover == Some(i);
             let raised = matches!(b.style, Panel | Round);
             let flat = matches!(b.style, Caption | Hint);
-            let edge = if b.lit || hot {
+            let edge = if b.lit || (hot && b.style != Item) {
                 p.accent
-            } else if raised {
+            } else if raised || hot {
                 p.rim
             } else {
                 p.border
@@ -709,6 +760,65 @@ pub(super) fn draw(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hovering(t: &Tray, size: Vec2, action: Action) -> String {
+        let tiles = layout(t, size);
+        let tile = tiles.iter().find(|b| b.action == Some(action)).unwrap();
+        let h = tiles.iter().find(|b| b.style == Style::Hint).unwrap();
+        assert!(h.rect.min.cmpge(Vec2::ZERO).all() && h.rect.max.cmple(size).all());
+        hover_hint(t, tile).unwrap()
+    }
+
+    #[test]
+    fn browsing_keeps_the_building_until_another_card_is_chosen() {
+        for size in [Vec2::new(540., 360.), Vec2::new(640., 360.), Vec2::new(1920., 1080.)] {
+            let mut t = Tray { open: true, ..default() };
+            let studio = Action::Tool(Tool::Build(3));
+            assert_eq!(
+                hovering(&t, size, studio),
+                "Pavilion selected / Click for Studio\nPlace a Studio to shape clay balls"
+            );
+            t.act(studio);
+            assert!(hovering(&t, size, studio).starts_with("Studio selected\nClick ground to place"));
+            t.act(Action::Page);
+            assert_eq!(hovering(&t, size, Action::Page), "Studio selected / Next page");
+            assert_eq!(hovering(&t, size, Action::Previous), "Studio selected / Previous page");
+            let swing = Action::Tool(Tool::Build(6));
+            assert_eq!(hovering(&t, size, swing), "Studio selected\nClick to select Swing");
+            assert!(hint(&t).starts_with("Studio selected\n"));
+            t.act(swing);
+            assert!(hovering(&t, size, swing).starts_with("Swing selected\n"));
+            t.picked = Some(42);
+            t.act(Action::Previous);
+            assert!(hovering(&t, size, studio).starts_with("Moving Swing / Click for Studio"));
+            assert!(hint(&t).starts_with("Moving Swing\nClick ground to set"));
+            t.status = "Overlaps another structure".into();
+            assert_eq!(hint(&t), t.status);
+        }
+    }
+
+    #[test]
+    fn hovering_a_card_distinguishes_the_selected_tool_and_preserves_its_target() {
+        let size = Vec2::new(540., 360.);
+        let mut t = Tray { open: true, ..default() };
+        t.act(Action::Tool(Tool::Remove));
+        assert_eq!(hovering(&t, size, Action::Tool(Tool::Build(0))), "Remove selected\nClick to select Pavilion");
+        t.act(Action::Tab(Tab::Grow));
+        let maple = Action::Tool(Tool::Grow(3));
+        assert_eq!(hovering(&t, size, maple), "Mixed selected\nClick to select Autumn maple");
+        t.act(maple);
+        t.act(Action::Erase);
+        t.act(Action::Page);
+        assert_eq!(hovering(&t, size, Action::Previous), "Uproot Autumn maple / Previous page");
+        t.act(Action::Tab(Tab::Sculpt));
+        t.act(Action::Page);
+        assert_eq!(hovering(&t, size, Action::Page), "Raise selected / Next page");
+        t.act(Action::Tab(Tab::Paths));
+        t.act(Action::Tool(Tool::Brush(Brush::Restore)));
+        assert!(
+            hovering(&t, size, Action::Tool(Tool::Brush(Brush::Stone))).starts_with("Erase selected / Click for Stone")
+        );
+    }
 
     #[test]
     fn paths_show_the_full_swath_and_distinguish_erasing_from_resetting() {
@@ -872,6 +982,8 @@ mod tests {
         for size in [Vec2::new(1920., 1080.), Vec2::new(540., 360.)] {
             let tiles = layout(&t, size);
             let h = tiles.iter().find(|b| b.style == Style::Hint).unwrap();
+            let maple = tiles.iter().find(|b| b.action == Some(Action::Tool(Tool::Grow(3)))).unwrap();
+            assert!(hover_hint(&t, maple).is_none());
             assert_eq!(h.label, "Acorn dropped / Release");
             assert!(h.lit);
             assert!(h.rect.min.cmpge(Vec2::ZERO).all() && h.rect.max.cmple(size).all());

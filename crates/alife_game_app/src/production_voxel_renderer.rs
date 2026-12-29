@@ -4303,24 +4303,32 @@ fn left_press_position<'a>(
     events: impl Iterator<Item = &'a bevy::window::WindowEvent>,
     window: Entity,
 ) -> Option<Vec2> {
+    left_button_position(events, window, true)
+}
+
+fn left_button_position<'a>(
+    events: impl Iterator<Item = &'a bevy::window::WindowEvent>,
+    window: Entity,
+    down: bool,
+) -> Option<Vec2> {
     use bevy::window::WindowEvent;
     let mut cursor = None;
-    let mut pressed = false;
+    let mut found = false;
     for event in events {
         match event {
             WindowEvent::CursorMoved(m) if m.window == window => {
-                if pressed {
+                if found {
                     return m.delta.map(|delta| m.position - delta);
                 }
                 cursor = Some(m.position);
             }
             WindowEvent::MouseButtonInput(b)
-                if b.window == window && b.button == MouseButton::Left && b.state.is_pressed() =>
+                if b.window == window && b.button == MouseButton::Left && b.state.is_pressed() == down =>
             {
                 if cursor.is_some() {
                     return cursor;
                 }
-                pressed = true;
+                found = true;
             }
             WindowEvent::CursorLeft(e) if e.window == window => cursor = None,
             _ => {}
@@ -4414,6 +4422,40 @@ fn right_button_press(
     Some(RightPress { origin: origin?, at, lift })
 }
 
+type PointerControls<'w, 's> = bevy::prelude::Query<
+    'w,
+    's,
+    (
+        &'static UiPointer,
+        Option<(
+            &'static bevy::ui::ComputedNode,
+            &'static bevy::ui::UiGlobalTransform,
+            &'static bevy::prelude::InheritedVisibility,
+        )>,
+        Option<&'static bevy::ui::CalculatedClip>,
+    ),
+>;
+
+// Hover only describes the end of the frame. The Island HUD shares the
+// game viewport, and its transforms already include UI scale and safe insets.
+fn over_pointer_control(controls: &PointerControls, camera: &Camera, at: Vec2) -> bool {
+    let mut point = at * camera.target_scaling_factor().unwrap_or(1.);
+    if let Some(viewport) = camera.physical_viewport_rect() {
+        if !viewport.as_rect().contains(point) {
+            return false;
+        }
+        point -= viewport.min.as_vec2();
+    }
+    controls.iter().any(|(_, geometry, clip)| {
+        geometry.is_some_and(|(node, pose, visible)| {
+            visible.get()
+                && !node.is_empty()
+                && node.contains_point(*pose, point)
+                && clip.is_none_or(|c| c.contains_point(point))
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_fvr03_mouse_selection(
     #[cfg(feature = "gpu-runtime")] (mouse, keys): (Res<ButtonInput<MouseButton>>, Option<Res<ButtonInput<KeyCode>>>),
@@ -4430,11 +4472,11 @@ fn handle_fvr03_mouse_selection(
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     mut hand: ResMut<god_hand::HandInteraction>,
     #[cfg(feature = "gpu-runtime")] mut beds: orchard::BedPicker,
-    interactions: bevy::prelude::Query<&UiPointer>,
+    interactions: PointerControls,
     #[cfg(feature = "gpu-runtime")] conversation: Option<Res<ProductionConversationLineageUiState>>,
     #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
 ) {
-    let blocked = interactions.iter().any(|i| *i != UiPointer::None);
+    let blocked = interactions.iter().any(|(i, ..)| *i != UiPointer::None);
     #[cfg(feature = "gpu-runtime")]
     let blocked = blocked || conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts());
     let press = review.is_none() && mouse.just_pressed(MouseButton::Left);
@@ -4487,11 +4529,15 @@ fn handle_fvr03_mouse_selection(
         if !cursor.cmpge(vp.min).all() || !cursor.cmplt(vp.max).all() {
             return None;
         }
+        if (press || right_down) && over_pointer_control(&interactions, camera, cursor) {
+            return None;
+        }
         #[cfg(feature = "gpu-runtime")]
         if let Some(p) = right {
             if !p.at.cmpge(vp.min).all()
                 || !p.at.cmplt(vp.max).all()
                 || camera_navigation::viewport_cursor(window, vp).is_none()
+                || (p.at != p.origin && over_pointer_control(&interactions, camera, p.at))
             {
                 return None;
             }

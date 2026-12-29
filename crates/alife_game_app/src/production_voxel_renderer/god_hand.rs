@@ -1359,6 +1359,12 @@ pub(super) fn input(
         {
             hand.rub = None;
         }
+        // A release and a new press can share an update. The old lead
+        // must end even when the new press hits bare ground or is rejected.
+        if mouse.just_pressed(MouseButton::Right) && hand.leading.take().is_some() {
+            runtime.runtime.stop_leading();
+            hand.lead_origin = None;
+        }
         let creature_press = window.focused
             && !esc
             && !mouse.pressed(MouseButton::Left)

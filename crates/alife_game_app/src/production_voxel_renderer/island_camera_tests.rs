@@ -704,6 +704,60 @@ fn right_button_uses_shift_at_press_and_expires_without_a_runtime() {
 
 #[cfg(feature = "gpu-runtime")]
 #[test]
+fn right_drag_cannot_pick_a_head_behind_a_control_after_leaving_it() {
+    use bevy::prelude::InheritedVisibility;
+    use bevy::ui::{ComputedNode, UiGlobalTransform};
+
+    let head = Vec2::new(400., 200.);
+    for visible in [InheritedVisibility::VISIBLE, InheritedVisibility::HIDDEN] {
+        let (mut app, _, pressed, _) = portrait_button(head, MouseButton::Right, None, false);
+        app.world_mut().spawn((
+            UiPointer::None,
+            ComputedNode { size: Vec2::splat(40.), ..default() },
+            UiGlobalTransform::from_translation(head),
+            visible,
+        ));
+        app.update();
+        let hover = app.world().resource::<Fvr03ProductionVoxelSelectionResource>().hovered;
+        assert_eq!(hover.and_then(|s| s.stable_id), (!visible.get()).then_some(pressed));
+        assert!(app.world().resource::<god_hand::HandInteraction>().right_claimed);
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn left_press_leaving_a_control_cannot_select_rub_or_pan_through_it() {
+    use bevy::prelude::InheritedVisibility;
+    use bevy::ui::{CalculatedClip, ComputedNode, UiGlobalTransform};
+
+    let head = Vec2::new(400., 200.);
+    let ground = Vec2::new(466.66666, 320.);
+    for start in [head, ground] {
+        for clipped in [false, true] {
+            let (mut app, window, pressed, _) = portrait_press(start);
+            app.world_mut().spawn((
+                UiPointer::None,
+                ComputedNode { size: Vec2::splat(40.), ..default() },
+                UiGlobalTransform::from_translation(start),
+                InheritedVisibility::VISIBLE,
+                if clipped { CalculatedClip::FullyClipped } else { default() },
+            ));
+            app.update();
+            let w = app.world_mut();
+            let end = w.get::<Window>(window).unwrap().cursor_position();
+            let selection = w.resource::<Fvr03ProductionVoxelSelectionResource>();
+            assert_eq!(selection.hovered.is_some(), clipped);
+            let creature = (clipped && start == head).then_some(pressed);
+            assert_eq!(selection.selected.and_then(|s| s.stable_id), creature);
+            let mut hand = w.resource_mut::<god_hand::HandInteraction>();
+            assert_eq!(hand.rub_origin().map(|(id, _)| id), creature);
+            assert_eq!(hand.drag_ground(end).is_some(), clipped && start == ground);
+        }
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
 fn right_press_cannot_retarget_from_outside_or_through_ui() {
     for start in [Vec2::new(810., 200.), Vec2::new(400., 200.)] {
         let (mut app, _, _, _) = portrait_button(start, MouseButton::Right, None, false);

@@ -191,6 +191,7 @@ pub(super) struct Tray {
     down: bool,
     stroke: bool,
     last: Option<Vec3>,
+    sculpt_aim: Option<(bevy::shape::Ray3d, Vec2)>,
     level: Option<f32>,
     ramp: Option<Vec3>,
     hold: f32,
@@ -241,6 +242,7 @@ impl Default for Tray {
             down: false,
             stroke: false,
             last: None,
+            sculpt_aim: None,
             level: None,
             ramp: None,
             hold: 0.,
@@ -370,6 +372,7 @@ impl Tray {
         self.tend_only = false;
         self.stroke = false;
         self.last = None;
+        self.sculpt_aim = None;
         self.firing = None;
         self.hold = 0.;
         self.growth = None;
@@ -855,6 +858,7 @@ impl Tray {
         down: bool,
         up: bool,
         allowed: bool,
+        over_control_at: impl FnOnce(Vec2) -> bool,
     ) {
         use bevy::window::WindowEvent;
         let mut cursor = None;
@@ -910,6 +914,11 @@ impl Tray {
             None => return,
         };
         if down {
+            // Hover describes the frame end. A HUD press owns both the
+            // drag and the tap, even if it has already reached the grass.
+            if over_control_at(right.origin) {
+                return;
+            }
             right.sample(right.origin);
         }
         right.sample(at);
@@ -940,7 +949,7 @@ fn input(
     mut t: ResMut<Tray>,
     mut workshop: ResMut<hearthling::ferracotta::kiln::Kiln>,
     mut pointer: StationPointer,
-    controls: Query<&UiPointer>,
+    controls: PointerControls,
     time: Res<Time<Real>>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
@@ -965,14 +974,36 @@ fn input(
     let right_down = t.open && mouse.clear_just_pressed(MouseButton::Right);
     let right_up = t.open && mouse.clear_just_released(MouseButton::Right) && !mouse.pressed(MouseButton::Right);
     let right = t.open && (right_down || right_up || mouse.pressed(MouseButton::Right));
-    let mut sculpt_edge = None;
+    let painting = matches!(t.tool, Tool::Brush(_) | Tool::Grow(_));
+    let mut edge_shift = None;
+    let mut closed_drag = None;
     let (press_at, right_events) = if right {
         (None, pointer.events.read().collect::<Vec<_>>())
-    } else if t.open && t.tab == Tab::Sculpt && (pressed || mouse.just_released(MouseButton::Left)) {
+    } else if t.open && painting && (pressed || mouse.just_released(MouseButton::Left)) {
         let events = pointer.events.read().collect::<Vec<_>>();
-        sculpt_edge = shift_at_button(&events, window, MouseButton::Left, pressed, &keys);
-        let at = if pressed { left_press_position(events.into_iter(), window) } else { None };
+        // Grow and Paths finish with the last held modifier. Only Sculpt
+        // samples Shift again on button-up. All three stop at that position.
+        if pressed || t.tab == Tab::Sculpt {
+            edge_shift = shift_at_button(&events, window, MouseButton::Left, pressed, &keys);
+        }
+        let at = if pressed || (t.down && win.cursor_position().is_some()) {
+            let point = left_button_position(events.iter().copied(), window, pressed);
+            // With no prior position or delta, a move after button-up can't
+            // locate the release. Keep the last stroke sample in that case.
+            if !pressed && t.tab != Tab::Sculpt && point.is_none() && events.iter().any(|e| {
+                matches!(e, bevy::window::WindowEvent::CursorMoved(m) if m.window == window && m.delta.is_none())
+            }) {
+                t.down = false;
+            }
+            point
+        } else {
+            None
+        };
         (at, vec![])
+    } else if !t.open && !pressed && !mouse.pressed(MouseButton::Left) && mouse.just_pressed(MouseButton::Right) {
+        let events = pointer.events.read().collect::<Vec<_>>();
+        closed_drag = win.cursor_position().and_then(|at| right_button_press(&events, window, at, &keys));
+        (None, vec![])
     } else {
         let at = if pressed { left_press_position(pointer.events.read(), window) } else { None };
         pointer.events.clear();
@@ -980,10 +1011,6 @@ fn input(
     };
     t.block = false;
     t.growth = None;
-    if runtime.is_some() {
-        t.preview = None;
-        t.pointer = None;
-    }
     // Desktop can present several frames between authoritative updates.
     let now = time.elapsed_secs_f64();
     let dt = t.last_update.replace(now).map_or(0., |last| (now - last).clamp(0., 0.25) as f32);
@@ -994,9 +1021,10 @@ fn input(
     t.hold -= dt;
     let left = mouse.pressed(MouseButton::Left);
     let finishing = !left
+        && !pressed
         && t.down
         && mouse.just_released(MouseButton::Left)
-        && matches!(t.tool, Tool::Brush(_) | Tool::Grow(_))
+        && painting
         && t.tool != Tool::Brush(Brush::Ramp)
         && (t.last.is_some() || t.queued.is_some());
     if !win.focused
@@ -1047,16 +1075,23 @@ fn input(
         t.block = true;
         return;
     }
+    let scale = ui.map_or(1., |s| s.0);
+    let over_control_at =
+        |at| pointer.view.single().is_ok_and(|(camera, _)| over_pointer_control(&controls, camera, at));
     if right {
         let allowed = !fvr05_overlay_modifier_pressed(&keys)
             && !mouse.pressed(MouseButton::Middle)
-            && controls.iter().all(|p| *p == UiPointer::None)
+            && controls.iter().all(|(p, ..)| *p == UiPointer::None)
             && hand.as_ref().is_none_or(|h| h.leading.is_none());
-        t.right_input(&right_events, window, win, ui.as_deref().map_or(1., |s| s.0), right_down, right_up, allowed);
+        t.right_input(&right_events, window, win, scale, right_down, right_up, allowed, over_control_at);
         if t.right.is_none() && t.turn_end.is_none() {
             t.block = true;
             return;
         }
+    }
+    if runtime.is_some() {
+        t.preview = None;
+        t.pointer = None;
     }
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     if t.open {
@@ -1089,11 +1124,18 @@ fn input(
         }
         return;
     };
-    let scale = ui.map_or(1., |s| s.0);
     let size = Vec2::new(win.width(), win.height()) / scale;
     let layout = tray::interactive_layout(&t, size, travel.dock.as_deref());
+    // The closed toggle is drawn with Pickable::IGNORE and uses this layout.
+    if closed_drag
+        .is_some_and(|p| layout.iter().any(|b| b.rect.contains(p.origin / scale) || b.rect.contains(p.at / scale)))
+    {
+        t.block = true;
+        return;
+    }
     let hit = layout.iter().rev().find(|b| b.rect.contains(cursor / scale));
-    if hit.is_some() || (t.open && controls.iter().any(|p| *p != UiPointer::None)) {
+    let over_control = || controls.iter().any(|(p, ..)| *p != UiPointer::None) || (pressed && over_control_at(cursor));
+    if hit.is_some() || (t.open && over_control()) {
         t.block = true;
         t.pointer = None;
         t.preview = None;
@@ -1121,7 +1163,7 @@ fn input(
             || hand.as_ref().is_some_and(|h| h.leading.is_some())
             || pointer.review.is_some()
             || pointer.conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts())
-            || controls.iter().any(|p| *p != UiPointer::None))
+            || over_control())
     {
         return;
     }
@@ -1148,13 +1190,22 @@ fn input(
         return;
     }
     let Some(terrain) = terrain else { return };
-    let dir = *ray.direction;
-    let ground = terrain
-        .0
-        .surface()
-        .ray_hit(Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z), Vec3f::new(dir.x, dir.y, dir.z), 4000.)
-        .map(|p| Vec3::new(p.x, p.y, p.z));
+    // The same ray hits a different patch after a scoop lowers the bed.
+    // A still hand must neither walk down the slope nor paint a second dab
+    // with the opposite tool on release. A moved hand or camera casts anew.
+    let surface = terrain.0.surface();
+    let ground = if let Some((_, at)) = t.sculpt_aim.filter(|(prior, _)| {
+        !pressed && (t.down || finishing) && prior.origin == ray.origin && prior.direction == ray.direction
+    }) {
+        surface.height(at.x, at.y).map(|y| Vec3::new(at.x, y, at.y))
+    } else {
+        let dir = *ray.direction;
+        surface
+            .ray_hit(Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z), Vec3f::new(dir.x, dir.y, dir.z), 4000.)
+            .map(|p| Vec3::new(p.x, p.y, p.z))
+    };
     let selecting = matches!(t.tool, Tool::Move | Tool::Copy | Tool::Remove);
+    let shift = edge_shift.unwrap_or(if finishing { t.alternate } else { shift });
     let stem = pointer.stage.as_ref().and_then(|s| s.stem_hit(&t, ray, ground, pressed, shift));
     let point = if selecting {
         if t.queued.is_some() || !t.history.is_empty() || (runtime.is_none() && !pressed) {
@@ -1208,26 +1259,22 @@ fn input(
         t.leave_root();
     }
     // Press and release may both arrive while the worker owns the world.
-    // Keep each end and the modifier from the last held frame.
     if finishing {
         let from = t.last.or_else(|| t.queued.map(|(p, _)| p));
         if from.is_some_and(|p| p.xz().distance(pos.xz()) >= t.radius * 0.18) {
             t.release = Some(pos);
-            if let Some(held) = sculpt_edge {
-                t.alternate = held;
-            }
+            t.alternate = shift;
         }
         return;
     }
     if t.release.is_some() || t.queued.is_some() || !t.history.is_empty() {
         // The queued start owns its own modifier. Keep following the drag
         // until button-up even if the worker hasn't consumed that start.
-        if t.tab == Tab::Sculpt && t.queued.is_some() && t.release.is_none() && t.down && left && !pressed {
+        if painting && t.queued.is_some() && t.release.is_none() && t.down && left && !pressed {
             t.alternate = shift;
         }
         return;
     }
-    let shift = sculpt_edge.unwrap_or(shift);
     if pressed {
         t.reset();
         t.clear_status();
@@ -1238,6 +1285,9 @@ fn input(
         t.clear_status();
     }
     t.alternate = shift;
+    if t.tab == Tab::Sculpt && t.down && t.tool != Tool::Brush(Brush::Ramp) {
+        t.sculpt_aim = Some((ray, pos.xz()));
+    }
     if let Some((base, revision, id)) = stem {
         // Preserve the exact off-grid root across the queued button-down.
         t.root_hit = Some((base.xz(), revision, Some(id)));
@@ -1247,6 +1297,10 @@ fn input(
         t.aim(r.runtime.world(), pos, pressed, shift);
     } else if pressed {
         t.queued = Some((pos, shift));
+    }
+    if pressed && !left && matches!(t.tab, Tab::Grow | Tab::Paths) {
+        t.down = false;
+        t.growth = None;
     }
 }
 
@@ -1325,10 +1379,10 @@ impl Tray {
                 self.firing = None;
             }
         }
-        // A quick path drag may begin and end before the runtime returns.
-        // Submit the whole strip once, even if the first point was already paved.
-        if let Some(Shape::Path { end, .. }) = &mut self.pending {
-            if let Some(to) = self.release.take() {
+        // Merge a queued path into one strip unless a held frame switched
+        // tools. In that case apply the original dab and the new strip in order.
+        if let Some(Shape::Path { tool, end, .. }) = &mut self.pending {
+            if let Some(to) = self.release.take_if(|_| Tool::Brush(*tool) == self.tool.modified(self.alternate)) {
                 *end = to.xz().to_array();
                 self.last = Some(to);
                 self.down = false;
@@ -1391,7 +1445,8 @@ fn edit(
     if let Some(reason) = t.blocked_placement.take() {
         notice::blocked(&mut commands, t.tool, reason);
     }
-    for a in actions {
+    let mut actions = actions.into_iter();
+    while let Some(a) = actions.next() {
         let building = match &a {
             Shape::Place(p, _) => Some(tray::name(&p.kind)),
             _ => None,
@@ -1436,7 +1491,8 @@ fn edit(
             }
             // Retracing a finished section is harmless. Keep dragging and
             // retain the one undo entry for the portion which did change.
-            Err("No path here" | "Path already here") if path && t.stroke => {}
+            Err("No path here" | "Path already here")
+                if path && (t.stroke || matches!(actions.as_slice(), [Shape::Path { .. }])) => {}
             Err(e) => {
                 if building.is_some() {
                     notice::placement(&mut commands, t.tool, format!("Can't place here. {e}."));

@@ -141,9 +141,17 @@ fn sample(
     mut stems: Stems,
 ) {
     let pressed = mouse.just_pressed(MouseButton::Left);
-    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    let press_at =
-        if pressed { windows.single().ok().and_then(|(e, _)| left_press_position(events.read(), e)) } else { None };
+    let mut shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let mut press_at = None;
+    if pressed && eligible(&tray, true, false) {
+        if let Ok((window, _)) = windows.single() {
+            // Match input's first press before deciding whether to cast. A
+            // later Shift transition must neither hide nor select a stem.
+            let batch = events.read().collect::<Vec<_>>();
+            shift = shift_at_button(&batch, window, MouseButton::Left, true, &keys).unwrap_or(shift);
+            press_at = left_press_position(batch.into_iter(), window);
+        }
+    }
     events.clear();
     let Some(mut stage) = stage else { return };
     if stage.stem.is_some() {
