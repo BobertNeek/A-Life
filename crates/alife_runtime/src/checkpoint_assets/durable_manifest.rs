@@ -12,8 +12,8 @@ use std::{
 };
 
 use alife_core::{
-    CanonicalDigestBuilder, ConsolidationState, OrganismId, ScaffoldContractError, SleepPhase, SleepState,
-    SleepTrigger, Tick, Validate,
+    Blake3Digest, CanonicalDigestBuilder, ConsolidationState, OrganismId, ScaffoldContractError, SleepPhase,
+    SleepState, SleepTrigger, Tick, Validate,
 };
 use alife_world::persistence::{PortableAssetDigest, PortableSaveFile};
 use serde::{Deserialize, Serialize};
@@ -803,6 +803,87 @@ pub enum GpuSaveManifestCasOutcome {
     AlreadyApplied { replacement_digest: GpuSaveManifestDigest },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileProof {
+    len: u64,
+    digest: Blake3Digest,
+}
+
+impl FileProof {
+    fn for_bytes(bytes: &[u8]) -> Self {
+        Self { len: u64::try_from(bytes.len()).unwrap_or(u64::MAX), digest: Blake3Digest::for_bytes(bytes) }
+    }
+
+    fn matches_path(&self, path: &Path) -> std::io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        let md = file.metadata()?;
+        if !md.is_file() || md.len() != self.len {
+            return Ok(false);
+        }
+        Ok(Blake3Digest::for_reader(&mut file)? == self.digest)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VerifiedManifestArtifacts {
+    GenerationV1 { save_path: PathBuf, save: FileProof, journal_path: PathBuf, journal: FileProof },
+    LegacyDirectV1 { journal_path: PathBuf, journal: Option<FileProof> },
+}
+
+/// Cryptographic proof of the exact files validated by a cold manifest open
+/// (including its published journal), allowing unchanged saves to revalidate
+/// without re-decoding or re-serializing the full `PortableSaveFile`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuVerifiedManifestProof {
+    save_path: PathBuf,
+    asset_root: PathBuf,
+    pointer: FileProof,
+    artifacts: VerifiedManifestArtifacts,
+    assets: alife_world::persistence::AssetManifest,
+}
+
+impl GpuVerifiedManifestProof {
+    pub fn save_path(&self) -> &Path {
+        &self.save_path
+    }
+
+    pub fn asset_root(&self) -> &Path {
+        &self.asset_root
+    }
+
+    /// Re-check canonical identity, storage budget, exact bytes for the pointer
+    /// and bound/legacy artifacts, and live world assets. Any change, lock
+    /// contention, or I/O error returns `false` so callers fall back to a full
+    /// cold open.
+    pub fn revalidate(&self, save_path: &Path, asset_root: &Path) -> bool {
+        let (Ok(canonical_save), Ok(canonical_assets)) = (fs::canonicalize(save_path), fs::canonicalize(asset_root))
+        else {
+            return false;
+        };
+        if canonical_save != self.save_path || canonical_assets != self.asset_root {
+            return false;
+        }
+        let Ok(_budget) = alife_storage::budget_for(&canonical_save) else {
+            return false;
+        };
+        #[cfg(feature = "epoch-reader-leases")]
+        let _loading = crate::epoch_readers::Lease::reserve(&canonical_assets, || None);
+        if !self.pointer.matches_path(&canonical_save).unwrap_or(false) {
+            return false;
+        }
+        let artifacts_ok = match &self.artifacts {
+            VerifiedManifestArtifacts::GenerationV1 { save_path, save, journal_path, journal } => {
+                save.matches_path(save_path).unwrap_or(false) && journal.matches_path(journal_path).unwrap_or(false)
+            }
+            VerifiedManifestArtifacts::LegacyDirectV1 { journal_path, journal } => match journal {
+                Some(proof) => proof.matches_path(journal_path).unwrap_or(false),
+                None => matches!(journal_path.try_exists(), Ok(false)),
+            },
+        };
+        artifacts_ok && self.assets.validate_with_root(&canonical_assets).is_ok()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuDurableSaveManifest {
     save_path: PathBuf,
@@ -850,15 +931,30 @@ impl GpuDurableSaveManifest {
         Self::open_loaded(save_path, asset_root).map(|(d, _)| d)
     }
 
+    fn open_handle(save_path: PathBuf, asset_root: &Path) -> Result<Self, GameAppShellError> {
+        let (asset_root, canonical_save) = (fs::canonicalize(asset_root)?, fs::canonicalize(save_path)?);
+        Ok(Self { _output_budget: alife_storage::budget_for(&canonical_save)?, save_path: canonical_save, asset_root })
+    }
+
     pub fn open_loaded(
         save_path: impl Into<PathBuf>,
         asset_root: impl AsRef<Path>,
     ) -> Result<(Self, GpuLoadedSaveManifest), GameAppShellError> {
-        let (asset_root, canonical_save) = (fs::canonicalize(asset_root)?, fs::canonicalize(save_path.into())?);
-        let durable =
-            Self { _output_budget: alife_storage::budget_for(&canonical_save)?, save_path: canonical_save, asset_root };
+        let durable = Self::open_handle(save_path.into(), asset_root.as_ref())?;
         let loaded = durable.load()?;
         Ok((durable, loaded))
+    }
+
+    /// Open, fully validate (including any legacy sibling sleep journal), and
+    /// return a revalidation proof bound to the exact decoded bytes when all
+    /// disk checks are covered by those files and the asset manifest.
+    pub fn open_verified_with_proof(
+        save_path: impl Into<PathBuf>,
+        asset_root: impl AsRef<Path>,
+    ) -> Result<(Self, GpuLoadedSaveManifest, Option<GpuVerifiedManifestProof>), GameAppShellError> {
+        let durable = Self::open_handle(save_path.into(), asset_root.as_ref())?;
+        let (loaded, proof) = durable.load_verified_with_proof()?;
+        Ok((durable, loaded, proof))
     }
 
     pub fn save_path(&self) -> &Path {
@@ -876,20 +972,69 @@ impl GpuDurableSaveManifest {
         self.decode_manifest(&fs::read(&self.save_path)?)
     }
 
+    fn load_verified_with_proof(
+        &self,
+    ) -> Result<(GpuLoadedSaveManifest, Option<GpuVerifiedManifestProof>), GameAppShellError> {
+        #[cfg(feature = "epoch-reader-leases")]
+        let _loading = crate::epoch_readers::Lease::reserve(&self.asset_root, || None);
+        let bytes = fs::read(&self.save_path)?;
+        let (loaded, artifacts) = self.decode_manifest_with_artifacts(&bytes, true)?;
+        let artifacts = match artifacts {
+            Some(artifacts) => artifacts,
+            None => {
+                let journal_path = self.sleep_journal_path()?;
+                let (_, journal) = load_legacy_sleep_transaction_journal(&loaded, &journal_path, true)?;
+                VerifiedManifestArtifacts::LegacyDirectV1 { journal_path, journal }
+            }
+        };
+        let proof = loaded
+            .save
+            .creatures
+            .iter()
+            .all(|c| c.composite_genetics.is_none() && c.lifetime_state_asset.is_none())
+            .then(|| GpuVerifiedManifestProof {
+                save_path: self.save_path.clone(),
+                asset_root: self.asset_root.clone(),
+                pointer: FileProof::for_bytes(&bytes),
+                artifacts,
+                assets: loaded.save.assets.clone(),
+            });
+        Ok((loaded, proof))
+    }
+
     fn decode_manifest(&self, bytes: &[u8]) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
-        let (exact, digest, authority, verified_journal_len) = match parse_authority_pointer(bytes)? {
+        self.decode_manifest_with_artifacts(bytes, false).map(|(loaded, _)| loaded)
+    }
+
+    fn decode_manifest_with_artifacts(
+        &self,
+        bytes: &[u8],
+        capture_artifacts: bool,
+    ) -> Result<(GpuLoadedSaveManifest, Option<VerifiedManifestArtifacts>), GameAppShellError> {
+        let (exact, digest, authority, verified_journal_len, artifacts) = match parse_authority_pointer(bytes)? {
             Some(pointer) => {
                 pointer.validate()?;
-                let save = self.read_authority_save(&pointer)?;
+                let (save, save_proof) = self.read_authority_save_with_proof(&pointer, capture_artifacts)?;
                 bail_if!(
                     pointer.asset_manifest_identity != asset_manifest_identity(&save)?,
                     invalid("GPU checkpoint authority asset-manifest identity mismatch")
                 );
                 let exact = GpuExactSave::new(save)?;
-                let entries = self.read_authority_journal(&pointer, &exact)?.entries.len();
+                let (journal, journal_proof) =
+                    self.read_authority_journal_with_proof(&pointer, &exact, capture_artifacts)?;
+                let entries = journal.entries.len();
+                let artifacts = match (save_proof, journal_proof) {
+                    (Some(save), Some(journal)) => Some(VerifiedManifestArtifacts::GenerationV1 {
+                        save_path: self.authority_artifact_path(&pointer.save.file_name)?,
+                        save,
+                        journal_path: self.authority_artifact_path(&pointer.journal.file_name)?,
+                        journal,
+                    }),
+                    _ => None,
+                };
                 let digest =
                     GpuSaveManifestDigest::for_authority(pointer.save.digest.clone(), pointer.authority_digest);
-                (exact, digest, GpuCheckpointAuthoritySource::GenerationV1(pointer), Some(entries))
+                (exact, digest, GpuCheckpointAuthoritySource::GenerationV1(pointer), Some(entries), artifacts)
             }
             None => {
                 let text = std::str::from_utf8(bytes)
@@ -901,17 +1046,21 @@ impl GpuDurableSaveManifest {
                     GpuSaveManifestDigest::for_bytes(bytes),
                     GpuCheckpointAuthoritySource::LegacyDirectV1,
                     None,
+                    None,
                 )
             }
         };
-        Ok(GpuLoadedSaveManifest {
-            #[cfg(feature = "epoch-reader-leases")]
-            _reader: crate::epoch_readers::Lease::from_save(&self.asset_root, &exact.save),
-            exact: Arc::new(exact),
-            digest,
-            authority,
-            verified_journal_len,
-        })
+        Ok((
+            GpuLoadedSaveManifest {
+                #[cfg(feature = "epoch-reader-leases")]
+                _reader: crate::epoch_readers::Lease::from_save(&self.asset_root, &exact.save),
+                exact: Arc::new(exact),
+                digest,
+                authority,
+                verified_journal_len,
+            },
+            artifacts,
+        ))
     }
 
     fn load_current_manifest_identity(
@@ -950,6 +1099,14 @@ impl GpuDurableSaveManifest {
         &self,
         pointer: &GpuCheckpointAuthorityPointerV1,
     ) -> Result<PortableSaveFile, GameAppShellError> {
+        self.read_authority_save_with_proof(pointer, false).map(|(save, _)| save)
+    }
+
+    fn read_authority_save_with_proof(
+        &self,
+        pointer: &GpuCheckpointAuthorityPointerV1,
+        capture_proof: bool,
+    ) -> Result<(PortableSaveFile, Option<FileProof>), GameAppShellError> {
         let bytes = self.read_verified_artifact(
             &pointer.save.file_name,
             pointer.save.size_bytes,
@@ -963,8 +1120,10 @@ impl GpuDurableSaveManifest {
             save.schema != pointer.save.save_schema || save.schema_version != pointer.save.save_schema_version,
             invalid("GPU checkpoint authority save schema identity mismatch")
         );
+        let proof = capture_proof.then(|| FileProof::for_bytes(&bytes));
+        drop(bytes);
         save.validate_with_asset_root(&self.asset_root)?;
-        Ok(save)
+        Ok((save, proof))
     }
 
     /// Count at the validated generation, without another file operation after
@@ -980,26 +1139,12 @@ impl GpuDurableSaveManifest {
         &self,
         base: &GpuLoadedSaveManifest,
     ) -> Result<GpuSleepTransactionJournalV2, GameAppShellError> {
-        let journal: GpuSleepTransactionJournalV2 = match &base.authority {
-            GpuCheckpointAuthoritySource::GenerationV1(p) => return self.read_authority_journal(p, &base.exact),
+        match &base.authority {
+            GpuCheckpointAuthoritySource::GenerationV1(p) => self.read_authority_journal(p, &base.exact),
             GpuCheckpointAuthoritySource::LegacyDirectV1 => {
                 let path = self.sleep_journal_path()?;
-                if !path.try_exists()? {
-                    return Ok(GpuSleepTransactionJournalV2::empty(base)?);
-                }
-                serde_json::from_slice(&fs::read(path)?)?
+                load_legacy_sleep_transaction_journal(base, &path, false).map(|(journal, _)| journal)
             }
-        };
-        journal.validate()?;
-        let states = exact_base_sleep_states(&base.save)?;
-        match validate_journal_against_exact_base(
-            &journal,
-            &base.exact_save_anchor_digest()?.0,
-            base.save.world.tick,
-            &states,
-        )? {
-            SleepJournalAnchorDisposition::Current => Ok(journal),
-            SleepJournalAnchorDisposition::Superseded => Ok(GpuSleepTransactionJournalV2::empty(base)?),
         }
     }
 
@@ -1008,6 +1153,15 @@ impl GpuDurableSaveManifest {
         pointer: &GpuCheckpointAuthorityPointerV1,
         exact: &GpuExactSave,
     ) -> Result<GpuSleepTransactionJournalV2, GameAppShellError> {
+        self.read_authority_journal_with_proof(pointer, exact, false).map(|(journal, _)| journal)
+    }
+
+    fn read_authority_journal_with_proof(
+        &self,
+        pointer: &GpuCheckpointAuthorityPointerV1,
+        exact: &GpuExactSave,
+        capture_proof: bool,
+    ) -> Result<(GpuSleepTransactionJournalV2, Option<FileProof>), GameAppShellError> {
         let save = &exact.save;
         pointer.validate()?;
         let bytes = self.read_verified_artifact(
@@ -1025,7 +1179,8 @@ impl GpuDurableSaveManifest {
                 != SleepJournalAnchorDisposition::Current,
             ScaffoldContractError::ConsolidationGenerationMismatch
         );
-        Ok(journal)
+        let proof = capture_proof.then(|| FileProof::for_bytes(&bytes));
+        Ok((journal, proof))
     }
 
     fn authority_artifact_path(&self, file_name: &str) -> Result<PathBuf, GameAppShellError> {
@@ -1669,6 +1824,31 @@ impl GpuDurableSaveManifest {
     }
 }
 
+fn load_legacy_sleep_transaction_journal(
+    base: &GpuLoadedSaveManifest,
+    path: &Path,
+    capture_proof: bool,
+) -> Result<(GpuSleepTransactionJournalV2, Option<FileProof>), GameAppShellError> {
+    if !path.try_exists()? {
+        return Ok((GpuSleepTransactionJournalV2::empty(base)?, None));
+    }
+    let bytes = fs::read(path)?;
+    let journal: GpuSleepTransactionJournalV2 = serde_json::from_slice(&bytes)?;
+    journal.validate()?;
+    let states = exact_base_sleep_states(&base.save)?;
+    let journal = match validate_journal_against_exact_base(
+        &journal,
+        &base.exact_save_anchor_digest()?.0,
+        base.save.world.tick,
+        &states,
+    )? {
+        SleepJournalAnchorDisposition::Current => journal,
+        SleepJournalAnchorDisposition::Superseded => GpuSleepTransactionJournalV2::empty(base)?,
+    };
+    let proof = capture_proof.then(|| FileProof::for_bytes(&bytes));
+    Ok((journal, proof))
+}
+
 fn valid_authority_artifact_file_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 240
@@ -2224,5 +2404,187 @@ mod tests {
         assert_eq!((&committed.save, committed.authority_generation()), (&loaded.save, Some(1)));
         assert!(durable.load_sleep_transaction_journal(&committed).unwrap().entries.is_empty());
         alife_storage::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn verified_manifest_proof_revalidates_unchanged_authority_and_rejects_tampers_locks_and_generations() {
+        use alife_world::persistence::{AssetKind, AssetManifestEntry, AssetPresence};
+
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let root = scratch.path();
+        let other_root = root.join("other-assets");
+        fs::create_dir_all(&other_root).unwrap();
+        let save_path = root.join("island.json");
+        let asset_path = root.join("checkpoint.bin");
+        let asset_bytes = b"test lifetime state";
+        fs::write(&asset_path, asset_bytes).unwrap();
+        let mut save = current_authority_save("proof-authority");
+        save.assets.entries.push(AssetManifestEntry {
+            asset_id: "checkpoint".into(),
+            kind: AssetKind::Other,
+            relative_path: "checkpoint.bin".into(),
+            digest: PortableAssetDigest::for_bytes(asset_bytes),
+            presence: AssetPresence::Required,
+            schema_version: 1,
+            size_bytes: Some(asset_bytes.len() as u64),
+            provenance: None,
+        });
+        let (_, published) = GpuDurableSaveManifest::publish_snapshot_loaded(&save_path, root, &save).unwrap();
+        let (durable, loaded, proof) = GpuDurableSaveManifest::open_verified_with_proof(&save_path, root).unwrap();
+        let proof = proof.expect("ordinary GPU save should yield a revalidation proof");
+        assert_eq!(loaded, published);
+        assert_eq!(proof.save_path(), durable.save_path());
+        assert!(proof.revalidate(&save_path, root));
+        assert!(!proof.revalidate(&save_path, &other_root));
+
+        let pointer = loaded.authority.generation().unwrap();
+        let save_artifact = root.join(&pointer.save.file_name);
+        let journal_artifact = root.join(&pointer.journal.file_name);
+        for target in [&asset_path, &save_artifact, &journal_artifact, &save_path] {
+            let original = fs::read(target).unwrap();
+            let stamp = fs::metadata(target).unwrap().modified().unwrap();
+            let mut tampered = original.clone();
+            tampered[0] ^= 1;
+            fs::write(target, &tampered).unwrap();
+            OpenOptions::new().write(true).open(target).unwrap().set_modified(stamp).unwrap();
+            assert!(!proof.revalidate(&save_path, root), "tampered {} must fail revalidation", target.display());
+            fs::write(target, &original).unwrap();
+            OpenOptions::new().write(true).open(target).unwrap().set_modified(stamp).unwrap();
+            assert!(proof.revalidate(&save_path, root));
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            for target in [&save_path, &save_artifact, &journal_artifact, &asset_path] {
+                let guard = OpenOptions::new().read(true).share_mode(0).open(target).unwrap();
+                assert!(!proof.revalidate(&save_path, root), "locked {} must fail revalidation", target.display());
+                drop(guard);
+                assert!(proof.revalidate(&save_path, root));
+            }
+        }
+
+        let stamp = fs::metadata(&save_path).unwrap().modified().unwrap();
+        let gen2 = GpuDurableSaveManifest::publish_snapshot(&save_path, root, &loaded.save).unwrap();
+        OpenOptions::new().write(true).open(&save_path).unwrap().set_modified(stamp).unwrap();
+        assert_ne!(gen2.digest, loaded.digest);
+        assert!(!proof.revalidate(&save_path, root));
+        let (_, loaded2, proof2) = GpuDurableSaveManifest::open_verified_with_proof(&save_path, root).unwrap();
+        assert_eq!(loaded2.authority_generation(), Some(2));
+        assert_eq!(loaded2.digest, gen2.digest);
+        assert!(proof2.unwrap().revalidate(&save_path, root));
+    }
+
+    #[test]
+    fn verified_manifest_proof_tracks_legacy_journals_and_skips_creature_lifetime_assets() {
+        use alife_core::{FoundationWeightAsset, SensorProfile};
+        use alife_world::{
+            create_canonical_new_game,
+            persistence::{persist_creature_lifetime_state_asset, CreatureLifetimeStateAsset},
+            CanonicalNewGameConfig,
+        };
+
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let root = scratch.path();
+        let legacy = root.join("legacy.json");
+        let base = current_authority_save("proof-legacy");
+        fs::write(&legacy, serde_json::to_vec(&base).unwrap()).unwrap();
+        let (_, loaded, proof) = GpuDurableSaveManifest::open_verified_with_proof(&legacy, root).unwrap();
+        let proof = proof.expect("clean legacy save should yield a revalidation proof");
+        assert!(loaded.authority_generation().is_none());
+        assert!(proof.revalidate(&legacy, root));
+
+        let journal_path = root.join(".legacy.json.sleep-journal-v2.json");
+        fs::write(&journal_path, b"invalid journal").unwrap();
+        assert!(!proof.revalidate(&legacy, root));
+        assert!(GpuDurableSaveManifest::open_verified_with_proof(&legacy, root).is_err());
+
+        let valid_journal = GpuSleepTransactionJournalV2::empty(&loaded).unwrap();
+        let journal_bytes = serde_json::to_vec_pretty(&valid_journal).unwrap();
+        fs::write(&journal_path, &journal_bytes).unwrap();
+        assert!(!proof.revalidate(&legacy, root));
+        let (_, _, proof_with_journal) = GpuDurableSaveManifest::open_verified_with_proof(&legacy, root).unwrap();
+        let proof_with_journal = proof_with_journal.expect("legacy save with valid journal should yield a proof");
+        assert!(proof_with_journal.revalidate(&legacy, root));
+        let stamp = fs::metadata(&journal_path).unwrap().modified().unwrap();
+        let mut tampered = journal_bytes;
+        tampered[0] = b'[';
+        fs::write(&journal_path, &tampered).unwrap();
+        OpenOptions::new().write(true).open(&journal_path).unwrap().set_modified(stamp).unwrap();
+        assert!(!proof_with_journal.revalidate(&legacy, root));
+
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+        let game = create_canonical_new_game(&CanonicalNewGameConfig::phase3(73_131, 4).unwrap(), &foundation).unwrap();
+        let mut with_lifetime = PortableSaveFile::from_headless_world(
+            "proof-lifetime-creature",
+            &game.world,
+            RuntimeConfig::deterministic_default(game.world.seed(), BrainScaleTier::Nano512),
+            AssetManifest::empty(),
+            game.creatures,
+        )
+        .unwrap();
+        assert_eq!(with_lifetime.creatures.len(), 4);
+        let residents_save = root.join("residents.json");
+        GpuDurableSaveManifest::publish_snapshot(&residents_save, root, &with_lifetime).unwrap();
+        let (_, _, residents_proof) = GpuDurableSaveManifest::open_verified_with_proof(&residents_save, root).unwrap();
+        assert!(residents_proof
+            .expect("multi-resident save without external creature assets should yield a proof")
+            .revalidate(&residents_save, root));
+
+        let state = CreatureLifetimeStateAsset {
+            schema_version: 1,
+            organism_id: with_lifetime.creatures[0].organism_id,
+            memory_records: Vec::new(),
+            lifetime_weight_values: Vec::new(),
+        };
+        let (life_ref, life_entry) = persist_creature_lifetime_state_asset(root, &state).unwrap();
+        with_lifetime.assets.entries.push(life_entry);
+        with_lifetime.creatures[0].lifetime_state_asset = Some(life_ref);
+        let lifetime_save = root.join("lifetime.json");
+        GpuDurableSaveManifest::publish_snapshot(&lifetime_save, root, &with_lifetime).unwrap();
+        let (_, _, lifetime_proof) = GpuDurableSaveManifest::open_verified_with_proof(&lifetime_save, root).unwrap();
+        assert!(lifetime_proof.is_none());
+    }
+
+    #[cfg(feature = "epoch-reader-leases")]
+    #[test]
+    fn verified_manifest_proof_keeps_loaded_lease_and_does_not_pin_idle_assets() {
+        use alife_world::persistence::{AssetKind, AssetManifestEntry, AssetPresence};
+
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let readers = crate::epoch_readers::Readers::subscribe(root.clone()).unwrap();
+        let save_path = root.join("island.json");
+        let asset_bytes = b"leased checkpoint asset";
+        fs::write(root.join("checkpoint.bin"), asset_bytes).unwrap();
+        let mut save = current_authority_save("proof-lease");
+        save.assets.entries.push(AssetManifestEntry {
+            asset_id: "checkpoint".into(),
+            kind: AssetKind::Other,
+            relative_path: "checkpoint.bin".into(),
+            digest: PortableAssetDigest::for_bytes(asset_bytes),
+            presence: AssetPresence::Required,
+            schema_version: 1,
+            size_bytes: Some(asset_bytes.len() as u64),
+            provenance: None,
+        });
+        GpuDurableSaveManifest::publish_snapshot(&save_path, &root, &save).unwrap();
+
+        let (_, loaded, proof) = GpuDurableSaveManifest::open_verified_with_proof(&save_path, &root).unwrap();
+        let proof = proof.expect("ordinary save should yield a proof");
+        {
+            let protected = readers.try_protect().unwrap();
+            assert_eq!(protected.paths().collect::<Vec<_>>(), ["checkpoint.bin"]);
+        }
+        drop(loaded);
+        {
+            let protected = readers.try_protect().unwrap();
+            assert_eq!(protected.paths().count(), 0);
+        }
+        assert!(proof.revalidate(&save_path, &root));
+        {
+            let protected = readers.try_protect().unwrap();
+            assert_eq!(protected.paths().count(), 0);
+        }
     }
 }

@@ -45,6 +45,113 @@ struct Catalog {
     active_unavailable: bool,
 }
 
+#[cfg(feature = "gpu-runtime")]
+const MAX_VERIFIED_SAVES: usize = SLOT_COUNT + 2;
+
+#[cfg(feature = "gpu-runtime")]
+#[derive(Clone)]
+struct VerifiedSummary {
+    seed: u64,
+    tick: u64,
+    digest: crate::GpuSaveManifestDigest,
+    day: u64,
+    residents: Vec<(alife_core::OrganismId, String)>,
+}
+
+#[cfg(feature = "gpu-runtime")]
+impl VerifiedSummary {
+    fn from_loaded(loaded: crate::GpuLoadedSaveManifest) -> Self {
+        let (day, residents) = slot_details(&loaded.save);
+        let (seed, tick) = (loaded.save.deterministic_seed, loaded.save.world.tick.raw());
+        Self { seed, tick, digest: loaded.digest, day, residents }
+    }
+
+    fn into_slot(self, path: &Path, managed: bool, screen: Screen) -> Slot {
+        let target = selected_save(path, managed, self.seed, self.tick, self.digest);
+        Slot { target, managed, day: self.day, residents: self.residents, plate: slot_plate(path, screen) }
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[derive(Clone)]
+struct VerifiedEntry {
+    proof: crate::GpuVerifiedManifestProof,
+    summary: VerifiedSummary,
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[derive(Clone, Default)]
+struct VerifiedSaves {
+    entries: Vec<VerifiedEntry>,
+    #[cfg(test)]
+    fast_hits: usize,
+    #[cfg(test)]
+    cold_verifications: usize,
+}
+
+#[cfg(feature = "gpu-runtime")]
+impl VerifiedSaves {
+    fn card(&mut self, path: &Path, managed: bool, assets: &Path, screen: Screen) -> Option<Slot> {
+        if ensure_regular_save_pointer(path).is_err() {
+            self.evict(path);
+            return None;
+        }
+        if let Some(index) = self.find_revalidated(path, assets) {
+            let entry = self.entries.remove(index);
+            let summary = entry.summary.clone();
+            self.entries.push(entry);
+            #[cfg(test)]
+            {
+                self.fast_hits += 1;
+            }
+            return Some(summary.into_slot(path, managed, screen));
+        }
+        #[cfg(test)]
+        {
+            self.cold_verifications += 1;
+        }
+        let Ok((_, loaded, proof)) = crate::GpuDurableSaveManifest::open_verified_with_proof(path, assets) else {
+            self.evict(path);
+            return None;
+        };
+        let summary = VerifiedSummary::from_loaded(loaded);
+        if let Some(proof) = proof {
+            self.upsert(VerifiedEntry { proof, summary: summary.clone() });
+        } else {
+            self.evict(path);
+        }
+        Some(summary.into_slot(path, managed, screen))
+    }
+
+    fn find_revalidated(&self, path: &Path, assets: &Path) -> Option<usize> {
+        let canonical_save = fs::canonicalize(path).ok()?;
+        let canonical_assets = fs::canonicalize(assets).ok()?;
+        let index = self
+            .entries
+            .iter()
+            .position(|e| e.proof.save_path() == canonical_save && e.proof.asset_root() == canonical_assets)?;
+        self.entries[index].proof.revalidate(path, assets).then_some(index)
+    }
+
+    fn upsert(&mut self, entry: VerifiedEntry) {
+        self.entries.retain(|existing| existing.proof.save_path() != entry.proof.save_path());
+        self.entries.push(entry);
+        if self.entries.len() > MAX_VERIFIED_SAVES {
+            self.entries.remove(0);
+        }
+    }
+
+    fn evict(&mut self, path: &Path) {
+        self.entries.retain(|entry| !same_path_identity(entry.proof.save_path(), path));
+    }
+}
+
+struct ScanResult {
+    catalog: Catalog,
+    #[cfg(feature = "gpu-runtime")]
+    verified: VerifiedSaves,
+}
+
 enum ShelfChange {
     #[cfg(feature = "gpu-runtime")]
     Created(SelectedSave),
@@ -76,7 +183,9 @@ pub(super) struct Shelf {
     screen: Screen,
     dirty: bool,
     catalog: Catalog,
-    scan: Option<Task<Catalog>>,
+    #[cfg(feature = "gpu-runtime")]
+    verified: VerifiedSaves,
+    scan: Option<Task<ScanResult>>,
     continue_pending: bool,
     #[cfg(feature = "gpu-runtime")]
     last_completed: Option<(PathBuf, alife_core::Tick)>,
@@ -94,6 +203,8 @@ pub(super) struct Shelf {
     ageless: bool,
     keys: MessageCursor<KeyboardInput>,
     last_error: Option<String>,
+    #[cfg(all(test, feature = "gpu-runtime"))]
+    scans_started: usize,
 }
 
 impl Default for Shelf {
@@ -103,6 +214,8 @@ impl Default for Shelf {
             screen: Screen::Closed,
             dirty: true,
             catalog: Catalog::default(),
+            #[cfg(feature = "gpu-runtime")]
+            verified: VerifiedSaves::default(),
             scan: None,
             continue_pending: false,
             #[cfg(feature = "gpu-runtime")]
@@ -118,6 +231,8 @@ impl Default for Shelf {
             ageless: false,
             keys: MessageCursor::default(),
             last_error: None,
+            #[cfg(all(test, feature = "gpu-runtime"))]
+            scans_started: 0,
         }
     }
 }
@@ -171,7 +286,19 @@ pub(crate) fn recovery_world_paths(root: &Path) -> Vec<(usize, PathBuf)> {
     paths
 }
 
+#[cfg(all(test, feature = "gpu-runtime"))]
 fn catalog(root: &Path, current: &Path, assets: &Path, screen: Screen, previous: Option<(PathBuf, bool)>) -> Catalog {
+    catalog_with_verified(root, current, assets, screen, previous, &mut VerifiedSaves::default())
+}
+
+fn catalog_with_verified(
+    root: &Path,
+    current: &Path,
+    assets: &Path,
+    screen: Screen,
+    previous: Option<(PathBuf, bool)>,
+    #[cfg(feature = "gpu-runtime")] verified: &mut VerifiedSaves,
+) -> Catalog {
     let main = screen == Screen::Main;
     let mut paths: Vec<_> = recovery_world_paths(root).into_iter().map(|(_, path)| (path, true)).collect();
     // A linked or missing slot must not come back as an unmanaged Island.
@@ -210,7 +337,18 @@ fn catalog(root: &Path, current: &Path, assets: &Path, screen: Screen, previous:
     // Rank first, then verify just that file for Continue. Older saves
     // require an explicit choice from the shelf.
     for (path, managed, modified) in candidates.into_iter().take(if main { 1 } else { SLOT_COUNT + 1 }) {
-        let slot = if main && modified.is_none() { None } else { card(&path, managed, assets, screen) };
+        let slot = if main && modified.is_none() {
+            None
+        } else {
+            #[cfg(feature = "gpu-runtime")]
+            {
+                verified.card(&path, managed, assets, screen)
+            }
+            #[cfg(not(feature = "gpu-runtime"))]
+            {
+                card(&path, managed, assets, screen)
+            }
+        };
         if let Some(slot) = slot {
             result.slots.push(slot);
         } else {
@@ -228,13 +366,19 @@ fn catalog(root: &Path, current: &Path, assets: &Path, screen: Screen, previous:
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn verified_manifest(path: &Path, assets: &Path) -> Result<crate::GpuLoadedSaveManifest, crate::GpuRuntimeError> {
+fn ensure_regular_save_pointer(path: &Path) -> Result<(), crate::GpuRuntimeError> {
     let md = fs::symlink_metadata(path)?;
     if is_reparse_or_symlink(&md) || !md.is_file() {
         return Err(crate::GpuRuntimeError::InvalidProductionFrontend {
             message: "Saved world pointer must be a regular file".into(),
         });
     }
+    Ok(())
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn verified_manifest(path: &Path, assets: &Path) -> Result<crate::GpuLoadedSaveManifest, crate::GpuRuntimeError> {
+    ensure_regular_save_pointer(path)?;
     let (manifest, loaded) = crate::GpuDurableSaveManifest::open_loaded(path, assets)?;
     // Generation pointers validate their journal on open. Direct saves
     // still need their separate journal checked before offering a card.
@@ -266,37 +410,22 @@ pub(super) fn recheck_opening(ux: &Fvr05ProductionUxStateResource) -> Task<Openi
     })
 }
 
-fn verified_save(path: &Path, managed: bool, assets: &Path) -> Result<(SelectedSave, PortableSaveFile), String> {
-    #[cfg(feature = "gpu-runtime")]
-    let (digest, save) = {
-        let loaded = verified_manifest(path, assets).map_err(|e| e.to_string())?;
-        (loaded.digest.clone(), loaded.into_save())
-    };
-    #[cfg(not(feature = "gpu-runtime"))]
-    let save = {
-        let _ = assets;
-        let md = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-        if is_reparse_or_symlink(&md) || !md.is_file() {
-            return Err("Saved world pointer must be a regular file".into());
-        }
-        PortableSaveFile::from_json_file(path).map_err(|e| e.to_string())?
-    };
-    let target = SelectedSave {
+fn selected_save(
+    path: &Path,
+    managed: bool,
+    seed: u64,
+    tick: u64,
+    #[cfg(feature = "gpu-runtime")] digest: crate::GpuSaveManifestDigest,
+) -> SelectedSave {
+    SelectedSave {
         path: path.to_owned(),
-        prompt: format!(
-            "Load {}?\nSeed {}\nTick {}\nUnsaved changes will be lost.",
-            slot_name(path, managed),
-            save.deterministic_seed,
-            save.world.tick.raw()
-        ),
+        prompt: format!("Load {}?\nSeed {seed}\nTick {tick}\nUnsaved changes will be lost.", slot_name(path, managed)),
         #[cfg(feature = "gpu-runtime")]
         digest,
-    };
-    Ok((target, save))
+    }
 }
 
-fn card(path: &Path, managed: bool, assets: &Path, screen: Screen) -> Option<Slot> {
-    let (target, save) = verified_save(path, managed, assets).ok()?;
+fn slot_details(save: &PortableSaveFile) -> (u64, Vec<(alife_core::OrganismId, String)>) {
     let residents = save
         .world
         .organism_records
@@ -314,13 +443,33 @@ fn card(path: &Path, managed: bool, assets: &Path, screen: Screen) -> Option<Slo
             (r.organism_id(), lbl.to_string())
         })
         .collect();
-    let day = save.world.island_climate.map_or(1, |c| c.day);
-    let plate = if matches!(screen, Screen::Worlds | Screen::NewWorld) {
-        target.path.parent().and_then(field_camera::latest_near_save)
-    } else {
-        None
-    };
-    Some(Slot { target, managed, day, residents, plate })
+    (save.world.island_climate.map_or(1, |c| c.day), residents)
+}
+
+fn slot_plate(path: &Path, screen: Screen) -> Option<image::DynamicImage> {
+    matches!(screen, Screen::Worlds | Screen::NewWorld)
+        .then(|| path.parent().and_then(field_camera::latest_near_save))
+        .flatten()
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn verified_save(path: &Path, managed: bool, assets: &Path) -> Result<SelectedSave, String> {
+    let loaded = verified_manifest(path, assets).map_err(|e| e.to_string())?;
+    let (seed, tick) = (loaded.save.deterministic_seed, loaded.save.world.tick.raw());
+    Ok(selected_save(path, managed, seed, tick, loaded.digest))
+}
+
+#[cfg(not(feature = "gpu-runtime"))]
+fn card(path: &Path, managed: bool, assets: &Path, screen: Screen) -> Option<Slot> {
+    let _ = assets;
+    let md = fs::symlink_metadata(path).ok()?;
+    if is_reparse_or_symlink(&md) || !md.is_file() {
+        return None;
+    }
+    let save = PortableSaveFile::from_json_file(path).ok()?;
+    let target = selected_save(path, managed, save.deterministic_seed, save.world.tick.raw());
+    let (day, residents) = slot_details(&save);
+    Some(Slot { target, managed, day, residents, plate: slot_plate(path, screen) })
 }
 
 fn request_scan(shelf: &mut Shelf, world: &World, screen: Screen) {
@@ -329,17 +478,36 @@ fn request_scan(shelf: &mut Shelf, world: &World, screen: Screen) {
         (directory(ux), PathBuf::from(&ux.settings.runtime_save_path), ux.source_save_path.clone());
     let assets = ux.asset_root.clone();
     let previous = world.resource::<MenuState>().offered_save.clone();
+    #[cfg(feature = "gpu-runtime")]
+    let mut verified = shelf.verified.clone();
     if shelf.screen != Screen::Main || screen != Screen::Main {
         shelf.catalog = Catalog::default();
     }
     shelf.dirty = true;
+    #[cfg(all(test, feature = "gpu-runtime"))]
+    {
+        shelf.scans_started += 1;
+    }
     shelf.scan = Some(IoTaskPool::get().spawn(async move {
         let current = if matches!(fs::symlink_metadata(&current), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
             source
         } else {
             current
         };
-        catalog(&root, &current, &assets, screen, previous)
+        let catalog = catalog_with_verified(
+            &root,
+            &current,
+            &assets,
+            screen,
+            previous,
+            #[cfg(feature = "gpu-runtime")]
+            &mut verified,
+        );
+        ScanResult {
+            catalog,
+            #[cfg(feature = "gpu-runtime")]
+            verified,
+        }
     }));
 }
 
@@ -529,7 +697,12 @@ pub(super) fn prepare(world: &mut World) {
         }
         let scan = shelf.scan.as_mut().and_then(|t| block_on(poll_once(t)));
         let scanned = scan.is_some();
-        if let Some(catalog) = scan {
+        if let Some(scan) = scan {
+            let catalog = scan.catalog;
+            #[cfg(feature = "gpu-runtime")]
+            {
+                shelf.verified = scan.verified;
+            }
             // A sharing violation can hide a healthy save. Main only checks
             // the newest slot, so Back alone cannot clear this uncertainty.
             #[cfg(feature = "gpu-runtime")]
@@ -959,6 +1132,8 @@ pub(super) fn handle(
                     }
                 }
                 Ok(ShelfChange::Retired(path)) => {
+                    #[cfg(feature = "gpu-runtime")]
+                    shelf.verified.evict(&path);
                     let mut menu = world.resource_mut::<MenuState>();
                     if menu.offered_save.as_ref().is_some_and(|(offered, _)| same_path_identity(offered, &path)) {
                         menu.offered_save = None;
@@ -966,7 +1141,12 @@ pub(super) fn handle(
                 }
                 Err(err) => world.resource_mut::<Fvr05ProductionUxStateResource>().last_error = Some(err),
             }
-            request_scan(&mut shelf, world, screen);
+            let after_screen = world.resource::<MenuState>().screen;
+            if matches!(after_screen, Screen::Worlds | Screen::Main | Screen::NewWorld | Screen::Recovery) {
+                request_scan(&mut shelf, world, after_screen);
+            } else {
+                shelf.scan = None;
+            }
         }
         let pending = world.resource::<MenuState>().pending;
         if matches!(pending, Some(Action::Continue | Action::Sanctuary(_))) {
@@ -1114,7 +1294,7 @@ fn create(world: &mut World, shelf: &mut Shelf) {
             assets,
         };
         match crate::create_canonical_new_game_runtime_with_founder(req, founder) {
-            Ok(_) => verified_save(&save_path, true, &asset_root).map(|(target, _)| ShelfChange::Created(target)),
+            Ok(_) => verified_save(&save_path, true, &asset_root).map(ShelfChange::Created),
             Err(e) => {
                 let _ = fs::remove_dir(folder);
                 Err(e.to_string())

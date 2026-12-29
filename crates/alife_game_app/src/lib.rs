@@ -66,8 +66,8 @@ pub use live_brain_bridge::*;
 pub use alife_runtime::{
     merge_gpu_checkpoint_manifest_entries, GpuBrainCheckpointWrite, GpuBrainSidecarCapture, GpuCheckpointAssetStore,
     GpuDurableSaveManifest, GpuLoadedSaveManifest, GpuRuntimeError, GpuSaveManifestCasOutcome, GpuSaveManifestDigest,
-    GpuSleepConsolidationDriver, GpuSleepScheduleEvent, GpuSleepScheduler, RestoredGpuBrainCheckpoint,
-    RestoredRetainedLearning, RetainedLearningCapture,
+    GpuSleepConsolidationDriver, GpuSleepScheduleEvent, GpuSleepScheduler, GpuVerifiedManifestProof,
+    RestoredGpuBrainCheckpoint, RestoredRetainedLearning, RetainedLearningCapture,
 };
 
 #[cfg(feature = "gpu-runtime")]

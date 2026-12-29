@@ -15,7 +15,7 @@ pub use content_store::{
 pub use durable_manifest::{
     GpuDurableSaveManifest, GpuExactSave, GpuLoadedSaveManifest, GpuSaveManifestCasOutcome, GpuSaveManifestDigest,
     GpuSleepJournalPublicationReceipt, GpuSleepJournalPublicationTiming, GpuSleepTransactionJournalEntryV2,
-    GpuSleepTransactionJournalV2, GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
+    GpuSleepTransactionJournalV2, GpuVerifiedManifestProof, GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
 };
 #[cfg(feature = "hot-weight-workbench")]
 pub use state_codec::WorkbenchPortableRestoreClosure;

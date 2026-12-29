@@ -1006,3 +1006,304 @@ fn verified_manifest_rejects_directories_and_reparse_links() {
         assert!(cat.unavailable.iter().any(|name| name == "World 2"), "{:?}", cat.unavailable);
     }
 }
+
+#[test]
+fn reopen_continue_and_shelf_browsing_revalidate_unchanged_saves_without_cold_redecode() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let current = root.join("island.json");
+    let other = root.join("world-slots/world-2/sanctuary.json");
+    publish(root, &current, "current", 1);
+    let other_digest = publish(root, &other, "other", 2);
+
+    let mut app = opened_menu(root, &current);
+    assert_eq!(
+        (
+            app.world().resource::<Shelf>().verified.cold_verifications,
+            app.world().resource::<Shelf>().verified.fast_hits,
+        ),
+        (1, 0)
+    );
+    assert_main_hint(&mut app, Action::Continue, "Continue", "Latest · World 2");
+
+    click(&mut app, Action::Continue);
+    let state = app.world().resource::<MenuState>();
+    assert_eq!(state.screen, Screen::ConfirmLoad);
+    assert_eq!(state.slot_to_load.as_ref().unwrap().path, other);
+    assert_eq!(state.slot_to_load.as_ref().unwrap().digest, other_digest);
+    assert_eq!(
+        (
+            app.world().resource::<Shelf>().verified.cold_verifications,
+            app.world().resource::<Shelf>().verified.fast_hits,
+        ),
+        (1, 1)
+    );
+
+    app.update();
+    click(&mut app, Action::CancelLoad);
+    app.update();
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::Main);
+    assert_eq!(
+        (
+            app.world().resource::<Shelf>().verified.cold_verifications,
+            app.world().resource::<Shelf>().verified.fast_hits,
+        ),
+        (1, 2)
+    );
+
+    app.world_mut().resource_mut::<MenuState>().close(false);
+    settle(&mut app);
+    app.world_mut().resource_mut::<MenuState>().open(true);
+    settle(&mut app);
+    assert_main_hint(&mut app, Action::Continue, "Continue", "Latest · World 2");
+    assert_eq!(
+        (
+            app.world().resource::<Shelf>().verified.cold_verifications,
+            app.world().resource::<Shelf>().verified.fast_hits,
+        ),
+        (1, 3)
+    );
+
+    click(&mut app, Action::Worlds);
+    assert_eq!(app.world().resource::<Shelf>().catalog.slots.len(), 2);
+    assert_eq!(
+        (
+            app.world().resource::<Shelf>().verified.cold_verifications,
+            app.world().resource::<Shelf>().verified.fast_hits,
+        ),
+        (2, 4)
+    );
+
+    click(&mut app, Action::NewWorld);
+    assert_eq!(app.world().resource::<Shelf>().catalog.slots.len(), 2);
+    assert_eq!(
+        (
+            app.world().resource::<Shelf>().verified.cold_verifications,
+            app.world().resource::<Shelf>().verified.fast_hits,
+        ),
+        (2, 6)
+    );
+
+    click(&mut app, Action::Back);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::Main);
+    assert_eq!(
+        (
+            app.world().resource::<Shelf>().verified.cold_verifications,
+            app.world().resource::<Shelf>().verified.fast_hits,
+        ),
+        (2, 7)
+    );
+}
+
+#[test]
+fn tampers_new_generations_legacy_journals_and_reparse_links_bypass_revalidation() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let current = root.join("island.json");
+    let asset = root.join("checkpoint.bin");
+    let asset_bytes = b"test lifetime state";
+    fs::write(&asset, asset_bytes).unwrap();
+    let mut save = fixture_save("current");
+    save.assets.entries.push(alife_world::AssetManifestEntry {
+        asset_id: "lifetime".into(),
+        kind: alife_world::AssetKind::LifetimeState,
+        relative_path: "checkpoint.bin".into(),
+        digest: alife_world::PortableAssetDigest::for_bytes(asset_bytes),
+        presence: alife_world::AssetPresence::Required,
+        schema_version: 1,
+        size_bytes: Some(asset_bytes.len() as u64),
+        provenance: None,
+    });
+    let gen1 = GpuDurableSaveManifest::publish_snapshot(&current, root, &save).unwrap();
+    modified(&current, 1);
+
+    let mut app = opened_menu(root, &current);
+    assert_eq!(
+        (
+            app.world().resource::<Shelf>().verified.cold_verifications,
+            app.world().resource::<Shelf>().verified.fast_hits,
+        ),
+        (1, 0)
+    );
+
+    let gen2 = GpuDurableSaveManifest::publish_snapshot(&current, root, &gen1.save).unwrap();
+    modified(&current, 1);
+    assert_ne!(gen2.digest, gen1.digest);
+    click(&mut app, Action::Continue);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::ConfirmLoad);
+    assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().digest, gen2.digest);
+    assert_eq!(
+        (
+            app.world().resource::<Shelf>().verified.cold_verifications,
+            app.world().resource::<Shelf>().verified.fast_hits,
+        ),
+        (2, 0)
+    );
+    app.update();
+    click(&mut app, Action::CancelLoad);
+    app.update();
+    assert_eq!(app.world().resource::<Shelf>().verified.fast_hits, 1);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let guard = fs::OpenOptions::new().read(true).share_mode(0).open(&current).unwrap();
+        let fast_before = app.world().resource::<Shelf>().verified.fast_hits;
+        click(&mut app, Action::Continue);
+        assert_recovery_menu(&mut app, "Current Island");
+        assert_eq!(app.world().resource::<Shelf>().verified.fast_hits, fast_before);
+        drop(guard);
+        click(&mut app, Action::Back);
+        assert_eq!(app.world().resource::<Shelf>().catalog.slots.len(), 1);
+    }
+
+    let asset_stamp = fs::metadata(&asset).unwrap().modified().unwrap();
+    fs::write(&asset, b"Xest lifetime state").unwrap();
+    fs::File::options().write(true).open(&asset).unwrap().set_modified(asset_stamp).unwrap();
+    let fast_before = app.world().resource::<Shelf>().verified.fast_hits;
+    click(&mut app, Action::Continue);
+    assert_recovery_menu(&mut app, "Current Island");
+    assert_eq!(app.world().resource::<Shelf>().verified.fast_hits, fast_before);
+    fs::write(&asset, asset_bytes).unwrap();
+    click(&mut app, Action::Back);
+    assert_eq!(app.world().resource::<Shelf>().catalog.slots.len(), 1);
+
+    for prefix in [".island.json.save-g00000000000000000002-", ".island.json.sleep-journal-v2-g00000000000000000002-"] {
+        let artifact = fs::read_dir(root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix)))
+            .unwrap();
+        let original = fs::read(&artifact).unwrap();
+        let stamp = fs::metadata(&artifact).unwrap().modified().unwrap();
+        let mut tampered = original.clone();
+        tampered[0] = b'[';
+        fs::write(&artifact, &tampered).unwrap();
+        fs::File::options().write(true).open(&artifact).unwrap().set_modified(stamp).unwrap();
+        let fast_before = app.world().resource::<Shelf>().verified.fast_hits;
+        click(&mut app, Action::Continue);
+        assert_recovery_menu(&mut app, "Current Island");
+        assert_eq!(app.world().resource::<Shelf>().verified.fast_hits, fast_before);
+        fs::write(&artifact, &original).unwrap();
+        fs::File::options().write(true).open(&artifact).unwrap().set_modified(stamp).unwrap();
+        click(&mut app, Action::Back);
+        assert_eq!(app.world().resource::<Shelf>().catalog.slots.len(), 1);
+    }
+
+    let pointer_original = fs::read(&current).unwrap();
+    let pointer_stamp = fs::metadata(&current).unwrap().modified().unwrap();
+    let mut pointer_tampered = pointer_original;
+    pointer_tampered[0] = b'[';
+    fs::write(&current, &pointer_tampered).unwrap();
+    fs::File::options().write(true).open(&current).unwrap().set_modified(pointer_stamp).unwrap();
+    let fast_before = app.world().resource::<Shelf>().verified.fast_hits;
+    click(&mut app, Action::Continue);
+    assert_recovery_menu(&mut app, "Current Island");
+    assert_eq!(app.world().resource::<Shelf>().verified.fast_hits, fast_before);
+
+    let legacy_scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let legacy_root = legacy_scratch.path();
+    let legacy = legacy_root.join("island.json");
+    fixture_save("legacy").to_json_file(&legacy).unwrap();
+    modified(&legacy, 1);
+    let mut legacy_app = opened_menu(legacy_root, &legacy);
+    assert_eq!(
+        (
+            legacy_app.world().resource::<Shelf>().verified.cold_verifications,
+            legacy_app.world().resource::<Shelf>().verified.fast_hits,
+        ),
+        (1, 0)
+    );
+    click(&mut legacy_app, Action::Continue);
+    assert_eq!(legacy_app.world().resource::<MenuState>().screen, Screen::ConfirmLoad);
+    assert_eq!(legacy_app.world().resource::<Shelf>().verified.fast_hits, 1);
+    legacy_app.update();
+    click(&mut legacy_app, Action::CancelLoad);
+    legacy_app.update();
+    assert_eq!(legacy_app.world().resource::<Shelf>().verified.fast_hits, 2);
+    fs::write(legacy.with_file_name(".island.json.sleep-journal-v2.json"), b"invalid journal").unwrap();
+    click(&mut legacy_app, Action::Continue);
+    assert_recovery_menu(&mut legacy_app, "Current Island");
+    assert_eq!(legacy_app.world().resource::<Shelf>().verified.fast_hits, 2);
+
+    let link_scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let link_root = link_scratch.path();
+    let real = link_root.join("island.json");
+    let link_slot = link_root.join("world-slots/world-2/sanctuary.json");
+    publish(link_root, &real, "real", 1);
+    let mut link_app = opened_menu(link_root, &real);
+    assert_eq!(
+        (
+            link_app.world().resource::<Shelf>().verified.cold_verifications,
+            link_app.world().resource::<Shelf>().verified.fast_hits,
+        ),
+        (1, 0)
+    );
+    fs::create_dir_all(link_slot.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    let linked = {
+        std::os::unix::fs::symlink(&real, &link_slot).unwrap();
+        true
+    };
+    #[cfg(windows)]
+    let linked = match std::os::windows::fs::symlink_file(&real, &link_slot) {
+        Ok(()) => true,
+        Err(err) => {
+            assert_eq!(err.raw_os_error(), Some(1314));
+            false
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+    if linked {
+        // A symlink pointing to an already-cached canonical save must still be
+        // rejected on Worlds without fast-hitting, while the real save reuses
+        // its proof.
+        click(&mut link_app, Action::Worlds);
+        let cat = &link_app.world().resource::<Shelf>().catalog;
+        assert_eq!(cat.slots.len(), 1);
+        assert_eq!(cat.slots[0].target.path, real);
+        assert!(cat.unavailable.iter().any(|name| name == "World 2"), "{:?}", cat.unavailable);
+        assert_eq!(
+            (
+                link_app.world().resource::<Shelf>().verified.cold_verifications,
+                link_app.world().resource::<Shelf>().verified.fast_hits,
+            ),
+            (1, 1)
+        );
+    }
+}
+
+#[test]
+fn created_world_transition_to_confirm_load_skips_dead_new_world_scan() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let current = root.join("island.json");
+    let created = root.join("world-slots/world-1/sanctuary.json");
+    publish(root, &current, "current", 1);
+    let created_digest = publish(root, &created, "created", 2);
+
+    let mut app = opened_menu(root, &current);
+    click(&mut app, Action::NewWorld);
+    let scans_before = app.world().resource::<Shelf>().scans_started;
+    let target = selected_save(&created, true, 21, 0, created_digest.clone());
+    app.world_mut().resource_mut::<MenuState>().sanctuary_busy = true;
+    app.world_mut().resource_mut::<Shelf>().operation =
+        Some(IoTaskPool::get().spawn(async move { Ok(ShelfChange::Created(target)) }));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.world().resource::<Shelf>().operation.is_some() {
+        app.update();
+        assert!(Instant::now() < deadline, "shelf operation never completed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    settle(&mut app);
+
+    let state = app.world().resource::<MenuState>();
+    assert_eq!(state.screen, Screen::ConfirmLoad);
+    let selection = state.slot_to_load.as_ref().unwrap();
+    assert_eq!(selection.path, created);
+    assert_eq!(selection.digest, created_digest);
+    assert_eq!(app.world().resource::<Shelf>().scans_started, scans_before);
+}
