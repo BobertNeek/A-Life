@@ -270,6 +270,7 @@ pub(super) fn handle_input<'a>(
     creatures: &Fvr04ProductionCreatureSceneResource,
     rt: &mut GpuLiveBrainRuntime,
     state: &mut ProductionConversationLineageUiState,
+    #[cfg(feature = "production-voxel-frontend")] dock: Option<&mut care_dock::State>,
 ) {
     let d = state.naming.as_ref().unwrap();
     if !d.runtime_identity.still_matches(rt) || !target_matches(d, sel, selected_organism(sel, creatures), rt.world()) {
@@ -277,8 +278,16 @@ pub(super) fn handle_input<'a>(
         return;
     }
     if edit(state, kb, msgs, ptr) {
-        let id = state.naming.as_ref().unwrap().stable_id;
+        let draft = state.naming.as_ref().unwrap();
+        let id = draft.stable_id;
         let res = rt.rename_player_creature(id, &state.input);
+        #[cfg(feature = "production-voxel-frontend")]
+        if res.is_ok() {
+            // The paused presentation frame can still carry the old label.
+            if let (Some(dock), Some(body)) = (dock, rt.world().entity(id)) {
+                dock.newborn_named(id, draft.organism_id, &body.label);
+            }
+        }
         complete(state, res);
     }
 }

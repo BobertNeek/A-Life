@@ -1379,7 +1379,7 @@ pub(crate) fn handle_production_conversation_lineage_input(
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
     mut ux: ResMut<Fvr05ProductionUxStateResource>,
     menu: Option<Res<menu::MenuState>>,
-    dock: Option<Res<care_dock::State>>,
+    dock: Option<ResMut<care_dock::State>>,
     mut settings: Option<ResMut<PlayerSettingsState>>,
     reset_result: Res<ProductionCuratedFounderResetResultResource>,
     mut reset_commands: MessageWriter<ProductionCuratedFounderResetCommand>,
@@ -1418,6 +1418,8 @@ pub(crate) fn handle_production_conversation_lineage_input(
             &creatures,
             &mut runtime.runtime,
             &mut state,
+            #[cfg(feature = "production-voxel-frontend")]
+            dock.map(ResMut::into_inner),
         );
         key_messages.clear();
         return;

@@ -130,7 +130,7 @@ impl Feedback {
         };
         if self.hearing.seen != spoken {
             self.show("Words spoken. The ring shows how far sound travels.");
-            self.when_paused = Some("Words spoken. Resume to listen for a reply.");
+            self.when_paused = Some("Words spoken. Resume to listen for a reply.".into());
             self.hearing.seen = spoken;
             self.hearing.caption =
                 Some(Speech::Waiting { through: tick.saturating_add(alife_world::DEFAULT_UTTERANCE_LIFETIME_TICKS) });
@@ -239,7 +239,7 @@ mod tests {
         let mut feedback = Feedback::default();
         let spoken = Some((7, Vec3f::ZERO));
         feedback.speech(&frame, spoken, Some(no_scan));
-        assert!(feedback.when_paused.unwrap().contains("Resume"));
+        assert!(feedback.when_paused.as_deref().unwrap().contains("Resume"));
         feedback.seconds = 0.;
         feedback.speech(&frame, spoken, Some(no_scan));
         frame.authoritative_world_tick = Tick::new(6);

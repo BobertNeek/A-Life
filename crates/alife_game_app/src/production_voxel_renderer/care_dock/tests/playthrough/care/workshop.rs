@@ -51,6 +51,9 @@ pub(super) enum Step {
     Awaken,
     Visit,
     Born,
+    TryEmptyName,
+    CancelName,
+    RetryName,
     TypeName,
     CorrectName,
     ConfirmName,
@@ -83,6 +86,19 @@ fn control(w: &mut World, label: &str) -> Vec2 {
     node.1.affine().transform_point2(Vec2::ZERO) / scale
 }
 
+// Read the care banner itself, excluding tooltips, the name card and hidden text.
+fn care_caption(w: &mut World) -> String {
+    let (text, label, visible) = w
+        .query_filtered::<(&Text, &AccessibilityNode, &InheritedVisibility), With<notice::Caption>>()
+        .single(w)
+        .unwrap();
+    if !text.0.is_empty() {
+        assert!(visible.get() && !label.is_hidden());
+        assert_eq!(label.label(), Some(text.0.as_str()));
+    }
+    text.0.clone()
+}
+
 // The floating locator can show the same text as the card.
 fn name_button(w: &mut World, name: &str) -> Vec2 {
     let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
@@ -106,7 +122,10 @@ impl Walk {
         let kiln = w.resource::<hearthling::ferracotta::kiln::Kiln>().active();
         let studio = w.resource::<bevy_ferracotta::StudioSession>().is_open();
         let wait = self.stage;
-        if matches!(step, Visit | Born | TypeName | CorrectName | ConfirmName | Named) {
+        if matches!(
+            step,
+            Visit | Born | TryEmptyName | CancelName | RetryName | TypeName | CorrectName | ConfirmName | Named
+        ) {
             assert!(paused(w));
             assert_eq!(tick, self.entered, "visiting and naming the newborn must leave the clock stopped");
         }
@@ -562,11 +581,8 @@ impl Walk {
                 if self.frames < 3 {
                     return wait;
                 }
-                if !w
-                    .query::<(&Text, &InheritedVisibility)>()
-                    .iter(w)
-                    .any(|(text, visible)| visible.get() && text.0.contains("portrait") && text.0.contains("rename"))
-                {
+                let welcome = care_caption(w);
+                if !(welcome.contains("portrait") && welcome.contains("find") && welcome.contains("rename")) {
                     self.missed_cues.push("newborn welcome did not explain finding and naming");
                 }
                 click_portrait(w, c);
@@ -584,9 +600,44 @@ impl Walk {
                 let child = scene(w).organism_registry().get(self.birth.unwrap()).unwrap().world_entity_id();
                 let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
                 assert!(follow.enabled && follow.target_stable_id == Some(child), "portrait did not find newborn");
+                let cue = care_caption(w);
+                if !cue.contains("rename") || cue.contains("find") {
+                    self.missed_cues.push("Find did not advance to naming the newborn");
+                }
                 shot(w, "21-newborn");
                 let label = scene(w).entity(child).unwrap().label.clone();
                 assert_ne!(label, NEWBORN_NAME);
+                c.click(name_button(w, &label));
+                TryEmptyName
+            }
+            TryEmptyName => {
+                c.button = None;
+                // Input runs before the banner and composer update their nodes.
+                if self.frames == 0 {
+                    return wait;
+                }
+                assert_eq!(speech_entry_text(w.resource()), "|");
+                assert!(care_caption(w).is_empty());
+                c.at = control(w, "Confirm individual name");
+                c.tap(KeyCode::Enter);
+                CancelName
+            }
+            CancelName => {
+                assert!(speech_entry_text(w.resource()).contains("Choose a name."));
+                assert!(care_caption(w).is_empty());
+                c.tap(KeyCode::Escape);
+                RetryName
+            }
+            RetryName => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                let cue = care_caption(w);
+                if !cue.contains("rename") || cue.contains("find") {
+                    self.missed_cues.push("cancelling name entry lost the newborn naming cue");
+                }
+                let child = scene(w).organism_registry().get(self.birth.unwrap()).unwrap().world_entity_id();
+                let label = scene(w).entity(child).unwrap().label.clone();
                 c.click(name_button(w, &label));
                 TypeName
             }
@@ -613,13 +664,15 @@ impl Walk {
             }
             ConfirmName => {
                 assert_eq!(speech_entry_text(w.resource()), format!("{NEWBORN_NAME}|"));
+                assert!(care_caption(w).is_empty());
                 shot(w, "21a-naming");
                 c.click(c.at);
                 Named
             }
             Named => {
-                // Release the confirmation button before checking the updated card and saving.
-                if c.button.take().is_some() {
+                // Allow the release to clear input capture and the HUD to show the new caption.
+                c.button = None;
+                if self.frames < 2 {
                     return wait;
                 }
                 let state = w.resource::<ProductionConversationLineageUiState>();
@@ -633,6 +686,16 @@ impl Walk {
                 let child = scene(w).organism_registry().get(self.birth.unwrap()).unwrap().world_entity_id();
                 assert_eq!(scene(w).entity(child).unwrap().label, NEWBORN_NAME);
                 assert!(name_button(w, NEWBORN_NAME).is_finite());
+                let cue = care_caption(w);
+                if !cue.contains(NEWBORN_NAME)
+                    || !cue.contains("Resume")
+                    || !cue.contains("rub side to side")
+                    || !cue.contains("pet")
+                    || cue.contains("find")
+                    || cue.contains("rename")
+                {
+                    self.missed_cues.push("confirmed newborn name did not advance to paused care");
+                }
                 shot(w, "21b-named");
                 authority(w);
                 return Stage::Save;

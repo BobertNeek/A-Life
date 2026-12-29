@@ -120,15 +120,8 @@ pub(super) fn welcome(world: &mut World) {
     if let Some(mut follow) = world.get_resource_mut::<Fvr04ProductionCreatureFollowResource>() {
         follow.target_stable_id = Some(id);
     }
-    let card = world
-        .get_resource::<settings_runtime::PlayerSettingsState>()
-        .is_none_or(|s| s.live_preview().interface.show_creature_panel);
     if let Some(mut dock) = world.get_resource_mut::<care_dock::State>() {
-        dock.garden_note(if card {
-            "Your newborn has arrived. Click the portrait to find it or the name to rename it."
-        } else {
-            "Your newborn has arrived."
-        });
+        dock.welcome_newborn(id, child);
     }
 }
 

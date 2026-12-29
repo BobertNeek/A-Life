@@ -12,14 +12,24 @@ mod lead;
 #[derive(Component)]
 struct Banner;
 #[derive(Component)]
-struct Caption;
+pub(super) struct Caption;
 
 #[derive(Default, PartialEq, Eq)]
 enum Intro {
     #[default]
     New,
     Find,
+    #[cfg(feature = "production-voxel-frontend")]
+    Newborn(WorldEntityId, OrganismId, Welcome),
     Done,
+}
+
+#[cfg(feature = "production-voxel-frontend")]
+#[derive(PartialEq, Eq)]
+enum Welcome {
+    Arrived,
+    Found,
+    Named,
 }
 
 // A cursor can target a different resident from the one on the portrait.
@@ -33,6 +43,30 @@ pub(super) struct AwaitingCare {
 }
 
 impl State {
+    #[cfg(feature = "production-voxel-frontend")]
+    pub(in super::super) fn welcome_newborn(&mut self, id: WorldEntityId, child: OrganismId) {
+        self.notice.show("Your newborn has arrived. Click the portrait to find it or the name to rename it.");
+        self.notice.intro = Intro::Newborn(id, child, Welcome::Arrived);
+        self.notice.seconds = 14.;
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn newborn_named(&mut self, id: WorldEntityId, child: OrganismId, name: &str) {
+        let feedback = &mut self.notice;
+        // Only advance the current welcome. A newer notice or expiry ends it.
+        if feedback.seconds <= 0.
+            || !matches!(feedback.intro, Intro::Newborn(body, organism, _) if (body, organism) == (id, child))
+        {
+            return;
+        }
+        let result = format!("You named your newborn {name}.");
+        let pet = "the left mouse button and rub side to side to pet.";
+        feedback.show(format!("{result} Hold {pet}"));
+        feedback.when_paused = Some(format!("{result} Resume, then hold {pet}").into());
+        feedback.intro = Intro::Newborn(id, child, Welcome::Named);
+        feedback.seconds = 8.;
+    }
+
     #[cfg(feature = "gpu-runtime")]
     pub(in super::super) fn watch_food(&mut self, id: WorldEntityId, tick: u64) {
         // Looking through the fieldglass may resolve a saved harvest before
@@ -44,7 +78,7 @@ impl State {
     #[cfg(feature = "gpu-runtime")]
     pub(in super::super) fn pear_offered(&mut self, id: WorldEntityId, offered_at: u64) {
         self.notice.show("Pear placed nearby. Watch who takes a bite.");
-        self.notice.when_paused = Some("Pear placed nearby. Resume to watch.");
+        self.notice.when_paused = Some("Pear placed nearby. Resume to watch.".into());
         self.notice.offer = Some((id, "Find pear"));
         self.watch_food(id, offered_at);
     }
@@ -134,7 +168,7 @@ pub(super) struct Feedback {
     offer: Option<(WorldEntityId, &'static str)>,
     suggested_food: bool,
     text: std::sync::Arc<str>,
-    when_paused: Option<&'static str>,
+    when_paused: Option<std::sync::Arc<str>>,
     bites: bites::Watch,
     seconds: f32,
     intro: Intro,
@@ -161,10 +195,19 @@ impl Feedback {
     }
 
     pub(super) fn found(&mut self) {
-        if self.intro == Intro::Find && self.seconds > 0. {
-            self.show("Hold the left button and rub side to side for a second to pet.");
-            self.seconds = 8.;
+        if self.seconds <= 0. {
+            return;
         }
+        match self.intro {
+            Intro::Find => self.show("Hold the left button and rub side to side for a second to pet."),
+            #[cfg(feature = "production-voxel-frontend")]
+            Intro::Newborn(id, child, Welcome::Arrived) => {
+                self.show("Click your newborn’s name on the card to rename it.");
+                self.intro = Intro::Newborn(id, child, Welcome::Found);
+            }
+            _ => return,
+        }
+        self.seconds = 8.;
     }
 
     pub(super) fn care(&mut self, action: Action, result: Evidence) {
@@ -193,8 +236,8 @@ impl Feedback {
         }
         self.confirming = (result == Evidence::Queued).then_some(action);
         self.when_paused = match (action, result) {
-            (Action::Food, Evidence::Placed(_)) => Some("Food placed. Resume time to watch the creatures."),
-            (_, Evidence::Queued) => Some("Care queued. Resume time to let the creature respond."),
+            (Action::Food, Evidence::Placed(_)) => Some("Food placed. Resume time to watch the creatures.".into()),
+            (_, Evidence::Queued) => Some("Care queued. Resume time to let the creature respond.".into()),
             _ => None,
         };
     }
@@ -304,6 +347,24 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     }
     #[cfg(feature = "gpu-runtime")]
     hearing::sync(world);
+    #[cfg(feature = "production-voxel-frontend")]
+    let station_notice = world.query_filtered::<Entity, With<shaper::notice::Notice>>().iter(world).next().is_some();
+    // Check even behind the name editor or another overlay. Coming back to
+    // the same portrait later must not revive an abandoned welcome.
+    #[cfg(feature = "production-voxel-frontend")]
+    if let Intro::Newborn(id, child, _) = world.resource::<State>().notice.intro {
+        let selected = world.resource::<Fvr03ProductionVoxelSelectionResource>().selected;
+        let current = selected.is_some_and(|s| s.kind == StableVoxelRefKind::Creature && s.stable_id == Some(id))
+            && world
+                .get_resource::<LiveBrainPresentationFrameResource>()
+                .and_then(|f| f.current.organism(id))
+                .is_some_and(|row| status_hud::valid_row(id, child, row));
+        if !current || station_notice || world.resource::<State>().notice.seconds <= 0. {
+            let mut dock = world.resource_mut::<State>();
+            dock.notice.intro = Intro::Done;
+            dock.notice.seconds = 0.;
+        }
+    }
     // Finding a station tells the player to open it. Retire that hint on
     // entry so it can't reappear behind a Studio result or a newborn.
     if station_open(world) {
@@ -315,7 +376,7 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
         dock.notice.hearing.dismiss();
     }
     #[cfg(feature = "production-voxel-frontend")]
-    let hidden = hidden || world.query_filtered::<Entity, With<shaper::notice::Notice>>().iter(world).next().is_some();
+    let hidden = hidden || station_notice;
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
     let paused = ux.settings.paused;
     let hidden = hidden
@@ -411,8 +472,12 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
             }
             if feedback.seconds > 0. {
                 feedback.seconds -= dt;
-                shown = feedback.text.clone();
-                message = feedback.when_paused.filter(|_| paused).unwrap_or(&shown);
+                shown = feedback.when_paused.as_ref().filter(|_| paused).unwrap_or(&feedback.text).clone();
+                message = &shown;
+                #[cfg(feature = "production-voxel-frontend")]
+                if !card && matches!(feedback.intro, Intro::Newborn(_, _, Welcome::Arrived | Welcome::Found)) {
+                    message = "Your newborn has arrived.";
+                }
             }
         }
     }
@@ -479,6 +544,67 @@ mod tests {
         feedback.seconds = 0.;
         feedback.found();
         assert_eq!(feedback.seconds, 0.);
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
+    #[test]
+    fn newborn_can_be_named_before_find_and_guidance_tracks_pause_and_selection() {
+        let size = Vec2::new(1280., 720.);
+        let mut app = super::super::tests::layout_app(size);
+        let w = app.world_mut();
+        let mut scene = super::super::tests::authoritative_world();
+        let id = scene.entity_id("agent").unwrap();
+        let child = OrganismId(1);
+        let selected = Some(StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(id),
+            chunk: VoxelChunkCoord { x: 0, z: 0 },
+            tile: Some(VoxelTileCoord::new(4, 7)),
+        });
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+        w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = selected;
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        w.resource_mut::<State>().welcome_newborn(id, child);
+        sync(w, size, false);
+        assert!(caption(w).contains("portrait"));
+        // The committed label can change without a new presentation tick.
+        scene.rename_agent(id, "  Ember  ").unwrap();
+        w.resource_mut::<State>().newborn_named(id, child, &scene.entity(id).unwrap().label);
+        sync(w, size, false);
+        let cue = caption(w);
+        assert!(cue.contains("Ember.") && cue.contains("Resume") && !cue.contains("rename"));
+        w.resource_mut::<State>().found_creature();
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = false;
+        sync(w, size, false);
+        let cue = caption(w);
+        assert!(cue.contains("Ember.") && cue.contains("rub side to side") && !cue.contains("Resume"));
+        w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = None;
+        sync(w, size, true);
+        w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = selected;
+        sync(w, size, false);
+        assert_eq!(caption(w), "");
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
+    #[test]
+    fn newborn_followup_requires_the_same_body_and_an_uninterrupted_notice() {
+        let mut dock = State::default();
+        let (body, child) = (WorldEntityId(7), OrganismId(3));
+        dock.welcome_newborn(body, child);
+        dock.found_creature();
+        let found = dock.notice.text.clone();
+        assert!(found.contains("rename") && !found.contains("find"));
+        dock.newborn_named(body, OrganismId(4), "Other");
+        dock.newborn_named(WorldEntityId(8), child, "Other");
+        assert_eq!(dock.notice.text, found);
+        dock.notice.seconds = 0.;
+        dock.newborn_named(body, child, "Late");
+        assert_eq!(dock.notice.seconds, 0.);
+        dock.welcome_newborn(body, child);
+        dock.record(Action::Pet, Evidence::Asleep);
+        dock.found_creature();
+        dock.newborn_named(body, child, "Late");
+        assert!(dock.notice.text.contains("asleep"));
     }
 
     #[test]
