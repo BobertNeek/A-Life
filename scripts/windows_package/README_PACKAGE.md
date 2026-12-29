@@ -31,6 +31,9 @@ Open **?** for the field guide and your current keys.
 
 - Open the apple to offer food. The creature decides whether to eat. Use
   **? → Care → Find last gift** to check where an offering went.
+- Select a creature and click the striped ball to place a toy.
+  With Shaper closed, right-drag a loose ball or fruit to aim. Point the dots at a finished chime arch and
+  release. Ripples show a hit.
 - Open the speech bubble and type a word. **Tab** switches between the
   selected creature and everyone nearby. A name in the message takes
   priority. Press **Enter** to speak. Click **Find listener** to visit
