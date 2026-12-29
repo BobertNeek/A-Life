@@ -1557,13 +1557,22 @@ pub(super) fn sync(world: &mut World) {
     let size = menu::ui_layout_size(world);
     let dock = care_dock::dock_size(size);
     let inset = care_dock::safe_inset(world, size);
-    let gap = (size.x - dock.x) * 0.5;
+    // Shaper replaces the care dock. Use the same corner as the hit targets,
+    // including the taller picture rows on Buildings and Grow.
+    #[cfg(feature = "production-voxel-frontend")]
+    let tray = world.get_resource::<shaper::Tray>().and_then(|t| t.open_origin(size));
+    #[cfg(not(feature = "production-voxel-frontend"))]
+    let tray: Option<Vec2> = None;
+    let gap = tray.map_or((size.x - dock.x) * 0.5, |origin| origin.x);
     let card_right = inset.x + CARD_WIDTH + 12.;
-    // The measured dock already includes the bottom safe area. Keep the
-    // portrait to the left on wide screens and stack it only when necessary.
     let stack_card = gap < card_right + 8.;
     let stack_bio = bio_lens_open && gap < card_right + 8. + BIO_WIDTH + 8.;
-    let above = if stack_card || stack_bio { size.y - care_dock::occupied_top(world, size) + 8. } else { 0. };
+    let above = if stack_card || stack_bio {
+        let top = care_dock::occupied_top(world, size);
+        size.y - tray.map_or(top, |origin| top.min(origin.y)) + 8.
+    } else {
+        0.
+    };
     let card_bottom = if stack_card { above } else { 12. + inset.y };
     let beside = card_right + 8. + BIO_WIDTH <= size.x - inset.x - 12.;
     let (bio_left, bio_bottom) = if beside {

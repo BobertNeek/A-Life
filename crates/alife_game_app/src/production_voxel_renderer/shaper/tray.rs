@@ -329,9 +329,44 @@ impl WheelInput<'_, '_> {
 
 const WIDTH_TIP: &str = "Brush width   [  ]";
 
+#[cfg(test)]
+impl Tray {
+    pub(in crate::production_voxel_renderer) fn open_for_card_test(
+        world: &mut World,
+        size: Vec2,
+        paths: bool,
+    ) -> Vec<Rect> {
+        let mut tray = Self::default();
+        tray.act(Action::Toggle);
+        if paths {
+            tray.act(Action::Tab(Tab::Paths));
+        }
+        let tiles = layout(&tray, size).into_iter().map(|tile| tile.rect).collect();
+        world.insert_resource(tray);
+        tiles
+    }
+}
+
+impl Tray {
+    fn picture_extension(&self) -> f32 {
+        if matches!(self.tab, Tab::Build | Tab::Grow) {
+            44.
+        } else {
+            0.
+        }
+    }
+
+    pub(in crate::production_voxel_renderer) fn open_origin(&self, size: Vec2) -> Option<Vec2> {
+        self.open.then(|| {
+            let scale = factor(size);
+            Vec2::new((size.x - WIDTH * scale) * 0.5, size.y - (187. + self.picture_extension()) * scale - 12.)
+        })
+    }
+}
+
 pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     use Style::*;
-    if !t.open {
+    let Some(origin) = t.open_origin(size) else {
         let (label, extra) = match t.toggle_key {
             "Unbound" => ("Shaper".to_owned(), 0.),
             key => (format!("Shaper    {key}"), 8. * key.len().saturating_sub(2) as f32),
@@ -345,10 +380,9 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             lit: false,
             tip: "",
         }];
-    }
+    };
     let scale = factor(size);
-    let extra = if matches!(t.tab, Tab::Build | Tab::Grow) { 44. } else { 0. };
-    let origin = Vec2::new((size.x - WIDTH * scale) * 0.5, size.y - (187. + extra) * scale - 12.);
+    let extra = t.picture_extension();
     let mut tiles = vec![];
     let mut add = |x, y, w, h, style, label: &str, icon, action, lit, tip| {
         tiles.push(Tile {

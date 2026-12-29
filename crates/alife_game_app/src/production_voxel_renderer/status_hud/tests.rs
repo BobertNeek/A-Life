@@ -603,6 +603,62 @@ fn feed_and_satchel_controls_do_not_share_the_footprint_of_the_creature_card() {
     }
 }
 
+#[cfg(feature = "production-voxel-frontend")]
+#[test]
+fn shaper_controls_stay_clear_of_the_selected_creature_and_bio_lens() {
+    use bevy::ui::UiGlobalTransform;
+    let live = authoritative_world();
+    let id = live.entity_id("agent").unwrap();
+    for size in [Vec2::new(640., 360.), Vec2::new(960., 540.), Vec2::new(1280., 720.), Vec2::new(1920., 1080.)] {
+        let mut app = care_dock::tests::layout_app(size);
+        app.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&live).unwrap());
+        spawn(app.world_mut());
+        app.world_mut().resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(id),
+            tile: None,
+            chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(0, 0)),
+        });
+        app.world_mut().resource_mut::<HudInput>().bio_lens_open = true;
+        for paths in [Some(false), Some(true), None] {
+            let tiles = if let Some(paths) = paths {
+                shaper::Tray::open_for_card_test(app.world_mut(), size, paths)
+            } else {
+                app.world_mut().remove_resource::<shaper::Tray>();
+                vec![]
+            };
+            for _ in 0..3 {
+                care_dock::sync(app.world_mut());
+                sync(app.world_mut());
+                app.update();
+            }
+            let w = app.world_mut();
+            let bounds = |(node, pose): (&ComputedNode, &UiGlobalTransform)| {
+                Rect::from_center_size(pose.affine().transform_point2(Vec2::ZERO), node.size())
+            };
+            let card = bounds(w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<Card>>().single(w).unwrap());
+            let bio = bounds(
+                w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<BioLensDrawer>>().single(w).unwrap(),
+            );
+            if size.y >= 540. || paths.is_none() {
+                assert!(card.width() > 200., "selected creature did not return at {size:?} {paths:?}");
+            }
+            if size.y >= 540. {
+                assert!(bio.width() > 0., "missing Bio at {size:?} {paths:?}");
+            }
+            for panel in [card, bio] {
+                for tile in &tiles {
+                    assert!(panel.intersect(*tile).is_empty(), "{size:?} {paths:?} {panel:?} covers {tile:?}");
+                }
+            }
+            assert_eq!(
+                w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id),
+                Some(id)
+            );
+        }
+    }
+}
+
 #[test]
 fn pregnancy_countdown_leaves_room_to_identify_a_founder() {
     let mut app = care_dock::tests::layout_app(Vec2::new(1280.0, 720.0));
