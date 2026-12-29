@@ -10,6 +10,8 @@ pub(super) enum Step {
     Aim,
     Blocked,
     Preview,
+    Orbit,
+    Turned,
     Release,
     Foundation,
     Complete,
@@ -240,6 +242,36 @@ impl Walk {
                 assert!(revisit::visible(w, |s| s.contains("Studio") && s.contains("Click to place")));
                 assert!(!revisit::visible(w, |s| s.starts_with("Can't place here.")));
                 shot(w, "35-live-preview");
+                self.camera.forward = navigate::camera(w).0;
+                c.button = Some(MouseButton::Right);
+                Orbit
+            }
+            Orbit => {
+                assert_eq!(c.button, Some(MouseButton::Right));
+                if self.frames == 0 {
+                    c.at.x += 112.;
+                    return wait;
+                }
+                if self.frames < 3 {
+                    return wait;
+                }
+                c.button = None;
+                Turned
+            }
+            Turned => {
+                let piece = site(w);
+                c.at = position(w, ground(w, piece.x, piece.z));
+                if self.frames < 4 {
+                    return wait;
+                }
+                let turn = navigate::camera(w).0.angle_between(self.camera.forward);
+                assert!((0.1..0.8).contains(&turn), "Shaper camera turned {turn} rad");
+                let hand = w.resource::<god_hand::HandInteraction>();
+                assert!(hand.held.is_none() && hand.leading.is_none());
+                assert_eq!(scene(w).village_snapshot().pieces, self.before.as_ref().unwrap().pieces);
+                assert!(revisit::visible(w, |s| s.contains("Studio") && s.contains("Click to place")));
+                eprintln!("right drag turned the Shaper camera {turn:.3} rad and kept the Studio preview");
+                shot(w, "35a-turned-preview");
                 c.click(c.at);
                 Release
             }
@@ -287,10 +319,12 @@ impl Walk {
                     self.missed_cues.push("finished Studio gave no way out of Move");
                 }
                 shot(w, "37-live-studio");
-                c.tap(KeyCode::Escape);
+                // A tap at the same spot should still close the tray.
+                c.button = Some(MouseButton::Right);
                 Enter
             }
             Enter => {
+                c.button = None;
                 if self.frames < 3 {
                     return wait;
                 }

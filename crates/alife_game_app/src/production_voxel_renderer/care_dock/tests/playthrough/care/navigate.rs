@@ -64,7 +64,7 @@ pub(super) enum Step {
 pub(super) struct Probe {
     ground: Vec3,
     zoom: f32,
-    forward: Vec3,
+    pub(super) forward: Vec3,
     guide_start: f32,
     pub(super) display_scale: Option<f32>,
     cycled_to: Option<WorldEntityId>,
@@ -82,7 +82,7 @@ fn selected_creature(w: &World) -> WorldEntityId {
         })
 }
 
-fn camera(w: &mut World) -> (Vec3, f32) {
+pub(super) fn camera(w: &mut World) -> (Vec3, f32) {
     let (pose, projection) =
         w.query_filtered::<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>().single(w).unwrap();
     let zoom = match projection {

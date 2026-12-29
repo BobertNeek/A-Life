@@ -58,6 +58,8 @@ pub(super) enum Step {
     Tend(u64),
     ReturnGrow(u64),
     InspectOak(u64),
+    AimStem(u64),
+    HoldStem(u64),
     Branches(u64),
     Growing(u64),
     Crown(u64),
@@ -1224,7 +1226,45 @@ impl Walk {
                 assert!(village.growth.contains_key(&tree));
                 assert!(visible_hint(w, "Hearth oak / ") && visible_hint(w, "% grown\nHold to tend"));
                 shot(w, "12a-inspect-oak");
+                // Left at the root, Grow already knows this tree. Aim higher
+                // on the same stem where the ray reaches soil behind the tree.
+                c.at = position(w, ground(w, oak.x, oak.z) + Vec3::Y * (0.70 * oak.scale));
+                AimStem(tree)
+            }
+            AimStem(tree) => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                let village = scene(w).village_snapshot();
+                let oak = &village.pieces[&tree];
+                let (camera, pose) = w
+                    .query_filtered::<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>()
+                    .single(w)
+                    .unwrap();
+                let ray = camera.viewport_to_world(pose, c.at).unwrap();
+                let v = |p: Vec3| alife_core::Vec3f::new(p.x, p.y, p.z);
+                let soil =
+                    scene(w).terrain().unwrap().surface().ray_hit(v(ray.origin), v(*ray.direction), 4000.).unwrap();
+                let behind = (soil.x - oak.x).hypot(soil.z - oak.z);
+                assert!(behind > 0.72, "aim reached the original root anyway: {behind}");
+                assert!(visible_hint(w, "Hearth oak / ") && visible_hint(w, "% grown\nHold to tend"));
+                shot(w, "12a-tend-stem");
+                self.before = Some(village);
                 c.click(c.at);
+                HoldStem(tree)
+            }
+            HoldStem(tree) => {
+                assert_eq!(c.button, Some(MouseButton::Left));
+                let village = scene(w).village_snapshot();
+                let start = self.before.as_ref().unwrap();
+                assert_eq!(village.pieces, start.pieces, "holding the stem planted behind it");
+                if village.progress(tree) <= start.progress(tree) + 0.025 {
+                    assert!(self.frames < 16);
+                    return wait;
+                }
+                assert!(visible_hint(w, "% grown\nKeep holding"));
+                let oak = &village.pieces[&tree];
+                c.at = position(w, ground(w, oak.x, oak.z));
                 Branches(tree)
             }
             Branches(tree) | Growing(tree) | Crown(tree) => {
