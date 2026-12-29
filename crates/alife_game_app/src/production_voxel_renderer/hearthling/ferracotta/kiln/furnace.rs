@@ -70,6 +70,17 @@ pub(super) struct FiredBall {
     selected: Option<StableVoxelObjectRef>,
 }
 
+impl FiredBall {
+    fn needs_hatch_step(self, world: &HeadlessWorld, schedule: &ProductionGpuBrainTickScheduleResource) -> bool {
+        schedule.is_paused()
+            && world.tick() == self.at
+            && world
+                .island_dressing_state()
+                .and_then(|state| state.eggs.get(&self.ball.raw()))
+                .is_some_and(|egg| egg.hatch_at == Tick::ZERO && egg.genome.id == self.genome)
+    }
+}
+
 pub(super) struct Arrival {
     child: OrganismId,
     body: WorldEntityId,
@@ -276,6 +287,11 @@ pub(super) fn publish_birth(
     let fired_at = fired.at;
     let world = r.runtime.world();
     if world.tick() == fired_at {
+        // Focus can pause a running Kiln after Fire but before the worker admits
+        // the hatch tick. Reassert just that pending step without resuming play.
+        if let Some(mut schedule) = schedule.filter(|s| fired.needs_hatch_step(world, s)) {
+            schedule.queue_step();
+        }
         return;
     }
     // The accepted ball identifies the child, even after Escape has removed the view.
@@ -1447,8 +1463,25 @@ mod tests {
         let ball = world.create_studio_ball(studio_piece, Arc::new(form)).unwrap();
         assert!(world.load_station_ball(ball, kiln_piece));
         let child = world.next_organism_id();
+        let genome = world.island_dressing_state().unwrap().eggs[&ball.raw()].genome.id;
+        let fired = FiredBall { at: world.tick(), ball, genome, selected: None };
+        let mut schedule = ProductionGpuBrainTickScheduleResource::new(0);
+        let mut paused = ProductionGpuBrainTickScheduleResource::new(0);
+        paused.pause();
+        assert!(!fired.needs_hatch_step(&world, &paused), "loading alone must not advance a paused island");
         assert!(world.fire_clay_ball(ball).unwrap());
         assert!(world.reserve_clay_ball(None));
+        assert!(!fired.needs_hatch_step(&world, &schedule));
+        schedule.pause();
+        assert!(
+            fired.needs_hatch_step(&world, &schedule),
+            "focus pause between Fire and dispatch must finish the hatch"
+        );
+        let wrong_genome = FiredBall { genome: alife_core::GenomeId::INVALID, ..fired };
+        assert!(!wrong_genome.needs_hatch_step(&world, &schedule));
+        let other_body = world.organism_registry().iter().next().unwrap().world_entity_id();
+        let wrong_ball = FiredBall { ball: other_body, ..fired };
+        assert!(!wrong_ball.needs_hatch_step(&world, &schedule));
 
         let mut frames = LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap();
         // Before the hatch tick executes, the newborn does not exist yet.
@@ -1460,6 +1493,7 @@ mod tests {
         // the complete pre-hatch frame because the newborn has no summary yet.
         let pre_hatch_founders: Vec<_> = world.organism_registry().iter().map(|r| r.organism_id()).collect();
         let hatch_tick = world.advance_tick();
+        assert!(!fired.needs_hatch_step(&world, &schedule));
         let summary = |organism_id, before, after| crate::LiveBrainTickSummary {
             schema: crate::G03_LIVE_BRAIN_LOOP_SCHEMA,
             schema_version: crate::G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,

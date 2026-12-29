@@ -224,6 +224,11 @@ impl Kiln {
             schedule.pause_for_menu();
         }
     }
+    pub(in crate::production_voxel_renderer) fn note_external_pause(&mut self) {
+        if let Some((_, resume)) = &mut self.editing {
+            *resume = false;
+        }
+    }
     fn end(&mut self, schedule: &mut ProductionGpuBrainTickScheduleResource) {
         if self.editing.take().is_some_and(|(_, resume)| resume) && schedule.is_paused() {
             schedule.toggle_playback();
@@ -509,6 +514,50 @@ fn finish(
     }
     kiln.end(&mut schedule);
     ux.settings.paused = schedule.is_paused();
+}
+
+#[test]
+fn studio_focus_loss_survives_the_input_gate_and_does_not_resume_on_exit() {
+    use crate::production_voxel_renderer::{care_dock, install_focus_pause};
+    use bevy::window::WindowFocused;
+
+    for enabled in [true, false] {
+        for pause_in_studio in [true, false] {
+            let mut app = App::new();
+            let mut kiln = Kiln::default();
+            let mut schedule = ProductionGpuBrainTickScheduleResource::new(0);
+            let mut ux = care_dock::tests::ux();
+            kiln.begin(Some(WorldEntityId(7)), pause_in_studio, &mut schedule);
+            ux.settings.paused = schedule.is_paused();
+            ux.settings.pause_on_focus_loss = enabled;
+            app.insert_resource(kiln)
+                .insert_resource(schedule)
+                .insert_resource(ux)
+                .add_message::<WindowFocused>()
+                .configure_sets(Update, ProductionVoxelPresentationSet::Input.run_if(|k: Res<Kiln>| !k.active()));
+            install_focus_pause(&mut app);
+            app.world_mut().write_message(WindowFocused { window: Entity::PLACEHOLDER, focused: false });
+            // Stay in Studio longer than the lifetime of a focus message.
+            for _ in 0..4 {
+                app.update();
+            }
+            assert_eq!(
+                app.world().resource::<ProductionGpuBrainTickScheduleResource>().is_paused(),
+                enabled || pause_in_studio
+            );
+            assert_eq!(
+                app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused,
+                enabled || pause_in_studio
+            );
+            app.world_mut().write_message(WindowFocused { window: Entity::PLACEHOLDER, focused: true });
+            app.update();
+            app.world_mut().resource_scope(|world, mut kiln: Mut<Kiln>| {
+                assert_eq!(kiln.editing.unwrap().0, Some(WorldEntityId(7)));
+                kiln.end(&mut world.resource_mut::<ProductionGpuBrainTickScheduleResource>());
+            });
+            assert_eq!(app.world().resource::<ProductionGpuBrainTickScheduleResource>().is_paused(), enabled);
+        }
+    }
 }
 
 #[test]

@@ -375,6 +375,32 @@ fn take_hint(scene: &alife_world::HeadlessWorld, id: WorldEntityId) -> Option<&'
 }
 
 #[cfg(feature = "gpu-runtime")]
+fn take_failure(scene: &alife_world::HeadlessWorld, id: WorldEntityId, error: GameAppShellError) -> &'static str {
+    use alife_core::ScaffoldContractError::{InvalidActionDecision, InvalidBounds, InvalidId};
+
+    // The world rejects an occupied hand and a full island with the same error, in that order.
+    match error {
+        GameAppShellError::Core(InvalidActionDecision)
+            if scene.player_held_object().is_some() || scene.led_creature().is_some() =>
+        {
+            "Free your hand before taking an item."
+        }
+        GameAppShellError::Core(InvalidActionDecision)
+            if scene.object_count() >= scene.ecology().config.max_world_objects =>
+        {
+            "Island full. Drag loose items to the satchel."
+        }
+        GameAppShellError::Core(InvalidBounds) => "Find some clear ground and try again.",
+        GameAppShellError::Core(InvalidId)
+            if !scene.island_dressing_state().is_some_and(|s| s.satchel.contains_key(&id.raw())) =>
+        {
+            "Item no longer stored. Reopen the satchel."
+        }
+        _ => "Couldn’t take this item. It’s still in the satchel.",
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
 fn transfer(world: &mut World, id: WorldEntityId, taking: bool) -> Result<(), &'static str> {
     let point =
         world.get_resource::<god_hand::HandInteraction>().and_then(|h| h.ground).map(|p| Vec3f::new(p.x, p.y, p.z));
@@ -382,10 +408,7 @@ fn transfer(world: &mut World, id: WorldEntityId, taking: bool) -> Result<(), &'
         return Err("The island is busy. Try again in a moment.");
     };
     if taking {
-        if r.runtime.world().player_held_object().is_some() || r.runtime.world().led_creature().is_some() {
-            return Err("Free your hand before taking an item.");
-        }
-        r.runtime.take_stored_item(id, point).map_err(|_| "Find some clear ground and try again.")?;
+        r.runtime.take_stored_item(id, point).map_err(|error| take_failure(r.runtime.world(), id, error))?;
         let hint = take_hint(r.runtime.world(), id);
         world.resource_mut::<god_hand::HandInteraction>().pin(id);
         world.resource_mut::<State>().drawer.taken = hint.map(|text| (id, text));
@@ -465,9 +488,10 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
                 GameAction::Inventory,
             )
     });
-    let held = world.get_resource::<god_hand::HandInteraction>().and_then(|h| h.held);
-    // Releasing a Take click over the bag must not put the item straight back.
-    let drop_on_bag = held.is_some()
+    let hand = world.get_resource::<god_hand::HandInteraction>();
+    let held = hand.and_then(|h| h.held);
+    // Never turn the tail of an interrupted drag or Take click into a transfer.
+    let drop_on_bag = hand.is_some_and(god_hand::HandInteraction::dragging_item)
         && on_bag
         && !world.resource::<State>().release_gate
         && world.resource::<ButtonInput<MouseButton>>().just_released(MouseButton::Left);
@@ -866,6 +890,62 @@ mod tests {
         assert!(hint.contains("while held") && hint.contains("Load ball") && hint.contains("Kiln"));
     }
 
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn satchel_take_at_capacity_keeps_the_item_until_more_food_is_stored() {
+        let mut scene = super::super::tests::authoritative_world();
+        scene.enable_island_v2_for_new_game().unwrap();
+        let at = Vec3f::new(97.5, 0., 186.5);
+        let food = |scene: &mut alife_world::HeadlessWorld| {
+            assert!(tile_accepts_offering(scene, VoxelTileCoord::new(97, 186)));
+            scene.spawn_player_food(at, BASKET[0].1).unwrap()
+        };
+        let id = food(&mut scene);
+        scene.begin_player_hold(id).unwrap();
+        scene.store_held_item(id).unwrap();
+        let stored = scene.island_dressing_state().unwrap().satchel[&id.raw()].clone();
+
+        // Use a small amount of headroom. Basket placement can pass the Take limit.
+        let mut ecology = scene.ecology().clone();
+        ecology.config.max_world_objects = scene.object_count() + 1;
+        scene.configure_ecology(ecology).unwrap();
+        let gifts = [food(&mut scene), food(&mut scene)];
+        for gift in gifts {
+            let error = scene.take_stored_item(id, Some(at)).unwrap_err();
+            let hint = take_failure(&scene, id, error.into());
+            assert_eq!(hint, "Island full. Drag loose items to the satchel.");
+            assert!(hint.chars().count() <= MAX_HINT_CHARS);
+            assert_eq!(scene.island_dressing_state().unwrap().satchel[&id.raw()], stored);
+            assert!(scene.entity(id).is_none() && scene.player_held_object().is_none());
+
+            scene.begin_player_hold(gift).unwrap();
+            let error = scene.take_stored_item(id, None).unwrap_err();
+            assert_eq!(take_failure(&scene, id, error.into()), "Free your hand before taking an item.");
+            scene.store_held_item(gift).unwrap();
+        }
+        scene.take_stored_item(id, None).unwrap();
+        assert_eq!(scene.player_held_object(), Some(id));
+        assert_eq!(scene.entity(id).unwrap().tracking_key, stored.object.tracking_key);
+        assert!(!scene.island_dressing_state().unwrap().satchel.contains_key(&id.raw()));
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn satchel_take_only_suggests_clear_ground_for_placement_failure() {
+        use alife_core::ScaffoldContractError::{InvalidActionDecision, InvalidBounds, InvalidId};
+        let mut scene = super::super::tests::authoritative_world();
+        scene.enable_island_v2_for_new_game().unwrap();
+        let id = scene.entity_id("food").unwrap();
+        let error = scene.take_stored_item(id, None).unwrap_err();
+        assert_eq!(take_failure(&scene, id, error.into()), "Item no longer stored. Reopen the satchel.");
+        scene.begin_player_hold(id).unwrap();
+        scene.store_held_item(id).unwrap();
+        assert!(take_failure(&scene, id, InvalidBounds.into()).contains("clear ground"));
+        for error in [InvalidId, InvalidActionDecision] {
+            assert_eq!(take_failure(&scene, id, error.into()), "Couldn’t take this item. It’s still in the satchel.");
+        }
+    }
+
     #[test]
     fn interrupted_take_keeps_the_page_and_does_not_retry_after_close() {
         let mut world = World::new();
@@ -878,7 +958,11 @@ mod tests {
         let event = collect(&mut world, false, true);
         assert!(event.acted && event.captured);
         let drawer = &world.resource::<State>().drawer;
-        assert!(drawer.open && drawer.message.is_some());
+        assert!(drawer.open);
+        #[cfg(feature = "gpu-runtime")]
+        assert_eq!(drawer.message, Some("The island is busy. Try again in a moment."));
+        #[cfg(not(feature = "gpu-runtime"))]
+        assert_eq!(drawer.message, Some("The satchel is available on the island."));
         assert_eq!(drawer.page, 2);
         #[cfg(feature = "gpu-runtime")]
         {
@@ -891,6 +975,28 @@ mod tests {
         world.entity_mut(cell).insert(UiPointer::Hovered);
         let event = collect(&mut world, false, false);
         assert!(!event.acted && !event.captured);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn delayed_release_over_the_bag_cannot_store_a_pinned_item() {
+        let mut world = World::new();
+        world.init_resource::<State>();
+        world.init_resource::<god_hand::HandInteraction>();
+        let item = WorldEntityId(41);
+        world.resource_mut::<god_hand::HandInteraction>().pin(item);
+        let bag = world.spawn((Button::Bag, UiPointer::Hovered)).id();
+        let mut mouse = ButtonInput::default();
+        mouse.press(MouseButton::Left);
+        mouse.clear();
+        mouse.release(MouseButton::Left);
+        world.insert_resource(mouse);
+        let event = collect(&mut world, false, false);
+        assert!(event.captured && !event.acted);
+        assert!(!world.resource::<State>().drawer.open);
+        assert_eq!(world.resource::<god_hand::HandInteraction>().held, Some(item));
+        world.entity_mut(bag).insert(UiPointer::Pressed);
+        assert!(collect(&mut world, false, true).acted, "explicit bag click was ignored");
     }
 
     #[test]

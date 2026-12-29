@@ -2159,6 +2159,7 @@ fn spawn_production_scene_from_save_inner(
     #[cfg(feature = "gpu-runtime")]
     app.insert_resource(ProductionRuntimeLoadRequest::default());
     configure_production_voxel_presentation_schedule(app);
+    install_focus_pause(app);
 
     app.add_systems(
         bevy::prelude::PostUpdate,
@@ -2264,7 +2265,6 @@ fn spawn_production_scene_from_save_inner(
                 .after(menu::handle_input)
                 .run_if(menu::world_input_allowed)
                 .run_if(status_hud::navigation_input_allowed),
-            handle_pause_on_focus_loss.before(handle_fvr05_production_ux_input).before(menu::handle_input),
             handle_fvr05_production_ux_input.after(menu::handle_input),
         )
             .in_set(ProductionVoxelPresentationSet::Input),
@@ -2311,8 +2311,10 @@ fn spawn_production_scene_from_save_inner(
     {
         app.add_systems(
             Update,
-            god_hand::interrupt_lead_on_exit
+            god_hand::interrupt_pointer_on_exit
                 .in_set(ProductionVoxelPresentationSet::Input)
+                .before(status_hud::collect_input)
+                .before(care_dock::collect_input)
                 .before(handle_fvr03_mouse_selection)
                 .before(god_hand::input),
         );
@@ -4814,8 +4816,14 @@ fn apply_fvr03_pointer_sample(
     }
 }
 
+// A focus change still matters while Studio or the Kiln owns player input.
+fn install_focus_pause(app: &mut App) {
+    app.add_systems(Update, handle_pause_on_focus_loss.before(ProductionVoxelPresentationSet::Input));
+}
+
 fn handle_pause_on_focus_loss(
     mut focus_events: MessageReader<WindowFocused>,
+    #[cfg(feature = "production-voxel-frontend")] kiln: Option<ResMut<hearthling::ferracotta::kiln::Kiln>>,
     mut ux: ResMut<Fvr05ProductionUxStateResource>,
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
     menu: Option<ResMut<menu::MenuState>>,
@@ -4831,6 +4839,10 @@ fn handle_pause_on_focus_loss(
     }
     if let Some(mut m) = menu {
         m.note_external_pause();
+    }
+    #[cfg(feature = "production-voxel-frontend")]
+    if let Some(mut kiln) = kiln {
+        kiln.note_external_pause();
     }
     #[cfg(feature = "gpu-runtime")]
     if let Some(s) = schedule.as_deref_mut() {

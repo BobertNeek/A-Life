@@ -245,6 +245,10 @@ enum CarryGesture {
     // A quick Shift + right click or taking an item from the satchel
     // keeps it in the hand until the next click on a valid location.
     Pinned,
+    // After a focus change, wait for deliberate motion or a new click
+    // before aiming a pinned carry through the returned cursor.
+    #[cfg(feature = "gpu-runtime")]
+    Suspended(Option<Vec2>),
 }
 
 #[cfg(any(feature = "gpu-runtime", test))]
@@ -253,7 +257,7 @@ impl CarryGesture {
     fn needs_final_aim(self, mouse: &ButtonInput<MouseButton>) -> bool {
         match self {
             Self::Left => mouse.just_released(MouseButton::Left),
-            Self::Right(_) | Self::Pinned => true,
+            Self::Right(_) | Self::Pinned | Self::Suspended(_) => true,
         }
     }
 
@@ -272,6 +276,16 @@ impl CarryGesture {
                 }
             }
             Self::Pinned => mouse.just_pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Right),
+            #[cfg(feature = "gpu-runtime")]
+            Self::Suspended(origin) => {
+                let click = mouse.any_just_pressed([MouseButton::Left, MouseButton::Right]);
+                if click || origin.zip(cursor).is_some_and(|(p, q)| p.distance_squared(q) >= 25.) {
+                    *self = Self::Pinned;
+                } else if origin.is_none() {
+                    *self = Self::Suspended(cursor);
+                }
+                click
+            }
         }
     }
 }
@@ -342,9 +356,33 @@ pub(super) struct HandInteraction {
     restored_hold: Option<RestoredHold>,
     #[cfg(feature = "gpu-runtime")]
     pending_menu_cancel: bool,
+    #[cfg(feature = "gpu-runtime")]
+    focus_interrupted: bool,
 }
 
 impl HandInteraction {
+    // A mouse-up belongs to the satchel and to throwing only when this
+    // carry actually started as a left drag. Pinned items land on a click.
+    pub(super) fn dragging_item(&self) -> bool {
+        #[cfg(feature = "gpu-runtime")]
+        if !matches!(self.carry, CarryGesture::Left)
+            || self.focus_interrupted
+            || self.awaiting_valid_drop
+            || self.pending_menu_cancel
+        {
+            return false;
+        }
+        self.held.is_some()
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    fn take_flick(&mut self, mouse: &ButtonInput<MouseButton>, now: f64) -> Option<Vec2> {
+        if !self.dragging_item() || !mouse.just_released(MouseButton::Left) {
+            return None;
+        }
+        self.flick.take().filter(|(_, at)| now - at < 0.105).map(|(delta, _)| delta)
+    }
+
     fn can_point_at_station(&self, now: f64) -> bool {
         self.held.is_none()
             && self.leading.is_none()
@@ -362,7 +400,7 @@ impl HandInteraction {
         if self.placement_valid == Some(false) {
             return Some("No room here. Move to clear ground to set down.");
         }
-        if self.awaiting_valid_drop || matches!(self.carry, CarryGesture::Pinned) {
+        if self.awaiting_valid_drop || matches!(self.carry, CarryGesture::Pinned | CarryGesture::Suspended(_)) {
             Some("Click clear ground to set down.")
         } else {
             Some("Release over clear ground to set down.")
@@ -416,7 +454,9 @@ impl HandInteraction {
             && match self.carry {
                 CarryGesture::Left => mouse.just_released(MouseButton::Left),
                 CarryGesture::Right(_) => mouse.just_released(MouseButton::Right),
-                CarryGesture::Pinned => mouse.any_just_pressed([MouseButton::Left, MouseButton::Right]),
+                CarryGesture::Pinned | CarryGesture::Suspended(_) => {
+                    mouse.any_just_pressed([MouseButton::Left, MouseButton::Right])
+                }
             }
     }
 
@@ -441,6 +481,7 @@ impl HandInteraction {
         self.reopened_chime = None;
         self.restored_hold = None;
         self.pending_menu_cancel = false;
+        self.focus_interrupted = false;
     }
     #[cfg(feature = "gpu-runtime")]
     pub(super) fn stored(&mut self) {
@@ -456,6 +497,7 @@ impl HandInteraction {
         self.reopened_chime = None;
         self.restored_hold = None;
         self.pending_menu_cancel = false;
+        self.focus_interrupted = false;
     }
     // Hold a terrain click until release so panning never deselects a creature.
     pub(super) fn begin_ground_drag(&mut self, target: StableVoxelObjectRef, cursor: Vec2) -> bool {
@@ -751,6 +793,7 @@ fn clear_transient_gestures(hand: &mut HandInteraction) {
     hand.rub = None;
     #[cfg(feature = "gpu-runtime")]
     {
+        hand.focus_interrupted = false;
         hand.press_cursor = None;
         hand.right_press = None;
         hand.flick = None;
@@ -956,29 +999,90 @@ fn cancel_for_menu_with_port(hand: &mut HandInteraction, runtime: &mut impl Hand
     CancelForMenuOutcome::Cleared { released }
 }
 
-/// A cursor can leave and return without a mouse-up, even within one frame.
-/// Drop only the pointer's lead. The normal hand systems release the world
-/// constraint before the next tick, including when a modal owns the input.
+/// The pointer can leave and return within one frame. Only losing window
+/// focus interrupts carries. Crossing the viewport still ends a lead.
 #[cfg(feature = "gpu-runtime")]
-pub(super) fn interrupt_lead_on_exit(
+pub(super) fn interrupt_pointer_on_exit(
     mut events: MessageReader<bevy::window::WindowEvent>,
+    mut mouse: Option<ResMut<ButtonInput<MouseButton>>>,
     windows: Query<Entity, With<PrimaryWindow>>,
     mut hand: ResMut<HandInteraction>,
     time: Res<Time<bevy::time::Real>>,
 ) {
     use bevy::window::WindowEvent;
-    if hand.leading.is_some() {
-        if let Ok(window) = windows.single() {
-            if events.read().any(|event| match event {
-                WindowEvent::CursorLeft(e) => e.window == window,
-                WindowEvent::WindowFocused(e) => e.window == window && !e.focused,
-                _ => false,
-            }) {
+    if let Ok(window) = windows.single() {
+        for event in events.read() {
+            match event {
+                WindowEvent::WindowFocused(e) if e.window == window && !e.focused => {
+                    // A release outside the game may never reach Bevy. Forget only
+                    // the captured button so the next click still has a down edge.
+                    let captured = if hand.leading.is_some() {
+                        Some(MouseButton::Right)
+                    } else if hand.held.is_some() {
+                        match hand.carry {
+                            CarryGesture::Right(_) => Some(MouseButton::Right),
+                            CarryGesture::Left => Some(MouseButton::Left),
+                            _ => None,
+                        }
+                    } else if hand.pressed.is_some() || hand.pending_pluck.is_some() {
+                        Some(MouseButton::Left)
+                    } else {
+                        None
+                    };
+                    if let (Some(button), Some(mouse)) = (captured, mouse.as_deref_mut()) {
+                        mouse.reset(button);
+                    }
+                    let interrupted = hand.focus_interrupted
+                        || hand.held.is_some()
+                        || hand.pressed.is_some()
+                        || hand.pending_pluck.is_some();
+                    clear_transient_gestures(&mut hand);
+                    hand.focus_interrupted = interrupted;
+                }
+                WindowEvent::CursorLeft(e) if e.window == window => {}
+                _ => continue,
+            }
+            if hand.leading.is_some() {
                 hand.end_lead(time.elapsed_secs_f64());
             }
         }
     }
     events.clear();
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn suspend_interrupted_hand(
+    hand: &mut HandInteraction,
+    world: &alife_world::HeadlessWorld,
+    focused: bool,
+    cursor: Option<Vec2>,
+) -> bool {
+    if focused && !hand.focus_interrupted {
+        return false;
+    }
+    // Review-only pointers have their own exact release protocol.
+    if world.player_holds_original_chime() || terrain_prey_hold(hand.held, world).is_some() {
+        hand.focus_interrupted = false;
+        return false;
+    }
+    clear_transient_gestures(hand);
+    let Some(id) = hand.held else { return true };
+    if world.player_held_object() != Some(id) {
+        clear_hold_state(hand);
+        return true;
+    }
+    // Preserve pickup provenance and follow intent. Ignore the refocus
+    // click itself and anchor on the first focused cursor sample.
+    hand.focus_interrupted = !focused;
+    if let Some(restored) = hand.restored_hold.as_mut() {
+        restored.gameplay_cursor = None;
+        advance_restored_hold(hand, focused, cursor);
+    } else {
+        hand.carry = CarryGesture::Suspended(cursor.filter(|_| focused));
+        hand.lifted_from = None;
+        hand.placement_valid = None;
+    }
+    true
 }
 
 // Only a fresh creature press can start a lead. Updating the aim uses the
@@ -1062,8 +1166,8 @@ fn recover_denied_release(hand: &mut HandInteraction, world: &alife_world::Headl
     } else if hand.held.is_some_and(|id| {
         world.player_held_object() == Some(id) && world.entity(id).is_some_and(|o| o.kind == WorldObjectKind::Agent)
     }) {
-        // A building can finish under a raised resident before a menu,
-        // focus loss or Escape tries to put them down. Wait for a new click.
+        // A building can finish under a raised resident before a menu
+        // or Escape tries to put them down. Wait for a new click.
         hand.placement_valid = Some(false);
         hand.awaiting_valid_drop = true;
     }
@@ -1373,6 +1477,9 @@ pub(super) fn input(
             }
         }
         adopt_restored_hold(&mut hand, runtime.runtime.world());
+        if suspend_interrupted_hand(&mut hand, runtime.runtime.world(), window.focused, window.cursor_position()) {
+            return;
+        }
     }
     hand.right_claimed = mouse.just_pressed(MouseButton::Right) && (hand.held.is_some() || hand.right_claimed);
     #[cfg(feature = "gpu-runtime")]
@@ -1628,9 +1735,7 @@ pub(super) fn input(
                     mouse.just_pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Right),
                 );
                 if drop_decision == NativeDropDecision::Proceed {
-                    let flick = (native_island && natural_drop && mouse.just_released(MouseButton::Left))
-                        .then(|| hand.flick.take().filter(|(_, at)| now - at < 0.105).map(|(o, _)| o))
-                        .flatten();
+                    let flick = if native_island && natural_drop { hand.take_flick(&mouse, now) } else { None };
                     let release = match reopened {
                         ReopenedChimeEnd::Native(r) => r,
                         ReopenedChimeEnd::Stock => runtime.runtime.release_player_hold(),
@@ -1792,9 +1897,8 @@ pub(super) fn input(
         }
         if hand.held.is_some() {
             hand.direct_prey_aim = None;
-            // Preserve a rejected landing while the cursor is still pinned
-            // to the saved pose. A fresh aim below replaces the warning.
-            if hand.restored_hold.is_none() {
+            // Only a new aim can move a saved or interrupted hold.
+            if hand.restored_hold.is_none() && !matches!(hand.carry, CarryGesture::Suspended(_)) {
                 hand.placement_valid = Some(false);
                 if REOPENED_CHIME_COMMIT_REVIEW {
                     if let Some(grip) = hand.reopened_chime.as_mut() {
@@ -1819,7 +1923,7 @@ pub(super) fn input(
                             terrain_prey_hold(hand.held, runtime.runtime.world()).and_then(|(id, pose)| {
                                 DirectPreyAim::observe(id, desired, accepted.then_some(desired), pose)
                             });
-                        if accepted {
+                        if accepted && hand.dragging_item() {
                             if let Some(prev) = current {
                                 let delta = Vec2::new(desired.x - prev.x, desired.z - prev.z);
                                 if delta.length_squared() > 0.13_f32.powi(2) {
@@ -3086,7 +3190,7 @@ mod tests {
         assert_eq!(world.release_player_hold().unwrap(), Some(id));
         assert_eq!(world.entity(id).unwrap().position, valid_dest);
 
-        // Escape / focus loss (natural_drop = false) cancels recovery cleanly without stall.
+        // Escape (natural_drop = false) cancels recovery cleanly without stall.
         awaiting_valid_drop = true;
         assert_eq!(
             native_drop_decision(true, false, false, Some(false), &mut awaiting_valid_drop, false),
@@ -3146,13 +3250,178 @@ mod tests {
 
     #[cfg(feature = "gpu-runtime")]
     #[test]
+    fn interrupted_carry_ignores_refocus_and_late_release_until_a_new_click() {
+        use bevy::input::{
+            mouse::{mouse_button_input_system, MouseButtonInput},
+            ButtonState,
+        };
+        use bevy::window::{WindowEvent, WindowFocused};
+
+        for (button, label) in
+            [(MouseButton::Right, "walker"), (MouseButton::Left, "fruit"), (MouseButton::Left, "ball")]
+        {
+            let mut scene = alife_world::HeadlessScenarioBuilder::new(17)
+                .agent("walker", OrganismId(1), Vec3f::ZERO)
+                .food("fruit", Vec3f::new(2., 0., 0.), 0.5)
+                .toy("ball", Vec3f::new(4., 0., 0.), true)
+                .build()
+                .unwrap();
+            let id = scene.entity_id(label).unwrap();
+            let mut hand = HandInteraction {
+                held: Some(id),
+                carry: if button == MouseButton::Right { CarryGesture::Right(Vec2::ZERO) } else { CarryGesture::Left },
+                flick: Some((Vec2::X, 1.)),
+                resume_follow_after_drop: button == MouseButton::Right,
+                placement_valid: Some(true),
+                ..default()
+            };
+            hand.remember_pickup(scene.entity(id).unwrap());
+            let pickup = hand.pickup;
+            scene.begin_player_hold(id).unwrap();
+            let before = scene.canonical_signature_digest().unwrap();
+
+            let mut app = App::new();
+            app.add_message::<WindowEvent>()
+                .add_message::<MouseButtonInput>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<Time<bevy::time::Real>>()
+                .insert_resource(hand)
+                .add_systems(PreUpdate, mouse_button_input_system)
+                .add_systems(Update, interrupt_pointer_on_exit);
+            let window = app.world_mut().spawn(PrimaryWindow).id();
+            let focus = |focused| WindowEvent::WindowFocused(WindowFocused { window, focused });
+            let edge = |state| MouseButtonInput { window, button, state };
+            app.world_mut().write_message(edge(ButtonState::Pressed));
+            app.update();
+            app.world_mut().write_message(focus(false));
+            if button == MouseButton::Left {
+                app.update();
+                let mut h = app.world_mut().resource_mut::<HandInteraction>();
+                assert!(suspend_interrupted_hand(&mut h, &scene, false, None));
+            }
+            // Shift carry loses and regains focus in one batch. No mouse-up yet.
+            app.world_mut().write_message(focus(true));
+            app.update();
+            let mouse = app.world().resource::<ButtonInput<MouseButton>>();
+            assert!(!mouse.pressed(button) && !mouse.just_released(button));
+            let cursor = Some(Vec2::X * 200.);
+            {
+                let mut h = app.world_mut().resource_mut::<HandInteraction>();
+                assert!(suspend_interrupted_hand(&mut h, &scene, true, cursor));
+                assert_eq!(h.held, Some(id));
+                assert_eq!(h.pickup, pickup);
+                assert_eq!(h.resume_follow_after_drop, button == MouseButton::Right);
+                assert!(h.flick.is_none() && h.placement_valid.is_none());
+                assert_eq!(h.carry_hint(), Some("Click clear ground to set down."));
+            }
+            // The walker never delivers a button-up. The other cases deliver it late.
+            if label != "walker" {
+                app.world_mut().write_message(edge(ButtonState::Released));
+            }
+            app.update();
+            let mouse = app.world().resource::<ButtonInput<MouseButton>>().clone();
+            let mut h = app.world_mut().resource_mut::<HandInteraction>();
+            assert!(!h.dragging_item() && !mouse.pressed(button));
+            assert!(!suspend_interrupted_hand(&mut h, &scene, true, cursor));
+            assert!(!h.carry.released(&mouse, cursor));
+            assert!(matches!(h.carry, CarryGesture::Suspended(_)));
+            assert_eq!(scene.canonical_signature_digest().unwrap(), before);
+            assert_eq!(scene.player_held_object(), Some(id));
+            if label == "ball" {
+                assert!(!h.carry.released(&mouse, Some(Vec2::X * 205.)));
+                assert!(matches!(h.carry, CarryGesture::Pinned));
+            }
+            app.world_mut().write_message(edge(ButtonState::Pressed));
+            app.update();
+            let mouse = app.world().resource::<ButtonInput<MouseButton>>().clone();
+            let mut h = app.world_mut().resource_mut::<HandInteraction>();
+            assert!(mouse.just_pressed(button), "lost the fresh placement click");
+            assert!(!h.dragging_item());
+            assert!(h.carry.released(&mouse, cursor) && h.carry.needs_final_aim(&mouse));
+            assert_eq!(scene.release_player_hold().unwrap(), Some(id));
+        }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn same_frame_placement_click_cannot_throw_a_pinned_item() {
+        let mut mouse = ButtonInput::default();
+        mouse.press(MouseButton::Left);
+        mouse.release(MouseButton::Left);
+        for carry in [CarryGesture::Pinned, CarryGesture::Suspended(Some(Vec2::ZERO))] {
+            let mut h =
+                HandInteraction { held: Some(WorldEntityId(91)), carry, flick: Some((Vec2::X, 2.)), ..default() };
+            assert!(h.carry.released(&mouse, Some(Vec2::X)));
+            assert!(h.take_flick(&mouse, 2.01).is_none());
+        }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn ordinary_drag_release_keeps_final_aim_and_flick() {
+        for button in [MouseButton::Left, MouseButton::Right] {
+            let mut scene = alife_world::HeadlessScenarioBuilder::new(17)
+                .agent("walker", OrganismId(1), Vec3f::ZERO)
+                .toy("ball", Vec3f::new(4., 0., 0.), true)
+                .build()
+                .unwrap();
+            let id = scene.entity_id(if button == MouseButton::Left { "ball" } else { "walker" }).unwrap();
+            scene.begin_player_hold(id).unwrap();
+            let mut hand = HandInteraction {
+                held: Some(id),
+                carry: if button == MouseButton::Right { CarryGesture::Right(Vec2::ZERO) } else { CarryGesture::Left },
+                flick: Some((Vec2::X, 1.)),
+                placement_valid: Some(true),
+                ..default()
+            };
+            let mut mouse = ButtonInput::default();
+            mouse.press(button);
+            mouse.clear();
+            mouse.release(button);
+            let cursor = Some(Vec2::X * 40.);
+            assert!(!suspend_interrupted_hand(&mut hand, &scene, true, cursor));
+            assert!(hand.carry.released(&mouse, cursor) && hand.carry.needs_final_aim(&mouse));
+            assert!(hand.deliberate_drop(&mouse, true));
+            assert_eq!(hand.flick, Some((Vec2::X, 1.)));
+            assert_eq!(hand.take_flick(&mouse, 1.04), (button == MouseButton::Left).then_some(Vec2::X));
+            assert_eq!(scene.release_player_hold().unwrap(), Some(id));
+        }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn refocusing_while_input_is_blocked_forgets_the_throw_but_keeps_the_same_object() {
+        use bevy::window::{WindowEvent, WindowFocused};
+        let mut app = App::new();
+        let item = WorldEntityId(96);
+        let flick = Some((Vec2::X, 1.));
+        app.add_message::<WindowEvent>()
+            .init_resource::<Time<bevy::time::Real>>()
+            .insert_resource(HandInteraction { held: Some(item), flick, ..default() })
+            .add_systems(Update, interrupt_pointer_on_exit);
+        let window = app.world_mut().spawn(PrimaryWindow).id();
+        let other = app.world_mut().spawn_empty().id();
+        let focus = |window, focused| WindowEvent::WindowFocused(WindowFocused { window, focused });
+        app.world_mut().write_message(focus(other, false));
+        app.update();
+        assert_eq!(app.world().resource::<HandInteraction>().flick, flick);
+        app.world_mut().write_message(focus(window, false));
+        app.world_mut().write_message(focus(window, true));
+        app.update();
+        let hand = app.world().resource::<HandInteraction>();
+        assert_eq!(hand.held, Some(item));
+        assert!(hand.flick.is_none(), "a stale throw can be replayed when input returns");
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
     fn lost_lead_does_not_resume_on_reentry_or_affect_an_unrelated_hold() {
         use bevy::window::{CursorEntered, CursorLeft, WindowEvent, WindowFocused};
         let mut app = App::new();
         app.add_message::<WindowEvent>()
             .init_resource::<Time<bevy::time::Real>>()
             .init_resource::<HandInteraction>()
-            .add_systems(Update, interrupt_lead_on_exit);
+            .add_systems(Update, interrupt_pointer_on_exit);
         let window = app.world_mut().spawn(PrimaryWindow).id();
         let other = app.world_mut().spawn_empty().id();
         let who = WorldEntityId(18);
@@ -3176,11 +3445,12 @@ mod tests {
             assert!(hand.leading.is_none() && hand.lead_origin.is_none());
         }
         app.world_mut().resource_mut::<HandInteraction>().held = Some(who);
+        app.world_mut().write_message(WindowEvent::WindowFocused(WindowFocused { window: other, focused: false }));
         app.world_mut().write_message(WindowEvent::CursorLeft(CursorLeft { window }));
         app.update();
         let hand = app.world().resource::<HandInteraction>();
         assert_eq!(hand.held, Some(who));
-        assert!(!hand.pending_menu_cancel);
+        assert!(!hand.focus_interrupted && !hand.pending_menu_cancel);
     }
 
     #[cfg(feature = "gpu-runtime")]
