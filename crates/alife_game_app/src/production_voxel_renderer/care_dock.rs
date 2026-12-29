@@ -1019,7 +1019,7 @@ impl CarePort for crate::GpuLiveBrainRuntime {
         self.offer_player_play(org)
     }
     fn roll(&mut self, id: WorldEntityId, off: [f32; 2]) -> Result<(), GameAppShellError> {
-        self.roll_player_toy(id, off)
+        self.nudge_player_ball(id, off)
     }
     fn care(
         &mut self,

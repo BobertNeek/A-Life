@@ -812,6 +812,9 @@ pub struct HeadlessWorld {
     /// wariness without blocking mating or altering legacy worlds.
     peer_scent_familiarity: BTreeMap<(u64, u64), PeerScentFamiliarity>,
     player_hold: Option<player_hand::PlayerHold>,
+    /// Exact last physical gift placed, harvested, or offered by the player.
+    /// History only (never drives organism decisions); older saves load as `None`.
+    last_player_gift: Option<WorldEntityId>,
     player_lead: Option<leading::PlayerLead>,
     toy_rolls: BTreeMap<u64, [f32; 2]>,
     pressure_gates: BTreeMap<u64, PressureGate>,
@@ -1781,6 +1784,7 @@ impl HeadlessWorld {
             last_familiarity: BTreeMap::new(),
             peer_scent_familiarity: BTreeMap::new(),
             player_hold: None,
+            last_player_gift: None,
             player_lead: None,
             toy_rolls: BTreeMap::new(),
             pressure_gates: BTreeMap::new(),
@@ -1906,6 +1910,16 @@ impl HeadlessWorld {
     /// for the decayed current value.
     pub fn last_player_familiarity(&self, organism: OrganismId) -> Option<PlayerFamiliarity> {
         self.last_familiarity.get(&organism.raw()).copied()
+    }
+
+    /// Exact entity ID of the last physical gift placed, harvested, or offered
+    /// by the player, if recorded. Older saves without this record load as `None`.
+    pub fn last_player_gift(&self) -> Option<WorldEntityId> {
+        self.last_player_gift
+    }
+
+    pub(crate) fn record_last_player_gift(&mut self, id: WorldEntityId) {
+        self.last_player_gift = Some(id);
     }
 
     /// Learned scent familiarity that `observer` holds toward `peer`, if any.
@@ -3029,6 +3043,10 @@ impl HeadlessWorld {
             digest.write_bytes(b"player-hold-v1");
             digest_json!(hold);
         }
+        if let Some(gift) = self.last_player_gift {
+            digest.write_bytes(b"last-player-gift-v1");
+            digest.write_u64(gift.raw());
+        }
         if !self.toy_rolls.is_empty() {
             digest.write_bytes(b"rolling-toys-v1");
             digest.write_sequence_len(self.toy_rolls.len());
@@ -4029,6 +4047,7 @@ impl HeadlessWorld {
                 .collect(),
             ingestion_observations: self.ingestion_observations.clone(),
             player_hold: self.player_hold.clone(),
+            last_player_gift: self.last_player_gift,
             toy_rolls: self.toy_rolls.clone(),
             pressure_gates: self.pressure_gates.clone(),
             last_creature_utterance_ticks: self
@@ -4115,6 +4134,7 @@ impl HeadlessWorld {
             return Err(ScaffoldContractError::InvalidId);
         }
         state.validate_speech_clock()?;
+        state.validate_last_player_gift()?;
         state.validate_toy_rolls()?;
         state.validate_pressure_gates(terrain.as_ref())?;
         state.validate_speech_cooldowns()?;
@@ -4197,6 +4217,7 @@ impl HeadlessWorld {
                 map
             },
             player_hold: state.player_hold.clone(),
+            last_player_gift: state.last_player_gift,
             player_lead: None,
             toy_rolls: state.toy_rolls.clone(),
             pressure_gates: state.pressure_gates.clone(),

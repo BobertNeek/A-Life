@@ -160,7 +160,7 @@ impl CarePort for TestPort {
         self.res()
     }
     fn roll(&mut self, id: WorldEntityId, off: [f32; 2]) -> Result<(), GameAppShellError> {
-        Ok(self.world.roll_player_toy(id, off)?)
+        Ok(self.world.nudge_player_ball(id, off)?)
     }
     fn care(
         &mut self,

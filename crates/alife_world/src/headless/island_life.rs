@@ -66,6 +66,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&legacy).unwrap(), pre_dressing);
         let mut world = HeadlessWorld::new(715);
         world.enable_island_v2_for_new_game().unwrap();
+        assert_eq!(world.last_player_gift(), None);
         let native =
             world.island_life.as_ref().unwrap().foods.values().filter(|record| record.source.is_some()).count();
         assert_eq!(native, FoodVariety::ISLAND.len());
@@ -96,6 +97,44 @@ mod tests {
             assert_eq!(world.island_food(id).unwrap().stage, stage);
             world = via_json(&world);
         }
+        let mut with_gift = world.clone();
+        let gift_born = with_gift.tick.raw();
+        let gift = with_gift.spawn_player_food(crate::NURSERY_CENTER, FoodVariety::HoneyMelon).unwrap();
+        let gift_fresh = FoodVariety::HoneyMelon.recipe().fresh_ticks;
+        with_gift.tick = Tick::new(fresh_ticks + ISLAND_DAY_TICKS);
+        with_gift.advance_island_climate();
+        with_gift.advance_island_food().unwrap();
+        assert!(with_gift.entity(id).is_none());
+        assert!(with_gift
+            .island_life
+            .as_ref()
+            .unwrap()
+            .foods
+            .values()
+            .any(|food| food.source == Some(0) && food.stage == FoodStage::Fresh));
+        assert_eq!(with_gift.last_player_gift(), Some(gift));
+        with_gift = via_json(&with_gift);
+        // Player food transitioning through spoilage, composting, and post-compost removal
+        // must remain valid across save/load without losing provenance to wild regrowth.
+        for (tick, stage) in [
+            (gift_born + gift_fresh * 3 / 4, FoodStage::Aging),
+            (gift_born + gift_fresh, FoodStage::Spoiled),
+            (gift_born + gift_fresh + ISLAND_DAY_TICKS / 2, FoodStage::Composted),
+        ] {
+            with_gift.tick = Tick::new(tick);
+            with_gift.advance_island_climate();
+            with_gift.advance_island_food().unwrap();
+            assert_eq!(with_gift.island_food(gift).unwrap().stage, stage);
+            assert_eq!(with_gift.last_player_gift(), Some(gift));
+            with_gift = via_json(&with_gift);
+        }
+        with_gift.tick = Tick::new(gift_born + gift_fresh + ISLAND_DAY_TICKS);
+        with_gift.advance_island_climate();
+        with_gift.advance_island_food().unwrap();
+        assert!(with_gift.entity(gift).is_none());
+        assert_eq!(with_gift.last_player_gift(), Some(gift));
+        via_json(&with_gift);
+
         world.tick = Tick::new(fresh_ticks + ISLAND_DAY_TICKS);
         world.advance_island_climate();
         world.advance_island_food().unwrap();
@@ -107,6 +146,7 @@ mod tests {
             .foods
             .values()
             .any(|food| food.source == Some(0) && food.stage == FoodStage::Fresh));
+        assert_eq!(world.last_player_gift(), None);
         via_json(&world);
     }
     fn nursery() -> HeadlessWorld {
@@ -1179,7 +1219,7 @@ impl HeadlessWorld {
                 .then_some(position)
             })
             .unwrap_or(Vec3f::new(x, terrain.surface().height(x, z).unwrap_or(0.), z));
-        let id = self.spawn_player_food(position, FoodVariety::ISLAND[source as usize])?;
+        let id = self.spawn_food_variety(position, FoodVariety::ISLAND[source as usize])?;
         self.island_life.as_mut().unwrap().foods.get_mut(&id.raw()).unwrap().source = Some(source);
         Ok(id)
     }

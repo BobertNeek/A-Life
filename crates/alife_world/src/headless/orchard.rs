@@ -280,6 +280,7 @@ impl HeadlessWorld {
             .ok_or(ScaffoldContractError::InvalidId)?;
         self.editor_move_object(id, position)?;
         self.ecology.orchard_beds[bin].offered = true;
+        self.record_last_player_gift(id);
         Ok(id)
     }
 

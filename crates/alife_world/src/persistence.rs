@@ -1150,6 +1150,10 @@ pub struct WorldSaveState {
     pub ingestion_observations: BTreeMap<u64, crate::IngestionObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_hold: Option<crate::headless::player_hand::PlayerHold>,
+    /// Exact last physical gift placed, harvested, or offered by the player.
+    /// Older saves predate it and load as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_player_gift: Option<WorldEntityId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub toy_rolls: BTreeMap<u64, [f32; 2]>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1357,6 +1361,8 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             #[serde(default)]
             player_hold: Option<crate::headless::player_hand::PlayerHold>,
             #[serde(default)]
+            last_player_gift: Option<WorldEntityId>,
+            #[serde(default)]
             toy_rolls: BTreeMap<u64, [f32; 2]>,
             #[serde(default)]
             pressure_gates: BTreeMap<u64, crate::PressureGate>,
@@ -1429,6 +1435,7 @@ impl<'de> Deserialize<'de> for WorldSaveState {
             peer_scent_familiarity: wire.peer_scent_familiarity,
             ingestion_observations: wire.ingestion_observations,
             player_hold: wire.player_hold,
+            last_player_gift: wire.last_player_gift,
             toy_rolls: wire.toy_rolls,
             pressure_gates: wire.pressure_gates,
             organism_records: wire.organism_records,
@@ -2180,6 +2187,7 @@ impl WorldSaveState {
         }
         self.validate_speech_clock()?;
         self.validate_speech_cooldowns()?;
+        self.validate_last_player_gift()?;
         for touched in &self.last_touched_entities {
             touched.validate()?;
             if !objects.contains_key(&touched.raw()) {
@@ -2242,6 +2250,30 @@ impl WorldSaveState {
         let habitat_creatures =
             self.habitats.memberships().iter().map(|membership| membership.organism_id).collect::<Vec<_>>();
         self.habitats.validate_at_tick(&habitat_creatures, self.tick)?;
+        Ok(())
+    }
+    pub(crate) fn validate_last_player_gift(&self) -> Result<(), ScaffoldContractError> {
+        let Some(id) = self.last_player_gift else {
+            return Ok(());
+        };
+        id.validate()?;
+        if id.raw() >= self.next_entity_id {
+            return Err(ScaffoldContractError::InvalidId);
+        }
+        if let Some(object) = self.objects.iter().find(|object| object.id == id) {
+            if !matches!(object.kind, WorldObjectKind::Food | WorldObjectKind::Ball) {
+                return Err(ScaffoldContractError::InvalidId);
+            }
+        } else if let Some(stored) = self
+            .island_life
+            .as_ref()
+            .and_then(|life| life.dressing.as_ref())
+            .and_then(|dressing| dressing.satchel.get(&id.raw()))
+        {
+            if stored.object.id != id || !matches!(stored.object.kind, WorldObjectKind::Food | WorldObjectKind::Ball) {
+                return Err(ScaffoldContractError::InvalidId);
+            }
+        }
         Ok(())
     }
     pub(crate) fn validate_speech_clock(&self) -> Result<(), ScaffoldContractError> {
@@ -2663,6 +2695,145 @@ mod terrain_persistence_tests {
         legacy.as_object_mut().unwrap().remove("player_hold");
         let legacy: WorldSaveState = serde_json::from_value(legacy).unwrap();
         assert_eq!(legacy.restore().unwrap().player_held_object(), None);
+    }
+    #[test]
+    fn last_player_gift_roundtrips_validates_integrity_and_supports_prior_saves() {
+        let config = crate::CanonicalNewGameConfig::phase3(93027, 1).unwrap();
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut world = crate::create_canonical_new_game(&config, &foundation).unwrap().world;
+        world.enable_island_v2_for_new_game().unwrap();
+        // Native island food sources must never claim player gift provenance.
+        assert_eq!(world.last_player_gift(), None);
+        let baseline_json = serde_json::to_value(world.save_state()).unwrap();
+        assert!(baseline_json.get("last_player_gift").is_none());
+
+        let resident = OrganismId(1);
+        let agent = world.organism_registry().get(resident).unwrap().world_entity_id();
+        let at = world.entity(agent).unwrap().position;
+        let food = world.spawn_player_food(at, crate::FoodVariety::HoneyMelon).unwrap();
+        assert_eq!(world.last_player_gift(), Some(food));
+        let food_saved = world.save_state();
+        let food_decoded: WorldSaveState = serde_json::from_slice(&serde_json::to_vec(&food_saved).unwrap()).unwrap();
+        let food_restored = food_decoded.restore().unwrap();
+        assert_eq!(food_restored.last_player_gift(), Some(food));
+        assert_eq!(food_restored.canonical_signature_digest().unwrap(), world.canonical_signature_digest().unwrap());
+
+        let ball = world.offer_player_play(resident).unwrap();
+        let station = world.entity_id("player-activity-toy").unwrap();
+        assert_eq!(world.last_player_gift(), Some(ball));
+        let ball_digest = world.canonical_signature_digest().unwrap();
+        assert_ne!(ball_digest, food_restored.canonical_signature_digest().unwrap());
+        let ball_saved = world.save_state();
+        let ball_decoded: WorldSaveState = serde_json::from_slice(&serde_json::to_vec(&ball_saved).unwrap()).unwrap();
+        let mut restored = ball_decoded.restore().unwrap();
+        assert_eq!(restored.last_player_gift(), Some(ball));
+        assert_eq!(restored.canonical_signature_digest().unwrap(), ball_digest);
+
+        // Stowing the gifted ball keeps exact provenance across save/reload.
+        restored.begin_player_hold(ball).unwrap();
+        restored.store_held_item(ball).unwrap();
+        assert_eq!(restored.last_player_gift(), Some(ball));
+        let stowed_saved = restored.save_state();
+        let stowed_decoded: WorldSaveState =
+            serde_json::from_slice(&serde_json::to_vec(&stowed_saved).unwrap()).unwrap();
+        let stowed_restored = stowed_decoded.restore().unwrap();
+        assert_eq!(stowed_restored.last_player_gift(), Some(ball));
+        assert_eq!(
+            stowed_restored.canonical_signature_digest().unwrap(),
+            restored.canonical_signature_digest().unwrap()
+        );
+
+        // Removing a gifted object preserves the historical ID so reopen does not
+        // fall back to an older gift, and passes save/load validation.
+        let mut removed_world = world.clone();
+        removed_world.editor_remove_object(ball).unwrap();
+        assert_eq!(removed_world.last_player_gift(), Some(ball));
+        let removed_saved = removed_world.save_state();
+        let removed_decoded: WorldSaveState =
+            serde_json::from_slice(&serde_json::to_vec(&removed_saved).unwrap()).unwrap();
+        let removed_restored = removed_decoded.restore().unwrap();
+        assert_eq!(removed_restored.last_player_gift(), Some(ball));
+        assert_eq!(
+            removed_restored.canonical_signature_digest().unwrap(),
+            removed_world.canonical_signature_digest().unwrap()
+        );
+
+        // Prior saves without last_player_gift deserialize cleanly as None.
+        let mut prior = serde_json::to_value(&ball_saved).unwrap();
+        assert!(prior.as_object_mut().unwrap().remove("last_player_gift").is_some());
+        let prior_state: WorldSaveState = serde_json::from_value(prior).unwrap();
+        assert_eq!(prior_state.last_player_gift, None);
+        assert_eq!(prior_state.restore().unwrap().last_player_gift(), None);
+
+        // Active rolling ball via Care Dock nudge persists across save/reload, while
+        // ordinary physical throws/rolls (`roll_player_toy`) never overwrite provenance.
+        let mut rolling_world = world.clone();
+        let placed_food = rolling_world.spawn_player_food(at, crate::FoodVariety::HoneyMelon).unwrap();
+        assert_eq!(rolling_world.last_player_gift(), Some(placed_food));
+        rolling_world.roll_player_toy(ball, [1.0, 0.0]).unwrap();
+        assert_eq!(rolling_world.last_player_gift(), Some(placed_food));
+        assert!(rolling_world.nudge_player_ball(placed_food, [1.0, 0.0]).is_err());
+        assert_eq!(rolling_world.last_player_gift(), Some(placed_food));
+        rolling_world.nudge_player_ball(ball, [1.0, 0.0]).unwrap();
+        assert_eq!(rolling_world.last_player_gift(), Some(ball));
+        let rolling_saved = rolling_world.save_state();
+        let rolling_decoded: WorldSaveState =
+            serde_json::from_slice(&serde_json::to_vec(&rolling_saved).unwrap()).unwrap();
+        rolling_decoded.validate().unwrap();
+        let rolling_restored = rolling_decoded.restore().unwrap();
+        assert_eq!(rolling_restored.last_player_gift(), Some(ball));
+        assert_eq!(
+            rolling_restored.canonical_signature_digest().unwrap(),
+            rolling_world.canonical_signature_digest().unwrap()
+        );
+
+        // Eaten/consumed food keeps valid save provenance across both validation paths.
+        let mut eaten_world = world.clone();
+        let eaten_food = eaten_world.spawn_player_food(at, crate::FoodVariety::SunFig).unwrap();
+        let eat = crate::HeadlessWorldCommand::eat(resident, eaten_food).unwrap();
+        eaten_world.apply_command(&eat).unwrap();
+        assert!(eaten_world.entity(eaten_food).unwrap().consumed);
+        let eaten_decoded: WorldSaveState =
+            serde_json::from_slice(&serde_json::to_vec(&eaten_world.save_state()).unwrap()).unwrap();
+        eaten_decoded.validate().unwrap();
+        let eaten_restored = eaten_decoded.restore().unwrap();
+        assert_eq!(eaten_restored.last_player_gift(), Some(eaten_food));
+
+        // A retired/consumed ball must never invalidate an otherwise valid save.
+        let mut retired_ball = ball_decoded.clone();
+        retired_ball.objects.iter_mut().find(|o| o.id == ball).unwrap().consumed = true;
+        retired_ball.validate().unwrap();
+        assert_eq!(HeadlessWorld::from_save_state(&retired_ball).unwrap().last_player_gift(), Some(ball));
+
+        // Integrity checks reject sentinel, out-of-range, non-gift, and satchel token IDs.
+        for bad_id in
+            [WorldEntityId(0), WorldEntityId(ball_decoded.next_entity_id), WorldEntityId(999_999), agent, station]
+        {
+            let mut bad = ball_decoded.clone();
+            bad.last_player_gift = Some(bad_id);
+            assert!(bad.validate().is_err(), "expected validate rejection for {bad_id:?}");
+            assert!(HeadlessWorld::from_save_state(&bad).is_err(), "expected restore rejection for {bad_id:?}");
+        }
+
+        let mut token_satchel = world.clone();
+        let token = token_satchel
+            .editor_spawn_object(crate::WorldEditorSpawnSpec {
+                label: "test-satchel-token".into(),
+                kind: WorldObjectKind::Token,
+                organism_id: None,
+                position: at,
+                nutrition: 0.0,
+                hazard_pain: 0.0,
+                radius: 0.3,
+                token_id: Some(7),
+            })
+            .unwrap();
+        token_satchel.begin_player_hold(token).unwrap();
+        token_satchel.store_held_item(token).unwrap();
+        let mut bad_satchel_token = token_satchel.save_state();
+        bad_satchel_token.last_player_gift = Some(token);
+        assert!(bad_satchel_token.validate().is_err());
+        assert!(HeadlessWorld::from_save_state(&bad_satchel_token).is_err());
     }
 }
 

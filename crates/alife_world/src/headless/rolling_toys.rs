@@ -31,6 +31,17 @@ impl HeadlessWorld {
         Ok(())
     }
 
+    /// Care Dock `J` ball nudge: rolls an explicit loose ball and records it as
+    /// the player's last gift without attributing Hand flicks or wild-food rolls.
+    pub fn nudge_player_ball(&mut self, id: WorldEntityId, offset: [f32; 2]) -> Result<(), ScaffoldContractError> {
+        if !self.entity(id).is_some_and(|o| o.kind == WorldObjectKind::Ball) {
+            return Err(ScaffoldContractError::InvalidActionDecision);
+        }
+        self.roll_player_toy(id, offset)?;
+        self.record_last_player_gift(id);
+        Ok(())
+    }
+
     /// Presentation may witness the latest table struck by a rolling object. This ephemeral
     /// receipt is not an organism reward, not a sound delivered to an ear, and not replayed on load.
     pub fn last_chime_strike(&self) -> Option<(Tick, WorldEntityId)> {

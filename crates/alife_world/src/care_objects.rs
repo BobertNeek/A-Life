@@ -171,6 +171,17 @@ impl HeadlessWorld {
         position: Vec3f,
         variety: FoodVariety,
     ) -> Result<WorldEntityId, ScaffoldContractError> {
+        let id = self.spawn_food_variety(position, variety)?;
+        self.record_last_player_gift(id);
+        Ok(id)
+    }
+
+    /// Natural island food sources share the physical recipe without claiming player gift provenance.
+    pub(crate) fn spawn_food_variety(
+        &mut self,
+        position: Vec3f,
+        variety: FoodVariety,
+    ) -> Result<WorldEntityId, ScaffoldContractError> {
         let variety = if self.island_climate().is_some() { variety.island_recipe() } else { variety };
         let label = (0..=self.object_count())
             .map(|suffix| format!("player-food-t{}-{suffix}", self.tick().raw()))
@@ -307,6 +318,7 @@ impl HeadlessWorld {
             let station_position = ground(&staged, Vec3f::new(position.x + 1.5, position.y, position.z + 1.5), 0.5)?;
             staged.spawn_toy("player-activity-toy", station_position, false)?;
         }
+        staged.record_last_player_gift(toy);
         *self = staged;
         Ok(toy)
     }

@@ -8425,6 +8425,10 @@ impl GpuLiveBrainRuntime {
         Ok(self.world.roll_player_toy(id, offset)?)
     }
 
+    pub fn nudge_player_ball(&mut self, id: WorldEntityId, offset: [f32; 2]) -> Result<(), GameAppShellError> {
+        Ok(self.world.nudge_player_ball(id, offset)?)
+    }
+
     pub fn lead_by_hand(&mut self, id: WorldEntityId, target: Vec3f) -> bool {
         self.world.lead_by_hand(id, target)
     }

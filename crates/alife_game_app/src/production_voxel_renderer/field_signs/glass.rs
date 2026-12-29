@@ -58,9 +58,11 @@ impl Sighting {
 
 fn sighting(world: &alife_world::HeadlessWorld, last: Option<WorldEntityId>) -> Result<Sighting, &'static str> {
     const MISSING: &str = "Can’t find your last gift.";
-    // Re-open the actual last harvested ID from a saved bed. If an explicitly
-    // watched object disappeared, do not retarget the player to someone else's gift.
+    // Re-open the saved world's exact last player gift, falling back to a saved
+    // orchard harvest only for prior saves that predate `last_player_gift`. If an
+    // explicitly watched or recorded gift disappeared, do not retarget to another gift.
     let id = last
+        .or_else(|| world.last_player_gift())
         .or_else(|| {
             world
                 .ecology()
@@ -72,11 +74,20 @@ fn sighting(world: &alife_world::HeadlessWorld, last: Option<WorldEntityId>) -> 
         })
         .ok_or("No gift yet. Place food or offer a toy.")?;
     let Some(object) = world.entity(id) else {
-        return Err(if world.island_dressing_state().is_some_and(|s| s.satchel.contains_key(&id.raw())) {
-            "Your gift is in the satchel."
-        } else {
-            MISSING
-        });
+        return Err(
+            if world.island_dressing_state().is_some_and(|s| {
+                s.satchel.get(&id.raw()).is_some_and(|item| {
+                    matches!(
+                        item.object.kind,
+                        WorldObjectKind::Food | WorldObjectKind::Ball | WorldObjectKind::ActivityToy
+                    )
+                })
+            }) {
+                "Your gift is in the satchel."
+            } else {
+                MISSING
+            },
+        );
     };
     let loose = match object.kind {
         WorldObjectKind::Food => Condition::Food,
