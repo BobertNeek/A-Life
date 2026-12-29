@@ -56,6 +56,8 @@ pub(super) enum Step {
     AimRoot,
     PlaceRoot,
     CheckRoot,
+    FindRoot(WorldEntityId),
+    VisitRoot(WorldEntityId),
 }
 
 #[derive(Default)]
@@ -373,8 +375,41 @@ impl Walk {
                 let gift = dock.last_gift.expect("placed sweet root");
                 assert_eq!(scene(w).island_food(gift).unwrap().variety, alife_world::FoodVariety::SweetRoot);
                 assert!(scene(w).island_dressing_state().unwrap().satchel.contains_key(&self.fruit.unwrap().raw()));
-                assert!(button(w, "Find food").is_finite());
                 eprintln!("Placed a sweet root by mouse and kept the pear in the satchel at {size:?}");
+                c.at = button(w, "Find food");
+                assert!(c.at.cmpgt(Vec2::ZERO).all() && c.at.cmplt(size).all());
+                FindRoot(gift)
+            }
+            FindRoot(gift) => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                c.click(c.at);
+                VisitRoot(gift)
+            }
+            VisitRoot(gift) => {
+                c.button = None;
+                assert_eq!(w.resource::<State>().last_gift, Some(gift));
+                if self.frames < 6 {
+                    return wait;
+                }
+                let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+                let (text, pose, _, node) = w
+                    .query::<(&Text, &bevy::ui::UiGlobalTransform, &InheritedVisibility, &ComputedNode)>()
+                    .iter(w)
+                    .find(|(text, _, vis, _)| vis.get() && text.0.starts_with("Sweet root · Fresh"))
+                    .expect("compact Find food did not reach the placed root");
+                assert!(
+                    text.0.contains("Resume to watch")
+                        && text.0.contains("Hold and drag")
+                        && text.0.contains("satchel")
+                );
+                let middle = pose.affine().transform_point2(Vec2::ZERO) / scale;
+                let half = node.size() * (0.5 / scale);
+                assert!(half.cmpgt(Vec2::ZERO).all() && (middle - half).cmpge(Vec2::ZERO).all());
+                assert!((middle + half).cmple(size).all(), "Find food clipped at {size:?}");
+                assert_eq!(Some(selected_creature(w)), self.camera.cycled_to);
+                shot(w, "33b-found-root-compact");
                 set_display_scale(w, self.camera.display_scale);
                 return Stage::LiveShaper(live_shaper::Step::Resume);
             }

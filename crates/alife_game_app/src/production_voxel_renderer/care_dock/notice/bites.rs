@@ -77,6 +77,43 @@ impl State {
             self.notice.bites = watch;
         } else {
             self.garden_note(fallback);
+            if let Some(item) = world.entity(gift).filter(|o| o.kind == WorldObjectKind::Food && !o.consumed) {
+                self.watch_food(gift, world);
+                if world.island_food(gift).is_some() {
+                    self.notice.inspection = Some((gift, item.tracking_key));
+                }
+            }
+        }
+    }
+
+    fn refresh_inspection(
+        &mut self,
+        frame: &LiveBrainPresentationFrame,
+        live: Option<&alife_world::HeadlessWorld>,
+        paused: bool,
+    ) {
+        let Some((gift, key)) = self.notice.inspection else { return };
+        let text = live.and_then(|world| {
+            let item = world.entity(gift)?;
+            if self.notice.seconds <= 0.
+                || self.last_gift != Some(gift)
+                || item.kind != WorldObjectKind::Food
+                || item.tracking_key != key
+                || frame.object(gift)? != item
+            {
+                return None;
+            }
+            field_signs::glass::food_caption(world, gift, paused)
+        });
+        // Never call show here. It would restart the timer and lose evidence
+        // of a bite that occurred between the two published frames.
+        if let Some(text) = text {
+            if self.notice.text.as_ref() != text {
+                self.notice.text = text.into();
+            }
+        } else {
+            self.notice.inspection = None;
+            self.notice.seconds = 0.;
         }
     }
 }
@@ -203,6 +240,10 @@ pub(super) fn sync(world: &mut World, blocked: bool) {
     world.resource_scope(|world, mut dock: Mut<State>| {
         let (Some(gift), Some(frames)) = (dock.last_gift, world.get_resource::<LiveBrainPresentationFrameResource>())
         else {
+            #[cfg(feature = "gpu-runtime")]
+            if dock.notice.inspection.take().is_some() {
+                dock.notice.seconds = 0.;
+            }
             if dock.notice.bites.caption.is_some() {
                 dock.notice.seconds = 0.;
             }
@@ -211,13 +252,19 @@ pub(super) fn sync(world: &mut World, blocked: bool) {
         };
         let frame = &frames.current;
         #[cfg(feature = "gpu-runtime")]
-        let sample = world
+        let owner = world
             .get_non_send::<ProductionGpuBrainRuntimeResource>()
-            .filter(|owner| owner.runtime.world().tick() == frame.authoritative_world_tick)
-            .map(|owner| move |gift, from, now| retained(&owner.runtime, gift, from, now));
+            .filter(|owner| owner.runtime.world().tick() == frame.authoritative_world_tick);
+        #[cfg(feature = "gpu-runtime")]
+        let sample = owner.map(|owner| move |gift, from, now| retained(&owner.runtime, gift, from, now));
         #[cfg(not(feature = "gpu-runtime"))]
         let sample = Some(|_, _, _| None);
         dock.notice.observe_bites(frame, gift, blocked, sample);
+        #[cfg(feature = "gpu-runtime")]
+        if dock.notice.inspection.is_some() {
+            let paused = world.resource::<Fvr05ProductionUxStateResource>().settings.paused;
+            dock.refresh_inspection(frame, owner.filter(|_| !blocked).map(|r| r.runtime.world()), paused);
+        }
     });
 }
 
@@ -322,6 +369,112 @@ mod tests {
 
     #[cfg(feature = "gpu-runtime")]
     #[test]
+    fn find_food_tracks_the_actual_carrier_and_portions_without_claiming_a_bite() {
+        use alife_core::{ActionCommand, ActionKind, ActionTarget, Confidence, DurationTicks, Intensity};
+        use alife_world::{
+            create_canonical_new_game, CanonicalNewGameConfig, FoodVariety, HeadlessActionIds, HeadlessWorldCommand,
+        };
+        let config = CanonicalNewGameConfig::phase3(2026120804, 1).unwrap();
+        let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut scene = create_canonical_new_game(&config, &foundation).unwrap().world;
+        scene.enable_island_v2_for_new_game().unwrap();
+        let resident = OrganismId(1);
+        let actor = scene.organism_registry().get(resident).unwrap().world_entity_id();
+        let body = scene.entity(actor).unwrap();
+        let name = body.label.clone();
+        let gift = scene.spawn_player_food(body.position, FoodVariety::HoneyMelon).unwrap();
+        let mut dock = State::default();
+        let mut follow = Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: Some(actor) };
+        field_signs::glass::look(&scene, None, &mut dock, &mut follow);
+        assert_eq!(dock.hand_focus.take().unwrap().gift, Some(gift));
+        dock.notice.seconds = 2.;
+        let refresh = |dock: &mut State, scene: &alife_world::HeadlessWorld, paused| {
+            let frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], scene).unwrap();
+            dock.refresh_inspection(&frame, Some(scene), paused);
+        };
+        refresh(&mut dock, &scene, true);
+        assert!(dock.notice.text.starts_with("Honey melon · Fresh · 3 bites left · Resume to watch"));
+        assert!(dock.notice.text.contains("satchel"));
+        refresh(&mut dock, &scene, false);
+        assert!(!dock.notice.text.contains("Resume"));
+        let grab = ActionCommand::structured(
+            resident,
+            HeadlessActionIds::GRAB,
+            ActionKind::Hold,
+            ActionTarget::new(Some(gift), None),
+            Intensity::new(1.).unwrap(),
+            DurationTicks::new(1),
+            Confidence::new(0.9).unwrap(),
+            0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(scene.apply_command(&grab).unwrap().execution.succeeded);
+        refresh(&mut dock, &scene, false);
+        assert_eq!(&*dock.notice.text, format!("{name} has the honey melon · Fresh · 3 bites left"));
+        let eat = HeadlessWorldCommand::eat(resident, gift).unwrap();
+        for detail in ["2 bites left", "1 bite left", "Food eaten. This was its last spot."] {
+            assert!(scene.apply_command(&eat).unwrap().execution.succeeded);
+            refresh(&mut dock, &scene, false);
+            assert!(dock.notice.text.ends_with(detail));
+            assert!(!dock.notice.text.contains("took"));
+            assert_eq!(dock.notice.seconds, 2.);
+            assert!(dock.hand_focus.is_none());
+        }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn find_food_retires_on_interruption_and_never_overwrites_a_new_action() {
+        use alife_world::{FoodVariety, HeadlessWorld};
+        let mut scene = HeadlessWorld::new(715);
+        scene.enable_island_v2_for_new_game().unwrap();
+        let gift = scene.spawn_player_food(Vec3f::new(97.5, 0., 186.5), FoodVariety::LanternPear).unwrap();
+        let mut dock = State::default();
+        let mut follow = Fvr04ProductionCreatureFollowResource { enabled: false, target_stable_id: None };
+        field_signs::glass::look(&scene, None, &mut dock, &mut follow);
+        let frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
+        dock.refresh_inspection(&frame, Some(&scene), false);
+        assert!(dock.notice.text.contains("satchel"));
+        dock.refresh_inspection(&frame, None, false);
+        assert_eq!(dock.notice.seconds, 0.);
+        dock.refresh_inspection(&frame, Some(&scene), false);
+        assert_eq!(dock.notice.seconds, 0.);
+
+        field_signs::glass::look(&scene, None, &mut dock, &mut follow);
+        dock.notice.seconds = 0.;
+        dock.refresh_inspection(&frame, Some(&scene), true);
+        assert!(dock.notice.inspection.is_none());
+        assert_eq!(dock.notice.seconds, 0.);
+        field_signs::glass::look(&scene, None, &mut dock, &mut follow);
+        let mut other = scene.entity(gift).unwrap().clone();
+        other.tracking_key.0[0] ^= 1;
+        let replaced = LiveBrainPresentationFrame::try_new(vec![], scene.tick(), vec![other]).unwrap();
+        dock.refresh_inspection(&replaced, Some(&scene), false);
+        assert_eq!(dock.notice.seconds, 0.);
+
+        field_signs::glass::look(&scene, None, &mut dock, &mut follow);
+        dock.record(Action::Praise, Evidence::Queued);
+        dock.refresh_inspection(&frame, Some(&scene), false);
+        assert_eq!(&*dock.notice.text, "Praise offered.");
+        field_signs::glass::look(&scene, None, &mut dock, &mut follow);
+        scene.set_food_variety(gift, FoodVariety::SpoiledFood).unwrap();
+        let frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
+        dock.refresh_inspection(&frame, Some(&scene), false);
+        assert_eq!(&*dock.notice.text, "The food has spoiled.");
+        scene.begin_player_hold(gift).unwrap();
+        dock.refresh_inspection(&frame, Some(&scene), false);
+        assert_eq!(dock.notice.seconds, 0.);
+        scene.store_held_item(gift).unwrap();
+        field_signs::glass::look(&scene, None, &mut dock, &mut follow);
+        assert_eq!(&*dock.notice.text, "Your gift is in the satchel.");
+        assert!(dock.notice.inspection.is_none());
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
     fn fieldglass_watches_from_inspection_not_from_the_last_render() {
         let mut scene = authoritative_world();
         for _ in 0..9 {
@@ -404,10 +557,12 @@ mod tests {
             let at = scene.entity(actor).unwrap().position;
             let gift = scene.spawn_player_food(at, variety).unwrap();
             let mut dock = State::default();
-            dock.watch_food(gift, &scene);
+            field_signs::glass::look(&scene, None, &mut dock, &mut follow);
             scene.try_advance_tick().unwrap();
             let waiting = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
             dock.notice.observe_bites(&waiting, gift, false, Some(no_scan));
+            dock.refresh_inspection(&waiting, Some(&scene), false);
+            assert!(dock.notice.inspection.is_some());
             assert!(dock.notice.bites.caption.is_none());
             assert_eq!(scene.island_food(gift).unwrap().bites_left, portions);
 
@@ -420,6 +575,9 @@ mod tests {
             let frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
             // Only one exact bite survived. On a melon it could have been the first.
             dock.notice.observe_bites(&frame, gift, false, Some(|_, _, _| Some(who)));
+            dock.refresh_inspection(&frame, Some(&scene), false);
+            assert!(dock.notice.inspection.is_none());
+            assert!(dock.notice.text.contains("took"));
             field_signs::glass::look(&scene, None, &mut dock, &mut follow);
             if portions == 1 {
                 assert_eq!(

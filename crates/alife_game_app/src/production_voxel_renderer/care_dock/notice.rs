@@ -181,6 +181,8 @@ pub(super) struct Feedback {
     confirming: Option<Action>,
     #[cfg(feature = "gpu-runtime")]
     offer: Option<(WorldEntityId, &'static str)>,
+    #[cfg(feature = "gpu-runtime")]
+    inspection: Option<(WorldEntityId, alife_world::PhysicalTrackingKey)>,
     suggested_food: bool,
     text: std::sync::Arc<str>,
     when_paused: Option<std::sync::Arc<str>>,
@@ -207,6 +209,7 @@ impl Feedback {
         #[cfg(feature = "gpu-runtime")]
         {
             self.offer = None;
+            self.inspection = None;
             self.asleep = None;
             self.harvest = None;
             self.hearing.dismiss();

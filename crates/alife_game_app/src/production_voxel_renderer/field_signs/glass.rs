@@ -132,6 +132,47 @@ pub(in crate::production_voxel_renderer) fn current_point(
 ) -> Option<Vec2> {
     sighting(world, Some(gift)).ok().map(|s| s.point)
 }
+
+// A Find caption can outlive the first sighting. Re-read the same physical
+// item without touching the camera, the selection or the bite watch.
+pub(in crate::production_voxel_renderer) fn food_caption(
+    world: &alife_world::HeadlessWorld,
+    gift: WorldEntityId,
+    paused: bool,
+) -> Option<String> {
+    use alife_world::FoodStage;
+    let seen = sighting(world, Some(gift)).ok()?;
+    let food = world.island_food(gift)?;
+    let item = world.entity(gift)?;
+    let mut text = seen.note(world);
+    if seen.condition != Condition::Food
+        || !matches!(food.stage, FoodStage::Fresh | FoodStage::Aging)
+        || food.bites_left == 0
+        || item.hazard_pain != 0.
+        || !world.can_begin_player_hold(gift)
+        || world.terrain().is_some_and(|t| !t.walkable(seen.point.x, seen.point.y))
+    {
+        return Some(text);
+    }
+
+    // The orchard offer button is single-use. The ordinary left hold still
+    // works while paused, including releasing over the bag on dressed islands.
+    if paused && world.organism_registry().iter().any(|r| r.lifecycle().is_alive()) {
+        text.push_str(" · Resume to watch");
+    }
+    let bag = world
+        .island_dressing_state()
+        .is_some_and(|s| s.editing_ball != Some(gift) && !s.satchel.contains_key(&gift.raw()))
+        && world.autonomous_critter(gift).is_none()
+        && item.organism_id.is_none();
+    text.push_str(if bag {
+        "\nHold and drag to move it or store it in the satchel."
+    } else {
+        "\nHold and drag it to clear ground."
+    });
+    Some(text)
+}
+
 pub(in crate::production_voxel_renderer) fn look(
     world: &alife_world::HeadlessWorld,
     selected: Option<StableVoxelObjectRef>,
@@ -141,9 +182,6 @@ pub(in crate::production_voxel_renderer) fn look(
     match sighting(world, dock.last_gift) {
         Ok(s) => {
             dock.fieldglass_note(world, s.gift, s.note(world));
-            if world.entity(s.gift).is_some_and(|o| o.kind == WorldObjectKind::Food && !o.consumed) {
-                dock.watch_food(s.gift, world);
-            }
             dock.garden_armed = false;
             dock.hand_focus = Some(care_dock::HandFocus { guard: selected, gift: Some(s.gift), point: s.point });
             follow.enabled = false;

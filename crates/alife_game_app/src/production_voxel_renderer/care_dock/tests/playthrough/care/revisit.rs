@@ -134,6 +134,7 @@ impl Walk {
                 assert!(!paused(w));
                 authority(w);
                 assert_eq!(w.resource::<State>().last_gift, Some(pear));
+                assert!(!visible(w, |s| s.starts_with("Lantern pear") && s.contains("Resume to watch")));
                 shot(w, "26-watch");
                 c.click(button(w, "Pause"));
                 Pause { offered: self.entered }
@@ -166,7 +167,11 @@ impl Walk {
                     assert!(visible(w, |s| s.starts_with("Food gone.")));
                 } else {
                     assert_eq!(left, 1);
-                    assert!(visible(w, |s| s.ends_with("1 bite left")));
+                    let loose = carrier.is_none() && food.stage == alife_world::FoodStage::Fresh;
+                    assert!(visible(w, |s| s.contains("1 bite left")));
+                    if loose {
+                        assert!(visible(w, |s| s.contains("Hold and drag") && s.contains("satchel")));
+                    }
                     assert!(!visible(w, |s| s.starts_with("Food eaten.") || s.contains("bite of your food")));
                 }
                 shot(w, "26a-harvest");

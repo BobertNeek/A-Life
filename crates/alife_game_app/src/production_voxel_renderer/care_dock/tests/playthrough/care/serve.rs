@@ -93,6 +93,7 @@ impl Walk {
                     .find(|b| b.last_fruit == Some(pear))
                     .expect("stored harvest");
                 assert!(!bed.offered);
+                self.bed = Some(bed.tile);
                 self.fruit = Some(pear);
                 c.tap(KeyCode::Home);
                 Open
@@ -240,8 +241,9 @@ impl Walk {
                 }
                 assert!(
                     w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(text, visible)| visible.get()
-                        && text.0.starts_with("Lantern pear · Fresh · ")
-                        && text.0.ends_with("1 bite left")),
+                        && text.0.starts_with("Lantern pear · Fresh · 1 bite left · Resume to watch")
+                        && text.0.contains("Hold and drag")
+                        && text.0.contains("satchel")),
                     "Fieldglass did not report the remaining pear"
                 );
                 let p = feet(w, pear);
