@@ -43,6 +43,8 @@ pub(super) enum Step {
     SetDown,
     StartLead,
     Lead([u32; 3]),
+    TurnAfterLead([u32; 3]),
+    LeadAfterTurn([u32; 3]),
     PointAcross,
     Blocked,
     Around,
@@ -392,7 +394,7 @@ impl Walk {
                 }
                 assert!(basket_marker(w).is_none());
                 assert!(button(w, "Find food").is_finite());
-                assert!(revisit::visible(w, |s| s == "Feed Placed"), "expected the parked apple hover");
+                assert!(revisit::visible(w, |s| s == "Food placed"), "expected the parked apple hover");
                 shot(w, "03b-placed");
                 c.tap(KeyCode::Enter);
                 Type
@@ -434,7 +436,7 @@ impl Walk {
                     w.query_filtered::<&bevy::window::CursorOptions, With<PrimaryWindow>>().single(w).unwrap().visible,
                     "the composer needs a normal pointer"
                 );
-                assert!(!revisit::visible(w, |s| s == "Feed Placed"), "apple tooltip covers the draft");
+                assert!(!revisit::visible(w, |s| s == "Food placed"), "apple tooltip covers the draft");
                 shot(w, "04-speech");
                 c.tap(KeyCode::Enter);
                 Listen
@@ -529,7 +531,7 @@ impl Walk {
                 {
                     self.missed_cues.push("no pause prompt after speech");
                 }
-                assert!(revisit::visible(w, |s| s == "Feed Placed"), "apple hover did not return after sending");
+                assert!(revisit::visible(w, |s| s == "Food placed"), "apple hover did not return after sending");
                 shot(w, "04b-spoken");
                 c.tap(KeyCode::Space);
                 Listen
@@ -539,38 +541,56 @@ impl Walk {
                 if self.frames < 3 {
                     return wait;
                 }
-                let named = w
-                    .query::<(&Text, &InheritedVisibility)>()
-                    .iter(w)
-                    .filter(|(_, v)| v.get())
-                    .find_map(|(t, _)| t.0.strip_suffix(" heard you."));
-                let Some(name) = named else {
+                let emission = self.utterance.as_ref().unwrap();
+                let Some(listener) =
+                    w.query::<(&status_hud::Control, &InheritedVisibility)>().iter(w).find_map(|(control, vis)| {
+                        match *control {
+                            status_hud::Control::FindListener(body, org, utterance) if vis.get() => {
+                                assert_eq!(utterance, emission.utterance_id.raw());
+                                assert_eq!(org, organism);
+                                Some(body)
+                            }
+                            _ => None,
+                        }
+                    })
+                else {
                     self.missed_cues.push("no named listener for the confirmed utterance");
                     shot(w, "04c-listener");
                     return Stage::Player(Lift);
                 };
-                let emission = self.utterance.as_ref().unwrap();
+                // Listen checked the selected creature's own sensory evidence,
+                // even if a neighbour happened to appear first in the batch.
+                assert_eq!(listener, id, "a neighbour displaced the selected listener");
                 let rt = runtime(w);
-                let listener = rt
+                let confirmed = rt
                     .last_sealed_patches()
                     .iter()
                     .chain(rt.sealed_patches())
-                    .find_map(|patch| {
-                        let body = scene(w).organism_registry().get(patch.header().organism_id)?;
-                        let entity = body.world_entity_id();
-                        (scene(w).entity(entity)?.label == name
+                    .filter_map(|patch| {
+                        let oid = patch.header().organism_id;
+                        let body = scene(w).organism_registry().get(oid)?;
+                        (body.lifecycle().is_alive()
                             && patch.pre_action().sensory().language_context.heard_tokens.iter().flatten().any(
                                 |token| {
                                     token.utterance_id == emission.utterance_id
                                         && token.source_position == emission.source_position
                                         && token.source_kind == alife_core::UtteranceSourceKind::Player
+                                        && token.addressee.is_none_or(|to| to == oid)
                                         && token.confidence.raw() > 0.
                                 },
                             ))
-                        .then_some(entity)
+                        .then_some(body.world_entity_id().raw())
                     })
-                    .expect("caption named an unverified listener");
-                eprintln!("listener {name} matched the recorded utterance");
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert!(confirmed.contains(&listener.raw()));
+                let name = &scene(w).entity(listener).unwrap().label;
+                let caption = match confirmed.len() {
+                    1 => format!("{name} heard you."),
+                    2 => format!("{name} and one other heard you."),
+                    n => format!("{name} and {} others heard you.", n - 1),
+                };
+                eprintln!("listener {name} matched the recorded utterance, distinct hearers {confirmed:?}");
+                assert!(revisit::visible(w, |text| text == caption), "missing hearing caption {caption}");
                 let selected = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id);
                 assert_eq!(selected, Some(id), "hearing alone changed the selection");
                 shot(w, "04c-listener");
@@ -731,6 +751,28 @@ impl Walk {
                 let before = Vec3::from_array(direction.map(f32::from_bits));
                 assert!(before.distance(navigate::camera(w).0) < 1e-4, "a quick lead turned the camera");
                 eprintln!("fast right drag kept its creature and camera at tick {tick}");
+                // Release over the destination and immediately press on that ground.
+                c.repress_right = true;
+                TurnAfterLead(direction)
+            }
+            TurnAfterLead(direction) => {
+                assert!(scene(w).led_creature().is_none());
+                assert!(w.resource::<god_hand::HandInteraction>().leading.is_none());
+                let hit = w.resource::<Fvr03ProductionVoxelSelectionResource>().hovered.unwrap();
+                assert_eq!(hit.kind, StableVoxelRefKind::Tile);
+                // Release before moving back to the creature and pressing again.
+                c.repress_right = true;
+                c.at = position(w, p + Vec3::Y * 0.36);
+                LeadAfterTurn(direction)
+            }
+            LeadAfterTurn(direction) => {
+                assert_eq!(scene(w).led_creature(), Some(id));
+                if self.frames == 0 {
+                    c.at = position(w, self.route.points[3]);
+                    return wait;
+                }
+                let before = Vec3::from_array(direction.map(f32::from_bits));
+                assert!(before.distance(navigate::camera(w).0) < 1e-4, "inherited a released orbit");
                 PointAcross
             }
             PointAcross | Blocked | Around => {

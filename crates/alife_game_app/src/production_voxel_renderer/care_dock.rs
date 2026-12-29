@@ -1554,7 +1554,10 @@ fn apply_feedback(world: &mut World, availability: [bool; 7], evidence: [Evidenc
     if ev_changed {
         for (tip, mut text) in world.query::<(&CareTooltip, &mut Text)>().iter_mut(world) {
             let i = tip.0.index();
-            let lbl = ev_labels[i].map_or_else(|| CARE_LABELS[i].to_string(), |v| format!("{} {v}", CARE_LABELS[i]));
+            let lbl = match (tip.0, evidence[i]) {
+                (Action::Food, Evidence::Placed(_)) => "Food placed".to_owned(),
+                _ => ev_labels[i].map_or_else(|| CARE_LABELS[i].to_string(), |v| format!("{} {v}", CARE_LABELS[i])),
+            };
             set_text_if_changed(&mut text, &lbl);
         }
     }

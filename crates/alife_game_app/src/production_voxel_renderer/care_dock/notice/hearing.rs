@@ -85,17 +85,43 @@ fn living(frame: &LiveBrainPresentationFrame, (id, organism): Listener) -> Optio
     status_hud::valid_row(id, organism, row).then_some(row.object.label.as_str())
 }
 
-fn listener(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Audience {
+    primary: Listener,
+    others: usize,
+}
+
+impl Audience {
+    fn confirmed(receipts: impl Iterator<Item = Listener>, selected: Option<WorldEntityId>) -> Option<Self> {
+        // A sealed patch can be in both views of the same tick. Count bodies
+        // once, and never add the selected body without its own receipt.
+        let mut heard: Vec<_> = receipts.collect();
+        heard.sort_unstable_by_key(|(id, _)| (Some(*id) != selected, id.raw()));
+        heard.dedup();
+        Some(Self { primary: *heard.first()?, others: heard.len() - 1 })
+    }
+
+    fn caption(self, name: &str) -> String {
+        match self.others {
+            0 => format!("{name} heard you."),
+            1 => format!("{name} and one other heard you."),
+            n => format!("{name} and {n} others heard you."),
+        }
+    }
+}
+
+fn listeners(
     runtime: &crate::GpuLiveBrainRuntime,
     frame: &LiveBrainPresentationFrame,
     emission: Emission,
     from: u64,
     through: u64,
-) -> Option<Listener> {
+    selected: Option<WorldEntityId>,
+) -> Option<Audience> {
     // The worker can publish several ticks at once. Inspect only a recent tail
     // even in diagnostic runs that retain the entire history.
     let recent = runtime.sealed_patches().iter().rev().take(512).take_while(|p| p.header().world_tick.raw() >= from);
-    runtime.last_sealed_patches().iter().take(128).chain(recent).find_map(|patch| {
+    let receipts = runtime.last_sealed_patches().iter().take(128).chain(recent).filter_map(|patch| {
         let before = patch.header().world_tick.raw();
         let after = patch.outcome().outcome_tick;
         if !(from..=through).contains(&before) || after.raw() <= before || after > frame.authoritative_world_tick {
@@ -109,7 +135,8 @@ fn listener(
         let body = runtime.world().organism_registry().get(organism).filter(|body| body.lifecycle().is_alive())?;
         let who = (body.world_entity_id(), organism);
         living(frame, who).map(|_| who)
-    })
+    });
+    Audience::confirmed(receipts, selected)
 }
 
 impl Feedback {
@@ -117,7 +144,7 @@ impl Feedback {
         &mut self,
         frame: &LiveBrainPresentationFrame,
         spoken: Option<Emission>,
-        sample: Option<impl FnOnce(Emission, u64, u64) -> Option<Listener>>,
+        sample: Option<impl FnOnce(Emission, u64, u64) -> Option<Audience>>,
     ) {
         let tick = frame.authoritative_world_tick.raw();
         let previous = self.hearing.checked.replace(tick).unwrap_or(tick);
@@ -151,9 +178,11 @@ impl Feedback {
                         return;
                     };
                     let heard = sample(emission, from, through.min(tick - 1));
-                    if let Some((who, name)) = heard.and_then(|who| living(frame, who).map(|name| (who, name))) {
-                        self.show(format!("{name} heard you."));
-                        self.hearing.caption = Some(Speech::Heard(who));
+                    if let Some((group, name)) =
+                        heard.and_then(|group| living(frame, group.primary).map(|name| (group, name)))
+                    {
+                        self.show(group.caption(name));
+                        self.hearing.caption = Some(Speech::Heard(group.primary));
                         return;
                     }
                 }
@@ -189,10 +218,17 @@ pub(super) fn sync(world: &mut World) {
             return;
         };
         let frame = &frame.current;
+        let selected = world
+            .get_resource::<Fvr03ProductionVoxelSelectionResource>()
+            .and_then(|s| s.selected)
+            .filter(|s| s.kind == StableVoxelRefKind::Creature)
+            .and_then(|s| s.stable_id);
         let sample = world
             .get_non_send::<ProductionGpuBrainRuntimeResource>()
             .filter(|owner| owner.runtime.world().tick() == frame.authoritative_world_tick)
-            .map(|owner| move |emission, from, through| listener(&owner.runtime, frame, emission, from, through));
+            .map(|owner| {
+                move |emission, from, through| listeners(&owner.runtime, frame, emission, from, through, selected)
+            });
         dock.notice.speech(frame, spoken, sample);
     });
 }
@@ -226,7 +262,27 @@ mod tests {
         ));
     }
 
-    fn no_scan(_: Emission, _: u64, _: u64) -> Option<Listener> {
+    #[test]
+    fn multiple_hearers_name_the_selected_listener_once_regardless_of_patch_order() {
+        let a = (WorldEntityId(4), OrganismId(1));
+        let b = (WorldEntityId(7), OrganismId(2));
+        let c = (WorldEntityId(9), OrganismId(3));
+        let preferred = Some(b.0);
+        for receipts in [[a, c, b, c, a], [b, c, a, b, b]] {
+            let group = Audience::confirmed(receipts.into_iter(), preferred).unwrap();
+            assert_eq!(group.primary, b);
+            assert_eq!(group.caption("Oak"), "Oak and 2 others heard you.");
+        }
+        // The selected creature didn't hear this time. A different verified
+        // listener remains available to visit, with no invented credit.
+        let other = Audience::confirmed([c, a, c].into_iter(), preferred).unwrap();
+        assert_eq!(other.primary, a);
+        assert_eq!(other.caption("Pip"), "Pip and one other heard you.");
+        assert_eq!(Audience::confirmed([a, a].into_iter(), None).unwrap().caption("Pip"), "Pip heard you.");
+        assert_eq!(Audience::confirmed([].into_iter(), preferred), None);
+    }
+
+    fn no_scan(_: Emission, _: u64, _: u64) -> Option<Audience> {
         panic!("unexpected hearing scan")
     }
 
@@ -243,14 +299,14 @@ mod tests {
         feedback.seconds = 0.;
         feedback.speech(&frame, spoken, Some(no_scan));
         frame.authoritative_world_tick = Tick::new(6);
-        feedback.speech(&frame, spoken, None::<fn(Emission, u64, u64) -> Option<Listener>>);
+        feedback.speech(&frame, spoken, None::<fn(Emission, u64, u64) -> Option<Audience>>);
         feedback.speech(
             &frame,
             spoken,
             Some(|event, from, through| {
                 assert_eq!(Some(event), spoken);
                 assert_eq!((from, through), (0, 1));
-                Some(who)
+                Some(Audience { primary: who, others: 0 })
             }),
         );
         assert_eq!(&*feedback.text, "agent heard you.");
@@ -286,7 +342,7 @@ mod tests {
         w.resource_scope(|w, mut dock: Mut<State>| {
             let mut frame = w.resource_mut::<LiveBrainPresentationFrameResource>();
             frame.current.authoritative_world_tick = Tick::new(utterance);
-            dock.notice.speech(&frame.current, spoken, Some(|_, _, _| Some(who)));
+            dock.notice.speech(&frame.current, spoken, Some(|_, _, _| Some(Audience { primary: who, others: 0 })));
         });
         super::super::sync(w, size, false);
         let button = w.query_filtered::<Entity, With<FindButton>>().single(w).unwrap();
