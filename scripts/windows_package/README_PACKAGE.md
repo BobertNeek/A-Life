@@ -28,19 +28,23 @@ to get closer. Hold the left button and rub side to side to pet it. Hold the
 right button to lead it and release to let go. Click **Pause** or press
 **Space** to stop the clock. Pick a speed and click **Resume** to play.
 Open **?** for the field guide and your current keys.
+The open hand pets. **Slap** (**B** by default) can hurt even a sleeping creature.
 
 - Open the apple to offer food. The creature decides whether to eat. Use
   **? → Care → Find last gift** to check where an offering went.
 - Select a creature and click the striped ball to place a toy.
-  With Shaper closed, right-drag a loose ball or fruit to aim. Point the dots at a finished chime arch and
-  release. Ripples show a hit.
+  With Shaper closed, right-drag loose fruit or a ball. Aim the dots at a
+  finished chime arch and release. Resume time to see it roll. Ripples
+  show a hit.
 - Open the speech bubble and type a word. **Tab** switches between the
   selected creature and everyone nearby. A name in the message takes
   priority. Press **Enter** to speak. Click **Find listener** to visit
-  the named creature that heard you.
+  the named creature that heard you. Choose **Next listener** to visit
+  another creature that heard the same words.
 - Click the sprout above to open **Garden**. Click a pin on the left to
   zoom in. Pick a bed in the middle or use the arrows, then click
-  **Visit Bed**. **Find Soil** takes you to a planting spot.
+  **Visit Bed**. **Next Ready** marks a bed you can water or pick. You can
+  also select a bed on the Island map. **Find Soil** shows a planting spot.
   The button beside the satchel changes as you tend a bed. Use it to sow,
   water sprouts and pick the ripe pear. Resume play to let the plants grow.
   Hold the pear on the plant to lift it, or click the pear on the toolbar
@@ -50,11 +54,13 @@ Open **?** for the field guide and your current keys.
   on the ground, use **Find pear** to look again. To save it for later, hold
   the left button on the fruit and drag it to the satchel or press **X**.
   Open the satchel and click the pear to take it out.
-- In **Shaper** (**F9** by default), click to start building. Hold the mouse button to
+- In **Shaper** (**F9** by default), scroll over the cards to browse or over
+  the island to zoom. Pick a card and click to build. Hold the mouse button to
   finish faster. To help again later, select **Move**, then hold **Shift**
   and the left button on the unfinished building. Middle-drag to pan,
-  right-drag to orbit or right-click to cancel. You can build and plant
-  in Shaper while the island is paused.
+  right-drag to orbit or right-click to cancel. Even when paused, trees
+  grow and buildings take shape with Shaper open. Close it to freeze
+  that progress. Reopen Shaper or resume time to continue.
 - In **Grow**, select **Hearth oak** and click clear ground. Watch it branch
   and leaf out. Hold the young stem or the base in Grow to speed it up.
   Point at the base of the grown oak to find a fresh
@@ -70,7 +76,8 @@ Open **?** for the field guide and your current keys.
   editing it while it’s there in this session. Drop another ball on the
   Studio to switch. Choose **Find Kiln** by the number or in **? → Island**,
   then click the Kiln. Match the number before choosing **Load ball** and
-  **Fire**. **Skip** ends the close-up. The newborn stays on the island.
+  **Fire**. Before firing, **Unload** leaves that ball in place so you can
+  choose another. **Skip** ends the close-up. The newborn stays on the island.
   Click its portrait to find it or its name to rename it.
 
 Press **Esc** for **Save**, **Worlds**, **Settings** and **Quit**. **Worlds**
