@@ -166,7 +166,8 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
         Page::Island => format!(
             "Choose Create ball in Studio. Set it down if held. At the Kiln, choose Load ball, then Fire to awaken a creature.\n\n\
              Drag items to the satchel. {} to open it. Stored balls wait for you.\n\n\
-             {} to open Shaper. R turns a building. Click to build. In Grow, plant a Hearth oak for acorns. Hold to build or grow faster.\n\n\
+             {} to open Shaper. R rotates. Click to place or hold to build faster. To help again, select Move and hold Shift + left mouse on the building.\n\n\
+             In Grow, plant a Hearth oak for acorns. Hold to grow it faster. Press Esc, then drag an acorn near a creature or to the satchel.\n\n\
              Drag to lay paths or shape land. Middle-drag pans. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
             match key(Inventory) {
                 "Unbound" => "Click the satchel".to_owned(),
@@ -573,7 +574,9 @@ mod tests {
             assert!(!contents(page, |_| "Unbound").contains("Unbound"));
         }
         let remap = |a| if a == GameAction::ToggleShaper { "Q" } else { "Unbound" };
-        assert!(contents(Page::Island, remap).contains("Hearth oak for acorns"));
+        let island = contents(Page::Island, remap);
+        assert!(island.contains("Hearth oak for acorns"));
+        assert!(island.contains("hold Shift + left mouse") && island.contains("Press Esc, then drag an acorn"));
         assert!(contents(Page::Hand, remap).contains("arrow beside the portrait"));
         assert!(guide_text(Page::Hand, None).contains("Shift+Tab goes back"));
         let mut settings = settings_runtime::tests::test_state(std::path::Path::new("."));
