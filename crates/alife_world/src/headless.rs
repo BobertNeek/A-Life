@@ -5965,7 +5965,7 @@ impl HeadlessWorld {
             }
         }
         if let Some(terrain) = self.terrain.as_ref() {
-            for bounds in &terrain.surface().obstacles {
+            for bounds in terrain.surface().obstacles.iter() {
                 if let Some((min_x, max_x, min_z, max_z)) = ray_bounds_2d {
                     if bounds[2] < min_x || bounds[0] > max_x || bounds[3] < min_z || bounds[1] > max_z {
                         continue;

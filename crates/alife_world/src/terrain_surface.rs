@@ -2,7 +2,7 @@
 //! The baked samples come from the same vertices as the visible near terrain.
 use alife_core::{ScaffoldContractError, Vec3f};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) const CELL: f32 = 10.0;
 
@@ -64,9 +64,9 @@ mod tests {
             flood: Default::default(),
             digest: 0,
             water_level: Some(0.0),
-            heights: vec![0.0, 2.0, 4.0, 10.0],
-            obstacles: vec![],
-            cells: HashMap::new(),
+            heights: Arc::new(vec![0.0, 2.0, 4.0, 10.0]),
+            obstacles: Arc::new(vec![]),
+            cells: Arc::new(HashMap::new()),
         };
         assert_eq!(fixture.height(0.75, 0.25), Some(3.5));
         assert_eq!(fixture.height(0.25, 0.75), Some(4.5));
@@ -112,17 +112,17 @@ mod tests {
             flood: Default::default(),
             digest: 0,
             water_level: Some(0.0),
-            heights: vec![1.0; 4],
-            obstacles: vec![[4.95, 0.0, 5.05, 10.0, 1.0, 4.0]],
-            cells: HashMap::from([((0, 0), vec![0])]),
+            heights: Arc::new(vec![1.0; 4]),
+            obstacles: Arc::new(vec![[4.95, 0.0, 5.05, 10.0, 1.0, 4.0]]),
+            cells: Arc::new(HashMap::from([((0, 0), vec![0])])),
         };
         assert!(s.walkable(1.0, 1.0) && s.walkable(9.0, 1.0));
         assert!(s.resolve_move(Vec3f::new(1.0, 1.0, 1.0), Vec3f::new(9.0, 1.0, 1.0)).is_none());
-        s.obstacles.clear();
-        s.cells.clear();
-        s.heights.fill(-1.0);
+        s.obstacles = Default::default();
+        s.cells = Default::default();
+        s.heights = Arc::new(vec![-1.0; 4]);
         assert!(!s.walkable(1.0, 1.0));
-        s.heights = vec![1.0, 15.0, 1.0, 15.0];
+        s.heights = Arc::new(vec![1.0, 15.0, 1.0, 15.0]);
         assert!(!s.walkable(1.0, 1.0));
     }
 }
@@ -145,11 +145,13 @@ pub struct TerrainSurface {
     pub origin_z: f32,
     pub spacing: f32,
     pub digest: u64,
-    pub(crate) relief: std::sync::Arc<crate::shaping::Relief>,
-    pub(crate) flood: std::sync::Arc<crate::shaping::Water>,
-    pub(crate) heights: Vec<f32>,
-    pub(crate) obstacles: Vec<[f32; 6]>,
-    pub(crate) cells: HashMap<(i32, i32), Vec<usize>>,
+    pub(crate) relief: Arc<crate::shaping::Relief>,
+    pub(crate) flood: Arc<crate::shaping::Water>,
+    // Installing relief or water may fork the surface while an older frame still owns it.
+    // Share the immutable bake across those versions, keeping snapshots independently owned.
+    pub(crate) heights: Arc<Vec<f32>>,
+    pub(crate) obstacles: Arc<Vec<[f32; 6]>>,
+    pub(crate) cells: Arc<HashMap<(i32, i32), Vec<usize>>>,
     pub(crate) water_level: Option<f32>,
 }
 
@@ -258,7 +260,7 @@ impl TerrainSurface {
         }
         if !min_x.is_finite() || !max_x.is_finite() || !min_z.is_finite() || !max_z.is_finite() || self.cells.is_empty()
         {
-            for &b in &self.obstacles {
+            for &b in self.obstacles.iter() {
                 if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z {
                     out.push(b);
                 }
@@ -271,7 +273,7 @@ impl TerrainSurface {
         let cz1 = (max_z / CELL).floor() as i32;
         let span = (i64::from(cx1) - i64::from(cx0) + 1).saturating_mul(i64::from(cz1) - i64::from(cz0) + 1);
         if span <= 0 || span > 64 {
-            for &b in &self.obstacles {
+            for &b in self.obstacles.iter() {
                 if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z {
                     out.push(b);
                 }

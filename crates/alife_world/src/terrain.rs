@@ -119,13 +119,13 @@ impl TerrainSurface {
             origin_x: data.origin_x,
             origin_z: data.origin_z,
             spacing: data.spacing,
-            heights: data.heights,
-            obstacles: data.obstacles,
+            heights: Arc::new(data.heights),
+            obstacles: Arc::new(data.obstacles),
             water_level: data.water_level,
             relief: Default::default(),
             flood: Default::default(),
             digest: hasher.finish(),
-            cells,
+            cells: Arc::new(cells),
         })
     }
     pub fn data(&self) -> TerrainData {
@@ -135,8 +135,8 @@ impl TerrainSurface {
             origin_x: self.origin_x,
             origin_z: self.origin_z,
             spacing: self.spacing,
-            heights: self.heights.clone(),
-            obstacles: self.obstacles.clone(),
+            heights: self.heights.as_ref().clone(),
+            obstacles: self.obstacles.as_ref().clone(),
             water_level: self.water_level,
         }
     }
@@ -282,6 +282,101 @@ mod tests {
         assert_eq!(a.entity(id).unwrap().position.y, 2.0);
         assert!(b.editor_move_object(id, Vec3f::new(1002.0, 0.0, 2004.0)).is_err());
     }
+    #[test]
+    fn terrain_bake_island_sculpt_and_pinned_water_share_samples() {
+        use crate::shaping::{self, Brush, Relief, Water};
+
+        let mut terrain = crate::island_v2_terrain();
+        let original = terrain.clone();
+        let s = original.surface();
+        let (x, z) = (90., 202.5);
+        let h = s.height(x, z).unwrap();
+        let mut relief = Relief::default();
+        let mut water = Water::default();
+        relief.sculpt(s, Brush::Raise, [x, z], 2., 0.5, 0.5, 0., &mut 0., &mut water);
+        relief.springs.insert(shaping::at(x, z));
+        shaping::install(&mut terrain, Arc::new(relief), Arc::new(water));
+
+        // The renderer retains the last frame until it sees a different surface.
+        let dry = terrain.surface().clone();
+        let mut water = dry.flood().clone();
+        assert!(water.step(&dry));
+        shaping::install(&mut terrain, dry.relief.clone(), Arc::new(water));
+        let wet = terrain.surface();
+        assert!(!Arc::ptr_eq(s, &dry) && !Arc::ptr_eq(&dry, wet));
+        assert_eq!(s.height(x, z), Some(h));
+        assert_eq!(dry.height(x, z), Some(h + 0.5));
+        assert_eq!(dry.water_height_at(x, z), None);
+        assert_eq!(wet.water_height_at(x, z), Some(h + 0.5 + 0.12));
+        assert_eq!(s.heights.as_ptr(), dry.heights.as_ptr());
+        assert_eq!(dry.heights.as_ptr(), wet.heights.as_ptr());
+    }
+
+    #[test]
+    fn terrain_bake_preserves_snapshot_bits_obstacle_order_and_weak_identity() {
+        use crate::shaping::{self, Relief};
+
+        // The island has no baked boxes. Put these out of cell order and span four cells with the last.
+        let input = TerrainData {
+            origin_x: -10.,
+            origin_z: -10.,
+            spacing: 20.,
+            heights: vec![1., 3., 9., 5.],
+            obstacles: vec![[4., 4., 5., 5., 1., 2.], [-5., -5., -4., -4., 1., 2.], [-1., -1., 1., 1., -0., 2.]],
+            ..data()
+        };
+        let mut terrain = WorldTerrain::new(input.clone(), Default::default()).unwrap();
+        let mut saved = TerrainState { data: input, locomotion: terrain.limits() };
+        let old = terrain.surface().clone();
+        let mut relief = Relief::default();
+        relief.heights.insert(shaping::at(0., 0.), 7.);
+        shaping::install(&mut terrain, Arc::new(relief), Default::default());
+        let edited = terrain.surface();
+        assert_eq!(old.height(0., 0.), Some(3.));
+        assert_eq!(edited.height(0., 0.), Some(7.));
+        assert_eq!(edited.base_height(5., -5.), Some(3.));
+        assert_eq!(edited.base_height(-5., 5.), Some(6.));
+        let mut boxes = Vec::new();
+        edited.collect_obstacles_in_aabb(-6., 6., -6., 6., &mut boxes);
+        assert_eq!(boxes, saved.data.obstacles);
+        assert!(edited.obstacle_at(1.25, 0., 0.25));
+        assert!(!edited.obstacle_at(1.25, 0., 0.125));
+        let mut detached = terrain.state();
+        detached.data.heights[0] = 99.;
+        detached.data.obstacles.clear();
+        assert_ne!(detached, saved);
+        assert_eq!(serde_json::to_vec(&terrain.state()).unwrap(), serde_json::to_vec(&saved).unwrap());
+        assert!(edited.matches_data_bits(&saved.data));
+        saved.data.obstacles[2][4] = 0.;
+        assert!(!edited.matches_data_bits(&saved.data));
+
+        let weak = Arc::downgrade(edited);
+        shaping::install(&mut terrain, Default::default(), Default::default());
+        assert!(weak.upgrade().is_none());
+        assert_eq!(terrain.surface().height(0., 0.), Some(3.));
+    }
+
+    #[test]
+    fn terrain_bake_lives_only_as_long_as_its_surfaces() {
+        let mut input = data();
+        input.obstacles.push([1., 1., 2., 2., 0., 1.]);
+        let mut terrain = WorldTerrain::new(input, Default::default()).unwrap();
+        let old = terrain.surface().clone();
+        let heights = Arc::downgrade(&old.heights);
+        let boxes = Arc::downgrade(&old.obstacles);
+        let cells = Arc::downgrade(&old.cells);
+        crate::shaping::install(&mut terrain, Default::default(), Default::default());
+        let current = terrain.surface();
+        assert!(!Arc::ptr_eq(&old, current));
+        assert!(Arc::ptr_eq(&old.heights, &current.heights));
+        assert!(Arc::ptr_eq(&old.obstacles, &current.obstacles));
+        assert!(Arc::ptr_eq(&old.cells, &current.cells));
+        drop(old);
+        assert!(terrain.surface().obstacle_at(1.5, 1.5, 0.));
+        drop(terrain);
+        assert!(heights.upgrade().is_none() && boxes.upgrade().is_none() && cells.upgrade().is_none());
+    }
+
     #[test]
     fn invalid_terrain_is_rejected_and_clones_share_samples() {
         let world = WorldTerrain::new(data(), Default::default()).unwrap();
