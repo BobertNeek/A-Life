@@ -44,7 +44,8 @@ fn inspect(launch: &ProductionVoxelLaunchConfig, path: &Path) -> Result<GpuLoade
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(unavailable("World pointer is not a regular file"));
     }
-    let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(path, &launch.app_launch.asset_root)?;
+    let asset_root = crate::resolve_save_asset_root(path, &launch.app_launch.asset_root);
+    let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(path, asset_root)?;
     manifest.published_journal_len(&loaded)?;
     let save = &loaded.save;
     if save.config.brain_policy.policy != alife_core::PolicyBackend::NeuralClosedLoopGpu {
@@ -243,7 +244,9 @@ fn prepare_choice(
     summary.ui_settings.follow_selection = false;
     // A managed slot is itself the durable target. Never copy a template or
     // publish a cached runtime over it. Check the full generation again at restore.
-    let runtime = restore_production_runtime(&launch.app_launch, &save.config, &summary, Some(&choice.digest))?;
+    let mut runtime_launch = launch.app_launch.clone();
+    runtime_launch.asset_root = summary.asset_root.clone();
+    let runtime = restore_production_runtime(&runtime_launch, &save.config, &summary, Some(&choice.digest))?;
     Ok((summary, runtime, save))
 }
 

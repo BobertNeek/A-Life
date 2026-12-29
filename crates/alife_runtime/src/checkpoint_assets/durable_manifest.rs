@@ -18,7 +18,13 @@ use alife_core::{
 use alife_world::persistence::{PortableAssetDigest, PortableSaveFile};
 use serde::{Deserialize, Serialize};
 
-use super::content_store::file_equals_bytes;
+use super::content_store::{file_equals_bytes, GpuCheckpointAssetStore};
+use super::owned_store::{
+    has_no_reparse_ancestors, is_owned_store_directory, materialize_owned_copy_assets, record_committed_generation,
+    verify_publish_target_matches_owned_store, AssetLease, OwnedReclaimOwner,
+};
+#[cfg(windows)]
+use super::owned_store::{parse_any_save_generation, reclaim_superseded_exact_generations};
 use crate::GameAppShellError;
 
 // Serialize publications in the same canonical directory, including aliases
@@ -52,12 +58,12 @@ macro_rules! bail_if {
     };
 }
 
-const PUBLISH_LOCK: &str = ".gpu-checkpoint-publish.lock";
+pub(super) const PUBLISH_LOCK: &str = ".gpu-checkpoint-publish.lock";
 
 // Authority artifacts contain valid JSON saves but are immutable. Only
 // the public manifest may be replaced. Keep this grammar in sync with
 // authority_artifact_file_name, including older generations.
-fn reserved_publication_name(path: &Path) -> bool {
+pub(super) fn reserved_publication_name(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
     let name = name.trim_end_matches([' ', '.']).to_ascii_lowercase();
     if name == PUBLISH_LOCK {
@@ -132,6 +138,25 @@ fn acquire_publication_lock(path: &Path) -> Result<PublicationLock, GameAppShell
     };
     file.lock()?;
     Ok(PublicationLock::Held((file, local)))
+}
+
+#[cfg(windows)]
+fn try_acquire_publication_lock(path: &Path) -> Option<PublicationGuard> {
+    check_manifest_destination(path).ok()?;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    path.parent().hash(&mut hash);
+    let guard = &SAVE_CAS_GUARDS[hash.finish() as usize % SAVE_CAS_GUARDS.len()];
+    let local = guard.try_lock().ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_file_name(PUBLISH_LOCK))
+        .ok()?;
+    file.try_lock().ok()?;
+    Some((file, local))
 }
 
 fn timed<T>(measure: bool, field: &mut u64, f: impl FnOnce() -> T) -> T {
@@ -612,8 +637,8 @@ impl GpuSaveManifestDigest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GpuCheckpointAuthoritySaveArtifactV1 {
-    file_name: String,
+pub(super) struct GpuCheckpointAuthoritySaveArtifactV1 {
+    pub(super) file_name: String,
     digest: PortableAssetDigest,
     size_bytes: u64,
     save_schema: String,
@@ -622,8 +647,8 @@ struct GpuCheckpointAuthoritySaveArtifactV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GpuCheckpointAuthorityJournalArtifactV1 {
-    file_name: String,
+pub(super) struct GpuCheckpointAuthorityJournalArtifactV1 {
+    pub(super) file_name: String,
     digest: PortableAssetDigest,
     size_bytes: u64,
     journal_schema_version: u16,
@@ -631,15 +656,15 @@ struct GpuCheckpointAuthorityJournalArtifactV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GpuCheckpointAuthorityPointerV1 {
+pub(super) struct GpuCheckpointAuthorityPointerV1 {
     schema: String,
     schema_version: u16,
-    generation: u64,
+    pub(super) generation: u64,
     prior_generation: Option<u64>,
     prior_authority_digest: Option<[u64; 4]>,
     asset_manifest_identity: PortableAssetDigest,
-    save: GpuCheckpointAuthoritySaveArtifactV1,
-    journal: GpuCheckpointAuthorityJournalArtifactV1,
+    pub(super) save: GpuCheckpointAuthoritySaveArtifactV1,
+    pub(super) journal: GpuCheckpointAuthorityJournalArtifactV1,
     authority_digest: [u64; 4],
 }
 
@@ -667,7 +692,7 @@ impl GpuCheckpointAuthorityPointerV1 {
         Ok(p)
     }
 
-    fn validate(&self) -> Result<(), GameAppShellError> {
+    pub(super) fn validate(&self) -> Result<(), GameAppShellError> {
         self.asset_manifest_identity.validate_format()?;
         self.save.digest.validate_format()?;
         self.journal.digest.validate_format()?;
@@ -733,6 +758,7 @@ pub struct GpuLoadedSaveManifest {
     // A v1 authority generation binds a specific journal. Legacy direct
     // files do not: their separate journal is checked only when needed.
     verified_journal_len: Option<usize>,
+    asset_lease: AssetLease,
     #[cfg(feature = "epoch-reader-leases")]
     _reader: crate::epoch_readers::Lease,
 }
@@ -866,6 +892,9 @@ impl GpuVerifiedManifestProof {
         let Ok(_budget) = alife_storage::budget_for(&canonical_save) else {
             return false;
         };
+        let Ok(_asset_lease) = AssetLease::try_acquire_shared(&canonical_assets) else {
+            return false;
+        };
         #[cfg(feature = "epoch-reader-leases")]
         let _loading = crate::epoch_readers::Lease::reserve(&canonical_assets, || None);
         if !self.pointer.matches_path(&canonical_save).unwrap_or(false) {
@@ -884,14 +913,41 @@ impl GpuVerifiedManifestProof {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct GpuDurableSaveManifest {
     save_path: PathBuf,
     asset_root: PathBuf,
     _output_budget: Option<alife_storage::OutputBudget>,
+    requested_reparse_free: bool,
+    owned_reclaim: Option<OwnedReclaimOwner>,
 }
 
-fn parse_authority_pointer(bytes: &[u8]) -> Result<Option<GpuCheckpointAuthorityPointerV1>, GameAppShellError> {
+impl Clone for GpuDurableSaveManifest {
+    fn clone(&self) -> Self {
+        // Exclusive reclamation ownership never duplicates onto clones.
+        Self {
+            save_path: self.save_path.clone(),
+            asset_root: self.asset_root.clone(),
+            _output_budget: self._output_budget.clone(),
+            requested_reparse_free: self.requested_reparse_free,
+            owned_reclaim: None,
+        }
+    }
+}
+
+impl PartialEq for GpuDurableSaveManifest {
+    fn eq(&self, other: &Self) -> bool {
+        self.save_path == other.save_path
+            && self.asset_root == other.asset_root
+            && self._output_budget == other._output_budget
+    }
+}
+
+impl Eq for GpuDurableSaveManifest {}
+
+pub(super) fn parse_authority_pointer(
+    bytes: &[u8],
+) -> Result<Option<GpuCheckpointAuthorityPointerV1>, GameAppShellError> {
     // Skip all compatibility payloads while reading the pointer. A missing
     // field denotes a legacy save, but an explicit null must still fail.
     #[derive(Deserialize)]
@@ -932,8 +988,120 @@ impl GpuDurableSaveManifest {
     }
 
     fn open_handle(save_path: PathBuf, asset_root: &Path) -> Result<Self, GameAppShellError> {
+        let requested_reparse_free = has_no_reparse_ancestors(&save_path) && has_no_reparse_ancestors(asset_root);
         let (asset_root, canonical_save) = (fs::canonicalize(asset_root)?, fs::canonicalize(save_path)?);
-        Ok(Self { _output_budget: alife_storage::budget_for(&canonical_save)?, save_path: canonical_save, asset_root })
+        Ok(Self {
+            _output_budget: alife_storage::budget_for(&canonical_save)?,
+            save_path: canonical_save,
+            asset_root,
+            requested_reparse_free,
+            owned_reclaim: None,
+        })
+    }
+
+    /// Attempts to claim exclusive superseded-generation reclamation ownership
+    /// for a verified Windows local fixed NTFS owned store. Returns `false`
+    /// without failing on legacy roots, non-Windows/non-NTFS volumes, budgeted
+    /// trees, reparse/junction ancestors, tainted stores, or contended owner
+    /// locks.
+    pub fn try_claim_owned_reclamation(&mut self) -> bool {
+        if !self.requested_reparse_free {
+            return false;
+        }
+        if let Some(owner) = &self.owned_reclaim {
+            return !owner.is_disabled();
+        }
+        self.owned_reclaim = OwnedReclaimOwner::try_claim(&self.save_path, &self.asset_root);
+        self.owned_reclaim.is_some()
+    }
+
+    pub fn is_owned_reclamation_active(&self) -> bool {
+        self.owned_reclaim.as_ref().is_some_and(|owner| !owner.is_disabled())
+    }
+
+    /// Best-effort post-commit retirement for live checkpoint publishers after
+    /// `published_head` has durably replaced `prior_head`. Acquires
+    /// `PUBLISH_LOCK` non-blockingly, verifies `published_head` is still on
+    /// disk, and temporarily unlocks ONLY `store` (when uniquely owned),
+    /// `prior_head` (`prev_save_gen`, unconditionally retained), and
+    /// `published_head` (unconditionally retained) via their already-open OS
+    /// handles before restoring them under `PUBLISH_LOCK`. Never returns an
+    /// error or jeopardizes an already-committed save.
+    pub fn reclaim_owned_after_publish(
+        &self,
+        store: &GpuCheckpointAssetStore,
+        prior_head: &GpuLoadedSaveManifest,
+        published_head: &GpuLoadedSaveManifest,
+    ) {
+        #[cfg(not(windows))]
+        {
+            let _ = (store, prior_head, published_head);
+        }
+        #[cfg(windows)]
+        {
+            let Some(owner) = self.owned_reclaim.as_ref().filter(|o| !o.is_disabled()) else {
+                return;
+            };
+            let (Some(prior_pointer), Some(published_pointer)) =
+                (prior_head.authority.generation(), published_head.authority.generation())
+            else {
+                return;
+            };
+            if published_pointer.prior_generation != Some(prior_pointer.generation)
+                || published_pointer.prior_authority_digest != Some(prior_pointer.authority_digest)
+            {
+                return;
+            }
+            let (Some(prev_gen), Some(pub_gen)) = (
+                parse_any_save_generation(&prior_pointer.save.file_name),
+                parse_any_save_generation(&published_pointer.save.file_name),
+            ) else {
+                return;
+            };
+            if pub_gen <= prev_gen {
+                return;
+            }
+            let Some(_guard) = try_acquire_publication_lock(&self.save_path) else {
+                return;
+            };
+            let Ok((head_digest, head_authority)) = self.load_current_manifest_identity() else {
+                return;
+            };
+            if head_digest != published_head.digest || head_authority != published_head.authority {
+                return;
+            }
+            let store_lease = store.asset_lease();
+            let Ok(_store_unlock) = store_lease.unlock_for_owned_reclaim(owner, &self.asset_root, true) else {
+                return;
+            };
+            let _prior_unlock = if prior_head.asset_lease.same_slot(store_lease) {
+                None
+            } else {
+                match prior_head.asset_lease.unlock_for_owned_reclaim(owner, &self.asset_root, false) {
+                    Ok(guard) => Some(guard),
+                    Err(_) => return,
+                }
+            };
+            let _published_unlock = if published_head.asset_lease.same_slot(store_lease)
+                || published_head.asset_lease.same_slot(&prior_head.asset_lease)
+            {
+                None
+            } else {
+                match published_head.asset_lease.unlock_for_owned_reclaim(owner, &self.asset_root, false) {
+                    Ok(guard) => Some(guard),
+                    Err(_) => return,
+                }
+            };
+            reclaim_superseded_exact_generations(
+                owner,
+                &self.save_path,
+                &self.asset_root,
+                prior_head,
+                published_head,
+                prior_pointer,
+                published_pointer,
+            );
+        }
     }
 
     pub fn open_loaded(
@@ -965,20 +1133,29 @@ impl GpuDurableSaveManifest {
     }
 
     pub fn load(&self) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
+        let lease = AssetLease::acquire_shared(&self.asset_root)?;
         // Cover the read-to-decode gap. Publication reopens are already
         // protected by the publisher's file lock.
         #[cfg(feature = "epoch-reader-leases")]
         let _loading = crate::epoch_readers::Lease::reserve(&self.asset_root, || None);
-        self.decode_manifest(&fs::read(&self.save_path)?)
+        self.decode_manifest_with_lease(&fs::read(&self.save_path)?, lease)
+    }
+
+    fn load_unleased_under_publish_lock(
+        &self,
+        _guard: &PublicationGuard,
+    ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
+        self.decode_manifest_with_lease(&fs::read(&self.save_path)?, AssetLease::none())
     }
 
     fn load_verified_with_proof(
         &self,
     ) -> Result<(GpuLoadedSaveManifest, Option<GpuVerifiedManifestProof>), GameAppShellError> {
+        let lease = AssetLease::acquire_shared(&self.asset_root)?;
         #[cfg(feature = "epoch-reader-leases")]
         let _loading = crate::epoch_readers::Lease::reserve(&self.asset_root, || None);
         let bytes = fs::read(&self.save_path)?;
-        let (loaded, artifacts) = self.decode_manifest_with_artifacts(&bytes, true)?;
+        let (loaded, artifacts) = self.decode_manifest_with_artifacts(&bytes, true, lease)?;
         let artifacts = match artifacts {
             Some(artifacts) => artifacts,
             None => {
@@ -1002,14 +1179,19 @@ impl GpuDurableSaveManifest {
         Ok((loaded, proof))
     }
 
-    fn decode_manifest(&self, bytes: &[u8]) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
-        self.decode_manifest_with_artifacts(bytes, false).map(|(loaded, _)| loaded)
+    fn decode_manifest_with_lease(
+        &self,
+        bytes: &[u8],
+        asset_lease: AssetLease,
+    ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
+        self.decode_manifest_with_artifacts(bytes, false, asset_lease).map(|(loaded, _)| loaded)
     }
 
     fn decode_manifest_with_artifacts(
         &self,
         bytes: &[u8],
         capture_artifacts: bool,
+        asset_lease: AssetLease,
     ) -> Result<(GpuLoadedSaveManifest, Option<VerifiedManifestArtifacts>), GameAppShellError> {
         let (exact, digest, authority, verified_journal_len, artifacts) = match parse_authority_pointer(bytes)? {
             Some(pointer) => {
@@ -1058,6 +1240,7 @@ impl GpuDurableSaveManifest {
                 digest,
                 authority,
                 verified_journal_len,
+                asset_lease,
             },
             artifacts,
         ))
@@ -1208,6 +1391,8 @@ impl GpuDurableSaveManifest {
         measure: bool,
     ) -> Result<GpuSleepJournalPublicationReceipt, GameAppShellError> {
         let mut timing = GpuSleepJournalPublicationTiming::default();
+        verify_publish_target_matches_owned_store(&self.save_path, &self.asset_root)?;
+        let next_lease = AssetLease::acquire_shared(&self.asset_root)?;
         timed(measure, &mut timing.input_validation_wall_ns, || -> Result<(), GameAppShellError> {
             journal.validate()?;
             let states = exact_base_sleep_states(&base.save)?;
@@ -1238,18 +1423,35 @@ impl GpuDurableSaveManifest {
         } else {
             // A direct save has no immutable artifact yet. Check the actual
             // legacy payload before promoting it on the first journal write.
-            bail_if!(self.load()?.save != base.save, ScaffoldContractError::ConsolidationGenerationMismatch);
+            bail_if!(
+                self.load_unleased_under_publish_lock(&guard)?.save != base.save,
+                ScaffoldContractError::ConsolidationGenerationMismatch
+            );
         }
-        self.publish_validated_journal_under_lock(&guard, base, journal, measure, timing)
+        self.publish_validated_journal_under_lock_with_lease(&guard, base, journal, next_lease, measure, timing)
+    }
+
+    #[cfg(test)]
+    fn publish_validated_journal_under_lock(
+        &self,
+        guard: &PublicationGuard,
+        base: &GpuLoadedSaveManifest,
+        journal: &GpuSleepTransactionJournalV2,
+        measure: bool,
+        timing: GpuSleepJournalPublicationTiming,
+    ) -> Result<GpuSleepJournalPublicationReceipt, GameAppShellError> {
+        let next_lease = AssetLease::acquire_shared(&self.asset_root)?;
+        self.publish_validated_journal_under_lock_with_lease(guard, base, journal, next_lease, measure, timing)
     }
 
     // The caller validated the base and its prior journal under this guard.
     // Reuse that single lock through pointer validation and any rollback.
-    fn publish_validated_journal_under_lock(
+    fn publish_validated_journal_under_lock_with_lease(
         &self,
         _guard: &PublicationGuard,
         base: &GpuLoadedSaveManifest,
         journal: &GpuSleepTransactionJournalV2,
+        next_lease: AssetLease,
         measure: bool,
         mut timing: GpuSleepJournalPublicationTiming,
     ) -> Result<GpuSleepJournalPublicationReceipt, GameAppShellError> {
@@ -1259,9 +1461,15 @@ impl GpuDurableSaveManifest {
         } else {
             None
         };
-        let pointer =
-            self.prepare_authority_generation_profiled(&base.save, prior, encoded, journal, measure, &mut timing)?;
-        let reopened = if prior.is_some() {
+        let pointer = self.prepare_authority_generation_profiled(
+            &base.save,
+            prior,
+            encoded.as_ref(),
+            journal,
+            measure,
+            &mut timing,
+        )?;
+        let mut reopened = if prior.is_some() {
             self.commit_reused_save_authority_pointer_profiled(base, &pointer, measure, &mut timing)?
         } else {
             self.commit_authority_pointer(&base.save, &pointer)?
@@ -1270,6 +1478,17 @@ impl GpuDurableSaveManifest {
             reopened.authority.generation() != Some(&pointer),
             invalid("GPU checkpoint journal authority generation failed reopen validation")
         );
+        if let Some(encoded) = &encoded {
+            record_committed_generation(
+                &self.save_path,
+                &self.asset_root,
+                pointer.generation,
+                &pointer.save.file_name,
+                &encoded.bytes,
+                &reopened.save,
+            );
+        }
+        reopened.asset_lease = next_lease;
         // Reusing a save can bypass decode. Attach the lease before releasing
         // the publisher lock, even when the base came from a different root.
         #[cfg(feature = "epoch-reader-leases")]
@@ -1284,21 +1503,20 @@ impl GpuDurableSaveManifest {
         &self,
         generation: u64,
         kind: &str,
-        encoded: EncodedArtifact,
+        encoded: &EncodedArtifact,
         stage: u64,
     ) -> Result<(String, PortableAssetDigest, u64), GameAppShellError> {
-        let EncodedArtifact { bytes, digest } = encoded;
-        let name = authority_artifact_file_name(&self.save_path, generation, kind, &digest)?;
-        write_immutable_authority_artifact(&self.authority_artifact_path(&name)?, &bytes)?;
+        let name = authority_artifact_file_name(&self.save_path, generation, kind, &encoded.digest)?;
+        write_immutable_authority_artifact(&self.authority_artifact_path(&name)?, &encoded.bytes)?;
         maybe_fail_authority_stage(stage)?;
-        Ok((name, digest, u64::try_from(bytes.len()).unwrap_or(u64::MAX)))
+        Ok((name, encoded.digest.clone(), u64::try_from(encoded.bytes.len()).unwrap_or(u64::MAX)))
     }
 
     fn prepare_authority_generation_profiled(
         &self,
         save: &PortableSaveFile,
         prior: Option<&GpuCheckpointAuthorityPointerV1>,
-        encoded: Option<EncodedArtifact>,
+        encoded: Option<&EncodedArtifact>,
         journal: &GpuSleepTransactionJournalV2,
         measure: bool,
         timing: &mut GpuSleepJournalPublicationTiming,
@@ -1329,7 +1547,7 @@ impl GpuDurableSaveManifest {
         };
         let encoded = timed(measure, &mut timing.journal_encode_wall_ns, || EncodedArtifact::new(journal))?;
         let (file_name, digest, size_bytes) = timed(measure, &mut timing.journal_artifact_write_wall_ns, || {
-            self.write_authority_artifact(generation, "sleep-journal-v2", encoded, AUTHORITY_STAGE_JOURNAL_PREPARED)
+            self.write_authority_artifact(generation, "sleep-journal-v2", &encoded, AUTHORITY_STAGE_JOURNAL_PREPARED)
         })?;
         timed(measure, &mut timing.pointer_build_validation_wall_ns, || {
             GpuCheckpointAuthorityPointerV1::try_new(
@@ -1427,13 +1645,14 @@ impl GpuDurableSaveManifest {
                     digest: GpuSaveManifestDigest::for_authority(pointer.save.digest.clone(), pointer.authority_digest),
                     authority: GpuCheckpointAuthoritySource::GenerationV1(pointer.clone()),
                     verified_journal_len: Some(len),
+                    asset_lease: AssetLease::none(),
                     #[cfg(feature = "epoch-reader-leases")]
                     _reader: Default::default(),
                 })
             } else {
                 // The streamed check established byte equality on the new
                 // file. Reuse those bytes for the full cold validation.
-                let reopened = self.decode_manifest(&encoded)?;
+                let reopened = self.decode_manifest_with_lease(&encoded, AssetLease::none())?;
                 bail_if!(
                     reopened.authority.generation() != Some(pointer) || reopened.exact != *exact,
                     invalid("GPU checkpoint exact generation failed reopen validation")
@@ -1478,7 +1697,8 @@ impl GpuDurableSaveManifest {
                 write_atomic_manifest(&self.save_path, bytes)?;
                 verify_atomic_manifest(&self.save_path, bytes)?;
                 bail_if!(
-                    self.decode_manifest(bytes)?.authority_generation() != prior_generation,
+                    self.decode_manifest_with_lease(bytes, AssetLease::none())?.authority_generation()
+                        != prior_generation,
                     invalid("GPU checkpoint prior authority pointer rollback generation mismatch")
                 );
             }
@@ -1506,6 +1726,7 @@ impl GpuDurableSaveManifest {
         &self,
         replacement: &PortableSaveFile,
     ) -> Result<GpuSaveManifestDigest, GameAppShellError> {
+        let _lease = AssetLease::acquire_shared(&self.asset_root)?;
         replacement.validate_with_asset_root(&self.asset_root)?;
         Ok(GpuSaveManifestDigest { save_content: PortableAssetDigest::for_pretty_json(replacement)?, authority: None })
     }
@@ -1513,8 +1734,9 @@ impl GpuDurableSaveManifest {
     fn publish_replacement_under_lock(
         &self,
         replacement: &PortableSaveFile,
-        encoded: EncodedArtifact,
+        encoded: &EncodedArtifact,
         prior: GpuCheckpointAuthoritySource,
+        next_lease: AssetLease,
     ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
         let journal =
             GpuSleepTransactionJournalV2::try_new(encoded.digest.0.clone(), replacement.world.tick, Vec::new())?;
@@ -1529,7 +1751,17 @@ impl GpuDurableSaveManifest {
         // The cold reopen inside the rollback boundary checks the save,
         // pointer and journal. A further read could report an ordinary
         // failure after an already committed publication.
-        self.commit_authority_pointer(replacement, &pointer)
+        let mut published = self.commit_authority_pointer(replacement, &pointer)?;
+        record_committed_generation(
+            &self.save_path,
+            &self.asset_root,
+            pointer.generation,
+            &pointer.save.file_name,
+            &encoded.bytes,
+            &published.save,
+        );
+        published.asset_lease = next_lease;
+        Ok(published)
     }
 
     fn snapshot_path(req: &Path) -> Result<PathBuf, GameAppShellError> {
@@ -1595,7 +1827,14 @@ impl GpuDurableSaveManifest {
                     }
                 }
             }
-            Self::publish_snapshot(path, &self.asset_root, &published.save)?;
+            if is_owned_store_directory(&self.asset_root) {
+                let mut materialized =
+                    materialize_owned_copy_assets(&path, &self.asset_root, &[&published.save.assets])?;
+                Self::publish_snapshot(path, materialized.asset_root(), &published.save)?;
+                materialized.disarm();
+            } else {
+                Self::publish_snapshot(path, &self.asset_root, &published.save)?;
+            }
             Ok(None)
         }
     }
@@ -1669,19 +1908,29 @@ impl GpuDurableSaveManifest {
         asset_root: impl AsRef<Path>,
         replacement: &PortableSaveFile,
     ) -> Result<(Self, GpuLoadedSaveManifest), GameAppShellError> {
+        let requested_reparse_free =
+            has_no_reparse_ancestors(save_path.as_ref()) && has_no_reparse_ancestors(asset_root.as_ref());
         let asset_root = fs::canonicalize(asset_root)?;
         let save_path = Self::snapshot_path(save_path.as_ref())?;
         let _ = Self::existing_snapshot(&save_path)?;
+        verify_publish_target_matches_owned_store(&save_path, &asset_root)?;
+        let lease = AssetLease::acquire_shared(&asset_root)?;
         replacement.validate_with_asset_root(&asset_root)?;
         let encoded = EncodedArtifact::new(replacement)?;
-        let durable = Self { _output_budget: alife_storage::budget_for(&save_path)?, save_path, asset_root };
-        let _guard = lock_cas(&durable.save_path)?;
+        let durable = Self {
+            _output_budget: alife_storage::budget_for(&save_path)?,
+            save_path,
+            asset_root,
+            requested_reparse_free,
+            owned_reclaim: None,
+        };
+        let guard = lock_cas(&durable.save_path)?;
         let prior = if durable.save_path.try_exists()? {
-            durable.load()?.authority
+            durable.load_unleased_under_publish_lock(&guard)?.authority
         } else {
             GpuCheckpointAuthoritySource::LegacyDirectV1
         };
-        let published = durable.publish_replacement_under_lock(replacement, encoded, prior)?;
+        let published = durable.publish_replacement_under_lock(replacement, &encoded, prior, lease)?;
         Ok((durable, published))
     }
 
@@ -1701,9 +1950,17 @@ impl GpuDurableSaveManifest {
         expected: &GpuSaveManifestDigest,
         replacement: &PortableSaveFile,
     ) -> Result<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest), GameAppShellError> {
-        let encoded = self.encode_replacement(replacement)?;
+        let (encoded, next_lease) = self.encode_replacement(replacement)?;
         let guard = lock_cas(&self.save_path)?;
-        self.compare_and_swap_under_lock(&guard, expected, replacement, encoded, CheckpointCas::Idempotent)
+        self.compare_and_swap_under_lock(
+            &guard,
+            expected,
+            replacement,
+            encoded,
+            next_lease,
+            CheckpointCas::Idempotent,
+            true,
+        )
     }
 
     /// Idempotent CAS with verified Windows lock contention reported as None.
@@ -1741,7 +1998,7 @@ impl GpuDurableSaveManifest {
         replacement: &PortableSaveFile,
         mode: CheckpointCas,
     ) -> Result<Option<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest)>, GameAppShellError> {
-        let encoded = self.encode_replacement(replacement)?;
+        let (encoded, next_lease) = self.encode_replacement(replacement)?;
         let guard = match acquire_publication_lock(&self.save_path)? {
             PublicationLock::Held(guard) => guard,
             PublicationLock::Contended(_) => {
@@ -1755,7 +2012,7 @@ impl GpuDurableSaveManifest {
                 return Ok(None);
             }
         };
-        self.compare_and_swap_under_lock(&guard, expected, replacement, encoded, mode).map(Some)
+        self.compare_and_swap_under_lock(&guard, expected, replacement, encoded, next_lease, mode, false).map(Some)
     }
 
     fn verify_checkpoint_journal(
@@ -1781,20 +2038,28 @@ impl GpuDurableSaveManifest {
         Ok(())
     }
 
-    fn encode_replacement(&self, replacement: &PortableSaveFile) -> Result<EncodedArtifact, GameAppShellError> {
+    fn encode_replacement(
+        &self,
+        replacement: &PortableSaveFile,
+    ) -> Result<(EncodedArtifact, AssetLease), GameAppShellError> {
+        verify_publish_target_matches_owned_store(&self.save_path, &self.asset_root)?;
+        let lease = AssetLease::acquire_shared(&self.asset_root)?;
         replacement.validate_with_asset_root(&self.asset_root)?;
-        EncodedArtifact::new(replacement)
+        Ok((EncodedArtifact::new(replacement)?, lease))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compare_and_swap_under_lock(
         &self,
         guard: &PublicationGuard,
         expected: &GpuSaveManifestDigest,
         replacement: &PortableSaveFile,
         encoded: EncodedArtifact,
+        next_lease: AssetLease,
         mode: CheckpointCas,
+        run_reclaim: bool,
     ) -> Result<(GpuSaveManifestCasOutcome, GpuLoadedSaveManifest), GameAppShellError> {
-        let current = self.load()?;
+        let mut current = self.load_unleased_under_publish_lock(guard)?;
         let identical = current.digest.save_content == encoded.digest;
         // Only an ordinary retry may observe another writer's matching
         // content. The live runtime would also adopt its journal authority.
@@ -1806,6 +2071,7 @@ impl GpuDurableSaveManifest {
             self.verify_checkpoint_journal(&current, mode)?;
         }
         if identical && !matches!(mode, CheckpointCas::RetireRestored { .. }) {
+            current.asset_lease = next_lease;
             return Ok((
                 GpuSaveManifestCasOutcome::AlreadyApplied { replacement_digest: current.digest.clone() },
                 current,
@@ -1816,9 +2082,43 @@ impl GpuDurableSaveManifest {
             // no-op. Publish only the empty journal, reusing the save artifact.
             bail_if!(current.save != *replacement, ScaffoldContractError::ConsolidationGenerationMismatch);
             let empty = GpuSleepTransactionJournalV2::empty(&current)?;
-            self.publish_validated_journal_under_lock(guard, &current, &empty, false, Default::default())?.published
+            self.publish_validated_journal_under_lock_with_lease(
+                guard,
+                &current,
+                &empty,
+                next_lease,
+                false,
+                Default::default(),
+            )?
+            .published
         } else {
-            self.publish_replacement_under_lock(replacement, encoded, current.authority)?
+            let published =
+                self.publish_replacement_under_lock(replacement, &encoded, current.authority.clone(), next_lease)?;
+            #[cfg(windows)]
+            if run_reclaim {
+                if let (Some(owner), Some(current_pointer), Some(published_pointer)) =
+                    (self.owned_reclaim.as_ref(), current.authority.generation(), published.authority.generation())
+                {
+                    if !owner.is_disabled() {
+                        if let Ok(_published_unlock) =
+                            published.asset_lease.unlock_for_owned_reclaim(owner, &self.asset_root, true)
+                        {
+                            reclaim_superseded_exact_generations(
+                                owner,
+                                &self.save_path,
+                                &self.asset_root,
+                                &current,
+                                &published,
+                                current_pointer,
+                                published_pointer,
+                            );
+                        }
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = run_reclaim;
+            published
         };
         Ok((GpuSaveManifestCasOutcome::Replaced { replacement_digest: published.digest.clone() }, published))
     }

@@ -96,7 +96,8 @@ impl VerifiedSaves {
             self.evict(path);
             return None;
         }
-        if let Some(index) = self.find_revalidated(path, assets) {
+        let resolved_assets = crate::resolve_save_asset_root(path, assets);
+        if let Some(index) = self.find_revalidated(path, &resolved_assets) {
             let entry = self.entries.remove(index);
             let summary = entry.summary.clone();
             self.entries.push(entry);
@@ -110,7 +111,8 @@ impl VerifiedSaves {
         {
             self.cold_verifications += 1;
         }
-        let Ok((_, loaded, proof)) = crate::GpuDurableSaveManifest::open_verified_with_proof(path, assets) else {
+        let Ok((_, loaded, proof)) = crate::GpuDurableSaveManifest::open_verified_with_proof(path, resolved_assets)
+        else {
             self.evict(path);
             return None;
         };
@@ -396,7 +398,7 @@ pub(super) enum OpeningSave {
 #[cfg(feature = "gpu-runtime")]
 pub(super) fn recheck_opening(ux: &Fvr05ProductionUxStateResource) -> Task<OpeningSave> {
     let path = PathBuf::from(&ux.settings.runtime_save_path);
-    let assets = ux.asset_root.clone();
+    let assets = crate::resolve_save_asset_root(&path, ux.fallback_asset_root());
     IoTaskPool::get().spawn(async move {
         use crate::GpuRuntimeError::{Io, Persistence};
         use alife_world::persistence::PersistenceError;
@@ -482,7 +484,7 @@ fn request_scan(shelf: &mut Shelf, world: &World, screen: Screen) {
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
     let (root, current, source) =
         (directory(ux), PathBuf::from(&ux.settings.runtime_save_path), ux.source_save_path.clone());
-    let assets = ux.asset_root.clone();
+    let assets = ux.fallback_asset_root().to_path_buf();
     let previous = world.resource::<MenuState>().offered_save.clone();
     #[cfg(feature = "gpu-runtime")]
     let mut verified = shelf.verified.clone();
@@ -1274,8 +1276,8 @@ fn create(world: &mut World, shelf: &mut Shelf) {
         return;
     };
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
-    let (root, asset_root, assets_path) =
-        (directory(ux), ux.asset_root.clone(), PathBuf::from(&ux.settings.asset_manifest_path));
+    let (root, shared_asset_root, assets_path) =
+        (directory(ux), ux.fallback_asset_root().to_path_buf(), PathBuf::from(&ux.settings.asset_manifest_path));
     let (population, disable_age_death, (founder, tier)) = (shelf.population, shelf.ageless, selected_founder(shelf));
     shelf.operation = Some(IoTaskPool::get().spawn(async move {
         let assets = alife_world::AssetManifest::from_json_file(&assets_path).map_err(|e| e.to_string())?;
@@ -1290,19 +1292,31 @@ fn create(world: &mut World, shelf: &mut Shelf) {
             })
             .ok_or_else(|| "World shelf is full".to_string())?;
         let save_path = folder.join("sanctuary.json");
+        let owned_asset_root = match crate::initialize_owned_world_asset_root(&save_path, &shared_asset_root, &assets) {
+            Ok(owned) => owned,
+            Err(e) => {
+                let _ = fs::remove_dir_all(folder);
+                return Err(e.to_string());
+            }
+        };
         let req = crate::CanonicalNewGameLaunchRequest {
             world_seed: seed,
             population,
             disable_age_death,
             save_path: save_path.clone(),
-            asset_root: asset_root.clone(),
+            asset_root: owned_asset_root.clone(),
             config: crate::new_game_lifecycle::gpu_new_game_config_for_tier(seed, tier),
             assets,
         };
         match crate::create_canonical_new_game_runtime_with_founder(req, founder) {
-            Ok(_) => verified_save(&save_path, true, &asset_root).map(ShelfChange::Created),
+            Ok(created) => {
+                drop(created);
+                verified_save(&save_path, true, &owned_asset_root).map(ShelfChange::Created)
+            }
             Err(e) => {
-                let _ = fs::remove_dir(folder);
+                if !save_path.try_exists().unwrap_or(true) {
+                    let _ = fs::remove_dir_all(folder);
+                }
                 Err(e.to_string())
             }
         }

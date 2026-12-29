@@ -119,22 +119,31 @@ Keep your own designs outside the package folder.
 
 ## Back up and recover
 
-Close the game and copy the entire played folder together. Extract each new
-build into a different folder. Keep these files and directories together.
+Always close Qualia completely before copying or restoring files. Back up the
+entire played folder together (including hidden dot-prefixed files and folders),
+and extract each new build into a different folder. Keep these paths together:
 
-- `target/artifacts/fvr05` holds launcher Islands named `phase3-new-game-<seed>.json`,
-  their matching hidden lineage folders, in-game `world-slots` and interface settings.
-- `crates/alife_world/tests/fixtures/production_voxel/gpu-brain` holds learned
-  state referenced by those worlds. A world JSON alone is incomplete.
+- `target/artifacts/fvr05` holds launcher Islands (`phase3-new-game-<seed>.json`),
+  their hidden save/journal files (`.phase3-new-game-<seed>.json.*`), hidden
+  per-world asset stores (`.phase3-new-game-<seed>.assets`), hidden lineage
+  folders (`.phase3-new-game-<seed>.lineage`), in-game `world-slots/world-N`
+  folders (`sanctuary.json` with its matching hidden `.sanctuary.json.*`,
+  `.sanctuary.assets` and `.sanctuary.lineage`), and interface settings.
+- Older worlds created before per-world `.assets` stores also reference
+  `crates/alife_world/tests/fixtures/production_voxel/gpu-brain`. A world JSON
+  alone is incomplete.
 - `config/player_settings.json` stores display, audio and gameplay preferences.
-  An explicit `-UiSettings` moves the world and settings directories next to
-  the chosen interface file. GPU assets stay in the package.
+  An explicit `-UiSettings` moves the world, settings and new per-world
+  `.assets` directories next to the chosen interface file; legacy shared GPU
+  assets stay in the package.
 - The shared lineage library can also use `%LOCALAPPDATA%\A-Life\lineage-library`.
 
-If a launch fails, keep the error in the console and look for
-`diagnostics/fvr08_acceptance/crash_summary.md`. Restore a complete backup
-before retrying a damaged save. Keep the neural backend used to create it.
-DirectX 12 neural compute requires DXC, which is not bundled.
+To restore a backup, close Qualia first and restore the entire played folder
+into a clean folder (or replace a world's JSON, hidden `.json.*` files,
+`.assets` folder and `.lineage` folder together—do not merge files from two
+backups). If a launch fails, keep the console error and look for
+`diagnostics/fvr08_acceptance/crash_summary.md`. Keep the neural backend used
+to create the save. DirectX 12 neural compute requires DXC, which is not bundled.
 
 Run a GPU and content check without opening a window or publishing a new save.
 `-DryRun` by itself only prints the command.

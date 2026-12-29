@@ -395,3 +395,41 @@ fn cold_load_then_confirm_another_world_with_a_malformed_profile() {
     assert_eq!(fs::read(&profile).unwrap(), b"{bad preferences");
     assert_eq!(fs::read(&launcher).unwrap(), b"{broken");
 }
+
+#[test]
+fn owned_store_world_slot_is_discovered_confirmed_and_preflighted_without_shared_assets() {
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel");
+    let (root, mut launch) = fixture();
+    // Point the fallback asset root at an empty directory with NO fixture assets.
+    let empty_shared = root.path().join("empty-shared");
+    fs::create_dir_all(&empty_shared).unwrap();
+    launch.app_launch.asset_root = empty_shared;
+
+    fs::write(&launch.app_launch.save_path, b"{broken").unwrap();
+    assert!(launcher_save_failed(&launch, &unavailable("corrupt launcher")));
+
+    let slot_path = slot(root.path(), 1);
+    let base = crate::tests::fixtures::current_scene_save(&fixture_root, 1);
+    let static_manifest = AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path).unwrap();
+    let owned_assets = crate::initialize_owned_world_asset_root(&slot_path, &fixture_root, &static_manifest).unwrap();
+    // Also copy scene assets into the slot's private `.sanctuary.assets` store.
+    for entry in &base.assets.entries {
+        let src = fixture_root.join(&entry.relative_path);
+        let dst = owned_assets.join(&entry.relative_path);
+        if src.exists() && !dst.exists() {
+            fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            fs::copy(src, dst).unwrap();
+        }
+    }
+    GpuDurableSaveManifest::publish_snapshot(slot_path, &owned_assets, &base).unwrap();
+
+    let mut output = Vec::new();
+    let choice = choose(&launch, unavailable("corrupt launcher"), &b"1\nYES\n"[..], &mut output)
+        .unwrap()
+        .expect("owned slot must be selectable");
+    assert_eq!(choice.number, 1);
+    let loaded = confirm_destination(&mut launch, &choice).unwrap();
+    let (summary, _) = preflight_confirmed_world(&launch, loaded).unwrap();
+    assert_eq!(summary.asset_root, owned_assets);
+    assert_eq!(summary.shared_asset_root, launch.app_launch.asset_root);
+}

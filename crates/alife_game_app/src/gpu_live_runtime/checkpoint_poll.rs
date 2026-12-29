@@ -144,6 +144,7 @@ impl GpuLiveBrainRuntime {
         self.paused_completed_sleep_permit = saved.paused_permit;
         self.exact_checkpoint_transaction_started_at = None;
         self.checkpoint_durability = Some(durability);
+        self.activate_owned_checkpoint_reclamation();
         Ok(())
     }
 
@@ -490,6 +491,7 @@ impl GpuLiveBrainRuntime {
                 };
                 self.checkpoint_durability = Some(report.durability);
                 report.result?;
+                self.activate_owned_checkpoint_reclamation();
                 self.admit_legacy_journal_promotion()?;
                 if let Some(jc) = journal_commit {
                     if jc.contains_completed_promotion {

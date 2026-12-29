@@ -8,6 +8,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use super::owned_store::AssetLease;
 use super::phenotype_cache::PhenotypeCache;
 use alife_world::persistence::{
     AssetKind, AssetManifest, AssetManifestEntry, AssetPresence, GpuBrainAssetRef, PersistenceError,
@@ -27,6 +28,7 @@ fn invalid(msg: impl Into<String>) -> GameAppShellError {
 pub struct GpuCheckpointAssetStore {
     root: PathBuf,
     _output_budget: Option<alife_storage::OutputBudget>,
+    asset_lease: AssetLease,
     pub(super) phenotypes: PhenotypeCache,
 }
 
@@ -45,7 +47,13 @@ impl GpuCheckpointAssetStore {
             return Err(invalid("GPU checkpoint asset root is empty"));
         }
         let output_budget = alife_storage::budget_for(&root)?;
-        Ok(Self { root, _output_budget: output_budget, phenotypes: PhenotypeCache::default() })
+        let asset_lease = AssetLease::acquire_shared(&root)?;
+        Ok(Self { root, _output_budget: output_budget, asset_lease, phenotypes: PhenotypeCache::default() })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn asset_lease(&self) -> &AssetLease {
+        &self.asset_lease
     }
 
     pub fn root(&self) -> &Path {
@@ -188,7 +196,7 @@ pub fn retain_current_gpu_checkpoint_manifest_entries(save: &mut PortableSaveFil
     save.assets.entries.retain(|e| keep.contains(e.asset_id.as_str()) || !is_exact_gpu_checkpoint_writer_entry(e));
 }
 
-fn is_exact_gpu_checkpoint_writer_entry(e: &AssetManifestEntry) -> bool {
+pub(super) fn is_exact_gpu_checkpoint_writer_entry(e: &AssetManifestEntry) -> bool {
     if e.kind != AssetKind::Other
         || e.presence != AssetPresence::Required
         || e.schema_version != GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION
@@ -225,7 +233,7 @@ pub(super) fn file_equals_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<bo
     file_handle_equals_bytes(&mut file, bytes)
 }
 
-fn file_handle_equals_bytes(file: &mut fs::File, bytes: &[u8]) -> std::io::Result<bool> {
+pub(super) fn file_handle_equals_bytes(file: &mut fs::File, bytes: &[u8]) -> std::io::Result<bool> {
     if file.metadata()?.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX) {
         return Ok(false);
     }

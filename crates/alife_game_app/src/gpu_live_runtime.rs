@@ -2647,12 +2647,12 @@ impl GpuLiveCheckpointDurability {
         {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
         }
-        let Some((_, published)) = self.durable_manifest.compare_and_swap_checkpoint_with_restore(
+        let cas = self.durable_manifest.compare_and_swap_checkpoint_with_restore(
             &self.published.digest,
             &replacement,
             restored_journal,
-        )?
-        else {
+        )?;
+        let Some((_, published)) = cas else {
             // Only the lock operation can return None. Check the full base
             // again and re-read the pinned tail, including legacy sidecars.
             let current = self.durable_manifest.load()?;
@@ -2673,9 +2673,12 @@ impl GpuLiveCheckpointDurability {
         if published.authority_generation().is_none() && count != 0 {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
         }
-        self.published = published;
+        let prior = std::mem::replace(&mut self.published, published);
         self.sleep_journal_entry_count = count;
         self.pending_restore = Default::default();
+        if !prior.same_exact_save(&self.published) {
+            self.durable_manifest.reclaim_owned_after_publish(&self.store, &prior, &self.published);
+        }
         self.durable_reference().map(Some)
     }
 
@@ -5228,12 +5231,13 @@ impl GpuLiveBrainRuntime {
 
     fn restore_loaded_save_with_options(
         backend: GpuClosedLoopBackend,
-        durable_manifest: GpuDurableSaveManifest,
+        mut durable_manifest: GpuDurableSaveManifest,
         loaded_save: GpuLoadedSaveManifest,
         deterministic_seed: u64,
         brain_class: BrainScaleTier,
         options: GpuLiveRuntimeConstructionOptions,
     ) -> Result<Self, GameAppShellError> {
+        let _ = durable_manifest.try_claim_owned_reclamation();
         let save = &loaded_save.save;
         if save.config.deterministic_seed != save.deterministic_seed {
             return Err(GameAppShellError::InvalidGraphicalLaunch {
@@ -5469,9 +5473,27 @@ impl GpuLiveBrainRuntime {
 
         let candidate = staged?;
         let lineage_library = self.lineage_library.take();
-        let _old_runtime = std::mem::replace(self, candidate);
+        let old_runtime = std::mem::replace(self, candidate);
+        // Drop the replaced runtime first so its exclusive owned-store lock is
+        // released before the replacement claims reclamation ownership.
+        drop(old_runtime);
         self.lineage_library = lineage_library;
+        self.activate_owned_checkpoint_reclamation();
         Ok(())
+    }
+
+    pub(super) fn activate_owned_checkpoint_reclamation(&mut self) {
+        if let Some(durability) = self.checkpoint_durability.as_mut() {
+            if !durability.durable_manifest.is_owned_reclamation_active() {
+                let _ = durability.durable_manifest.try_claim_owned_reclamation();
+            }
+        }
+    }
+
+    pub fn is_owned_checkpoint_reclamation_active(&self) -> bool {
+        self.checkpoint_durability
+            .as_ref()
+            .is_some_and(|durability| durability.durable_manifest.is_owned_reclamation_active())
     }
 
     #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]

@@ -719,14 +719,69 @@ fn prepare_production_gpu_runtime_launch_at(
     if matches!(launch.world_source, crate::ProductionWorldSource::Resume { .. }) {
         // The selected Island is already the validated live save. A failed
         // reopen must never substitute or publish a cached demo checkpoint.
-        return Ok((launch.app_launch.clone(), source.config.clone(), None));
+        let mut runtime_launch = launch.app_launch.clone();
+        runtime_launch.asset_root = asset_root.to_path_buf();
+        return Ok((runtime_launch, source.config.clone(), None));
     }
+    let copy_from_owned = crate::is_owned_store_directory(asset_root)
+        && !crate::production_voxel_frontend::same_path_identity(&runtime_save_path, &launch.app_launch.save_path);
+    let distinct_owned_store = |save: &std::path::Path| -> Option<PathBuf> {
+        let owned = crate::owned_world_asset_root(save).ok()?;
+        (crate::is_owned_store_directory(&owned)
+            && !crate::production_voxel_frontend::same_path_identity(&owned, asset_root))
+        .then_some(owned)
+    };
+    let existing_runtime_assets = if copy_from_owned {
+        if let Some(owned) = distinct_owned_store(&runtime_save_path) {
+            Some(owned)
+        } else if runtime_save_path.try_exists()? {
+            return Err(GameAppShellError::InvalidProductionFrontend {
+                message: "existing runtime checkpoint lacks its own owned asset store; refusing to alias source owned assets".into(),
+            });
+        } else {
+            None
+        }
+    } else {
+        Some(crate::resolve_save_asset_root(&runtime_save_path, asset_root))
+    };
+    let static_manifest = if copy_from_owned {
+        Some(alife_world::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path)?)
+    } else {
+        None
+    };
+    let publish_into_runtime_save = |to_publish: &PortableSaveFile| -> Result<
+        (crate::GpuDurableSaveManifest, crate::GpuLoadedSaveManifest, PathBuf),
+        GameAppShellError,
+    > {
+        if copy_from_owned {
+            let static_manifest = static_manifest.as_ref().expect("loaded static manifest for owned copy");
+            let mut materialized = crate::materialize_owned_copy_assets(
+                &runtime_save_path,
+                asset_root,
+                &[static_manifest, &to_publish.assets],
+            )?;
+            let target_assets = materialized.asset_root().to_path_buf();
+            let (durable, published) =
+                crate::GpuDurableSaveManifest::publish_snapshot_loaded(&runtime_save_path, &target_assets, to_publish)?;
+            materialized.disarm();
+            Ok((durable, published, target_assets))
+        } else {
+            let (durable, published) =
+                crate::GpuDurableSaveManifest::publish_snapshot_loaded(&runtime_save_path, asset_root, to_publish)?;
+            Ok((durable, published, asset_root.to_path_buf()))
+        }
+    };
     let legacy_path = runtime_save_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join(format!("{}_runtime_save.json", profile_id.label()));
-    let prepared = if let Some(VerifiedRuntimeSave { manifest, loaded, .. }) =
-        open_existing_verified_runtime_save(&runtime_save_path, asset_root)?
+    let existing_verified = match existing_runtime_assets {
+        Some(existing_assets) => open_existing_verified_runtime_save(&runtime_save_path, &existing_assets)?
+            .map(|verified| (verified, existing_assets)),
+        None => None,
+    };
+    let prepared = if let Some((VerifiedRuntimeSave { manifest, loaded, .. }, existing_runtime_assets)) =
+        existing_verified
     {
         match resume_age(source, &loaded.save) {
             ResumeAge::Foreign => {
@@ -743,14 +798,23 @@ fn prepare_production_gpu_runtime_launch_at(
                         message: format!("saved world population {pop} exceeds this graphics profile's capacity of {cap}; select a larger profile"),
                     });
                 }
-                Some((manifest, loaded))
+                Some((manifest, loaded, existing_runtime_assets))
             }
         }
     } else if !launch.dry_run
         && !crate::production_voxel_frontend::same_path_identity(&runtime_save_path, &legacy_path)
     {
-        if let Some(VerifiedRuntimeSave { manifest: legacy_manifest, loaded: legacy_loaded, journal_len }) =
-            open_existing_verified_runtime_save(&legacy_path, asset_root)?
+        let legacy_assets = if copy_from_owned {
+            distinct_owned_store(&legacy_path)
+        } else {
+            Some(crate::resolve_save_asset_root(&legacy_path, asset_root))
+        };
+        let legacy_verified = match legacy_assets {
+            Some(assets) => open_existing_verified_runtime_save(&legacy_path, &assets)?.map(|v| (v, assets)),
+            None => None,
+        };
+        if let Some((VerifiedRuntimeSave { manifest: legacy_manifest, loaded: legacy_loaded, journal_len }, legacy_assets)) =
+            legacy_verified
         {
             if resume_age(source, &legacy_loaded.save) == ResumeAge::Current {
                 let pop = legacy_loaded.save.world.objects.iter().filter(|o| o.kind == WorldObjectKind::Agent).count();
@@ -764,17 +828,30 @@ fn prepare_production_gpu_runtime_launch_at(
                     .then(|| legacy_manifest.load_sleep_transaction_journal(&legacy_loaded))
                     .transpose()?;
                 legacy_loaded.save.restore_headless_world()?;
-                let (durable, published) = crate::GpuDurableSaveManifest::publish_snapshot_loaded(
-                    &runtime_save_path,
-                    asset_root,
-                    &legacy_loaded.save,
-                )?;
+                let (durable, published, target_assets) = if copy_from_owned {
+                    let static_manifest = static_manifest.as_ref().expect("loaded static manifest for owned copy");
+                    let mut materialized = crate::materialize_owned_copy_assets(
+                        &runtime_save_path,
+                        &legacy_assets,
+                        &[static_manifest, &legacy_loaded.save.assets],
+                    )?;
+                    let target_assets = materialized.asset_root().to_path_buf();
+                    let (durable, published) = crate::GpuDurableSaveManifest::publish_snapshot_loaded(
+                        &runtime_save_path,
+                        &target_assets,
+                        &legacy_loaded.save,
+                    )?;
+                    materialized.disarm();
+                    (durable, published, target_assets)
+                } else {
+                    publish_into_runtime_save(&legacy_loaded.save)?
+                };
                 let loaded = if let Some(journal) = journal {
                     durable.publish_sleep_transaction_journal_profiled(&published, &journal, false)?.published
                 } else {
                     published
                 };
-                Some((durable, loaded))
+                Some((durable, loaded, target_assets))
             } else {
                 None
             }
@@ -784,13 +861,14 @@ fn prepare_production_gpu_runtime_launch_at(
     } else {
         None
     };
-    let prepared = match prepared {
+    let (durable, loaded, effective_asset_root) = match prepared {
         Some(existing) => existing,
-        None => crate::GpuDurableSaveManifest::publish_snapshot_loaded(&runtime_save_path, asset_root, source)?,
+        None => publish_into_runtime_save(source)?,
     };
     let mut runtime_launch = launch.app_launch.clone();
     runtime_launch.save_path = runtime_save_path;
-    Ok((runtime_launch, source.config.clone(), Some(prepared)))
+    runtime_launch.asset_root = effective_asset_root;
+    Ok((runtime_launch, source.config.clone(), Some((durable, loaded))))
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -1066,13 +1144,16 @@ fn prepare_production_runtime_with_save(
 
     if matches!(launch.world_source, crate::ProductionWorldSource::Resume { .. }) {
         let (summary, save, durable, loaded) = crate::production_voxel_frontend::preflight_resume_with_durable(launch)?;
+        let mut runtime_launch = launch.app_launch.clone();
+        runtime_launch.asset_root = summary.asset_root.clone();
         let runtime =
-            restore_production_runtime_from_loaded(&launch.app_launch, &save.config, &summary, durable, loaded, None)?;
+            restore_production_runtime_from_loaded(&runtime_launch, &save.config, &summary, durable, loaded, None)?;
         return Ok((launch.clone(), summary, runtime, save));
     }
 
-    let (summary, save) = crate::production_voxel_frontend::preflight_with_save(launch)?;
+    let (mut summary, save) = crate::production_voxel_frontend::preflight_with_save(launch)?;
     let (runtime_launch, world_config, prepared) = prepare_production_gpu_runtime_launch(launch, &summary, &save)?;
+    summary.asset_root = runtime_launch.asset_root.clone();
     let runtime = match prepared {
         Some((durable, loaded)) => {
             restore_production_runtime_from_loaded(&runtime_launch, &world_config, &summary, durable, loaded, None)?
@@ -2127,6 +2208,112 @@ mod production_schedule_regression_tests {
         )
         .is_err());
         assert!(!target_d.exists());
+    }
+
+    #[test]
+    fn load_existing_from_owned_store_materializes_self_contained_runtime_assets() {
+        let fixture_root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel");
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let source_dir = scratch.path().join("source");
+        let runtime_dir = scratch.path().join("runtime");
+        let empty_fallback = scratch.path().join("empty-fallback");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&empty_fallback).unwrap();
+
+        let mut launch =
+            crate::ProductionVoxelLaunchConfig::default_from_manifest(crate::default_environment_manifest_path())
+                .unwrap();
+        let static_manifest =
+            alife_world::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path).unwrap();
+        let source_save = source_dir.join("phase3-new-game-42.json");
+        let source_owned =
+            crate::initialize_owned_world_asset_root(&source_save, &fixture_root, &static_manifest).unwrap();
+        let source = crate::tests::fixtures::current_scene_save(&fixture_root, 1);
+        copy_scene_assets(&fixture_root, &source_owned, &source);
+        crate::GpuDurableSaveManifest::publish_snapshot(&source_save, &source_owned, &source).unwrap();
+
+        launch.world_source = crate::ProductionWorldSource::LoadExisting;
+        launch.app_launch.save_path = source_save;
+        launch.dry_run = false;
+        let profile = crate::ProductionFrontendProfileId::MinSpecComfort1080p;
+        let runtime_save = runtime_dir.join("MinSpecComfort1080p_scoped_runtime_save.json");
+
+        let (runtime_launch, _, prepared) = super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            runtime_save.clone(),
+            profile,
+            &source_owned,
+            &source,
+        )
+        .unwrap();
+        let expected_runtime_owned = crate::owned_world_asset_root(&runtime_save).unwrap();
+        assert_eq!(runtime_launch.save_path, runtime_save);
+        assert_eq!(runtime_launch.asset_root, expected_runtime_owned);
+        assert!(crate::is_owned_store_directory(&expected_runtime_owned));
+        assert_eq!(prepared.unwrap().1.save, source);
+
+        // Resolving the copied runtime save with an empty fallback finds its own
+        // `.assets` store and validates cleanly without touching the source store.
+        let resolved = crate::resolve_save_asset_root(&runtime_save, &empty_fallback);
+        assert_eq!(resolved, expected_runtime_owned);
+        let (_, reopened) = crate::GpuDurableSaveManifest::open_loaded(&runtime_save, &resolved).unwrap();
+        assert_eq!(reopened.save, source);
+        static_manifest.validate_with_root(resolved).unwrap();
+
+        // Relaunching reuses the materialized owned store without error.
+        let (relaunch, _, _) =
+            super::prepare_production_gpu_runtime_launch_at(&launch, runtime_save, profile, &source_owned, &source)
+                .unwrap();
+        assert_eq!(relaunch.asset_root, expected_runtime_owned);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn load_existing_from_owned_store_refuses_preexisting_legacy_runtime_cache_without_aliasing() {
+        let fixture_root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel");
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let source_dir = scratch.path().join("source");
+        let runtime_dir = scratch.path().join("runtime");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        let mut launch =
+            crate::ProductionVoxelLaunchConfig::default_from_manifest(crate::default_environment_manifest_path())
+                .unwrap();
+        let static_manifest =
+            alife_world::AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path).unwrap();
+        let source_save = source_dir.join("phase3-new-game-43.json");
+        let source_owned =
+            crate::initialize_owned_world_asset_root(&source_save, &fixture_root, &static_manifest).unwrap();
+        let source = crate::tests::fixtures::current_scene_save(&fixture_root, 1);
+        copy_scene_assets(&fixture_root, &source_owned, &source);
+        crate::GpuDurableSaveManifest::publish_snapshot(&source_save, &source_owned, &source).unwrap();
+
+        // Simulate a pre-existing legacy MinSpec runtime cache in `runtime_dir` with NO
+        // `.assets` store of its own (e.g., created by an older build).
+        let profile = crate::ProductionFrontendProfileId::MinSpecComfort1080p;
+        let runtime_save = runtime_dir.join("MinSpecComfort1080p_scoped_runtime_save.json");
+        crate::GpuDurableSaveManifest::publish_snapshot(&runtime_save, fixture_root, &source).unwrap();
+        let runtime_owned = crate::owned_world_asset_root(&runtime_save).unwrap();
+        assert!(!runtime_owned.exists());
+
+        launch.world_source = crate::ProductionWorldSource::LoadExisting;
+        launch.app_launch.save_path = source_save;
+        launch.dry_run = false;
+
+        let err = super::prepare_production_gpu_runtime_launch_at(
+            &launch,
+            runtime_save,
+            profile,
+            &source_owned,
+            &source,
+        )
+        .expect_err("R4: pre-existing unowned runtime cache must never alias source owned store");
+        assert!(err.to_string().contains("lacks its own owned asset store"), "{err}");
+        assert!(!runtime_owned.exists(), "refused legacy cache must not create a partial owned store");
     }
 }
 

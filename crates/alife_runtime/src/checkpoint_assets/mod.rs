@@ -5,6 +5,7 @@
 
 mod content_store;
 mod durable_manifest;
+mod owned_store;
 mod phenotype_cache;
 mod replay_codec;
 mod state_codec;
@@ -16,6 +17,10 @@ pub use durable_manifest::{
     GpuDurableSaveManifest, GpuExactSave, GpuLoadedSaveManifest, GpuSaveManifestCasOutcome, GpuSaveManifestDigest,
     GpuSleepJournalPublicationReceipt, GpuSleepJournalPublicationTiming, GpuSleepTransactionJournalEntryV2,
     GpuSleepTransactionJournalV2, GpuVerifiedManifestProof, GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
+};
+pub use owned_store::{
+    initialize_owned_world_asset_root, is_owned_store_directory, materialize_owned_copy_assets, owned_world_asset_root,
+    resolve_save_asset_root, MaterializedOwnedCopy,
 };
 #[cfg(feature = "hot-weight-workbench")]
 pub use state_codec::WorkbenchPortableRestoreClosure;

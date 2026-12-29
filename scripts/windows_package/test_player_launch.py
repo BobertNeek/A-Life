@@ -142,6 +142,13 @@ class PlayerLaunch(unittest.TestCase):
         generation.write_bytes(b"preserve")
         self.assertNotIn("--new-game", self.command("-Play"))
         generation.unlink()
+        owned_assets = self.root / ".phase3-new-game-22.assets"
+        owned_assets.mkdir()
+        sentinel = owned_assets / "sentinel.txt"
+        sentinel.write_bytes(b"preserve")
+        self.assertNotIn("--new-game", self.command("-Play"))
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+        shutil.rmtree(owned_assets)
         other = self.root / "world-slots/world-6/sanctuary.json"
         other.parent.mkdir(parents=True)
         other.write_bytes(b"preserve")

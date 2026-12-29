@@ -979,6 +979,7 @@ pub struct ProductionVoxelLaunchConfig {
     pub developer_overlay: bool,
     pub ui_settings_path: Option<PathBuf>,
     pub use_saved_profile_preference: bool,
+    pub owned_world_asset_store: bool,
 }
 
 impl ProductionVoxelLaunchConfig {
@@ -1015,6 +1016,7 @@ impl ProductionVoxelLaunchConfig {
             developer_overlay: false,
             ui_settings_path: None,
             use_saved_profile_preference: false,
+            owned_world_asset_store: false,
         })
     }
 
@@ -1183,6 +1185,7 @@ pub struct ProductionVoxelLaunchSummary {
     pub production_asset_count: usize,
     pub production_asset_license_metadata_validated: bool,
     pub asset_root: PathBuf,
+    pub shared_asset_root: PathBuf,
     pub diagnostics: ProductionRuntimeDiagnostics,
     pub save_metadata: ProductionSaveMetadata,
     pub real_save_loaded: bool,
@@ -1397,6 +1400,7 @@ pub(crate) fn admit_production_new_game_with_save(
         config: crate::new_game_lifecycle::gpu_new_game_config(seed),
         assets,
     };
+    let mut owned_asset_root_created = None;
     if let Some(root) = scratch {
         crate::new_game_lifecycle::validate_new_game_destination(&request.save_path)?;
         request.save_path = root.join("preview.json");
@@ -1411,6 +1415,15 @@ pub(crate) fn admit_production_new_game_with_save(
                 std::io::copy(&mut fs::File::open(source)?, &mut fs::File::create_new(target)?)?;
             }
         }
+    } else if launch.owned_world_asset_store {
+        crate::new_game_lifecycle::validate_new_game_destination(&request.save_path)?;
+        let owned = crate::initialize_owned_world_asset_root(
+            &request.save_path,
+            &launch.app_launch.asset_root,
+            &request.assets,
+        )?;
+        request.asset_root = owned.clone();
+        owned_asset_root_created = Some(owned);
     } else {
         fs::create_dir_all(request.save_path.parent().ok_or_else(|| invalid("missing New Game save directory"))?)?;
     }
@@ -1422,7 +1435,34 @@ pub(crate) fn admit_production_new_game_with_save(
     } else {
         create_canonical_new_game_runtime_with_founder
     };
-    let created = create(request, launch.new_game_founder.clone())?;
+    // Only roll back the newly created owned `.assets` store if `create` fails
+    // before committing `final_save_path` (or if rollback successfully removed
+    // `final_save_path`). Never delete `.assets` while a committed save pointer
+    // remains on disk.
+    let final_save_path = request.save_path.clone();
+    let created = match create(request, launch.new_game_founder.clone()) {
+        Ok(created) => created,
+        Err(error) => {
+            if let Some(owned) = owned_asset_root_created {
+                if !final_save_path.try_exists().unwrap_or(true) {
+                    let _ = fs::remove_dir_all(owned);
+                }
+            }
+            return Err(error);
+        }
+    };
+    admit_created_production_new_game(admitted, created, scratch.is_some())
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn admit_created_production_new_game(
+    admitted: ProductionVoxelLaunchConfig,
+    created: crate::CanonicalNewGameLaunchResult,
+    preview_scratch: bool,
+) -> Result<
+    (ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, GpuLiveBrainRuntime, PortableSaveFile),
+    GameAppShellError,
+> {
     // `create` already reopened the final renamed save via
     // `rebind_durable_checkpoint_boundary`, validating on-disk assets and
     // journal against `created.exact_save`. Keep pointer metadata and resume
@@ -1431,7 +1471,7 @@ pub(crate) fn admit_production_new_game_with_save(
     if is_reparse_point(&metadata) || !metadata.is_file() {
         return Err(invalid("saved world pointer must be a regular file"));
     }
-    let (summary, checked) = preflight_source_inner(&admitted, &created.asset_root, true, || {
+    let (summary, checked) = preflight_source_inner(&admitted, &created.asset_root, true, preview_scratch, || {
         admitted.validate_resume(&created.save_path, &created.exact_save)?;
         Ok(created.exact_save.clone())
     })?;
@@ -1521,13 +1561,51 @@ fn read_verified_save(save_path: &Path, asset_root: &Path) -> Result<PortableSav
     }
 }
 
+#[cfg(feature = "gpu-runtime")]
+fn resume_pointer_mismatch_error(launch: &ProductionVoxelLaunchConfig, save_path: &Path) -> Option<GameAppShellError> {
+    let ProductionWorldSource::Resume { seed } = launch.world_source else {
+        return None;
+    };
+    let md = fs::symlink_metadata(save_path).ok()?;
+    if is_reparse_point(&md) || !md.is_file() {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct ResumeHeader {
+        save_id: String,
+        deterministic_seed: u64,
+    }
+    let header: ResumeHeader = serde_json::from_slice(&fs::read(save_path).ok()?).ok()?;
+    let expected_path = launch.island_path(seed).ok()?;
+    if !same_path_identity(save_path, &expected_path)
+        || header.deterministic_seed != seed
+        || header.save_id != format!("phase3-new-game-{seed}")
+    {
+        return Some(invalid("Island resume requires the matching exact GPU checkpoint"));
+    }
+    None
+}
+
 fn preflight_at(
     launch: &ProductionVoxelLaunchConfig,
     save_path: &Path,
     asset_root: &Path,
 ) -> Result<(ProductionVoxelLaunchSummary, PortableSaveFile), GameAppShellError> {
-    preflight_source_inner(launch, asset_root, cfg!(feature = "gpu-runtime"), || {
-        let save = read_verified_save(save_path, asset_root)?;
+    #[cfg(feature = "gpu-runtime")]
+    let resolved_asset_root = crate::resolve_save_asset_root(save_path, asset_root);
+    #[cfg(not(feature = "gpu-runtime"))]
+    let resolved_asset_root = asset_root.to_path_buf();
+    preflight_source_inner(launch, &resolved_asset_root, cfg!(feature = "gpu-runtime"), false, || {
+        let save = match read_verified_save(save_path, &resolved_asset_root) {
+            Ok(save) => save,
+            Err(error) => {
+                #[cfg(feature = "gpu-runtime")]
+                if let Some(mismatch) = resume_pointer_mismatch_error(launch, save_path) {
+                    return Err(mismatch);
+                }
+                return Err(error);
+            }
+        };
         launch.validate_resume(save_path, &save)?;
         Ok(save)
     })
@@ -1542,10 +1620,19 @@ pub(crate) fn preflight_resume_with_durable(
     (ProductionVoxelLaunchSummary, PortableSaveFile, GpuDurableSaveManifest, GpuLoadedSaveManifest),
     GameAppShellError,
 > {
+    let resolved_asset_root =
+        crate::resolve_save_asset_root(&launch.app_launch.save_path, &launch.app_launch.asset_root);
     let mut opened = None;
-    let (summary, production_save) = preflight_source_inner(launch, &launch.app_launch.asset_root, true, || {
-        let (durable, loaded) =
-            open_verified_durable_save(&launch.app_launch.save_path, &launch.app_launch.asset_root)?;
+    let (summary, production_save) = preflight_source_inner(launch, &resolved_asset_root, true, false, || {
+        let (durable, loaded) = match open_verified_durable_save(&launch.app_launch.save_path, &resolved_asset_root) {
+            Ok(pair) => pair,
+            Err(error) => {
+                if let Some(mismatch) = resume_pointer_mismatch_error(launch, &launch.app_launch.save_path) {
+                    return Err(mismatch);
+                }
+                return Err(error);
+            }
+        };
         launch.validate_resume(&launch.app_launch.save_path, &loaded.save)?;
         let save = loaded.save.clone();
         opened = Some((durable, loaded));
@@ -1565,13 +1652,16 @@ pub(crate) fn preflight_confirmed_world(
     {
         return Err(invalid("Recovery requires a confirmed managed World"));
     }
-    preflight_source_inner(launch, &launch.app_launch.asset_root, true, || Ok(loaded.into_save()))
+    let resolved_asset_root =
+        crate::resolve_save_asset_root(&launch.app_launch.save_path, &launch.app_launch.asset_root);
+    preflight_source_inner(launch, &resolved_asset_root, true, false, || Ok(loaded.into_save()))
 }
 
 fn preflight_source_inner(
     launch: &ProductionVoxelLaunchConfig,
     asset_root: &Path,
     assets_already_validated: bool,
+    preview_scratch: bool,
     read_save: impl FnOnce() -> Result<PortableSaveFile, GameAppShellError>,
 ) -> Result<(ProductionVoxelLaunchSummary, PortableSaveFile), GameAppShellError> {
     let launch_storage = resolve_saved_world_scale_profile(launch);
@@ -1742,7 +1832,8 @@ fn preflight_source_inner(
         production_asset_manifest_path,
         production_asset_count: production_assets.asset_count,
         production_asset_license_metadata_validated: true,
-        asset_root: launch.app_launch.asset_root.clone(),
+        asset_root: if preview_scratch { launch.app_launch.asset_root.clone() } else { asset_root.to_path_buf() },
+        shared_asset_root: launch.app_launch.asset_root.clone(),
         diagnostics,
         save_metadata,
         real_save_loaded: true,
@@ -2706,5 +2797,64 @@ mod tests {
             fs::write(&target, bytes).unwrap();
             assert!(production_voxel_save_with_population(save, &asset_root, profile, 1).is_err());
         }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn owned_store_destination_validation_wrong_seed_and_preview_scratch_summary() {
+        let root = production_fixture_root();
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let mut launch = ProductionVoxelLaunchConfig::from_manifest(
+            crate::default_environment_manifest_path(),
+            None,
+            ProductionFrontendProfileId::MinSpecComfort1080p,
+        )
+        .unwrap();
+        launch.ui_settings_path = Some(scratch.path().join("profile.json"));
+        launch.dry_run = true;
+
+        // 1) Open18 #5B: validate_new_game_destination rejects preexisting `.<stem>.assets`
+        // unconditionally (including non-owned New Game and dry-run checks).
+        let fresh_save = scratch.path().join("phase3-new-game-77.json");
+        let stray_owned = crate::owned_world_asset_root(&fresh_save).unwrap();
+        fs::create_dir(&stray_owned).unwrap();
+        assert!(crate::new_game_lifecycle::validate_new_game_destination(&fresh_save).is_err());
+        fs::remove_dir(stray_owned).unwrap();
+        crate::new_game_lifecycle::validate_new_game_destination(&fresh_save).unwrap();
+
+        // 2) Wrong-seed copy of an owned save (without `.assets` beside it) reports the
+        // expected resume mismatch diagnostic instead of a raw missing-asset error.
+        let mut save = crate::tests::fixtures::current_scene_save(&root, 1);
+        let seed = save.deterministic_seed;
+        let wrong_seed = seed.saturating_add(1);
+        save.save_id = format!("phase3-new-game-{seed}");
+        let src_save = scratch.path().join(format!("phase3-new-game-{seed}.json"));
+        let static_manifest = AssetManifest::from_json_file(root.join("tiny_asset_manifest.json")).unwrap();
+        let src_owned = crate::initialize_owned_world_asset_root(&src_save, &root, &static_manifest).unwrap();
+        for entry in &save.assets.entries {
+            let src = root.join(&entry.relative_path);
+            let dst = src_owned.join(&entry.relative_path);
+            if src.exists() && !dst.exists() {
+                fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                fs::copy(src, dst).unwrap();
+            }
+        }
+        GpuDurableSaveManifest::publish_snapshot(&src_save, &src_owned, &save).unwrap();
+
+        let wrong_copy = scratch.path().join(format!("phase3-new-game-{wrong_seed}.json"));
+        fs::copy(&src_save, &wrong_copy).unwrap();
+        let mut resume_launch = launch.clone();
+        resume_launch.resume_island(wrong_seed).unwrap();
+        let err = preflight_at(&resume_launch, &wrong_copy, &root).expect_err("wrong-seed copy must fail");
+        assert!(err.to_string().contains("matching exact GPU checkpoint"), "{err}");
+
+        // 3) Open18 #5C: dry_run with preview_scratch=false reports the real owned asset_root.
+        let mut owned_launch = launch;
+        owned_launch.world_source = ProductionWorldSource::LoadExisting;
+        owned_launch.app_launch.save_path = src_save.clone();
+        owned_launch.dry_run = true;
+        let (summary, _) = preflight_at(&owned_launch, &src_save, &root).unwrap();
+        assert_eq!(summary.asset_root, src_owned);
+        assert_eq!(summary.shared_asset_root, owned_launch.app_launch.asset_root);
     }
 }

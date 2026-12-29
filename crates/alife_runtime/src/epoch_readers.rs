@@ -58,6 +58,30 @@ impl Protected<'_> {
     }
 }
 
+/// Runs `f` while holding the active `Protected` guard for `root` (when a
+/// process-local `Readers` subscription matches `root`), blocking new
+/// `Lease::reserve` decodes until `f` completes. Returns `Err` if the reader
+/// registry is poisoned or a decode is currently in progress.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn with_active_protected<T>(
+    root: &Path,
+    f: impl FnOnce(Option<&Protected<'_>>) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let readers = match ACTIVE.lock() {
+        Ok(slot) => slot.upgrade(),
+        Err(_) => return Err("epoch reader registry is poisoned"),
+    };
+    let Some(readers) = readers
+        .filter(|r| r.root == root || (cfg!(windows) && r.root.as_os_str().eq_ignore_ascii_case(root.as_os_str())))
+    else {
+        return f(None);
+    };
+    let Some(protected) = readers.try_protect() else {
+        return Err("epoch reader decode in progress");
+    };
+    f(Some(&protected))
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Lease {
     _assets: Option<Arc<Assets>>,
@@ -111,5 +135,18 @@ mod tests {
         drop((last, protected));
         assert_eq!(readers.try_protect().unwrap().paths().count(), 0);
         assert!(readers.live.lock().unwrap().is_empty());
+
+        let reader = Lease::reserve(&root, || Some(vec!["gpu-brain/live.json".into()]));
+        let held = with_active_protected(&root, |protected| {
+            let protected = protected.expect("subscribed root must hold Protected guard");
+            assert!(readers.live.try_lock().is_err(), "Protected guard must stay locked across closure");
+            Ok(protected.paths().map(str::to_owned).collect::<Vec<_>>())
+        })
+        .unwrap();
+        assert_eq!(held, vec!["gpu-brain/live.json".to_string()]);
+        let decoding = Lease::reserve(&root, || None);
+        assert!(with_active_protected(&root, |_| Ok(())).is_err());
+        drop((decoding, reader));
+        assert!(with_active_protected(&root.join("other"), |p| Ok(p.is_none())).unwrap());
     }
 }

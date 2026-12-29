@@ -1401,6 +1401,7 @@ pub struct Fvr05ProductionUxStateResource {
     pub ui_settings_path: PathBuf,
     pub source_save_path: PathBuf,
     pub asset_root: PathBuf,
+    pub shared_asset_root: PathBuf,
     pub profile_id: ProductionFrontendProfileId,
     pub profile_budget: ProductionFrontendProfileBudget,
     pub population: u16,
@@ -1444,6 +1445,7 @@ impl Fvr05ProductionUxStateResource {
             ui_settings_path: summary.ui_settings_path.clone(),
             source_save_path: summary.save_path.clone(),
             asset_root: summary.asset_root.clone(),
+            shared_asset_root: summary.shared_asset_root.clone(),
             profile_id: summary.profile_id,
             profile_budget: summary.profile_budget,
             population: summary.effective_population,
@@ -1463,6 +1465,14 @@ impl Fvr05ProductionUxStateResource {
             pending_food_move: None,
             #[cfg(feature = "gpu-runtime")]
             last_manual_checkpoint_status: None,
+        }
+    }
+
+    pub(in crate::production_voxel_renderer) fn fallback_asset_root(&self) -> &Path {
+        if self.shared_asset_root.as_os_str().is_empty() {
+            &self.asset_root
+        } else {
+            &self.shared_asset_root
         }
     }
 
@@ -1788,7 +1798,8 @@ fn apply_production_runtime_load(world: &mut World) {
             .as_ref()
             .map_or_else(|| PathBuf::from(&current_ux.settings.runtime_save_path), |target| target.path.clone());
         let explicit_slot = selection.is_some();
-        let (worker_path, asset_root) = (save_path.clone(), current_ux.asset_root.clone());
+        let resolved_asset_root = crate::resolve_save_asset_root(&save_path, current_ux.fallback_asset_root());
+        let (worker_path, asset_root) = (save_path.clone(), resolved_asset_root.clone());
         let (durable, loaded) = crate::bevy_shell::run_authoritative_command(world, move |_| {
             ensure_regular_save_pointer(&worker_path)?;
             let (durable, loaded) = crate::GpuDurableSaveManifest::open_loaded(worker_path, asset_root)?;
@@ -1805,12 +1816,8 @@ fn apply_production_runtime_load(world: &mut World) {
             GameAppShellError::InvalidProductionFrontend { message: "Unsupported saved population".into() }
         })?;
         crate::production_voxel_frontend::validate_production_population_budget(current_ux.profile_id, population)?;
-        let candidate_runtime_state = load_fvr04_runtime_state_from_save(
-            &loaded.save,
-            &current_ux.asset_root,
-            current_ux.profile_id,
-            population,
-        )?;
+        let candidate_runtime_state =
+            load_fvr04_runtime_state_from_save(&loaded.save, &resolved_asset_root, current_ux.profile_id, population)?;
         let loaded_save_id = loaded.save.save_id.clone();
         let loaded_seed = loaded.save.deterministic_seed;
         let loaded_tick = loaded.save.world.tick;
@@ -1862,11 +1869,11 @@ fn apply_production_runtime_load(world: &mut World) {
         let cross_world = is_cross_world_load(explicit_slot, &save_path, &current_ux.settings.runtime_save_path);
         let cross_world_launch = if cross_world {
             let launch = crate::AppShellLaunchConfig {
-                fixture_root: current_ux.asset_root.clone(),
+                fixture_root: resolved_asset_root.clone(),
                 config_path: PathBuf::new(),
                 asset_manifest_path: PathBuf::from(&current_ux.settings.asset_manifest_path),
                 save_path: save_path.clone(),
-                asset_root: current_ux.asset_root.clone(),
+                asset_root: resolved_asset_root.clone(),
                 start_paused: true,
                 brain_policy: alife_core::PolicyBackend::NeuralClosedLoopGpu,
             };
@@ -1927,6 +1934,7 @@ fn apply_production_runtime_load(world: &mut World) {
             ux.settings.selected_stable_id = None;
             ux.settings.follow_selection = false;
             ux.source_save_path = save_path.clone();
+            ux.asset_root = resolved_asset_root;
             ux.population = population;
             ux.last_manual_checkpoint_status = None;
             ux.pending_food_move = None;

@@ -484,7 +484,7 @@ pub(crate) fn admit_staged_new_game(
     let brain_class = staged.save.config.brain_class;
     let staging_path = staging_save_path(&staged.save_path)?;
     let archive_root = lineage_archive_root(&staged.save_path)?;
-    validate_new_game_destination(&staged.save_path)?;
+    validate_new_game_destination_for_asset_root(&staged.save_path, &staged.asset_root)?;
 
     let population = usize::from(staged.receipt.requested_population);
     let final_save_path = staged.save_path.clone();
@@ -633,11 +633,32 @@ fn invalid_launch(message: &str) -> GameAppShellError {
 
 #[cfg(feature = "gpu-runtime")]
 pub(crate) fn validate_new_game_destination(save_path: &Path) -> Result<(), GameAppShellError> {
+    validate_new_game_destination_inner(save_path, None)
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn validate_new_game_destination_for_asset_root(save_path: &Path, asset_root: &Path) -> Result<(), GameAppShellError> {
+    validate_new_game_destination_inner(save_path, Some(asset_root))
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn validate_new_game_destination_inner(
+    save_path: &Path,
+    admitted_asset_root: Option<&Path>,
+) -> Result<(), GameAppShellError> {
     if save_path.try_exists()? {
         return Err(invalid_launch("canonical New Game refuses to replace an existing save"));
     }
     if staging_save_path(save_path)?.try_exists()? || lineage_archive_root(save_path)?.try_exists()? {
         return Err(invalid_launch("canonical New Game staging or lineage target already exists"));
+    }
+    if let Ok(owned) = alife_runtime::owned_world_asset_root(save_path) {
+        if admitted_asset_root
+            .is_none_or(|active| !crate::production_voxel_frontend::same_path_identity(&owned, active))
+            && owned.try_exists()?
+        {
+            return Err(invalid_launch("canonical New Game owned asset store already exists"));
+        }
     }
     Ok(())
 }

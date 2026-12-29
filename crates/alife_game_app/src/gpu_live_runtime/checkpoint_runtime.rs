@@ -28,7 +28,8 @@ fn invalid_frontend(msg: &str) -> GameAppShellError {
 }
 
 fn open_durability(save_path: &Path, asset_root: &Path) -> Result<GpuLiveCheckpointDurability, GameAppShellError> {
-    let (durable_manifest, published) = GpuDurableSaveManifest::open_loaded(save_path, asset_root)?;
+    let (mut durable_manifest, published) = GpuDurableSaveManifest::open_loaded(save_path, asset_root)?;
+    let _ = durable_manifest.try_claim_owned_reclamation();
     let store = GpuCheckpointAssetStore::new(durable_manifest.asset_root().to_path_buf())?;
     let sleep_journal_entry_count = durable_manifest.published_journal_len(&published)?;
     Ok(GpuLiveCheckpointDurability {
@@ -274,8 +275,9 @@ impl GpuLiveBrainRuntime {
         let mut appearances = CreatureAppearanceCache::default();
         appearances.seed_saved(&base.creatures)?;
         let store = GpuCheckpointAssetStore::new(std::fs::canonicalize(asset_root.as_ref())?)?;
-        let (durable_manifest, published) =
+        let (mut durable_manifest, published) =
             GpuDurableSaveManifest::publish_snapshot_loaded(save_path.as_ref(), asset_root.as_ref(), &base)?;
+        let _ = durable_manifest.try_claim_owned_reclamation();
         let durability = GpuLiveCheckpointDurability {
             store,
             durable_manifest,
@@ -348,6 +350,7 @@ impl GpuLiveBrainRuntime {
             self.live_policy_exact_base_required = false;
         }
         self.checkpoint_durability = Some(candidate);
+        self.activate_owned_checkpoint_reclamation();
         Ok(())
     }
 

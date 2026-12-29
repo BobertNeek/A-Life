@@ -196,7 +196,7 @@ try {
             # pointer disappeared, leave its generations, lineage and Worlds alone.
             $PriorIsland = if ($HasData) {
                 Get-ChildItem -LiteralPath $DataRoot -Force -Filter '.phase3-new-game-*' |
-                    Where-Object { $_.Name -cmatch '^\.phase3-new-game-[1-9][0-9]*\.(lineage$|json\.)' } |
+                    Where-Object { $_.Name -cmatch '^\.phase3-new-game-[1-9][0-9]*\.(lineage$|assets$|json\.)' } |
                     Select-Object -First 1
             }
             $NewGame = -not $PriorIsland -and -not (Test-Path -LiteralPath (Join-Path $DataRoot 'world-slots'))

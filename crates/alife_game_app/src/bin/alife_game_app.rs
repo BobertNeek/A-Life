@@ -373,6 +373,7 @@ fn parse_launch(args: &[String]) -> Result<ProductionVoxelLaunchConfig, String> 
     launch.smoke_seconds = smoke_seconds;
     launch.run_mode = run_mode;
     launch.dry_run = dry_run;
+    launch.owned_world_asset_store = new_game && !dry_run;
     launch.record_performance = record_performance;
     launch.require_gpu = require_gpu;
     launch.developer_overlay = developer_overlay;

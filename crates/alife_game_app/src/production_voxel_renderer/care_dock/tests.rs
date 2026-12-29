@@ -56,7 +56,7 @@ pub(in crate::production_voxel_renderer) fn ux() -> Fvr05ProductionUxStateResour
             speech_word_bindings_by_save: Default::default(),
         },
         animation_speed: 0.0, debug_mode: false, show_help: false, ui_settings_path: PathBuf::new(),
-        source_save_path: PathBuf::new(), asset_root: PathBuf::new(), profile_id: profile, profile_budget: profile.budget(),
+        source_save_path: PathBuf::new(), asset_root: PathBuf::new(), shared_asset_root: PathBuf::new(), profile_id: profile, profile_budget: profile.budget(),
         population: 0, resolution: (1280, 720),
         save_metadata: ProductionSaveMetadata {
             save_id: "UI-only fixture".into(), deterministic_seed: 21, selected_profile: profile.label().into(),
