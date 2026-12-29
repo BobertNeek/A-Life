@@ -42,6 +42,11 @@ pub(super) enum Step {
     RampEnd(bool),
     Graded,
     RampRestored,
+    PaveSlope,
+    ReselectBrick,
+    EraseCard,
+    EraseSlope(bool),
+    CheckSlope(bool),
     ChooseRamp,
     Oak,
     Soil,
@@ -979,6 +984,72 @@ impl Walk {
                 assert!(ground(w, 91., 191.).y > self.height);
                 eprintln!("cancelled a ramp, graded open land, one undo restored hill and path");
                 shot(w, "12-ramp-undone");
+                c.click(button(w, "Paths"));
+                PaveSlope
+            }
+            PaveSlope => {
+                c.button = None;
+                c.at = position(w, ground(w, 91., 191.));
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(visible_hint(w, "Shift erases paths"));
+                c.click(position(w, ground(w, 91., 191.)));
+                EraseCard
+            }
+            EraseCard => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                let now = scene(w).village_snapshot();
+                let key = alife_world::shaping::at(91., 191.);
+                assert_eq!(now.terrain.finish.get(&key), Some(&1));
+                assert_eq!(now.terrain.heights, self.before.as_ref().unwrap().terrain.heights);
+                shot(w, "12-slope-paved");
+                c.click(button(w, "Erase"));
+                EraseSlope(false)
+            }
+            ReselectBrick => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                c.click(button(w, "Brick"));
+                EraseSlope(true)
+            }
+            EraseSlope(shift) => {
+                c.button = None;
+                c.at = position(w, ground(w, 91., 191.));
+                if self.frames < 3 {
+                    return wait;
+                }
+                if shift {
+                    let now = scene(w).village_snapshot();
+                    assert_eq!(now.terrain.finish.get(&alife_world::shaping::at(91., 191.)), Some(&1));
+                    c.tap(KeyCode::ShiftLeft);
+                } else {
+                    assert!(visible_hint(w, "Slopes and water stay"));
+                }
+                c.click(c.at);
+                CheckSlope(shift)
+            }
+            CheckSlope(shift) => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                let now = scene(w).village_snapshot();
+                let hill = self.before.as_ref().unwrap();
+                assert!(now.terrain == hill.terrain, "path erasure changed the slope or missed paving");
+                assert_eq!(now.water, hill.water);
+                assert!(ground(w, 91., 191.).y > self.height);
+                if !shift {
+                    shot(w, "12-slope-erased");
+                    c.tap(KeyCode::ControlLeft);
+                    c.tap(KeyCode::KeyZ);
+                    return Stage::Garden(ReselectBrick);
+                }
+                eprintln!("removed paving by card and Shift without resetting the sculpted hill or water");
                 c.click(button(w, "Grow"));
                 Oak
             }
