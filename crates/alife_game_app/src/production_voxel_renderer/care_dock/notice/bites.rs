@@ -12,7 +12,7 @@ pub(super) struct Watch {
 
 impl Watch {
     #[cfg(any(feature = "gpu-runtime", test))]
-    pub(super) fn placed(gift: WorldEntityId, tick: u64) -> Self {
+    pub(super) fn starting_at(gift: WorldEntityId, tick: u64) -> Self {
         Self { checked: Some((gift, tick)), caption: None }
     }
 }
@@ -240,6 +240,34 @@ mod tests {
         f.observe_bites(&frame, gift, true, Some(no_scan));
         f.observe_bites(&frame, gift, false, Some(no_scan));
         assert_eq!(f.seconds, 0.);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn fieldglass_watches_from_inspection_not_from_the_last_render() {
+        let scene = authoritative_world();
+        let gift = scene.entity_id("food").unwrap();
+        let who = (scene.entity_id("agent").unwrap(), OrganismId(1));
+        let mut frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
+        let mut dock = State::default();
+        dock.garden_note("Food · Fresh · 1 bite left");
+        dock.watch_food(gift, 9);
+        // One or more ticks may elapse before the next HUD update.
+        frame.authoritative_world_tick = Tick::new(11);
+        dock.notice.observe_bites(
+            &frame,
+            gift,
+            false,
+            Some(|id, from, now| {
+                assert_eq!((id, from, now), (gift, 9, 11));
+                Some(who)
+            }),
+        );
+        assert_eq!(&*dock.notice.text, "agent took a bite of your food.");
+        dock.garden_note("Food eaten. This was its last spot.");
+        dock.notice.observe_bites(&frame, gift, false, Some(no_scan));
+        assert!(dock.notice.bites.caption.is_none());
+        assert_eq!(&*dock.notice.text, "Food eaten. This was its last spot.");
     }
 
     #[cfg(feature = "gpu-runtime")]

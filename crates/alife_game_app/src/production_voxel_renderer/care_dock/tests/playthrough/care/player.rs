@@ -60,12 +60,13 @@ pub(super) fn inspect_founders(w: &World) {
     }
 }
 
-// Pick an existing obstacle with dry, traversable shoulders. The hand
-// first points straight through it, then guides around it via two corners.
+// First point through the starter hearth, then steer along the apron
+// between the hearth and the Kiln. Neither structure should swallow a body.
 #[derive(Default)]
 pub(super) struct Route {
     center: Vec3,
     clearance: f32,
+    first_contact: f32,
     points: [Vec3; 4],
     contact: Option<(u64, Vec3)>,
 }
@@ -77,7 +78,7 @@ impl Route {
     }
 
     fn blocked(&mut self, tick: u64, p: Vec3) -> bool {
-        if p.distance(self.center) > self.clearance + 0.06 {
+        if (p.distance(self.center) - self.first_contact).abs() > 0.06 {
             self.contact = None;
             return false;
         }
@@ -102,42 +103,50 @@ fn target_lift(w: &mut World, c: &mut Controls, p: Vec3) {
     c.at = position(w, p + Vec3::Y * 0.4);
 }
 
-fn route(w: &World, origin: Vec3) -> Route {
+fn route(w: &World) -> Route {
     let world = scene(w);
+    let fire = world.entity_id("island-landmark-pavilion_hearth").unwrap();
+    let center = feet(w, fire);
     let terrain = world.terrain().unwrap();
-    let solids = world
+    let clearance = world.entity(fire).unwrap().radius + terrain.limits().body_radius;
+    let points =
+        [(-1.95, 0.), (-1.95, 1.18), (0.86, 1.18), (1.92, 0.)].map(|(x, z)| ground(w, center.x + x, center.z + z));
+    // The visual hearth extends well past the coals. On this crossing
+    // the left edge of the masonry is 1.63 m from the heat source.
+    let first_contact = 1.632;
+    let path = Route { center, clearance, first_contact, points, contact: None };
+    assert!(!clear_leg(w, points[0], points[3]));
+    for leg in points.windows(2) {
+        assert!(clear_leg(w, leg[0], leg[1]), "obstructed starter path: {leg:.3?}");
+    }
+    eprintln!("lead around {fire:?} center={center:.3?} clearance={clearance:.3} via {points:.3?}");
+    path
+}
+
+fn clear_leg(w: &World, from: Vec3, to: Vec3) -> bool {
+    let world = scene(w);
+    let point = |v: Vec3| alife_core::Vec3f::new(v.x, v.y, v.z);
+    if world.grounded_unladen_endpoint(point(from), point(to)).is_none() {
+        return false;
+    }
+    let hazards = world
         .object_snapshot_map()
         .values()
-        .filter(|o| !o.consumed && matches!(o.kind, WorldObjectKind::Obstacle | WorldObjectKind::Hazard))
+        .filter(|o| !o.consumed && o.kind == WorldObjectKind::Hazard)
         .collect::<Vec<_>>();
-    let mut candidates = solids.iter().copied().filter(|o| o.kind == WorldObjectKind::Obstacle).collect::<Vec<_>>();
-    candidates.sort_by(|a, b| feet(w, a.id).distance(origin).total_cmp(&feet(w, b.id).distance(origin)));
-    for object in candidates {
-        let center = feet(w, object.id);
-        let clearance = object.radius + terrain.limits().body_radius;
-        if !(0.25..=2.8).contains(&clearance) || (center.y - ground(w, center.x, center.z).y).abs() > clearance * 0.3 {
-            continue;
-        }
-        for side in [1., -1.] {
-            let d = clearance + 0.8;
-            let points =
-                [(-d, 0.), (-d, d * side), (d, d * side), (d, 0.)].map(|(x, z)| ground(w, center.x + x, center.z + z));
-            let clear = |p: Vec3| {
-                terrain.walkable(p.x, p.z)
-                    && world.island_water_at(p.x, p.z).is_none()
-                    && solids.iter().all(|o| o.id == object.id || p.xz().distance(feet(w, o.id).xz()) > o.radius + 0.45)
-            };
-            if points
-                .windows(2)
-                .chain([&[points[0], points[3]][..]])
-                .all(|pair| (0..=32).all(|i| clear(pair[0].lerp(pair[1], i as f32 / 32.))))
-            {
-                eprintln!("lead around {:?} center={center:.3?} clearance={clearance:.3} via {points:.3?}", object.id);
-                return Route { center, clearance, points, contact: None };
-            }
-        }
-    }
-    panic!("no clear route around an island obstacle");
+    (0..=32).all(|i| {
+        let p = from.lerp(to, i as f32 / 32.);
+        world.island_water_at(p.x, p.z).is_none()
+            && hazards.iter().all(|o| p.xz().distance(feet(w, o.id).xz()) > o.radius + 0.45)
+    })
+}
+
+fn lead_marker(w: &mut World) -> Option<Vec2> {
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    w.query::<(&Name, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
+        .iter(w)
+        .find(|(name, _, visible)| visible.get() && name.as_str() == "Lead destination")
+        .map(|(_, pose, _)| pose.affine().transform_point2(Vec2::ZERO) / scale)
 }
 
 fn basket_marker(w: &mut World) -> Option<Vec2> {
@@ -593,7 +602,7 @@ impl Walk {
             Carry => {
                 assert_eq!(hand, Some(id));
                 c.button = None;
-                self.route = route(w, p);
+                self.route = route(w);
                 self.route.frame(w);
                 Position
             }
@@ -638,6 +647,12 @@ impl Walk {
                 assert_eq!(scene(w).led_creature(), Some(id));
                 if step == PointAcross {
                     assert!(paused(w));
+                    if self.frames < 3 {
+                        return wait;
+                    }
+                    let mark = lead_marker(w).expect("paused lead has a visible destination");
+                    assert!(mark.distance(c.at) < 4., "marker {mark:?} missed cursor {:?}", c.at);
+                    shot(w, "04e-lead-aim");
                     eprintln!("pointing through obstacle at {goal:.3?} via {:?}", c.at);
                     c.tap(KeyCode::Space);
                     return Stage::Player(Blocked);
@@ -650,12 +665,26 @@ impl Walk {
                     if !self.route.blocked(tick, p) {
                         return wait;
                     }
+                    assert!(clear_leg(w, p, self.route.points[1]), "no clear path past the hearth");
+                    let advice = w
+                        .query::<(&Text, &InheritedVisibility)>()
+                        .iter(w)
+                        .any(|(text, visible)| visible.get() && text.0.contains("leading around"));
+                    if !advice && elapsed < 4. {
+                        return wait;
+                    }
+                    if !advice {
+                        self.missed_cues.push("no advice after stopping against the hearth");
+                    }
+                    assert!(lead_marker(w).is_some_and(|mark| mark.distance(c.at) < 4.));
                     eprintln!("blocked at {p:.3?} distance={distance:.4}");
                     shot(w, "05-obstacle");
                 } else {
                     if p.xz().distance(self.route.points[self.corner].xz()) > 0.12 {
                         return wait;
                     }
+                    assert!(clear_leg(w, p, p), "inside a solid at {p:.3?}");
+                    assert!(lead_marker(w).is_some_and(|mark| mark.distance(c.at) < 4.));
                     eprintln!("reached {} at {p:.3?}", self.corner);
                     if self.corner == 2 {
                         shot(w, "06-lead");
@@ -686,6 +715,7 @@ impl Walk {
                     self.entered,
                     patch.decision().selected_action.kind
                 );
+                assert!(lead_marker(w).is_none(), "lead target survived release");
                 shot(w, "07-released");
                 c.tap(KeyCode::Space);
                 return Stage::Garden(garden_shaper::Step::SelectSoil);
@@ -704,10 +734,10 @@ fn lift_leaves_portrait_follow_before_framing_the_starter_obstacle() {
         center: Vec3::new(95., 9.934, 182.99),
         clearance: 0.85,
         points: [
-            Vec3::new(93.35, 9.917, 182.99),
-            Vec3::new(93.35, 9.822, 184.64),
-            Vec3::new(96.65, 9.862, 184.64),
-            Vec3::new(96.65, 9.954, 182.99),
+            Vec3::new(93.05, 9.917, 182.99),
+            Vec3::new(93.05, 9.849, 184.17),
+            Vec3::new(95.86, 9.862, 184.17),
+            Vec3::new(96.92, 9.954, 182.99),
         ],
         ..default()
     };
@@ -764,7 +794,7 @@ fn lift_leaves_portrait_follow_before_framing_the_starter_obstacle() {
 
 #[test]
 fn near_contact_requires_stationary_feet_across_distinct_world_ticks() {
-    let mut route = Route { clearance: 0.85, ..default() };
+    let mut route = Route { first_contact: 0.85, ..default() };
     assert!(!route.blocked(27, Vec3::X * 0.90));
     assert!(!route.blocked(28, Vec3::X * 0.88));
     assert!(!route.blocked(28, Vec3::X * 0.88));

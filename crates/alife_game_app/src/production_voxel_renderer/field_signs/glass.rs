@@ -15,7 +15,7 @@ pub(in crate::production_voxel_renderer) const SIGN_SECONDS: f32 = 3.6;
 enum Condition {
     Food,
     Toy,
-    Carried,
+    Carried(WorldEntityId),
     Consumed,
 }
 struct Sighting {
@@ -29,11 +29,24 @@ impl Sighting {
         match self.condition {
             Condition::Food => match world.island_food(self.gift) {
                 Some(f) if f.stage == alife_world::FoodStage::Spoiled => "The food has spoiled.".into(),
-                Some(f) => format!("Food · {}", care_dock::food_detail(f.visible_variety(), f.stage, f.bites_left)),
+                Some(f) => {
+                    format!("Food · {}", care_dock::food_detail(f.visible_variety(), f.stage, f.bites_left, " left"))
+                }
                 None => "Your food is here.".into(),
             },
             Condition::Toy => "Your toy is here.".into(),
-            Condition::Carried => "A creature is carrying your gift.".into(),
+            Condition::Carried(id) => {
+                // Custody is visible even if no bite was witnessed. Only the
+                // sealed world receipt can tell us who actually ate the food.
+                let name = world.entity(id).map_or("A creature", |body| body.label.as_str());
+                match world.island_food(self.gift) {
+                    Some(f) => format!(
+                        "{name} has it · {}",
+                        care_dock::food_detail(f.visible_variety(), f.stage, f.bites_left, " left")
+                    ),
+                    None => format!("{name} is carrying your gift."),
+                }
+            }
             // Spoilage also sets consumed, but leaves the last bite intact.
             Condition::Consumed if world.island_food(self.gift).is_some_and(|f| f.bites_left == 0) => {
                 "Food eaten. This was its last spot.".into()
@@ -81,7 +94,7 @@ fn sighting(world: &alife_world::HeadlessWorld, last: Option<WorldEntityId>) -> 
         if carrier.organism_id != Some(by) || carrier.consumed || !record.lifecycle().is_alive() {
             return Err(MISSING);
         }
-        (carrier.position, Condition::Carried)
+        (carrier.position, Condition::Carried(carrier.id))
     } else {
         // The god Hand can be transporting this object independently of a resident.
         if world.player_held_object() == Some(id) {
@@ -108,6 +121,9 @@ pub(in crate::production_voxel_renderer) fn look(
     match sighting(world, dock.last_gift) {
         Ok(s) => {
             dock.garden_note(s.note(world));
+            if world.entity(s.gift).is_some_and(|o| o.kind == WorldObjectKind::Food && !o.consumed) {
+                dock.watch_food(s.gift, world.tick().raw());
+            }
             dock.garden_armed = false;
             dock.hand_focus = Some(care_dock::HandFocus { guard: selected, gift: Some(s.gift), point: s.point });
             follow.enabled = false;

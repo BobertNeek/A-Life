@@ -6,6 +6,8 @@ use status_hud::Control;
 mod bites;
 #[cfg(feature = "gpu-runtime")]
 mod hearing;
+#[cfg(feature = "gpu-runtime")]
+mod lead;
 
 #[derive(Component)]
 struct Banner;
@@ -32,12 +34,19 @@ pub(super) struct AwaitingCare {
 
 impl State {
     #[cfg(feature = "gpu-runtime")]
-    pub(in super::super) fn pear_offered(&mut self, id: WorldEntityId, offered_at: u64) {
+    pub(in super::super) fn watch_food(&mut self, id: WorldEntityId, tick: u64) {
+        // Looking through the fieldglass may resolve a saved harvest before
+        // the Hand has offered anything this session. Start observing now.
         self.last_gift = Some(id);
+        self.notice.bites = bites::Watch::starting_at(id, tick);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    pub(in super::super) fn pear_offered(&mut self, id: WorldEntityId, offered_at: u64) {
         self.notice.show("Pear placed nearby. Watch who takes a bite.");
         self.notice.when_paused = Some("Pear placed nearby. Resume to watch.");
         self.notice.offer = Some((id, "Find pear"));
-        self.notice.bites = bites::Watch::placed(id, offered_at);
+        self.watch_food(id, offered_at);
     }
 
     #[cfg(feature = "gpu-runtime")]
@@ -64,7 +73,7 @@ impl State {
     ) {
         self.record(action, evidence);
         if let (Action::Food, Evidence::Placed(id)) = (action, evidence) {
-            self.notice.bites = bites::Watch::placed(id, frame.authoritative_world_tick.raw());
+            self.notice.bites = bites::Watch::starting_at(id, frame.authoritative_world_tick.raw());
         }
         if evidence != Evidence::Queued {
             return;
@@ -131,6 +140,8 @@ pub(super) struct Feedback {
     intro: Intro,
     #[cfg(feature = "gpu-runtime")]
     hearing: hearing::Hearing,
+    #[cfg(feature = "gpu-runtime")]
+    lead: Option<lead::Sample>,
 }
 
 impl Feedback {
@@ -212,6 +223,8 @@ fn bite(frame: &LiveBrainPresentationFrame, gift: WorldEntityId) -> Option<&Worl
 }
 
 pub(super) fn spawn(world: &mut World) {
+    #[cfg(feature = "gpu-runtime")]
+    lead::spawn(world);
     let banner = world
         .spawn((
             Banner,
@@ -303,20 +316,27 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     }
     #[cfg(feature = "production-voxel-frontend")]
     let hidden = hidden || world.query_filtered::<Entity, With<shaper::notice::Notice>>().iter(world).next().is_some();
-    let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
-    let live = settings.map(|s| s.live_preview());
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
+    let paused = ux.settings.paused;
     let hidden = hidden
         || ux.show_help
-        || live.is_some_and(|s| !s.gameplay.contextual_hints)
+        || world.resource::<State>().drawer.open
         || world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state);
     #[cfg(feature = "gpu-runtime")]
     let speech = world.get_resource::<ProductionConversationLineageUiState>();
     #[cfg(feature = "gpu-runtime")]
     let hidden = hidden || speech.is_some_and(|s| s.blocks_world_shortcuts());
+    // The ground mark is part of the pointer. Contextual hints control the caption.
+    #[cfg(feature = "gpu-runtime")]
+    let stalled = lead::sync(world, hidden, paused);
+    #[cfg(not(feature = "gpu-runtime"))]
+    let stalled = false;
+    let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
+    let live = settings.map(|s| s.live_preview());
+    let hidden = hidden || live.is_some_and(|s| !s.gameplay.contextual_hints);
+    #[cfg(feature = "gpu-runtime")]
+    let ux = world.resource::<Fvr05ProductionUxStateResource>();
     let dock = world.resource::<State>();
-    let hidden = hidden || dock.drawer.open;
-    let paused = ux.settings.paused;
     let shown;
     let mut message = "";
     let mut food_move = None;
@@ -326,7 +346,7 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     } else {
         let hand = world.get_resource::<god_hand::HandInteraction>();
         let active = if hand.is_some_and(|h| h.leading.is_some()) {
-            Some("Release the right button to let go.")
+            Some(if stalled { "Path blocked. Try leading around it." } else { "Release the right button to let go." })
         } else if dock.garden_armed {
             Some("Click open soil where the green ring appears. Esc cancels.")
         } else if dock.feed_open {

@@ -350,6 +350,15 @@ impl HandInteraction {
         }
     }
 
+    // A stationary press takes the hand without walking toward the
+    // ground behind the creature's head. Show only the aim we submit.
+    #[cfg(feature = "gpu-runtime")]
+    pub(super) fn lead_ground(&self, cursor: Option<Vec2>) -> Option<Vec3> {
+        self.leading?;
+        let (origin, cursor) = self.lead_origin.zip(cursor)?;
+        self.ground.filter(|_| origin.distance_squared(cursor) >= 9.)
+    }
+
     #[cfg(feature = "gpu-runtime")]
     fn carry_ground(&mut self, cursor: Option<Vec2>) -> Option<Vec3> {
         if let Some(restored) = self.restored_hold {
@@ -1388,13 +1397,8 @@ pub(super) fn input(
         if let Some(id) = hand.leading {
             let still_down =
                 window.focused && !esc && mouse.pressed(MouseButton::Right) && !mouse.pressed(MouseButton::Left);
-            // A stationary press takes the hand without walking toward the
-            // ground behind the creature's head.
-            let moved =
-                hand.lead_origin.zip(window.cursor_position()).is_some_and(|(a, b)| a.distance_squared(b) >= 9.);
             let aim = hand
-                .ground
-                .filter(|_| moved)
+                .lead_ground(window.cursor_position())
                 .map(|p| Vec3f::new(p.x, p.y, p.z))
                 .or_else(|| runtime.runtime.world().entity(id).map(|o| o.position));
             if !still_down || !aim.is_some_and(|p| runtime.runtime.lead_by_hand(id, p)) {
@@ -2337,6 +2341,22 @@ mod tests {
             wrist.place(&mut pose, state, Some(Vec2::X * step as f32 * 15.), 1. / 120., 1., true);
             assert!(pose.transform_point(wrist.pivot).distance(at) < 1e-4);
         }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn lead_ground_requires_a_drag_and_ends_on_release() {
+        let mut hand = HandInteraction {
+            leading: Some(WorldEntityId(1)),
+            lead_origin: Some(Vec2::ZERO),
+            ground: Some(Vec3::Z),
+            ..default()
+        };
+        assert_eq!(hand.lead_ground(None), None);
+        assert_eq!(hand.lead_ground(Some(Vec2::X * 2.9)), None);
+        assert_eq!(hand.lead_ground(Some(Vec2::X * 3.)), Some(Vec3::Z));
+        hand.leading = None;
+        assert_eq!(hand.lead_ground(Some(Vec2::X * 3.)), None);
     }
 
     #[cfg(feature = "gpu-runtime")]

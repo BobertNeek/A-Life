@@ -13,12 +13,17 @@ fn missing_gift_keeps_follow_and_never_retargets_a_harvest() {
         world.try_advance_tick().unwrap();
     }
     world.tend_orchard(tile).unwrap();
-    assert_eq!(sighting(&world, None).unwrap().condition, Condition::Food);
+    let harvest = sighting(&world, None).unwrap();
+    assert_eq!(harvest.condition, Condition::Food);
+    let mut dock = care_dock::State::default();
+    let mut follow = Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: None };
+    look(&world, None, &mut dock, &mut follow);
+    assert_eq!(dock.last_gift, Some(harvest.gift));
+    assert_eq!(dock.hand_focus.take().unwrap().gift, Some(harvest.gift));
 
     let toy = world.spawn_toy("gift", Vec3f::ZERO, true).unwrap();
-    let mut dock = care_dock::State::default();
     dock.last_gift = Some(toy);
-    let mut follow = Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: None };
+    follow.enabled = true;
     let seen = sighting(&world, Some(toy)).unwrap();
     assert_eq!(seen.note(&world), "Your toy is here.");
     look(&world, None, &mut dock, &mut follow);
@@ -43,13 +48,15 @@ fn fieldglass_tracks_custody_and_requires_the_last_bite_for_eaten() {
     let at = world.entity(agent).unwrap().position;
     let melon = world.spawn_player_food(at, FoodVariety::HoneyMelon).unwrap();
     let watch = Some(melon);
-    assert_eq!(sighting(&world, watch).unwrap().note(&world), "Food · Fresh · 3 bites");
+    assert_eq!(sighting(&world, watch).unwrap().note(&world), "Food · Fresh · 3 bites left");
     let eat = HeadlessWorldCommand::eat(resident, melon).unwrap();
     world.apply_command(&eat).unwrap();
     let carried = sighting(&world, watch).unwrap();
-    assert_eq!(carried.note(&world), "A creature is carrying your gift.");
+    let name = world.entity(agent).unwrap().label.clone();
+    assert_eq!(carried.note(&world), format!("{name} has it · Fresh · 2 bites left"));
     assert_eq!(carried.point, Vec2::new(at.x, at.z));
     world.apply_command(&eat).unwrap();
+    assert_eq!(sighting(&world, watch).unwrap().note(&world), format!("{name} has it · Fresh · 1 bite left"));
     world.apply_command(&eat).unwrap();
     assert_eq!(sighting(&world, watch).unwrap().note(&world), "Food eaten. This was its last spot.");
 

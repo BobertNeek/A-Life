@@ -68,6 +68,7 @@ pub(in crate::production_voxel_renderer) fn food_detail(
     variety: alife_world::FoodVariety,
     stage: alife_world::FoodStage,
     bites: u8,
+    count_suffix: &str,
 ) -> String {
     use alife_world::{FoodStage, FoodVariety};
     if matches!(variety, FoodVariety::VenomPuffShroom | FoodVariety::SpoiledFood) {
@@ -78,7 +79,7 @@ pub(in crate::production_voxel_renderer) fn food_detail(
         FoodStage::Aging => "Aging",
         FoodStage::Spoiled | FoodStage::Composted => return "Spoiled".into(),
     };
-    format!("{age} · {bites} {}", if bites == 1 { "bite" } else { "bites" })
+    format!("{age} · {bites} {}{count_suffix}", if bites == 1 { "bite" } else { "bites" })
 }
 
 fn entry(world: &World, item: &alife_world::StoredItem) -> Entry {
@@ -128,7 +129,7 @@ fn entry(world: &World, item: &alife_world::StoredItem) -> Entry {
         label.to_owned()
     };
     let detail =
-        item.food.map_or_else(|| detail.to_owned(), |f| food_detail(f.visible_variety(), f.stage, f.bites_left));
+        item.food.map_or_else(|| detail.to_owned(), |f| food_detail(f.visible_variety(), f.stage, f.bites_left, ""));
     Entry { id: item.object.id, label, detail, icon: relief(world, icon), colours }
 }
 
@@ -605,10 +606,12 @@ mod tests {
     #[test]
     fn satchel_food_distinguishes_meals_from_discomfort() {
         use alife_world::{FoodStage::*, FoodVariety::*};
-        assert_eq!(food_detail(LanternPear, Fresh, 1), "Fresh · 1 bite");
-        assert_eq!(food_detail(HoneyMelon, Aging, 2), "Aging · 2 bites");
-        assert_eq!(food_detail(SpoiledFood, Spoiled, 1), "Causes discomfort");
-        assert_eq!(food_detail(VenomPuffShroom, Fresh, 1), "Causes discomfort");
+        assert_eq!(food_detail(LanternPear, Fresh, 1, ""), "Fresh · 1 bite");
+        assert_eq!(food_detail(HoneyMelon, Aging, 2, ""), "Aging · 2 bites");
+        assert_eq!(food_detail(SpoiledFood, Spoiled, 1, ""), "Causes discomfort");
+        assert_eq!(food_detail(VenomPuffShroom, Fresh, 1, ""), "Causes discomfort");
+        assert_eq!(food_detail(VenomPuffShroom, Fresh, 1, " left"), "Causes discomfort");
+        assert_eq!(food_detail(LanternPear, Composted, 1, " left"), "Spoiled");
     }
 
     #[cfg(feature = "gpu-runtime")]
