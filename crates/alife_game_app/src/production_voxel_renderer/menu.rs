@@ -985,17 +985,72 @@ fn main_hint(action: Action) -> Option<&'static str> {
     }
 }
 
+#[cfg(feature = "gpu-runtime")]
+#[derive(Component)]
+struct OpeningTip;
+
+#[cfg(feature = "gpu-runtime")]
+fn opening_tip(world: &World, heading: &str) -> Option<&'static str> {
+    // The save warning has priority and uses the same space below the title.
+    if heading.contains('\n')
+        || !world.resource::<MenuState>().nursery_intro
+        || world.resource::<Fvr05ProductionUxStateResource>().debug_mode
+    {
+        return None;
+    }
+    let frame = &world.get_resource::<LiveBrainPresentationFrameResource>()?.current;
+    if frame.authoritative_world_tick.raw() != 0
+        || !frame.organisms().any(|r| status_hud::valid_row(r.world_entity_id, r.organism_id, r))
+    {
+        return None;
+    }
+    let settings = world.get_resource::<super::settings_runtime::PlayerSettingsState>().map(|s| s.live_preview());
+    if settings.is_some_and(|s| !s.gameplay.contextual_hints || !s.interface.show_creature_panel) {
+        return None;
+    }
+    Some(if settings.is_some_and(|s| !s.interface.show_care_dock) {
+        "Click a creature to see its needs."
+    } else {
+        "Click a creature to see its needs.\nClick the apple to choose food."
+    })
+}
+
 // The visible warning and the dialog announced to screen readers must describe
 // the same selection. Refresh only when entering a screen or a scan completes.
 fn set_save_heading(world: &mut World, screen: Screen, heading: &str) {
+    #[cfg(feature = "gpu-runtime")]
+    let tip = if screen == Screen::Main {
+        let tip = opening_tip(world, heading);
+        for (mut node, mut text) in world.query_filtered::<(&mut Node, &mut Text), With<OpeningTip>>().iter_mut(world) {
+            set_display_if_changed(&mut node, if tip.is_some() { Display::Flex } else { Display::None });
+            let next = tip.unwrap_or_default();
+            if text.0 != next {
+                text.0 = next.to_owned();
+            }
+        }
+        tip
+    } else {
+        None
+    };
     for (marker, mut text) in world.query::<(&SaveHeading, &mut Text)>().iter_mut(world) {
         if marker.0 == screen && text.0 != heading {
             text.0 = heading.to_owned();
         }
     }
     for (panel, mut node) in world.query::<(&MenuPanel, &mut AccessibilityNode)>().iter_mut(world) {
-        if panel.0 == screen && node.label() != Some(heading) {
+        if panel.0 != screen {
+            continue;
+        }
+        if node.label() != Some(heading) {
             node.set_label(heading);
+        }
+        #[cfg(feature = "gpu-runtime")]
+        if screen == Screen::Main && node.description() != tip {
+            if let Some(tip) = tip {
+                node.set_description(tip);
+            } else {
+                node.clear_description();
+            }
         }
     }
 }
@@ -1188,6 +1243,13 @@ fn spawn_ui(world: &mut World) {
                                 SaveHeading(screen),
                                 paper::text("Sanctuary", 20.0),
                                 Node { width: Val::Percent(100.0), ..default() },
+                                TextLayout::justify(Justify::Center),
+                            ));
+                            #[cfg(feature = "gpu-runtime")]
+                            panel.spawn((
+                                OpeningTip,
+                                paper::text("", 13.0),
+                                Node { display: Display::None, width: Val::Percent(100.0), ..default() },
                                 TextLayout::justify(Justify::Center),
                             ));
                         }
@@ -2065,7 +2127,9 @@ fn sync_ui(
         } else if available(btn.action) {
             (button_color(*int, selected), if selected || high_contrast { paper::INK } else { paper::STONE })
         } else {
-            (Color::srgb_u8(218, 210, 194), paper::STONE)
+            // Continue is still a keyboard/gamepad stop while disabled.
+            let rim = if selected && btn.action == Action::Continue { paper::INK } else { paper::STONE };
+            (Color::srgb_u8(218, 210, 194), rim)
         };
         bg.set_if_neq(BackgroundColor(fill));
         border.set_if_neq(BorderColor::all(rim));
@@ -2457,6 +2521,8 @@ mod tests {
                 let rows = 3.0 * (layout.hint_height + layout.plain_height);
                 let height = frame + rows + 6.0 * layout.gap + 3.0 * 24.0 * layout.scale;
                 assert!(width <= layout.width + 4.01 && layout.width + 4.0 <= safe.x + 0.01);
+                // Title plus two lines of guidance share the warning's height budget.
+                assert!((20.0 + 2.0 * 13.0) * 1.2 * layout.scale + layout.gap <= 3.0 * 24.0 * layout.scale);
                 assert!(height <= safe.y);
                 assert!(layout.hint_height >= (16.0 + 13.0) * 1.2 * layout.scale + 3.0);
             }

@@ -511,8 +511,9 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
         drawer.page = match cmd {
             Button::Previous => drawer.page.saturating_sub(1),
             Button::Next => drawer.page.saturating_add(1),
-            Button::Take(_) if show => drawer.page,
-            _ => 0,
+            // Resume after closing or taking. project_page clamps an emptied last
+            // page and still reveals newly stored items by ID.
+            _ => drawer.page,
         };
     }
     // Escape is consumed above. Only a pointer over the UI should still own the cursor.
@@ -1072,6 +1073,36 @@ mod tests {
             assert_eq!(w.get::<UiPointer>(close_entity), Some(&UiPointer::None));
             assert_eq!(w.get::<UiPointer>(panel_entity), Some(&UiPointer::None));
         }
+    }
+
+    #[test]
+    fn reopening_keeps_the_last_card_and_clamps_when_its_page_empties() {
+        let (ids, mut stored) = stored_items(7);
+        let size = Vec2::new(640., 360.);
+        let mut app = super::super::tests::layout_app(size);
+        set_viewport(&mut app, size, 85);
+        let w = app.world_mut();
+        assert!(click_button(w, Button::Bag).acted);
+        assert_eq!(sync_stored(w, &stored).per_page(), 2);
+        for _ in 0..3 {
+            assert!(click_button(w, Button::Next).acted);
+            sync_stored(w, &stored);
+        }
+        assert_eq!(visible_takes(w), vec![ids[0]]);
+
+        assert!(click_button(w, Button::Close).acted);
+        sync_stored(w, &stored);
+        assert!(click_button(w, Button::Bag).acted);
+        sync_stored(w, &stored);
+        assert_eq!(visible_takes(w), vec![ids[0]]);
+
+        // The next snapshot no longer contains the only item on page four.
+        assert!(click_button(w, Button::Bag).acted);
+        sync_stored(w, &stored);
+        stored.remove(&ids[0].raw()).unwrap();
+        assert!(click_button(w, Button::Bag).acted);
+        sync_stored(w, &stored);
+        assert_eq!(visible_takes(w), vec![ids[2], ids[1]]);
     }
 
     #[test]

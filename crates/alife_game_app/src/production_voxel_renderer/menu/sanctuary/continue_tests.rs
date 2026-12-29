@@ -125,7 +125,42 @@ fn first_session_explains_the_live_island_and_empty_shelf_without_renaming_actio
 }
 
 #[test]
+fn disabled_continue_keeps_focus_without_offering_a_load() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let mut app = opened_menu(scratch.path(), &scratch.path().join("island.json"));
+    app.add_systems(PostUpdate, sync_ui);
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Tab);
+    app.update();
+    let world = app.world_mut();
+    let (button, border, fill, access) = world
+        .query::<(&MenuButton, &BorderColor, &BackgroundColor, &AccessibilityNode)>()
+        .iter(world)
+        .find(|(b, _, _, _)| b.screen == Screen::Main && b.action == Action::Continue)
+        .unwrap();
+    assert_eq!(button.index, world.resource::<MenuState>().selected);
+    assert_eq!(*border, BorderColor::all(paper::INK));
+    assert_ne!(fill.0, FOCUSED_FILL);
+    assert!(access.is_disabled());
+    world.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    click(&mut app, Action::Continue);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::Main);
+    assert_eq!(app.world().resource::<MenuState>().load_phase, LoadPhase::Idle);
+}
+
+fn assert_opening_tip(app: &mut App, expected: Option<&str>) {
+    let world = app.world_mut();
+    let (node, text) = world.query_filtered::<(&Node, &Text), With<OpeningTip>>().single(world).unwrap();
+    assert_eq!(node.display, if expected.is_some() { Display::Flex } else { Display::None });
+    assert_eq!(text.0, expected.unwrap_or_default());
+    assert!(world
+        .query::<(&MenuPanel, &AccessibilityNode)>()
+        .iter(world)
+        .any(|(panel, node)| { panel.0 == Screen::Main && node.description() == expected }));
+}
+
+#[test]
 fn play_describes_the_live_world_even_with_a_launcher_save_on_disk() {
+    use crate::production_voxel_renderer::settings_runtime::{tests::test_state, PlayerSettingsState};
     use alife_core::{FoundationWeightAsset, SensorProfile};
     use alife_world::{create_canonical_new_game, CanonicalNewGameConfig};
     let scratch = alife_storage::TemporaryDirectory::new().unwrap();
@@ -139,14 +174,32 @@ fn play_describes_the_live_world_even_with_a_launcher_save_on_disk() {
             .world;
         let mut base = super::super::load_tests::input_app();
         base.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&game).unwrap());
+        base.world_mut().resource_mut::<MenuState>().nursery_intro = true;
         let mut app = menu_with_shelf(base, root, &current);
+        assert_opening_tip(&mut app, Some("Click a creature to see its needs.\nClick the apple to choose food."));
         assert_main_hint(&mut app, Action::Play, "Play", hint);
         assert_main_hint(&mut app, Action::Continue, "Continue", "Reload last save");
+        let mut settings = test_state(root);
+        settings.draft.interface.show_care_dock = false;
+        app.insert_resource(settings);
+        set_save_heading(app.world_mut(), Screen::Main, "Sanctuary");
+        assert_opening_tip(&mut app, Some("Click a creature to see its needs."));
+        set_save_heading(app.world_mut(), Screen::Main, "World 2 save unavailable.\nChoose a save in Worlds.");
+        assert_opening_tip(&mut app, None);
+        app.world_mut().resource_mut::<PlayerSettingsState>().draft.gameplay.contextual_hints = false;
+        set_save_heading(app.world_mut(), Screen::Main, "Sanctuary");
+        assert_opening_tip(&mut app, None);
+        app.world_mut().remove_resource::<PlayerSettingsState>();
+        app.world_mut().resource_mut::<MenuState>().nursery_intro = false;
+        set_save_heading(app.world_mut(), Screen::Main, "Sanctuary");
+        assert_opening_tip(&mut app, None);
+        app.world_mut().resource_mut::<MenuState>().nursery_intro = true;
         game.try_advance_tick().unwrap();
         app.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&game).unwrap());
         app.world_mut().resource_mut::<Shelf>().dirty = true;
         settle(&mut app);
         assert_main_hint(&mut app, Action::Play, "Play", "Resume this island");
+        assert_opening_tip(&mut app, None);
     }
 }
 
