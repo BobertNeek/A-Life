@@ -2149,6 +2149,35 @@ fn sync_menu_focus(world: &mut World) {
     }
 }
 
+struct LoadLayout {
+    scale: f32,
+    width: f32,
+    padding: f32,
+    gap: f32,
+    icon: f32,
+    button: f32,
+}
+
+impl LoadLayout {
+    fn fit(safe: Vec2, text_scale: f32) -> Self {
+        // Keep both decisions reachable. Leave room for a sixth line if the
+        // saved day and population wrap, and for full-width u64 identifiers.
+        let inner = (safe - Vec2::splat(4.)).max(Vec2::ONE);
+        let compact = 6. * 20. + 22. + 2. * 30. + 3. * 4. + 2. * 5.;
+        let extra = 14. + 2. * 16. + 3. * 6. + 2. * 9.;
+        let scale = text_scale.min(inner.x / 300.).min(inner.y / compact);
+        let space = ((inner.y / scale - compact) / extra).min((inner.x / scale - 300.) / 18.).clamp(0., 1.);
+        Self {
+            scale,
+            width: inner.x.min(336. * scale) + 4.,
+            padding: (5. + 9. * space) * scale,
+            gap: (4. + 6. * space) * scale,
+            icon: (22. + 14. * space) * scale,
+            button: (30. + 16. * space) * scale,
+        }
+    }
+}
+
 struct MainLayout {
     scale: f32,
     width: f32,
@@ -2185,7 +2214,13 @@ impl MainLayout {
 fn apply_layout(world: &mut World, size: Vec2) {
     let MenuLayout { safe_pct, text_scale, high_contrast, .. } = menu_layout(world, size);
     let (inset_x, inset_y) = (size.x * ((100.0 - safe_pct) * 0.005), size.y * ((100.0 - safe_pct) * 0.005));
-    let main = MainLayout::fit(size * (safe_pct * 0.01), text_scale);
+    let safe = size * (safe_pct * 0.01);
+    let main = MainLayout::fit(safe, text_scale);
+    let load = LoadLayout::fit(safe, text_scale);
+    for mut node in world.query_filtered::<&mut Node, With<LoadWarning>>().iter_mut(world) {
+        node.width = Val::Px(load.icon);
+        node.height = Val::Px(load.icon);
+    }
     let art_width = (size.x - 24.0).min((size.y - 154.0).max(70.0) * 16.0 / 9.0 + 36.0).min(640.);
     let short = size.y < 300.;
     let garden_width = art_width.max(if short { 254. } else { 270. });
@@ -2212,7 +2247,16 @@ fn apply_layout(world: &mut World, size: Vec2) {
         .query::<(Entity, &MenuRoot)>()
         .iter(world)
         .filter(|(_, root)| root.0 != Screen::Settings)
-        .map(|(e, root)| (e, if root.0 == Screen::Main { main.scale } else { text_scale }))
+        .map(|(e, root)| {
+            (
+                e,
+                match root.0 {
+                    Screen::Main => main.scale,
+                    Screen::ConfirmLoad => load.scale,
+                    _ => text_scale,
+                },
+            )
+        })
         .collect();
     let mut text_entities = Vec::new();
     while let Some((e, scale)) = stack.pop() {
@@ -2272,6 +2316,11 @@ fn apply_layout(world: &mut World, size: Vec2) {
                     node.flex_direction = FlexDirection::Row; node.flex_wrap = FlexWrap::Wrap;
                     node.justify_content = JustifyContent::Center; node.column_gap = Val::Px(6.0);
                 }
+                Screen::ConfirmLoad => {
+                    node.width = Val::Px(load.width);
+                    node.padding = UiRect::all(Val::Px(load.padding));
+                    node.row_gap = Val::Px(load.gap);
+                }
                 Screen::Main => {
                     node.width = Val::Px(main.width + 4.0);
                     node.padding = UiRect::all(Val::Px(main.padding));
@@ -2303,6 +2352,10 @@ fn apply_layout(world: &mut World, size: Vec2) {
                     node.width = Val::Px(if label { action_width } else { 42. });
                     node.column_gap = Val::Px(if label { 6. } else { 0. });
                     node.height = Val::Px(36.);
+                }
+                Screen::ConfirmLoad => {
+                    node.width = Val::Percent(100.);
+                    node.height = Val::Px(load.button);
                 }
                 Screen::Main => {
                     node.width = Val::Px(main.button_width());
@@ -2377,6 +2430,22 @@ mod tests {
     use super::*;
     #[derive(Resource, Default)]
     struct Calls(usize);
+
+    #[test]
+    fn load_warning_and_both_decisions_fit_the_safe_area() {
+        for size in [Vec2::new(320., 240.), Vec2::new(640., 360.), Vec2::new(1280., 720.)] {
+            for safe in [size, size * 0.85] {
+                let layout = LoadLayout::fit(safe, 1.18);
+                let frame = 4. + 2. * layout.padding;
+                let height = frame + 6. * 20. * layout.scale + layout.icon + 3. * layout.gap + 2. * layout.button;
+                assert!(height <= safe.y + 0.01);
+                assert!(layout.width <= safe.x + 0.01);
+                assert!(layout.width - frame >= 290. * layout.scale - 0.01);
+                assert!(layout.button >= 26.);
+            }
+        }
+        assert_eq!(LoadLayout::fit(Vec2::new(640., 360.) * 0.85, 1.18).scale, 1.18);
+    }
 
     #[test]
     fn sanctuary_grid_fits_safe_area_with_large_text_and_save_warning() {

@@ -67,7 +67,7 @@ impl VerifiedSummary {
     }
 
     fn into_slot(self, path: &Path, managed: bool, screen: Screen) -> Slot {
-        let target = selected_save(path, managed, self.seed, self.tick, self.digest);
+        let target = selected_save(path, managed, self.seed, self.tick, self.day, self.residents.len(), self.digest);
         Slot { target, managed, day: self.day, residents: self.residents, plate: slot_plate(path, screen) }
     }
 }
@@ -415,11 +415,17 @@ fn selected_save(
     managed: bool,
     seed: u64,
     tick: u64,
+    day: u64,
+    residents: usize,
     #[cfg(feature = "gpu-runtime")] digest: crate::GpuSaveManifestDigest,
 ) -> SelectedSave {
+    let name = slot_name(path, managed);
+    let noun = if residents == 1 { "creature" } else { "creatures" };
     SelectedSave {
         path: path.to_owned(),
-        prompt: format!("Load {}?\nSeed {seed}\nTick {tick}\nUnsaved changes will be lost.", slot_name(path, managed)),
+        prompt: format!(
+            "Load {name}?\nDay {day} · {residents} {noun}\nSeed {seed}\nTick {tick}\nUnsaved changes will be lost."
+        ),
         #[cfg(feature = "gpu-runtime")]
         digest,
     }
@@ -455,8 +461,8 @@ fn slot_plate(path: &Path, screen: Screen) -> Option<image::DynamicImage> {
 #[cfg(feature = "gpu-runtime")]
 fn verified_save(path: &Path, managed: bool, assets: &Path) -> Result<SelectedSave, String> {
     let loaded = verified_manifest(path, assets).map_err(|e| e.to_string())?;
-    let (seed, tick) = (loaded.save.deterministic_seed, loaded.save.world.tick.raw());
-    Ok(selected_save(path, managed, seed, tick, loaded.digest))
+    let save = VerifiedSummary::from_loaded(loaded);
+    Ok(selected_save(path, managed, save.seed, save.tick, save.day, save.residents.len(), save.digest))
 }
 
 #[cfg(not(feature = "gpu-runtime"))]
@@ -467,8 +473,8 @@ fn card(path: &Path, managed: bool, assets: &Path, screen: Screen) -> Option<Slo
         return None;
     }
     let save = PortableSaveFile::from_json_file(path).ok()?;
-    let target = selected_save(path, managed, save.deterministic_seed, save.world.tick.raw());
     let (day, residents) = slot_details(&save);
+    let target = selected_save(path, managed, save.deterministic_seed, save.world.tick.raw(), day, residents.len());
     Some(Slot { target, managed, day, residents, plate: slot_plate(path, screen) })
 }
 

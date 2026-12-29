@@ -189,7 +189,7 @@ fn continue_after_save_in_main_includes_the_unmanaged_island_beside_six_owned_sl
     let selection = state.slot_to_load.as_ref().unwrap();
     assert_eq!(selection.path, current);
     assert_eq!(selection.digest, digest);
-    assert_heading(&mut app, Screen::ConfirmLoad, "Load Current Island?\nSeed 21\nTick 0");
+    assert_heading(&mut app, Screen::ConfirmLoad, "Load Current Island?\nDay 1 · 0 creatures\nSeed 21\nTick 0");
     app.update();
     click(&mut app, Action::CancelLoad);
     app.update();
@@ -311,7 +311,7 @@ fn missing_checkpoint_asset_on_a_full_shelf_requires_an_explicit_alternative() {
     let chosen = slot_dir(&slots, 2).join("sanctuary.json");
     let index = cards.iter().position(|s| s.target.path == chosen).unwrap();
     click(&mut app, Action::Sanctuary(Control::Load(index)));
-    assert_heading(&mut app, Screen::ConfirmLoad, "Load World 3?\nSeed 21\nTick 0");
+    assert_heading(&mut app, Screen::ConfirmLoad, "Load World 3?\nDay 1 · 0 creatures\nSeed 21\nTick 0");
     assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().path, chosen);
     assert_eq!(fs::read(current).unwrap(), pointer);
 }
@@ -347,7 +347,7 @@ fn invalid_newest_other_world_is_identified_and_does_not_block_a_later_good_save
     assert_heading(&mut app, Screen::Main, "Sanctuary");
     assert_main_hint(&mut app, Action::Continue, "Continue", "Reload · World 1");
     click(&mut app, Action::Continue);
-    assert_heading(&mut app, Screen::ConfirmLoad, "Load World 1?\nSeed 21\nTick 0");
+    assert_heading(&mut app, Screen::ConfirmLoad, "Load World 1?\nDay 1 · 0 creatures\nSeed 21\nTick 0");
     assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().digest, digest);
     assert_eq!(fs::read(other).unwrap(), b"invalid pointer");
 }
@@ -1287,7 +1287,7 @@ fn created_world_transition_to_confirm_load_skips_dead_new_world_scan() {
     let mut app = opened_menu(root, &current);
     click(&mut app, Action::NewWorld);
     let scans_before = app.world().resource::<Shelf>().scans_started;
-    let target = selected_save(&created, true, 21, 0, created_digest.clone());
+    let target = selected_save(&created, true, 21, 0, 1, 0, created_digest.clone());
     app.world_mut().resource_mut::<MenuState>().sanctuary_busy = true;
     app.world_mut().resource_mut::<Shelf>().operation =
         Some(IoTaskPool::get().spawn(async move { Ok(ShelfChange::Created(target)) }));
