@@ -4329,9 +4329,95 @@ fn left_press_position<'a>(
     None
 }
 
+#[cfg(feature = "gpu-runtime")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RightPress {
+    origin: Vec2,
+    at: Vec2,
+    lift: bool,
+}
+
+// ButtonInput holds the final modifier state. Undo only transitions after
+// the edge, keeping the two Shift keys independent.
+#[cfg(feature = "gpu-runtime")]
+fn shift_at_button(
+    events: &[&bevy::window::WindowEvent],
+    window: Entity,
+    button: MouseButton,
+    pressed: bool,
+    keys: &ButtonInput<KeyCode>,
+) -> Option<bool> {
+    use bevy::window::WindowEvent;
+    let mut left = keys.pressed(KeyCode::ShiftLeft);
+    let mut right = keys.pressed(KeyCode::ShiftRight);
+    let mut sample = None;
+    for event in events.iter().rev() {
+        match event {
+            WindowEvent::MouseButtonInput(b)
+                if b.window == window && b.button == button && b.state.is_pressed() == pressed =>
+            {
+                // Match the edge used for picking. Left keeps the first
+                // press in the frame, right keeps the most recent one.
+                sample = Some(left || right);
+                if button == MouseButton::Right {
+                    break;
+                }
+            }
+            WindowEvent::KeyboardInput(k) if k.window == window && !k.repeat => match k.key_code {
+                KeyCode::ShiftLeft => left = !k.state.is_pressed(),
+                KeyCode::ShiftRight => right = !k.state.is_pressed(),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    sample
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn right_button_press(
+    events: &[&bevy::window::WindowEvent],
+    window: Entity,
+    cursor: Vec2,
+    keys: &ButtonInput<KeyCode>,
+) -> Option<RightPress> {
+    use bevy::window::WindowEvent;
+    let lift = shift_at_button(events, window, MouseButton::Right, true, keys)?;
+    // A move before the press gives us its exact position. Otherwise
+    // rewind the first motion, failing closed if the delta is unknown.
+    let mut position = events
+        .iter()
+        .find_map(|e| match e {
+            WindowEvent::CursorMoved(m) if m.window == window => Some(m.delta.map(|d| m.position - d)),
+            _ => None,
+        })
+        .unwrap_or(Some(cursor));
+    let mut origin = None;
+    let mut at = cursor;
+    for event in events {
+        match event {
+            WindowEvent::CursorMoved(m) if m.window == window => position = Some(m.position),
+            WindowEvent::CursorLeft(e) if e.window == window => return None,
+            WindowEvent::WindowFocused(e) if e.window == window && !e.focused => return None,
+            WindowEvent::MouseButtonInput(b) if b.window == window && b.button == MouseButton::Right => {
+                if b.state.is_pressed() {
+                    origin = position;
+                    at = cursor;
+                } else if origin.is_some() {
+                    // Motion after button-up must not turn a tap into a drag.
+                    at = position?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(RightPress { origin: origin?, at, lift })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_fvr03_mouse_selection(
-    mouse: Res<ButtonInput<MouseButton>>,
+    #[cfg(feature = "gpu-runtime")] (mouse, keys): (Res<ButtonInput<MouseButton>>, Option<Res<ButtonInput<KeyCode>>>),
+    #[cfg(not(feature = "gpu-runtime"))] mouse: Res<ButtonInput<MouseButton>>,
     mut events: bevy::prelude::MessageReader<bevy::window::WindowEvent>,
     review: Option<Res<graphics_capture::ReviewPointer>>,
     dock: Option<Res<care_dock::State>>,
@@ -4354,7 +4440,6 @@ fn handle_fvr03_mouse_selection(
     let press = review.is_none() && mouse.just_pressed(MouseButton::Left);
     let press_at =
         if press { windows.single().ok().and_then(|(id, _)| left_press_position(events.read(), id)) } else { None };
-    events.clear();
     // Garden tools need ground hover, but own the click. A restored hold
     // can also own it before the hand adopts it later this frame.
     let ordinary = orchard::ordinary_hand(dock);
@@ -4362,6 +4447,25 @@ fn handle_fvr03_mouse_selection(
     let carrying = runtime.as_ref().is_some_and(|r| r.runtime.world().player_held_object().is_some());
     #[cfg(feature = "gpu-runtime")]
     let ordinary = ordinary && !carrying;
+    #[cfg(feature = "gpu-runtime")]
+    let right_down = ordinary
+        && review.is_none()
+        && !press
+        && !mouse.pressed(MouseButton::Left)
+        && mouse.just_pressed(MouseButton::Right)
+        && hand.held.is_none();
+    #[cfg(not(feature = "gpu-runtime"))]
+    let right_down = false;
+    // Reject invalid origins before PostUpdate can start an orbit.
+    hand.right_claimed = right_down;
+    #[cfg(feature = "gpu-runtime")]
+    let right = right_down
+        .then(|| {
+            let (id, window) = windows.single().ok()?;
+            right_button_press(&events.read().collect::<Vec<_>>(), id, window.cursor_position()?, keys.as_deref()?)
+        })
+        .flatten();
+    events.clear();
     let sample = (|| {
         let (_, window) = windows.single().ok()?;
         if blocked {
@@ -4375,11 +4479,23 @@ fn handle_fvr03_mouse_selection(
         let vp = camera_navigation::game_viewport(window, Some(camera));
         let cursor = match &review {
             Some(p) => vp.min + p.0 * vp.size(),
+            #[cfg(feature = "gpu-runtime")]
+            None if window.focused && right_down => right?.origin,
             None if window.focused => press_at.or_else(|| window.cursor_position())?,
             None => return None,
         };
         if !cursor.cmpge(vp.min).all() || !cursor.cmplt(vp.max).all() {
             return None;
+        }
+        #[cfg(feature = "gpu-runtime")]
+        if let Some(p) = right {
+            if !p.at.cmpge(vp.min).all()
+                || !p.at.cmplt(vp.max).all()
+                || camera_navigation::viewport_cursor(window, vp).is_none()
+            {
+                return None;
+            }
+            hand.right_claimed = p.lift;
         }
         let ray = camera.viewport_to_world(cam_tf, cursor).ok()?;
         if let Some((point, target)) = sample_fvr03_world_pointer(
@@ -4411,12 +4527,39 @@ fn handle_fvr03_mouse_selection(
         None
     })();
     hand.ground = sample.and_then(|(p, _, _)| p);
+    #[cfg(feature = "gpu-runtime")]
+    {
+        let creature =
+            right.filter(|_| sample.is_some_and(|(_, target, _)| target.kind == StableVoxelRefKind::Creature));
+        hand.right_claimed |= creature.is_some();
+        hand.right_press = creature.filter(|p| p.lift || mouse.pressed(MouseButton::Right));
+        // Pick the subject once, but aim a fast drag at its endpoint.
+        if let Some(p) = hand.right_press.filter(|p| p.at != p.origin) {
+            hand.ground = cameras.single().ok().and_then(|(camera, pose, _)| {
+                let ray = camera.viewport_to_world(pose, p.at).ok()?;
+                pointer_ground(&ray, highland.as_ref().map(|t| &t.0))
+            });
+        }
+    }
     apply_fvr03_pointer_sample(
         &mut selection,
         &mut hand,
         sample.map(|(_, target, _)| target),
         sample.filter(|_| press && ordinary).map(|(_, _, cursor)| cursor),
     );
+}
+
+fn pointer_ground(ray: &bevy::shape::Ray3d, terrain: Option<&alife_world::WorldTerrain>) -> Option<Vec3> {
+    Some(if let Some(terrain) = terrain {
+        let h = terrain.surface().ray_hit(
+            Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z),
+            Vec3f::new(ray.direction.x, ray.direction.y, ray.direction.z),
+            10_000.0,
+        )?;
+        Vec3::new(h.x, h.y, h.z)
+    } else {
+        ray.get_point(ray.intersect_plane(Vec3::ZERO, InfinitePlane3d::default())?)
+    })
 }
 
 fn sample_fvr03_world_pointer(
@@ -4427,16 +4570,7 @@ fn sample_fvr03_world_pointer(
     surface: &creature_grounding::RenderedTerrainSurface,
     chime: impl FnOnce() -> Option<WorldEntityId>,
 ) -> Option<(Vec3, StableVoxelObjectRef)> {
-    let position = if let Some(terrain) = terrain {
-        let h = terrain.surface().ray_hit(
-            Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z),
-            Vec3f::new(ray.direction.x, ray.direction.y, ray.direction.z),
-            10_000.0,
-        )?;
-        Vec3::new(h.x, h.y, h.z)
-    } else {
-        ray.get_point(ray.intersect_plane(Vec3::ZERO, InfinitePlane3d::default())?)
-    };
+    let position = pointer_ground(ray, terrain)?;
     let tile = if terrain.is_some() {
         VoxelTileCoord::new(position.x.floor() as i32, position.z.floor() as i32)
     } else {

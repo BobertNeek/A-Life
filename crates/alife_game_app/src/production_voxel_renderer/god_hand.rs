@@ -299,6 +299,8 @@ pub(super) struct HandInteraction {
     pub(super) right_claimed: bool,
     #[cfg(feature = "gpu-runtime")]
     press_cursor: Option<Vec2>,
+    #[cfg(feature = "gpu-runtime")]
+    pub(super) right_press: Option<RightPress>,
     ground_drag: Option<GroundDrag>,
     ground_hover: bool,
     // Render-only, consumed once in PostUpdate. Never replace the terrain,
@@ -718,6 +720,7 @@ fn clear_transient_gestures(hand: &mut HandInteraction) {
     #[cfg(feature = "gpu-runtime")]
     {
         hand.press_cursor = None;
+        hand.right_press = None;
         hand.flick = None;
         hand.direct_prey_aim = None;
     }
@@ -1243,6 +1246,10 @@ pub(super) fn input(
 ) {
     #[cfg(feature = "gpu-runtime")]
     let (mut ux, mut dock) = care_ui;
+    // The desktop worker reclaims the runtime for button edges. Even in a
+    // detached world this sample expires here, never on a later update.
+    #[cfg(feature = "gpu-runtime")]
+    let right_press = hand.right_press.take();
     let Ok(window) = windows.single() else { return };
     let now = time.elapsed_secs_f64();
     #[cfg(feature = "gpu-runtime")]
@@ -1265,7 +1272,7 @@ pub(super) fn input(
         }
         adopt_restored_hold(&mut hand, runtime.runtime.world());
     }
-    hand.right_claimed = mouse.just_pressed(MouseButton::Right) && hand.held.is_some();
+    hand.right_claimed = mouse.just_pressed(MouseButton::Right) && (hand.held.is_some() || hand.right_claimed);
     #[cfg(feature = "gpu-runtime")]
     let press_cursor = hand.press_cursor.take().or_else(|| window.cursor_position());
     #[cfg(not(feature = "gpu-runtime"))]
@@ -1357,32 +1364,45 @@ pub(super) fn input(
             && !mouse.pressed(MouseButton::Left)
             && mouse.just_pressed(MouseButton::Right)
             && runtime.runtime.world().player_held_object().is_none();
-        let target = selection
-            .hovered
-            .filter(|s| creature_press && s.kind == StableVoxelRefKind::Creature)
-            .and_then(|s| s.stable_id.map(|id| (s, id)));
-        if let (Some((target, id)), Some(cursor)) = (target, window.cursor_position()) {
+        let target = right_press.filter(|_| creature_press).and_then(|press| {
+            let target = selection.hovered.filter(|s| s.kind == StableVoxelRefKind::Creature)?;
+            let id = target.stable_id?;
+            let world = runtime.runtime.world();
+            let body = world.entity(id)?;
+            if body.kind != WorldObjectKind::Agent
+                || body.organism_id.is_none()
+                || body.organism_id != frame.as_deref()?.current.object(id)?.organism_id
+                || body.consumed
+                || body.carried_by.is_some()
+            {
+                return None;
+            }
+            if press.lift {
+                grab_intent_target(Some(target), Some(world))?;
+            }
+            Some((target, id, press, body.position))
+        });
+        let mut carry_cursor = window.cursor_position();
+        if let Some((target, id, press, pos)) = target {
+            let cursor = press.origin;
             hand.pressed = None;
             hand.ground_drag = None;
             hand.stroke = None;
             hand.pending_pluck = None;
             selection.selected = Some(target);
-            if keyboard.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
-                let feet =
-                    runtime.runtime.world().entity(id).map(|o| Vec3::new(o.position.x, o.position.y, o.position.z));
+            if press.lift {
                 if runtime.runtime.begin_player_hold(id).is_ok() {
+                    carry_cursor = Some(press.at);
                     hand.pin(id);
                     hand.carry = CarryGesture::Right(cursor);
-                    hand.lifted_from = feet.map(|p| (cursor, p));
+                    hand.lifted_from = Some((cursor, Vec3::new(pos.x, pos.y, pos.z)));
                     hand.resume_follow_after_drop = follow.enabled && follow.target_stable_id == Some(id);
                     follow.enabled = false;
                 }
-            } else if let Some(pos) = runtime.runtime.world().entity(id).map(|o| o.position) {
-                if runtime.runtime.lead_by_hand(id, pos) {
-                    follow.enabled = false;
-                    hand.leading = Some(id);
-                    hand.lead_origin = Some(cursor);
-                }
+            } else if runtime.runtime.lead_by_hand(id, pos) {
+                follow.enabled = false;
+                hand.leading = Some(id);
+                hand.lead_origin = Some(cursor);
             }
         } else if let (Some(mut rub), Some(cursor)) = (hand.rub, window.cursor_position()) {
             if runtime.runtime.world().entity(rub.id).is_some_and(|o| o.kind == WorldObjectKind::Agent && !o.consumed) {
@@ -1435,9 +1455,7 @@ pub(super) fn input(
         advance_restored_hold(&mut hand, window.focused, window.cursor_position());
         let preserve_unentered_hold =
             !window.focused && !esc && hand.held.is_some_and(|id| hand.is_unentered_restored_hold(id));
-        let cancel = (!window.focused && !preserve_unentered_hold)
-            || esc
-            || hand.carry.released(&mouse, window.cursor_position());
+        let cancel = (!window.focused && !preserve_unentered_hold) || esc || hand.carry.released(&mouse, carry_cursor);
         if !cancel {
             adopt_reopened_chime(
                 &mut hand,
@@ -1468,7 +1486,7 @@ pub(super) fn input(
                 let natural_drop = window.focused && !esc;
                 let scoped_prey = terrain_prey_hold(hand.held, runtime.runtime.world());
                 let prior_direct = hand.direct_prey_aim.take();
-                let pointer_ground = hand.carry_ground(window.cursor_position()).map(|p| Vec3f::new(p.x, p.y, p.z));
+                let pointer_ground = hand.carry_ground(carry_cursor).map(|p| Vec3f::new(p.x, p.y, p.z));
                 if natural_drop
                     && !allows_prey_pointer_setdown(
                         scoped_prey,
@@ -1646,8 +1664,7 @@ pub(super) fn input(
                         }
                     }
                     if let Some(dock) = dock.as_deref_mut() {
-                        let paused = ux.as_deref().is_some_and(|ux| ux.settings.paused);
-                        orchard::show_tending(dock, runtime.runtime.world(), tile, receipt, paused);
+                        orchard::show_tending(dock, runtime.runtime.world(), tile, receipt);
                     }
                     if let Some(frame) = frame.as_deref_mut() {
                         frame.refresh_world_objects(runtime.runtime.world());
@@ -1669,7 +1686,7 @@ pub(super) fn input(
                         grip.direct = None;
                     }
                 }
-                let carry_ground = hand.carry_ground(window.cursor_position());
+                let carry_ground = hand.carry_ground(carry_cursor);
                 if let Some(p) = carry_ground.filter(|_| allows_held_motion(&mut hand, window.cursor_position())) {
                     let desired = Vec3f::new(p.x, p.y, p.z);
                     let terrain_bound = runtime.runtime.world().terrain().is_some();
@@ -2843,7 +2860,7 @@ mod tests {
         {
             let mut dock = care_dock::State::default();
             dock.last_gift = Some(previous);
-            orchard::show_tending(&mut dock, &world, tile, receipt, true);
+            orchard::show_tending(&mut dock, &world, tile, receipt);
             assert_eq!(dock.last_gift, Some(pear));
             assert_eq!(dock.garden_effect, Some((tile, receipt)));
             world.begin_player_hold(pear).unwrap();

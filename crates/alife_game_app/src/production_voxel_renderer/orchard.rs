@@ -9,7 +9,7 @@ mod planter;
 #[cfg(feature = "gpu-runtime")]
 mod wick_pot;
 #[cfg(feature = "gpu-runtime")]
-use alife_world::orchard::OrchardGesture;
+use alife_world::orchard::{OrchardGesture, OrchardReceipt, OrchardStage};
 use bevy::{a11y::AccessibilityNode, prelude::*};
 #[cfg(feature = "gpu-runtime")]
 pub(super) use wick_pot::{WickPot, WickReturn};
@@ -25,15 +25,18 @@ struct Signs {
     icons: [Handle<Image>; 6],
     #[cfg(feature = "gpu-runtime")]
     bed: Option<(VoxelTileCoord, OrchardGesture)>,
+    // Watch can mean waiting for a seed, a watered pear or a blocked harvest.
+    #[cfg(feature = "gpu-runtime")]
+    watch: Option<OrchardStage>,
     // A brief state change cue when Visit Bed leaves the hand on nearby soil.
     #[cfg(feature = "gpu-runtime")]
     nearby: Option<(VoxelTileCoord, f64)>,
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn publish_bed(world: &mut World, bed: Option<(VoxelTileCoord, OrchardGesture)>) {
+fn publish_bed(world: &mut World, bed: Option<(VoxelTileCoord, OrchardGesture)>, watch: Option<OrchardStage>) {
     let Some(signs) = world.get_resource::<Signs>() else { return };
-    if signs.bed == bed && signs.nearby.is_none() {
+    if signs.bed == bed && signs.watch == watch && signs.nearby.is_none() {
         return;
     }
     let hover = world.get_resource::<Fvr03ProductionVoxelSelectionResource>().and_then(|s| soil_tile(s.hovered));
@@ -57,9 +60,10 @@ fn publish_bed(world: &mut World, bed: Option<(VoxelTileCoord, OrchardGesture)>)
         (old, new, Some(at)) if old == new => signs.nearby.filter(|&(anchor, until)| anchor == at && now < until),
         _ => None,
     };
-    if signs.bed != bed || signs.nearby != nearby {
+    if signs.bed != bed || signs.watch != watch || signs.nearby != nearby {
         let mut signs = world.resource_mut::<Signs>();
         signs.bed = bed;
+        signs.watch = watch;
         signs.nearby = nearby;
     }
 }
@@ -68,7 +72,7 @@ fn publish_bed(world: &mut World, bed: Option<(VoxelTileCoord, OrchardGesture)>)
 pub(super) fn bed_hint(world: &World) -> Option<&'static str> {
     // Match the published tool, including while the worker owns the world.
     let signs = world.get_resource::<Signs>()?;
-    let (tile, gesture) = signs.bed?;
+    let (tile, _) = signs.bed?;
     let selection = world.get_resource::<Fvr03ProductionVoxelSelectionResource>()?;
     let at = soil_tile(selection.hovered)?;
     if soil_tile(selection.selected)? != tile
@@ -79,12 +83,59 @@ pub(super) fn bed_hint(world: &World) -> Option<&'static str> {
     {
         return None;
     }
+    bed_prompt(world, tile, BedCue::Hover)
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[derive(Clone, Copy)]
+pub(super) enum BedCue {
+    Hover,
+    Visit,
+    Tended(OrchardReceipt),
+}
+
+// A brief result for the bed the player just tended or visited can stay
+// visible as the pointer moves. Only the live toolbar can advance that cue.
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn bed_prompt(world: &World, tile: VoxelTileCoord, cue: BedCue) -> Option<&'static str> {
+    let signs = world.get_resource::<Signs>()?;
+    let (target, gesture) = signs.bed?;
+    let selected = world.get_resource::<Fvr03ProductionVoxelSelectionResource>()?.selected;
+    if tile != target || soil_tile(selected)? != tile {
+        return None;
+    }
+    let paused = world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.settings.paused);
+    let recent = !matches!(cue, BedCue::Hover);
     match gesture {
         OrchardGesture::Water => Some("The pear has sprouted. Click the water drop on the toolbar."),
         OrchardGesture::Pick => {
             Some("Hold the ripe pear to pick it. Click the pear on the toolbar to set it beside the bed.")
         }
-        _ => None,
+        OrchardGesture::Sow => recent.then_some("Click the sprout beside the satchel to plant a pear here."),
+        OrchardGesture::Watch => match signs.watch? {
+            OrchardStage::Ripe => Some("Ripe. Clear space beside the bed for the pear."),
+            _ if !paused && !recent => None,
+            OrchardStage::Seed if !matches!(cue, BedCue::Tended(OrchardReceipt::Sown)) => Some(if paused {
+                "Resume to let the pear sprout."
+            } else {
+                "Watch for a sprout, then click the water drop on the toolbar."
+            }),
+            OrchardStage::Seed => Some(if paused {
+                "Pear planted. Resume to let it sprout."
+            } else {
+                "Pear planted. Click the water drop once it sprouts."
+            }),
+            _ if matches!(cue, BedCue::Tended(OrchardReceipt::Sown)) => Some(if paused {
+                "Rain watered your new pear. Resume to let it ripen."
+            } else {
+                "Pear planted. Rain watered it."
+            }),
+            _ => Some(if paused {
+                "Watered. Resume to let the pear ripen."
+            } else {
+                "Watered. Hold the pear to pick it when it ripens."
+            }),
+        },
     }
 }
 
@@ -161,7 +212,12 @@ fn next_garden_step_matches_the_tool_for_the_selected_bed_under_the_hand() {
     let soil = VoxelTileCoord::new(93, 179);
     let here = Some(selected_soil(soil));
     let away = Some(selected_soil(VoxelTileCoord::new(94, 179)));
-    world.insert_resource(Signs { icons: default(), bed: Some((soil, OrchardGesture::Water)), nearby: None });
+    world.insert_resource(Signs {
+        icons: default(),
+        bed: Some((soil, OrchardGesture::Water)),
+        watch: None,
+        nearby: None,
+    });
     world.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: here, selected: here });
     assert!(bed_hint(&world).unwrap().contains("water drop"));
     world.resource_mut::<Signs>().bed = Some((soil, OrchardGesture::Watch));
@@ -176,6 +232,45 @@ fn next_garden_step_matches_the_tool_for_the_selected_bed_under_the_hand() {
 
 #[cfg(all(test, feature = "gpu-runtime"))]
 #[test]
+fn planting_and_visits_follow_the_visible_tool_through_pause_rain_and_harvest() {
+    let mut w = World::new();
+    let tile = VoxelTileCoord::new(4, 4);
+    let planted = BedCue::Tended(OrchardReceipt::Sown);
+    let here = Some(selected_soil(tile));
+    let mut ux = care_dock::tests::ux();
+    ux.settings.paused = true;
+    w.insert_resource(ux);
+    w.insert_resource(Signs { icons: default(), bed: None, watch: None, nearby: None });
+    w.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: None, selected: here });
+    let prompt = |w: &World, cue| bed_prompt(w, tile, cue).unwrap();
+
+    publish_bed(&mut w, Some((tile, OrchardGesture::Sow)), None);
+    assert!(prompt(&w, BedCue::Visit).contains("plant a pear here"));
+    publish_bed(&mut w, Some((tile, OrchardGesture::Watch)), Some(OrchardStage::Seed));
+    assert!(prompt(&w, planted).starts_with("Pear planted. Resume"));
+    assert!(prompt(&w, BedCue::Visit).contains("Resume to let the pear sprout"));
+    assert_eq!(bed_hint(&w), None, "hovering away must not pin a bed hint");
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = here;
+    assert!(bed_hint(&w).unwrap().contains("Resume"));
+    w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = false;
+    assert!(prompt(&w, planted).ends_with("once it sprouts."));
+    assert_eq!(bed_hint(&w), None);
+    publish_bed(&mut w, Some((tile, OrchardGesture::Water)), None);
+    assert!(prompt(&w, planted).contains("Click the water drop on the toolbar"));
+    w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+    publish_bed(&mut w, Some((tile, OrchardGesture::Watch)), Some(OrchardStage::Bud));
+    assert!(prompt(&w, planted).starts_with("Rain watered"));
+    assert!(prompt(&w, BedCue::Tended(OrchardReceipt::Watered)).starts_with("Watered. Resume"));
+    publish_bed(&mut w, Some((tile, OrchardGesture::Watch)), Some(OrchardStage::Ripe));
+    assert!(prompt(&w, BedCue::Visit).contains("Clear space"));
+    publish_bed(&mut w, Some((tile, OrchardGesture::Pick)), None);
+    assert!(prompt(&w, BedCue::Tended(OrchardReceipt::Watered)).contains("Hold the ripe pear"));
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = None;
+    assert_eq!(bed_prompt(&w, tile, planted), None);
+}
+
+#[cfg(all(test, feature = "gpu-runtime"))]
+#[test]
 fn garden_announces_a_new_action_once_with_the_hand_parked_below_the_bed() {
     use OrchardGesture::{Pick, Watch, Water};
     let mut world = World::new();
@@ -183,9 +278,9 @@ fn garden_announces_a_new_action_once_with_the_hand_parked_below_the_bed() {
     let tile = VoxelTileCoord::new(100, 182);
     let seed = Some(selected_soil(tile));
     let rail = Some(selected_soil(VoxelTileCoord::new(100, 183)));
-    world.insert_resource(Signs { icons: default(), bed: None, nearby: None });
+    world.insert_resource(Signs { icons: default(), bed: None, watch: None, nearby: None });
     world.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: rail, selected: seed });
-    let publish = |w: &mut World, step| publish_bed(w, Some((tile, step)));
+    let publish = |w: &mut World, step| publish_bed(w, Some((tile, step)), None);
     publish(&mut world, Watch);
     assert_eq!(bed_hint(&world), None);
     publish(&mut world, Water);
@@ -326,6 +421,8 @@ pub(super) fn spawn_tool(world: &mut World, parent: Entity) {
         #[cfg(feature = "gpu-runtime")]
         bed: None,
         #[cfg(feature = "gpu-runtime")]
+        watch: None,
+        #[cfg(feature = "gpu-runtime")]
         nearby: None,
     });
 }
@@ -334,7 +431,7 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
     #[cfg(feature = "gpu-runtime")]
     let armed = world.resource::<care_dock::State>().garden_armed;
     #[cfg(feature = "gpu-runtime")]
-    let mut bed = None;
+    let (mut bed, mut watch) = (None, None);
     #[cfg(feature = "gpu-runtime")]
     let art = {
         let blocked = debug
@@ -349,6 +446,15 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
                 match plan(r.runtime.world(), selected) {
                     Plan::Soil(tile, g) => {
                         bed = Some((tile, g));
+                        if g == OrchardGesture::Watch {
+                            let live = r.runtime.world();
+                            watch = live
+                                .ecology()
+                                .orchard_beds
+                                .iter()
+                                .find(|b| b.tile == tile)
+                                .map(|b| b.stage(live.tick()));
+                        }
                         gesture_art(g)
                     }
                     Plan::Offer(_) => (4, "Offer the nearest picked pear"),
@@ -370,7 +476,7 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
         None
     };
     #[cfg(feature = "gpu-runtime")]
-    publish_bed(world, bed);
+    publish_bed(world, bed, watch);
     if let Some((slot, label)) = art {
         for mut tip in world.query_filtered::<&mut Text, With<ToolTip>>().iter_mut(world) {
             ui_kit::set_text_if_changed(&mut tip, label);
@@ -407,40 +513,14 @@ pub(super) fn show_tending(
     dock: &mut care_dock::State,
     live: &alife_world::HeadlessWorld,
     tile: VoxelTileCoord,
-    receipt: alife_world::orchard::OrchardReceipt,
-    paused: bool,
+    receipt: OrchardReceipt,
 ) {
-    use alife_world::orchard::OrchardReceipt;
     dock.garden_effect = Some((tile, receipt));
-    let message = match receipt {
-        OrchardReceipt::Sown => {
-            if live.ecology().orchard_beds.iter().any(|bed| bed.tile == tile && bed.watered) {
-                "Pear planted. The rain has watered it."
-            } else {
-                "Pear planted. Click the water drop once it sprouts."
-            }
-        }
-        OrchardReceipt::Watered => "Watered. When it ripens, click the pear on the toolbar.",
-        OrchardReceipt::Watching => {
-            if live
-                .ecology()
-                .orchard_beds
-                .iter()
-                .any(|bed| bed.tile == tile && bed.stage(live.tick()) == alife_world::orchard::OrchardStage::Ripe)
-            {
-                "Ripe. Clear space beside the bed for the pear."
-            } else if paused {
-                "Growth is paused. Resume play to let the pear grow."
-            } else {
-                "Still growing. Come back when the fruit is ripe."
-            }
-        }
-        OrchardReceipt::Picked(id) => {
-            dock.pear_picked(live, tile, id);
-            return;
-        }
-    };
-    dock.garden_note(message);
+    if let OrchardReceipt::Picked(id) = receipt {
+        dock.pear_picked(live, tile, id);
+    } else {
+        dock.bed_notice(tile, BedCue::Tended(receipt));
+    }
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -524,13 +604,13 @@ pub(super) fn drive_with_shortcut(
             }
         } else if let (true, false, Plan::Return(tile)) = (tool, dock.garden_armed, p) {
             selection.selected = Some(selected_soil(tile));
-            dock.garden_note("Back at the garden. The button beside the satchel tends this bed.");
+            dock.bed_notice(tile, BedCue::Visit);
             follow.enabled = false;
             dock.hand_focus = Some(care_dock::HandFocus::bed(tile));
         } else if let Some(tile) = aim(&mut dock.garden_armed, tool && !commit_marker, commit_marker, soil) {
             match runtime.tend_player_orchard(tile) {
                 Ok(receipt) => {
-                    show_tending(dock, runtime.world(), tile, receipt, ux.settings.paused);
+                    show_tending(dock, runtime.world(), tile, receipt);
                     if receipt == alife_world::orchard::OrchardReceipt::Watching {
                         wick_pot::observe_watch(dock, runtime.world(), tile);
                     }

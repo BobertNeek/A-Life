@@ -550,6 +550,16 @@ fn placing_a_gift_keeps_the_recipient_selected_through_obstacles_and_setdown() {
 
 #[cfg(feature = "gpu-runtime")]
 fn portrait_press(start: Vec2) -> (App, Entity, WorldEntityId, WorldEntityId) {
+    portrait_button(start, MouseButton::Left, None, false)
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn portrait_button(
+    start: Vec2,
+    button: MouseButton,
+    end: Option<Vec2>,
+    tap: bool,
+) -> (App, Entity, WorldEntityId, WorldEntityId) {
     use bevy::camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo};
     use bevy::window::WindowEvent;
 
@@ -582,7 +592,7 @@ fn portrait_press(start: Vec2) -> (App, Entity, WorldEntityId, WorldEntityId) {
         },
         ..default()
     };
-    let end = camera.world_to_viewport(&pose, Vec3::new(1.5, 1.35, 0.)).unwrap();
+    let end = end.unwrap_or_else(|| camera.world_to_viewport(&pose, Vec3::new(1.5, 1.35, 0.)).unwrap());
     w.spawn((
         camera,
         pose,
@@ -593,18 +603,117 @@ fn portrait_press(start: Vec2) -> (App, Entity, WorldEntityId, WorldEntityId) {
     win.set_cursor_position(Some(end));
     let window = w.spawn((win, PrimaryWindow)).id();
     w.write_message(WindowEvent::MouseButtonInput(bevy::input::mouse::MouseButtonInput {
-        button: MouseButton::Left,
+        button,
         state: bevy::input::ButtonState::Pressed,
         window,
     }));
+    w.resource_mut::<ButtonInput<MouseButton>>().press(button);
+    if tap {
+        w.write_message(WindowEvent::MouseButtonInput(bevy::input::mouse::MouseButtonInput {
+            button,
+            state: bevy::input::ButtonState::Released,
+            window,
+        }));
+        w.resource_mut::<ButtonInput<MouseButton>>().release(button);
+    }
     w.write_message(WindowEvent::CursorMoved(bevy::window::CursorMoved {
         position: end,
         delta: Some(end - start),
         window,
     }));
-    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
     w.resource_mut::<god_hand::HandInteraction>().ground = Some(Vec3::ZERO);
     (app, window, world.entity_id("pressed").unwrap(), world.entity_id("end").unwrap())
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn right_drag_owns_the_pressed_head_or_ground_and_aims_at_the_endpoint() {
+    use bevy::ecs::system::RunSystemOnce;
+    let head = Vec2::new(400., 200.);
+    // From (0, 1.35, 3) this ray hits (0.75, 0, 0.75) on the test patch.
+    let ground = Vec2::new(466.66666, 320.);
+    for end in [None, Some(ground)] {
+        let (mut app, _, pressed, _) = portrait_button(head, MouseButton::Right, end, false);
+        let w = app.world_mut();
+        w.run_system_once(handle_fvr03_mouse_selection).unwrap();
+        let selection = w.resource::<Fvr03ProductionVoxelSelectionResource>();
+        assert_eq!(selection.hovered.unwrap().stable_id, Some(pressed));
+        assert_eq!(selection.selected, None);
+        let hand = w.resource::<god_hand::HandInteraction>();
+        assert!(hand.right_claimed);
+        let press = hand.right_press.unwrap();
+        assert!(press.origin.distance(head) < 0.001 && !press.lift);
+        if end.is_some() {
+            assert!(hand.ground.unwrap().distance(Vec3::new(0.75, 0., 0.75)) < 0.01);
+        } else {
+            assert_eq!(hand.ground, None);
+        }
+    }
+    let (mut app, _, _, _) = portrait_button(ground, MouseButton::Right, None, false);
+    app.update();
+    let selection = app.world().resource::<Fvr03ProductionVoxelSelectionResource>();
+    assert_eq!(selection.hovered.unwrap().kind, StableVoxelRefKind::Tile);
+    assert!(!app.world().resource::<god_hand::HandInteraction>().right_claimed);
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn right_button_uses_shift_at_press_and_expires_without_a_runtime() {
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::input::{
+        keyboard::{Key, KeyboardInput, NativeKey},
+        ButtonState,
+    };
+    use bevy::window::WindowEvent;
+    let origin = Vec2::new(400., 200.);
+    for (key_code, state, tap, lift) in [
+        (KeyCode::ShiftRight, ButtonState::Released, true, true),
+        (KeyCode::ShiftLeft, ButtonState::Released, false, true),
+        (KeyCode::ShiftLeft, ButtonState::Pressed, false, false),
+        (KeyCode::ShiftRight, ButtonState::Pressed, true, false),
+    ] {
+        let (mut app, window, pressed, _) = portrait_button(origin, MouseButton::Right, None, tap);
+        let w = app.world_mut();
+        if state.is_pressed() {
+            w.resource_mut::<ButtonInput<KeyCode>>().press(key_code);
+        }
+        w.write_message(WindowEvent::KeyboardInput(KeyboardInput {
+            key_code,
+            logical_key: Key::Unidentified(NativeKey::Unidentified),
+            state,
+            text: None,
+            repeat: false,
+            window,
+        }));
+        w.run_system_once(handle_fvr03_mouse_selection).unwrap();
+        assert_eq!(w.resource::<Fvr03ProductionVoxelSelectionResource>().hovered.unwrap().stable_id, Some(pressed));
+        let press = w.resource::<god_hand::HandInteraction>().right_press;
+        if tap && !lift {
+            assert_eq!(press, None, "released plain click must not start leading");
+        } else {
+            let press = press.unwrap();
+            assert_eq!(press.lift, lift);
+            assert_eq!(press.origin, origin);
+            assert_eq!(press.at == origin, tap, "motion after button-up cannot turn a tap into a drop");
+        }
+        w.run_system_once(god_hand::input).unwrap();
+        let hand = w.resource::<god_hand::HandInteraction>();
+        assert!(hand.right_press.is_none() && hand.held.is_none() && hand.leading.is_none());
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn right_press_cannot_retarget_from_outside_or_through_ui() {
+    for start in [Vec2::new(810., 200.), Vec2::new(400., 200.)] {
+        let (mut app, _, _, _) = portrait_button(start, MouseButton::Right, None, false);
+        if start.x == 400. {
+            app.world_mut().spawn(UiPointer::Pressed);
+        }
+        app.update();
+        assert_eq!(app.world().resource::<Fvr03ProductionVoxelSelectionResource>().hovered, None);
+        assert!(app.world().resource::<god_hand::HandInteraction>().right_claimed);
+    }
 }
 
 #[cfg(feature = "gpu-runtime")]

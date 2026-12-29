@@ -171,7 +171,9 @@ fn arrive(world: &mut World, destination: Destination) {
     };
     world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(orchard::selected_soil(tile));
     world.resource_mut::<Fvr04ProductionCreatureFollowResource>().enabled = false;
-    world.resource_mut::<care_dock::State>().hand_focus = Some(care_dock::HandFocus::bed(tile));
+    let mut dock = world.resource_mut::<care_dock::State>();
+    dock.hand_focus = Some(care_dock::HandFocus::bed(tile));
+    dock.bed_notice(tile, orchard::BedCue::Visit);
 }
 
 fn pointed_bed(world: &mut World) -> Option<VoxelTileCoord> {

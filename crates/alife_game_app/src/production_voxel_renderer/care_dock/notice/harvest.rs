@@ -223,7 +223,7 @@ mod tests {
                 Fvr03ProductionVoxelCreatureMarker { stable_id: id, tile },
             ))
             .id();
-        orchard::show_tending(&mut w.resource_mut::<State>(), &scene, bed, Picked(pear), true);
+        orchard::show_tending(&mut w.resource_mut::<State>(), &scene, bed, Picked(pear));
         super::super::sync(w, size, false);
         let button = w.query_filtered::<Entity, With<FindButton>>().single(w).unwrap();
         let control = *w.get::<Control>(button).unwrap();

@@ -38,24 +38,48 @@ pub(super) fn spawn(world: &mut World) {
     ));
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Aim {
+    window: Entity,
+    viewport: Rect,
+    cursor: Vec2,
+    center: Vec2,
+    goal: Vec2,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Sample {
     id: WorldEntityId,
+    organism: OrganismId,
+    key: alife_world::PhysicalTrackingKey,
     tick: u64,
     feet: Vec3f,
     yaw: f32,
-    goal: Vec2,
+    aim: Aim,
     blocked: bool,
 }
 
-fn observe(scene: &alife_world::HeadlessWorld, goal: Vec2, last: Option<Sample>, paused: bool) -> Option<Sample> {
-    if paused {
-        return None;
+impl Sample {
+    fn unchanged(&self, body: &alife_world::WorldObject, tick: u64, aim: Aim) -> bool {
+        self.id == body.id
+            && Some(self.organism) == body.organism_id
+            && self.key == body.tracking_key
+            && body.kind == WorldObjectKind::Agent
+            && !body.consumed
+            && body.carried_by.is_none()
+            && self.aim == aim
+            && tick >= self.tick
+            && self.feet == body.position
+            && self.yaw == body.body_yaw
     }
+}
+
+fn observe(scene: &alife_world::HeadlessWorld, aim: Aim, last: Option<Sample>) -> Option<Sample> {
     let id = scene.led_creature()?;
     let body = scene.entity(id)?;
+    let organism = body.organism_id?;
     let feet = body.position;
-    let delta = goal - Vec2::new(feet.x, feet.z);
+    let delta = aim.goal - Vec2::new(feet.x, feet.z);
     if delta.length() <= 0.2 {
         return None;
     }
@@ -64,7 +88,7 @@ fn observe(scene: &alife_world::HeadlessWorld, goal: Vec2, last: Option<Sample>,
     // Even a tiny step or a turn is progress. Render frames between world
     // ticks cannot establish a stall or dismiss one already observed.
     let blocked = last.is_some_and(|s| {
-        if s.id != id || s.feet != feet || s.yaw != yaw || s.goal.distance(goal) > 0.02 || tick < s.tick {
+        if !s.unchanged(body, tick, aim) {
             return false;
         }
         if tick == s.tick {
@@ -79,38 +103,97 @@ fn observe(scene: &alife_world::HeadlessWorld, goal: Vec2, last: Option<Sample>,
             !scene.route_segment_is_clear(feet, ahead)
         }
     });
-    Some(Sample { id, tick, feet, yaw, goal, blocked })
+    Some(Sample { id, organism, key: body.tracking_key, tick, feet, yaw, aim, blocked })
 }
 
-fn target(world: &mut World) -> Option<(Vec2, Vec2)> {
-    world.get_resource::<god_hand::HandInteraction>()?.leading?;
-    if world.resource::<State>().captured {
+fn target(world: &mut World) -> Option<(WorldEntityId, Option<Aim>)> {
+    let id = world.get_resource::<god_hand::HandInteraction>()?.leading?;
+    let buttons = world.get_resource::<ButtonInput<MouseButton>>()?;
+    if !buttons.pressed(MouseButton::Right)
+        || buttons.pressed(MouseButton::Left)
+        || buttons.just_released(MouseButton::Right)
+        || world.resource::<State>().captured
+        || !ordinary_world_input(world)
+    {
         return None;
     }
     let mut cameras = world.query_filtered::<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>();
-    let window = world.query_filtered::<&Window, With<PrimaryWindow>>().single(world).ok()?;
-    let (camera, pose) = cameras.single(world).ok()?;
-    let viewport = camera_navigation::game_viewport(window, Some(camera));
-    let cursor = camera_navigation::viewport_cursor(window, viewport);
-    let ground = world.resource::<god_hand::HandInteraction>().lead_ground(cursor)?;
-    let center = camera.world_to_viewport(pose, ground).ok()?;
-    let scale = world.get_resource::<bevy::ui::UiScale>().map_or(1., |s| s.0);
-    viewport.contains(center).then_some((center / scale, ground.xz()))
+    let (entity, window) = world.query_filtered::<(Entity, &Window), With<PrimaryWindow>>().single(world).ok()?;
+    let camera = cameras.single(world).ok();
+    let viewport = camera_navigation::game_viewport(window, camera.map(|(c, _)| c));
+    let cursor = camera_navigation::viewport_cursor(window, viewport)?;
+    // The hand can already be guiding a creature before the drag leaves its origin.
+    let aim = camera.and_then(|(camera, pose)| {
+        let ground = world.resource::<god_hand::HandInteraction>().lead_ground(Some(cursor))?;
+        let center = camera.world_to_viewport(pose, ground).ok()?;
+        let scale = world.get_resource::<bevy::ui::UiScale>().map_or(1., |s| s.0);
+        viewport.contains(center).then_some(Aim {
+            window: entity,
+            viewport,
+            cursor,
+            center: center / scale,
+            goal: ground.xz(),
+        })
+    });
+    Some((id, aim))
 }
 
-pub(super) fn sync(world: &mut World, hidden: bool, paused: bool) -> bool {
-    let aim = if hidden { None } else { target(world) };
-    let next = aim.and_then(|(_, goal)| {
-        let scene = world.get_non_send::<ProductionGpuBrainRuntimeResource>()?.runtime.world();
-        if scene.led_creature() != world.resource::<god_hand::HandInteraction>().leading {
+fn feedback(
+    world: &World,
+    id: WorldEntityId,
+    aim: Option<Aim>,
+    live: Option<&alife_world::HeadlessWorld>,
+) -> (Option<Sample>, bool) {
+    let last = world.resource::<State>().notice.lead.filter(|_| {
+        !world.get_resource::<ButtonInput<MouseButton>>().is_some_and(|b| b.just_pressed(MouseButton::Right))
+    });
+    if let Some(scene) = live {
+        if scene.led_creature() != Some(id) {
+            return (None, false);
+        }
+    } else if !world.get_resource::<ProductionGpuBrainAuthorityResource>().is_some_and(|a| a.telemetry.authoritative) {
+        return (None, false);
+    }
+    let frame = world.get_resource::<LiveBrainPresentationFrameResource>().map(|f| &f.current);
+    let next = aim.and_then(|aim| {
+        if let Some(scene) = live {
+            return observe(scene, aim, last);
+        }
+        // A worker frame can invalidate a stationary sample, never prove a blocked step.
+        let frame = frame?;
+        let body = frame.object(id)?;
+        if frame.organism(id).is_some_and(|row| !status_hud::valid_row(id, row.organism_id, row)) {
             return None;
         }
-        observe(scene, goal, world.resource::<State>().notice.lead, paused)
+        last.filter(|s| s.unchanged(body, frame.authoritative_world_tick.raw(), aim))
+    });
+    let sleeping = frame.is_some_and(|frame| {
+        let Some(row) = frame.organism(id) else { return false };
+        row.body.sleeping
+            && status_hud::valid_row(id, row.organism_id, row)
+            && row.object.carried_by.is_none()
+            && frame.object(id) == Some(&row.object)
+            && live.is_none_or(|s| {
+                s.tick() == frame.authoritative_world_tick
+                    && s.entity(id).is_some_and(|body| body.tracking_key == row.object.tracking_key)
+                    && s.organism_registry().get(row.organism_id).is_some_and(|r| {
+                        r.world_entity_id() == id && r.lifecycle().is_alive() && r.biochemistry().body.sleeping
+                    })
+            })
+    });
+    (next, sleeping)
+}
+
+pub(super) fn sync(world: &mut World, hidden: bool, paused: bool) -> (bool, bool) {
+    let held = if hidden { None } else { target(world) };
+    let (next, sleeping) = held.filter(|_| !paused).map_or((None, false), |(id, aim)| {
+        let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| r.runtime.world());
+        feedback(world, id, aim, live)
     });
     world.resource_mut::<State>().notice.lead = next;
     let stalled = next.is_some_and(|s| s.blocked);
-    paint(world, aim.map(|(p, _)| p), stalled);
-    stalled
+    paint(world, held.and_then(|(_, aim)| aim.map(|a| a.center)), stalled);
+    (stalled, sleeping)
 }
 
 fn paint(world: &mut World, center: Option<Vec2>, stalled: bool) {
@@ -142,36 +225,73 @@ mod tests {
         let id = scene.entity_id("walker").unwrap();
         let goal = Vec2::X * 4.;
         assert!(scene.lead_by_hand(id, Vec3f::new(goal.x, 0., goal.y)));
-        let mut last = observe(&scene, goal, None, false).unwrap();
+        let mut w = World::new();
+        let aim = Aim {
+            window: w.spawn_empty().id(),
+            viewport: Rect::new(0., 0., 640., 360.),
+            cursor: Vec2::new(300., 180.),
+            center: Vec2::new(300., 180.),
+            goal,
+        };
+        let mut last = observe(&scene, aim, None).unwrap();
         assert!(!last.blocked);
-        assert!(!observe(&scene, goal, Some(last), false).unwrap().blocked);
+        assert!(!observe(&scene, aim, Some(last)).unwrap().blocked);
         for _ in 0..60 {
             scene.try_advance_tick().unwrap();
-            let now = observe(&scene, goal, Some(last), false).unwrap();
+            let now = observe(&scene, aim, Some(last)).unwrap();
             if now.blocked {
                 break;
             }
             last = now;
         }
-        let now = observe(&scene, goal, Some(last), false).unwrap();
+        let now = observe(&scene, aim, Some(last)).unwrap();
         assert!(now.blocked && now.feet.x > 0.74);
         assert_eq!(now.feet, last.feet);
-        assert!(observe(&scene, goal, Some(now), false).unwrap().blocked);
-        let paused = observe(&scene, goal, Some(now), true);
-        assert!(paused.is_none());
-        assert!(!observe(&scene, goal, paused, false).unwrap().blocked);
+        assert!(observe(&scene, aim, Some(now)).unwrap().blocked);
+
+        w.init_resource::<State>();
+        w.resource_mut::<State>().notice.lead = Some(now);
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+        assert!(feedback(&w, id, Some(aim), None).0.is_none());
+        let mut telemetry = crate::GpuBrainAuthorityTelemetry::pending("N2048");
+        telemetry.authoritative = true;
+        w.insert_resource(ProductionGpuBrainAuthorityResource { telemetry });
+        w.resource_mut::<State>().notice.lead = Some(last);
+        assert!(!feedback(&w, id, Some(aim), None).0.unwrap().blocked);
+        assert!(feedback(&w, id, Some(aim), Some(&scene)).0.unwrap().blocked);
+        w.resource_mut::<State>().notice.lead = Some(now);
+        assert!(feedback(&w, id, Some(aim), None).0.unwrap().blocked);
+        for changed in [
+            Aim { goal: goal + Vec2::X * 0.001, ..aim },
+            Aim { cursor: aim.cursor + Vec2::X, ..aim },
+            Aim { window: w.spawn_empty().id(), ..aim },
+        ] {
+            assert!(feedback(&w, id, Some(changed), None).0.is_none());
+        }
+        assert!(feedback(&w, scene.entity_id("rock").unwrap(), Some(aim), None).0.is_none());
+        assert!(feedback(&w, id, None, None).0.is_none());
+        let tick = w.resource::<LiveBrainPresentationFrameResource>().current.authoritative_world_tick;
+        w.resource_mut::<LiveBrainPresentationFrameResource>().current.authoritative_world_tick = Tick::ZERO;
+        assert!(feedback(&w, id, Some(aim), None).0.is_none());
+        w.resource_mut::<LiveBrainPresentationFrameResource>().current.authoritative_world_tick = tick;
+        w.resource_mut::<State>().reset();
+        assert!(feedback(&w, id, Some(aim), None).0.is_none());
+        assert!(!feedback(&w, id, Some(aim), Some(&scene)).0.unwrap().blocked);
 
         let mut moving = last;
         moving.feet.x -= 0.0001;
-        assert!(!observe(&scene, goal, Some(moving), false).unwrap().blocked);
+        assert!(!observe(&scene, aim, Some(moving)).unwrap().blocked);
         let turning = Sample { yaw: last.yaw + 0.1, ..last };
-        assert!(!observe(&scene, goal, Some(turning), false).unwrap().blocked);
-        assert!(observe(&scene, Vec2::X * (now.feet.x + 0.1), Some(now), false).is_none());
-        assert!(!observe(&scene, Vec2::Y, Some(now), false).unwrap().blocked);
-        let clear = Sample { goal: Vec2::Y, ..last };
-        assert!(!observe(&scene, Vec2::Y, Some(clear), false).unwrap().blocked);
+        assert!(!observe(&scene, aim, Some(turning)).unwrap().blocked);
+        let close = Aim { goal: Vec2::X * (now.feet.x + 0.1), ..aim };
+        assert!(observe(&scene, close, Some(now)).is_none());
+        let side = Aim { goal: Vec2::Y, ..aim };
+        assert!(!observe(&scene, side, Some(now)).unwrap().blocked);
+        let clear = Sample { aim: side, ..last };
+        assert!(!observe(&scene, side, Some(clear)).unwrap().blocked);
         scene.stop_leading();
-        assert!(observe(&scene, goal, Some(now), false).is_none());
+        assert!(feedback(&w, id, Some(aim), Some(&scene)).0.is_none());
+        assert!(observe(&scene, aim, Some(now)).is_none());
     }
 
     #[test]

@@ -72,6 +72,13 @@ impl State {
     }
 
     #[cfg(feature = "gpu-runtime")]
+    pub(in super::super) fn bed_notice(&mut self, tile: VoxelTileCoord, cue: orchard::BedCue) {
+        // The garden publishes the current action beside the icon each frame.
+        self.notice.show("");
+        self.notice.bed = Some((tile, cue));
+    }
+
+    #[cfg(feature = "gpu-runtime")]
     pub(in super::super) fn watch_food(&mut self, id: WorldEntityId, world: &alife_world::HeadlessWorld) {
         // Looking through the fieldglass may resolve a saved harvest before
         // the Hand has offered anything this session. Start observing now.
@@ -183,6 +190,8 @@ pub(super) struct Feedback {
     offer: Option<(WorldEntityId, &'static str)>,
     #[cfg(feature = "gpu-runtime")]
     inspection: Option<(WorldEntityId, alife_world::PhysicalTrackingKey)>,
+    #[cfg(feature = "gpu-runtime")]
+    bed: Option<(VoxelTileCoord, orchard::BedCue)>,
     suggested_food: bool,
     text: std::sync::Arc<str>,
     when_paused: Option<std::sync::Arc<str>>,
@@ -210,6 +219,7 @@ impl Feedback {
         {
             self.offer = None;
             self.inspection = None;
+            self.bed = None;
             self.asleep = None;
             self.harvest = None;
             self.hearing.dismiss();
@@ -430,9 +440,9 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     let hidden = hidden || speech.is_some_and(|s| s.blocks_world_shortcuts());
     // The ground mark is part of the pointer. Contextual hints control the caption.
     #[cfg(feature = "gpu-runtime")]
-    let stalled = lead::sync(world, hidden, paused);
+    let (stalled, sleeping) = lead::sync(world, hidden, paused);
     #[cfg(not(feature = "gpu-runtime"))]
-    let stalled = false;
+    let (stalled, sleeping) = (false, false);
     #[cfg(feature = "gpu-runtime")]
     let recipient = harvest::sync(world, hidden);
     #[cfg(feature = "gpu-runtime")]
@@ -467,6 +477,12 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
                 }
             } else if stalled {
                 "Path blocked. Try leading around it."
+            } else if sleeping {
+                if size.x * (1. - 2. * inset) < 600. {
+                    "Guiding a sleeping creature. Release the right button."
+                } else {
+                    "You're guiding a sleeping creature. Release the right button to let go."
+                }
             } else {
                 "Release the right button to let go."
             })
@@ -545,8 +561,18 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     }
     #[cfg(feature = "gpu-runtime")]
     {
-        if message.is_empty() && !hidden && !world.resource::<State>().captured {
-            message = orchard::bed_hint(world).unwrap_or("");
+        if message.is_empty() && !hidden {
+            let dock = world.resource::<State>();
+            if let Some((tile, cue)) = dock.notice.bed.filter(|_| dock.notice.seconds > 0.) {
+                if orchard::soil_tile(world.resource::<Fvr03ProductionVoxelSelectionResource>().selected) == Some(tile)
+                {
+                    message = orchard::bed_prompt(world, tile, cue).unwrap_or("");
+                } else {
+                    world.resource_mut::<State>().notice.bed = None;
+                }
+            } else if !dock.captured {
+                message = orchard::bed_hint(world).unwrap_or("");
+            }
         }
         let dock = world.resource::<State>();
         let find = if message.is_empty() || dock.notice.seconds <= 0. {
@@ -615,6 +641,81 @@ mod tests {
         w.resource_mut::<god_hand::HandInteraction>().leading = None;
         sync(w, size, false);
         assert_eq!(caption(w), "");
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn a_bed_caption_yields_to_new_feedback_and_to_a_different_selection() {
+        let size = Vec2::new(640., 360.);
+        let mut app = super::super::tests::layout_app(size);
+        let w = app.world_mut();
+        let tile = VoxelTileCoord::new(4, 4);
+        w.resource_mut::<State>().bed_notice(tile, orchard::BedCue::Visit);
+        sync(w, size, false);
+        assert!(w.resource::<State>().notice.bed.is_none());
+        w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(orchard::selected_soil(tile));
+        w.resource_mut::<State>().bed_notice(tile, orchard::BedCue::Visit);
+        w.resource_mut::<State>().garden_note("No space beside this bed.");
+        sync(w, size, false);
+        assert!(w.resource::<State>().notice.bed.is_none());
+        assert_eq!(caption(w), "No space beside this bed.");
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn sleep_hint_follows_the_guided_body_and_yields_to_pause_and_release() {
+        use alife_core::BodyEventDelta;
+        let mut scene = super::super::tests::authoritative_world();
+        let id = scene.entity_id("agent").unwrap();
+        let awake = LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap();
+        let events = BTreeMap::from([(1, BodyEventDelta { sleep_recovery: 1., ..BodyEventDelta::zero() })]);
+        scene.try_advance_tick_with_body_events(&events).unwrap();
+        assert!(scene.lead_by_hand(id, Vec3f::new(1., 0., 0.)));
+        let size = Vec2::new(1280., 720.);
+        let mut app = super::super::tests::layout_app(size);
+        let w = app.world_mut();
+        let mut telemetry = crate::GpuBrainAuthorityTelemetry::pending("N2048");
+        telemetry.authoritative = true;
+        w.insert_resource(ProductionGpuBrainAuthorityResource { telemetry });
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+        w.init_resource::<god_hand::HandInteraction>();
+        w.resource_mut::<god_hand::HandInteraction>().leading = Some(id);
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+        let mut windows = w.query_filtered::<&mut Window, With<PrimaryWindow>>();
+        let mut window = windows.single_mut(w).unwrap();
+        window.focused = true;
+        window.set_cursor_position(Some(size * 0.5));
+        for width in [540., 1920.] {
+            sync(w, Vec2::new(width, 720.), false);
+            let hint = caption(w);
+            assert!(hint.is_ascii() && hint.contains("sleeping creature") && hint.contains("Release the right button"));
+            assert_eq!(hint.contains("to let go"), width == 1920.);
+        }
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        sync(w, size, false);
+        assert!(caption(w).contains("Paused") && !caption(w).contains("sleeping"));
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = false;
+        w.resource_mut::<god_hand::HandInteraction>().leading = scene.entity_id("unregistered");
+        sync(w, size, false);
+        assert_eq!(caption(w), "Release the right button to let go.");
+        w.resource_mut::<god_hand::HandInteraction>().leading = Some(id);
+        windows.single_mut(w).unwrap().focused = false;
+        sync(w, size, false);
+        assert!(!caption(w).contains("sleeping"));
+        windows.single_mut(w).unwrap().focused = true;
+        windows.single_mut(w).unwrap().set_cursor_position(None);
+        sync(w, size, false);
+        assert!(!caption(w).contains("sleeping"));
+        windows.single_mut(w).unwrap().set_cursor_position(Some(size * 0.5));
+        w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+        sync(w, size, false);
+        assert!(!caption(w).contains("sleeping"));
+        w.insert_resource(awake);
+        w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+        sync(w, size, false);
+        assert_eq!(caption(w), "Release the right button to let go.");
     }
 
     #[test]
