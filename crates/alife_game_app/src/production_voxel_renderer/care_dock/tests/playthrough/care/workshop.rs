@@ -14,6 +14,8 @@ pub(super) enum Step {
     Joints,
     Clips,
     Keyframe,
+    RemovedKey([u8; 32]),
+    RestoredKey,
     Create,
     Ball,
     GrabBall,
@@ -35,6 +37,16 @@ pub(super) enum Step {
     CorrectName,
     ConfirmName,
     Named,
+}
+
+// The form bank is only committed when switching forms or saving. Include
+// the model on the canvas, just like Create ball does.
+fn studio_family(w: &mut World) -> bevy_ferracotta::ferracotta_core::CreatureBlueprint {
+    let mut bank = w.resource::<bevy_ferracotta::StudioFormBank>().clone();
+    let active =
+        w.query_filtered::<&CreatureBlueprintComponent, With<bevy_ferracotta::StudioCreatureRoot>>().single(w).unwrap();
+    bank.store_current(&active.blueprint);
+    bank.pack_for_save()
 }
 
 fn station(w: &World, kind: &str) -> Vec3 {
@@ -174,7 +186,7 @@ impl Walk {
                     Create
                 }
             }
-            Joints | Clips | Keyframe => {
+            Joints | Clips | Keyframe | RemovedKey(_) | RestoredKey => {
                 c.button = None;
                 assert!(studio && paused(w) && dressing.eggs.is_empty());
                 if self.frames < 5 {
@@ -200,6 +212,41 @@ impl Walk {
                     Keyframe => {
                         assert!(button(w, "Show working pose").is_finite());
                         shot(w, "13b-rig-clip");
+                        let bank = w.resource::<bevy_ferracotta::StudioFormBank>();
+                        let form = bank.get_form(bank.active_form);
+                        let clip = &form.design.rig.as_ref().unwrap().animations[0];
+                        if clip.keys.len() < 2 {
+                            c.click(button(w, "Build"));
+                            return Stage::Workshop(Create);
+                        }
+                        let key = clip.keys.iter().find(|k| k.time > 0.).unwrap();
+                        let family = &w.resource::<WorkshopCard>().family;
+                        let program = serde_json::to_vec(&serde_json::json!({
+                            "version": 1, "expected_digest": family.digest_hex(), "form": bank.active_form,
+                            "operations": [{"op": "rig", "edit": {"op": "delete_key", "name": clip.name, "time": key.time}}]
+                        })).unwrap();
+                        let edited = bevy_ferracotta::ferracotta_core::edit::apply(family, &program, |_| {
+                            Err("unexpected part".into())
+                        })
+                        .unwrap();
+                        assert!(edited.blueprint != *family, "deleting a key must change the clip");
+                        std::fs::write(w.resource::<Run>().folder.join("mouse-clip.json"), program).unwrap();
+                        c.click(button(w, "Delete key"));
+                        RemovedKey(edited.blueprint.digest())
+                    }
+                    RemovedKey(expected) => {
+                        let edited = studio_family(w);
+                        assert_eq!(edited.digest(), expected, "mouse edit disagreed with the same CLI operation");
+                        eprintln!("Studio mouse delete key family {}", edited.digest_hex());
+                        shot(w, "13c-rig-edit");
+                        c.tap(KeyCode::ControlLeft);
+                        c.tap(KeyCode::KeyZ);
+                        RestoredKey
+                    }
+                    RestoredKey => {
+                        let restored = studio_family(w);
+                        assert!(restored == w.resource::<WorkshopCard>().family, "undo changed the source family");
+                        eprintln!("Studio undo family {}", restored.digest_hex());
                         c.click(button(w, "Build"));
                         Create
                     }
@@ -211,9 +258,11 @@ impl Walk {
                 if self.frames < 4 {
                     return wait;
                 }
-                if let Some(card) = w.get_resource::<WorkshopCard>() {
-                    let bank = w.resource::<bevy_ferracotta::StudioFormBank>();
-                    assert!(bank.pack_for_save() == card.family, "previewing a clip changed the editable card");
+                if w.contains_resource::<WorkshopCard>() {
+                    assert!(
+                        studio_family(w) == w.resource::<WorkshopCard>().family,
+                        "Studio changed the editable card"
+                    );
                 }
                 c.click(button(w, "Create ball"));
                 Ball

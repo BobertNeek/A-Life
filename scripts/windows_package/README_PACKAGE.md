@@ -24,17 +24,20 @@ Ferracotta install.
 
 Choose **Play** to enter the island. Click a creature, then click its portrait
 to get closer. Hold the left button and rub side to side to pet it. Hold the
-right button to lead it and release to let go. **Space** pauses and resumes
-play. Open **?** for the field guide and your current keys.
+right button to lead it and release to let go. Click **Pause** or press
+**Space** to stop the clock. Pick a speed and click **Resume** to play.
+Open **?** for the field guide and your current keys.
 
 - Open the apple to offer food. The creature decides whether to eat. Use
   **? → Care → Find last gift** to check where an offering went.
+- Open the speech bubble, type a word and press **Enter**. When a creature
+  hears you, click **Find listener** to see how it responds.
 - Click open soil, then the garden tool. Use it again to water the sprout
   and harvest a ripe pear. Select a nearby creature to offer the harvest.
 - Use **? → Island → Find Studio**, click the building, then choose **Create
   ball**. Use **Find Kiln** on the same guide page and click the Kiln.
   Choose the ball, **Load ball** and **Fire**. Click the newborn’s portrait
-  after the close-up.
+  after the close-up or click its name to rename it.
 - Open **Shaper** (**F9** by default) to build, lay paths or reshape terrain.
   Use the curved arrows to undo and redo a change.
 
