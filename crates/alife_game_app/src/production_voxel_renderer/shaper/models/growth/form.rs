@@ -5,6 +5,9 @@ use super::ease;
 use bevy::{mesh::VertexAttributeValues::Float32x3, prelude::*};
 use std::ops::Range;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Default)]
 pub(super) struct Form {
     rest: Vec<Vec3>,
@@ -51,7 +54,7 @@ struct Bud {
     vertices: Range<usize>,
     parent: Link,
     center: Vec3,
-    start: f32,
+    opening: Range<f32>,
     fruit: bool,
 }
 
@@ -112,8 +115,10 @@ impl Form {
     fn island(&mut self, vertices: Range<usize>, sides: usize, fruit: bool) -> Option<()> {
         let pts = &self.rest[vertices.clone()];
         if fruit || (sides == 2 && pts.len() == 7) {
-            let center = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
-            self.buds.push(Bud { vertices, parent: Link::default(), center, start: 0., fruit });
+            // Attach the middle fold (UV 0.5, 0.5), away from the spray's
+            // transparent margins.
+            let center = if fruit { pts.iter().copied().sum::<Vec3>() / pts.len() as f32 } else { pts[3] };
+            self.buds.push(Bud { vertices, parent: Link::default(), center, opening: 0.0..0.0, fruit });
             return Some(());
         }
         if sides < 4 || pts.len() < 2 * sides || !pts.len().is_multiple_of(sides) {
@@ -175,7 +180,7 @@ impl Form {
                 continue;
             }
             let base = self.joints[branch.rings.start];
-            let (link, ready) = nearest(&self.joints, older, base, |b| {
+            let (link, ready, _) = nearest(&self.joints, older, base, |b| {
                 b.part == Part::Trunk
                     || (branch.part != Part::Root && b.part == Part::Branch && b.thickness > branch.thickness * 1.25)
             })?;
@@ -190,7 +195,7 @@ impl Form {
             };
         }
         for (i, bud) in self.buds.iter_mut().enumerate() {
-            let (link, ready) = nearest(&self.joints, &self.limbs, bud.center, |b| {
+            let (link, ready, limb) = nearest(&self.joints, &self.limbs, bud.center, |b| {
                 if bud.fruit {
                     b.part == Part::Stalk
                 } else {
@@ -199,8 +204,17 @@ impl Form {
             })?;
             bud.parent = link;
             let delay = (i as f32 * 0.618_034).fract();
-            bud.start =
-                if bud.fruit { 0.81 + 0.065 * delay } else { (ready.max(0.295) + 0.022 + 0.24 * delay).min(0.855) };
+            let (start, duration) = if bud.fruit {
+                (0.81 + 0.065 * delay, 0.17)
+            } else if limb.part == Part::Branch && delay < 0.125 {
+                // A small first flush travels with the extending tip. The
+                // branch sets the wave and individual sprays open in turn.
+                let phase = (limb.rings.start as f32 * 0.618_034).fract();
+                ((limb.start + 0.05).max(0.30) + 0.055 * phase + 0.30 * delay, 0.095)
+            } else {
+                ((ready.max(0.295) + 0.022 + 0.24 * delay).min(0.855), 0.17)
+            };
+            bud.opening = start..(start + duration).min(1.);
         }
         Some(())
     }
@@ -236,16 +250,19 @@ impl Form {
                 }
             }
         }
+        // Pin the fold to live wood through the seed-leaf handoff. Once
+        // sprays overlap, ease them out to their original canopy offsets.
+        let spread = span * ease(t, 0.56, 0.75);
         for bud in &self.buds {
             let anchor = bud.parent.at(&self.live);
-            let open = ease(t, bud.start, (bud.start + 0.17).min(1.));
+            let open = ease(t, bud.opening.start, bud.opening.end);
             let range = bud.vertices.clone();
             if open == 0. {
                 self.positions[range].fill(anchor.to_array());
                 continue;
             }
-            let spread = if bud.fruit { open } else { span * open };
-            let center = anchor + (bud.center - bud.parent.at(&self.joints)) * spread;
+            let offset = if bud.fruit { open } else { spread * open };
+            let center = anchor + (bud.center - bud.parent.at(&self.joints)) * offset;
             let size = if bud.fruit { open } else { open * (0.42 + 0.58 * span) };
             for j in range {
                 let d = self.rest[j] - bud.center;
@@ -257,9 +274,13 @@ impl Form {
     }
 }
 
-// A leaf can appear only once its attachment exists. Lower shoots can be
-// in leaf while upper limbs are still putting out bare tips.
-fn nearest(joints: &[Vec3], limbs: &[Limb], base: Vec3, include: impl Fn(&Limb) -> bool) -> Option<(Link, f32)> {
+// The live path ends at the moving tip until it reaches the authored link.
+fn nearest<'a>(
+    joints: &[Vec3],
+    limbs: &'a [Limb],
+    base: Vec3,
+    include: impl Fn(&Limb) -> bool,
+) -> Option<(Link, f32, &'a Limb)> {
     let mut min = f32::INFINITY;
     let mut result = None;
     for b in limbs.iter().filter(|b| include(b)) {
@@ -276,7 +297,7 @@ fn nearest(joints: &[Vec3], limbs: &[Limb], base: Vec3, include: impl Fn(&Limb) 
                     b.start + (b.end - b.start) * (0.16 + 0.84 * u)
                 };
                 min = d;
-                result = Some((link, ready));
+                result = Some((link, ready, b));
             }
         }
     }

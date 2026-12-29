@@ -1,6 +1,6 @@
 use super::*;
 
-fn model(kind: &str) -> Vec<(String, Mesh)> {
+pub(super) fn model(kind: &str) -> Vec<(String, Mesh)> {
     let row = alife_world::island_dressing::island_dressing().iter().find(|r| r.kind == kind).unwrap();
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(&row.asset);
     let glb = bevy::gltf::gltf::Gltf::from_slice(&std::fs::read(file).unwrap()).unwrap();
