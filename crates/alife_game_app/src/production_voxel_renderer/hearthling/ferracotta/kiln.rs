@@ -156,6 +156,13 @@ impl Kiln {
             .map(|form| (ball, Arc::downgrade(form)));
         format!("Clay ball #{} {action}.", ball.raw())
     }
+    fn studio_target(&self, w: &HeadlessWorld, piece: u64, dropped: Option<WorldEntityId>) -> Option<WorldEntityId> {
+        // Create ball leaves the original beside the copy. Reopen the accepted
+        // design while it is still here, unless the player brought another ball.
+        dropped
+            .or_else(|| self.latest_ball(w).filter(|&id| selectable(w, id) && nearest_station(w, id) == Some(piece)))
+            .or_else(|| at_station(w, piece))
+    }
     fn latest_ball(&self, world: &HeadlessWorld) -> Option<WorldEntityId> {
         let (id, design) = self.last_studio.as_ref()?;
         let egg = world.island_dressing_state()?.eggs.get(&id.raw())?;
@@ -269,7 +276,7 @@ fn open(
             Some(furnace::Screen::open(&kiln, r.runtime.world(), piece, dropped, loaded, &library.0[0].adult));
         return;
     }
-    let id = dropped.or_else(|| at_station(w, piece));
+    let id = kiln.studio_target(w, piece, dropped);
     let design = if let Some(id) = id {
         let Some(egg) = s.eggs.get(&id.raw()) else { return };
         let bp = egg.form.as_ref().unwrap_or(&library.0[0].adult).as_ref().clone();

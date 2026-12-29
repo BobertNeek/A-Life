@@ -836,6 +836,39 @@ mod tests {
     }
 
     #[test]
+    fn reopening_studio_edits_the_local_copy_without_overwriting_its_source() {
+        let (mut w, studio, furnace, form) = workshop();
+        let mut kiln = Kiln::default();
+        let original = w.create_studio_ball(studio, form.clone()).unwrap();
+        assert!(w.load_station_ball(original, studio));
+        let copy = w.create_studio_ball(studio, Arc::new((*form).clone())).unwrap();
+        kiln.studio_success(&w, copy, "created");
+        assert!(w.reserve_clay_ball(None));
+
+        assert_eq!(at_station(&w, studio), Some(original));
+        assert_eq!(kiln.studio_target(&w, studio, Some(original)), Some(original));
+        let target = kiln.studio_target(&w, studio, None).unwrap();
+        assert_eq!(target, copy);
+        assert!(w.load_station_ball(target, studio));
+        let mut edited = (*form).clone();
+        edited.variants.as_mut().unwrap().baby.coat.primary_rgb = [20, 40, 80];
+        w.accept_clay_form(target, edited).unwrap();
+        kiln.studio_success(&w, target, "updated");
+        assert!(w.reserve_clay_ball(None));
+
+        let eggs = &w.island_dressing_state().unwrap().eggs;
+        assert!(Arc::ptr_eq(eggs[&original.raw()].form.as_ref().unwrap(), &form));
+        let updated = eggs[&copy.raw()].form.as_ref().unwrap();
+        assert_eq!(updated.variants.as_ref().unwrap().baby.coat.primary_rgb, [20, 40, 80]);
+        assert_eq!(Screen::open(&kiln, &w, furnace, None, None, &form).selected, Some(copy));
+
+        // Returning to the Studio must not pull the copy back from the Kiln.
+        assert!(w.load_station_ball(copy, furnace));
+        assert!(w.reserve_clay_ball(None));
+        assert_eq!(kiln.studio_target(&w, studio, None), Some(original));
+    }
+
+    #[test]
     fn create_while_editing_then_update_the_original_tracks_the_exact_studio_result() {
         let (mut w, studio, piece, form) = workshop();
         let mut kiln = Kiln::default();
