@@ -135,6 +135,17 @@ impl Tending {
                 format!("{outcome} / {}% / {hint}", self.percent)
             });
         }
+        if let Some(root) = &self.root {
+            return Some(if self.percent < 100 {
+                let hint = if held { "Keep holding" } else { "Hold to tend" };
+                format!("{} / {}% grown\n{hint}", root.name, self.percent)
+            } else if let Some(landing) = root.loose {
+                let hint = if held { "Release" } else { "Esc then drag" };
+                format!("{} / Fully grown\n{} / {hint}", root.name, care_dock::food_name(landing.variety))
+            } else {
+                format!("{} / Fully grown", root.name)
+            });
+        }
         let mut text = if self.planted == 0 { String::new() } else { format!("Planted {} / ", self.planted) };
         if self.percent == 100 {
             text.push_str(if held { "Grown here / Release" } else { "Fully grown here" });
@@ -149,6 +160,15 @@ impl Tending {
 #[cfg(test)]
 pub(super) fn hint(t: &Tray) -> String {
     layout(t, Vec2::new(1920., 1080.)).into_iter().find(|b| b.style == Style::Hint).unwrap().label
+}
+
+// A compact satchel extends across the corner shortcut. The same decision
+// must exclude its hit area before the dock receives the mouse press.
+pub(super) fn interactive_layout(t: &Tray, size: Vec2, dock: Option<&care_dock::State>) -> Vec<Tile> {
+    if !t.open && dock.is_some_and(care_dock::State::picker_open) {
+        return Vec::new();
+    }
+    layout(t, size)
 }
 
 pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
@@ -387,13 +407,15 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
         add(358., 144., 39., 37., Button, "", "all_parts", Some(Action::Grid), t.grid, "Snap to grid   G");
     }
     let message = t.tending.as_ref().and_then(|g| g.caption(t.down)).unwrap_or_else(|| {
-        if t.status.is_empty() {
-            hint
-        } else {
+        if !t.status.is_empty() {
             t.status.clone()
+        } else if t.down && t.tend_only {
+            "Release to finish tending".into()
+        } else {
+            hint
         }
     });
-    let dropped = t.tending.as_ref().is_some_and(|g| g.dropped.is_some());
+    let dropped = t.tending.as_ref().and_then(Tending::landing).is_some();
     add(404., 143., 306., 39., Hint, &message, "", None, dropped, "");
     tiles
 }
@@ -448,6 +470,7 @@ pub(super) fn draw(world: &mut World) {
     let visible = world.get_resource::<creature_grounding::SelectedTerrain>().is_some_and(|t| island::is_v2(&t.0))
         && !world.get_resource::<hearthling::ferracotta::kiln::Kiln>().is_some_and(|w| w.active())
         && !world.get_resource::<StudioSession>().is_some_and(StudioSession::is_open)
+        && !world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some())
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state);
     let ui = world.get_resource::<bevy::ui::UiScale>().map_or(1., |s| s.0);
     let size = win.size() / ui;
@@ -457,11 +480,14 @@ pub(super) fn draw(world: &mut World) {
         t.handoff = None;
         if let Some(g) = &mut t.tending {
             g.dropped = None;
+            if let Some(root) = &mut g.root {
+                root.loose = None;
+            }
         }
     }
     let t = world.resource::<Tray>();
     let scale = if t.open { factor(size) } else { 1. };
-    let mut tiles = if visible { layout(t, size) } else { vec![] };
+    let mut tiles = if visible { interactive_layout(t, size, world.get_resource()) } else { vec![] };
     let hover = cursor.and_then(|p| tiles.iter().rposition(|b| b.rect.contains(p / ui) && b.action.is_some()));
     if let Some(tip) = hover.map(|i| tiles[i].tip).filter(|tip| !tip.is_empty()) {
         if let Some(h) = tiles.iter_mut().find(|b| b.style == Style::Hint) {
@@ -473,7 +499,7 @@ pub(super) fn draw(world: &mut World) {
     let landing = if t.open {
         t.tending
             .as_ref()
-            .and_then(|g| g.dropped)
+            .and_then(Tending::landing)
             .filter(|_| t.tab == Tab::Grow && !t.block && tiles.iter().any(|b| b.style == Style::Hint && b.lit))
     } else {
         t.landing()

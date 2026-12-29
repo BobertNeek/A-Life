@@ -81,8 +81,20 @@ struct GrowthStep {
     last_entity: u64,
 }
 
+// Within the smallest brush, even for an off-grid seed at the corner of a grid cell.
+// Widening a brush must never turn open ground into a tend target.
+const ROOT_REACH: f32 = 0.72;
+
+struct PlantRoot {
+    id: u64,
+    base: Vec2,
+    name: String,
+    loose: Option<Landing>,
+}
+
 #[derive(Default)]
 struct Tending {
+    root: Option<PlantRoot>,
     planted: u64,
     area: Option<GrowArea>,
     plants: Vec<u64>,
@@ -91,10 +103,14 @@ struct Tending {
 }
 
 impl Tending {
-    // Match advance_shaping: only unfinished plants, irrespective of the
-    // selected species. Keep their IDs through completion and passive growth.
+    fn landing(&self) -> Option<Landing> {
+        self.dropped.or_else(|| self.root.as_ref()?.loose)
+    }
+
     fn follow(&mut self, v: &Village, area: GrowArea) {
-        if self.area == Some(area) {
+        // Both gestures accelerate the entire area. Painting reports the
+        // slowest plant, while a resumed hold reports just the chosen root.
+        if self.root.is_some() || self.area == Some(area) {
             return;
         }
         self.area = Some(area);
@@ -107,6 +123,11 @@ impl Tending {
     }
 
     fn finish_growth(&mut self, v: &Village, world: &HeadlessWorld, step: Option<GrowthStep>) {
+        if let Some(root) = &mut self.root {
+            if root.loose.is_some_and(|drop| !drop.present(world)) {
+                root.loose = None;
+            }
+        }
         self.refresh(v);
         if self.dropped.is_some_and(|drop| !drop.present(world)) {
             self.dropped = None;
@@ -175,6 +196,10 @@ pub(super) struct Tray {
     pending: Option<Shape>,
     growth: Option<GrowArea>,
     tending: Option<Tending>,
+    // A hold begun on a root is never a painting or uprooting stroke.
+    // Keep that intent even if the pointer leaves the plant between ticks.
+    tend_only: bool,
+    root_hit: Option<(Vec2, u64, Option<u64>)>,
     handoff: Option<(Landing, f64)>,
     elapsed: f32,
     last_update: Option<f64>,
@@ -219,6 +244,8 @@ impl Default for Tray {
             pending: None,
             growth: None,
             tending: None,
+            tend_only: false,
+            root_hit: None,
             handoff: None,
             elapsed: 0.,
             last_update: None,
@@ -334,6 +361,7 @@ impl Tray {
     }
     fn reset(&mut self) {
         self.down = false;
+        self.tend_only = false;
         self.stroke = false;
         self.last = None;
         self.firing = None;
@@ -345,10 +373,11 @@ impl Tray {
         self.status.clear();
         self.blocked_placement = None;
         self.tending = None;
+        self.root_hit = None;
         self.handoff = None;
     }
     fn landing(&self) -> Option<Landing> {
-        self.tending.as_ref().and_then(|g| g.dropped).or_else(|| self.handoff.map(|(drop, _)| drop))
+        self.tending.as_ref().and_then(Tending::landing).or_else(|| self.handoff.map(|(drop, _)| drop))
     }
     fn remember_landing(&mut self, drop: Landing) {
         self.handoff = Some((drop, self.last_update.unwrap_or_default() + 8.));
@@ -504,6 +533,60 @@ impl Tray {
         point
     }
 
+    fn leave_root(&mut self) {
+        if self.tending.as_ref().is_some_and(|g| g.root.is_some()) {
+            if let Some(drop) = self.tending.take().and_then(|g| g.landing()) {
+                self.remember_landing(drop);
+            }
+        }
+    }
+
+    fn inspect_root(&mut self, world: &HeadlessWorld, at: Vec2) -> bool {
+        let Some(v) = world.island_dressing_state().and_then(|s| s.village.as_deref()) else {
+            self.leave_root();
+            return false;
+        };
+        // Progress advances without a design revision. Cache misses too, and
+        // refresh just the pointed plant from the live village after each step.
+        let id = match self.root_hit {
+            Some((p, revision, hit)) if p == at && revision == v.revision => hit,
+            _ => {
+                let hit = v
+                    .pieces
+                    .iter()
+                    .filter_map(|(&id, p)| {
+                        let d = at.distance_squared(Vec2::new(p.x, p.z));
+                        (d <= ROOT_REACH * ROOT_REACH && p.plant()).then_some((id, d))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(id, _)| id);
+                self.root_hit = Some((at, v.revision, hit));
+                hit
+            }
+        };
+        let Some((id, plant)) = id.and_then(|id| v.pieces.get(&id).map(|plant| (id, plant))) else {
+            self.leave_root();
+            return false;
+        };
+        let g = self.tending.get_or_insert_default();
+        if g.root.as_ref().is_none_or(|r| r.id != id) {
+            let dropped = g.dropped.filter(|drop| drop.plant == id);
+            // An existing fruit is a location, never a new drop receipt.
+            // Witness once on entry so a moved item cannot re-arm in place.
+            let loose = if dropped.is_none() && !v.growth.contains_key(&id) {
+                world.entity_id(&format!("village-fruit-{id}")).and_then(|fruit| Landing::witness(world, id, fruit))
+            } else {
+                None
+            };
+            let root = PlantRoot { id, base: Vec2::new(plant.x, plant.z), name: tray::name(&plant.kind), loose };
+            *g = Tending { root: Some(root), plants: vec![id], dropped, ..default() };
+            g.refresh(v);
+            self.handoff = None;
+            self.status.clear();
+        }
+        true
+    }
+
     fn aim(&mut self, world: &alife_world::HeadlessWorld, pos: Vec3, press: bool, alternate: bool) {
         self.pointer = Some(pos);
         let center = [pos.x, pos.z];
@@ -603,6 +686,24 @@ impl Tray {
             }
             Tool::Grow(i) => {
                 let erase = self.erase || alternate;
+                if erase {
+                    self.leave_root();
+                } else if !self.down || press || self.tend_only {
+                    // Only a stroke starting on a root can resume. A painting
+                    // drag crossing a plant keeps its normal spacing and Undo.
+                    if self.inspect_root(world, pos.xz()) {
+                        if self.down {
+                            self.tend_only = true;
+                            self.growth = Some((center, self.radius));
+                            self.last.get_or_insert(pos);
+                        }
+                        return;
+                    }
+                }
+                if self.tend_only {
+                    self.growth = None;
+                    return;
+                }
                 if !self.down {
                     return;
                 }
@@ -809,6 +910,7 @@ fn input(
         }
     }
     let Some(cursor) = press_at.or_else(|| win.cursor_position()) else {
+        t.leave_root();
         if t.down || finishing {
             t.interrupt();
         }
@@ -816,12 +918,13 @@ fn input(
     };
     let scale = ui.map_or(1., |s| s.0);
     let size = Vec2::new(win.width(), win.height()) / scale;
-    let layout = tray::layout(&t, size);
+    let layout = tray::interactive_layout(&t, size, travel.dock.as_deref());
     let hit = layout.iter().rev().find(|b| b.rect.contains(cursor / scale));
     if hit.is_some() || (t.open && controls.iter().any(|p| *p != UiPointer::None)) {
         t.block = true;
         t.pointer = None;
         t.preview = None;
+        t.leave_root();
         // Crossing UI ends the stroke. Never join the points on opposite
         // sides of the tray, even if the mouse stays down throughout.
         if t.down || finishing {
@@ -857,6 +960,7 @@ fn input(
         camera.viewport_to_world(pose, cursor).ok()
     });
     let Some(ray) = ray else {
+        t.leave_root();
         if t.down || finishing {
             t.reset();
         }
@@ -904,6 +1008,7 @@ fn input(
         ground
     };
     let Some(mut pos) = point else {
+        t.leave_root();
         if t.down || finishing {
             t.reset();
         }
@@ -913,6 +1018,16 @@ fn input(
         pos = t.surface_point(terrain.0.surface(), pos);
     }
     t.pointer = Some(pos);
+    // The worker can be away for several frames. Retire a stale hint
+    // immediately, even on a release that won't call aim again this frame.
+    if (runtime.is_none() || finishing)
+        && t.tending
+            .as_ref()
+            .and_then(|g| g.root.as_ref())
+            .is_some_and(|root| root.base.distance_squared(pos.xz()) > ROOT_REACH * ROOT_REACH)
+    {
+        t.leave_root();
+    }
     // Press and release may both arrive while the worker owns the world.
     // Keep each end and the modifier from the last held frame.
     if finishing {
@@ -951,7 +1066,7 @@ impl Tray {
         self.follow_growth(v);
         let tending = self.tending.as_mut()?;
         // Passive progress still runs after release, but moving away ends
-        // the drop cue. Returning to a mature plant must not replay it.
+        // the drop receipt. A later inspection can locate the loose item.
         if !self.down
             && tending.area.is_some_and(|([x, z], r)| self.pointer.is_none_or(|p| (p.x - x).hypot(p.z - z) > r))
         {
@@ -1148,7 +1263,7 @@ fn edit(
         t.clay = v.clay;
         if let Some(tending) = &mut t.tending {
             tending.finish_growth(v, rt.world(), step);
-            if tending.dropped.is_some() {
+            if tending.landing().is_some() {
                 t.handoff = None;
             }
         }

@@ -29,6 +29,31 @@ fn keyboard_can_open_and_cancel_without_a_pointer_on_the_island() {
 }
 
 #[test]
+fn a_compact_picker_owns_the_shaper_corner_until_closed() {
+    let mut app = app();
+    app.init_resource::<care_dock::State>().insert_resource(bevy::ui::UiScale(2.));
+    let w = app.world_mut();
+    let size = Vec2::new(640., 360.);
+    let toggle = tray::layout(w.resource::<Tray>(), size)[0].rect.center();
+    w.query::<&mut Window>().single_mut(w).unwrap().set_cursor_position(Some(toggle * 2.));
+    for picker in [Some(false), Some(true), None] {
+        let w = app.world_mut();
+        care_dock::tests::open_picker(w, picker);
+        let tiles = tray::interactive_layout(w.resource::<Tray>(), size, w.get_resource());
+        assert_eq!(tiles.is_empty(), picker.is_some());
+        let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+        mouse.reset_all();
+        mouse.press(MouseButton::Left);
+        app.update();
+        let w = app.world();
+        let tray = w.resource::<Tray>();
+        assert_eq!(tray.captured(), picker.is_none());
+        assert_eq!(tray.active(), picker.is_none());
+        assert!(w.resource::<hearthling::ferracotta::kiln::Kiln>().pending_pick.is_none());
+    }
+}
+
+#[test]
 fn shaper_follows_both_bound_keys_and_leaves_the_previous_key_for_care() {
     use crate::player_settings::{BindableKey, BindingSlotIndex::*, GameAction};
     let mut app = app();
@@ -719,13 +744,11 @@ fn grow_follows_real_progress_through_release_and_tending_an_occupied_spot() {
     let passive = advance_grow(&mut tray, &mut world, 8.);
     assert!(passive.contains("50%") && passive.contains("Hold to speed up"), "{passive}");
 
-    // A mixed brush can't add another plant at the same point, but the
-    // current plant still gets the entire acceleration, even on its last tick.
+    // A direct hold tends the bush without even submitting a planting edit.
     tray.act(Action::Tool(Tool::Grow(0)));
     tray.down = true;
     tray.aim(&world, at, true, false);
-    let action = tray.actions(&world).pop().unwrap();
-    tray.rejected(world.shape_island(action).unwrap_err());
+    assert!(tray.actions(&world).is_empty());
     let tending = advance_grow(&mut tray, &mut world, 0.4);
     assert!(tending.contains("75%") && !tending.contains("Planted") && !tending.contains("ground"), "{tending}");
     let done = advance_grow(&mut tray, &mut world, 0.4);
@@ -735,6 +758,176 @@ fn grow_follows_real_progress_through_release_and_tending_an_occupied_spot() {
     assert_eq!(tray::hint(&tray), "Fruit dropped / Esc then drag");
     tray.act(Action::Erase);
     assert!(tray::hint(&tray).contains("Uproot") && !tray::hint(&tray).contains("dropped"));
+}
+
+#[test]
+fn grow_inspects_one_root_and_resumes_the_area_without_editing_history() {
+    let mut world = island_world();
+    let (mut tray, oak, at) = plant_clear(&mut world, "hearth_oak");
+    advance_grow(&mut tray, &mut world, 0.4);
+    let (_, other, near) = plant_clear(&mut world, "silver_birch");
+    tray.interrupt();
+    tray.act(Action::Tab(Tab::Grow));
+    tray.radius = 24.;
+    tray.power = 3.;
+    let before = world.village_snapshot();
+    tray.redo.push(before.clone());
+    let base = at + Vec3::X * 0.3;
+    assert!(near.distance(base) < tray.radius);
+    tray.aim(&world, base, false, false);
+    assert_eq!(tray::hint(&tray), "Hearth oak / 25% grown\nHold to tend");
+    assert!(tray.growth.is_none() && tray.actions(&world).is_empty());
+    assert_eq!(advance_grow(&mut tray, &mut world, 8.), "Hearth oak / 35% grown\nHold to tend");
+    tray.aim(&world, near, false, false);
+    assert_eq!(tray::hint(&tray), "Silver birch / 10% grown\nHold to tend");
+
+    // Button-down arrived while the worker had the world. No extra planting
+    // even when it returns, or when a held pointer jitters near the trunk.
+    tray.interrupt();
+    tray.queued = Some((base, false));
+    tray.down = true;
+    assert!(tray.actions(&world).is_empty());
+    assert_eq!(tray.growth, Some(([base.x, base.z], tray.radius)));
+    tray.aim(&world, at, false, false);
+    assert!(tray.actions(&world).is_empty());
+    assert_eq!(advance_grow(&mut tray, &mut world, 0.4), "Hearth oak / 60% grown\nKeep holding");
+    let after = world.village_snapshot();
+    assert_eq!(after.pieces, before.pieces);
+    assert_eq!(after.revision, before.revision);
+    assert!((after.progress(oak) - 0.6).abs() < 0.001 && (after.progress(other) - 0.35).abs() < 0.001);
+    assert!(!tray.stroke && tray.undo.len() == 1 && tray.redo.len() == 1);
+    tray.interrupt();
+    assert!(tray.growth.is_none() && tray.tending.is_none() && !tray.down);
+    tray.aim(&world, at, false, false);
+    assert!(tray.growth.is_none() && tray::hint(&tray).contains("Hold to tend"));
+}
+
+#[test]
+fn grow_worker_gap_and_lost_focus_cannot_continue_an_interrupted_hold() {
+    let mut scene = island_world();
+    let (mut tray, _, at) = plant_clear(&mut scene, "hearth_oak");
+    tray.interrupt();
+    tray.aim(&scene, at, false, false);
+    let mut app = path_app(at.x, true);
+    let w = app.world_mut();
+    *w.query_filtered::<&mut GlobalTransform, With<Camera3d>>().single_mut(w).unwrap() =
+        GlobalTransform::from(Transform::from_translation(at + Vec3::Y * 80.).looking_at(at, Vec3::NEG_Z));
+    w.insert_resource(tray);
+    w.query::<&mut Window>().single_mut(w).unwrap().set_cursor_position(Some(Vec2::new(720., 360.)));
+    app.update();
+    let w = app.world_mut();
+    assert!(w.resource::<Tray>().tending.is_none());
+    w.query::<&mut Window>().single_mut(w).unwrap().set_cursor_position(Some(Vec2::new(640., 360.)));
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    app.update();
+    let w = app.world_mut();
+    let mut t = w.resource_mut::<Tray>();
+    assert!(t.queued.is_some() && t.actions(&scene).is_empty());
+    assert!(t.down && t.growth.is_some() && tray::hint(&t).contains("Keep holding"));
+    w.resource_mut::<ButtonInput<MouseButton>>().clear_just_pressed(MouseButton::Left);
+    for focused in [false, true] {
+        let w = app.world_mut();
+        w.query::<&mut Window>().single_mut(w).unwrap().focused = focused;
+        app.update();
+        let t = app.world().resource::<Tray>();
+        assert!(!t.down && t.growth.is_none() && t.tending.is_none());
+        assert!(t.queued.is_none() && t.pending.is_none() && t.release.is_none());
+    }
+}
+
+#[test]
+fn a_hold_begun_on_a_root_never_turns_into_a_paint_or_erase_stroke() {
+    let mut world = island_world();
+    let (mut tray, _, at) = plant_clear(&mut world, "hearth_oak");
+    let away = at + Vec3::X * 3.;
+    tray.interrupt();
+    tray.down = true;
+    tray.aim(&world, at, true, false);
+    assert!(tray.growth.is_some());
+    tray.aim(&world, away, false, false);
+    assert_eq!(tray::hint(&tray), "Release to finish tending");
+    assert!(tray.growth.is_none() && tray.actions(&world).is_empty());
+    // Changing the modifier clears hover text in the input system. It
+    // cannot turn a return to the same root into an uproot.
+    tray.clear_status();
+    tray.aim(&world, at, false, true);
+    assert!(tray.growth.is_none() && tray.actions(&world).is_empty());
+    tray.aim(&world, at, false, false);
+    assert!(tray.growth.is_some() && tray.actions(&world).is_empty());
+
+    // Both endpoints arrived while the worker was away. The release
+    // on open soil still belongs to the original hold.
+    tray.interrupt();
+    tray.queued = Some((at, false));
+    tray.release = Some(away);
+    assert!(tray.actions(&world).is_empty());
+    assert!(tray.growth.is_none() && !tray.down && !tray.stroke && tray.undo.len() == 1);
+    tray.reset();
+    tray.down = true;
+    tray.aim(&world, away, true, false);
+    assert!(matches!(tray.actions(&world).as_slice(), [Shape::Grow { erase: false, .. }]));
+}
+
+#[test]
+fn grow_allows_planting_beside_a_root_dragging_across_it_and_uprooting() {
+    let mut world = island_world();
+    let (mut tray, _, at) = plant_clear(&mut world, "hearth_oak");
+    tray.interrupt();
+    tray.radius = 8.;
+    tray.power = 3.;
+    tray.down = true;
+    let beside = at + Vec3::X * 1.5;
+    tray.aim(&world, beside, true, false);
+    assert!(matches!(tray.pending.take(), Some(Shape::Grow { erase: false, .. })));
+    tray.aim(&world, at + Vec3::X * 6., false, false);
+    assert!(tray.pending.take().is_some());
+    tray.aim(&world, at, false, false);
+    assert!(matches!(tray.pending.take(), Some(Shape::Grow { erase: false, .. })));
+
+    for shift in [true, false] {
+        tray.interrupt();
+        tray.erase = !shift;
+        tray.down = true;
+        tray.aim(&world, at, true, shift);
+        assert!(tray.tending.is_none() && tray.growth.is_none());
+        assert!(matches!(tray.pending.take(), Some(Shape::Grow { kind, erase: true, .. }) if kind == "hearth_oak"));
+    }
+}
+
+#[test]
+fn grow_revisits_only_the_loose_fresh_acorn_without_replaying_the_drop() {
+    let mut world = island_world();
+    let (mut tray, tree, at) = plant_clear(&mut world, "hearth_oak");
+    tray.interrupt();
+    world.advance_shaping(80., None, None).unwrap();
+    let id = world.entity_id(&format!("village-fruit-{tree}")).unwrap();
+    let key = world.entity(id).unwrap().tracking_key;
+    tray.aim(&world, at, false, false);
+    let tag = tray.landing().unwrap();
+    assert_eq!((tag.plant, tag.id), (tree, id));
+    assert_eq!(tray::hint(&tray), "Hearth oak / Fully grown\nHearth acorn / Esc then drag");
+    assert!(tray.actions(&world).is_empty() && world.player_held_object().is_none());
+    assert_eq!(world.entity(id).unwrap().tracking_key, key);
+    tray.act(Action::Cancel);
+    assert!(tray.landing() == Some(tag));
+    tray.act(Action::Toggle);
+    assert!(tray.landing().is_none());
+    tray.aim(&world, at, false, false);
+    assert!(tray.landing() == Some(tag));
+    let mut moved = tag.at;
+    moved.x += 0.25;
+    world.editor_move_object(id, moved).unwrap();
+    tray.aim(&world, at, false, false);
+    advance_grow(&mut tray, &mut world, 0.1);
+    assert!(tray.landing().is_none());
+    world.editor_move_object(id, tag.at).unwrap();
+    tray.aim(&world, at, false, false);
+    advance_grow(&mut tray, &mut world, 0.1);
+    assert!(tray.landing().is_none());
+    world.begin_player_hold(id).unwrap();
+    tray.interrupt();
+    tray.aim(&world, at, false, false);
+    assert!(tray.landing().is_none() && !tray::hint(&tray).contains("drag"));
 }
 
 #[test]

@@ -51,6 +51,7 @@ pub(super) enum Step {
     PreviousCreature,
     Pack,
     CheckPack,
+    ClickPackHint,
     OpenBasket,
     AimRoot,
     PlaceRoot,
@@ -65,6 +66,7 @@ pub(super) struct Probe {
     guide_start: f32,
     pub(super) display_scale: Option<f32>,
     cycled_to: Option<WorldEntityId>,
+    shaper_button: Vec2,
 }
 
 fn selected_creature(w: &World) -> WorldEntityId {
@@ -295,6 +297,7 @@ impl Walk {
                 }
                 assert_eq!(Some(selected_creature(w)), self.camera.cycled_to, "Tab did not undo Shift+Tab");
                 eprintln!("Tab and Shift+Tab cycled back to {:?} with cursor at {:?}", self.camera.cycled_to, c.at);
+                self.camera.shaper_button = button(w, "Shaper    F9");
                 c.tap(KeyCode::KeyX);
                 CheckPack
             }
@@ -305,7 +308,24 @@ impl Walk {
                 assert!(w.resource::<State>().drawer.open);
                 let at = button(w, "Lantern pear");
                 assert!(at.cmpgt(Vec2::ZERO).all() && at.cmplt(size).all());
+                assert!(!revisit::visible(w, |s| s.starts_with("Shaper    ")));
+                assert!(revisit::visible(w, |s| s.starts_with("Select an item to hold it")));
                 shot(w, "32-satchel-compact");
+                // This spot used to be a Shaper click through the drawer hint.
+                c.at = self.camera.shaper_button;
+                ClickPackHint
+            }
+            ClickPackHint => {
+                assert!(w.resource::<State>().drawer.open && !w.resource::<shaper::Tray>().active());
+                if self.frames == 1 {
+                    c.click(c.at);
+                } else {
+                    c.button = None;
+                }
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(scene(w).island_dressing_state().unwrap().satchel.contains_key(&self.fruit.unwrap().raw()));
                 c.tap(KeyCode::Escape);
                 OpenBasket
             }
@@ -314,6 +334,7 @@ impl Walk {
                     return wait;
                 }
                 assert!(!w.resource::<State>().drawer.open);
+                assert_eq!(button(w, "Shaper    F9"), self.camera.shaper_button);
                 assert!(!menu::captures_input_state(w.resource::<menu::MenuState>()));
                 let at = player::apple_button(w);
                 if c.at != at {

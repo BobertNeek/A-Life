@@ -30,7 +30,10 @@ pub(super) enum Step {
     Rotate,
     FireBuilding,
     ResumeBuilding,
+    MoveBuilding,
+    SetBuilding,
     FinishBuilding,
+    RestoreBuilding(WorldEntityId, u8),
     Paths,
     StartPath,
     EndPath,
@@ -53,12 +56,16 @@ pub(super) enum Step {
     Planted(u64),
     Seedling(u64),
     Tend(u64),
+    ReturnGrow(u64),
+    InspectOak(u64),
     Branches(u64),
     Growing(u64),
     Crown(u64),
     Mature(u64),
     Grown(u64),
     ReleaseOak(Acorn),
+    DriftFromRoot(Acorn),
+    RevisitOak(Acorn),
     FindAcorn(Acorn),
     LiftAcorn(Acorn),
     DragAcorn(Acorn),
@@ -828,6 +835,46 @@ impl Walk {
                     village.progress(self.building) * 100.
                 );
                 shot(w, "10b-arch-building");
+                self.before = Some(village);
+                c.click(c.at);
+                MoveBuilding
+            }
+            MoveBuilding => {
+                c.button = None;
+                if self.frames == 0 {
+                    let world = scene(w);
+                    let arch = &self.before.as_ref().unwrap().pieces[&self.building];
+                    let site = (86..=94)
+                        .flat_map(|x| (189..=192).map(move |z| (x as f32, z as f32)))
+                        .map(|(x, z)| alife_world::Piece { x, z, ..arch.clone() })
+                        .find(|p| {
+                            (p.x - arch.x).hypot(p.z - arch.z) > 2.5
+                                && world.preview_piece(p, Some(self.building)).is_ok()
+                        })
+                        .expect("open spot to move the partially built arch");
+                    c.at = position(w, ground(w, site.x, site.z));
+                    return wait;
+                }
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(visible_hint(w, "Click to set"));
+                c.click(c.at);
+                SetBuilding
+            }
+            SetBuilding => {
+                c.button = None;
+                let village = scene(w).village_snapshot();
+                let old = self.before.as_ref().unwrap();
+                let arch = &village.pieces[&self.building];
+                let start = &old.pieces[&self.building];
+                assert_eq!(village.latest(), self.building);
+                assert!((arch.x - start.x).hypot(arch.z - start.z) > 2.);
+                assert!(village.progress(self.building) >= old.progress(self.building));
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(visible_hint(w, "Shift + hold"));
                 c.tap(KeyCode::ShiftLeft);
                 c.click(c.at);
                 FinishBuilding
@@ -846,8 +893,35 @@ impl Walk {
                 }
                 c.button = None;
                 eprintln!("constructed {} {built:?}", self.building);
-                shot(w, "11-arch");
-                Paths
+                let body = scene(w).entity_id(&format!("village-{}", self.building)).expect("finished chime arch");
+                shot(w, "10d-arch-moved");
+                c.tap(KeyCode::ControlLeft);
+                c.tap(KeyCode::KeyZ);
+                RestoreBuilding(body, 0)
+            }
+            RestoreBuilding(body, pass) => {
+                let world = scene(w);
+                let village = world.village_snapshot();
+                let arch = &village.pieces[&self.building];
+                let start = &self.before.as_ref().unwrap().pieces[&self.building];
+                let original = pass != 1;
+                assert_eq!(arch == start, original);
+                assert_eq!(village.progress(self.building), 1., "restoring a move rewound the build");
+                assert_eq!(world.entity_id(&format!("village-{}", self.building)), Some(body));
+                let position = world.entity(body).unwrap().position;
+                assert!((position.x - arch.x).hypot(position.z - arch.z) < 0.01);
+                if self.frames < 4 {
+                    return wait;
+                }
+                if pass < 2 {
+                    c.tap(KeyCode::ControlLeft);
+                    c.tap(if original { KeyCode::KeyY } else { KeyCode::KeyZ });
+                    RestoreBuilding(body, pass + 1)
+                } else {
+                    eprintln!("moved the wet arch, finished it, and kept the same chimes through Undo, Redo and Undo");
+                    shot(w, "11-arch");
+                    Paths
+                }
             }
             Paths => {
                 c.click(button(w, "Paths"));
@@ -1116,10 +1190,36 @@ impl Walk {
                     return wait;
                 }
                 eprintln!("oak {tree} grew passively from {:.2}% to {:.2}%", start * 100., progress * 100.);
-                // The single-sample brush cannot plant on the occupied root,
-                // but holding there still accelerates this oak.
+                // Discard the planting receipt, then return with a different
+                // brush and enough radius to scatter extra seeds on open soil.
+                c.click(button(w, "Buildings"));
+                ReturnGrow(tree)
+            }
+            ReturnGrow(tree) => {
+                c.button = None;
+                if self.frames < 2 {
+                    return wait;
+                }
+                assert!(!visible_hint(w, "% grown"));
+                c.click(button(w, "Grow"));
+                InspectOak(tree)
+            }
+            InspectOak(tree) => {
+                c.button = None;
+                let village = scene(w).village_snapshot();
                 let oak = &village.pieces[&tree];
-                c.click(position(w, ground(w, oak.x, oak.z)));
+                if matches!(self.frames, 0 | 2) {
+                    c.tap(KeyCode::BracketRight);
+                }
+                c.at = position(w, ground(w, oak.x, oak.z));
+                if self.frames < 5 {
+                    return wait;
+                }
+                assert_eq!(village.pieces, self.before.as_ref().unwrap().pieces);
+                assert!(village.growth.contains_key(&tree));
+                assert!(visible_hint(w, "Hearth oak / ") && visible_hint(w, "% grown\nHold to tend"));
+                shot(w, "12a-inspect-oak");
+                c.click(c.at);
                 Branches(tree)
             }
             Branches(tree) | Growing(tree) | Crown(tree) => {
@@ -1140,7 +1240,7 @@ impl Walk {
                 }
                 assert!(progress < 1.);
                 assert!(scene(w).entity_id(&format!("village-fruit-{tree}")).is_none());
-                if matches!(step, Growing(_)) && !visible_hint(w, "% grown here / Keep holding") {
+                if matches!(step, Growing(_)) && !visible_hint(w, "% grown\nKeep holding") {
                     self.missed_cues.push("held oak missing live growth progress");
                 }
                 assert!(!revisit::visible(w, |s| s == "Hearth acorn"));
@@ -1189,6 +1289,57 @@ impl Walk {
                 }
                 acorn_tip(w, acorn.id);
                 shot(w, "12c-acorn-release");
+                c.click(c.at);
+                DriftFromRoot(acorn)
+            }
+            DriftFromRoot(acorn) => {
+                let village = scene(w).village_snapshot();
+                assert_eq!(village.pieces, self.before.as_ref().unwrap().pieces, "tending turned into painting");
+                assert_eq!(scene(w).entity(acorn.id).unwrap().tracking_key, acorn.key);
+                if self.frames == 0 {
+                    // Move far enough to start a second paint dab and let go
+                    // on the grass. The original press still belongs to tending.
+                    let oak = &village.pieces[&acorn.tree];
+                    let x = [4., -4., 3., -3.]
+                        .map(|dx| oak.x + dx)
+                        .into_iter()
+                        .find(|&x| village.pieces.values().all(|p| !p.plant() || p.distance(x, oak.z) > 1.))
+                        .expect("a clear patch near the oak");
+                    c.at = position(w, ground(w, x, oak.z));
+                } else if self.frames == 3 {
+                    assert!(visible_hint(w, "Release to finish tending"));
+                    c.button = None;
+                }
+                if self.frames < 6 {
+                    return wait;
+                }
+                eprintln!("dragged off a tended root and released on grass without planting");
+                // Change cards to clear all handoff state, then find the same
+                // loose acorn by pointing at the mature oak, without a click.
+                c.click(button(w, "Silver birch"));
+                RevisitOak(acorn)
+            }
+            RevisitOak(acorn) => {
+                c.button = None;
+                if self.frames < 2 {
+                    return wait;
+                }
+                let village = scene(w).village_snapshot();
+                let oak = &village.pieces[&acorn.tree];
+                if self.frames == 2 {
+                    assert!(!revisit::visible(w, |s| s == "Hearth acorn"));
+                    c.at = position(w, ground(w, oak.x, oak.z));
+                    return wait;
+                }
+                if self.frames < 5 {
+                    return wait;
+                }
+                assert_eq!(village.latest(), acorn.tree);
+                assert!(hand.is_none());
+                assert_eq!(scene(w).entity(acorn.id).unwrap().tracking_key, acorn.key);
+                assert!(visible_hint(w, "Hearth oak / Fully grown") && !visible_hint(w, "Acorn dropped"));
+                acorn_tip(w, acorn.id);
+                shot(w, "12c-acorn-revisited");
                 c.tap(KeyCode::Escape);
                 FindAcorn(acorn)
             }
