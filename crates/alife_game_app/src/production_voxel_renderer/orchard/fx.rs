@@ -152,6 +152,7 @@ pub(in crate::production_voxel_renderer) fn drift(
 // that eye under perspective shrinks the bed to a speck. Keep the player's
 // bearing and fit the same patch of ground at the current field of view.
 const PATCH_HEIGHT: f32 = 5.6;
+const PATCH_DROP: f32 = 0.265;
 
 fn perspective_patch(pose: &Transform, fov: f32, at: Vec3) -> Transform {
     let back = pose.rotation * Vec3::Z;
@@ -160,6 +161,67 @@ fn perspective_patch(pose: &Transform, fov: f32, at: Vec3) -> Transform {
     let distance = (PATCH_HEIGHT * 0.5 / (0.5 * fov).tan()).clamp(3.8, 18.);
     let target = at + Vec3::Y * 0.70;
     Transform::from_translation(target + direction * distance).looking_at(target, Vec3::Y)
+}
+
+// Probe the body of a small fruit, lower than the camera pivot. A clear
+// centre alone can leave almost the whole fruit behind the edge of a bench.
+fn gift_obstructions(
+    pose: &Transform,
+    center: Vec3,
+    perspective: bool,
+    mut clear: impl FnMut(Ray3d, f32) -> bool,
+) -> usize {
+    let mut visible = |side: f32| {
+        let point = center + pose.right() * side;
+        let to_eye = pose.translation - point;
+        let origin = if perspective { pose.translation } else { point + pose.back() * to_eye.dot(*pose.back()) };
+        Dir3::new_and_length(point - origin).is_ok_and(|(dir, depth)| clear(Ray3d::new(origin, dir), depth))
+    };
+    // A blocked centre loses to any view showing the centre.
+    if !visible(0.) {
+        return 3;
+    }
+    usize::from(!visible(-0.09)) + usize::from(!visible(0.09))
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(in crate::production_voxel_renderer) struct GiftView<'w, 's> {
+    offset: Local<'s, Option<Transform>>,
+    rays: Option<bevy::picking::mesh_picking::ray_cast::MeshRayCast<'w, 's>>,
+    obstacles: Query<'w, 's, (), With<PortraitObstacle>>,
+}
+
+impl GiftView<'_, '_> {
+    fn frame(
+        &mut self,
+        mut pose: Transform,
+        at: Vec3,
+        perspective: bool,
+        village: Option<&alife_world::Village>,
+    ) -> Transform {
+        use bevy::picking::mesh_picking::ray_cast::{MeshRayCastSettings, RayCastVisibility};
+        // Solve once per Find, after the live world becomes available. Keep
+        // tracking the gift without feeding a partially eased turn back in.
+        if let Some(offset) = *self.offset {
+            return Transform { translation: at + offset.translation, ..offset };
+        }
+        let obstacles = &self.obstacles;
+        let filter = |e| obstacles.contains(e);
+        let settings = MeshRayCastSettings::default()
+            .with_visibility(RayCastVisibility::Visible)
+            .with_filter(&filter)
+            .always_early_exit();
+        let focus = at + Vec3::Y * 0.70;
+        let center = at + Vec3::Y * (PATCH_DROP + 0.16);
+        camera_navigation::choose_bearing(&mut pose, focus, village, |candidate| {
+            let Some(rays) = self.rays.as_mut().filter(|_| !obstacles.is_empty()) else { return 0 };
+            gift_obstructions(candidate, center, perspective, |ray, depth| {
+                rays.cast_ray(ray, &settings).first().is_none_or(|(_, hit)| hit.distance >= depth)
+            })
+        });
+        *self.offset = Some(Transform { translation: pose.translation - at, ..pose });
+        pose
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -179,8 +241,10 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
     committed_climate: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
     mut camera: Query<(&Fvr03ProductionVoxelCamera, &mut Transform, &mut Projection)>,
+    mut gift_view: GiftView,
 ) {
     if let Some(tile) = dock.hand_focus.take() {
+        *gift_view.offset = None;
         dock.framing = Some((tile, 0.));
     }
     let wheel = scroll.read().count() > 0;
@@ -229,11 +293,17 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
         focus.point
     };
     let mut position = Vec3::new(point.x, 0., point.y);
-    position.y = surface.height(position).unwrap_or(0.) - 0.265;
+    position.y = surface.height(position).unwrap_or(0.) - PATCH_DROP;
     for (mode, mut transform, mut projection) in &mut camera {
         let target = match &*projection {
             Projection::Perspective(p) => perspective_patch(&transform, p.fov, position),
             _ => production_follow_camera_transform(mode.mode, production_camera_extent(scene.profile_id), position),
+        };
+        let target = if focus.gift.is_some() {
+            let village = runtime.as_ref().and_then(|r| r.runtime.world().island_dressing_state()?.village.as_deref());
+            gift_view.frame(target, position, matches!(&*projection, Projection::Perspective(_)), village)
+        } else {
+            target
         };
         transform.translation = transform.translation.lerp(target.translation, blend);
         transform.rotation = transform.rotation.slerp(target.rotation, blend);
@@ -249,6 +319,70 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     } else {
         (!settle || focus.gift.is_some()).then_some((focus, age + dt))
     };
+}
+
+#[test]
+fn find_gift_clears_the_pavilion_post_and_the_near_end_of_the_bench() {
+    use alife_world::{sanctuary::Building, Piece, Village};
+    let mut village = Village::default();
+    village
+        .pieces
+        .insert(1, Piece { kind: Building::Pavilion.asset().into(), x: 95., z: 185., yaw: 0., scale: 1., born: 0 });
+    let ground = Vec3::new(98.5, 0.1, 185.5);
+    let at = ground - Vec3::Y * PATCH_DROP;
+    let focus = at + Vec3::Y * 0.70;
+    let mut pose = perspective_patch(&Transform::IDENTITY, 0.68, at);
+    let distance = pose.translation.distance(focus);
+    let post = Vec3::new(98.48, 0., 187.84);
+    assert!((post - ground).dot(*pose.right()).abs() < 0.1);
+    camera_navigation::choose_bearing(&mut pose, focus, Some(&village), |candidate| {
+        gift_obstructions(candidate, ground + Vec3::Y * 0.16, true, |ray, depth| {
+            // The seat top in the pavilion mesh reaches x=3.395 and z=0.84.
+            let t = (0.59 - ray.origin.y) / ray.direction.y;
+            let p = ray.get_point(t);
+            t >= depth || !(97.845..=98.395).contains(&p.x) || !(183.265..=185.84).contains(&p.z)
+        })
+    });
+    assert!((post - ground).dot(*pose.right()).abs() > 0.96);
+    let eye = pose.translation - focus;
+    assert!((eye.x.atan2(eye.z) - std::f32::consts::FRAC_PI_6).abs() < 1e-4);
+    assert!(pose.translation.distance(focus + pose.back() * distance) < 1e-4);
+}
+
+#[test]
+fn find_gift_keeps_clear_views_and_checks_both_edges_in_each_projection() {
+    let center = Vec3::new(11., 1., 23.);
+    let focus = center + Vec3::Y * 0.275;
+    let original = Transform::from_translation(focus + Vec3::new(4., 5., 7.)).looking_at(focus, Vec3::Y);
+    for perspective in [false, true] {
+        let mut pose = original;
+        let mut samples = Vec::new();
+        camera_navigation::choose_bearing(&mut pose, focus, None, |candidate| {
+            gift_obstructions(candidate, center, perspective, |ray, depth| {
+                if perspective {
+                    assert_eq!(ray.origin, original.translation);
+                } else {
+                    assert!(ray.direction.dot(*original.forward()) > 0.99999);
+                }
+                samples.push((ray.get_point(depth) - center).dot(*original.right()));
+                true
+            })
+        });
+        assert_eq!(pose, original);
+        assert_eq!(samples.len(), 3);
+        assert!(samples[0].abs() < 1e-4 && samples[1] < -0.08 && samples[2] > 0.08);
+    }
+}
+
+#[test]
+fn find_gift_prefers_a_visible_center_when_every_view_has_a_blocked_edge() {
+    let mut pose = Transform::from_xyz(0., 5., 7.).looking_at(Vec3::ZERO, Vec3::Y);
+    camera_navigation::choose_bearing(&mut pose, Vec3::ZERO, None, |candidate| {
+        gift_obstructions(candidate, Vec3::ZERO, true, |ray, depth| {
+            ray.origin.x > 1. && ray.get_point(depth).dot(*candidate.right()) < 0.05
+        })
+    });
+    assert!((pose.translation.x - 3.5).abs() < 1e-4);
 }
 
 #[test]

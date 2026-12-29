@@ -108,9 +108,18 @@ impl Arrival {
 // and collars and the Kiln's footprint. Leave 60 cm either side of the
 // resident, preferring the usual bearing and then the smallest turn.
 fn clear_foreground(pose: &mut Transform, focus: Vec3, village: &alife_world::Village) {
+    choose_bearing(pose, focus, Some(village), |_| 0);
+}
+
+pub(super) fn choose_bearing(
+    pose: &mut Transform,
+    focus: Vec3,
+    village: Option<&alife_world::Village>,
+    mut obstructions: impl FnMut(&Transform) -> usize,
+) {
     use alife_world::sanctuary::Building;
     let mut obstacles = Vec::new();
-    for piece in village.pieces.values() {
+    for piece in village.into_iter().flat_map(|v| v.pieces.values()) {
         let center = Vec3::new(piece.x, focus.y, piece.z);
         if piece.kind == Building::Pavilion.asset() {
             let turn = Quat::from_rotation_y(piece.yaw);
@@ -127,6 +136,8 @@ fn clear_foreground(pose: &mut Transform, focus: Vec3, village: &alife_world::Vi
             obstacles.push((center, piece.radius(), 1.43 * piece.scale));
         }
     }
+    let mut best = *pose;
+    let mut fewest = usize::MAX;
     for step in [0., 1., -1., 2., -2., 3., -3., 4., -4., 5., -5., 6.] {
         let mut candidate = *pose;
         if step != 0. {
@@ -144,10 +155,18 @@ fn clear_foreground(pose: &mut Transform, focus: Vec3, village: &alife_world::Vi
                 || (depth - radius) * slope > height
                 || delta.dot(*candidate.right()).abs() > radius + 0.60
         }) {
-            *pose = candidate;
-            break;
+            // Prefer the smallest turn on ties, even if no view is fully clear.
+            let blocked = obstructions(&candidate);
+            if blocked < fewest {
+                best = candidate;
+                fewest = blocked;
+                if blocked == 0 {
+                    break;
+                }
+            }
         }
     }
+    *pose = best;
 }
 
 pub(super) fn arrival_view(

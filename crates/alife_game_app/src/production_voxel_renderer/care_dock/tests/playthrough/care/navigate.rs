@@ -4,7 +4,7 @@ use super::*;
 
 // A projected point alone can be centred directly behind a timber post.
 // Check the visible scene on the same frame that gets photographed.
-pub(super) fn check_return_view(w: &mut World, target: Vec3) {
+pub(super) fn check_view(w: &mut World, subject: &'static str, target: Vec3, half_width: f32) {
     use bevy::ecs::system::RunSystemOnce;
     use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings, RayCastVisibility};
     let (cam, tf) =
@@ -12,25 +12,25 @@ pub(super) fn check_return_view(w: &mut World, target: Vec3) {
     let screen = cam.logical_viewport_size().unwrap();
     let at = cam.world_to_viewport(tf, target).unwrap();
     let metre = at.distance(cam.world_to_viewport(tf, target + Vec3::Y).unwrap());
-    assert!(at.distance(screen * 0.5) < screen.y * 0.20, "Continue: {at:?} in {screen:?}");
-    assert!(metre > screen.y * 0.06, "Continue left the resident too small at {metre:.1} px/m");
-    let samples = [-0.20, 0., 0.20].map(|side| {
+    assert!(at.distance(screen * 0.5) < screen.y * 0.20, "{subject} at {at:?} in {screen:?}");
+    assert!(metre > screen.y * 0.06, "{subject} too small at {metre:.1} px/m");
+    let samples = [-half_width, 0., half_width].map(|side| {
         let p = target + tf.right() * side;
         let pixel = cam.world_to_viewport(tf, p).unwrap();
         let ray = cam.viewport_to_world(tf, pixel).unwrap();
         (ray, p.distance(ray.origin))
     });
     w.run_system_once(move |mut rays: MeshRayCast, obstacles: Query<(), With<PortraitObstacle>>| {
-        assert!(!obstacles.is_empty(), "no scenery was ready for the return view");
+        assert!(!obstacles.is_empty(), "no scenery was ready for {subject}");
         let filter = |e| obstacles.contains(e);
         let settings = MeshRayCastSettings::default().with_visibility(RayCastVisibility::Visible).with_filter(&filter);
         for (ray, depth) in samples {
             let nearest = rays.cast_ray(ray, &settings).first().map(|(e, hit)| (*e, hit.distance));
-            assert!(nearest.is_none_or(|(_, d)| d >= depth), "Continue occluded at {nearest:?} before {depth}");
+            assert!(nearest.is_none_or(|(_, d)| d >= depth), "{subject} occluded at {nearest:?} before {depth}");
         }
     })
     .unwrap();
-    eprintln!("return view at {at:?} in {screen:?}: {metre:.2} px per metre, three clear sightlines");
+    eprintln!("{subject} at {at:?} in {screen:?}: {metre:.2} px per metre, three clear sightlines");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

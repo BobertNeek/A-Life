@@ -372,6 +372,10 @@ impl Walk {
             }
             Restored => {
                 if self.frames < 12 {
+                    assert!(
+                        w.query_filtered::<Entity, With<live_care_feedback::CareCue>>().iter(w).next().is_none(),
+                        "Continue replayed an old care response"
+                    );
                     return wait;
                 }
                 let folder = &w.resource::<Run>().folder;
@@ -401,7 +405,7 @@ impl Walk {
                     );
                     eprintln!("returning portrait restored {selected:?} {}", workshop::NEWBORN_NAME);
                 }
-                navigate::check_return_view(w, feet(w, selected) + Vec3::Y * 0.45);
+                navigate::check_view(w, "return view", feet(w, selected) + Vec3::Y * 0.45, 0.20);
                 if w.query_filtered::<Entity, With<live_care_feedback::CareCue>>().iter(w).next().is_some() {
                     self.missed_cues.push("Continue replayed an old care response");
                 }

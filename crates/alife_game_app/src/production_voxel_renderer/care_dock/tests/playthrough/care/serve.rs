@@ -167,6 +167,8 @@ impl Walk {
                 let at = position(w, p);
                 let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
                 assert!(at.distance(size * 0.5) < size.y * 0.16, "pear off center: {at:?}");
+                let center = ground(w, p.x, p.z) + Vec3::Y * 0.16;
+                navigate::check_view(w, "gift view", center, 0.09);
                 shot(w, "25-fieldglass");
                 c.click(button(w, "Resume"));
                 return Stage::Revisit(revisit::Step::Watch);
