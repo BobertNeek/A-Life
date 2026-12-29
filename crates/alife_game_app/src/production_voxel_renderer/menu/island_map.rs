@@ -1,6 +1,7 @@
 //! The atlas projects live world geography and navigates the existing camera.
 use super::*;
 use crate::player_settings::ControllerSettings;
+use bevy::picking::{hover::HoverMap, pointer::PointerId};
 #[cfg(feature = "gpu-runtime")]
 use bevy::tasks::{block_on, poll_once, AsyncComputeTaskPool, Task};
 use bevy::ui::UiGlobalTransform;
@@ -69,6 +70,10 @@ struct MarkerNode {
     urgent: bool,
 }
 #[derive(Component)]
+struct PinReadout;
+#[derive(Component)]
+struct CaptionSlot;
+#[derive(Component)]
 struct RiverLabel;
 #[derive(Component)]
 struct FilterLamp(Filter);
@@ -100,19 +105,55 @@ struct Travel {
     elapsed: f32,
 }
 
+const BAR_HEIGHT: f32 = 36.0;
+const BAR_ROW_GAP: f32 = 4.0;
+const LABEL_SIZE: f32 = 13.0;
+// A 27 px portrait centered on the chart edge must clear the controls and caption.
+pub(super) const GAP: f32 = 14.0;
+
+/// Fit the square independently of the space needed by the controls. Return the panel width.
+pub(super) fn fit(world: &mut World, safe: Vec2, text_scale: f32) -> f32 {
+    let frame = 2.0 * (14.0 + 2.0); // panel_node padding and border
+    let available = (safe - Vec2::splat(frame + 12.0)).max(Vec2::ONE);
+    let bar_width = available.x.min(600.0);
+    // Allow a second row below the combined width of five labels, lamps, borders and gaps.
+    let bar_height = if bar_width < 350.0 * text_scale { 2.0 * BAR_HEIGHT + BAR_ROW_GAP } else { BAR_HEIGHT };
+    // Budget both 32-character names at full em width, plus the monospaced
+    // pointer/focus prefixes, separator and two urgency suffixes. Keep it stable on hover.
+    let font = LABEL_SIZE * text_scale;
+    let ems = 2.0 * alife_world::MAX_AGENT_NAME_CHARS as f32 + 26.0;
+    let lines = (ems * font / bar_width).ceil().clamp(2.0, 5.0);
+    let caption = lines * (font * 1.2).ceil() + 4.0;
+    let side = (available.y - bar_height - 2.0 * GAP - caption).clamp(1.0, 870.0 - frame).min(available.x);
+    for mut node in world.query_filtered::<&mut Node, With<Chart>>().iter_mut(world) {
+        if node.width != Val::Px(side) || node.height != Val::Px(side) {
+            node.width = Val::Px(side);
+            node.height = Val::Px(side);
+        }
+    }
+    for mut node in world.query_filtered::<&mut Node, With<CaptionSlot>>().iter_mut(world) {
+        if node.height != Val::Px(caption) {
+            node.height = Val::Px(caption);
+        }
+    }
+    bar_width.max(side) + frame
+}
+
 pub(super) fn mount(panel: &mut ChildSpawner) {
     panel
         .spawn(Node {
             width: Val::Percent(100.0),
             align_items: AlignItems::Center,
             justify_content: JustifyContent::Center,
+            flex_wrap: FlexWrap::Wrap,
+            row_gap: Val::Px(BAR_ROW_GAP),
             column_gap: Val::Px(5.0),
             ..default()
         })
         .with_children(|bar| {
             for (index, &(action, label)) in MAP.iter().enumerate() {
-                let mut layout = paper::button(100.0, 36.0);
-                layout.width = Val::Percent(if action == Action::Back { 15.5 } else { 20.0 });
+                // Size to the unwrapped label and lamp before distributing spare width.
+                let layout = Node { width: Val::Auto, flex_grow: 1.0, ..paper::button(0.0, BAR_HEIGHT) };
                 bar.spawn((
                     MenuButton { screen: Screen::Map, action, index },
                     UiPointer::None,
@@ -137,7 +178,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                             paper::decoration(),
                         ));
                     }
-                    b.spawn((paper::text(label, 13.0), TextLayout::no_wrap()));
+                    b.spawn((paper::text(label, LABEL_SIZE), TextLayout::no_wrap()));
                 });
             }
         });
@@ -145,7 +186,12 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
         .spawn((
             Chart,
             ImageNode::default(),
-            Node { width: Val::Percent(100.0), aspect_ratio: Some(1.0), flex_shrink: 0.0, ..paper::border(1.5, 8.0) },
+            Node {
+                align_self: AlignSelf::Center,
+                aspect_ratio: Some(1.0),
+                flex_shrink: 0.0,
+                ..paper::border(1.5, 8.0)
+            },
             BorderColor::all(paper::WALNUT),
             BackgroundColor(paper::WELL),
             FocusPolicy::Block,
@@ -189,6 +235,27 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                 BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.35)),
                 BorderColor::all(paper::CORAL),
                 paper::decoration(),
+            ));
+        });
+    panel
+        .spawn((
+            CaptionSlot,
+            Node {
+                width: Val::Percent(100.0),
+                flex_shrink: 0.0,
+                overflow: Overflow::clip(),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            paper::decoration(),
+        ))
+        .with_children(|line| {
+            line.spawn((
+                PinReadout,
+                paper::text("", LABEL_SIZE),
+                Node { width: Val::Percent(100.0), min_width: Val::Px(0.0), ..default() },
+                TextLayout::new(Justify::Center, bevy::text::LineBreak::WordOrCharacter),
             ));
         });
 }
@@ -459,6 +526,67 @@ fn mount_marker(world: &mut World, chart: Entity, m: &Marker, index: usize, port
         });
 }
 
+fn refresh_pin_rows(state: &mut MenuState, pins: &[Marker]) {
+    // The row number can be reused by a different creature on the very next snapshot.
+    if let Some(index) = state.selected.checked_sub(MAP.len()) {
+        state.selected = state
+            .map_pins
+            .get(index)
+            .and_then(|pin| pins.iter().position(|m| m.pin == *pin))
+            .map_or(0, |i| MAP.len() + i);
+    }
+    state.map_pins = pins.iter().map(|m| m.pin).collect();
+}
+
+fn sync_pin_readout(world: &mut World) {
+    let mut buttons = world.query_filtered::<(
+        Entity,
+        &MenuButton,
+        &UiPointer,
+        &AccessibilityNode,
+        &Node,
+        &Visibility,
+        &InheritedVisibility,
+    ), With<MarkerNode>>();
+    let state = world.resource::<MenuState>();
+    let mut pointer = None;
+    let mut focus = None;
+    if state.screen == Screen::Map && !state.release_gate && !state.busy() && !state.conversation_capture {
+        // Picking already resolves clipping and stacking. UiPointer alone can include a second pointer.
+        let hits = world.get_resource::<HoverMap>().and_then(|map| map.get(&PointerId::Mouse));
+        let on_row = world.resource::<Atlas>().cursor_uv.is_none();
+        for (entity, button, interaction, acc, node, visibility, inherited) in buttons.iter(world) {
+            let Action::MapPin(pin) = button.action else { continue };
+            let Some(index) = button.index.checked_sub(MAP.len()) else { continue };
+            if state.map_pins.get(index) != Some(&pin)
+                || !inherited.get()
+                || *visibility == Visibility::Hidden
+                || node.display == Display::None
+                || acc.is_hidden()
+                || acc.is_disabled()
+            {
+                continue;
+            }
+            let Some(name) = acc.label() else { continue };
+            if *interaction != UiPointer::None && hits.is_some_and(|h| h.contains_key(&entity)) {
+                pointer = Some((pin, name));
+            }
+            if on_row && button.index == state.selected {
+                focus = Some((pin, name));
+            }
+        }
+    }
+    let caption = match (pointer, focus) {
+        (Some((a, hovered)), Some((b, selected))) if a != b => format!("Pointer · {hovered}     Focus · {selected}"),
+        (Some((_, name)), _) => name.to_owned(),
+        (None, Some((_, name))) => format!("Focus · {name}"),
+        (None, None) => String::new(),
+    };
+    for mut text in world.query_filtered::<&mut Text, With<PinReadout>>().iter_mut(world) {
+        crate::production_voxel_renderer::ui_kit::set_text_if_changed(&mut text, &caption);
+    }
+}
+
 pub(super) fn sync(world: &mut World) {
     #[cfg(feature = "gpu-runtime")]
     prepare_island_chart(world);
@@ -522,10 +650,10 @@ pub(super) fn sync(world: &mut World) {
         for (i, m) in pins.iter().enumerate() {
             mount_marker(world, chart, m, MAP.len() + i, &portrait);
         }
-        let mut st = world.resource_mut::<MenuState>();
-        st.map_pins = pins.iter().map(|m| m.pin).collect();
-        st.selected = st.selected.min(MAP.len() + pins.len() - 1);
+        refresh_pin_rows(&mut world.resource_mut::<MenuState>(), &pins);
         world.resource_mut::<Atlas>().pins = pins;
+        // The layout pass may already have focused the old, now despawned button.
+        sync_menu_focus(world);
     }
     let show_river = binding == Some(alife_world::island_v2_terrain().binding()) && filters[Filter::Places as usize];
     for (mut vis, mut lbl) in
@@ -551,6 +679,7 @@ pub(super) fn sync(world: &mut World) {
             acc.clear_hidden();
         }
     }
+    sync_pin_readout(world);
     let selected = world.resource::<MenuState>().selected;
     for (btn, int, mut bg, mut border) in
         world.query::<(&MenuButton, &UiPointer, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
@@ -765,6 +894,9 @@ pub(in crate::production_voxel_renderer) fn glide(
         glide.0 = None;
     }
 }
+
+#[cfg(test)]
+mod pin_tests;
 
 #[cfg(test)]
 mod tests {

@@ -2281,6 +2281,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
     let safe = size * (safe_pct * 0.01);
     let main = MainLayout::fit(safe, text_scale);
     let load = LoadLayout::fit(safe, text_scale);
+    let map_width = island_map::fit(world, safe, text_scale);
     for mut node in world.query_filtered::<&mut Node, With<LoadWarning>>().iter_mut(world) {
         node.width = Val::Px(load.icon);
         node.height = Val::Px(load.icon);
@@ -2394,8 +2395,16 @@ fn apply_layout(world: &mut World, size: Vec2) {
                     node.flex_wrap = FlexWrap::Wrap;
                     node.justify_content = JustifyContent::Center;
                 }
-                s => {
-                    let w = (if s == Screen::Map { (size.y - 105.0).clamp(185.0, 870.0) } else { 256.0 }).min((size.x - 24.0).max(188.0));
+                Screen::Map => {
+                    if node.width != Val::Px(map_width) {
+                        node.width = Val::Px(map_width);
+                    }
+                    if node.row_gap != Val::Px(island_map::GAP) {
+                        node.row_gap = Val::Px(island_map::GAP);
+                    }
+                }
+                _ => {
+                    let w = 256.0_f32.min((size.x - 24.0).max(188.0));
                     if node.width != Val::Px(w) { node.width = Val::Px(w); }
                     if node.column_gap != Val::Px(10.0) { node.column_gap = Val::Px(10.0); }
                 }

@@ -47,6 +47,11 @@ pub(super) enum Step {
     ReadGuide,
     PageGuide,
     CloseGuide,
+    OpenMap,
+    AimPin,
+    ReadPin(Entity),
+    CloseMap(Entity),
+    MapClosed,
     NextCreature,
     PreviousCreature,
     Pack,
@@ -66,6 +71,8 @@ pub(super) struct Probe {
     zoom: f32,
     pub(super) forward: Vec3,
     guide_start: f32,
+    guide_cursor: Vec2,
+    map_view: Option<MapView>,
     pub(super) display_scale: Option<f32>,
     cycled_to: Option<WorldEntityId>,
     shaper_button: Vec2,
@@ -106,6 +113,54 @@ pub(super) fn set_display_scale(w: &mut World, scale: Option<f32>) -> Option<f32
     old
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MapView {
+    pose: Transform,
+    zoom: f32,
+    selection: StableVoxelObjectRef,
+    follow: Fvr04ProductionCreatureFollowResource,
+    tab: Fvr05ProductionInspectorTab,
+}
+
+fn map_view(w: &mut World) -> MapView {
+    MapView {
+        pose: *w.query_filtered::<&Transform, With<Fvr03ProductionVoxelCamera>>().single(w).unwrap(),
+        zoom: camera(w).1,
+        selection: w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.expect("Tab selected a creature"),
+        follow: *w.resource::<Fvr04ProductionCreatureFollowResource>(),
+        tab: w.resource::<Fvr05ProductionUxStateResource>().settings.active_inspector_tab,
+    }
+}
+
+// A crowded nursery can put several residents at the same chart position.
+fn front_resident(w: &mut World) -> (Entity, Vec2) {
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let live = scene(w);
+    let residents = live.organism_entity_ids();
+    w.resource::<bevy::ui::UiStack>()
+        .uinodes
+        .iter()
+        .rev()
+        .find_map(|&pin| {
+            let acc = w.get::<AccessibilityNode>(pin)?;
+            let label = acc.label()?;
+            let name = label.strip_suffix(", urgent").unwrap_or(label);
+            let chart = w.get::<ChildOf>(pin)?.parent();
+            if name.is_empty()
+                || acc.is_hidden()
+                || acc.is_disabled()
+                || !w.get::<InheritedVisibility>(pin)?.get()
+                || w.get::<AccessibilityNode>(chart)?.label()? != "Island terrain"
+                || !residents.iter().any(|&(_, id)| live.entity(id).is_some_and(|o| o.label == name))
+            {
+                return None;
+            }
+            let pose = w.get::<bevy::ui::UiGlobalTransform>(pin)?;
+            Some((pin, pose.affine().transform_point2(Vec2::ZERO) / scale))
+        })
+        .expect("named resident on the map")
+}
+
 fn guide_text_top(w: &mut World) -> f32 {
     let (_, pose, _, node) = w
         .query::<(&Text, &bevy::ui::UiGlobalTransform, &InheritedVisibility, &ComputedNode)>()
@@ -122,6 +177,9 @@ impl Walk {
         assert!(paused(w) && tick == self.entered);
         assert!(scene(w).led_creature().is_none() && scene(w).player_held_object().is_none());
         let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+        if let Some(before) = self.camera.map_view.filter(|_| step != OpenMap) {
+            assert_eq!(map_view(w), before, "map inspection changed the island view at {step:?}");
+        }
         let empty = w
             .resource::<Fvr03ProductionVoxelSelectionResource>()
             .hovered
@@ -274,6 +332,80 @@ impl Walk {
                 );
                 shot(w, "31b-guide-closed");
                 c.tap(KeyCode::Tab);
+                OpenMap
+            }
+            OpenMap => {
+                // Continue clears selection. Keep the original Tab and let its follow glide finish.
+                if self.frames < 4 {
+                    return wait;
+                }
+                selected_creature(w);
+                let view = map_view(w);
+                if self.camera.map_view.replace(view) != Some(view) {
+                    return wait;
+                }
+                self.camera.guide_cursor = c.at;
+                click_hud(w, c, status_hud::Control::Map);
+                AimPin
+            }
+            AimPin => {
+                c.button = None;
+                if self.frames < 5 {
+                    return wait;
+                }
+                assert_eq!(size, Vec2::new(640., 360.));
+                assert!(menu::is_open(w.resource::<menu::MenuState>()));
+                let (pin, at) = front_resident(w);
+                c.at = at;
+                ReadPin(pin)
+            }
+            ReadPin(pin) => {
+                use bevy::picking::{hover::HoverMap, pointer::PointerId};
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(w.resource::<HoverMap>().get(&PointerId::Mouse).is_some_and(|hits| hits.contains_key(&pin)));
+                let chart = w.get::<ChildOf>(pin).unwrap().parent();
+                let panel = w.get::<ChildOf>(chart).unwrap().parent();
+                let screen =
+                    w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().physical_size().as_vec2();
+                let mut labels = w.query::<(Entity, &Text, &ChildOf, &InheritedVisibility)>();
+                let name = w.get::<AccessibilityNode>(pin).unwrap().label().unwrap();
+                let (line, ..) = labels
+                    .iter(w)
+                    .find(|(_, t, parent, vis)| {
+                        t.0 == name
+                            && vis.get()
+                            && w.get::<ChildOf>(parent.parent()).is_some_and(|p| p.parent() == panel)
+                    })
+                    .expect("visible pin caption on the map panel");
+                let node = w.get::<ComputedNode>(line).unwrap();
+                assert!(!node.is_empty());
+                let center = w.get::<bevy::ui::UiGlobalTransform>(line).unwrap().affine().transform_point2(Vec2::ZERO);
+                let half = node.size() * 0.5;
+                assert!((center - half).cmpge(Vec2::ZERO).all() && (center + half).cmple(screen).all());
+                eprintln!("Map pin {name} at {:?} in {size:?}", c.at);
+                shot(w, "31c-map-pin");
+                c.at = button(w, "Close");
+                CloseMap(line)
+            }
+            CloseMap(line) => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(menu::is_open(w.resource::<menu::MenuState>()));
+                assert!(w.get::<Text>(line).unwrap().0.is_empty(), "caption stayed after leaving the pin");
+                c.click(c.at);
+                MapClosed
+            }
+            MapClosed => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(!menu::captures_input_state(w.resource::<menu::MenuState>()));
+                self.camera.map_view = None;
+                c.at = self.camera.guide_cursor;
                 NextCreature
             }
             NextCreature => {
