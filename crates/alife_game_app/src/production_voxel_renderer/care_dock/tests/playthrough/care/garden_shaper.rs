@@ -234,12 +234,22 @@ impl Walk {
             }
             Visit(target) => {
                 c.button = None;
-                // Hover first so the capture shows the Visit Bed tooltip.
+                // Wait for navigation and the live bed summary to agree.
                 c.at = survey_button(w, "Visit the marked bed");
                 if self.frames < 2 {
                     return wait;
                 }
+                let beds = &scene(w).ecology().orchard_beds;
+                let index = beds.iter().position(|b| b.tile == target.tile).unwrap() + 1;
+                let prefix = format!("Bed {index} of {}  ·  ", beds.len());
+                let caption = w
+                    .query::<(&Text, &InheritedVisibility)>()
+                    .iter(w)
+                    .find_map(|(text, visible)| (visible.get() && text.0.starts_with(&prefix)).then_some(&text.0))
+                    .expect("the map identifies the current bed");
+                eprintln!("selected survey {caption}");
                 if Some(target.tile) == self.bed {
+                    assert!(caption.ends_with("Seeds planted"));
                     shot(w, "07c-garden-survey");
                 }
                 c.click(c.at);
@@ -298,11 +308,38 @@ impl Walk {
             }
             Harvest => {
                 assert!(paused(w));
-                if self.frames < 2 {
-                    return wait;
-                }
                 let tile = self.bed.unwrap();
                 let soil = ground(w, tile.x as f32 + 0.5, tile.z as f32 + 0.5);
+                // Select beside the garden, then return via an outer plant.
+                // The latter ray hits a different terrain tile behind the wood.
+                let bed = Some(orchard::selected_soil(tile));
+                let picked = w.resource::<Fvr03ProductionVoxelSelectionResource>();
+                match self.frames {
+                    0 => {
+                        let outside = ground(w, soil.x - 1.38, soil.z);
+                        c.at = position(w, outside);
+                    }
+                    1 => {
+                        assert_ne!(picked.hovered, bed, "bed took the adjacent ground");
+                        c.click(c.at);
+                    }
+                    2 | 5 => c.button = None,
+                    3 => {
+                        assert_ne!(picked.selected, bed);
+                        c.at = position(w, soil + Vec3::new(-0.76, 0.22, 0.12));
+                    }
+                    4 => {
+                        assert_eq!(picked.hovered, bed, "missed fruit at the edge of the bed");
+                        c.click(c.at);
+                    }
+                    6 => assert_eq!(picked.selected, bed, "release lost the selected bed"),
+                    _ => {}
+                }
+                if self.frames < 8 {
+                    return wait;
+                }
+                assert_eq!(w.resource::<Fvr03ProductionVoxelSelectionResource>().selected, bed);
+                eprintln!("outer plant selected {tile:?} at {:?}", c.at);
                 let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
                 let center = position(w, soil + Vec3::Y * 0.44);
                 let height = center.distance(position(w, soil + Vec3::Y * 1.44));
@@ -334,6 +371,7 @@ impl Walk {
                 if self.frames < 3 {
                     return wait;
                 }
+                shot(w, "09b-picked");
                 c.at = position(
                     w,
                     live_food_projection::care_object_center(

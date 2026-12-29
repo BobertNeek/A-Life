@@ -1,6 +1,6 @@
 //! A map of the player's planted beds.
 use super::*;
-use alife_world::orchard::OrchardStage;
+use alife_world::orchard::{OrchardGesture, OrchardStage};
 mod chart;
 
 #[cfg(feature = "gpu-runtime")]
@@ -35,6 +35,23 @@ impl Destination {
 impl Survey {
     fn selected(&self) -> Option<(VoxelTileCoord, OrchardStage)> {
         self.plots.get(self.index).copied()
+    }
+    // Use the same physical landing check as the garden tool. A ripe crop can
+    // still need a loose object moved out of the way before it can be picked.
+    fn caption(&self, live: Option<&alife_world::HeadlessWorld>) -> String {
+        let Some(world) = live else { return "Garden unavailable".into() };
+        let Some((tile, stage)) = self.selected() else {
+            return if self.soil.is_some() { "No beds yet. Choose Find Soil." } else { "No planted beds" }.into();
+        };
+        let step = match (stage, world.orchard_gesture(tile)) {
+            (OrchardStage::Ripe, Some(OrchardGesture::Pick)) => "Ready to pick",
+            (OrchardStage::Ripe, Some(OrchardGesture::Watch)) => "Ripe. Clear space nearby.",
+            (_, Some(OrchardGesture::Water)) => "Ready to water",
+            (OrchardStage::Seed, _) => "Seeds planted",
+            (OrchardStage::Bud | OrchardStage::Bloom, Some(OrchardGesture::Watch)) => "Watered and growing",
+            _ => "Check the bed",
+        };
+        format!("Bed {} of {}  ·  {step}", self.index + 1, self.plots.len())
     }
     pub(super) fn available(&self, action: Action) -> bool {
         match action {
@@ -85,11 +102,19 @@ impl Specimens {
 #[derive(Component)]
 pub(super) struct Relief;
 #[derive(Component)]
+struct BedCaption;
+#[derive(Component)]
 struct MapImage;
 #[derive(Component)]
 struct Specimen;
 
 pub(super) fn mount(parent: &mut ChildSpawner, seed: &Handle<Image>) {
+    parent.spawn((
+        BedCaption,
+        paper::text("", 15.0),
+        TextLayout::justify(Justify::Center),
+        Node { width: Val::Percent(100.), ..default() },
+    ));
     parent
         .spawn((
             Relief,
@@ -274,11 +299,17 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
             &s.plots,
             s.selected().map(|r| r.0),
         );
-        display(world, &s, drawn);
+        let caption = s.caption(live);
+        display(world, &s, drawn, &caption);
     });
 }
 
-fn display(world: &mut World, s: &Survey, drawn: Image) {
+fn display(world: &mut World, s: &Survey, drawn: Image, caption: &str) {
+    for mut text in world.query_filtered::<&mut Text, With<BedCaption>>().iter_mut(world) {
+        if text.0 != caption {
+            caption.clone_into(&mut text.0);
+        }
+    }
     let art = world.resource_mut::<Assets<Image>>().add(drawn);
     let (label, specimen) = if let Some((t, stage)) = s.selected() {
         let name = match stage {
@@ -287,12 +318,9 @@ fn display(world: &mut World, s: &Survey, drawn: Image) {
             OrchardStage::Bloom => "Flowering",
             OrchardStage::Ripe => "Ripe pears",
         };
-        (
-            format!("Bed {} of {} at {}, {}. {name}", s.index + 1, s.plots.len(), t.x, t.z),
-            world.resource::<Specimens>().get(stage),
-        )
+        (format!("{caption}. {name} at {}, {}", t.x, t.z), world.resource::<Specimens>().get(stage))
     } else {
-        ("No planted beds".to_owned(), world.resource::<MenuGlyphs>().sow.clone())
+        (caption.to_owned(), world.resource::<MenuGlyphs>().sow.clone())
     };
     for mut a in world.query_filtered::<&mut AccessibilityNode, With<Relief>>().iter_mut(world) {
         a.set_label(label.clone());
@@ -309,6 +337,95 @@ fn display(world: &mut World, s: &Survey, drawn: Image) {
 mod tests {
     use super::*;
     use alife_world::{orchard::OrchardReceipt, HeadlessWorld};
+
+    #[test]
+    fn garden_shows_action_names_when_they_fit_and_keeps_all_five_buttons_in_view() {
+        use crate::player_settings::UiTextSize;
+        use crate::production_voxel_renderer::{care_dock, settings_runtime};
+        use bevy::ui::UiGlobalTransform;
+        for (size, inline) in [
+            (Vec2::new(320., 240.), false),
+            (Vec2::new(640., 360.), false),
+            (Vec2::new(1280., 720.), true),
+            (Vec2::new(1920., 1080.), true),
+        ] {
+            let mut app = care_dock::tests::layout_app(size);
+            let mut settings = settings_runtime::tests::test_state(std::path::Path::new("."));
+            settings.draft.accessibility.ui_text_size = UiTextSize::Large;
+            app.insert_resource(settings);
+            let w = app.world_mut();
+            spawn_ui(w);
+            for (root, mut node) in w.query::<(&MenuRoot, &mut Node)>().iter_mut(w) {
+                node.display = if root.0 == Screen::Garden { Display::Flex } else { Display::None };
+            }
+            // Reserve two lines of large type in the layout harness without a font atlas.
+            w.query_filtered::<&mut Node, With<BedCaption>>().single_mut(w).unwrap().min_height = Val::Px(44.);
+            apply_layout(w, size);
+            app.update();
+            let w = app.world_mut();
+            let mut labels = [0; 2];
+            for (part, node) in w.query::<(&GardenLabel, &Node)>().iter(w) {
+                let full = matches!(part, GardenLabel::Inline);
+                labels[usize::from(full)] += 1;
+                assert_eq!(node.display == Display::Flex, full == inline);
+            }
+            assert_eq!(labels, [2, 2]);
+            let mut row = Vec::new();
+            for (button, node, tf) in w.query::<(&MenuButton, &ComputedNode, &UiGlobalTransform)>().iter(w) {
+                if button.screen != Screen::Garden {
+                    continue;
+                }
+                let p = tf.affine().transform_point2(Vec2::ZERO);
+                let half = node.size() * 0.5;
+                assert!(node.size().min_element() >= 36.);
+                assert!(p.cmpge(half).all() && (p + half).cmple(size).all(), "{size:?} {p:?} {half:?}");
+                if garden_label(button.action).is_some() {
+                    assert_eq!(node.size().x > 100., inline);
+                }
+                row.push((p.x - half.x, p.x + half.x, p.y));
+            }
+            row.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(row.len(), 5);
+            assert!(row.windows(2).all(|pair| pair[0].1 < pair[1].0 && pair[0].2 == pair[1].2), "{size:?} {row:?}");
+        }
+    }
+
+    #[test]
+    fn garden_caption_follows_real_water_and_room_to_harvest() {
+        let mut garden = HeadlessWorld::new(18);
+        let tile = VoxelTileCoord::new(4, 3);
+        let mut survey = Survey { soil: Some(tile), ..default() };
+        assert_eq!(survey.caption(None), "Garden unavailable");
+        assert!(survey.caption(Some(&garden)).contains("Find Soil"));
+        garden.tend_orchard(tile).unwrap();
+        for _ in 0..80 {
+            garden.try_advance_tick().unwrap();
+        }
+        survey.read(&garden, Some(tile), Action::Garden);
+        assert_eq!(survey.caption(Some(&garden)), "Bed 1 of 1  ·  Ready to water");
+        assert_eq!(garden.tend_orchard(tile).unwrap(), OrchardReceipt::Watered);
+        survey.read(&garden, Some(tile), Action::Garden);
+        assert!(survey.caption(Some(&garden)).ends_with("Watered and growing"));
+        for _ in 0..220 {
+            garden.try_advance_tick().unwrap();
+        }
+        survey.read(&garden, Some(tile), Action::Garden);
+        assert!(survey.caption(Some(&garden)).ends_with("Ready to pick"));
+        for x in 3..=5 {
+            for y in 2..=4 {
+                if (x, y) != (4, 3) {
+                    garden
+                        .spawn_toy(
+                            &format!("block-{x}-{y}"),
+                            alife_core::Vec3f::new(x as f32 + 0.5, y as f32 + 0.5, 0.),
+                            true,
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        assert!(survey.caption(Some(&garden)).contains("Clear space"));
+    }
 
     #[test]
     fn saved_household_revisits_every_real_bed_without_mutating_world() {
@@ -337,6 +454,7 @@ mod tests {
         assert_eq!(survey.selected(), Some((west, OrchardStage::Seed)));
         survey.read(&garden, Some(west), Action::PreviousBed);
         assert_eq!(survey.selected(), Some((east, OrchardStage::Ripe)));
+        assert_eq!(survey.caption(Some(&garden)), "Bed 2 of 2  ·  Ready to pick");
         survey.read(&garden, Some(east), Action::NextBed);
         assert_eq!(survey.selected(), Some((west, OrchardStage::Seed)));
         assert_eq!(garden.canonical_signature_digest().unwrap(), before);

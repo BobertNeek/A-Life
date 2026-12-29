@@ -123,6 +123,20 @@ const MAIN: [(Action, &str); 11] = [
     (Action::Garden, "Garden"),
     (Action::Quit, "Quit"),
 ];
+#[derive(Component)]
+enum GardenLabel {
+    Inline,
+    Hover,
+}
+
+fn garden_label(action: Action) -> Option<&'static str> {
+    match action {
+        Action::VisitBed => Some("Visit Bed"),
+        Action::FindSoil => Some("Find Soil"),
+        _ => None,
+    }
+}
+
 const GARDEN: [(Action, &str); 5] = [
     (Action::PreviousBed, "Previous planted bed"),
     (Action::NextBed, "Next planted bed"),
@@ -1269,6 +1283,9 @@ fn spawn_ui(world: &mut World) {
                                     if screen == Screen::Photos {
                                         ic.insert(field_camera::PlateControl(action));
                                     }
+                                    if let Some(text) = garden_label(action) {
+                                        b.spawn((GardenLabel::Inline, paper::text(text, 14.), TextLayout::no_wrap()));
+                                    }
                                 }
                             });
                     }
@@ -1295,14 +1312,19 @@ fn spawn_ui(world: &mut World) {
         let lbl = match action {
             Action::PreviousBed => "Previous Bed",
             Action::NextBed => "Next Bed",
-            Action::VisitBed => "Visit Bed",
-            Action::FindSoil => "Find Soil",
             Action::Expose => "Take Photo",
             Action::Older => "Previous",
             Action::Newer => "Next",
-            _ => continue,
+            _ => match garden_label(action) {
+                Some(text) => text,
+                None => continue,
+            },
         };
-        paper::tooltip(world, entity, lbl, false);
+        let tip = paper::tooltip(world, entity, lbl, false);
+        if garden_label(action).is_some() {
+            let parent = world.get::<ChildOf>(tip).unwrap().parent();
+            world.entity_mut(parent).insert(GardenLabel::Hover);
+        }
     }
     world.insert_resource(glyphs);
 }
@@ -2168,6 +2190,17 @@ fn apply_layout(world: &mut World, size: Vec2) {
     let MenuLayout { safe_pct, text_scale, high_contrast, .. } = menu_layout(world, size);
     let (inset_x, inset_y) = (size.x * ((100.0 - safe_pct) * 0.005), size.y * ((100.0 - safe_pct) * 0.005));
     let main = MainLayout::fit(size * (safe_pct * 0.01), text_scale);
+    let art_width = (size.x - 24.0).min((size.y - 154.0).max(70.0) * 16.0 / 9.0 + 36.0).min(640.);
+    let short = size.y < 300.;
+    let garden_width = art_width.max(if short { 254. } else { 270. });
+    // Keep all five controls on one row. On a narrow panel keep the original
+    // icon and hover tip instead of squeezing a label over the next button.
+    let action_width = (44. + 80. * text_scale).ceil();
+    let inline = 32. + 3. * 42. + 4. * 6. + 2. * action_width <= garden_width;
+    for (part, mut node) in world.query::<(&GardenLabel, &mut Node)>().iter_mut(world) {
+        let show = matches!(part, GardenLabel::Inline) == inline;
+        set_display_if_changed(&mut node, if show { Display::Flex } else { Display::None });
+    }
     for (panel, mut bg, mut border) in
         world.query::<(&MenuPanel, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
     {
@@ -2233,7 +2266,13 @@ fn apply_layout(world: &mut World, size: Vec2) {
                     if node.row_gap != g { node.row_gap = g; }
                 }
                 s if s.illustrated() => {
-                    node.width = Val::Px((size.x - 24.0).min((size.y - 154.0).max(70.0) * 16.0 / 9.0 + 36.0).clamp(if s == Screen::Garden { 270.0 } else { 236.0 }, 640.0));
+                    if s == Screen::Garden {
+                        node.width = Val::Px(garden_width);
+                        node.padding = UiRect::all(Val::Px(if short { 6. } else { 14. }));
+                        node.row_gap = Val::Px(if short { 4. } else { 10. });
+                    } else {
+                        node.width = Val::Px(art_width.max(236.));
+                    }
                     node.flex_direction = FlexDirection::Row; node.flex_wrap = FlexWrap::Wrap;
                     node.justify_content = JustifyContent::Center; node.column_gap = Val::Px(6.0);
                 }
@@ -2263,7 +2302,12 @@ fn apply_layout(world: &mut World, size: Vec2) {
                         node.right = Val::Px(16.0 + inset_x); node.top = Val::Px(16.0 + inset_y);
                     }
                 }
-                s if s.illustrated() => { node.width = Val::Px(42.0); node.height = Val::Px(36.0); }
+                s if s.illustrated() => {
+                    let label = inline && garden_label(b.action).is_some();
+                    node.width = Val::Px(if label { action_width } else { 42. });
+                    node.column_gap = Val::Px(if label { 6. } else { 0. });
+                    node.height = Val::Px(36.);
+                }
                 Screen::Main => {
                     node.width = Val::Px(main.button_width());
                     node.height = Val::Px(if main_hint(b.action).is_some() { main.hint_height } else { main.plain_height });
