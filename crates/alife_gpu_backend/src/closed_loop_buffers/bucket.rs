@@ -1599,6 +1599,22 @@ impl GpuFixedClassArenaPlan {
     pub(crate) const fn aggregate_resident_bytes(&self) -> u64 {
         self.sizes.aggregate
     }
+    pub(crate) fn fits_device_limits(&self, limits: &wgpu::Limits) -> bool {
+        let sizes = self.sizes;
+        self.slot_capacity <= limits.max_compute_workgroups_per_dimension
+            && [
+                sizes.brain_slots,
+                sizes.phenotype_identities,
+                sizes.immutable_plan_words,
+                sizes.immutable_weight_words,
+                sizes.dispatch_header_words,
+                sizes.frame_payload_words,
+                sizes.mutable_state_words,
+            ]
+            .into_iter()
+            .all(|bytes| bytes <= limits.max_buffer_size && bytes <= limits.max_storage_buffer_binding_size)
+            && sizes.compact_readback <= limits.max_buffer_size
+    }
     pub(crate) fn slot_allocation_receipt(&self) -> Result<crate::GpuSlotAllocationReceipt, GpuClosedLoopError> {
         let layout = &self.relative_layout;
         let range_bytes = |range: &Range<u32>| -> Result<u64, GpuClosedLoopError> {
@@ -2177,6 +2193,155 @@ impl GpuFixedSlotUpload {
     }
     pub(crate) const fn brain_slot(&self) -> &GpuBrainSlot {
         &self.brain_slot
+    }
+    pub(crate) fn mutable_state_words_slice(&self) -> &[u32] {
+        &self.mutable_state_words
+    }
+    pub(crate) fn mutable_state_words_mut(&mut self) -> &mut [u32] {
+        &mut self.mutable_state_words
+    }
+    pub(crate) fn validate_learning_layout(&self) -> Result<(), GpuClosedLoopError> {
+        validate_learning_slot_layout(
+            &self.brain_slot.record,
+            &self.brain_slot.counts,
+            &self.ranges.layout,
+            &self.immutable_plan_words,
+            self.ranges.immutable_plan_words.start,
+            &self.immutable_weight_words,
+            self.ranges.immutable_weight_words.start,
+            &self.mutable_state_words,
+            self.ranges.mutable_state_words.start,
+        )
+    }
+
+    /// Compares the semantic fixed-slot topology projection in-place without
+    /// allocating temporary vectors or recomputing the canonical digest.
+    /// Callers must validate `checkpoint.canonical_digest` via
+    /// `GpuLiveTopologyCheckpointV1::validate_for_capacity` before matching.
+    pub(crate) fn matches_live_topology_checkpoint(
+        &self,
+        phenotype_hash: alife_core::PhenotypeHash,
+        v11_checkpoint: &GpuV11Checkpoint,
+        checkpoint: &GpuLiveTopologyCheckpointV1,
+    ) -> Result<bool, GpuClosedLoopError> {
+        let record = self.brain_slot.record();
+        let counts = self.brain_slot.typed_counts();
+        let plan_base = self.ranges.immutable_plan_words.start;
+        let weight_base = self.ranges.immutable_weight_words.start;
+        let recurrent =
+            usize::try_from(record.recurrent_synapse_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
+        let total = usize::try_from(record.synapse_count).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
+        let decoder = total.checked_sub(recurrent).ok_or(GpuClosedLoopError::MalformedUpload)?;
+        let decoder_u32 = u32::try_from(decoder).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
+        let neuron_offsets = usize::try_from(record.neuron_count)
+            .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
+            .checked_add(1)
+            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let synapse_metadata_words = recurrent
+            .checked_add(decoder)
+            .and_then(|count| count.checked_mul(std::mem::size_of::<GpuSynapseLearningMetadata>() / 4))
+            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let decoder_metadata_words = decoder
+            .checked_mul(std::mem::size_of::<GpuDecoderEligibilityMetadata>() / 4)
+            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let family_words_per_record = std::mem::size_of::<GpuDecoderFamilyRecord>() / 4;
+        let family_active_words = counts
+            .decoder_families
+            .checked_mul(family_words_per_record)
+            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let family_words = validate_active_range(
+            &self.immutable_plan_words,
+            plan_base,
+            &self.ranges.layout.decoder_family_words,
+            family_active_words,
+        )?;
+        let weight_index_words_per_record = std::mem::size_of::<GpuDecoderWeightIndexRecord>() / 4;
+        let weight_index_active_words = counts
+            .decoder_weight_indices
+            .checked_mul(weight_index_words_per_record)
+            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
+        let weight_index_words = validate_active_range(
+            &self.immutable_plan_words,
+            plan_base,
+            &self.ranges.layout.decoder_weight_index_words,
+            weight_index_active_words,
+        )?;
+        let target_offsets = validate_active_range(
+            &self.immutable_plan_words,
+            plan_base,
+            &self.ranges.layout.target_offset_words,
+            neuron_offsets,
+        )?;
+        let source_indices = validate_active_range(
+            &self.immutable_plan_words,
+            plan_base,
+            &self.ranges.layout.source_index_words,
+            recurrent,
+        )?;
+        let route_indices = validate_active_range(
+            &self.immutable_plan_words,
+            plan_base,
+            &self.ranges.layout.route_index_words,
+            recurrent,
+        )?;
+        let genetic_weight_bits = validate_active_range(
+            &self.immutable_weight_words,
+            weight_base,
+            &self.ranges.layout.genetic_weight_words,
+            total,
+        )?;
+        let alpha_bits =
+            validate_active_range(&self.immutable_weight_words, weight_base, &self.ranges.layout.alpha_words, total)?;
+        let synapse_learning_metadata_words = validate_active_range(
+            &self.immutable_plan_words,
+            plan_base,
+            &self.ranges.layout.synapse_learning_metadata_words,
+            synapse_metadata_words,
+        )?;
+        let decoder_eligibility_metadata_words = validate_active_range(
+            &self.immutable_plan_words,
+            plan_base,
+            &self.ranges.layout.decoder_eligibility_metadata_words,
+            decoder_metadata_words,
+        )?;
+        let memory_weight_indices = validate_active_range(
+            &self.immutable_plan_words,
+            plan_base,
+            &self.ranges.layout.memory_weight_index_words,
+            counts.memory_weight_indices,
+        )?;
+        Ok(checkpoint.schema_version == GPU_LIVE_TOPOLOGY_CHECKPOINT_SCHEMA_VERSION
+            && checkpoint.canonical_digest != [0; 4]
+            && checkpoint.phenotype_hash == phenotype_hash
+            && checkpoint.neuron_count == record.neuron_count
+            && checkpoint.total_synapse_count == record.synapse_count
+            && checkpoint.recurrent_synapse_count == record.recurrent_synapse_count
+            && checkpoint.decoder_synapse_count == decoder_u32
+            && checkpoint.target_offsets.as_slice() == target_offsets
+            && checkpoint.source_indices.as_slice() == source_indices
+            && checkpoint.route_indices.as_slice() == route_indices
+            && checkpoint.genetic_weight_bits.as_slice() == genetic_weight_bits
+            && checkpoint.alpha_bits.as_slice() == alpha_bits
+            && checkpoint.synapse_learning_metadata_words.as_slice() == synapse_learning_metadata_words
+            && checkpoint.decoder_eligibility_metadata_words.as_slice() == decoder_eligibility_metadata_words
+            && checkpoint.decoder_synapse_starts.len() == counts.decoder_families
+            && family_words
+                .chunks_exact(family_words_per_record)
+                .map(|chunk| {
+                    bytemuck::pod_read_unaligned::<GpuDecoderFamilyRecord>(bytemuck::cast_slice(chunk))
+                        .decoder_synapse_start
+                })
+                .eq(checkpoint.decoder_synapse_starts.iter().copied())
+            && checkpoint.decoder_weight_global_synapse_ids.len() == counts.decoder_weight_indices
+            && weight_index_words
+                .chunks_exact(weight_index_words_per_record)
+                .map(|chunk| {
+                    bytemuck::pod_read_unaligned::<GpuDecoderWeightIndexRecord>(bytemuck::cast_slice(chunk))
+                        .global_synapse_id
+                })
+                .eq(checkpoint.decoder_weight_global_synapse_ids.iter().copied())
+            && checkpoint.memory_weight_indices.as_slice() == memory_weight_indices
+            && checkpoint.v11_checkpoint == *v11_checkpoint)
     }
 
     pub(crate) fn live_topology_checkpoint(
@@ -3024,20 +3189,7 @@ impl GpuFixedClassArenaBuffers {
     pub(crate) fn allocate(device: &wgpu::Device, plan: &GpuFixedClassArenaPlan) -> Result<Self, GpuClosedLoopError> {
         let sizes = plan.buffer_sizes();
         let limits = device.limits();
-        if plan.slot_capacity() > limits.max_compute_workgroups_per_dimension
-            || [
-                sizes.brain_slots,
-                sizes.phenotype_identities,
-                sizes.immutable_plan_words,
-                sizes.immutable_weight_words,
-                sizes.dispatch_header_words,
-                sizes.frame_payload_words,
-                sizes.mutable_state_words,
-            ]
-            .into_iter()
-            .any(|bytes| bytes > limits.max_buffer_size || bytes > limits.max_storage_buffer_binding_size)
-            || sizes.compact_readback > limits.max_buffer_size
-        {
+        if !plan.fits_device_limits(&limits) {
             return Err(GpuClosedLoopError::CapacityExceeded);
         }
         let storage_read_only =
@@ -3365,13 +3517,18 @@ impl GpuFixedClassArenaBuffers {
         );
     }
 
+    pub(crate) fn validate_v11_topology_upload(&self, upload: &GpuFixedSlotUpload) -> Result<(), GpuClosedLoopError> {
+        self.validate_slot_upload(upload)?;
+        self.validate_ranges(&upload.ranges)?;
+        Ok(())
+    }
+
     pub(crate) fn write_v11_topology_upload(
         &self,
         queue: &wgpu::Queue,
         upload: &GpuFixedSlotUpload,
     ) -> Result<(), GpuClosedLoopError> {
-        self.validate_slot_upload(upload)?;
-        self.validate_ranges(&upload.ranges)?;
+        self.validate_v11_topology_upload(upload)?;
         self.write_immutable_slot(queue, upload);
         self.write_mutable_slot(queue, upload);
         Ok(())
@@ -3941,5 +4098,121 @@ mod fixed_arena_tests {
             }
         }
         assert!(tested, "fixture needs a valid noncanonical live capture identity");
+    }
+
+    #[test]
+    fn live_topology_checkpoint_matcher_agrees_with_projection_and_rejects_every_field_mutation() {
+        let capacity = BrainCapacityClass::n2048();
+        let genome = BrainGenome::scaffold(709, capacity.id());
+        let development = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(0.35).unwrap());
+        let phenotype =
+            PhenotypeCompiler::compile(&genome, &capacity, &development, SensorProfile::GroundedObjectSlotsV1).unwrap();
+        let plan = GpuFixedClassArenaPlan::new(capacity, 1, 512 * 1024 * 1024).unwrap();
+        let mut v11 = crate::GpuV11CausalState::for_phenotype(&phenotype).unwrap();
+        v11.set_vnext_config(alife_core::VNextNeuralConfig {
+            kv_scratchpad_enabled: true,
+            kv_write_gate_neuron: 1680,
+            kv_reset_gate_neuron: 1681,
+            ..alife_core::VNextNeuralConfig::default()
+        })
+        .unwrap();
+        v11.set_vnext_sparse_edges(vec![
+            crate::GpuV11SparseEdge { source: 0, target: 10, weight: 0.25, route: 0 },
+            crate::GpuV11SparseEdge { source: 1, target: 5, weight: -0.25, route: 0 },
+        ])
+        .unwrap();
+        let kv: Vec<f32> = (0..alife_core::VNEXT_KV_LEN).map(|i| (i as f32) * 0.015_625).collect();
+        v11.set_vnext_kv_scratchpad(kv).unwrap();
+        let inherited =
+            phenotype.synapses().iter().find(|s| s.kind() == alife_core::CompiledSynapseKind::Recurrent).unwrap();
+        let addition = AddLifetimeSynapse {
+            source: inherited.source(),
+            target: inherited.target(),
+            route: u32::from(inherited.route_index()),
+            initial_weight: 0.125,
+            evidence: alife_core::CoactivationEvidence {
+                region: inherited.route_index(),
+                source: inherited.source(),
+                target: inherited.target(),
+                coactivation: 1,
+                eligibility: 1,
+                concept_gap_support: 0,
+            },
+        };
+        let mut upload = plan
+            .prepare_slot_upload(0, 1, &phenotype)
+            .unwrap()
+            .with_dendritic_branches(v11.dendritic_branches())
+            .unwrap()
+            .with_vnext_state(v11.vnext_config(), v11.vnext_sparse_edges(), v11.vnext_kv_scratchpad())
+            .unwrap()
+            .with_added_lifetime_synapse(&addition)
+            .unwrap();
+        upload.validate_learning_layout().unwrap();
+        let v11_checkpoint = v11.checkpoint();
+        let expected = upload.live_topology_checkpoint(phenotype.phenotype_hash(), v11_checkpoint.clone()).unwrap();
+        expected.validate_for_capacity(&capacity).unwrap();
+        assert!(upload
+            .matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_checkpoint, &expected)
+            .unwrap());
+
+        let mutations: [fn(&mut GpuLiveTopologyCheckpointV1); 18] = [
+            |c| c.schema_version ^= 1,
+            |c| c.canonical_digest = [0; 4],
+            |c| c.phenotype_hash.0[0] ^= 1,
+            |c| c.neuron_count ^= 1,
+            |c| c.total_synapse_count ^= 1,
+            |c| c.recurrent_synapse_count ^= 1,
+            |c| c.decoder_synapse_count ^= 1,
+            |c| c.target_offsets[1] ^= 1,
+            |c| c.source_indices[0] ^= 1,
+            |c| c.route_indices[0] ^= 1,
+            |c| c.genetic_weight_bits[0] ^= 1,
+            |c| c.alpha_bits[0] ^= 1,
+            |c| c.synapse_learning_metadata_words[0] ^= 1,
+            |c| c.decoder_eligibility_metadata_words[0] ^= 1,
+            |c| c.decoder_synapse_starts[0] ^= 1,
+            |c| c.decoder_weight_global_synapse_ids[0] ^= 1,
+            |c| {
+                if let Some(first) = c.memory_weight_indices.first_mut() {
+                    *first ^= 1;
+                } else {
+                    c.memory_weight_indices.push(0);
+                }
+            },
+            |c| c.v11_checkpoint.vnext_kv_scratchpad[0] += 1.0,
+        ];
+        for mutate in mutations {
+            let mut mutated = expected.clone();
+            mutate(&mut mutated);
+            assert!(!upload
+                .matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_checkpoint, &mutated)
+                .unwrap());
+        }
+        // Unsorted vnext sparse edges must also be rejected when compared against restored V11.
+        let mut unsorted_vnext = expected.clone();
+        unsorted_vnext.v11_checkpoint.vnext_sparse_edges.reverse();
+        assert!(!upload
+            .matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_checkpoint, &unsorted_vnext)
+            .unwrap());
+
+        let mut tampered_digest = expected.clone();
+        tampered_digest.canonical_digest[0] ^= 1;
+        assert!(tampered_digest.validate_for_capacity(&capacity).is_err());
+
+        // Non-zero trailing padding in an immutable active range must fail validation.
+        let active_synapses = upload.brain_slot.record.synapse_count as usize;
+        let genetic_local_end =
+            (upload.ranges.layout.genetic_weight_words.end - upload.ranges.immutable_weight_words.start) as usize;
+        let genetic_local_start =
+            (upload.ranges.layout.genetic_weight_words.start - upload.ranges.immutable_weight_words.start) as usize;
+        if genetic_local_start + active_synapses < genetic_local_end {
+            upload.immutable_weight_words[genetic_local_start + active_synapses] = 1;
+            assert!(matches!(
+                upload.matches_live_topology_checkpoint(phenotype.phenotype_hash(), &v11_checkpoint, &expected),
+                Err(GpuClosedLoopError::MalformedUpload)
+            ));
+            assert!(matches!(upload.validate_learning_layout(), Err(GpuClosedLoopError::MalformedUpload)));
+        }
     }
 }

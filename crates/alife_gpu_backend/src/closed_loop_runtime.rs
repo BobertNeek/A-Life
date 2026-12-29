@@ -316,6 +316,17 @@ pub struct GpuBrainHandle {
 }
 
 impl GpuBrainHandle {
+    pub(crate) const fn new(
+        backend_instance_id: NonZeroU64,
+        class_id: BrainClassId,
+        slot: u32,
+        generation: u32,
+        organism_id: OrganismId,
+        phenotype_hash: PhenotypeHash,
+    ) -> Self {
+        Self { backend_instance_id, class_id, slot, generation, organism_id, phenotype_hash }
+    }
+
     pub const fn class_id(self) -> BrainClassId {
         self.class_id
     }
@@ -1262,7 +1273,7 @@ fn canonical_limits_digest(limits: &wgpu::Limits) -> [u64; 4] {
     digest.finish256()
 }
 
-fn validate_required_gpu_layout_version(version: u32) -> Result<(), ScaffoldContractError> {
+pub(crate) fn validate_required_gpu_layout_version(version: u32) -> Result<(), ScaffoldContractError> {
     if version == GPU_CLOSED_LOOP_LAYOUT_VERSION {
         Ok(())
     } else {
@@ -1516,7 +1527,7 @@ pub(crate) struct ResidentActivity {
 }
 
 impl ResidentBrainSlot {
-    fn fresh(
+    pub(crate) fn fresh(
         handle: GpuBrainHandle,
         phenotype: BrainPhenotype,
         upload: &GpuFixedSlotUpload,
@@ -1616,7 +1627,7 @@ pub(crate) struct ClassBucketRuntime {
 }
 
 impl ClassBucketRuntime {
-    fn from_plan(
+    pub(crate) fn from_plan(
         device: &wgpu::Device,
         kernels: Arc<GpuClosedLoopKernelSet>,
         plan: GpuFixedClassArenaPlan,
@@ -2365,11 +2376,11 @@ fn build_selector_diagnostic(
     Ok(receipt)
 }
 
-fn capacity_for_promoted_class(class_id: BrainClassId) -> Result<BrainCapacityClass, ScaffoldContractError> {
+pub(crate) fn capacity_for_promoted_class(class_id: BrainClassId) -> Result<BrainCapacityClass, ScaffoldContractError> {
     BrainCapacityClass::production_for_id(class_id)
 }
 
-fn capacity_for_gpu_class(class_id: BrainClassId) -> Result<BrainCapacityClass, ScaffoldContractError> {
+pub(crate) fn capacity_for_gpu_class(class_id: BrainClassId) -> Result<BrainCapacityClass, ScaffoldContractError> {
     BrainCapacityClass::supported_for_id(class_id)
 }
 
@@ -2472,7 +2483,6 @@ fn prepare_activity_restore(
     Ok(rebound)
 }
 
-#[cfg(feature = "hot-weight-workbench")]
 pub fn validate_activity_restore_device_free(
     policy: &BrainActivityPolicyV1,
     organism_id: OrganismId,
@@ -2556,7 +2566,7 @@ fn compile_v11_slot_upload(
 
 // Admission and portable recompile already prepared the validated base upload.
 // Consume it directly instead of compiling the entire phenotype a second time.
-fn apply_v11_state(
+pub(crate) fn apply_v11_state(
     mut upload: GpuFixedSlotUpload,
     state: &GpuV11CausalState,
 ) -> Result<GpuFixedSlotUpload, GpuClosedLoopError> {
@@ -2636,11 +2646,11 @@ enum V11TopologyUpdate<'a> {
 /// Cooperative GPU-queue priority gate preventing uncapped 3D rendering on a
 /// separate Vulkan/WDDM device from starving neural compute dispatches.
 ///
-/// Engages unconditionally on medium/large inference batches (`>= 16` brains),
-/// keeps tiny plasticity submits non-blocking unless large-batch contention
-/// exceeds `14 ms`, and requires sustained contention (`2` consecutive submits
-/// `>= 24 ms` or a single submit `>= 32 ms`) before briefly gating small 4-8
-/// creature worlds so transient render overlaps do not trigger 60 Hz frame drops.
+/// Engages unconditionally on medium/large inference and plasticity batches
+/// (`>= 16` brains) so uncapped rendering cannot starve 20 Hz simulation ticks,
+/// and requires sustained contention (`2` consecutive submits `>= 24 ms` or a
+/// single submit `>= 32 ms`) before briefly gating small 4-8 creature worlds so
+/// transient render overlaps do not trigger 60 Hz frame drops.
 #[derive(Clone, Default)]
 pub struct GpuComputePriorityGate {
     active: Arc<AtomicBool>,
@@ -2700,8 +2710,8 @@ impl GpuComputePriorityGate {
         }
     }
 
-    pub(crate) fn enter_for_learning_batch(&self, _batch_rows: usize) -> Option<GpuComputePriorityGuard<'_>> {
-        if self.starvation_cooldown.load(Ordering::Relaxed) > 0 {
+    pub(crate) fn enter_for_learning_batch(&self, batch_rows: usize) -> Option<GpuComputePriorityGuard<'_>> {
+        if batch_rows >= COMPUTE_PRIORITY_MIN_BATCH_ROWS || self.starvation_cooldown.load(Ordering::Relaxed) > 0 {
             Some(self.enter())
         } else {
             None
@@ -2789,18 +2799,18 @@ pub struct GpuClosedLoopBackend {
     timestamp_resources: GpuTimestampResources,
     plasticity_timestamp_resources: GpuTimestampResources,
     pub(crate) device_lost: Arc<AtomicBool>,
-    kernels: Arc<GpuClosedLoopKernelSet>,
+    pub(crate) kernels: Arc<GpuClosedLoopKernelSet>,
     pub(crate) state: GpuBackendState,
-    runtime_profile: GpuRuntimeProfile,
+    pub(crate) runtime_profile: GpuRuntimeProfile,
     #[cfg(feature = "gpu-tests")]
     offline_software_training_test: bool,
     #[cfg(feature = "gpu-tests")]
     offline_software_runtime_test: bool,
-    runtime_budget: GpuRuntimeBudget,
+    pub(crate) runtime_budget: GpuRuntimeBudget,
     activity_policy: BrainActivityPolicyV1,
-    admission: GpuAdmissionReceipt,
+    pub(crate) admission: GpuAdmissionReceipt,
     pub(crate) class_buckets: BTreeMap<u16, ClassBucketPool>,
-    slot_generation_watermarks: BTreeMap<(u16, u32), u32>,
+    pub(crate) slot_generation_watermarks: BTreeMap<(u16, u32), u32>,
     pub(crate) organisms: BTreeMap<u64, GpuBrainHandle>,
     curated_residency_generation: u64,
     curated_residency_generation_fingerprint: [u64; 4],
@@ -4928,7 +4938,12 @@ impl GpuClosedLoopBackend {
         Ok(receipt)
     }
 
-    fn commit_admission_event(
+    #[cfg(feature = "hot-weight-workbench")]
+    pub(crate) fn ensure_workbench_chunk_growth(&self, physical: u64) -> Result<(), ScaffoldContractError> {
+        self.check_workbench_chunk_growth(physical)
+    }
+
+    pub(crate) fn commit_admission_event(
         &mut self,
         kind: GpuAllocationEventKind,
         handle: GpuBrainHandle,
@@ -5123,19 +5138,11 @@ impl GpuClosedLoopBackend {
             .get_mut(&class_raw)
             .and_then(|pool| pool.chunks.get_mut(chunk_index))
             .ok_or(ScaffoldContractError::NeuralBackendUnavailable)?;
-        bucket.buffers.write_slot_upload(&self.queue, &upload).map_err(map_gpu_contract_error)?;
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("closed-loop-runtime-slot-initialize"),
-        });
-        bucket.buffers.record_mutable_slot_reset(&mut encoder, upload.ranges()).map_err(map_gpu_contract_error)?;
-        let submission = self.queue.submit(Some(encoder.finish()));
-        if self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err()
-            || self.device_lost.load(Ordering::Acquire)
-        {
-            self.mark_device_lost();
-            return Err(ScaffoldContractError::NeuralBackendUnavailable);
-        }
-        bucket.buffers.write_mutable_slot_upload(&self.queue, &upload).map_err(map_gpu_contract_error)?;
+        // `upload.mutable_state_words` already covers the entire slot mutable
+        // range with zeroed padding and initialized header/extension/learning
+        // records, so an extra clear_buffer + Wait fence before writing it is
+        // completely overwritten.
+        bucket.buffers.write_v11_topology_upload(&self.queue, &upload).map_err(map_gpu_contract_error)?;
         let initialization_submission = self.queue.submit(std::iter::empty());
         if self
             .device
@@ -6631,13 +6638,16 @@ mod curated_founder_gpu_cutover_tests {
         drop(_held);
 
         // Adaptive batch engagement:
-        // - Large inference batches (>= 16) always engage; learning waits for contention.
-        // - Small batches (4-8) ignore a single moderate overlap and require sustained
+        // - Large batches (>= 16) always protect both inference and learning submits
+        //   so uncapped rendering cannot starve 20 Hz simulation ticks.
+        // - Small batches (< 16) ignore a single moderate overlap and require sustained
         //   (2x >= 24 ms) or severe (>= 32 ms) contention before briefly engaging.
         assert!(gate.enter_for_inference_batch(4).is_none());
         assert!(gate.enter_for_learning_batch(4).is_none());
+        assert!(gate.enter_for_inference_batch(15).is_none());
+        assert!(gate.enter_for_learning_batch(15).is_none());
         assert!(gate.enter_for_inference_batch(16).is_some());
-        assert!(gate.enter_for_learning_batch(16).is_none());
+        assert!(gate.enter_for_learning_batch(16).is_some());
 
         // Single 25 ms submit on an 8-resident world does not false-trigger cooldown.
         gate.observe_inference_submit_elapsed(8, std::time::Duration::from_millis(25));
@@ -6666,12 +6676,35 @@ mod curated_founder_gpu_cutover_tests {
         }
         assert!(gate.enter_for_inference_batch(4).is_none());
 
-        // Large-batch contention (>= 14 ms) arms learning protection briefly.
+        // Large batches (>= 16) keep learning protection engaged even after fast submits,
+        // while large-batch contention (>= 14 ms) still arms cooldown across a transient
+        // dip below 16 active rows before decaying back to ungated for sub-16 batches.
         gate.observe_inference_submit_elapsed(50, std::time::Duration::from_millis(15));
+        assert!(gate.enter_for_inference_batch(15).is_some());
+        assert!(gate.enter_for_learning_batch(15).is_some());
         assert!(gate.enter_for_learning_batch(50).is_some());
-        for _ in 0..COMPUTE_LARGE_BATCH_COOLDOWN_SUBMITS {
+        for _ in 0..(COMPUTE_LARGE_BATCH_COOLDOWN_SUBMITS - 1) {
             gate.observe_learning_submit_elapsed(50, std::time::Duration::from_millis(6));
         }
-        assert!(gate.enter_for_learning_batch(50).is_none());
+        assert!(gate.enter_for_inference_batch(15).is_some());
+        assert!(gate.enter_for_learning_batch(15).is_some());
+        gate.observe_learning_submit_elapsed(50, std::time::Duration::from_millis(6));
+        assert!(gate.enter_for_inference_batch(15).is_none());
+        assert!(gate.enter_for_learning_batch(15).is_none());
+        assert!(gate.enter_for_inference_batch(50).is_some());
+        assert!(gate.enter_for_learning_batch(50).is_some());
+
+        // Large-batch learning contention at exact >= 14 ms threshold also arms cooling handoff,
+        // while sub-16 batches never trigger on the 14 ms large-batch threshold.
+        gate.observe_learning_submit_elapsed(8, std::time::Duration::from_millis(15));
+        assert!(gate.enter_for_inference_batch(8).is_none());
+        assert!(gate.enter_for_learning_batch(8).is_none());
+        gate.observe_learning_submit_elapsed(50, std::time::Duration::from_millis(14));
+        assert!(gate.enter_for_learning_batch(15).is_some());
+        for _ in 0..COMPUTE_LARGE_BATCH_COOLDOWN_SUBMITS {
+            gate.observe_learning_submit_elapsed(15, std::time::Duration::from_millis(6));
+        }
+        assert!(gate.enter_for_learning_batch(15).is_none());
+        assert!(gate.enter_for_learning_batch(50).is_some());
     }
 }

@@ -2017,9 +2017,8 @@ impl GpuClosedLoopPipelines {
             .ok_or(GpuClosedLoopError::MalformedUpload)
     }
 
-    pub(crate) fn restore_slot_active_side(
-        &mut self,
-        slot: u32,
+    pub(crate) fn ensure_restore_slot_active_side_ready(
+        &self,
         generation: u32,
         side: u8,
     ) -> Result<(), GpuClosedLoopError> {
@@ -2027,6 +2026,16 @@ impl GpuClosedLoopPipelines {
         if self.authority.pending.is_some() || generation == 0 || side > 1 {
             return Err(GpuClosedLoopError::MalformedUpload);
         }
+        Ok(())
+    }
+
+    pub(crate) fn restore_slot_active_side(
+        &mut self,
+        slot: u32,
+        generation: u32,
+        side: u8,
+    ) -> Result<(), GpuClosedLoopError> {
+        self.ensure_restore_slot_active_side_ready(generation, side)?;
         self.authority.active_sides.insert((slot, generation), u32::from(side));
         Ok(())
     }

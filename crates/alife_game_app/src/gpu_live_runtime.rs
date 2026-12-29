@@ -6624,127 +6624,482 @@ impl GpuLiveBrainRuntime {
             None,
         )?;
         const RESTORE_PREPARE_BATCH_SIZE: usize = 8;
+        type BatchPostPriorAssets =
+            (PassiveLifeStatistics, ResidentNeuralReceptors, std::sync::Arc<[alife_core::MotorChannel]>);
+        struct PrecomputedBatchResident {
+            organism_id: OrganismId,
+            private_semantic_prior: Option<Vec<u8>>,
+            authority: ResidentAuthorityPlan,
+            next_sequence: u64,
+            sleep_scheduler: GpuSleepScheduler,
+            post_prior: Option<Result<BatchPostPriorAssets, ScaffoldContractError>>,
+            finalized: Option<BatchPostPriorAssets>,
+        }
+        let is_batchable_state = |state: &GpuBrainSaveState| -> bool {
+            !matches!(
+                state.sleep.consolidation,
+                ConsolidationState::Submitted { .. } | ConsolidationState::Completed { .. }
+            ) && state.pending_eligibility.is_none()
+        };
+        let install_single_sequential = |runtime: &mut Self,
+                                         tracked_object_states: &mut Vec<
+            alife_world::TrackedObjectRegistrySaveState,
+        >,
+                                         raw: u64,
+                                         world_entity_id: WorldEntityId,
+                                         record: WorldOrganismRecord,
+                                         state: &GpuBrainSaveState,
+                                         prepared: alife_runtime::PreparedExactBrainRestore|
+         -> Result<(), GameAppShellError> {
+            let organism_id = OrganismId(raw);
+            let restored = restore.install_prepared_exact_brain(&mut runtime.backend, state, prepared)?;
+            let handle = restored.receipt.handle;
+            let mut pending_eligibility_for_cleanup = restored.receipt.pending_eligibility;
+            let install_result: Result<_, GameAppShellError> = (|| {
+                let authority = restore_verified_resident_authority_from_record(
+                    &record,
+                    organism_id,
+                    world_entity_id,
+                    world_tick,
+                    brain_class,
+                    sensor_profile,
+                    ResidentCheckpointMetadata {
+                        organism_id: state.organism_id,
+                        phenotype_hash: state.phenotype_hash,
+                        capacity_class_id: state.capacity_class_id,
+                        checkpoint_tick: state.checkpoint_tick,
+                        phenotype: &restored.phenotype,
+                        compiler_inputs: &restored.compiler_inputs,
+                        legacy_nano512_compatibility_receipt: restored.legacy_nano512_compatibility_receipt.as_ref(),
+                    },
+                )?;
+                let retained_sequence =
+                    restored.retained_learning.as_ref().map(|recovery| recovery.sealed_patch.pre_action().sequence_id);
+                let pending_sequence = restored
+                    .pending_transaction
+                    .as_ref()
+                    .map(|builder| builder.pending_decision().map(|(pre, _)| pre.sequence_id))
+                    .transpose()?;
+                let mut discarded_eligibility = None;
+                if restored.retained_learning.is_none() {
+                    if let Some(receipt) = pending_eligibility_for_cleanup.as_ref().cloned() {
+                        let discard = runtime.backend.discard_pending_eligibility(handle, receipt.identity())?;
+                        pending_eligibility_for_cleanup = None;
+                        discarded_eligibility = Some(discard);
+                    }
+                }
+                let next_sequence = match retained_sequence {
+                    Some(sequence) => sequence.raw().checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?,
+                    None => match pending_sequence {
+                        Some(sequence) => sequence.raw(),
+                        None => match state.last_learning_replay_key {
+                            Some(key) => {
+                                key.sequence_id.raw().checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?
+                            }
+                            None => restored
+                                .memory
+                                .latest_durable_sequence_raw()
+                                .checked_add(1)
+                                .ok_or(ScaffoldContractError::ScalarOutOfRange)?
+                                .max(1),
+                        },
+                    },
+                };
+                let exact_cognitive_state =
+                    restored.exact_cognitive_state.ok_or(ScaffoldContractError::MissingPhaseData)?;
+                if exact_cognitive_state.sleep_state != restored.sleep {
+                    return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+                }
+                let v11_checkpoint = runtime.backend.checkpoint_v11(handle)?;
+                if v11_checkpoint.dendritic_branches != exact_cognitive_state.dendritic_branches
+                    || v11_checkpoint.structural != exact_cognitive_state.structural_plasticity
+                {
+                    return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
+                }
+                let sleep_scheduler = GpuSleepScheduler::restore(
+                    sleep_consolidation_config_for(&restored.phenotype)?,
+                    exact_cognitive_state.sleep_state,
+                )?;
+                if let (Some(prior), Some(bytes)) =
+                    (&mut runtime.semantic_prior, &exact_cognitive_state.private_semantic_prior)
+                {
+                    if options.preserve_disabled_prior_resume {
+                        prior.restore_life_preserving_disabled(organism_id.raw(), world_tick.raw(), bytes)?;
+                    } else {
+                        prior.restore_life(organism_id.raw(), world_tick.raw(), bytes)?;
+                    }
+                }
+                runtime
+                    .restore_private_training_sampling(organism_id, &exact_cognitive_state.private_training_sampling)?;
+                let ExactCognitiveCheckpointState {
+                    cognitive_context,
+                    runtime_cognition,
+                    predictor,
+                    selected_motor_bundle,
+                    cognitive_work,
+                    last_sleep_work,
+                    structural_edit_receipts,
+                    last_sleep_report,
+                    ..
+                } = exact_cognitive_state;
+                let attention_hysteresis = cognitive_context.attention.hysteresis;
+                let last_cognitive_context =
+                    Some(StoredCognitiveContext::Materialized(std::sync::Arc::new(cognitive_context)));
+                let last_selected_motor_bundle = selected_motor_bundle.map(std::sync::Arc::new);
+                let last_cognitive_work = cognitive_work;
+                let last_structural_edit_receipts = structural_edit_receipts;
+                let life_statistics =
+                    restored.life_statistics.unwrap_or(PassiveLifeStatistics::new(OrganismId(raw), world_tick)?);
+                let retained_learning = if let Some(recovery) = restored.retained_learning {
+                    let pending = pending_eligibility_for_cleanup
+                        .as_ref()
+                        .cloned()
+                        .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
+                    Some(RetainedLearningRecovery {
+                        handle,
+                        pending,
+                        sealed_patch: recovery.sealed_patch,
+                        neural_receptors: recovery.neural_receptors,
+                        attempts: recovery.attempts,
+                        last_error: RetainedLearningErrorCode::from_slug(&recovery.last_error_code)?,
+                    })
+                } else {
+                    None
+                };
+                let neural_receptors = ResidentNeuralReceptors::compile(&authority.phenotype)?;
+                let factorized_motor_channels =
+                    authority.phenotype.candidate_decoder().factorized_motor_channels(&authority.phenotype)?.into();
+                let resident = ResidentCognition {
+                    neural_receptors,
+                    factorized_motor_channels,
+                    approximate_cache: std::sync::Arc::new(runtime_cognition.map(Into::into).unwrap_or_default()),
+                    phenotype: std::sync::Arc::new(authority.phenotype),
+                    genome: std::sync::Arc::new(authority.genome),
+                    verified_source_phenotype: None,
+                    development: authority.development,
+                    compiler_inputs: std::sync::Arc::new(authority.compiler_inputs),
+                    legacy_nano512_compatibility_receipt: authority.legacy_nano512_compatibility_receipt,
+                    homeostasis: authority.biochemistry.homeostasis,
+                    sleep_scheduler,
+                    next_sequence,
+                    language_grounding: restored.language_grounding,
+                    life_statistics,
+                    attention_hysteresis,
+                    predictor,
+                    last_cognitive_context,
+                    last_selected_motor_bundle,
+                    last_cognitive_work,
+                    last_sleep_work,
+                    last_structural_edit_receipts,
+                    last_sleep_report,
+                };
+                Ok((
+                    resident,
+                    restored.memory,
+                    restored.topology,
+                    restored.tracked_objects,
+                    restored.replay_patches,
+                    retained_learning,
+                    discarded_eligibility,
+                ))
+            })();
+            let (resident, memory, topology, tracked_objects, replay_patches, retained_learning, discarded_eligibility) =
+                match install_result {
+                    Ok(install) => install,
+                    Err(error) => {
+                        let cleanup_result =
+                            cleanup_restored_gpu_handle(&mut runtime.backend, handle, pending_eligibility_for_cleanup);
+                        if let Err(cleanup_error) = cleanup_result {
+                            return Err(GameAppShellError::InvalidProductionFrontend {
+                                message: format!("resident restore failed: {error}; cleanup failed: {cleanup_error}"),
+                            });
+                        }
+                        return Err(error);
+                    }
+                };
+            runtime.handles.insert(raw, handle);
+            runtime.residents.insert(raw, resident);
+            runtime.memories.insert(raw, memory);
+            runtime.topologies.insert(raw, std::sync::Arc::new(topology));
+            std::sync::Arc::make_mut(&mut runtime.restored_replay_patches).extend(replay_patches);
+            tracked_object_states.push(tracked_objects);
+            if let Some(discard) = discarded_eligibility {
+                runtime.last_eligibility_discard_receipts.push(discard);
+            }
+            if let Some(recovery) = retained_learning {
+                runtime.retained_learning.insert(raw, recovery);
+            }
+            Ok(())
+        };
+
         let mut tracked_object_states = Vec::new();
         let live_id_list: Vec<u64> = live_ids.into_iter().collect();
         let mut live_cursor = 0usize;
         while live_cursor < live_id_list.len() {
             let raw = live_id_list[live_cursor];
             if checkpoint_index.contains_key(&raw) {
-                let mut batch_end = live_cursor;
-                while batch_end < live_id_list.len()
-                    && batch_end - live_cursor < RESTORE_PREPARE_BATCH_SIZE
-                    && checkpoint_index.contains_key(&live_id_list[batch_end])
-                {
-                    batch_end += 1;
+                let first_batchable = is_batchable_state(checkpoint_index[&raw]);
+                let mut batch_end = live_cursor + 1;
+                if first_batchable {
+                    while batch_end < live_id_list.len()
+                        && batch_end - live_cursor < RESTORE_PREPARE_BATCH_SIZE
+                        && checkpoint_index.get(&live_id_list[batch_end]).is_some_and(|s| is_batchable_state(s))
+                    {
+                        batch_end += 1;
+                    }
                 }
                 let batch_raws = &live_id_list[live_cursor..batch_end];
                 let batch_states: Vec<&GpuBrainSaveState> = batch_raws.iter().map(|id| checkpoint_index[id]).collect();
                 let prepared_batch = restore.prepare_exact_brains_ordered(&runtime.backend, &batch_states);
-                for ((&raw, &state), prepared) in batch_raws.iter().zip(&batch_states).zip(prepared_batch) {
-                    let organism_id = OrganismId(raw);
-                    let (bound_organism_id, world_entity_id) =
-                        live_bindings.get(&raw).copied().ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-                    if bound_organism_id != organism_id {
-                        return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
-                    }
-                    let record = runtime
-                        .world
-                        .organism_registry()
-                        .get(organism_id)
-                        .cloned()
-                        .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-                    runtime.appearances.admit(&record)?;
-                    let prepared = prepared.expect("prepare_exact_brains_ordered completed earlier restore slot")?;
-                    let restored = restore.install_prepared_exact_brain(&mut runtime.backend, state, prepared)?;
-                    let handle = restored.receipt.handle;
-                    let mut pending_eligibility_for_cleanup = restored.receipt.pending_eligibility;
-                    let install_result: Result<_, GameAppShellError> = (|| {
-                        let authority = restore_verified_resident_authority_from_record(
-                            &record,
-                            organism_id,
-                            world_entity_id,
-                            world_tick,
-                            brain_class,
-                            sensor_profile,
-                            ResidentCheckpointMetadata {
-                                organism_id: state.organism_id,
-                                phenotype_hash: state.phenotype_hash,
-                                capacity_class_id: state.capacity_class_id,
-                                checkpoint_tick: state.checkpoint_tick,
-                                phenotype: &restored.phenotype,
-                                compiler_inputs: &restored.compiler_inputs,
-                                legacy_nano512_compatibility_receipt: restored
-                                    .legacy_nano512_compatibility_receipt
-                                    .as_ref(),
-                            },
-                        )?;
-                        let retained_sequence = restored
-                            .retained_learning
-                            .as_ref()
-                            .map(|recovery| recovery.sealed_patch.pre_action().sequence_id);
-                        let pending_sequence = restored
-                            .pending_transaction
-                            .as_ref()
-                            .map(|builder| builder.pending_decision().map(|(pre, _)| pre.sequence_id))
-                            .transpose()?;
-                        let mut discarded_eligibility = None;
-                        if restored.retained_learning.is_none() {
-                            if let Some(receipt) = pending_eligibility_for_cleanup.as_ref().cloned() {
-                                let discard =
-                                    runtime.backend.discard_pending_eligibility(handle, receipt.identity())?;
-                                pending_eligibility_for_cleanup = None;
-                                discarded_eligibility = Some(discard);
-                            }
+                let mut batch_prefix = Vec::with_capacity(batch_raws.len());
+                let mut trailing_sequential = None;
+                let mut deferred_prefix_err = None;
+                let mut effective_batch_end = batch_end;
+                for (offset, ((&raw, &state), prepared)) in
+                    batch_raws.iter().zip(&batch_states).zip(prepared_batch).enumerate()
+                {
+                    let step_result = (|| {
+                        let organism_id = OrganismId(raw);
+                        let (bound_organism_id, world_entity_id) =
+                            live_bindings.get(&raw).copied().ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                        if bound_organism_id != organism_id {
+                            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
                         }
-                        let next_sequence = match retained_sequence {
-                            Some(sequence) => {
-                                sequence.raw().checked_add(1).ok_or(ScaffoldContractError::ScalarOutOfRange)?
+                        let record = runtime
+                            .world
+                            .organism_registry()
+                            .get(organism_id)
+                            .cloned()
+                            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                        runtime.appearances.admit(&record)?;
+                        let prepared =
+                            prepared.expect("prepare_exact_brains_ordered completed earlier restore slot")?;
+                        Ok::<_, GameAppShellError>((world_entity_id, record, prepared))
+                    })();
+                    match step_result {
+                        Ok((world_entity_id, record, prepared)) => {
+                            let requires_single_sequential = !first_batchable
+                                || prepared.has_retained_learning()
+                                || prepared
+                                    .exact_cognitive_state()
+                                    .is_some_and(|exact| exact.private_training_sampling.is_some());
+                            if requires_single_sequential {
+                                trailing_sequential = Some((raw, world_entity_id, record, state, prepared));
+                                effective_batch_end = live_cursor + offset + 1;
+                                break;
                             }
-                            None => match pending_sequence {
-                                Some(sequence) => sequence.raw(),
-                                None => match state.last_learning_replay_key {
+                            batch_prefix.push((raw, world_entity_id, record, state, prepared));
+                        }
+                        Err(error) => {
+                            deferred_prefix_err = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if !batch_prefix.is_empty() {
+                    let mut prefix_meta = Vec::with_capacity(batch_prefix.len());
+                    let mut prefix_states = Vec::with_capacity(batch_prefix.len());
+                    let mut prefix_prepared = Vec::with_capacity(batch_prefix.len());
+                    for (raw, world_entity_id, record, state, prepared) in batch_prefix {
+                        prefix_meta.push((raw, world_entity_id, record));
+                        prefix_states.push(state);
+                        prefix_prepared.push(prepared);
+                    }
+                    let semantic_prior = &mut runtime.semantic_prior;
+                    let preserve_disabled_prior_resume = options.preserve_disabled_prior_resume;
+                    let installed = restore.install_prepared_exact_brains_batch_with_precommit(
+                        &mut runtime.backend,
+                        &prefix_states,
+                        prefix_prepared,
+                        |prepared_refs| {
+                            let precompute_one = |index: usize| -> Result<PrecomputedBatchResident, GameAppShellError> {
+                                let (raw, world_entity_id, ref record) = prefix_meta[index];
+                                let organism_id = OrganismId(raw);
+                                let state = prefix_states[index];
+                                let prepared = prepared_refs[index];
+                                let authority = restore_verified_resident_authority_from_record(
+                                    record,
+                                    organism_id,
+                                    world_entity_id,
+                                    world_tick,
+                                    brain_class,
+                                    sensor_profile,
+                                    ResidentCheckpointMetadata {
+                                        organism_id: state.organism_id,
+                                        phenotype_hash: state.phenotype_hash,
+                                        capacity_class_id: state.capacity_class_id,
+                                        checkpoint_tick: state.checkpoint_tick,
+                                        phenotype: prepared.phenotype(),
+                                        compiler_inputs: prepared.compiler_inputs(),
+                                        legacy_nano512_compatibility_receipt: state
+                                            .legacy_nano512_compatibility_receipt
+                                            .as_ref(),
+                                    },
+                                )?;
+                                let next_sequence = match state.last_learning_replay_key {
                                     Some(key) => key
                                         .sequence_id
                                         .raw()
                                         .checked_add(1)
                                         .ok_or(ScaffoldContractError::ScalarOutOfRange)?,
-                                    None => restored
-                                        .memory
-                                        .latest_durable_sequence_raw()
+                                    None => prepared
+                                        .memory_latest_durable_sequence_raw()
                                         .checked_add(1)
                                         .ok_or(ScaffoldContractError::ScalarOutOfRange)?
                                         .max(1),
-                                },
-                            },
+                                };
+                                let exact_cognitive_state =
+                                    prepared.exact_cognitive_state().ok_or(ScaffoldContractError::MissingPhaseData)?;
+                                if exact_cognitive_state.sleep_state != state.sleep {
+                                    return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+                                }
+                                let v11_matches = if let Some(v11) = prepared.live_topology_v11() {
+                                    v11.dendritic_branches == exact_cognitive_state.dendritic_branches
+                                        && v11.structural == exact_cognitive_state.structural_plasticity
+                                } else {
+                                    let canonical = alife_gpu_backend::GpuV11Checkpoint::canonical_for_phenotype(
+                                        prepared.phenotype(),
+                                    )?;
+                                    canonical.dendritic_branches == exact_cognitive_state.dendritic_branches
+                                        && canonical.structural == exact_cognitive_state.structural_plasticity
+                                };
+                                if !v11_matches {
+                                    return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
+                                }
+                                let sleep_scheduler = GpuSleepScheduler::restore(
+                                    sleep_consolidation_config_for(prepared.phenotype())?,
+                                    exact_cognitive_state.sleep_state,
+                                )?;
+                                let post_prior = (|| -> Result<BatchPostPriorAssets, ScaffoldContractError> {
+                                    let default_stats = PassiveLifeStatistics::new(organism_id, world_tick)?;
+                                    let neural_receptors = ResidentNeuralReceptors::compile(&authority.phenotype)?;
+                                    let factorized_motor_channels = authority
+                                        .phenotype
+                                        .candidate_decoder()
+                                        .factorized_motor_channels(&authority.phenotype)?
+                                        .into();
+                                    Ok((default_stats, neural_receptors, factorized_motor_channels))
+                                })();
+                                Ok(PrecomputedBatchResident {
+                                    organism_id,
+                                    private_semantic_prior: exact_cognitive_state.private_semantic_prior.clone(),
+                                    authority,
+                                    next_sequence,
+                                    sleep_scheduler,
+                                    post_prior: Some(post_prior),
+                                    finalized: None,
+                                })
+                            };
+                            let count = prepared_refs.len();
+                            let worker_count =
+                                thread::available_parallelism().map(usize::from).unwrap_or(1).min(8).min(count);
+                            if count <= 1 || worker_count <= 1 {
+                                let mut out = Vec::with_capacity(count);
+                                for index in 0..count {
+                                    let outcome = precompute_one(index);
+                                    let is_err = outcome.is_err();
+                                    out.push(Some(outcome));
+                                    if is_err {
+                                        out.resize_with(count, || None);
+                                        break;
+                                    }
+                                }
+                                return out;
+                            }
+                            let next_index = AtomicUsize::new(0);
+                            let earliest_err = AtomicUsize::new(usize::MAX);
+                            let slots: Vec<Mutex<Option<Result<PrecomputedBatchResident, GameAppShellError>>>> =
+                                (0..count).map(|_| Mutex::new(None)).collect();
+                            {
+                                let run_worker = || loop {
+                                    let index = next_index.fetch_add(1, Ordering::Relaxed);
+                                    if index >= count || index >= earliest_err.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let outcome = precompute_one(index);
+                                    let is_err = outcome.is_err();
+                                    *slots[index].lock().expect("restore authority slot mutex poisoned") =
+                                        Some(outcome);
+                                    if is_err {
+                                        earliest_err.fetch_min(index, Ordering::Release);
+                                    }
+                                };
+                                thread::scope(|scope| {
+                                    for _ in 0..worker_count - 1 {
+                                        scope.spawn(run_worker);
+                                    }
+                                    run_worker();
+                                });
+                            }
+                            slots
+                                .into_iter()
+                                .map(|slot| slot.into_inner().expect("restore authority slot mutex poisoned"))
+                                .collect()
+                        },
+                        |_index, pre| {
+                            if let (Some(prior), Some(bytes)) = (semantic_prior.as_mut(), &pre.private_semantic_prior) {
+                                if preserve_disabled_prior_resume {
+                                    prior.restore_life_preserving_disabled(
+                                        pre.organism_id.raw(),
+                                        world_tick.raw(),
+                                        bytes,
+                                    )?;
+                                } else {
+                                    prior.restore_life(pre.organism_id.raw(), world_tick.raw(), bytes)?;
+                                }
+                            }
+                            pre.finalized = Some(pre.post_prior.take().expect("batch post-prior assets checked once")?);
+                            Ok(())
+                        },
+                    )?;
+                    // Preserve post-commit `checkpoint_v11` verification (zero GPU readbacks when
+                    // `kv_scratchpad_enabled` is false; full GPU KV finiteness check when enabled)
+                    // before binding any resident in the batch into live runtime maps.
+                    let mut post_commit_v11_error = None;
+                    for (restored, _) in &installed {
+                        let handle = restored.receipt.handle;
+                        let check = match restored.exact_cognitive_state.as_ref() {
+                            Some(exact) => runtime.backend.checkpoint_v11(handle).and_then(|v11_checkpoint| {
+                                if v11_checkpoint.dendritic_branches != exact.dendritic_branches
+                                    || v11_checkpoint.structural != exact.structural_plasticity
+                                {
+                                    Err(ScaffoldContractError::InvalidSparseProjectionSchema)
+                                } else {
+                                    Ok(())
+                                }
+                            }),
+                            None => Err(ScaffoldContractError::MissingPhaseData),
                         };
-                        let exact_cognitive_state =
-                            restored.exact_cognitive_state.ok_or(ScaffoldContractError::MissingPhaseData)?;
-                        if exact_cognitive_state.sleep_state != restored.sleep {
-                            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+                        if let Err(error) = check {
+                            post_commit_v11_error = Some(error);
+                            break;
                         }
-                        let v11_checkpoint = runtime.backend.checkpoint_v11(handle)?;
-                        if v11_checkpoint.dendritic_branches != exact_cognitive_state.dendritic_branches
-                            || v11_checkpoint.structural != exact_cognitive_state.structural_plasticity
-                        {
-                            return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into());
-                        }
-                        let sleep_scheduler = GpuSleepScheduler::restore(
-                            sleep_consolidation_config_for(&restored.phenotype)?,
-                            exact_cognitive_state.sleep_state,
-                        )?;
-                        if let (Some(prior), Some(bytes)) =
-                            (&mut runtime.semantic_prior, &exact_cognitive_state.private_semantic_prior)
-                        {
-                            if options.preserve_disabled_prior_resume {
-                                prior.restore_life_preserving_disabled(organism_id.raw(), world_tick.raw(), bytes)?;
-                            } else {
-                                prior.restore_life(organism_id.raw(), world_tick.raw(), bytes)?;
+                    }
+                    if let Some(error) = post_commit_v11_error {
+                        let mut cleanup_err = None;
+                        for (restored, _) in installed.iter().rev() {
+                            if let Err(err) = cleanup_restored_gpu_handle(
+                                &mut runtime.backend,
+                                restored.receipt.handle,
+                                restored.receipt.pending_eligibility,
+                            ) {
+                                if cleanup_err.is_none() {
+                                    cleanup_err = Some(err);
+                                }
                             }
                         }
-                        runtime.restore_private_training_sampling(
-                            organism_id,
-                            &exact_cognitive_state.private_training_sampling,
-                        )?;
+                        if let Some(cleanup_error) = cleanup_err {
+                            return Err(GameAppShellError::InvalidProductionFrontend {
+                                message: format!("resident restore failed: {error}; cleanup failed: {cleanup_error}"),
+                            });
+                        }
+                        return Err(error.into());
+                    }
+                    for ((raw, _, _), (restored, pre)) in prefix_meta.into_iter().zip(installed) {
+                        let handle = restored.receipt.handle;
+                        let exact_cognitive_state = restored
+                            .exact_cognitive_state
+                            .expect("validated exact cognitive state for batched resident");
                         let ExactCognitiveCheckpointState {
                             cognitive_context,
                             runtime_cognition,
@@ -6760,109 +7115,58 @@ impl GpuLiveBrainRuntime {
                         let last_cognitive_context =
                             Some(StoredCognitiveContext::Materialized(std::sync::Arc::new(cognitive_context)));
                         let last_selected_motor_bundle = selected_motor_bundle.map(std::sync::Arc::new);
-                        let last_cognitive_work = cognitive_work;
-                        let last_structural_edit_receipts = structural_edit_receipts;
-                        let life_statistics = restored
-                            .life_statistics
-                            .unwrap_or(PassiveLifeStatistics::new(OrganismId(raw), world_tick)?);
-                        let retained_learning = if let Some(recovery) = restored.retained_learning {
-                            let pending = pending_eligibility_for_cleanup
-                                .as_ref()
-                                .cloned()
-                                .ok_or(ScaffoldContractError::LearningEvidenceMismatch)?;
-                            Some(RetainedLearningRecovery {
-                                handle,
-                                pending,
-                                sealed_patch: recovery.sealed_patch,
-                                neural_receptors: recovery.neural_receptors,
-                                attempts: recovery.attempts,
-                                last_error: RetainedLearningErrorCode::from_slug(&recovery.last_error_code)?,
-                            })
-                        } else {
-                            None
-                        };
-                        let neural_receptors = ResidentNeuralReceptors::compile(&authority.phenotype)?;
-                        let factorized_motor_channels = authority
-                            .phenotype
-                            .candidate_decoder()
-                            .factorized_motor_channels(&authority.phenotype)?
-                            .into();
+                        let (default_stats, neural_receptors, factorized_motor_channels) =
+                            pre.finalized.expect("sequential precommit finalized batch resident assets");
+                        let life_statistics = restored.life_statistics.unwrap_or(default_stats);
                         let resident = ResidentCognition {
                             neural_receptors,
                             factorized_motor_channels,
                             approximate_cache: std::sync::Arc::new(
                                 runtime_cognition.map(Into::into).unwrap_or_default(),
                             ),
-                            phenotype: std::sync::Arc::new(authority.phenotype),
-                            genome: std::sync::Arc::new(authority.genome),
+                            phenotype: std::sync::Arc::new(pre.authority.phenotype),
+                            genome: std::sync::Arc::new(pre.authority.genome),
                             verified_source_phenotype: None,
-                            development: authority.development,
-                            compiler_inputs: std::sync::Arc::new(authority.compiler_inputs),
-                            legacy_nano512_compatibility_receipt: authority.legacy_nano512_compatibility_receipt,
-                            homeostasis: authority.biochemistry.homeostasis,
-                            sleep_scheduler,
-                            next_sequence,
+                            development: pre.authority.development,
+                            compiler_inputs: std::sync::Arc::new(pre.authority.compiler_inputs),
+                            legacy_nano512_compatibility_receipt: pre.authority.legacy_nano512_compatibility_receipt,
+                            homeostasis: pre.authority.biochemistry.homeostasis,
+                            sleep_scheduler: pre.sleep_scheduler,
+                            next_sequence: pre.next_sequence,
                             language_grounding: restored.language_grounding,
                             life_statistics,
                             attention_hysteresis,
                             predictor,
                             last_cognitive_context,
                             last_selected_motor_bundle,
-                            last_cognitive_work,
+                            last_cognitive_work: cognitive_work,
                             last_sleep_work,
-                            last_structural_edit_receipts,
+                            last_structural_edit_receipts: structural_edit_receipts,
                             last_sleep_report,
                         };
-                        Ok((
-                            resident,
-                            restored.memory,
-                            restored.topology,
-                            restored.tracked_objects,
-                            restored.replay_patches,
-                            retained_learning,
-                            discarded_eligibility,
-                        ))
-                    })();
-                    let (
-                        resident,
-                        memory,
-                        topology,
-                        tracked_objects,
-                        replay_patches,
-                        retained_learning,
-                        discarded_eligibility,
-                    ) = match install_result {
-                        Ok(install) => install,
-                        Err(error) => {
-                            let cleanup_result = cleanup_restored_gpu_handle(
-                                &mut runtime.backend,
-                                handle,
-                                pending_eligibility_for_cleanup,
-                            );
-                            if let Err(cleanup_error) = cleanup_result {
-                                return Err(GameAppShellError::InvalidProductionFrontend {
-                                    message: format!(
-                                        "resident restore failed: {error}; cleanup failed: {cleanup_error}"
-                                    ),
-                                });
-                            }
-                            return Err(error);
-                        }
-                    };
-                    runtime.handles.insert(raw, handle);
-                    runtime.residents.insert(raw, resident);
-                    runtime.memories.insert(raw, memory);
-                    runtime.topologies.insert(raw, std::sync::Arc::new(topology));
-                    std::sync::Arc::make_mut(&mut runtime.restored_replay_patches).extend(replay_patches);
-                    tracked_object_states.push(tracked_objects);
-                    if let Some(discard) = discarded_eligibility {
-                        runtime.last_eligibility_discard_receipts.push(discard);
-                    }
-                    if let Some(recovery) = retained_learning {
-                        runtime.retained_learning.insert(raw, recovery);
+                        runtime.handles.insert(raw, handle);
+                        runtime.residents.insert(raw, resident);
+                        runtime.memories.insert(raw, restored.memory);
+                        runtime.topologies.insert(raw, std::sync::Arc::new(restored.topology));
+                        std::sync::Arc::make_mut(&mut runtime.restored_replay_patches).extend(restored.replay_patches);
+                        tracked_object_states.push(restored.tracked_objects);
                     }
                 }
-                live_cursor = batch_end;
+                if let Some((raw, world_entity_id, record, state, prepared)) = trailing_sequential {
+                    install_single_sequential(
+                        &mut runtime,
+                        &mut tracked_object_states,
+                        raw,
+                        world_entity_id,
+                        record,
+                        state,
+                        prepared,
+                    )?;
+                }
+                if let Some(error) = deferred_prefix_err {
+                    return Err(error);
+                }
+                live_cursor = effective_batch_end;
             } else {
                 let organism_id = OrganismId(raw);
                 let (bound_organism_id, _) =

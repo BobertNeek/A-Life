@@ -46,7 +46,7 @@ pub use runtime::{
 
 #[cfg(feature = "hot-weight-workbench")]
 pub use closed_loop_runtime::{
-    validate_activity_restore_device_free, GpuSameSlotHotSnapshot, GpuTypedCutSnapshot, PreselectedGpuAdapter,
-    SnapshotCacheBacking, WorkbenchActivation, WorkbenchAdapterSelector, WorkbenchGpuError, WorkbenchOutcomeBinding,
-    WorkbenchPlasticity, WorkbenchPressureControl, WorkbenchRowToken, WorkbenchSubmissionTelemetry, WorkbenchTickInput,
+    GpuSameSlotHotSnapshot, GpuTypedCutSnapshot, PreselectedGpuAdapter, SnapshotCacheBacking, WorkbenchActivation,
+    WorkbenchAdapterSelector, WorkbenchGpuError, WorkbenchOutcomeBinding, WorkbenchPlasticity,
+    WorkbenchPressureControl, WorkbenchRowToken, WorkbenchSubmissionTelemetry, WorkbenchTickInput,
 };
