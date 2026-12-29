@@ -1103,7 +1103,9 @@ pub(super) fn action(
         }
         Action::KeyPage(delta) => {
             let count = w.clip(&bp.blueprint).map_or(0, |c| c.keys.len());
-            w.key_page = w.key_page.saturating_add_signed(delta as isize).min(count.saturating_sub(1) / PAGE);
+            let last = count.saturating_sub(1) / PAGE;
+            // Browse from the visible page when the requested page no longer exists.
+            w.key_page = w.key_page.min(last).saturating_add_signed(delta as isize).min(last);
         }
         Action::GoKey(i) => {
             if let Some(k) = w.clip(&bp.blueprint).and_then(|c| c.keys.get(i)) {
@@ -1313,7 +1315,9 @@ pub(super) fn action(
             t.rig.gesture = Gesture::Move;
             t.rig.preview = None;
         }
-        if matches!(a, Action::Record | Action::EraseKey) || (a == Action::Confirm && t.rig.mode == Mode::Clips) {
+        // Keep the requested page on delete. The key list clamps it for display,
+        // so Undo can reveal the restored key even when its page disappeared.
+        if a == Action::Record || (a == Action::Confirm && t.rig.mode == Mode::Clips) {
             let w = &mut t.rig;
             w.key_page = w.clip(&bp.blueprint).map_or(0, |c| {
                 c.keys.partition_point(|k| k.time < w.seconds).min(c.keys.len().saturating_sub(1)) / PAGE

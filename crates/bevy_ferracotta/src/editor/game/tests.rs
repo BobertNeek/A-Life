@@ -9,12 +9,16 @@ fn host(t: StudioTemplate) -> App {
     app
 }
 
-fn start(world: &mut World) -> Entity {
+pub(in crate::editor) fn start(world: &mut World) -> Entity {
     world.resource_mut::<StudioSession>().open().unwrap();
     world.run_system_once(begin).unwrap();
     let bank = world.resource::<StudioFormBank>();
     let draft = bank.get_form(bank.active_form);
     world.spawn((Owned, StudioCreatureRoot, CreatureBlueprintComponent::new(draft))).id()
+}
+
+pub(in crate::editor) fn finish_session(world: &mut World) {
+    world.run_system_once(finish).unwrap();
 }
 
 #[test]

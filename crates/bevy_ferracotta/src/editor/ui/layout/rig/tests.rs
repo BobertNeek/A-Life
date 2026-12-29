@@ -948,6 +948,106 @@ fn mouse_distinguishes_nearby_keys_and_leaves_the_playhead_between_keys_after_de
 }
 
 #[test]
+fn mouse_undo_restores_the_last_key_page_and_redo_exports_the_edited_baby() {
+    use ferracotta_core::rig::apply;
+    use serde_json::json;
+
+    let mut bank = StudioFormBank::new(CreatureBlueprint::preset_blank());
+    let baby = &mut bank.baby;
+    apply(baby, &Change::New { shape: Primitive::Ball }).unwrap();
+    let last = 2 * PAGE;
+    let time = |i: usize| i as f32 * 0.055;
+    for i in 0..=last {
+        apply(baby, &Change::Flex { bone: "Root".into(), degrees: [0., i as f32, 0.] }).unwrap();
+        apply(baby, &Change::Key { name: "Step".into(), time: time(i) }).unwrap();
+    }
+    apply(baby, &Change::Walk { name: Some("Step".into()) }).unwrap();
+    let family = bank.pack_for_save();
+    let cli_delete = |source: &CreatureBlueprint, i| {
+        let program = json!({
+            "version": 1, "form": CreatureFormId::Baby, "expected_digest": source.digest_hex(),
+            "operations": [{"op": "rig", "edit": {"op": "delete_key", "name": "Step", "time": time(i)}}]
+        });
+        ferracotta_core::edit::apply(source, &serde_json::to_vec(&program).unwrap(), |_| unreachable!())
+            .unwrap()
+            .blueprint
+    };
+    let deleted = cli_delete(&family, last);
+
+    let mut app = crate::editor::tests::test_app();
+    let template = StudioTemplate {
+        starter: Some(family.clone()),
+        rules: StudioRules {
+            initial_form: Some(CreatureFormId::Baby),
+            alternate_accept: Some(("Create ball".into(), "Keep the original".into())),
+            ..default()
+        },
+        ..default()
+    };
+    template.install_with_cards(&mut app).unwrap();
+    let w = app.world_mut();
+    w.init_resource::<Time<Real>>();
+    w.init_resource::<ButtonInput<KeyCode>>();
+    w.init_resource::<ButtonInput<MouseButton>>();
+    w.insert_resource(CreaturePartRegistry::starter());
+    let win = w.spawn(Window { resolution: (1280, 760).into(), ..default() }).id();
+    let actor = game::tests::start(w);
+    w.entity_mut(actor).insert(CreatureAnimationDriver::default());
+    let input = w.register_system(crate::editor::ui::input);
+    let update = w.register_system(rigging::update);
+    let controls = |w: &World| items(w, actor, Vec2::new(1280., 760.));
+    let click = |w: &mut World, action| {
+        let at = button(w, actor, action);
+        for down in [true, false] {
+            let cells = controls(w);
+            w.resource_mut::<Hud>().items = cells;
+            pointer(w, win, at, down);
+            w.run_system(input).unwrap();
+            w.run_system(update).unwrap();
+        }
+    };
+    let check = |w: &World, expected: &CreatureBlueprint, restored: bool| {
+        let mut bank = w.resource::<StudioFormBank>().clone();
+        assert_eq!(bank.active_form, CreatureFormId::Baby);
+        bank.store_current(blueprint(w, actor));
+        assert_eq!(&bank.pack_for_save(), expected);
+        let playback = w.get::<crate::runtime::RigPlayback>(actor).unwrap();
+        assert_eq!(playback.name, "Step");
+        assert_eq!(playback.seconds, time(last));
+        let cells = controls(w);
+        assert!(cells.iter().any(|c| c.action == Some(act(A::Walk)) && c.active));
+        assert_eq!(cells.iter().any(|c| c.action == Some(act(A::EraseKey))), restored);
+        if restored {
+            assert!(cells.iter().any(|c| c.action == Some(act(A::GoKey(last))) && c.active));
+        } else {
+            assert!(cells.iter().any(|c| c.action == Some(act(A::GoKey(last - 1)))));
+            assert!(cells.iter().any(|c| c.art == Some(Art::Label("No key here".into()))));
+        }
+    };
+    for a in [A::Toggle, A::Mode(M::Clips), A::KeyPage(1), A::KeyPage(1), A::GoKey(last)] {
+        click(w, act(a));
+    }
+    check(w, &family, true);
+    click(w, act(A::EraseKey));
+    check(w, &deleted, false);
+    click(w, Act::UndoEdit);
+    check(w, &family, true);
+    click(w, Act::RedoEdit);
+    check(w, &deleted, false);
+
+    // One click from the visible second page must get back to the first.
+    click(w, act(A::KeyPage(-1)));
+    click(w, act(A::GoKey(1)));
+    click(w, act(A::EraseKey));
+    click(w, tool(Cmd::FinishAlternate));
+    game::tests::finish_session(w);
+    let Some(StudioOutcome::AcceptedAlternate(ball)) = w.resource_mut::<StudioSession>().take_result() else {
+        panic!("expected Create ball")
+    };
+    assert_eq!(*ball, cli_delete(&deleted, 1));
+}
+
+#[test]
 fn mouse_changes_parent_removes_a_joint_and_deletes_only_the_selected_key() {
     let (mut app, win, actor, _) = pointer_fixture();
     let w = app.world_mut();
