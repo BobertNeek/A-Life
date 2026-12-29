@@ -19,6 +19,7 @@ mod live_shaper;
 mod navigate;
 mod player;
 mod revisit;
+mod sapling;
 mod serve;
 mod workshop;
 
@@ -214,6 +215,7 @@ enum Stage {
     Player(player::Step),
     Garden(garden_shaper::Step),
     Workshop(workshop::Step),
+    Sapling(sapling::Step),
     Save,
     Saved,
     Restored,
@@ -250,6 +252,7 @@ struct Walk {
     design: Option<Arc<bevy_ferracotta::ferracotta_core::CreatureBlueprint>>,
     remaining: u64,
     shots: usize,
+    sapling: sapling::Probe,
     // Collect independent visual failures through the last capture. Actions,
     // authority and save checks still fail immediately on an invalid state.
     missed_cues: Vec<&'static str>,
@@ -350,7 +353,11 @@ impl Walk {
             }
             Player(step) => self.player(step, w, c, tick, elapsed),
             Garden(step) => self.garden_shaper(step, w, c),
-            Workshop(step) => self.workshop(step, w, c, tick),
+            Workshop(step) => match self.workshop(step, w, c, tick) {
+                Save => Sapling(sapling::Step::Open),
+                next => next,
+            },
+            Sapling(step) => self.sapling(step, w, c, tick, elapsed),
             Save => {
                 c.tap(KeyCode::KeyS);
                 Saved
@@ -369,7 +376,8 @@ impl Walk {
                         let folder = &w.resource::<Run>().folder;
                         assert_eq!(destination, &folder.join(format!("phase3-new-game-{SEED}.json")));
                         let file = PortableSaveFile::from_json_file(destination).unwrap();
-                        file.validate_with_asset_root(folder.join("world-assets")).unwrap();
+                        let asset_root = crate::resolve_save_asset_root(destination, &folder.join("world-assets"));
+                        file.validate_with_asset_root(asset_root).unwrap();
                         assert_eq!(file.creatures.len(), 5);
                         assert!(file
                             .creatures
@@ -383,6 +391,8 @@ impl Walk {
                             std::fs::write(folder.join("fired-resident.json"), serde_json::to_vec(&pair).unwrap())
                                 .unwrap();
                         }
+                        let sapling = self.sapling.receipt.as_ref().expect("recorded sapling receipt");
+                        sapling::write_receipt(w, folder, sapling);
                         let receipt = checkpoint(w);
                         std::fs::write(folder.join("state.json"), serde_json::to_vec_pretty(&receipt).unwrap())
                             .unwrap();
@@ -446,8 +456,7 @@ impl Walk {
                     click_hud(w, c, status_hud::Control::Speed(OneX));
                     SetSpeed(OneX)
                 } else {
-                    c.click(button(w, "Resume"));
-                    Resume
+                    Sapling(sapling::Step::InspectReloaded)
                 }
             }
             Resume => {
@@ -467,8 +476,7 @@ impl Walk {
                 }
                 authority(w);
                 shot(w, "23-resumed");
-                c.tap(KeyCode::Space);
-                Serve(serve::Step::Find)
+                Sapling(sapling::Step::PrepareResumed)
             }
             Serve(step) => self.serve(step, w, c),
             Revisit(step) => self.revisit(step, w, c, tick),
@@ -516,7 +524,7 @@ fn checkpoint(w: &World) -> serde_json::Value {
     let ids = world.organism_entity_ids();
     let who = ids[0].0;
     let village = world.village_snapshot();
-    assert_eq!(village.pieces[&village.latest()].kind, "wind_chime_arch");
+    sapling::verify_checkpoint(w, &village);
     assert_eq!(garden_shaper::finish(w, 92.), Some(1));
     assert_eq!(runtime(w).residency_summary().resident_count, 5);
     serde_json::json!({
@@ -622,4 +630,22 @@ fn care_walkthrough_state_json_roundtrip_preserves_exact_f32_values() {
     });
     let saved = String::from_utf8(serde_json::to_vec_pretty(&a).unwrap()).unwrap();
     assert_eq!(saved, serde_json::to_string_pretty(&b).unwrap());
+}
+
+#[test]
+fn care_walkthrough_asset_root_prefers_owned_store_and_falls_back_to_world_assets() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let folder = scratch.path();
+    let save_path = folder.join(format!("phase3-new-game-{SEED}.json"));
+    let fallback = folder.join("world-assets");
+    std::fs::create_dir(&fallback).unwrap();
+
+    // Earlier saves and Linux/non-owned walkthrough runs fall back cleanly to `folder/world-assets`.
+    assert_eq!(crate::resolve_save_asset_root(&save_path, &fallback), fallback);
+
+    // When a per-world owned store exists beside the save, validation resolves it instead.
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel");
+    let manifest = alife_world::AssetManifest::from_json_file(fixture_root.join("tiny_asset_manifest.json")).unwrap();
+    let owned = crate::initialize_owned_world_asset_root(&save_path, &fixture_root, &manifest).unwrap();
+    assert_eq!(crate::resolve_save_asset_root(&save_path, &fallback), owned);
 }
