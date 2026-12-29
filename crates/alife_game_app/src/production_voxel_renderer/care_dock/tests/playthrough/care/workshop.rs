@@ -37,6 +37,8 @@ pub(super) enum Step {
     Create,
     Ball,
     GrabBall,
+    DirectKiln,
+    BackToBall,
     BagBall,
     WaitBag,
     SpeakAfterStorage,
@@ -86,13 +88,20 @@ fn control(w: &mut World, label: &str) -> Vec2 {
     node.1.affine().transform_point2(Vec2::ZERO) / scale
 }
 
+#[derive(Resource)]
+struct BallView {
+    offset: Vec3,
+    selection: Option<StableVoxelObjectRef>,
+}
+
 fn shows_kiln_route(w: &mut World, ball: WorldEntityId) -> bool {
     let created = format!("Clay ball #{} created.", ball.raw());
+    let found = format!("Click the Kiln. Select #{} ", ball.raw());
     w.query::<(&Text, &InheritedVisibility, &ComputedNode)>().iter(w).any(|(text, visible, node)| {
         visible.get()
             && node.size().min_element() > 0.
-            && text.0.starts_with(&created)
-            && text.0.contains("? > Island > Find Kiln")
+            && (text.0.starts_with(&created) || text.0.starts_with(&found))
+            && !text.0.contains("? > Island")
             && text.0.contains("Load ball")
     })
 }
@@ -392,10 +401,61 @@ impl Walk {
                     return wait;
                 }
                 assert_eq!(hover, Some(ball));
-                if !shows_kiln_route(w, ball) {
-                    self.missed_cues.push("no route from the newly numbered Studio ball to Find Kiln");
-                }
+                let offset = camera.translation - center;
+                assert!(shows_kiln_route(w, ball));
                 shot(w, "14-clay-ball");
+                w.insert_resource(BallView {
+                    offset,
+                    selection: w.resource::<Fvr03ProductionVoxelSelectionResource>().selected,
+                });
+                c.click(control(w, "Find Kiln"));
+                DirectKiln
+            }
+            DirectKiln => {
+                let ball = self.ball.unwrap();
+                assert!(paused(w) && !studio && !kiln && hand.is_none());
+                assert_eq!(tick, self.entered);
+                assert!(!w.resource::<Fvr05ProductionUxStateResource>().show_help);
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().selected,
+                    w.resource::<BallView>().selection
+                );
+                assert!(dressing.editing_ball.is_none() && !scene(w).ball_at_kiln(ball));
+                assert!(Arc::ptr_eq(dressing.eggs[&ball.raw()].form.as_ref().unwrap(), self.design.as_ref().unwrap()));
+                if self.frames < 2 {
+                    let input = w.resource::<status_hud::HudInput>();
+                    assert!(input.pointer && input.held && input.action.is_none());
+                    assert!(w.resource::<State>().captured);
+                    // Keep holding after the button disappears, moving onto the world.
+                    c.at = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size() * 0.5;
+                    if self.frames == 1 {
+                        c.button = None;
+                    }
+                    return wait;
+                }
+                let target = position(w, station(w, "egg_incubator_cradle") + Vec3::Y * 0.7);
+                let window = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap();
+                assert!(target.distance(c.at) < window.height() * 0.04, "direct Find Kiln missed at {target:?}");
+                if self.frames == 2 {
+                    assert!(shows_kiln_route(w, ball));
+                    assert!(!w
+                        .query::<&status_hud::Control>()
+                        .iter(w)
+                        .any(|c| matches!(c, status_hud::Control::FindKiln(_))));
+                    shot(w, "14a-direct-kiln");
+                    return wait;
+                }
+                // Restore only the camera for the original interrupted carry and guide route.
+                let view = w.remove_resource::<BallView>().unwrap();
+                let center = feet(w, ball) + Vec3::Y * scene(w).entity(ball).unwrap().radius;
+                aim(w, center, view.offset);
+                BackToBall
+            }
+            BackToBall => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert_eq!(hover, self.ball);
                 c.click(c.at);
                 BagBall
             }
@@ -421,7 +481,9 @@ impl Walk {
                 }
                 assert!(!paused(w));
                 c.tap(KeyCode::Space);
-                if shows_kiln_route(w, ball) {
+                if shows_kiln_route(w, ball)
+                    || w.query::<&status_hud::Control>().iter(w).any(|c| matches!(c, status_hud::Control::FindKiln(_)))
+                {
                     self.missed_cues.push("Kiln steps still shown for a packed ball");
                 }
                 shot(w, "15-paused-ball");
@@ -558,7 +620,14 @@ impl Walk {
                 if !kiln || self.frames < 6 {
                     return wait;
                 }
-                assert!(!studio);
+                assert!(!studio && dressing.editing_ball.is_none(), "opening the Kiln must not load a ball");
+                let number = format!(" #{} ", self.ball.unwrap().raw());
+                assert!(
+                    w.query::<&AccessibilityNode>()
+                        .iter(w)
+                        .any(|a| a.label().is_some_and(|s| s.contains(&number) && s.ends_with("1 / 1"))),
+                    "wrong ball before manual Load"
+                );
                 c.at = button(w, "Load ball");
                 if self.frames == 6 {
                     return wait;
@@ -585,7 +654,10 @@ impl Walk {
                         .iter(w)
                         .any(|a| a.label() == Some("Fire the Kiln to awaken the creature") && !a.is_disabled()));
                 }
-                c.at = button(w, "Fire");
+                // Use the left side of Fire, where the old centered Close
+                // button caught the second press of a double-click.
+                let fire = button(w, "Fire");
+                c.at = fire - (control(w, "Close the Kiln") - fire) * 0.35;
                 if self.frames == 3 {
                     return wait;
                 }
@@ -595,6 +667,13 @@ impl Walk {
             }
             Awaken => {
                 c.button = None;
+                if self.frames == 2 {
+                    assert!(kiln);
+                    let skip = button(w, "Skip");
+                    assert_eq!(skip, control(w, "Skip the awakening scene"));
+                    assert!(skip.x > c.at.x, "Skip crossed the Fire target");
+                    c.click(c.at);
+                }
                 let markers = [(0.28, "18-lit"), (2.8, "19-form"), (5.8, "19b-breath"), (7.04, "20-awake")];
                 if let (Some(&(at, name)), Some(clock)) =
                     (markers.get(self.shots), hearthling::ferracotta::birth::review_clock(w))

@@ -211,13 +211,21 @@ fn frame(
     true
 }
 
+pub(in crate::production_voxel_renderer) fn kiln_available(world: &mut World) -> Result<(), &'static str> {
+    locate(world, Station::Kiln).map(|_| ())
+}
+
+pub(in crate::production_voxel_renderer) fn frame_station(
+    world: &mut World,
+    station: Station,
+) -> Result<(), &'static str> {
+    let view = locate(world, station)?;
+    world.run_system_cached_with(frame, view).unwrap_or(false).then_some(()).ok_or(RETRY)
+}
+
 pub(super) fn find(world: &mut World, station: Station) {
-    let view = match locate(world, station) {
-        Ok(view) => view,
-        Err(message) => return hint(world, message),
-    };
-    if !world.run_system_cached_with(frame, view).unwrap_or(false) {
-        return hint(world, RETRY);
+    if let Err(message) = frame_station(world, station) {
+        return hint(world, message);
     }
     world.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
     world.resource_mut::<care_dock::State>().garden_note(match station {
@@ -242,6 +250,11 @@ mod tests {
         village.pieces.insert(1, Piece { kind: "egg_incubator_cradle".into(), ..studio(15.) });
         assert!(find(&village).unwrap_err().contains("Shaper"));
         assert_eq!(Station::Kiln.nearest(&village, from).unwrap().x, 15.);
+        village.forming.insert(1, 0.9);
+        assert!(Station::Kiln.nearest(&village, from).unwrap_err().contains("construction"));
+        village.pieces.remove(&1);
+        village.forming.remove(&1);
+        assert!(Station::Kiln.nearest(&village, from).unwrap_err().contains("No Kiln"));
         village.pieces.insert(2, studio(20.));
         village.forming.insert(2, 0.99);
         assert!(find(&village).unwrap_err().contains("construction"));

@@ -541,6 +541,34 @@ fn setup(world: &mut World) -> View {
         ImageNode::new(image),
         ChildOf(ui),
     ));
+    let label = mount_controls(world, ui, &fonts, cream, bg);
+    View { root, ui, camera, oven, disk, shot: default(), ball, lamp, label, shown: None, sparks }
+}
+
+const GAP: f32 = 7.;
+const BUTTONS: [(Control, &str, f32); 5] = [
+    (Control::Previous, "‹", 42.),
+    (Control::Load, "Load ball", 106.),
+    (Control::Next, "›", 42.),
+    (Control::Fire, "Fire", 106.),
+    (Control::Close, "Close", 80.),
+];
+
+fn mount_controls(world: &mut World, ui: Entity, fonts: &StudioFonts, cream: Color, bg: Color) -> Entity {
+    let panel = world
+        .spawn((
+            Node {
+                width: percent(94),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                row_gap: px(9),
+                column_gap: px(GAP),
+                ..default()
+            },
+            ChildOf(ui),
+        ))
+        .id();
     let mut status = a11y(accesskit::Role::Status, "");
     status.set_live(accesskit::Live::Polite);
     let label = world
@@ -548,20 +576,15 @@ fn setup(world: &mut World) -> View {
             status,
             Text::new(""),
             TextLayout::justify(Justify::Center),
-            Node { max_width: percent(94), ..default() },
+            Node { max_width: percent(100), ..default() },
             TextFont::from(fonts.regular.clone()).with_font_size(16.),
             TextColor(cream),
-            ChildOf(ui),
+            ChildOf(panel),
         ))
         .id();
-    let row = world.spawn((Node { align_items: AlignItems::Center, column_gap: px(7), ..default() }, ChildOf(ui))).id();
-    for (action, text, width) in [
-        (Control::Previous, "‹", 42.),
-        (Control::Load, "Load ball", 106.),
-        (Control::Next, "›", 42.),
-        (Control::Fire, "Fire", 106.),
-        (Control::Close, "Close", 80.),
-    ] {
+    let row =
+        world.spawn((Node { align_items: AlignItems::Center, column_gap: px(GAP), ..default() }, ChildOf(panel))).id();
+    for (action, text, width) in BUTTONS {
         let btn = world
             .spawn((
                 action,
@@ -591,7 +614,7 @@ fn setup(world: &mut World) -> View {
             ChildOf(btn),
         ));
     }
-    View { root, ui, camera, oven, disk, shot: default(), ball, lamp, label, shown: None, sparks }
+    label
 }
 
 fn present(world: &mut World) {
@@ -650,18 +673,42 @@ fn present(world: &mut World) {
             return;
         }
     }
+    sync_controls(world, screen, view.label);
+    world.insert_resource(kiln);
+    world.insert_resource(view);
+}
+
+fn sync_controls(world: &mut World, screen: &Screen, status: Entity) {
+    let firing = screen.firing.is_some();
     let caption = screen.caption();
-    let mut label = world.get_mut::<Text>(view.label).unwrap();
+    let mut label = world.get_mut::<Text>(status).unwrap();
     if label.0 != caption {
         label.0.clone_from(&caption);
-        world.get_mut::<AccessibilityNode>(view.label).unwrap().set_label(caption);
+        world.get_mut::<AccessibilityNode>(status).unwrap().set_label(caption);
+    }
+    // Once fired, replace the four inactive controls with the caption. Centering
+    // the remaining button alone put it under the left side of Fire, so a
+    // double-click could accidentally skip the birth.
+    if firing {
+        let panel = world.get::<ChildOf>(status).unwrap().parent();
+        let mut node = world.get_mut::<Node>(panel).unwrap();
+        if node.flex_direction == FlexDirection::Column {
+            node.flex_direction = FlexDirection::Row;
+            let width =
+                BUTTONS.iter().filter(|(c, _, _)| *c != Control::Close).map(|(_, _, w)| *w + GAP).sum::<f32>() - GAP;
+            world.get_mut::<Node>(status).unwrap().width = px(width);
+        }
     }
     for (control, hover, mut bg, mut border, mut node, mut accessible) in world
         .query::<(&Control, &UiPointer, &mut BackgroundColor, &mut BorderColor, &mut Node, &mut AccessibilityNode)>()
         .iter_mut(world)
     {
-        if screen.firing.is_some() && *control != Control::Close {
-            node.display = Display::None;
+        if firing {
+            if *control != Control::Close {
+                node.display = Display::None;
+            } else if accessible.label() == Some(Control::Close.label()) {
+                accessible.set_label("Skip the awakening scene and return to the island");
+            }
         }
         let enabled = screen.enabled(*control);
         if enabled == accessible.is_disabled() {
@@ -686,17 +733,66 @@ fn present(world: &mut World) {
     }
     // Leave the buttons in place between steps so a second click on
     // Load can never land on Fire as the view changes.
-    for (button, mut color) in world.query::<(&ButtonText, &mut TextColor)>().iter_mut(world) {
+    for (button, mut color, mut text) in world.query::<(&ButtonText, &mut TextColor, &mut Text)>().iter_mut(world) {
+        if firing && button.0 == Control::Close && text.0 != "Skip" {
+            text.0 = "Skip".into();
+        }
         let ink = if screen.enabled(button.0) { Color::srgb_u8(255, 237, 201) } else { Color::srgb_u8(161, 143, 128) };
         color.set_if_neq(TextColor(ink));
     }
-    world.insert_resource(kiln);
-    world.insert_resource(view);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn firing_cannot_slide_skip_under_a_second_press_on_fire() {
+        for size in [Vec2::new(640., 360.), Vec2::new(1920., 1080.)] {
+            let mut app = care_dock::tests::layout_app(size);
+            let w = app.world_mut();
+            let ui = w
+                .spawn(Node {
+                    width: percent(100),
+                    height: percent(100),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                })
+                .id();
+            let status = mount_controls(w, ui, &StudioFonts::default(), Color::WHITE, Color::BLACK);
+            let mut screen = Screen::new(3, Some(WorldEntityId(41)));
+            sync_controls(w, &screen, status);
+            app.update();
+            let span = |w: &mut World, target: Control| {
+                let (_, node, tf, a11y) = w
+                    .query::<(&Control, &ComputedNode, &UiGlobalTransform, &AccessibilityNode)>()
+                    .iter(w)
+                    .find(|(c, ..)| **c == target)
+                    .unwrap();
+                let x = tf.affine().transform_point2(Vec2::ZERO).x;
+                let half = node.size().x * 0.5;
+                assert!(half > 0. && !a11y.is_hidden() && !a11y.is_disabled());
+                (x - half, x + half)
+            };
+            let fire = span(app.world_mut(), Control::Fire);
+            let close = span(app.world_mut(), Control::Close);
+            screen.firing = Some(Firing::Waiting);
+            sync_controls(app.world_mut(), &screen, status);
+            app.update();
+            let w = app.world_mut();
+            let skip = span(w, Control::Close);
+            assert_eq!(skip, close);
+            assert!(fire.1 < skip.0 && skip.1 <= size.x);
+            assert!(w.query::<(&ButtonText, &Text)>().iter(w).any(|(b, t)| b.0 == Control::Close && t.0 == "Skip"));
+            assert!(w.query::<(&Control, &AccessibilityNode)>().iter(w).all(|(&c, a)| if c == Control::Close {
+                a.label() == Some("Skip the awakening scene and return to the island")
+            } else {
+                a.is_hidden() && a.is_disabled()
+            }));
+        }
+    }
+
     #[test]
     fn an_empty_kiln_explains_where_the_player_can_get_a_ball() {
         let mut screen = Screen::new(3, None);

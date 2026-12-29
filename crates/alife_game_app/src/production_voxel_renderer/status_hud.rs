@@ -24,7 +24,7 @@ mod portrait;
 #[cfg(feature = "production-voxel-frontend")]
 pub(super) use portrait::PortraitRigs;
 #[cfg(feature = "production-voxel-frontend")]
-mod workshop;
+pub(super) mod workshop;
 #[cfg(feature = "production-voxel-frontend")]
 pub(super) use workshop::show_studio_ball;
 const CARD_WIDTH: f32 = 262.0;
@@ -365,6 +365,8 @@ pub(crate) enum Control {
     FindAwake(WorldEntityId, OrganismId, u64),
     #[cfg(feature = "production-voxel-frontend")]
     FindStation(workshop::Station),
+    #[cfg(feature = "production-voxel-frontend")]
+    FindKiln(Entity),
     CloseGuide,
     Menu,
 }
@@ -376,6 +378,8 @@ pub(crate) struct HudInput {
     pub(super) urgent: Option<WorldEntityId>,
     pub(super) bio_lens_open: bool,
     pub(super) held: bool,
+    #[cfg(feature = "production-voxel-frontend")]
+    kiln_press: bool,
     pub(super) deferred_panel: Option<Control>,
     page: guide::Page,
     reader: MessageCursor<ActionRequest>,
@@ -928,6 +932,12 @@ pub(crate) fn collect_input(world: &mut World) {
         }
         input.held = down && (input.held || (!blocked && fresh && pointer));
         input.pointer = !blocked && (pointer || action.is_some()) || input.held;
+        #[cfg(feature = "production-voxel-frontend")]
+        if input.kiln_press && !down {
+            // The button has gone away. Its release still belongs to the HUD.
+            input.pointer |= world.resource::<ButtonInput<MouseButton>>().just_released(MouseButton::Left);
+            input.kiln_press = false;
+        }
         #[cfg(feature = "gpu-runtime")]
         if let Some(Control::FindOffer(id)) = action {
             // Capture even a stale press, but never let it find a different gift.
@@ -969,6 +979,16 @@ pub(crate) fn collect_input(world: &mut World) {
             if world.query_filtered::<Entity, With<shaper::notice::Notice>>().iter(world).next().is_some() {
                 action = None;
             }
+        }
+        #[cfg(feature = "production-voxel-frontend")]
+        if let Some(Control::FindKiln(notice)) = action {
+            // Even an expired shortcut owns the press. Never replay it on a later frame.
+            input.kiln_press = input.held;
+            input.action = None;
+            if ordinary_world_input(world) {
+                shaper::notice::find_kiln(world, notice);
+            }
+            return;
         }
         #[cfg(feature = "production-voxel-frontend")]
         if let Some(Control::FindStation(station)) = action {
