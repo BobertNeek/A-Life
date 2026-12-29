@@ -164,6 +164,7 @@ pub enum Shape {
     Place(Piece, Option<u64>),
     Remove(u64),
     Paint { tool: Brush, center: [f32; 2], radius: f32, strength: f32, softness: f32, target: f32 },
+    Ramp { start: [f32; 2], end: [f32; 2], radius: f32, softness: f32 },
     Grow { kind: String, center: [f32; 2], radius: f32, density: f32, erase: bool },
 }
 fn clearable(kind: &str) -> bool {
@@ -198,15 +199,33 @@ fn protected_landmark(x: f32, z: f32, protect_bed_sites: bool) -> bool {
     if (x - ex).hypot(z - ez) < 1.1 {
         return true;
     }
-    island_dressing().iter().any(|row| {
-        let radius = match row.kind.as_str() {
-            "ancient_mother_tree" => 3.0 * row.scale,
-            "garden_bed_wood" if protect_bed_sites => 1.5 * row.scale,
-            "volcanic_emberstone" => 1.1 * row.scale,
-            _ => return false,
-        };
-        (x - row.position[0]).hypot(z - row.position[2]) < radius
-    })
+    // A long grade checks thousands of vertices. Only these fixed sites
+    // need checking from the full scenery manifest.
+    struct Site {
+        center: [f32; 2],
+        radius: f32,
+        bed: bool,
+    }
+    static SITES: std::sync::OnceLock<Vec<Site>> = std::sync::OnceLock::new();
+    let sites = SITES.get_or_init(|| {
+        island_dressing()
+            .iter()
+            .filter_map(|row| {
+                let radius = match row.kind.as_str() {
+                    "ancient_mother_tree" => 3.0,
+                    "garden_bed_wood" => 1.5,
+                    "volcanic_emberstone" => 1.1,
+                    _ => return None,
+                };
+                Some(Site {
+                    center: [row.position[0], row.position[2]],
+                    radius: radius * row.scale,
+                    bed: row.kind == "garden_bed_wood",
+                })
+            })
+            .collect()
+    });
+    sites.iter().any(|s| (!s.bed || protect_bed_sites) && (x - s.center[0]).hypot(z - s.center[1]) < s.radius)
 }
 fn protected_foundation(v: &Village, x: f32, z: f32, ignore_piece: Option<u64>) -> bool {
     v.pieces
@@ -445,7 +464,8 @@ impl HeadlessWorld {
                 }
                 Arc::make_mut(&mut v.terrain).sculpt_masked(
                     s,
-                    crate::shaping::BrushStroke { tool, center, radius, strength, softness, target },
+                    land::BrushStroke { tool, radius, strength, softness },
+                    land::paint_samples(center, radius, target),
                     &mut v.clay,
                     water,
                     |_, [x, z]| protected_foundation(&old, x, z, None),
@@ -457,6 +477,34 @@ impl HeadlessWorld {
                         }
                     }
                     v.pieces.retain(|_, p| !p.plant() || (p.x - center[0]).hypot(p.z - center[1]) >= radius);
+                }
+            }
+            Shape::Ramp { start, end, radius, softness } => {
+                if !brush_footprint_valid(start, radius)
+                    || !brush_footprint_valid(end, radius)
+                    || !(0. ..=1.).contains(&softness)
+                {
+                    return Err("Invalid ramp");
+                }
+                let water = Arc::make_mut(&mut v.water);
+                let samples = land::ramp_samples(t, water, start, end, radius)?;
+                // Also protect the supporting vertices of new and moved orchard frames.
+                let beds: Vec<_> = self.ecology.orchard_beds.iter().map(|bed| bed_center(bed.tile)).collect();
+                let volume = Arc::make_mut(&mut v.terrain).sculpt_masked(
+                    s,
+                    land::BrushStroke { tool: Brush::Ramp, radius, strength: 1., softness },
+                    samples,
+                    &mut v.clay,
+                    water,
+                    |_, [x, z]| {
+                        protected_foundation(&old, x, z, None)
+                            || beds.iter().any(|&[bx, bz]| {
+                                (x - bx).abs() <= BED_HALF[0] + land::STEP && (z - bz).abs() <= BED_HALF[1] + land::STEP
+                            })
+                    },
+                );
+                if volume == 0. {
+                    return Err("No height change. Try open ground.");
                 }
             }
             Shape::Grow { kind, center, radius, density, erase } => {
@@ -523,8 +571,11 @@ impl HeadlessWorld {
         Ok(old)
     }
 }
-fn brush_valid([x, z]: [f32; 2], r: f32, a: f32) -> bool {
-    x.abs() < 449. && z.abs() < 449. && (0.5..=40.).contains(&r) && (0.01..=8.).contains(&a)
+fn brush_footprint_valid([x, z]: [f32; 2], r: f32) -> bool {
+    x.abs() < 449. && z.abs() < 449. && (0.5..=40.).contains(&r)
+}
+fn brush_valid(center: [f32; 2], r: f32, a: f32) -> bool {
+    brush_footprint_valid(center, r) && (0.01..=8.).contains(&a)
 }
 impl Piece {
     fn valid(&self) -> bool {
@@ -1818,6 +1869,89 @@ mod tests {
         w.advance_village().unwrap();
         assert_ne!(before, w.village().unwrap().water);
         assert!(w.village().unwrap().water.depth.len() > before.depth.len());
+    }
+
+    #[test]
+    fn ramp_uses_current_bed_under_bridge_and_round_trips_as_one_edit() {
+        let mut w = world();
+        let [x, z] = crate::sanctuary::BRIDGE_XZ;
+        let k = land::at(x, z);
+        let [x, z] = land::point(k);
+        let start = [x + 0.25 * land::STEP, z];
+        let end = land::point(k + 8);
+        let mut setup = (*w.village_snapshot()).clone();
+        let relief = Arc::make_mut(&mut setup.terrain);
+        relief.heights.extend([(k, 6.), (k + 1, 10.), (k + 4, 7.), (k + 8, 10.875)]);
+        relief.finish.insert(k + 4, 2);
+        Arc::make_mut(&mut setup.water).depth.insert(k + 4, 2.);
+        setup.clay = 3.;
+        w.restore_village(Arc::new(setup)).unwrap();
+        let s = w.terrain().unwrap().surface();
+        assert_eq!(s.bed_height(start[0], z), Some(7.));
+        assert!(s.height(start[0], z).unwrap() > 7.);
+        let undo = w.shape_island(Shape::Ramp { start, end, radius: 2. * land::STEP, softness: 0.5 }).unwrap();
+        let redo = w.village_snapshot();
+        assert_eq!(redo.revision, undo.revision + 1);
+        assert_eq!(redo.terrain.heights[&(k + 4)], 8.875);
+        assert_eq!(redo.water.depth[&(k + 4)], 0.125);
+        // Three steps to the side lies in the river margin outside the brush.
+        let margin = land::at(x, z + 3. * land::STEP);
+        assert!(redo.water.depth.contains_key(&margin));
+        assert!(!redo.terrain.heights.contains_key(&margin));
+        assert_eq!(redo.terrain.finish, undo.terrain.finish);
+        assert_eq!(redo.clay, undo.clay);
+        assert_eq!(redo.pieces, undo.pieces);
+        let mut loaded = reload(&w);
+        assert_eq!(loaded.village_snapshot(), redo);
+        loaded.restore_village(undo.clone()).unwrap();
+        assert_eq!(loaded.village_snapshot().terrain, undo.terrain);
+        assert_eq!(loaded.village_snapshot().water, undo.water);
+        loaded.restore_village(redo.clone()).unwrap();
+        assert_eq!(loaded.village_snapshot().terrain, redo.terrain);
+        assert_eq!(loaded.village_snapshot().water, redo.water);
+    }
+
+    #[test]
+    fn ramp_fully_under_a_foundation_cannot_open_water_or_create_a_phantom_undo() {
+        let mut w = world();
+        let [x, z] = INITIAL_STUDIO_XZ;
+        let before = w.village_snapshot();
+        let ramp = Shape::Ramp { start: [x - 0.4, z], end: [x + 0.4, z], radius: 0.75, softness: 0.5 };
+        assert_eq!(w.shape_island(ramp), Err("No height change. Try open ground."));
+        assert_eq!(w.village_snapshot(), before);
+    }
+
+    #[test]
+    fn ramp_rejects_invalid_input_and_respects_foundations_and_live_beds() {
+        let mut w = world();
+        let start = [110.5, 83.5];
+        let before = w.village_snapshot();
+        let ramp = |end, radius, softness| Shape::Ramp { start, end, radius, softness };
+        assert_eq!(w.shape_island(ramp(start, 1., 0.5)), Err("Choose a different ramp end"));
+        for invalid in [
+            ramp([f32::NAN, 20.], 1., 0.5),
+            ramp([450., 20.], 1., 0.5),
+            ramp([111., 85.], -1., 0.5),
+            ramp([111., 85.], 1., f32::INFINITY),
+        ] {
+            assert!(w.shape_island(invalid).is_err());
+            assert_eq!(w.village_snapshot(), before);
+        }
+
+        let tile = VoxelTileCoord::new(110, 83);
+        w.tend_orchard(tile).unwrap();
+        let [bx, bz] = bed_center(tile);
+        let [px, pz] = w.pavilion_xz();
+        for [x, z] in [[bx, bz], [px, pz]] {
+            w.shape_island(Shape::Ramp { start: [x - 12., z], end: [x + 12., z], radius: 3., softness: 0.5 }).unwrap();
+            let v = w.village_snapshot();
+            assert!(!v.terrain.heights.contains_key(&land::at(x, z)));
+            for &k in v.terrain.heights.keys() {
+                let [a, b] = land::point(k);
+                assert!(!protected_foundation(&v, a, b, None));
+                assert!((a - bx).abs() > BED_HALF[0] || (b - bz).abs() > BED_HALF[1]);
+            }
+        }
     }
 
     #[test]

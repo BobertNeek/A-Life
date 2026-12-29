@@ -129,11 +129,58 @@ impl TerrainSurface {
 }
 pub(crate) struct BrushStroke {
     pub(crate) tool: Brush,
-    pub(crate) center: [f32; 2],
     pub(crate) radius: f32,
     pub(crate) strength: f32,
     pub(crate) softness: f32,
-    pub(crate) target: f32,
+}
+
+// Each sample carries the vertex, distance to the brush axis and target height.
+pub(crate) fn paint_samples(center: [f32; 2], radius: f32, target: f32) -> impl Iterator<Item = (u32, f32, f32)> {
+    disk(center, radius).map(move |(k, d)| (k, d, target))
+}
+
+pub(crate) fn ramp_samples(
+    terrain: &WorldTerrain,
+    water: &mut Water,
+    start: [f32; 2],
+    end: [f32; 2],
+    radius: f32,
+) -> Result<impl Iterator<Item = (u32, f32, f32)>, &'static str> {
+    if start == end {
+        return Err("Choose a different ramp end");
+    }
+    // Canonical order keeps even the rounded results identical in either direction.
+    let (a, b) = if start < end { (start, end) } else { (end, start) };
+    let h0 = terrain.surface().bed_height(a[0], a[1]).ok_or("Outside island")?;
+    let h1 = terrain.surface().bed_height(b[0], b[1]).ok_or("Outside island")?;
+
+    // Scan across the dominant axis. With slope <= 1, every point within
+    // reach lies within two radii of the clamped line on that scanline.
+    let (a, b) = (a.map(f64::from), b.map(f64::from));
+    let major = usize::from((b[1] - a[1]).abs() > (b[0] - a[0]).abs());
+    let minor = 1 - major;
+    let (du, dv) = (b[major] - a[major], b[minor] - a[minor]);
+    let length_sq = du * du + dv * dv;
+    let reach = f64::from(radius + WATER_MARGIN);
+    let step = f64::from(STEP);
+    let range =
+        |lo: f64, hi: f64| ((lo / step).ceil() as i32).max(1 - EDGE)..=((hi / step).floor() as i32).min(EDGE - 1);
+    let mut samples = Vec::new();
+    for i in range(a[major].min(b[major]) - reach, a[major].max(b[major]) + reach) {
+        let u = f64::from(i) * step - a[major];
+        let center = a[minor] + (u / du).clamp(0., 1.) * dv;
+        for j in range(center - 2. * reach, center + 2. * reach) {
+            let v = f64::from(j) * step - a[minor];
+            let t = ((u * du + v * dv) / length_sq).clamp(0., 1.);
+            let d = (u - t * du).hypot(v - t * dv);
+            if d <= reach {
+                let k = if major == 0 { cell(i, j) } else { cell(j, i) };
+                samples.push((k, d as f32, t as f32));
+            }
+        }
+    }
+    water.open_cells(terrain, samples.iter().map(|&(k, _, _)| k));
+    Ok(samples.into_iter().filter(move |&(_, d, _)| d < radius).map(move |(k, d, t)| (k, d, h0 + (h1 - h0) * t)))
 }
 
 impl Relief {
@@ -150,19 +197,21 @@ impl Relief {
         clay: &mut f32,
         water: &mut Water,
     ) {
-        let stroke = BrushStroke { tool, center: p, radius: r, strength: amount, softness: soft, target };
-        self.sculpt_masked(s, stroke, clay, water, |_, _| false);
+        let stroke = BrushStroke { tool, radius: r, strength: amount, softness: soft };
+        self.sculpt_masked(s, stroke, paint_samples(p, r, target), clay, water, |_, _| false);
     }
 
+    /// Returns the volume of earth displaced, excluding paint and water edits.
     pub(crate) fn sculpt_masked(
         &mut self,
         s: &TerrainSurface,
         stroke: BrushStroke,
+        samples: impl Iterator<Item = (u32, f32, f32)>,
         clay: &mut f32,
         water: &mut Water,
         mut protected: impl FnMut(u32, [f32; 2]) -> bool,
-    ) {
-        let BrushStroke { tool, center: p, radius: r, strength: amount, softness: soft, target } = stroke;
+    ) -> f64 {
+        let BrushStroke { tool, radius: r, strength: amount, softness: soft } = stroke;
         let height_tool = matches!(
             tool,
             Brush::Raise
@@ -176,7 +225,7 @@ impl Relief {
                 | Brush::Pour
         );
         let mut changes = Vec::new();
-        for (k, d) in disk(p, r) {
+        for (k, d, target) in samples {
             let [x, z] = point(k);
             let Some(old) = s.bed_height(x, z) else { continue };
             let u = ((1. - d / r) / soft.max(0.001)).clamp(0., 1.);
@@ -289,19 +338,26 @@ impl Relief {
         } else if tool == Brush::Pour {
             *clay = (f64::from(*clay) - moved_volume).max(0.) as f32;
         }
+        moved_volume
     }
 }
+const WATER_MARGIN: f32 = STEP * 3.;
+
 impl Water {
     const MAX_CELLS: usize = 16_384;
     const SPRING_HEAD: f32 = 1.2;
 
     pub fn open(&mut self, terrain: &WorldTerrain, p: [f32; 2], radius: f32) {
+        self.open_cells(terrain, disk(p, radius + WATER_MARGIN).map(|(k, _)| k));
+    }
+
+    fn open_cells(&mut self, terrain: &WorldTerrain, cells: impl Iterator<Item = u32>) {
         if !terrain.surface().has_sanctuary_bridge() {
             return;
         }
         let original = crate::island_v2_terrain();
         let mut changed = false;
-        for (k, _) in disk(p, radius + STEP * 3.) {
+        for k in cells {
             let [x, z] = point(k);
             if let Some(stage) = crate::island_climate::fresh_stage(&original, x, z) {
                 self.depth.entry(k).or_insert_with(|| {
@@ -404,4 +460,64 @@ pub(crate) fn install(terrain: &mut WorldTerrain, relief: Arc<Relief>, water: Ar
     let surface = Arc::make_mut(&mut terrain.surface);
     surface.relief = relief;
     surface.flood = water;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grade(terrain: &WorldTerrain, a: u32, b: u32, radius: f32) -> Relief {
+        let mut relief = terrain.surface().relief().clone();
+        let mut water = Water::default();
+        let samples = ramp_samples(terrain, &mut water, point(a), point(b), radius).unwrap();
+        let stroke = BrushStroke { tool: Brush::Ramp, radius, strength: 1., softness: 0.5 };
+        let mut seen = BTreeSet::new();
+        let mut clay = 0.;
+        relief.sculpt_masked(terrain.surface(), stroke, samples, &mut clay, &mut water, |k, _| {
+            assert!(seen.insert(k), "duplicate ramp vertex {k}");
+            false
+        });
+        relief
+    }
+
+    #[test]
+    fn ramp_is_continuous_on_a_long_narrow_diagonal_in_either_direction() {
+        let mut terrain = crate::island_v2_terrain();
+        let mut source = Relief::default();
+        let key = |i| cell(-512 + i, 512 - i);
+        for i in 0..=1024 {
+            source.heights.insert(key(i), 0.);
+        }
+        source.heights.insert(key(0), 4.);
+        source.heights.insert(key(1024), 20.);
+        install(&mut terrain, Arc::new(source), Arc::default());
+        let ramp = grade(&terrain, key(0), key(1024), 0.75);
+        assert_eq!(ramp, grade(&terrain, key(1024), key(0), 0.75));
+        for i in 0..=1024 {
+            assert_eq!(ramp.heights[&key(i)], 4. + i as f32 / 64.);
+        }
+    }
+
+    #[test]
+    fn ramp_blends_sides_and_round_caps_and_leaves_map_boundary_alone() {
+        let mut terrain = crate::island_v2_terrain();
+        let mut source = Relief::default();
+        let key = |x, z| cell(EDGE - 2 + x, z);
+        for x in -4..=2 {
+            for z in -4..=12 {
+                source.heights.insert(key(x, z), 0.);
+            }
+        }
+        source.heights.insert(key(0, 0), 4.);
+        source.heights.insert(key(0, 8), 12.);
+        install(&mut terrain, Arc::new(source), Arc::default());
+        let ramp = grade(&terrain, key(0, 0), key(0, 8), 4. * STEP);
+        assert_eq!(ramp.heights[&key(-2, 4)], 8.);
+        assert_eq!(ramp.heights[&key(-3, 4)], 4.);
+        assert_eq!(ramp.heights[&key(-4, 4)], 0.);
+        assert_eq!(ramp.heights[&key(0, -3)], 2.);
+        assert_eq!(ramp.heights[&key(0, 11)], 6.);
+        assert_eq!(ramp.heights[&key(-3, -3)], 0.);
+        assert_eq!(ramp.heights[&key(2, 4)], 0.);
+    }
 }
