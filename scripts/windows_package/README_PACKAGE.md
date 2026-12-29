@@ -46,16 +46,18 @@ Open **?** for the field guide and your current keys.
   finish faster. To help again later, select **Move**, then hold **Shift**
   and the left button on the unfinished building.
 - In **Grow**, select **Hearth oak** and click clear ground. Watch it branch
-  and leaf out, or hold the left button to speed it up. When an acorn
-  drops, press **Esc** and drag it from the marker to the satchel.
+  and leaf out. Come back in Grow and point at the base to check progress.
+  Hold there to speed up growth. Point at the grown oak to find a fresh
+  acorn, then press **Esc** and drag it from the marker to the satchel.
 - Drag to lay **Paths**. Brick and Stone clear plants. **Erase** removes
   paving and keeps the slope and water. In **Sculpt**, choose **Ramp**
   and click each end. **Restore** resets ground, paths and water.
   Use the curved arrows to undo and redo changes.
 - Use **? → Island → Find Studio**. Click the building and choose **Create
-  ball**. Note the ball number. Use **Find Kiln** on the same guide page
-  and click the Kiln. Choose the matching number, then **Load ball** and
-  **Fire**. Click the newborn’s portrait to find it or its name to rename it.
+  ball**. Note the number. Choose **Find Kiln** beside it or in **? → Island**,
+  then click the Kiln. Match the number before choosing **Load ball** and
+  **Fire**. **Skip** ends the close-up. The newborn stays on the island.
+  Click its portrait to find it or its name to rename it.
 
 Press **Esc** for **Save**, **Worlds**, **Settings** and **Quit**. **Worlds**
 lists your saves. **Play** takes you back to the current island. **Load**
