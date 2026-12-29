@@ -315,7 +315,7 @@ pub fn create_canonical_new_game_with_n2048_checkpoint(
 struct CheckpointBrain<'a> {
     source: &'a alife_core::BrainGenome,
     donor: Option<&'a alife_core::CreatureGenome>,
-    wiring: Option<&'a alife_core::dendritic::InheritedNeuralWiring>,
+    wiring: Option<&'a std::sync::Arc<alife_core::dendritic::InheritedNeuralWiring>>,
 }
 
 impl CheckpointBrain<'_> {
@@ -369,7 +369,7 @@ impl CheckpointBrain<'_> {
         let count = wiring.map_or(0, |w| w.dendritic_branches.branches().len());
         inherited.n2048_germline_branches =
             Some(u16::try_from(count).map_err(|_| ScaffoldContractError::PhenotypeCompile)?);
-        inherited.inherited_wiring = wiring.cloned().map(std::sync::Arc::new);
+        inherited.inherited_wiring = wiring.cloned();
         genome.bind_newborn_foundation()
     }
 }
@@ -412,12 +412,14 @@ pub fn create_canonical_new_game_with_n2048_germline_and_breeds(
         validate_n2048_inputs(config, foundation)?;
     }
     let source = inputs.genome();
-    let wiring = source.inherited_wiring.as_deref().or(wiring);
     if let Some(donor) = donor {
         if donor.express()?.brain_genome != *source {
             return Err(ScaffoldContractError::IncompatibleGeneticClass);
         }
     }
+    // Copy the immutable branch input vectors once per batch. Each newborn
+    // still validates and binds its own genome against this template.
+    let wiring = source.inherited_wiring.as_deref().or(wiring).cloned().map(std::sync::Arc::new);
     create_new_game_with_identity_and_research(
         config,
         foundation,
@@ -425,7 +427,7 @@ pub fn create_canonical_new_game_with_n2048_germline_and_breeds(
         false,
         1,
         FreshRecoveryResearch::None,
-        Some(CheckpointBrain { source, donor, wiring }),
+        Some(CheckpointBrain { source, donor, wiring: wiring.as_ref() }),
         true,
         breeds,
     )
@@ -1122,6 +1124,106 @@ fn build_founder_slots(
 #[cfg(test)]
 mod parallel_founder_staging_tests {
     use super::*;
+
+    use std::sync::Arc;
+
+    use alife_core::{dendritic::InheritedNeuralWiring, CreatureGenome, PhenotypeCompilerInputs};
+
+    fn r86_germline() -> (PhenotypeCompilerInputs, CreatureGenome, InheritedNeuralWiring) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/founders/standard-n2048-r86");
+        let read = |file: &str| std::fs::read(root.join(file)).unwrap();
+        (
+            serde_json::from_slice(&read("compiler-inputs.json")).unwrap(),
+            serde_json::from_slice(&read("donor-genome.json")).unwrap(),
+            serde_json::from_slice(&read("inherited-wiring.json")).unwrap(),
+        )
+    }
+
+    #[test]
+    fn r86_batch_matches_individually_bound_founders() {
+        let (inputs, donor, wiring) = r86_germline();
+        assert!(inputs.genome().inherited_wiring.is_none());
+        let foundation = inputs.n2048_candidate_asset().unwrap();
+        let breeds = FoundingBreedPlan::RivalLineages;
+        for population in [4, 8] {
+            let mut config = CanonicalNewGameConfig::phase3(53047, population).unwrap();
+            config.brain_class = BrainScaleTier::Standard2048;
+            config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+            let game = create_canonical_new_game_with_n2048_germline_and_breeds(
+                &config,
+                &inputs,
+                Some(&donor),
+                Some(&wiring),
+                breeds,
+                false,
+            )
+            .unwrap();
+            assert_eq!(game.receipt.founders.len(), usize::from(population));
+            let registry = game.world.organism_registry();
+            for (slot, receipt) in game.receipt.founders.iter().enumerate() {
+                let record = registry.get(receipt.organism_id).unwrap();
+                let meta = PreparedFounderSlot {
+                    slot: slot as u16,
+                    organism_id: OrganismId(slot as u64 + 1),
+                    founder_seed: config.founder_seed_base * 16 + slot as u64 + 1,
+                    world_label: receipt.world_label.clone(),
+                    world_entity_id: receipt.world_entity_id,
+                };
+                // Give the sequential reference its own deep copy, as before batching.
+                let private = Arc::new(wiring.clone());
+                let origin = CheckpointBrain { source: inputs.genome(), donor: Some(&donor), wiring: Some(&private) };
+                let (mut expected, mut creature) = build_single_founder_slot(
+                    &meta,
+                    &config,
+                    donor.foundation,
+                    foundation,
+                    None,
+                    FreshRecoveryResearch::None,
+                    Some(origin),
+                    true,
+                    breeds,
+                )
+                .unwrap();
+                if slot % 2 == 1 {
+                    creature.appearance = creature.appearance.complement_founder(game.creatures[slot - 1].appearance);
+                }
+                expected.birth_appearance = Some(creature.appearance);
+                assert!(serde_json::to_vec(&expected).unwrap() == serde_json::to_vec(record).unwrap(), "slot {slot}");
+                assert_eq!(creature, game.creatures[slot]);
+            }
+        }
+    }
+
+    #[test]
+    fn r86_batch_isolates_wiring_edits_and_rejects_invalid_edges() {
+        let (inputs, donor, wiring) = r86_germline();
+        let mut config = CanonicalNewGameConfig::phase3(53047, 4).unwrap();
+        config.brain_class = BrainScaleTier::Standard2048;
+        config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+        let create = |asset: &InheritedNeuralWiring| {
+            create_canonical_new_game_with_n2048_germline_and_breeds(
+                &config,
+                &inputs,
+                Some(&donor),
+                Some(asset),
+                FoundingBreedPlan::RivalLineages,
+                false,
+            )
+        };
+        let game = create(&wiring).unwrap();
+        let registry = game.world.organism_registry();
+        let first = registry.get(OrganismId(1)).unwrap().genome();
+        let mut edited = first.clone();
+        let asset = edited.brain.construction.inherited_wiring.as_mut().unwrap();
+        Arc::make_mut(asset).vnext_sparse_edges[0].source = 2048;
+        assert_eq!(create(asset).unwrap_err(), ScaffoldContractError::InvalidSparseProjectionSchema);
+        for record in registry.iter() {
+            let original = record.genome().brain.construction.inherited_wiring.as_ref().unwrap();
+            assert_eq!(original.as_ref(), &wiring);
+            assert!(!Arc::ptr_eq(asset, original));
+            assert!(Arc::ptr_eq(first.brain.construction.inherited_wiring.as_ref().unwrap(), original));
+        }
+    }
 
     #[test]
     fn parallel_founder_staging_matches_sequential_slot_by_slot() {
