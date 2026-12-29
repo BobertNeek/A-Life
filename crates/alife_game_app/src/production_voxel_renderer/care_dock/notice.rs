@@ -5,6 +5,8 @@ use status_hud::Control;
 
 mod bites;
 #[cfg(feature = "gpu-runtime")]
+mod harvest;
+#[cfg(feature = "gpu-runtime")]
 mod hearing;
 #[cfg(feature = "gpu-runtime")]
 mod lead;
@@ -173,6 +175,8 @@ pub(super) struct Feedback {
     seconds: f32,
     intro: Intro,
     #[cfg(feature = "gpu-runtime")]
+    harvest: Option<harvest::Harvest>,
+    #[cfg(feature = "gpu-runtime")]
     hearing: hearing::Hearing,
     #[cfg(feature = "gpu-runtime")]
     lead: Option<lead::Sample>,
@@ -186,6 +190,7 @@ impl Feedback {
         #[cfg(feature = "gpu-runtime")]
         {
             self.offer = None;
+            self.harvest = None;
             self.hearing.dismiss();
         }
         self.text = text.into();
@@ -327,7 +332,7 @@ fn sync_find_button(world: &mut World, find: Option<(Control, &'static str)>) {
         world.despawn(entity);
     }
     let Some((control, label)) = find else { return };
-    let width = if matches!(control, Control::FindListener(..)) { 144. } else { 112. };
+    let width = if matches!(control, Control::FindListener(..) | Control::FindRecipient(..)) { 144. } else { 112. };
     let Ok(banner) = world.query_filtered::<Entity, With<Banner>>().single(world) else { return };
     let button = world
         .spawn((
@@ -404,6 +409,8 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     let stalled = lead::sync(world, hidden, paused);
     #[cfg(not(feature = "gpu-runtime"))]
     let stalled = false;
+    #[cfg(feature = "gpu-runtime")]
+    let recipient = harvest::sync(world, hidden);
     let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
     let live = settings.map(|s| s.live_preview());
     let hidden = hidden || live.is_some_and(|s| !s.gameplay.contextual_hints);
@@ -518,6 +525,8 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
         let dock = world.resource::<State>();
         let find = if message.is_empty() || dock.notice.seconds <= 0. {
             None
+        } else if let Some(control) = recipient.filter(|_| dock.notice.harvest.is_some()) {
+            Some((control, "Find creature"))
         } else if let Some((id, label)) = dock.notice.offer {
             Some((Control::FindOffer(id), label))
         } else {

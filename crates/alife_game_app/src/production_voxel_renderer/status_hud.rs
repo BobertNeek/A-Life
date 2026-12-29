@@ -359,6 +359,8 @@ pub(crate) enum Control {
     FindOffer(WorldEntityId),
     #[cfg(feature = "gpu-runtime")]
     FindListener(WorldEntityId, OrganismId, u64),
+    #[cfg(feature = "gpu-runtime")]
+    FindRecipient(WorldEntityId, WorldEntityId, OrganismId),
     #[cfg(feature = "production-voxel-frontend")]
     FindStation(workshop::Station),
     CloseGuide,
@@ -934,6 +936,21 @@ pub(crate) fn collect_input(world: &mut World) {
             .then_some(Control::FindGift);
         }
         #[cfg(feature = "gpu-runtime")]
+        if let Some(control @ Control::FindRecipient(..)) = action {
+            input.action = None;
+            // Keep even a stale press captured. Never defer it to a later world.
+            #[cfg(feature = "production-voxel-frontend")]
+            if world.query_filtered::<Entity, With<shaper::notice::Notice>>().iter(world).next().is_some() {
+                return;
+            }
+            if let Some(owner) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
+                if care_dock::State::recipient_ready(world, owner.runtime.world(), control) {
+                    focus_recipient(world, control);
+                }
+            }
+            return;
+        }
+        #[cfg(feature = "gpu-runtime")]
         if let Some(Control::FindListener(id, organism, _)) = action {
             // Keep the press captured even if the caption or live body changed before input.
             let current = world.get_resource::<care_dock::State>().and_then(|dock| dock.active_listener(world));
@@ -975,6 +992,39 @@ pub(crate) fn collect_input(world: &mut World) {
             input.action = action;
         }
     });
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn recipient_tile(world: &mut World, control: Control) -> Option<VoxelTileCoord> {
+    let Control::FindRecipient(_, id, organism) = control else { return None };
+    // Like Find listener, require the matching rendered body. Generic Find
+    // can fall back to the first resident, which could offer a different pear.
+    world
+        .query::<(&ProductionCreatureAssemblyRoot, &Fvr03ProductionVoxelCreatureMarker)>()
+        .iter(world)
+        .find(|(r, m)| r.stable_id == id && m.stable_id == id && r.organism_id == organism)
+        .map(|(_, m)| m.tile)
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn focus_recipient(world: &mut World, control: Control) {
+    let Control::FindRecipient(_, id, _) = control else { return };
+    let Some(tile) = recipient_tile(world, control) else { return };
+    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(id),
+        tile: Some(tile),
+        chunk: VoxelChunkCoord::for_tile(16, tile),
+    });
+    *world.resource_mut::<Fvr04ProductionCreatureFollowResource>() =
+        Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: Some(id) };
+    if world.get_resource::<creature_grounding::SelectedTerrain>().is_some_and(|t| island::is_v2(&t.0)) {
+        for mut projection in
+            world.query_filtered::<&mut Projection, With<Fvr03ProductionVoxelCamera>>().iter_mut(world)
+        {
+            camera_navigation::frame_creature(&mut projection);
+        }
+    }
 }
 
 fn selected_name(

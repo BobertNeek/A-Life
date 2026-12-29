@@ -399,6 +399,7 @@ pub(super) fn show_tending(
     paused: bool,
 ) {
     use alife_world::orchard::OrchardReceipt;
+    dock.garden_effect = Some((tile, receipt));
     let message = match receipt {
         OrchardReceipt::Sown => {
             if live.ecology().orchard_beds.iter().any(|bed| bed.tile == tile && bed.watered) {
@@ -423,12 +424,11 @@ pub(super) fn show_tending(
             }
         }
         OrchardReceipt::Picked(id) => {
-            dock.last_gift = Some(id);
-            "Pear picked. Select a nearby creature, then click the pear beside the satchel."
+            dock.pear_picked(live, tile, id);
+            return;
         }
     };
     dock.garden_note(message);
-    dock.garden_effect = Some((tile, receipt));
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -481,6 +481,12 @@ pub(super) fn drive_with_shortcut(
         }
     }
     if let Some(runtime) = runtime.filter(|_| tool || ground) {
+        // A resident can walk away or get closer to another pear between the
+        // offer hint and the toolbar press. Don't reinterpret that press.
+        if dock.stale_pear_offer(runtime.world(), selection.selected) {
+            dock.garden_note("Pear not moved. Check the garden again.");
+            return;
+        }
         let (was_armed, p) = (dock.garden_armed, plan(runtime.world(), selection.selected));
         if !was_armed && matches!(p, Plan::Full) {
             dock.garden_note("Garden full. Open Garden in the menu to visit a bed.");
