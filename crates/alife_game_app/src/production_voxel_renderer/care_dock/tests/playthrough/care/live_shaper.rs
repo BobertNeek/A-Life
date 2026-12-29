@@ -25,6 +25,10 @@ pub(super) enum Step {
     Paint,
     Check,
     Restore,
+    FrameKiln,
+    Roof,
+    RemovedKiln,
+    RestoredKiln,
 }
 
 pub(super) fn pictures(w: &mut World, labels: &[&str]) {
@@ -324,6 +328,74 @@ impl Walk {
                 }
                 path(w, 1);
                 shot(w, "40-live-brick");
+                FrameKiln
+            }
+            FrameKiln => {
+                // At the normal field angle the ground under the Kiln roof
+                // is inside the Studio behind it. Target the actual foreground.
+                let village = scene(w).village_snapshot();
+                let (&id, p) = village.pieces.iter().find(|(_, p)| p.kind == "egg_incubator_cradle").unwrap();
+                let y = scene(w).terrain().unwrap().surface().bed_height(p.x, p.z).unwrap();
+                let target = Vec3::new(p.x, y + 1.4 * p.scale, p.z);
+                let camera = island::field_view(target - Vec3::Y * 0.70);
+                aim(w, target, camera.translation - target);
+                self.before = Some(village);
+                self.building = id;
+                c.at = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size() * 0.5;
+                c.tap(KeyCode::Delete);
+                Roof
+            }
+            Roof => {
+                if self.frames < 8 {
+                    return wait;
+                }
+                let (camera, pose) = w
+                    .query_filtered::<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>()
+                    .single(w)
+                    .unwrap();
+                let ray = camera.viewport_to_world(pose, c.at).unwrap();
+                let d = *ray.direction;
+                let behind = scene(w)
+                    .terrain()
+                    .unwrap()
+                    .surface()
+                    .ray_hit(Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z), Vec3f::new(d.x, d.y, d.z), 4000.)
+                    .unwrap();
+                let village = self.before.as_ref().unwrap();
+                assert!(
+                    village.pieces.values().any(|p| p.kind == "studio" && p.distance(behind.x, behind.z) <= 0.),
+                    "lost the overlapping roof view, terrain intersection {behind:?}"
+                );
+                shot(w, "41-foreground-kiln");
+                assert!(
+                    revisit::visible(w, |s| s.contains("Kiln") && s.contains("Click to remove")),
+                    "Remove did not point to the foreground Kiln"
+                );
+                c.click(c.at);
+                RemovedKiln
+            }
+            RemovedKiln => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                let before = self.before.as_ref().unwrap();
+                let v = scene(w).village_snapshot();
+                assert!(!v.pieces.contains_key(&self.building));
+                assert_eq!(v.pieces.len() + 1, before.pieces.len());
+                assert!(v.pieces.iter().all(|(i, p)| before.pieces.get(i) == Some(p)));
+                shot(w, "42-kiln-removed");
+                c.tap(KeyCode::ControlLeft);
+                c.tap(KeyCode::KeyZ);
+                RestoredKiln
+            }
+            RestoredKiln => {
+                if self.frames < 5 {
+                    return wait;
+                }
+                assert_eq!(scene(w).village_snapshot().pieces, self.before.as_ref().unwrap().pieces);
+                eprintln!("Kiln roof selected over the Studio and restored with one Undo");
+                shot(w, "43-kiln-restored");
                 authority(w);
                 return Stage::Done;
             }
