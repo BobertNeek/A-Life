@@ -237,6 +237,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             "studio" => "Place a Studio to shape clay balls",
             "egg_incubator_cradle" => "Place a Kiln to awaken a creature",
             "mixed" => "Picks a random plant for each spot.",
+            "Ramp" => "Click two ends to grade the ground between them.",
             "hearth_oak" => "Mature oaks can drop hearth acorns.",
             "highland_pine" => "Mature pines can drop pine nuts.",
             "lantern_pear_tree" => "Mature trees can drop lantern pears.",
@@ -281,9 +282,21 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             }
         }
         Tab::Sculpt => match t.tool.modified(t.alternate) {
+            Tool::Brush(Brush::Ramp) => match (t.ramp, t.pointer) {
+                (None, _) => "Click where the ramp starts.".into(),
+                (Some(start), Some(end)) if start.xz() != end.xz() => {
+                    let change = end.y - start.y;
+                    let grade = if change.abs() < 0.05 {
+                        "Level".to_owned()
+                    } else {
+                        format!("{} {:.1} m", if change < 0. { "Down" } else { "Up" }, change.abs())
+                    };
+                    format!("{grade}   /   Click to finish\nEsc cancels the ramp")
+                }
+                _ => "Click the other end. Esc cancels.".into(),
+            },
             Tool::Brush(b) if t.alternate => format!("{}   /   Release Shift to switch back", brush(b).0),
             Tool::Brush(Brush::Scoop | Brush::Pour) => format!("Clay in hand   {:.1} m³", t.clay),
-            Tool::Brush(Brush::Ramp) => "Select both ends of the ramp.".into(),
             _ => "Drag to sculpt. [ and ] resize.".into(),
         },
     };
@@ -310,6 +323,14 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             (7., format!("{:.1} m", t.radius), Action::Radius(-1.), Action::Radius(1.)),
             (139., format!("{:.0}%", 100. * t.power), Action::Power(-1.), Action::Power(1.)),
         ] {
+            if matches!(down, Action::Power(_)) && t.tool == Tool::Brush(Brush::Ramp) {
+                let span = t.ramp.zip(t.pointer).map_or_else(
+                    || "Two clicks".to_owned(),
+                    |(from, to)| format!("Span {:.1} m", from.xz().distance(to.xz())),
+                );
+                add(x, 146., 122., 33., Caption, &span, "", None, false, "");
+                continue;
+            }
             let tip = if x < 10. {
                 "Brush radius   [  ]"
             } else if grow {
@@ -620,6 +641,25 @@ pub(super) fn draw(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ramp_displays_its_span_in_place_of_the_paint_strength() {
+        let tray = Tray {
+            open: true,
+            tab: Tab::Sculpt,
+            tool: Tool::Brush(Brush::Ramp),
+            ramp: Some(Vec3::ZERO),
+            pointer: Some(Vec3::new(6., 1.2, 0.)),
+            ..default()
+        };
+        for size in [Vec2::new(640., 360.), Vec2::new(1920., 1080.)] {
+            let controls = layout(&tray, size);
+            assert!(controls.iter().any(|b| b.label == "Span 6.0 m"));
+            assert!(controls.iter().all(|b| !matches!(b.action, Some(Action::Power(_)))));
+        }
+
+        assert!(hint(&tray).starts_with("Up 1.2 m"));
+    }
 
     #[test]
     fn mixed_groups_distinct_cached_portraits_in_one_scaled_frame() {

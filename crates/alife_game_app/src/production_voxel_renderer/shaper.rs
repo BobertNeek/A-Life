@@ -39,6 +39,8 @@ impl Tool {
                 Brush::Raise => Brush::Lower,
                 Brush::Lower => Brush::Raise,
                 Brush::Scoop => Brush::Pour,
+                // A second click completes the same ramp even if Shift changes.
+                Brush::Ramp => Brush::Ramp,
                 Brush::Water | Brush::Spring => Brush::Drain,
                 _ => Brush::Restore,
             }),
@@ -489,6 +491,19 @@ impl Tray {
         }
         self.redo.clear()
     }
+    fn surface_point(&self, surface: &alife_world::TerrainSurface, mut point: Vec3) -> Vec3 {
+        if self.grid {
+            point.x = point.x.round();
+            point.z = point.z.round();
+        }
+        // A sculpt tool shapes the bed, even beside a bridge. Use the height
+        // of the snapped point, not the original hit on the slope or deck.
+        if matches!(self.tool, Tool::Brush(Brush::Level | Brush::Ramp)) {
+            point.y = surface.bed_height(point.x, point.z).unwrap_or(point.y);
+        }
+        point
+    }
+
     fn aim(&mut self, world: &alife_world::HeadlessWorld, pos: Vec3, press: bool, alternate: bool) {
         self.pointer = Some(pos);
         let center = [pos.x, pos.z];
@@ -618,15 +633,23 @@ impl Tray {
                     return;
                 }
                 if tool == Brush::Ramp {
-                    if press && self.ramp.is_none() {
-                        self.ramp = Some(pos);
+                    if press {
                         self.down = false;
-                        self.status = "Choose the far end of the ramp".into();
-                        return;
+                        if let Some(start) = self.ramp {
+                            if start.xz() == pos.xz() {
+                                return;
+                            }
+                            self.pending = Some(Shape::Ramp {
+                                start: start.xz().to_array(),
+                                end: center,
+                                radius: self.radius,
+                                softness: self.soft,
+                            });
+                        } else {
+                            self.ramp = Some(pos);
+                        }
                     }
-                    if !press {
-                        return;
-                    }
+                    return;
                 }
                 let target = if tool == Brush::Level { *self.level.get_or_insert(pos.y) } else { pos.y };
                 self.pending = Some(Shape::Paint {
@@ -874,9 +897,8 @@ fn input(
         }
         return;
     };
-    if t.grid && !selecting {
-        pos.x = pos.x.round();
-        pos.z = pos.z.round();
+    if !selecting {
+        pos = t.surface_point(terrain.0.surface(), pos);
     }
     t.pointer = Some(pos);
     // Press and release may both arrive while the worker owns the world.
@@ -1003,19 +1025,11 @@ impl Tray {
     fn append(&mut self, action: Shape, batch: &mut Vec<Shape>) {
         if let Shape::Paint { tool, center, radius, strength, softness, target } = action {
             let end = Vec3::new(center[0], target, center[1]);
-            let start = if tool == Brush::Ramp { self.ramp.take() } else { self.last };
-            if let Some(from) = start {
+            if let Some(from) = self.last {
                 let n = (from.xz().distance(end.xz()) / (radius * 0.6)).ceil().clamp(1., 64.) as usize;
                 for i in 1..n {
                     let p = from.lerp(end, i as f32 / n as f32);
-                    batch.push(Shape::Paint {
-                        tool,
-                        center: [p.x, p.z],
-                        radius,
-                        strength: if tool == Brush::Ramp { 1. } else { strength },
-                        softness,
-                        target: p.y,
-                    });
+                    batch.push(Shape::Paint { tool, center: [p.x, p.z], radius, strength, softness, target: p.y });
                 }
             }
             self.last = Some(end);
@@ -1053,6 +1067,7 @@ fn edit(
             Shape::Place(p, _) => Some(tray::name(&p.kind)),
             _ => None,
         };
+        let ramp = matches!(&a, Shape::Ramp { .. });
         let place = matches!(&a, Shape::Place(_, None));
         let moved = matches!(&a, Shape::Place(_, Some(_)));
         let planting = match &a {
@@ -1067,6 +1082,10 @@ fn edit(
                     t.planted(&rt.world().village_snapshot(), &old, area);
                 }
                 t.record(old);
+                if ramp {
+                    t.ramp = None;
+                    t.status = "Ramp finished. Click to start another.".into();
+                }
                 if place && t.down {
                     t.firing = Some(rt.world().village_snapshot().latest());
                 }

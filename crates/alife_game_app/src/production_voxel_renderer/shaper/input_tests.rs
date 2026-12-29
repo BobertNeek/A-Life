@@ -929,6 +929,62 @@ fn undo_while_the_worker_owns_the_world_cancels_the_new_path_only() {
 }
 
 #[test]
+fn ramp_waits_for_a_second_distinct_tap_and_keeps_the_grid_height() {
+    let scene = island_world();
+    let surface = scene.terrain().unwrap().surface();
+    let mut tray = Tray { open: true, grid: true, ..default() };
+    tray.act(Action::Tab(Tab::Sculpt));
+    tray.act(Action::Tool(Tool::Brush(Brush::Ramp)));
+    let start = tray.surface_point(surface, Vec3::new(90.8, 100., 191.3));
+    let end = tray.surface_point(surface, Vec3::new(85.3, -100., 190.6));
+    assert_eq!(start.xz(), Vec2::new(91., 191.));
+    assert_eq!(end.xz(), Vec2::new(85., 191.));
+    assert_eq!(start.y, surface.bed_height(91., 191.).unwrap());
+    assert_eq!(end.y, surface.bed_height(85., 191.).unwrap());
+    assert!(tray::hint(&tray).contains("Click where"));
+    // Presses queued while a tick is in flight have already been released.
+    for _ in 0..2 {
+        tray.queued = Some((start, false));
+        assert!(tray.actions(&scene).is_empty());
+        assert_eq!(tray.ramp, Some(start));
+        assert!(tray.undo.is_empty());
+        assert!(tray::hint(&tray).contains("other end"));
+    }
+    tray.act(Action::Radius(1.));
+    tray.aim(&scene, end, false, false);
+    assert!(tray::hint(&tray).contains("Click to finish"));
+    tray.queued = Some((end, true));
+    let batch = tray.actions(&scene);
+    let [Shape::Ramp { start: from, end: to, radius, softness }] = batch.as_slice() else {
+        panic!("expected one continuous ramp, got {batch:?}");
+    };
+    assert_eq!((*from, *to), (start.xz().to_array(), end.xz().to_array()));
+    assert_eq!((*radius, *softness), (tray.radius, tray.soft));
+    assert!(!tray.down && tray.actions(&scene).is_empty());
+    tray.act(Action::Tool(Tool::Brush(Brush::Level)));
+    let point = tray.surface_point(surface, Vec3::new(90.8, 100., 191.3));
+    assert_eq!(point, start);
+    assert!(tray.ramp.is_none());
+}
+
+#[test]
+fn cancelling_a_ramp_preserves_the_last_edit_and_keeps_the_tray_open() {
+    let world = island_world();
+    let mut t = Tray { open: true, tab: Tab::Sculpt, tool: Tool::Brush(Brush::Ramp), ..default() };
+    t.undo.push(world.village_snapshot());
+    for action in [Action::Cancel, Action::Undo] {
+        t.queued = Some((Vec3::X, false));
+        assert!(t.actions(&world).is_empty());
+        t.act(action);
+        if action == Action::Undo {
+            assert_eq!(t.history.pop_front(), Some(HistoryRequest::CancelPreview));
+        }
+        assert!(t.ramp.is_none() && t.open && t.undo.len() == 1);
+        assert!(tray::hint(&t).contains("Click where"));
+    }
+}
+
+#[test]
 fn focus_loss_discards_delayed_edits_and_ramp_anchor() {
     let mut app = path_app(92., false);
     let mut tray = app.world_mut().resource_mut::<Tray>();

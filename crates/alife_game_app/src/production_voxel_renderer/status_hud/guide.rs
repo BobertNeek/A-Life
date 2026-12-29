@@ -168,7 +168,7 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
              Drag items to the satchel. {} to open it. Stored balls wait for you.\n\n\
              {} to open Shaper. R rotates. Click to place or hold to build faster. To help again, select Move and hold Shift + left mouse on the building.\n\n\
              In Grow, plant a Hearth oak for acorns. Hold to grow it faster. Press Esc, then drag an acorn near a creature or to the satchel.\n\n\
-             Drag to lay paths or shape land. Middle-drag pans. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
+             Drag to lay paths or sculpt. For a ramp, click each end. Middle-drag pans. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
             match key(Inventory) {
                 "Unbound" => "Click the satchel".to_owned(),
                 k => format!("Click it or press {k}"),

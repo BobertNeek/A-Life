@@ -76,7 +76,7 @@ fn pose(p: &Piece, s: &alife_world::TerrainSurface, progress: f32) -> Transform 
     };
     Transform::from_xyz(p.x, y, p.z).with_rotation(rotation).with_scale(scale * p.scale)
 }
-fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius: f32) -> Mesh {
+fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius: f32, ramp: Option<Vec3>) -> Mesh {
     let mut pts = vec![];
     let mut idx = vec![];
     let width = (radius * 0.022).clamp(0.035, 0.13);
@@ -106,6 +106,25 @@ fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius:
         for side in [-1., 1.] {
             ribbon(8, &|u| map(side * (1. - u) * 0.32, h + 0.16 + u * 0.32));
         }
+    } else if let Some(start) = ramp.filter(|a| a.xz() != at.xz()) {
+        // Trace the full rounded brush footprint on the current terrain.
+        // The circle marks the first click, the chevron follows the cursor.
+        let a = start.xz();
+        let b = at.xz();
+        let forward = (b - a).normalize_or_zero();
+        let side = forward.perp();
+        let segments = ((b - a).length() / (alife_world::shaping::STEP * 0.5)).ceil().max(1.) as u32;
+        for sign in [-1., 1.] {
+            ribbon(segments, &|t| a.lerp(b, t) + side * radius * sign);
+            ribbon(80, &|t| {
+                let (sin, cos) = (std::f32::consts::PI * t).sin_cos();
+                let center = if sign < 0. { a } else { b };
+                center + (forward * (sign * sin) + side * cos) * radius
+            });
+            let size = (radius * 0.36).min(0.8);
+            ribbon(8, &|t| b + (side * sign - forward) * (size * t));
+        }
+        ribbon(32, &|t| a + Vec2::from_angle(std::f32::consts::TAU * t) * 0.2);
     } else {
         for r in [radius, 0.13] {
             ribbon(160, &|u| at.xz() + Vec2::from_angle(std::f32::consts::TAU * u) * r);
@@ -253,10 +272,11 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
     }
     stage.nursery.finish_frame();
     let t = world.resource::<Tray>();
-    let open = t.open
-        && !t.block
+    let visible = t.open
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
         && !world.get_resource::<bevy_ferracotta::StudioSession>().is_some_and(|s| s.is_open());
+    let open = visible && !t.block;
+    let ramp = t.ramp.filter(|_| visible && t.tool == Tool::Brush(Brush::Ramp));
     let uprooting = t.erase || t.alternate;
     let growing = !t.down && !uprooting;
     let (preview, point, radius, tool, clay) = (
@@ -354,8 +374,9 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
     if let Some(e) = stage.load.take() {
         let _ = world.despawn(e);
     }
-    if let Some(at) = point.filter(|_| preview.is_some() || matches!(tool, Tool::Brush(_) | Tool::Grow(_))) {
-        let mesh = world.resource_mut::<Assets<Mesh>>().add(outline(&s, at, preview.as_ref().map(|v| &v.0), radius));
+    if let Some(at) = point.or(ramp).filter(|_| preview.is_some() || matches!(tool, Tool::Brush(_) | Tool::Grow(_))) {
+        let mesh =
+            world.resource_mut::<Assets<Mesh>>().add(outline(&s, at, preview.as_ref().map(|v| &v.0), radius, ramp));
         let default_ring = if matches!(tool, Tool::Grow(_)) && uprooting { 5 } else { 6 };
         let mat = stage.colors[preview.as_ref().map_or(default_ring, |v| if v.1 { 4 } else { 5 })].clone();
         stage.ring = Some(
@@ -390,6 +411,26 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
 mod tests {
     use super::*;
     use bevy::render::view::screenshot::save_to_disk;
+
+    #[test]
+    fn ramp_outline_marks_the_anchor_and_follows_the_terrain_at_both_edges() {
+        let terrain = alife_world::island_v2_terrain();
+        let s = terrain.surface();
+        let start = Vec3::new(85., 30., 191.);
+        let end = Vec3::new(91., 40., 191.);
+        let outline = outline(s, end, None, 1.4, Some(start));
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(vertices)) = outline.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing ramp outline");
+        };
+        for [x, y, z] in vertices.iter().copied() {
+            let ground = s.bed_height(x, z).unwrap().max(s.water_height_at(x, z).unwrap_or(0.));
+            assert!((y - ground - 0.077).abs() < 0.001);
+        }
+        for [x, z] in [[85.2, 191.], [83.6, 191.], [88., 192.4], [88., 189.6], [92.4, 191.], [91., 191.]] {
+            assert!(vertices.iter().any(|p| (p[0] - x).hypot(p[2] - z) < 0.09), "missing mark near {x}, {z}");
+        }
+    }
 
     #[test]
     fn worker_frames_show_the_placed_studio_through_firing_and_undo() {
