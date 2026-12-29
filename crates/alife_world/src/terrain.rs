@@ -157,7 +157,13 @@ impl WorldTerrain {
         };
         binding.validate()?;
         let state = state.ok_or(ScaffoldContractError::InvalidId)?;
-        let cached = [crate::island::cached_island_terrain(), crate::island::cached_island_v2_terrain()];
+        // Continue may be the first action in the process. Initialize the shared
+        // bake once for that island. The digest only selects a candidate for the
+        // full comparison below. Edited terrain still validates its own data.
+        let cached = [
+            crate::island::cached_island_terrain(),
+            (binding.digest == crate::island::ISLAND_V2_DIGEST).then(crate::island::island_v2_terrain_ref),
+        ];
         if let Some(island) = cached
             .into_iter()
             .flatten()

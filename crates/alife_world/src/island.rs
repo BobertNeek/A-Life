@@ -12,8 +12,8 @@ pub(crate) fn cached_island_terrain() -> Option<&'static WorldTerrain> {
     TERRAIN.get()
 }
 
-pub(crate) fn cached_island_v2_terrain() -> Option<&'static WorldTerrain> {
-    TERRAIN_V2.get()
+pub(crate) fn island_v2_terrain_ref() -> &'static WorldTerrain {
+    TERRAIN_V2.get_or_init(|| decode(include_bytes!("../assets/island-v2.bin")))
 }
 
 pub fn island_terrain() -> WorldTerrain {
@@ -21,7 +21,7 @@ pub fn island_terrain() -> WorldTerrain {
 }
 
 pub fn island_v2_terrain() -> WorldTerrain {
-    TERRAIN_V2.get_or_init(|| decode(include_bytes!("../assets/island-v2.bin"))).clone()
+    island_v2_terrain_ref().clone()
 }
 
 fn decode(bytes: &[u8]) -> WorldTerrain {
@@ -55,6 +55,39 @@ mod tests {
     use super::*;
     use crate::HeadlessScenarioBuilder;
     use alife_core::{OrganismId, Vec3f};
+
+    #[test]
+    fn cold_island_resume_shares_only_the_exact_bake_and_preserves_body_limits() {
+        // Construct a save without priming the new-game cache. Run this filter
+        // alone in a fresh process to exercise Continue as the first action.
+        let baked = decode(include_bytes!("../assets/island-v2.bin"));
+        let binding = Some(baked.binding());
+        assert_eq!(baked.binding().digest, ISLAND_V2_DIGEST);
+        let mut state = baked.state();
+        state.locomotion.body_radius = 0.375;
+        let restored = WorldTerrain::restore(binding, Some(&state)).unwrap().unwrap();
+        assert!(std::sync::Arc::ptr_eq(restored.surface(), island_v2_terrain().surface()));
+        assert_eq!(restored.limits(), state.locomotion);
+
+        state.locomotion.body_radius = -1.0;
+        assert!(WorldTerrain::restore(binding, Some(&state)).is_err());
+        state.locomotion = baked.limits();
+        state.data.water_level = Some(-0.0);
+        assert!(WorldTerrain::restore(binding, Some(&state)).is_err());
+        state.data.water_level = Some(0.0);
+        state.data.obstacles.push([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        assert!(WorldTerrain::restore(binding, Some(&state)).is_err());
+        state.data.obstacles.pop();
+        let last = state.data.heights.last_mut().unwrap();
+        *last = f32::from_bits(last.to_bits() ^ 1);
+        assert!(WorldTerrain::restore(binding, Some(&state)).is_err());
+
+        // An actual edit with its own valid binding still takes the ordinary path.
+        let edited = WorldTerrain::new(state.data.clone(), state.locomotion).unwrap();
+        let other = WorldTerrain::restore(Some(edited.binding()), Some(&state)).unwrap().unwrap();
+        assert_eq!(other.state(), state);
+        assert!(!std::sync::Arc::ptr_eq(other.surface(), restored.surface()));
+    }
 
     #[test]
     fn island_new_game_and_restore_keep_the_selected_geometry() {

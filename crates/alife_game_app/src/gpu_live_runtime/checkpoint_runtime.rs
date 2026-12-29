@@ -11,16 +11,17 @@ enum CompletedSleepAction<'a> {
 }
 
 fn durable_world_snapshots_match(
-    base: &alife_world::persistence::WorldSaveState,
-    mut normalized: alife_world::persistence::WorldSaveState,
+    mut base: alife_world::persistence::WorldSaveState,
+    normalized: &alife_world::persistence::WorldSaveState,
 ) -> bool {
     if base.organism_records.is_some()
         && base.external_actor_ids.is_none()
         && normalized.external_actor_ids.as_ref().is_some_and(Vec::is_empty)
     {
-        normalized.external_actor_ids = None;
+        // Only normalize the retired input. Publish the actual live projection.
+        base.external_actor_ids = Some(Vec::new());
     }
-    normalized == *base
+    *normalized == base
 }
 
 fn invalid_frontend(msg: &str) -> GameAppShellError {
@@ -266,12 +267,12 @@ impl GpuLiveBrainRuntime {
         if base.creatures.iter().any(|c| c.brain_class != self.brain_class) {
             return Err(invalid_frontend("durable checkpoint base contains an incompatible brain class"));
         }
-        let mut normalized = base.clone();
-        normalized.replace_headless_world_snapshot(&self.world)?;
-        if !durable_world_snapshots_match(&base.world, normalized.world) {
+        // Compare the old snapshot with the exact validated projection we are about to publish.
+        // On mismatch this local save is discarded before any writes or runtime changes.
+        let previous = base.exchange_headless_world_snapshot(&self.world)?;
+        if !durable_world_snapshots_match(previous, &base.world) {
             return Err(invalid_frontend("durable checkpoint base does not match the canonical live world"));
         }
-        base.replace_headless_world_snapshot(&self.world)?;
         let mut appearances = CreatureAppearanceCache::default();
         appearances.seed_saved(&base.creatures)?;
         let store = GpuCheckpointAssetStore::new(std::fs::canonicalize(asset_root.as_ref())?)?;
@@ -1142,5 +1143,54 @@ impl GpuLiveBrainRuntime {
             self.paused_completed_sleep_permit = Some(Box::new(permit));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::durable_world_snapshots_match;
+    use alife_core::{BrainScaleTier, OrganismId, Vec3f};
+    use alife_world::{AssetManifest, HeadlessScenarioBuilder, PortableSaveFile, RuntimeConfig};
+
+    #[test]
+    fn checkpoint_exchange_compares_the_saved_world_and_requires_the_same_seed() {
+        let scene = |seed| HeadlessScenarioBuilder::new(seed).food("pear", Vec3f::ZERO, 0.25).build().unwrap();
+        let live = scene(29);
+        let mut save = PortableSaveFile::from_headless_world(
+            "phase3-new-game-29",
+            &live,
+            RuntimeConfig::deterministic_default(29, BrainScaleTier::Nano512),
+            AssetManifest::empty(),
+            vec![],
+        )
+        .unwrap();
+        let canonical = save.clone();
+        save.world.disable_age_death = !save.world.disable_age_death;
+        let stale = save.clone();
+        assert!(save.exchange_headless_world_snapshot(&scene(31)).is_err());
+        assert_eq!(save, stale);
+        let previous = save.exchange_headless_world_snapshot(&live).unwrap();
+        assert_eq!(previous, stale.world);
+        assert!(!durable_world_snapshots_match(previous, &save.world));
+        assert_eq!(save, canonical);
+
+        // The one historical exception is a missing empty external-actor list
+        // in a world with organism records. No actor or other difference can hide in it.
+        let mut current = save.world;
+        current.organism_records = Some(vec![]);
+        current.external_actor_ids = Some(vec![]);
+        let mut legacy = current.clone();
+        legacy.external_actor_ids = None;
+        assert!(durable_world_snapshots_match(legacy.clone(), &current));
+        assert!(!durable_world_snapshots_match(current.clone(), &legacy));
+        current.external_actor_ids = Some(vec![OrganismId(1)]);
+        assert!(!durable_world_snapshots_match(legacy.clone(), &current));
+        current.external_actor_ids = Some(vec![]);
+        current.disable_age_death = !current.disable_age_death;
+        assert!(!durable_world_snapshots_match(legacy.clone(), &current));
+        current.disable_age_death = legacy.disable_age_death;
+        current.organism_records = None;
+        legacy.organism_records = None;
+        assert!(!durable_world_snapshots_match(legacy, &current));
     }
 }

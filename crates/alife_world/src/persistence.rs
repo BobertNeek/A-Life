@@ -1597,15 +1597,7 @@ impl PortableSaveFile {
         }
         self.config.validate()?;
         if let Some(gpu_runtime) = &self.gpu_runtime {
-            gpu_runtime.validate()?;
-            if gpu_runtime.last_safe_checkpoint.save_id != self.save_id
-                || gpu_runtime.last_safe_checkpoint.world_tick != self.world.tick
-            {
-                return Err(PersistenceError::InvalidConfig {
-                    field: "gpu_runtime.last_safe_checkpoint",
-                    message: "GPU runtime checkpoint must match save id and world tick",
-                });
-            }
+            self.validate_gpu_runtime_state(gpu_runtime)?;
         }
         if let Some(root) = root {
             self.assets.validate_with_root(root)?;
@@ -1797,6 +1789,15 @@ impl PortableSaveFile {
     /// at an explicit sealed boundary so the world tick and every brain
     /// checkpoint remain one atomic portable-save generation.
     pub fn replace_headless_world_snapshot(&mut self, world: &HeadlessWorld) -> Result<(), PersistenceError> {
+        self.exchange_headless_world_snapshot(world).map(drop)
+    }
+
+    /// Like [`Self::replace_headless_world_snapshot`], returning the previous snapshot
+    /// so checkpoint admission can compare both worlds without cloning the save.
+    pub fn exchange_headless_world_snapshot(
+        &mut self,
+        world: &HeadlessWorld,
+    ) -> Result<WorldSaveState, PersistenceError> {
         if world.seed() != self.deterministic_seed || world.seed() != self.config.deterministic_seed {
             return Err(PersistenceError::InvalidConfig {
                 field: "deterministic_seed",
@@ -1808,11 +1809,11 @@ impl PortableSaveFile {
         candidate.voxel_backend = voxel_backend;
         candidate.populate_default_habitat_memberships_if_unassigned(&self.creatures)?;
         candidate.validate()?;
-        self.world = candidate;
+        let previous = std::mem::replace(&mut self.world, candidate);
         if let Some(gpu_runtime) = self.gpu_runtime.as_mut() {
             gpu_runtime.last_safe_checkpoint.world_tick = self.world.tick;
         }
-        Ok(())
+        Ok(previous)
     }
     pub fn require_voxel_backend(&self) -> Result<&PersistentVoxelWorldSaveState, PersistenceError> {
         match &self.world.voxel_backend {

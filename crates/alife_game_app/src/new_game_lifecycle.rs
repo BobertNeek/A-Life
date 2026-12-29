@@ -519,7 +519,7 @@ pub(crate) fn admit_staged_new_game(
         }
 
         let mut base_save = staged.save;
-        base_save.replace_headless_world_snapshot(&runtime.world_snapshot())?;
+        base_save.replace_headless_world_snapshot(runtime.world())?;
         base_save.validate_with_asset_root(&asset_root)?;
         if let (Some((breed_path, breed)), Some((clone_backend, restore_backend))) =
             (promotion.as_ref(), promotion_backends)
@@ -550,7 +550,8 @@ pub(crate) fn admit_staged_new_game(
         if exact_save.creatures.len() != population || exact_save.creatures.iter().any(|c| c.gpu_brain.is_none()) {
             return Err(invalid_launch("canonical New Game exact checkpoint is missing a resident GPU brain"));
         }
-        exact_save.validate_with_asset_root(&asset_root)?;
+        // Capture validated the complete save. Publication validates it again
+        // under the asset lease before writing any authority artifact.
         if GpuDurableSaveManifest::publish_snapshot(&staging_path, &asset_root, &exact_save)?.save != exact_save {
             return Err(invalid_launch("canonical New Game staging reload differs from the exact checkpoint"));
         }
@@ -915,6 +916,83 @@ mod tests {
         reopened.validate_with_asset_root(root).unwrap();
         assert!(reopened == launch.exact_save, "independent tick-zero read changed the saved cohort");
         eprintln!("Created and validated the exact 50 residents on a fresh retry, seed {SEED}");
+    }
+
+    fn staged_checkpoint_game(root: &Path) -> NewGameStage {
+        stage_new_game(
+            CanonicalNewGameLaunchRequest {
+                world_seed: 21419,
+                population: 4,
+                disable_age_death: true,
+                save_path: root.join("island.json"),
+                asset_root: root.to_owned(),
+                config: gpu_new_game_config(21419),
+                assets: AssetManifest::empty(),
+            },
+            NewGameFounderSelection::CertifiedStandard2048,
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn new_game_checkpoint_matches_repeated_live_projection_and_reopen() {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let NewGameStage { mut game, sensor_profile, promotion } = staged_checkpoint_game(scratch.path());
+        let mut expected = game.save.clone();
+        // The staged world can be stale. Only the runtime owns the admitted world.
+        game.save.world.disable_age_death = false;
+        let launch = admit_staged_new_game(game, sensor_profile, promotion, false, || {
+            GpuClosedLoopBackend::new_software_vulkan_runtime_test(GpuRuntimeProfile::production_v1())
+        })
+        .unwrap();
+        let live = launch.runtime.world_snapshot();
+        expected.replace_headless_world_snapshot(&live).unwrap();
+        expected.validate_with_asset_root(scratch.path()).unwrap();
+        let mut normalized = expected.clone();
+        normalized.replace_headless_world_snapshot(&live).unwrap();
+        assert_eq!(expected.world, normalized.world);
+        expected.replace_headless_world_snapshot(&live).unwrap();
+        assert!(expected.world.disable_age_death);
+        assert_eq!(launch.exact_save.world, expected.world);
+        assert!(serde_json::to_vec(&launch.exact_save.world).unwrap() == serde_json::to_vec(&expected.world).unwrap());
+        assert_eq!(launch.exact_save.creatures.len(), 4);
+        assert!(launch
+            .exact_save
+            .creatures
+            .iter()
+            .all(|c| c.gpu_brain.as_ref().is_some_and(|b| b.exact_cognitive_state.is_some())));
+        let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(&launch.save_path, scratch.path()).unwrap();
+        assert_eq!(manifest.published_journal_len(&loaded).unwrap(), 0);
+        assert_eq!(loaded.save, launch.exact_save);
+        assert!(!staging_save_path(&launch.save_path).unwrap().exists());
+    }
+
+    #[test]
+    fn new_game_checkpoint_rejects_invalid_staged_learning_before_publication() {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let NewGameStage { mut game, sensor_profile, promotion } = staged_checkpoint_game(scratch.path());
+        let path = game.save_path.clone();
+        game.save.creatures.last_mut().unwrap().learning.lamarckian_mode_enabled = true;
+        let error = admit_staged_new_game(game, sensor_profile, promotion, false, || {
+            GpuClosedLoopBackend::new_software_vulkan_runtime_test(GpuRuntimeProfile::production_v1())
+        })
+        .err()
+        .expect("invalid staged learning was accepted");
+        assert!(
+            matches!(
+                &error,
+                GameAppShellError::Persistence(alife_world::persistence::PersistenceError::InvalidConfig {
+                    field: "learning.lamarckian_mode_enabled",
+                    ..
+                })
+            ),
+            "{error}"
+        );
+        assert!(!path.exists());
+        assert!(!staging_save_path(&path).unwrap().exists());
+        assert!(!lineage_archive_root(&path).unwrap().exists());
+        assert!(!scratch.path().join("gpu-brain").exists());
     }
 
     #[test]
