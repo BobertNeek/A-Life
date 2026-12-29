@@ -280,9 +280,12 @@ fn write_content_addressed(path: &Path, bytes: &[u8]) -> Result<(), GameAppShell
         .ok_or_else(|| invalid("GPU checkpoint destination has no portable file name"))?;
     let temp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
-    alife_storage::write_all(&temp, &mut file, bytes)?;
-    file.sync_all()?;
+    let staged = alife_storage::write_all(&temp, &mut file, bytes).and_then(|()| file.sync_all());
     drop(file);
+    if let Err(error) = staged {
+        let _ = alife_storage::remove_file(&temp);
+        return Err(error.into());
+    }
     publish_temporary_content_addressed(&temp, path, bytes)
 }
 
@@ -407,6 +410,32 @@ mod tests {
         };
         retain_current_gpu_checkpoint_manifest_entries(&mut save);
         assert_eq!(save.assets.entries, vec![shared, comp, life]);
+    }
+
+    #[test]
+    fn storage_full_removes_only_the_failed_checkpoint_stage_and_allows_store_retry() {
+        let root = alife_storage::TemporaryDirectory::new().unwrap();
+        let assets = root.path().join("gpu-brain");
+        fs::create_dir(&assets).unwrap();
+        let other = assets.join(".other.json.1.1.tmp");
+        alife_storage::write(&other, b"keep").unwrap();
+
+        let bytes = b"[1,2,3]";
+        // Budget both names during hard-link publication. Hold that space until the retry.
+        let required = 2 * bytes.len() as u64;
+        let budget = alife_storage::OutputBudget::register(root.path(), 4 + required).unwrap();
+        let held = budget.reserve(required).unwrap();
+        let store = GpuCheckpointAssetStore::new(root.path()).unwrap();
+        let error = store.write_serialized_json("activation", bytes).unwrap_err();
+        assert!(matches!(error, GameAppShellError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull));
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&assets).unwrap().count(), 1);
+
+        drop(held);
+        let (_, entry) = store.write_serialized_json("activation", bytes).unwrap();
+        assert_eq!(fs::read(root.path().join(entry.relative_path)).unwrap(), bytes);
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&assets).unwrap().count(), 2);
     }
 
     #[test]
