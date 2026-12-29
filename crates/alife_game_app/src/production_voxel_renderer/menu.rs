@@ -1156,6 +1156,7 @@ fn spawn_ui(world: &mut World) {
             .spawn((
                 Name::new("Menu modal"),
                 MenuRoot(screen),
+                Visibility::Hidden,
                 Node {
                     position_type: PositionType::Absolute,
                     width: Val::Percent(100.0),
@@ -1986,7 +1987,7 @@ fn sync_ui(
     ux: Res<Fvr05ProductionUxStateResource>,
     player_settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     sanctuary: Option<Res<sanctuary::Shelf>>,
-    mut roots: Query<(&MenuRoot, &mut Node)>,
+    mut roots: Query<(&MenuRoot, &mut Node, &mut Visibility), (Without<Status>, Without<SelectionLamp>)>,
     mut buttons: Query<(
         &MenuButton,
         &UiPointer,
@@ -2045,15 +2046,10 @@ fn sync_ui(
             }
         }
     }
-    for (root, mut node) in &mut roots {
-        set_display_if_changed(
-            &mut node,
-            if root.0 == state.screen && (root.0 != Screen::Closed || show_corner) {
-                Display::Flex
-            } else {
-                Display::None
-            },
-        );
+    for (root, mut node, mut vis) in &mut roots {
+        let shown = root.0 == state.screen && (root.0 != Screen::Closed || show_corner);
+        set_display_if_changed(&mut node, if shown { Display::Flex } else { Display::None });
+        vis.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
     }
     for (btn, int, mut bg, mut border, setting) in &mut buttons {
         if btn.screen == Screen::Map || btn.screen != state.screen {
@@ -2075,7 +2071,7 @@ fn sync_ui(
         border.set_if_neq(BorderColor::all(rim));
     }
     for (lamp, mut vis) in &mut lamps {
-        vis.set_if_neq(if mode_active(lamp.0) == Some(true) { Visibility::Visible } else { Visibility::Hidden });
+        vis.set_if_neq(if mode_active(lamp.0) == Some(true) { Visibility::Inherited } else { Visibility::Hidden });
     }
     let status = if ux.last_error.is_some() {
         "Failed"
@@ -2495,5 +2491,40 @@ mod tests {
         assert!(!quit_checkpoint_complete(&ok, Path::new("other.json"), t, QuitPersistence::Idle));
         assert!(!quit_checkpoint_complete(&ok, &p, alife_core::Tick(8), QuitPersistence::Idle));
         assert!(!quit_checkpoint_complete(&crate::GpuManualCheckpointStatus::Idle, &p, t, QuitPersistence::Idle));
+    }
+
+    #[test]
+    fn inactive_menu_screens_hide_visibility_alongside_display_and_selection_lamps_inherit_it() {
+        let mut app = load_tests::input_fixture();
+        app.add_systems(Update, sync_ui);
+
+        let world = app.world_mut();
+        let mut spawned_roots = 0usize;
+        for vis in world.query_filtered::<&Visibility, With<MenuRoot>>().iter(world) {
+            assert_eq!(*vis, Visibility::Hidden);
+            spawned_roots += 1;
+        }
+        assert_eq!(spawned_roots, 12);
+
+        for active in [Screen::Main, Screen::ConfirmLoad, Screen::Speed, Screen::Closed] {
+            app.world_mut().resource_mut::<MenuState>().screen = active;
+            app.update();
+            let world = app.world_mut();
+            let mut active_roots = 0usize;
+            for (root, node, vis) in world.query::<(&MenuRoot, &Node, &Visibility)>().iter(world) {
+                let shown = root.0 == active;
+                assert_eq!(node.display, if shown { Display::Flex } else { Display::None });
+                assert_eq!(*vis, if shown { Visibility::Inherited } else { Visibility::Hidden });
+                active_roots += usize::from(shown);
+            }
+            assert_eq!(active_roots, usize::from(active != Screen::Closed));
+            let mut lamps_checked = 0usize;
+            for (lamp, vis) in world.query::<(&SelectionLamp, &Visibility)>().iter(world) {
+                let expected = if lamp.0 == Action::OneX { Visibility::Inherited } else { Visibility::Hidden };
+                assert_eq!(*vis, expected);
+                lamps_checked += 1;
+            }
+            assert_eq!(lamps_checked, 4);
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! After the offer, watch real choices, inspect the result, then try both
 //! ways out of the Continue warning on this disposable save.
 use super::*;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
@@ -8,13 +9,77 @@ pub(super) enum Step {
     Pause,
     Inspect,
     Menu { retry: bool },
-    Warning { retry: bool },
+    Warning { retry: bool, hovered: bool },
     Loaded,
     Back,
 }
 
+fn is_shown(vis: &InheritedVisibility, computed: &ComputedNode, clip: Option<&bevy::ui::CalculatedClip>) -> bool {
+    vis.get() && !computed.is_empty() && !clip.is_some_and(bevy::ui::CalculatedClip::is_fully_clipped)
+}
+
+fn visible_text(w: &mut World, matches: impl Fn(&str) -> bool) -> Option<String> {
+    w.query::<(&Text, &InheritedVisibility, &ComputedNode, Option<&bevy::ui::CalculatedClip>)>()
+        .iter(w)
+        .find(|&(t, v, n, clip)| is_shown(v, n, clip) && matches(&t.0))
+        .map(|(t, ..)| t.0.clone())
+}
+
 fn visible(w: &mut World, matches: impl Fn(&str) -> bool) -> bool {
-    w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(t, v)| v.get() && matches(&t.0))
+    visible_text(w, matches).is_some()
+}
+
+fn visible_texts(w: &mut World) -> Vec<String> {
+    w.query::<(&Text, &InheritedVisibility, &ComputedNode, Option<&bevy::ui::CalculatedClip>)>()
+        .iter(w)
+        .filter(|&(t, v, n, clip)| is_shown(v, n, clip) && !t.0.trim().is_empty())
+        .map(|(t, ..)| t.0.clone())
+        .collect()
+}
+
+fn visible_button(w: &mut World, label: &str) -> Vec2 {
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let found = w
+        .query::<(&Text, &ChildOf, &InheritedVisibility, &ComputedNode, Option<&bevy::ui::CalculatedClip>)>()
+        .iter(w)
+        .find_map(|(t, parent, v, n, clip)| {
+            if !is_shown(v, n, clip) || t.0 != label {
+                return None;
+            }
+            let button = parent.parent();
+            let b_vis = w.get::<InheritedVisibility>(button)?;
+            let b_node = w.get::<ComputedNode>(button)?;
+            if !is_shown(b_vis, b_node, w.get::<bevy::ui::CalculatedClip>(button)) {
+                return None;
+            }
+            let at = w.get::<bevy::ui::UiGlobalTransform>(button)?.affine().transform_point2(Vec2::ZERO) / scale;
+            (at.is_finite() && at.x > 0.0 && at.y > 0.0).then_some(at)
+        });
+    found.unwrap_or_else(|| {
+        let shown = visible_texts(w);
+        panic!("no visibly laid-out button labeled {label:?}; visible texts: {shown:?}");
+    })
+}
+
+fn save_diag(path: &Path) -> String {
+    let mut parts = path.components().rev().filter_map(|c| match c {
+        std::path::Component::Normal(name) => Some(name.to_string_lossy()),
+        _ => None,
+    });
+    let label = match (parts.next(), parts.next()) {
+        (Some(file), Some(dir)) => format!("{dir}/{file}"),
+        (Some(file), None) => file.into_owned(),
+        _ => return "<empty>".into(),
+    };
+    match PortableSaveFile::from_json_file(path) {
+        Ok(f) => format!(
+            "{label} (seed={} tick={} creatures={})",
+            f.deterministic_seed,
+            f.world.tick.raw(),
+            f.creatures.len()
+        ),
+        Err(err) => format!("{label} (unreadable: {err})"),
+    }
 }
 
 fn saved(w: &World) -> String {
@@ -80,25 +145,58 @@ impl Walk {
                 assert_eq!(tick, self.entered);
                 assert!(scene(w).island_dressing_state().unwrap().satchel.is_empty());
                 assert_eq!(w.resource::<State>().last_gift, Some(pear));
-                c.click(button(w, "Continue"));
-                Warning { retry }
+                c.click(visible_button(w, "Continue"));
+                Warning { retry, hovered: false }
             }
-            Warning { retry } => {
+            Warning { retry, hovered } => {
                 c.button = None;
                 assert!(paused(w) && tick == self.entered);
-                if self.frames < 3 || !visible(w, |s| s.contains("Unsaved changes will be lost.")) {
+                if let Some(err) = w.resource::<Fvr05ProductionUxStateResource>().last_error.clone() {
+                    let shown = visible_texts(w);
+                    panic!("Continue failed before warning (retry={retry}): {err}; visible texts: {shown:?}");
+                }
+                if let Some(recovery) = visible_text(w, |s| s.starts_with("Couldn’t open ")) {
+                    let shown = visible_texts(w);
+                    panic!(
+                        "Continue opened recovery instead of warning (retry={retry}): {recovery:?}; visible texts: {shown:?}"
+                    );
+                }
+                if !hovered && self.frames < 3 {
                     return wait;
                 }
+                let Some(caption) = visible_text(w, |s| s.contains("Unsaved changes will be lost.")) else {
+                    return wait;
+                };
                 let expected: serde_json::Value = serde_json::from_str(&saved(w)).unwrap();
-                let line = format!("Seed {SEED}\nTick {}\n", expected["tick"]);
-                assert!(visible(w, |s| s.contains(&line)));
-                assert_ne!(expected["tick"], tick);
-                let at = button(w, if retry { "Load" } else { "Cancel" });
+                let expected_tick = expected["tick"].as_u64().expect("saved state.json tick");
+                let line = format!("Seed {SEED}\nTick {expected_tick}\n");
+                if !caption.contains(&line) {
+                    let selected_diag = w
+                        .resource::<menu::MenuState>()
+                        .slot_to_load
+                        .as_ref()
+                        .map_or_else(|| "none".into(), |s| save_diag(&s.path));
+                    let ux = w.resource::<Fvr05ProductionUxStateResource>();
+                    let runtime_diag = save_diag(Path::new(&ux.settings.runtime_save_path));
+                    let last_action = ux.last_action.clone();
+                    let shown = visible_texts(w);
+                    panic!(
+                        "Continue warning mismatch (retry={retry}): expected {line:?} in caption {caption:?}; \
+                         live_tick={tick}, state_tick={expected_tick}, selected={selected_diag}, \
+                         runtime_save={runtime_diag}, last_action={last_action:?}, visible_texts={shown:?}"
+                    );
+                }
+                assert_ne!(
+                    expected_tick, tick,
+                    "saved tick {expected_tick} unexpectedly matched live tick {tick}; caption={caption:?}"
+                );
+                let label = if retry { "Load" } else { "Cancel" };
+                let at = visible_button(w, label);
                 // A destructive button deliberately needs a hover with the
                 // button released before a fresh press is allowed.
-                if c.at != at {
+                if !hovered || c.at != at {
                     c.at = at;
-                    return wait;
+                    return Stage::Revisit(Warning { retry, hovered: true });
                 }
                 if !retry {
                     shot(w, "27-continue");
@@ -147,4 +245,111 @@ impl Walk {
         };
         Stage::Revisit(next)
     }
+}
+
+#[test]
+fn visible_queries_ignore_display_none_and_hidden_screens_and_pick_confirm_load_button() {
+    let mut app = crate::production_voxel_renderer::care_dock::tests::layout_app(Vec2::new(1280.0, 720.0));
+    app.add_systems(PostUpdate, bevy::ui::update::update_clipping_system.after(bevy::ui::ui_layout_system));
+
+    let spawn_screen = |w: &mut World, left: f32, top: f32, display: Display, heading: Option<&str>| {
+        let (mut heading_id, mut button_id) = (None, Entity::PLACEHOLDER);
+        let root = w
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(left),
+                    top: Val::Px(top),
+                    width: Val::Px(260.0),
+                    height: Val::Px(180.0),
+                    display,
+                    flex_direction: FlexDirection::Column,
+                    ..default()
+                },
+                InheritedVisibility::VISIBLE,
+            ))
+            .with_children(|root| {
+                if let Some(text) = heading {
+                    heading_id = Some(
+                        root.spawn((
+                            Text::new(text),
+                            Node { width: Val::Px(220.0), height: Val::Px(48.0), ..default() },
+                            InheritedVisibility::VISIBLE,
+                        ))
+                        .id(),
+                    );
+                }
+                button_id = root
+                    .spawn((
+                        Node { width: Val::Px(200.0), height: Val::Px(46.0), ..default() },
+                        InheritedVisibility::VISIBLE,
+                    ))
+                    .with_children(|btn| {
+                        btn.spawn((
+                            Text::new("Load"),
+                            Node { width: Val::Px(120.0), height: Val::Px(24.0), ..default() },
+                            InheritedVisibility::VISIBLE,
+                        ));
+                    })
+                    .id();
+            })
+            .id();
+        (root, heading_id, button_id)
+    };
+    let center = |w: &World, entity: Entity| {
+        w.get::<bevy::ui::UiGlobalTransform>(entity).unwrap().affine().transform_point2(Vec2::ZERO)
+    };
+
+    let w = app.world_mut();
+    let (main_root, _, main_load_button) = spawn_screen(w, 80.0, 80.0, Display::Flex, None);
+    let (confirm_root, confirm_heading, confirm_load_button) =
+        spawn_screen(w, 520.0, 260.0, Display::None, Some("Load the current Island?\nUnsaved changes will be lost."));
+    let confirm_heading = confirm_heading.unwrap();
+    w.spawn((
+        Text::new("Hidden via visibility"),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(20.0),
+            top: Val::Px(20.0),
+            width: Val::Px(180.0),
+            height: Val::Px(24.0),
+            ..default()
+        },
+        InheritedVisibility::HIDDEN,
+    ));
+
+    app.update();
+    let w = app.world_mut();
+    assert!(w.get::<bevy::ui::CalculatedClip>(confirm_heading).is_some_and(bevy::ui::CalculatedClip::is_fully_clipped));
+    assert!(!visible(w, |s| s.contains("Unsaved changes will be lost.")));
+    assert_eq!(visible_text(w, |s| s.contains("Unsaved changes will be lost.")), None);
+    assert!(!visible(w, |s| s == "Hidden via visibility"));
+    assert_eq!(visible_texts(w), vec!["Load"]);
+    let main_at = visible_button(w, "Load");
+    assert!((main_at - center(w, main_load_button)).length() < 1.0);
+
+    w.get_mut::<Node>(main_root).unwrap().display = Display::None;
+    w.get_mut::<Node>(confirm_root).unwrap().display = Display::Flex;
+    let updated_heading = format!("Load Current Island?\nSeed {SEED}\nTick 1547\nUnsaved changes will be lost.");
+    w.get_mut::<Text>(confirm_heading).unwrap().0 = updated_heading.clone();
+    app.update();
+
+    let w = app.world_mut();
+    assert!(w
+        .get::<bevy::ui::CalculatedClip>(main_load_button)
+        .is_some_and(bevy::ui::CalculatedClip::is_fully_clipped));
+    let laid_out = w.get::<ComputedNode>(confirm_heading).unwrap();
+    assert!(!laid_out.is_empty());
+    assert!(is_shown(&InheritedVisibility::VISIBLE, laid_out, None));
+    assert!(!is_shown(&InheritedVisibility::HIDDEN, laid_out, None));
+    assert!(!is_shown(&InheritedVisibility::VISIBLE, laid_out, Some(&bevy::ui::CalculatedClip::FullyClipped)));
+
+    let heading = visible_text(w, |s| s.contains("Unsaved changes will be lost.")).unwrap();
+    assert!(heading.contains(&format!("Seed {SEED}\nTick 1547\n")));
+    let shown = visible_texts(w);
+    assert_eq!(shown.len(), 2);
+    assert!(shown.contains(&updated_heading) && shown.iter().any(|s| s == "Load"));
+    let confirm_at = visible_button(w, "Load");
+    assert!((confirm_at - center(w, confirm_load_button)).length() < 1.0);
+    assert!((confirm_at - main_at).length() > 100.0);
 }
