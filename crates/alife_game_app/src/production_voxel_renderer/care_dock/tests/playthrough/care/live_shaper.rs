@@ -2,6 +2,8 @@
 //! Check actual projected meshes on screen, independently of save state.
 use super::*;
 
+mod canopy;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Resume,
@@ -35,6 +37,7 @@ pub(super) enum Step {
     AimPear,
     PickPear,
     BagPear(WorldEntityId),
+    Canopy(canopy::Step),
 }
 
 pub(super) fn pictures(w: &mut World, labels: &[&str]) {
@@ -167,7 +170,10 @@ impl Walk {
     pub(super) fn live_shaper(&mut self, step: Step, w: &mut World, c: &mut Controls, tick: u64) -> Stage {
         use Step::*;
         let wait = Stage::LiveShaper(step);
-        if !matches!(step, Resume | Open | Enter | Editor | Return | ReturnGarden | AimPear | PickPear | BagPear(_)) {
+        if !matches!(
+            step,
+            Resume | Open | Enter | Editor | Return | ReturnGarden | AimPear | PickPear | BagPear(_) | Canopy(_)
+        ) {
             assert!(!paused(w));
             assert_eq!(
                 w.resource::<Fvr05ProductionUxStateResource>().settings.playback_mode(),
@@ -575,8 +581,10 @@ impl Walk {
                 eprintln!("held a second ripe pear {fruit:?} and stored it alongside {first:?}");
                 shot(w, "46-two-pears");
                 authority(w);
-                return Stage::Done;
+                c.tap(KeyCode::F9);
+                Canopy(canopy::Step::Open)
             }
+            Canopy(phase) => return canopy::advance(self, phase, w, c, tick),
         };
         Stage::LiveShaper(next)
     }

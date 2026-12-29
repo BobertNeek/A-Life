@@ -212,7 +212,11 @@ impl Form {
                 let phase = (limb.rings.start as f32 * 0.618_034).fract();
                 ((limb.start + 0.05).max(0.30) + 0.055 * phase + 0.30 * delay, 0.095)
             } else {
-                ((ready.max(0.295) + 0.022 + 0.24 * delay).min(0.855), 0.17)
+                // Reserve the full stagger before the last opening. Capping
+                // after adding the delay made late twigs all leaf out at once.
+                let stagger = 0.24;
+                let wave = (ready.max(0.295) + 0.022).min(0.855 - stagger);
+                (wave + stagger * delay, 0.17)
             };
             bud.opening = start..(start + duration).min(1.);
         }

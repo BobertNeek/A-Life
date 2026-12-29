@@ -60,3 +60,31 @@ fn branch_sprays_open_in_attached_clusters_as_the_seed_leaves_recede() {
         }
     }
 }
+
+#[test]
+fn late_canopy_sprays_open_in_stages() {
+    for &kind in &alife_world::FLORA[..9] {
+        let parts = model(kind);
+        let sources: Vec<_> = parts.iter().map(|(name, mesh)| (name.as_str(), mesh)).collect();
+        let mut form = Form::new(&sources).unwrap();
+        let sprays: Vec<_> = form.buds.iter().filter(|b| !b.fruit).map(|b| b.vertices.start).collect();
+        assert!(!sprays.is_empty(), "{kind}");
+
+        // At held Grow speed, five points of growth take 80 ms. Count sprays
+        // reaching the same 35% width as in the seed-leaf handoff check.
+        let mut previous = None;
+        for step in 12..=20 {
+            let age = step as f32 / 20.;
+            form.grow(age);
+            let point = |i: usize| Vec3::from_array(form.positions[i]);
+            let open = sprays
+                .iter()
+                .filter(|&&i| point(i).distance(point(i + 1)) >= 0.35 * form.rest[i].distance(form.rest[i + 1]))
+                .count();
+            if let Some(before) = previous {
+                assert!(open <= before + sprays.len() / 3, "{kind} at {age}: {before} -> {open} of {}", sprays.len());
+            }
+            previous = Some(open);
+        }
+    }
+}
