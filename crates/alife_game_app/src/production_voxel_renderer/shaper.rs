@@ -208,6 +208,7 @@ pub(super) struct Tray {
     handoff: Option<(Landing, f64)>,
     elapsed: f32,
     last_update: Option<f64>,
+    last_advance: Option<f64>,
     clay: f32,
     queued: Option<(Vec3, bool)>,
     selection: Option<selection::Pick>,
@@ -257,6 +258,7 @@ impl Default for Tray {
             handoff: None,
             elapsed: 0.,
             last_update: None,
+            last_advance: None,
             clay: 0.,
             queued: None,
             selection: None,
@@ -269,6 +271,10 @@ pub(super) fn install(app: &mut App) {
     models::install(app);
     app.init_resource::<Tray>()
         .add_systems(Update, notice::fade.after(edit))
+        .add_systems(
+            Update,
+            interrupt.after(notice::fade).before(ProductionVoxelPresentationSet::RootReaders).run_if(station_open),
+        )
         .add_systems(
             PostUpdate,
             landing::sync
@@ -391,7 +397,19 @@ impl Tray {
     fn remember_landing(&mut self, drop: Landing) {
         self.handoff = Some((drop, self.last_update.unwrap_or_default() + 8.));
     }
-    fn interrupt(&mut self) {
+    fn reset_clock(&mut self) {
+        self.elapsed = 0.;
+        self.last_advance = None;
+    }
+    fn advance_clock(&mut self, now: f64, active: bool) {
+        if active {
+            let dt = self.last_advance.replace(now).map_or(0., |last| clamp_step_seconds(now - last));
+            self.elapsed = (self.elapsed + dt).min(0.6);
+        } else {
+            self.reset_clock();
+        }
+    }
+    fn clear_gestures(&mut self) {
         self.right = None;
         self.turn_end = None;
         self.reset();
@@ -406,6 +424,10 @@ impl Tray {
         self.alternate = false;
         self.ramp = None;
         self.clear_status();
+    }
+    fn interrupt(&mut self) {
+        self.clear_gestures();
+        self.reset_clock();
     }
     fn cancel_move(&mut self) -> bool {
         if self.picked.take().is_none() {
@@ -808,9 +830,51 @@ impl Tray {
     }
 }
 
+fn clamp_step_seconds(delta: f64) -> f32 {
+    if delta.is_finite() {
+        delta.clamp(0., 0.25) as f32
+    } else {
+        0.
+    }
+}
+
 fn interrupt(mut tray: ResMut<Tray>) {
     tray.interrupt();
     tray.block = false;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClockPolicy {
+    focused: bool,
+    island_v2: bool,
+    opening: bool,
+    loading: bool,
+    menu_blocked: bool,
+    station_open: bool,
+    conversation_blocked: bool,
+    held_object: bool,
+    paused: bool,
+    failed: bool,
+    tray_open: bool,
+}
+
+impl ClockPolicy {
+    fn blocks_input(self) -> bool {
+        !self.focused
+            || !self.island_v2
+            || self.opening
+            || self.loading
+            || self.menu_blocked
+            || self.station_open
+            || self.conversation_blocked
+    }
+
+    fn allows_advance(self) -> bool {
+        if self.blocks_input() || self.failed {
+            return false;
+        }
+        !self.paused || (self.tray_open && !self.held_object)
+    }
 }
 
 // Button edges run in Update. The camera also sees motion in PostUpdate
@@ -942,6 +1006,46 @@ struct StationPointer<'w, 's> {
     review: Option<Res<'w, graphics_capture::ReviewPointer>>,
     conversation: Option<Res<'w, ProductionConversationLineageUiState>>,
     ux: Option<Res<'w, Fvr05ProductionUxStateResource>>,
+    schedule: Option<Res<'w, ProductionGpuBrainTickScheduleResource>>,
+    studio: Option<Res<'w, bevy_ferracotta::StudioSession>>,
+    opening: Option<Res<'w, island::Opening>>,
+    menu: Option<Res<'w, menu::MenuState>>,
+    load_request: Option<Res<'w, ProductionRuntimeLoadRequest>>,
+}
+
+impl StationPointer<'_, '_> {
+    fn clock_policy(
+        &self,
+        focused: bool,
+        island_v2: bool,
+        kiln_active: bool,
+        held_object: bool,
+        tray_open: bool,
+    ) -> ClockPolicy {
+        let (paused, failed) = match self.schedule.as_deref() {
+            Some(schedule) => (schedule.is_paused(), schedule.performance_failed()),
+            None => (self.ux.as_deref().is_some_and(|u| u.settings.paused), false),
+        };
+        ClockPolicy {
+            focused,
+            island_v2,
+            opening: self.opening.is_some(),
+            loading: self.load_request.as_deref().is_some_and(|r| r.pending),
+            menu_blocked: self
+                .menu
+                .as_deref()
+                .is_some_and(|m| menu::captures_input_state(m) || menu::is_captured(m) || menu::quit_captures_input(m)),
+            station_open: kiln_active || self.studio.as_deref().is_some_and(bevy_ferracotta::StudioSession::is_open),
+            conversation_blocked: self
+                .conversation
+                .as_deref()
+                .is_some_and(ProductionConversationLineageUiState::blocks_world_shortcuts),
+            held_object,
+            paused,
+            failed,
+            tray_open,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -967,341 +1071,365 @@ fn input(
         t.block = false;
         return;
     };
-    // Shaper runs before mouse selection. Use the same button-down sample as the
-    // hand even when a press and a drag arrive in one batch.
-    let pressed = mouse.just_pressed(MouseButton::Left);
-    // Consume both edges before the ordinary hand and toy gesture readers.
-    let right_down = t.open && mouse.clear_just_pressed(MouseButton::Right);
-    let right_up = t.open && mouse.clear_just_released(MouseButton::Right) && !mouse.pressed(MouseButton::Right);
-    let right = t.open && (right_down || right_up || mouse.pressed(MouseButton::Right));
-    let painting = matches!(t.tool, Tool::Brush(_) | Tool::Grow(_));
-    let mut edge_shift = None;
-    let mut closed_drag = None;
-    let (press_at, right_events) = if right {
-        (None, pointer.events.read().collect::<Vec<_>>())
-    } else if t.open && painting && (pressed || mouse.just_released(MouseButton::Left)) {
-        let events = pointer.events.read().collect::<Vec<_>>();
-        // Grow and Paths finish with the last held modifier. Only Sculpt
-        // samples Shift again on button-up. All three stop at that position.
-        if pressed || t.tab == Tab::Sculpt {
-            edge_shift = shift_at_button(&events, window, MouseButton::Left, pressed, &keys);
-        }
-        let at = if pressed || (t.down && win.cursor_position().is_some()) {
-            let point = left_button_position(events.iter().copied(), window, pressed);
-            // With no prior position or delta, a move after button-up can't
-            // locate the release. Keep the last stroke sample in that case.
-            if !pressed && t.tab != Tab::Sculpt && point.is_none() && events.iter().any(|e| {
-                matches!(e, bevy::window::WindowEvent::CursorMoved(m) if m.window == window && m.delta.is_none())
-            }) {
-                t.down = false;
-            }
-            point
-        } else {
-            None
-        };
-        (at, vec![])
-    } else if !t.open && !pressed && !mouse.pressed(MouseButton::Left) && mouse.just_pressed(MouseButton::Right) {
-        let events = pointer.events.read().collect::<Vec<_>>();
-        closed_drag = win.cursor_position().and_then(|at| right_button_press(&events, window, at, &keys));
-        (None, vec![])
-    } else {
-        let at = if pressed { left_press_position(pointer.events.read(), window) } else { None };
-        pointer.events.clear();
-        (at, vec![])
-    };
-    t.block = false;
-    t.growth = None;
     // Desktop can present several frames between authoritative updates.
     let now = time.elapsed_secs_f64();
-    let dt = t.last_update.replace(now).map_or(0., |last| (now - last).clamp(0., 0.25) as f32);
+    let dt = t.last_update.replace(now).map_or(0., |last| clamp_step_seconds(now - last));
     if t.handoff.is_some_and(|(_, until)| now >= until) {
         t.handoff = None;
     }
-    t.elapsed = (t.elapsed + dt).min(0.6);
-    t.hold -= dt;
-    let left = mouse.pressed(MouseButton::Left);
-    let finishing = !left
-        && !pressed
-        && t.down
-        && mouse.just_released(MouseButton::Left)
-        && painting
-        && t.tool != Tool::Brush(Brush::Ramp)
-        && (t.last.is_some() || t.queued.is_some());
-    if !win.focused
-        || !terrain.as_ref().is_some_and(|s| island::is_v2(&s.0))
-        || hand.as_ref().is_some_and(|h| h.held.is_some())
+    t.hold = (t.hold - dt).max(0.);
+    t.block = false;
+    t.growth = None;
+    // Single source of truth for focus, menu/station/overlay blocking, and shaping pause.
+    let mut policy = pointer.clock_policy(
+        win.focused,
+        terrain.as_ref().is_some_and(|s| island::is_v2(&s.0)),
+        workshop.active(),
+        hand.as_ref().is_some_and(|h| h.held.is_some()),
+        t.open,
+    );
+    let frame_events: Vec<_> = pointer.events.read().collect();
+    if frame_events
+        .iter()
+        .any(|e| matches!(e, bevy::window::WindowEvent::WindowFocused(f) if f.window == window && !f.focused))
     {
+        policy.focused = false;
+    }
+    if policy.blocks_input() {
         t.interrupt();
         return;
     }
-    if !left {
-        t.down = false;
-        if !finishing && t.queued.is_none() && t.release.is_none() {
-            t.reset();
-        }
-    }
-    use crate::player_settings::GameAction::ToggleShaper;
-    let settings = settings.as_deref();
-    t.toggle_key = settings.map_or("F9", |s| s.first_key_label(ToggleShaper));
-    // While editing, rotate, grid and brush size keep their local meanings.
-    // The close button and Escape are always available in that case.
-    let mut toggle = false;
-    if !ux_input::system_chord(&keys) {
-        for key in settings_runtime::action_keys(settings, ToggleShaper) {
-            if t.open && matches!(key, KeyCode::KeyR | KeyCode::KeyG | KeyCode::BracketLeft | KeyCode::BracketRight) {
-                continue;
+    // Handle input gestures inside a closure so every early exit converges on one
+    // clock update reflecting the final `t.open` for this frame.
+    let handle_input = || {
+        // Shaper runs before mouse selection. Use the same button-down sample as the
+        // hand even when a press and a drag arrive in one batch.
+        let pressed = mouse.just_pressed(MouseButton::Left);
+        // Consume both edges before the ordinary hand and toy gesture readers.
+        let right_down = t.open && mouse.clear_just_pressed(MouseButton::Right);
+        let right_up = t.open && mouse.clear_just_released(MouseButton::Right) && !mouse.pressed(MouseButton::Right);
+        let right = t.open && (right_down || right_up || mouse.pressed(MouseButton::Right));
+        let painting = matches!(t.tool, Tool::Brush(_) | Tool::Grow(_));
+        let mut edge_shift = None;
+        let mut closed_drag = None;
+        let press_at = if right {
+            None
+        } else if t.open && painting && (pressed || mouse.just_released(MouseButton::Left)) {
+            // Grow and Paths finish with the last held modifier. Only Sculpt
+            // samples Shift again on button-up. All three stop at that position.
+            if pressed || t.tab == Tab::Sculpt {
+                edge_shift = shift_at_button(&frame_events, window, MouseButton::Left, pressed, &keys);
             }
-            toggle |= keys.clear_just_pressed(key);
+            if pressed || (t.down && win.cursor_position().is_some()) {
+                let point = left_button_position(frame_events.iter().copied(), window, pressed);
+                // With no prior position or delta, a move after button-up can't
+                // locate the release. Keep the last stroke sample in that case.
+                if !pressed
+                    && t.tab != Tab::Sculpt
+                    && point.is_none()
+                    && frame_events.iter().any(|e| {
+                        matches!(e, bevy::window::WindowEvent::CursorMoved(m) if m.window == window && m.delta.is_none())
+                    })
+                {
+                    t.down = false;
+                }
+                point
+            } else {
+                None
+            }
+        } else if !t.open && !pressed && !mouse.pressed(MouseButton::Left) && mouse.just_pressed(MouseButton::Right) {
+            closed_drag = win.cursor_position().and_then(|at| right_button_press(&frame_events, window, at, &keys));
+            None
+        } else if pressed {
+            left_press_position(frame_events.iter().copied(), window)
+        } else {
+            None
+        };
+        let left = mouse.pressed(MouseButton::Left);
+        let finishing = !left
+            && !pressed
+            && t.down
+            && mouse.just_released(MouseButton::Left)
+            && painting
+            && t.tool != Tool::Brush(Brush::Ramp)
+            && (t.last.is_some() || t.queued.is_some());
+        if policy.held_object {
+            t.clear_gestures();
+            return;
         }
-    }
-    if toggle {
-        t.act(Action::Toggle);
-        if t.open {
-            travel.interrupt();
+        if !left {
+            t.down = false;
+            if !finishing && t.queued.is_none() && t.release.is_none() {
+                t.reset();
+            }
         }
-        t.block = true;
-        return;
-    }
-    t.turn_end = None;
-    if !right {
-        t.right = None;
-    }
-    let abort = (right_down || t.right.is_some()) && (pressed || left || mouse.just_released(MouseButton::Left));
-    if t.open && (keys.clear_just_pressed(KeyCode::Escape) || abort) {
-        if abort {
-            mouse.clear_just_pressed(MouseButton::Left);
+        use crate::player_settings::GameAction::ToggleShaper;
+        let settings = settings.as_deref();
+        t.toggle_key = settings.map_or("F9", |s| s.first_key_label(ToggleShaper));
+        // While editing, rotate, grid and brush size keep their local meanings.
+        // The close button and Escape are always available in that case.
+        let mut toggle = false;
+        if !ux_input::system_chord(&keys) {
+            for key in settings_runtime::action_keys(settings, ToggleShaper) {
+                if t.open && matches!(key, KeyCode::KeyR | KeyCode::KeyG | KeyCode::BracketLeft | KeyCode::BracketRight)
+                {
+                    continue;
+                }
+                toggle |= keys.clear_just_pressed(key);
+            }
         }
-        t.act(Action::Cancel);
-        t.block = true;
-        return;
-    }
-    let scale = ui.map_or(1., |s| s.0);
-    let over_control_at =
-        |at| pointer.view.single().is_ok_and(|(camera, _)| over_pointer_control(&controls, camera, at));
-    if right {
-        let allowed = !fvr05_overlay_modifier_pressed(&keys)
-            && !mouse.pressed(MouseButton::Middle)
-            && controls.iter().all(|(p, ..)| *p == UiPointer::None)
-            && hand.as_ref().is_none_or(|h| h.leading.is_none());
-        t.right_input(&right_events, window, win, scale, right_down, right_up, allowed, over_control_at);
-        if t.right.is_none() && t.turn_end.is_none() {
+        if toggle {
+            t.act(Action::Toggle);
+            if t.open {
+                travel.interrupt();
+            }
             t.block = true;
             return;
         }
-    }
-    if runtime.is_some() {
-        t.preview = None;
-        t.pointer = None;
-    }
-    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    if t.open {
-        if let Some(f) = follow.as_mut() {
-            f.enabled = false;
+        t.turn_end = None;
+        if !right {
+            t.right = None;
         }
-        let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-        for (key, a) in [
-            (KeyCode::BracketLeft, Action::Radius(-1.)),
-            (KeyCode::BracketRight, Action::Radius(1.)),
-            (KeyCode::KeyR, Action::Turn(if shift { -1. } else { 1. })),
-            (KeyCode::Delete, Action::Tool(Tool::Remove)),
-            (KeyCode::KeyG, Action::Grid),
-        ] {
-            if keys.clear_just_pressed(key) {
-                t.act(a)
+        let abort = (right_down || t.right.is_some()) && (pressed || left || mouse.just_released(MouseButton::Left));
+        if t.open && (keys.clear_just_pressed(KeyCode::Escape) || abort) {
+            if abort {
+                mouse.clear_just_pressed(MouseButton::Left);
+            }
+            t.act(Action::Cancel);
+            t.block = true;
+            return;
+        }
+        let scale = ui.map_or(1., |s| s.0);
+        let over_control_at =
+            |at| pointer.view.single().is_ok_and(|(camera, _)| over_pointer_control(&controls, camera, at));
+        if right {
+            let allowed = !fvr05_overlay_modifier_pressed(&keys)
+                && !mouse.pressed(MouseButton::Middle)
+                && controls.iter().all(|(p, ..)| *p == UiPointer::None)
+                && hand.as_ref().is_none_or(|h| h.leading.is_none());
+            t.right_input(&frame_events, window, win, scale, right_down, right_up, allowed, over_control_at);
+            if t.right.is_none() && t.turn_end.is_none() {
+                t.block = true;
+                return;
             }
         }
-        if ctrl && keys.clear_just_pressed(KeyCode::KeyZ) {
-            t.act(Action::Undo)
+        if runtime.is_some() {
+            t.preview = None;
+            t.pointer = None;
         }
-        if ctrl && keys.clear_just_pressed(KeyCode::KeyY) {
-            t.act(Action::Redo)
-        }
-    }
-    let Some(cursor) = press_at.or_else(|| win.cursor_position()) else {
-        t.leave_root();
-        if t.down || finishing {
-            t.interrupt();
-        }
-        return;
-    };
-    let size = Vec2::new(win.width(), win.height()) / scale;
-    let layout = tray::interactive_layout(&t, size, travel.dock.as_deref());
-    // The closed toggle is drawn with Pickable::IGNORE and uses this layout.
-    if closed_drag
-        .is_some_and(|p| layout.iter().any(|b| b.rect.contains(p.origin / scale) || b.rect.contains(p.at / scale)))
-    {
-        t.block = true;
-        return;
-    }
-    let hit = layout.iter().rev().find(|b| b.rect.contains(cursor / scale));
-    let over_control = || controls.iter().any(|(p, ..)| *p != UiPointer::None) || (pressed && over_control_at(cursor));
-    if hit.is_some() || (t.open && over_control()) {
-        t.block = true;
-        t.pointer = None;
-        t.preview = None;
-        t.leave_root();
-        // Crossing UI ends the stroke. Never join the points on opposite
-        // sides of the tray, even if the mouse stays down throughout.
-        if t.down || finishing {
-            t.reset();
-        }
-        if pressed {
-            if let Some(a) = hit.and_then(|b| b.action) {
-                t.act(a);
-                if a == Action::Toggle && t.open {
-                    travel.interrupt();
+        let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        if t.open {
+            if let Some(f) = follow.as_mut() {
+                f.enabled = false;
+            }
+            let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+            for (key, a) in [
+                (KeyCode::BracketLeft, Action::Radius(-1.)),
+                (KeyCode::BracketRight, Action::Radius(1.)),
+                (KeyCode::KeyR, Action::Turn(if shift { -1. } else { 1. })),
+                (KeyCode::Delete, Action::Tool(Tool::Remove)),
+                (KeyCode::KeyG, Action::Grid),
+            ] {
+                if keys.clear_just_pressed(key) {
+                    t.act(a)
                 }
             }
+            if ctrl && keys.clear_just_pressed(KeyCode::KeyZ) {
+                t.act(Action::Undo)
+            }
+            if ctrl && keys.clear_just_pressed(KeyCode::KeyY) {
+                t.act(Action::Redo)
+            }
         }
-        return;
-    }
-    // A closed Shaper only handles unclaimed station presses.
-    if !t.open
-        && (!pressed
-            || travel.dock.as_deref().is_some_and(care_dock::State::owns_ground_press)
-            || pointer.ux.as_ref().is_some_and(|u| u.pending_food_move.is_some())
-            || hand.as_ref().is_some_and(|h| h.leading.is_some())
-            || pointer.review.is_some()
-            || pointer.conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts())
-            || over_control())
-    {
-        return;
-    }
-    // The HUD portrait and offscreen renders can also have active 3D cameras.
-    let ray = pointer.view.single().ok().and_then(|(camera, pose)| {
-        if !camera.is_active || !camera_navigation::game_viewport(win, Some(camera)).contains(cursor) {
-            return None;
+        let Some(cursor) = press_at.or_else(|| win.cursor_position()) else {
+            t.leave_root();
+            if t.down || finishing {
+                t.clear_gestures();
+            }
+            return;
+        };
+        let size = Vec2::new(win.width(), win.height()) / scale;
+        let layout = tray::interactive_layout(&t, size, travel.dock.as_deref());
+        // The closed toggle is drawn with Pickable::IGNORE and uses this layout.
+        if closed_drag
+            .is_some_and(|p| layout.iter().any(|b| b.rect.contains(p.origin / scale) || b.rect.contains(p.at / scale)))
+        {
+            t.block = true;
+            return;
         }
-        camera.viewport_to_world(pose, cursor).ok()
-    });
-    let Some(ray) = ray else {
-        t.leave_root();
-        if t.down || finishing {
-            t.reset();
+        let hit = layout.iter().rev().find(|b| b.rect.contains(cursor / scale));
+        let over_control =
+            || controls.iter().any(|(p, ..)| *p != UiPointer::None) || (pressed && over_control_at(cursor));
+        if hit.is_some() || (t.open && over_control()) {
+            t.block = true;
+            t.pointer = None;
+            t.preview = None;
+            t.leave_root();
+            // Crossing UI ends the stroke. Never join the points on opposite
+            // sides of the tray, even if the mouse stays down throughout.
+            if t.down || finishing {
+                t.reset();
+            }
+            if pressed {
+                if let Some(a) = hit.and_then(|b| b.action) {
+                    t.act(a);
+                    if a == Action::Toggle && t.open {
+                        travel.interrupt();
+                    }
+                }
+            }
+            return;
         }
-        return;
-    };
-    if !t.open {
-        if let Some(runtime) = runtime.as_ref() {
-            t.block = workshop.pick(runtime.runtime.world(), ray, pointer.frame.as_deref(), &pointer.surface);
+        // A closed Shaper only handles unclaimed station presses.
+        if !t.open
+            && (!pressed
+                || travel.dock.as_deref().is_some_and(care_dock::State::owns_ground_press)
+                || pointer.ux.as_ref().is_some_and(|u| u.pending_food_move.is_some())
+                || hand.as_ref().is_some_and(|h| h.leading.is_some())
+                || pointer.review.is_some()
+                || over_control())
+        {
+            return;
+        }
+        // The HUD portrait and offscreen renders can also have active 3D cameras.
+        let ray = pointer.view.single().ok().and_then(|(camera, pose)| {
+            if !camera.is_active || !camera_navigation::game_viewport(win, Some(camera)).contains(cursor) {
+                return None;
+            }
+            camera.viewport_to_world(pose, cursor).ok()
+        });
+        let Some(ray) = ray else {
+            t.leave_root();
+            if t.down || finishing {
+                t.reset();
+            }
+            return;
+        };
+        if !t.open {
+            if let Some(runtime) = runtime.as_ref() {
+                t.block = workshop.pick(runtime.runtime.world(), ray, pointer.frame.as_deref(), &pointer.surface);
+            } else {
+                workshop.pending_pick = Some(ray);
+            }
+            return;
+        }
+        let Some(terrain) = terrain else { return };
+        // The same ray hits a different patch after a scoop lowers the bed.
+        // A still hand must neither walk down the slope nor paint a second dab
+        // with the opposite tool on release. A moved hand or camera casts anew.
+        let surface = terrain.0.surface();
+        let ground = if let Some((_, at)) = t.sculpt_aim.filter(|(prior, _)| {
+            !pressed && (t.down || finishing) && prior.origin == ray.origin && prior.direction == ray.direction
+        }) {
+            surface.height(at.x, at.y).map(|y| Vec3::new(at.x, y, at.y))
         } else {
-            workshop.pending_pick = Some(ray);
+            let dir = *ray.direction;
+            surface
+                .ray_hit(Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z), Vec3f::new(dir.x, dir.y, dir.z), 4000.)
+                .map(|p| Vec3::new(p.x, p.y, p.z))
+        };
+        let selecting = matches!(t.tool, Tool::Move | Tool::Copy | Tool::Remove);
+        let shift = edge_shift.unwrap_or(if finishing { t.alternate } else { shift });
+        let stem = pointer.stage.as_ref().and_then(|s| s.stem_hit(&t, ray, ground, pressed, shift));
+        let point = if selecting {
+            if t.queued.is_some() || !t.history.is_empty() || (runtime.is_none() && !pressed) {
+                return;
+            }
+            let world = runtime.as_ref().map(|r| r.runtime.world());
+            let village = pointer
+                .stage
+                .as_ref()
+                .and_then(|s| s.village.clone())
+                .or_else(|| world.map(HeadlessWorld::village_snapshot));
+            let Some(village) = village else { return };
+            let (pick, point) = selection::sample(
+                village,
+                terrain.0.surface(),
+                ray,
+                ground,
+                pointer.frame.as_deref(),
+                &pointer.surface,
+                world,
+            );
+            t.selection = point.map(|_| pick);
+            point
+        } else {
+            stem.map(|(base, ..)| base).or(ground)
+        };
+        let Some(mut pos) = point else {
+            t.leave_root();
+            if t.tend_only && left {
+                // A low camera may have sky behind the shoot. Keep the hold
+                // disarmed for painting until release, even across that gap.
+                return;
+            }
+            if t.down || finishing {
+                t.reset();
+            }
+            return;
+        };
+        if !selecting && stem.is_none() {
+            pos = t.surface_point(terrain.0.surface(), pos);
         }
-        return;
-    }
-    let Some(terrain) = terrain else { return };
-    // The same ray hits a different patch after a scoop lowers the bed.
-    // A still hand must neither walk down the slope nor paint a second dab
-    // with the opposite tool on release. A moved hand or camera casts anew.
-    let surface = terrain.0.surface();
-    let ground = if let Some((_, at)) = t.sculpt_aim.filter(|(prior, _)| {
-        !pressed && (t.down || finishing) && prior.origin == ray.origin && prior.direction == ray.direction
-    }) {
-        surface.height(at.x, at.y).map(|y| Vec3::new(at.x, y, at.y))
-    } else {
-        let dir = *ray.direction;
-        surface
-            .ray_hit(Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z), Vec3f::new(dir.x, dir.y, dir.z), 4000.)
-            .map(|p| Vec3::new(p.x, p.y, p.z))
-    };
-    let selecting = matches!(t.tool, Tool::Move | Tool::Copy | Tool::Remove);
-    let shift = edge_shift.unwrap_or(if finishing { t.alternate } else { shift });
-    let stem = pointer.stage.as_ref().and_then(|s| s.stem_hit(&t, ray, ground, pressed, shift));
-    let point = if selecting {
-        if t.queued.is_some() || !t.history.is_empty() || (runtime.is_none() && !pressed) {
+        t.pointer = Some(pos);
+        // The worker can be away for several frames. Retire a stale hint
+        // immediately, even on a release that won't call aim again this frame.
+        if (runtime.is_none() || finishing)
+            && t.tending
+                .as_ref()
+                .and_then(|g| g.root.as_ref())
+                .is_some_and(|root| root.base.distance_squared(pos.xz()) > ROOT_REACH * ROOT_REACH)
+        {
+            t.leave_root();
+        }
+        // Press and release may both arrive while the worker owns the world.
+        if finishing {
+            let from = t.last.or_else(|| t.queued.map(|(p, _)| p));
+            if from.is_some_and(|p| p.xz().distance(pos.xz()) >= t.radius * 0.18) {
+                t.release = Some(pos);
+                t.alternate = shift;
+            }
             return;
         }
-        let world = runtime.as_ref().map(|r| r.runtime.world());
-        let village = pointer
-            .stage
-            .as_ref()
-            .and_then(|s| s.village.clone())
-            .or_else(|| world.map(HeadlessWorld::village_snapshot));
-        let Some(village) = village else { return };
-        let (pick, point) = selection::sample(
-            village,
-            terrain.0.surface(),
-            ray,
-            ground,
-            pointer.frame.as_deref(),
-            &pointer.surface,
-            world,
-        );
-        t.selection = point.map(|_| pick);
-        point
-    } else {
-        stem.map(|(base, ..)| base).or(ground)
-    };
-    let Some(mut pos) = point else {
-        t.leave_root();
-        if t.tend_only && left {
-            // A low camera may have sky behind the shoot. Keep the hold
-            // disarmed for painting until release, even across that gap.
+        if t.release.is_some() || t.queued.is_some() || !t.history.is_empty() {
+            // The queued start owns its own modifier. Keep following the drag
+            // until button-up even if the worker hasn't consumed that start.
+            if painting && t.queued.is_some() && t.release.is_none() && t.down && left && !pressed {
+                t.alternate = shift;
+            }
             return;
         }
-        if t.down || finishing {
+        if pressed {
             t.reset();
+            t.clear_status();
+            // A tap delivered with its release places once without starting a hold.
+            t.down = left || matches!(t.tool, Tool::Brush(_) | Tool::Grow(_));
         }
-        return;
+        if shift != t.alternate && matches!(t.tool, Tool::Grow(_) | Tool::Brush(_)) {
+            t.clear_status();
+        }
+        t.alternate = shift;
+        if t.tab == Tab::Sculpt && t.down && t.tool != Tool::Brush(Brush::Ramp) {
+            t.sculpt_aim = Some((ray, pos.xz()));
+        }
+        if let Some((base, revision, id)) = stem {
+            // Preserve the exact off-grid root across the queued button-down.
+            t.root_hit = Some((base.xz(), revision, Some(id)));
+            t.tend_only |= pressed;
+        }
+        if let Some(r) = runtime {
+            t.aim(r.runtime.world(), pos, pressed, shift);
+        } else if pressed {
+            t.queued = Some((pos, shift));
+        }
+        if pressed && !left && matches!(t.tab, Tab::Grow | Tab::Paths) {
+            t.down = false;
+            t.growth = None;
+        }
     };
-    if !selecting && stem.is_none() {
-        pos = t.surface_point(terrain.0.surface(), pos);
-    }
-    t.pointer = Some(pos);
-    // The worker can be away for several frames. Retire a stale hint
-    // immediately, even on a release that won't call aim again this frame.
-    if (runtime.is_none() || finishing)
-        && t.tending
-            .as_ref()
-            .and_then(|g| g.root.as_ref())
-            .is_some_and(|root| root.base.distance_squared(pos.xz()) > ROOT_REACH * ROOT_REACH)
-    {
-        t.leave_root();
-    }
-    // Press and release may both arrive while the worker owns the world.
-    if finishing {
-        let from = t.last.or_else(|| t.queued.map(|(p, _)| p));
-        if from.is_some_and(|p| p.xz().distance(pos.xz()) >= t.radius * 0.18) {
-            t.release = Some(pos);
-            t.alternate = shift;
-        }
-        return;
-    }
-    if t.release.is_some() || t.queued.is_some() || !t.history.is_empty() {
-        // The queued start owns its own modifier. Keep following the drag
-        // until button-up even if the worker hasn't consumed that start.
-        if painting && t.queued.is_some() && t.release.is_none() && t.down && left && !pressed {
-            t.alternate = shift;
-        }
-        return;
-    }
-    if pressed {
-        t.reset();
-        t.clear_status();
-        // A tap delivered with its release places once without starting a hold.
-        t.down = left || matches!(t.tool, Tool::Brush(_) | Tool::Grow(_));
-    }
-    if shift != t.alternate && matches!(t.tool, Tool::Grow(_) | Tool::Brush(_)) {
-        t.clear_status();
-    }
-    t.alternate = shift;
-    if t.tab == Tab::Sculpt && t.down && t.tool != Tool::Brush(Brush::Ramp) {
-        t.sculpt_aim = Some((ray, pos.xz()));
-    }
-    if let Some((base, revision, id)) = stem {
-        // Preserve the exact off-grid root across the queued button-down.
-        t.root_hit = Some((base.xz(), revision, Some(id)));
-        t.tend_only |= pressed;
-    }
-    if let Some(r) = runtime {
-        t.aim(r.runtime.world(), pos, pressed, shift);
-    } else if pressed {
-        t.queued = Some((pos, shift));
-    }
-    if pressed && !left && matches!(t.tab, Tab::Grow | Tab::Paths) {
-        t.down = false;
-        t.growth = None;
-    }
+    handle_input();
+    policy.tray_open = t.open;
+    t.advance_clock(now, policy.allows_advance());
 }
 
 impl Tray {
@@ -1431,6 +1559,7 @@ fn edit(
     let rt = &mut runtime.runtime;
     if rt.world().island_dressing_state().is_none() {
         t.handoff = None;
+        t.reset_clock();
         return;
     }
     let before = rt.world().island_dressing_state().and_then(|s| s.village.as_ref()).map(|v| v.revision);
@@ -1504,9 +1633,11 @@ fn edit(
     }
     let dt = std::mem::take(&mut t.elapsed);
     let step = t.watch_growth(rt.world());
-    if let Err(e) = rt.advance_shaping(dt, t.firing, t.growth) {
-        t.tending = None;
-        t.status = e.to_string();
+    if dt > 0. {
+        if let Err(e) = rt.advance_shaping(dt, t.firing, t.growth) {
+            t.tending = None;
+            t.status = e.to_string();
+        }
     }
     if let Some(v) = rt.world().island_dressing_state().and_then(|s| s.village.as_ref()) {
         t.clay = v.clay;

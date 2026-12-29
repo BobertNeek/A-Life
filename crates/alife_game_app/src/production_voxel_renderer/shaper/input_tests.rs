@@ -1,6 +1,7 @@
 use super::*;
 
 mod orbit;
+mod pause;
 mod picking;
 
 fn app() -> App {
