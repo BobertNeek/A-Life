@@ -142,7 +142,7 @@ impl Kiln {
             .island_dressing_state()
             .and_then(|s| s.eggs.get(&ball.raw())?.form.as_ref())
             .map(|form| (ball, Arc::downgrade(form)));
-        format!("Clay ball #{} {action}. Choose Load ball at the Kiln.", ball.raw())
+        format!("Clay ball #{} {action}.", ball.raw())
     }
     fn latest_ball(&self, world: &HeadlessWorld) -> Option<WorldEntityId> {
         let (id, design) = self.last_studio.as_ref()?;
@@ -180,12 +180,15 @@ pub(super) fn install(app: &mut App) {
             ProductionVoxelPresentationSet::Input
                 .run_if(|s: Res<StudioSession>, k: Res<Kiln>| !s.is_open() && !k.active()),
         )
+        // Retire the guide cue after input and station entry, before care paints its next result.
+        .configure_sets(Update, ProductionVoxelPresentationSet::RootReaders.after(shaper::notice::fade))
         .add_systems(Update, (finish, seed).chain().before(ProductionVoxelPresentationSet::Input))
         .add_systems(
             Update,
             (furnace::publish_birth, furnace::operate, open)
                 .chain()
                 .after(ProductionVoxelPresentationSet::Input)
+                .before(shaper::notice::fade)
                 .before(ProductionVoxelPresentationSet::LiveGpuTick),
         );
     furnace::install(app);
@@ -279,6 +282,7 @@ fn open(
     ux.settings.paused = schedule.is_paused();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish(
     mut commands: Commands,
     mut kiln: ResMut<Kiln>,
@@ -287,6 +291,7 @@ fn finish(
     schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
     ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
     mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
+    settings: Option<Res<settings_runtime::PlayerSettingsState>>,
 ) {
     let (Some((id, _)), Some(mut r), Some(mut schedule), Some(mut ux)) = (kiln.editing, runtime, schedule, ux) else {
         return;
@@ -295,6 +300,7 @@ fn finish(
     let reserved =
         id.filter(|&ball| r.runtime.world().island_dressing_state().is_some_and(|s| s.editing_ball == Some(ball)));
     let mut message = None;
+    let mut accepted = None;
     if let StudioOutcome::Accepted(form) = result {
         if let Some(ball) = reserved {
             // The station can disappear while the player edits an active island.
@@ -302,7 +308,7 @@ fn finish(
             match r.runtime.accept_clay_form(ball, (*form).clone()) {
                 Ok(()) => {
                     ux.last_error = None;
-                    status_hud::show_studio_ball(&mut commands, r.runtime.world(), kiln.studio_piece, ball);
+                    accepted = Some(ball);
                     message = Some(kiln.studio_success(r.runtime.world(), ball, "updated"));
                 }
                 Err(e) => {
@@ -328,7 +334,7 @@ fn finish(
         let form = Arc::<CreatureBlueprint>::from(form);
         match r.runtime.create_studio_ball(kiln.studio_piece, form.clone()) {
             Ok(ball) => {
-                status_hud::show_studio_ball(&mut commands, r.runtime.world(), kiln.studio_piece, ball);
+                accepted = Some(ball);
                 message = Some(kiln.studio_success(r.runtime.world(), ball, "created"));
                 ux.last_error = None;
             }
@@ -346,7 +352,12 @@ fn finish(
         if let Some(frame) = frame.as_deref_mut() {
             frame.refresh_world_objects(r.runtime.world());
         }
-        shaper::notice::show(&mut commands, message.clone());
+        if let Some(ball) = accepted {
+            status_hud::show_studio_ball(&mut commands, r.runtime.world(), kiln.studio_piece, ball);
+            shaper::notice::studio_ball(&mut commands, ball, &message, settings.as_deref());
+        } else {
+            shaper::notice::show(&mut commands, message.clone());
+        }
         ux.last_action = message;
     }
     kiln.end(&mut schedule);

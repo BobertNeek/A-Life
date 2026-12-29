@@ -86,6 +86,17 @@ fn control(w: &mut World, label: &str) -> Vec2 {
     node.1.affine().transform_point2(Vec2::ZERO) / scale
 }
 
+fn shows_kiln_route(w: &mut World, ball: WorldEntityId) -> bool {
+    let created = format!("Clay ball #{} created.", ball.raw());
+    w.query::<(&Text, &InheritedVisibility, &ComputedNode)>().iter(w).any(|(text, visible, node)| {
+        visible.get()
+            && node.size().min_element() > 0.
+            && text.0.starts_with(&created)
+            && text.0.contains("? > Island > Find Kiln")
+            && text.0.contains("Load ball")
+    })
+}
+
 // Read the care banner itself, excluding tooltips, the name card and hidden text.
 fn care_caption(w: &mut World) -> String {
     let (text, label, visible) = w
@@ -381,6 +392,9 @@ impl Walk {
                     return wait;
                 }
                 assert_eq!(hover, Some(ball));
+                if !shows_kiln_route(w, ball) {
+                    self.missed_cues.push("no route from the newly numbered Studio ball to Find Kiln");
+                }
                 shot(w, "14-clay-ball");
                 c.click(c.at);
                 BagBall
@@ -407,6 +421,9 @@ impl Walk {
                 }
                 assert!(!paused(w));
                 c.tap(KeyCode::Space);
+                if shows_kiln_route(w, ball) {
+                    self.missed_cues.push("Kiln steps still shown for a packed ball");
+                }
                 shot(w, "15-paused-ball");
                 SpeakAfterStorage
             }
