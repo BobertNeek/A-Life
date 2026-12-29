@@ -1284,6 +1284,7 @@ pub(crate) struct Fvr04CreatureSpawnContext {
 }
 #[derive(Debug, Clone)]
 struct Fvr04RuntimeSceneState {
+    returning_village: Option<std::sync::Arc<alife_world::Village>>,
     terrain: Option<alife_world::WorldTerrain>,
     snapshot: PersistentVoxelWorldSnapshot,
     creatures: Vec<Fvr04CreatureVisualRecord>,
@@ -1684,7 +1685,8 @@ fn despawn_fvr04_runtime_scene(world: &mut World) {
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn clear_production_load_focus(world: &mut World, arrival: Option<Vec3>) {
+fn clear_production_load_focus(world: &mut World, arrival: Option<camera_navigation::Arrival>) {
+    world.remove_resource::<camera_navigation::ReturnField>();
     spatial_audio::reset_after_load(world);
     if let Some(mut glide) = world.get_resource_mut::<menu::island_map::Glide>() {
         glide.cancel();
@@ -1714,8 +1716,8 @@ fn clear_production_load_focus(world: &mut World, arrival: Option<Vec3>) {
             .map_or(1.0, |state| state.live_preview().gameplay.default_camera_distance.scale_factor());
         let mut cams = world.query_filtered::<(&mut Transform, &mut Projection, &Fvr03ProductionVoxelCamera), Without<ProductionCreatureAssemblyRoot>>();
         for (mut tf, mut proj, cam) in cams.iter_mut(world) {
-            if let Some(target) = arrival {
-                camera_navigation::arrival_view(&mut tf, &mut proj, cam.mode, extent, distance, target);
+            if let Some(target) = &arrival {
+                let _ = target.frame(&mut tf, &mut proj, cam.mode, extent, distance);
                 continue;
             }
             *tf = production_camera_transform(cam.mode, extent);
@@ -2086,6 +2088,7 @@ fn spawn_production_scene_from_save_inner(
             .get_resource::<creature_grounding::SelectedTerrain>()
             .filter(|t| island::is_v2(&t.0))
             .map(|t| t.0.clone());
+        let mut return_field = None;
         for (mut tf, mut proj, mut cam) in
             world.query::<(&mut Transform, &mut Projection, &mut Fvr03ProductionVoxelCamera)>().iter_mut(world)
         {
@@ -2099,9 +2102,12 @@ fn spawn_production_scene_from_save_inner(
                 extent,
                 is_v2.as_ref(),
             );
-            if let Some(target) = arrival {
-                camera_navigation::arrival_view(&mut tf, &mut proj, mode, extent, dist_scale, target);
+            if let Some(target) = &arrival {
+                return_field = target.frame(&mut tf, &mut proj, mode, extent, dist_scale);
             }
+        }
+        if let Some(field) = return_field {
+            world.insert_resource(field);
         }
     }
     graphics_capture::frame_review_camera(app.world_mut());
@@ -2387,7 +2393,15 @@ fn load_fvr04_runtime_state_from_save_inner(
         });
     }
     let creatures = fvr04_creature_visual_records_from_save(&prod, &snapshot)?;
+    // First Play owns the nursery view on a fresh (tick zero) Island.
+    let returning_village = prod
+        .world
+        .island_life
+        .as_ref()
+        .filter(|_| prod.world.tick > Tick::ZERO)
+        .and_then(|life| life.dressing.as_ref()?.village.clone());
     Ok(Fvr04RuntimeSceneState {
+        returning_village,
         terrain: alife_world::WorldTerrain::restore(prod.world.terrain, prod.world.terrain_state.as_ref())?,
         snapshot,
         creatures,
@@ -5225,7 +5239,11 @@ fn sync_fvr04_camera_follow(
     scene: Res<Fvr03ProductionVoxelSceneResource>,
     time: Res<Time>,
     ux: Option<Res<Fvr05ProductionUxStateResource>>,
-    follow: Res<Fvr04ProductionCreatureFollowResource>,
+    (follow, landing, mut commands): (
+        Res<Fvr04ProductionCreatureFollowResource>,
+        Option<Res<camera_navigation::ReturnField>>,
+        Commands,
+    ),
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
     frame: Option<Res<LiveBrainPresentationFrameResource>>,
     entity_map: Res<BevyEntityMap>,
@@ -5241,7 +5259,11 @@ fn sync_fvr04_camera_follow(
     mut portrait: Local<Option<portrait::Portrait>>,
     mut glide: Local<Option<(WorldEntityId, Transform, f32)>>,
 ) {
-    let Some(id) = follow.target_stable_id.filter(|_| follow.enabled) else {
+    let target = follow.target_stable_id.filter(|_| follow.enabled);
+    if landing.as_ref().is_some_and(|view| Some(view.id) != target) {
+        commands.remove_resource::<camera_navigation::ReturnField>();
+    }
+    let Some(id) = target else {
         *portrait = None;
         *glide = None;
         return;
@@ -5264,14 +5286,25 @@ fn sync_fvr04_camera_follow(
     });
     let extent = production_camera_extent(scene.profile_id);
     for (mut transform, camera, projection) in &mut cameras {
+        // A saved Follow should track from the same field as the opening
+        // camera. Give it up on the first change of target or camera mode.
+        let view = landing.as_ref().filter(|view| view.id == id);
+        if view.is_some_and(|view| view.mode != camera.mode) {
+            commands.remove_resource::<camera_navigation::ReturnField>();
+        }
+        let view = view.filter(|view| view.mode == camera.mode);
+        let field = view.map(|view| view.at(body));
         let (field, amount, perspective) = match projection {
-            Some(Projection::Perspective(p)) => (island::field_view(body), portrait_zoom(p.fov), true),
+            Some(Projection::Perspective(p)) => {
+                (field.unwrap_or_else(|| island::field_view(body)), portrait_zoom(p.fov), true)
+            }
             _ => {
                 let h = projection.map_or(extent, island::view_height);
+                // A Close preset is still a field view until the player zooms in.
+                let field_height = camera_navigation::FIELD_HEIGHT.min(view.map_or(extent, |v| v.height));
                 (
-                    production_follow_camera_transform(camera.mode, extent, body),
-                    (camera_navigation::FIELD_HEIGHT - h)
-                        / (camera_navigation::FIELD_HEIGHT - camera_navigation::ENCOUNTER_HEIGHT),
+                    field.unwrap_or_else(|| production_follow_camera_transform(camera.mode, extent, body)),
+                    (field_height - h) / (field_height - camera_navigation::ENCOUNTER_HEIGHT),
                     false,
                 )
             }

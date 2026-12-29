@@ -43,19 +43,111 @@ pub(super) fn returning_portrait(
     recipient
 }
 
-pub(super) fn arrival_target(prepared: &Fvr04PreparedRuntimeScene, held: Option<Vec3>) -> Option<Vec3> {
-    let terrain = prepared.candidate.runtime_state.terrain.as_ref().filter(|t| island::is_v2(t))?;
-    let p = held.or_else(|| {
+pub(super) struct Arrival {
+    ground: Vec3,
+    resident: Option<(WorldEntityId, std::sync::Arc<alife_world::Village>)>,
+}
+
+pub(super) fn arrival_target(prepared: &Fvr04PreparedRuntimeScene, held: Option<Vec3>) -> Option<Arrival> {
+    let state = &prepared.candidate.runtime_state;
+    let terrain = state.terrain.as_ref().filter(|t| island::is_v2(t))?;
+    let (p, resident) = if let Some(hand) = held {
+        (hand, None)
+    } else {
         let selected = prepared.candidate.selected?;
-        prepared
-            .creatures
-            .creatures
-            .iter()
-            .find(|c| c.record.stable_ref == selected)
-            .map(|c| c.root_transform.translation)
-    })?;
+        let creature = prepared.creatures.creatures.iter().find(|c| c.record.stable_ref == selected)?;
+        (creature.root_transform.translation, selected.stable_id.zip(state.returning_village.clone()))
+    };
     let floor = terrain.surface().height(p.x, p.z).unwrap_or(p.y);
-    Some(Vec3::new(p.x, floor, p.z))
+    Some(Arrival { ground: Vec3::new(p.x, floor, p.z), resident })
+}
+
+// Save just the initial field relative to the resident. Follow can translate
+// it and zoom into the usual portrait without re-solving the bearing per tick.
+#[derive(Resource)]
+pub(super) struct ReturnField {
+    pub id: WorldEntityId,
+    pub mode: Fvr03ProductionVoxelCameraMode,
+    pub height: f32,
+    offset: Transform,
+}
+
+impl ReturnField {
+    pub(super) fn at(&self, body: Vec3) -> Transform {
+        Transform { translation: body + self.offset.translation, ..self.offset }
+    }
+}
+
+impl Arrival {
+    pub(super) fn frame(
+        &self,
+        pose: &mut Transform,
+        projection: &mut Projection,
+        mode: Fvr03ProductionVoxelCameraMode,
+        extent: f32,
+        distance: f32,
+    ) -> Option<ReturnField> {
+        arrival_view(pose, projection, mode, extent, distance, self.ground);
+        let (id, village) = self.resident.as_ref()?;
+        let focus = self.ground + Vec3::Y * 0.70;
+        let height = FIELD_HEIGHT * distance;
+        match projection {
+            Projection::Orthographic(p) => p.scale = height / extent,
+            Projection::Perspective(p) => {
+                pose.translation = focus - pose.forward() * (0.5 * height / (0.5 * p.fov).tan())
+            }
+            _ => return None,
+        }
+        clear_foreground(pose, focus, village);
+        let offset = Transform { translation: pose.translation - self.ground, ..*pose };
+        Some(ReturnField { id: *id, mode, height: island::view_height(projection), offset })
+    }
+}
+
+// Meshes may still be streaming. Use the pavilion GLB's local post centres
+// and collars and the Kiln's footprint. Leave 60 cm either side of the
+// resident, preferring the usual bearing and then the smallest turn.
+fn clear_foreground(pose: &mut Transform, focus: Vec3, village: &alife_world::Village) {
+    use alife_world::sanctuary::Building;
+    let mut obstacles = Vec::new();
+    for piece in village.pieces.values() {
+        let center = Vec3::new(piece.x, focus.y, piece.z);
+        if piece.kind == Building::Pavilion.asset() {
+            let turn = Quat::from_rotation_y(piece.yaw);
+            for x in [-3.48, 3.48] {
+                for z in [-2.84, 2.84] {
+                    obstacles.push((
+                        center + turn * Vec3::new(x, 0., z) * piece.scale,
+                        0.36 * piece.scale,
+                        3.1 * piece.scale,
+                    ));
+                }
+            }
+        } else if piece.kind == Building::Kiln.asset() {
+            obstacles.push((center, piece.radius(), 1.43 * piece.scale));
+        }
+    }
+    for step in [0., 1., -1., 2., -2., 3., -3., 4., -4., 5., -5., 6.] {
+        let mut candidate = *pose;
+        if step != 0. {
+            revolve(&mut candidate, focus, Vec2::new(step * std::f32::consts::FRAC_PI_6, 0.));
+        }
+        let eye = candidate.translation - focus;
+        let reach = eye.with_y(0.).length();
+        let along = eye.with_y(0.) / reach;
+        let slope = eye.y / reach;
+        if obstacles.iter().all(|&(center, radius, height)| {
+            let delta = center - focus;
+            let depth = delta.dot(along);
+            depth <= 0.
+                || depth - radius > reach
+                || (depth - radius) * slope > height
+                || delta.dot(*candidate.right()).abs() > radius + 0.60
+        }) {
+            *pose = candidate;
+            break;
+        }
+    }
 }
 
 pub(super) fn arrival_view(
@@ -844,6 +936,73 @@ pub(super) fn pan_camera(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn return_from_the_kiln_clears_the_post_and_keeps_the_distance_preset() {
+        use alife_world::{sanctuary::Building, Piece, Village};
+        use Fvr03ProductionVoxelCameraMode::{Orbit, OrthographicIsometric};
+        let origin = Vec3::new(23., 7., 51.);
+        let piece = |kind: Building, at: Vec3| Piece {
+            kind: kind.asset().into(),
+            x: at.x,
+            z: at.z,
+            yaw: 0.,
+            scale: 1.,
+            born: 0,
+        };
+        let kiln = origin + Vec3::new(2.07, 0., -0.53);
+        let ground = kiln + Vec3::Z * 1.65;
+        let focus = ground + Vec3::Y * 0.70;
+        let post = origin + Vec3::new(3.48, 0., 2.84);
+        let mut village = Village::default();
+        village.pieces.insert(1, piece(Building::Pavilion, origin));
+        village.pieces.insert(2, piece(Building::Kiln, kiln));
+        let arrival = Arrival { ground, resident: Some((WorldEntityId(7), village.into())) };
+        let mut pose = production_follow_camera_transform(OrthographicIsometric, 30., ground);
+        assert!((post - ground).dot(*pose.right()).abs() < 0.4);
+        for scale in [0.70, 1., 1.45] {
+            for (mode, mut lens) in [
+                (OrthographicIsometric, Projection::Orthographic(OrthographicProjection::default_3d())),
+                (Orbit, Projection::Perspective(default())),
+            ] {
+                let field = arrival.frame(&mut pose, &mut lens, mode, 30., scale).unwrap();
+                assert!((post - ground).dot(*pose.right()).abs() > 1.);
+                assert!((kiln - ground).dot(*pose.forward()) > 0.);
+                assert!(pose.forward().dot((focus - pose.translation).normalize()) > 0.99999);
+                let height = match &lens {
+                    Projection::Perspective(p) => 2. * pose.translation.distance(focus) * (0.5 * p.fov).tan(),
+                    _ => island::view_height(&lens),
+                };
+                assert!((height - FIELD_HEIGHT * scale).abs() < 1e-4);
+                let moved = field.at(ground + Vec3::X);
+                assert_eq!(moved.rotation, pose.rotation);
+                assert!(moved.translation.distance(pose.translation + Vec3::X) < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn a_relocated_kiln_in_front_requires_a_turn_but_one_behind_does_not() {
+        use alife_world::{sanctuary::Building, Piece, Village};
+        let ground = Vec3::new(70., 4., 32.);
+        let focus = ground + Vec3::Y * 0.70;
+        let original = island::field_view(ground);
+        for sign in [-1., 1.] {
+            let mut village = Village::default();
+            let kiln = ground + Vec3::Z * (2. * sign);
+            village.pieces.insert(
+                1,
+                Piece { kind: Building::Kiln.asset().into(), x: kiln.x, z: kiln.z, yaw: 1., scale: 1., born: 0 },
+            );
+            let mut pose = original;
+            clear_foreground(&mut pose, focus, &village);
+            if sign > 0. {
+                assert!((kiln - ground).dot(*pose.right()).abs() > 1.25);
+            } else {
+                assert_eq!(pose, original);
+            }
+        }
+    }
+
     #[test]
     fn orbit_keeps_pivot_level_and_pitch_bounded() {
         let focus = Vec3::new(90., 10., 183.);

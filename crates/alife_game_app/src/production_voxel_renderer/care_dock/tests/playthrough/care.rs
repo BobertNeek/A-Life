@@ -371,6 +371,9 @@ impl Walk {
                 Done
             }
             Restored => {
+                if self.frames < 12 {
+                    return wait;
+                }
                 let folder = &w.resource::<Run>().folder;
                 let saved = std::fs::read_to_string(folder.join("state.json")).unwrap();
                 let current = checkpoint(w);
@@ -398,13 +401,7 @@ impl Walk {
                     );
                     eprintln!("returning portrait restored {selected:?} {}", workshop::NEWBORN_NAME);
                 }
-                let p = feet(w, selected) + Vec3::Y * 0.45;
-                let at = position(w, p);
-                let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
-                assert!(
-                    at.distance(size * 0.5) < size.y * 0.25,
-                    "Continue placed the opening resident at {at:?} for a {size:?} viewport"
-                );
+                navigate::check_return_view(w, feet(w, selected) + Vec3::Y * 0.45);
                 if w.query_filtered::<Entity, With<live_care_feedback::CareCue>>().iter(w).next().is_some() {
                     self.missed_cues.push("Continue replayed an old care response");
                 }
