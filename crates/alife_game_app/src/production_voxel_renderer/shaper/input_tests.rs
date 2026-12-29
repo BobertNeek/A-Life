@@ -801,9 +801,9 @@ fn moving_a_kiln_names_only_the_visible_unchanged_studio_and_keeps_the_move_arme
         assert_eq!(t.picked, Some(kiln_id));
         assert_eq!(t.status, expected);
         assert_eq!(tray::hint_at(&t, Vec2::new(640., 360.)), format!("Moving Kiln\n{expected}"));
-        let reason = t.blocked_placement.take().unwrap();
+        let rejection = t.blocked_placement.take().unwrap();
         let tool = t.tool;
-        notice::blocked(&mut w.commands(), tool, &reason);
+        notice::blocked(&mut w.commands(), tool, rejection);
         w.flush();
         assert_eq!(w.query::<&Text>().single(w).unwrap().0, format!("Can't place here. {expected}."));
         assert_eq!(world.village_snapshot(), village);
@@ -826,7 +826,7 @@ fn bridge_can_span_the_river_but_cannot_land_an_end_in_it() {
     assert_eq!(world.preview_piece(&t.preview.as_ref().unwrap().0, Some(id)), Err("Needs dry footing"));
     assert_eq!(t.status, "Set both ends on dry land");
     t.aim(&world, shifted, true, false);
-    assert_eq!(t.blocked_placement.as_deref(), Some(t.status.as_str()));
+    assert_eq!(t.blocked_placement.as_ref().map(|b| b.reason.as_str()), Some(t.status.as_str()));
     assert!(t.actions(&world).is_empty());
 }
 
@@ -856,7 +856,7 @@ fn a_small_pool_inside_an_otherwise_clear_footprint_identifies_water_at_the_cent
     t.aim(&world, at, true, false);
     assert_eq!(world.preview_piece(&t.preview.as_ref().unwrap().0, None), Err("Under water"));
     assert_eq!(t.status, "Water at the center");
-    assert_eq!(t.blocked_placement.as_deref(), Some(t.status.as_str()));
+    assert_eq!(t.blocked_placement.as_ref().map(|b| b.reason.as_str()), Some(t.status.as_str()));
     assert!(t.actions(&world).is_empty());
 }
 
@@ -889,7 +889,7 @@ fn a_dry_terrain_obstacle_is_not_water_at_the_center_or_corner() {
         assert_eq!(world.preview_piece(piece, None), Err(raw));
         assert_eq!(t.status, expected);
         t.aim(&world, at, true, false);
-        assert_eq!(t.blocked_placement.as_deref(), Some(expected));
+        assert_eq!(t.blocked_placement.as_ref().map(|b| b.reason.as_str()), Some(expected));
         assert!(t.actions(&world).is_empty());
     }
 }

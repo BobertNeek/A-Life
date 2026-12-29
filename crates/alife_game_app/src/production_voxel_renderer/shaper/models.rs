@@ -23,6 +23,8 @@ pub(super) struct Stage {
 }
 mod firing;
 mod growth;
+#[cfg(test)]
+mod markers;
 mod stem;
 pub(super) fn install(app: &mut App) {
     firing::install(app);
@@ -79,6 +81,76 @@ fn pose(p: &Piece, s: &alife_world::TerrainSurface, progress: f32) -> Transform 
     };
     Transform::from_xyz(p.x, y, p.z).with_rotation(rotation).with_scale(scale * p.scale)
 }
+
+struct Surface(std::sync::Weak<alife_world::TerrainSurface>);
+
+impl PartialEq for Surface {
+    fn eq(&self, other: &Self) -> bool {
+        // Both relief and water are installed via Arc::make_mut. A weak
+        // reference detects replacement without keeping the heightfield alive.
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+#[derive(PartialEq)]
+enum Geometry {
+    Ring { surface: Surface, at: Vec3, radius: f32, ramp: Option<Vec2>, piece: Option<(Vec2, f32, [f32; 2])> },
+    Load(f32),
+}
+
+// The key lives only as long as the visible scene root.
+#[derive(Component)]
+struct Marker {
+    geometry: Geometry,
+    mesh: bevy::asset::AssetId<Mesh>,
+}
+
+fn clear_marker(world: &mut World, slot: &mut Option<Entity>) {
+    if let Some(e) = slot.take().and_then(|id| world.get_entity_mut(id).ok()) {
+        e.despawn();
+    }
+}
+
+fn show_marker(
+    world: &mut World,
+    slot: &mut Option<Entity>,
+    geometry: Geometry,
+    material: &Handle<StandardMaterial>,
+    transform: Transform,
+    build: impl FnOnce() -> Mesh,
+) {
+    if let Some(e) = *slot {
+        if world.get::<Marker>(e).is_some_and(|m| {
+            m.geometry == geometry
+                && world.get::<Mesh3d>(e).is_some_and(|mesh| mesh.0.id() == m.mesh)
+                && world.resource::<Assets<Mesh>>().get(m.mesh).is_some()
+        }) {
+            if world.get::<MeshMaterial3d<StandardMaterial>>(e).is_none_or(|m| m.0 != *material) {
+                world.entity_mut(e).insert(MeshMaterial3d(material.clone()));
+            }
+            if world.get::<Transform>(e) != Some(&transform) {
+                world.entity_mut(e).insert(transform);
+            }
+            return;
+        }
+        // Recreate on geometry changes so bounds are derived from the new mesh.
+        clear_marker(world, slot);
+    }
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(build());
+    let ring = matches!(geometry, Geometry::Ring { .. });
+    let mut entity = world.spawn((
+        Marker { geometry, mesh: mesh.id() },
+        Mesh3d(mesh),
+        MeshMaterial3d(material.clone()),
+        transform,
+        Fvr04ProductionRuntimeSceneRoot,
+    ));
+    if ring {
+        entity.insert(NotShadowCaster);
+    }
+    *slot = Some(entity.id());
+}
+
 fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius: f32, ramp: Option<Vec3>) -> Mesh {
     let mut cells = std::array::from_fn::<_, 2, _>(|_| island::earthworks::water_sampler(s));
     let mut pts = vec![];
@@ -165,11 +237,19 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
         .filter(|t| island::is_v2(&t.0))
         .map(|t| t.0.surface().clone())
     else {
-        world.remove_resource::<Stage>();
+        if let Some(mut stage) = world.remove_resource::<Stage>() {
+            clear_marker(world, &mut stage.ring);
+            clear_marker(world, &mut stage.load);
+        }
         return;
     };
     let mut stage = world.remove_resource::<Stage>().unwrap_or_default();
-    if stage.colors.is_empty() {
+    let lost_color = world.resource::<Tray>().open && {
+        let materials = world.resource::<Assets<StandardMaterial>>();
+        stage.colors.iter().any(|h| materials.get(h).is_none())
+    };
+    if stage.colors.is_empty() || lost_color {
+        stage.colors.clear();
         let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
         for (i, (r, g, b, a)) in [
             (0.42, 1., 0.76, 0.45),
@@ -369,45 +449,39 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
         if let Some((e, _)) = &stage.ghost {
             let mut tf = pose(p, &s, 1.);
             tf.translation.y += 0.04;
-            world.entity_mut(*e).insert(tf);
-            // Keep authored materials visible. The footprint carries placement validity.
+            // Keep the red outline and the loaded scene while revealing the
+            // obstruction. Never change the materials of an actual building.
+            let reveal = matches!(tool, Tool::Build(_))
+                && matches!(preview, Some((_, false)))
+                && world.query::<&notice::Notice>().iter(world).any(|n| n.reveals_site(tool, p));
+            let visibility = if reveal { Visibility::Hidden } else { Visibility::Inherited };
+            world.entity_mut(*e).insert((tf, visibility));
         }
     }
-    if let Some(e) = stage.ring.take() {
-        let _ = world.despawn(e);
-    }
-    if let Some(e) = stage.load.take() {
-        let _ = world.despawn(e);
-    }
-    if let Some(at) = point.or(ramp).filter(|_| preview.is_some() || matches!(tool, Tool::Brush(_) | Tool::Grow(_))) {
-        let ring = outline(&s, at, preview.as_ref().map(|v| &v.0), radius, ramp);
-        let mesh = world.resource_mut::<Assets<Mesh>>().add(ring);
+    let marker = point.or(ramp).filter(|_| preview.is_some() || matches!(tool, Tool::Brush(_) | Tool::Grow(_)));
+    if let Some(at) = marker {
+        let piece = preview.as_ref().map(|v| &v.0);
+        let geometry = Geometry::Ring {
+            surface: Surface(Arc::downgrade(&s)),
+            at,
+            radius,
+            ramp: ramp.map(|p| p.xz()),
+            piece: piece.map(|p| (Vec2::new(p.x, p.z), p.yaw, p.extent())),
+        };
         let default_ring = if matches!(tool, Tool::Grow(_)) && uprooting { 5 } else { 6 };
-        let mat = stage.colors[preview.as_ref().map_or(default_ring, |v| if v.1 { 4 } else { 5 })].clone();
-        stage.ring = Some(
-            world
-                .spawn((
-                    Mesh3d(mesh),
-                    MeshMaterial3d(mat),
-                    Transform::default(),
-                    NotShadowCaster,
-                    Fvr04ProductionRuntimeSceneRoot,
-                ))
-                .id(),
-        );
-        if clay > 0. && matches!(tool, Tool::Brush(Brush::Scoop | Brush::Pour)) {
-            let ball = world.resource_mut::<Assets<Mesh>>().add(Sphere::new((clay * 0.24).cbrt().min(1.5)));
-            stage.load = Some(
-                world
-                    .spawn((
-                        Mesh3d(ball),
-                        MeshMaterial3d(stage.colors[2].clone()),
-                        Transform::from_translation(at + Vec3::Y * 2.),
-                        Fvr04ProductionRuntimeSceneRoot,
-                    ))
-                    .id(),
-            );
-        }
+        let mat = &stage.colors[preview.as_ref().map_or(default_ring, |v| if v.1 { 4 } else { 5 })];
+        show_marker(world, &mut stage.ring, geometry, mat, Transform::default(), || {
+            outline(&s, at, piece, radius, ramp)
+        });
+    } else {
+        clear_marker(world, &mut stage.ring);
+    }
+    if let Some(at) = marker.filter(|_| clay > 0. && matches!(tool, Tool::Brush(Brush::Scoop | Brush::Pour))) {
+        let size = (clay * 0.24).cbrt().min(1.5);
+        let pose = Transform::from_translation(at + Vec3::Y * 2.);
+        show_marker(world, &mut stage.load, Geometry::Load(size), &stage.colors[2], pose, || Sphere::new(size).into());
+    } else {
+        clear_marker(world, &mut stage.load);
     }
     world.insert_resource(stage);
 }
@@ -494,6 +568,46 @@ mod tests {
             }
             assert!(samples > 0);
         }
+    }
+
+    #[test]
+    fn rejected_placement_reveals_the_site_and_restores_the_same_preview_when_aim_changes() {
+        let mut w = World::new();
+        w.init_resource::<Time<Real>>();
+        w.init_resource::<Assets<Mesh>>();
+        w.init_resource::<Assets<StandardMaterial>>();
+        w.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
+        let p = Piece { kind: "studio".into(), x: 92., z: 195., yaw: 0., scale: 1., born: 0 };
+        let tool = Tool::Build(STRUCTURES.iter().position(|kind| *kind == p.kind).unwrap());
+        w.insert_resource(Tray {
+            open: true,
+            tool,
+            pointer: Some(Vec3::new(p.x, 0., p.z)),
+            preview: Some((p.clone(), false)),
+            ..default()
+        });
+        let project = |w: &mut World| {
+            project_with(w, |w, _| Some(w.spawn(Transform::default()).id()));
+            let preview = w.resource::<Stage>().ghost.as_ref().unwrap().0;
+            // The test scene has no other mesh. The footprint stays visible.
+            assert_eq!(w.query::<&Mesh3d>().iter(w).count(), 1);
+            (preview, *w.get::<Visibility>(preview).unwrap())
+        };
+        let (root, initial) = project(&mut w);
+        assert_eq!(initial, Visibility::Inherited);
+        notice::blocked(&mut w.commands(), tool, BlockedPlacement::new("Overlaps Chime arch", &p));
+        w.flush();
+        assert_eq!(project(&mut w), (root, Visibility::Hidden));
+        let mut rotated = p.clone();
+        rotated.yaw += 0.25;
+        w.resource_mut::<Tray>().preview = Some((rotated, false));
+        assert_eq!(project(&mut w), (root, Visibility::Inherited));
+        let mut moved = p.clone();
+        moved.x += 2.;
+        w.resource_mut::<Tray>().preview = Some((moved, false));
+        assert_eq!(project(&mut w), (root, Visibility::Inherited));
+        w.resource_mut::<Tray>().preview = Some((p, true));
+        assert_eq!(project(&mut w), (root, Visibility::Inherited));
     }
 
     #[test]

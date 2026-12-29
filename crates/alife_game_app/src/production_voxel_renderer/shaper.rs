@@ -175,6 +175,18 @@ impl Tending {
     }
 }
 
+struct BlockedPlacement {
+    reason: String,
+    center: Vec2,
+    yaw: f32,
+}
+
+impl BlockedPlacement {
+    fn new(reason: &str, p: &Piece) -> Self {
+        Self { reason: reason.into(), center: Vec2::new(p.x, p.z), yaw: p.yaw }
+    }
+}
+
 #[derive(Resource)]
 pub(super) struct Tray {
     open: bool,
@@ -200,7 +212,7 @@ pub(super) struct Tray {
     pointer: Option<Vec3>,
     preview: Option<(Piece, bool)>,
     status: String,
-    blocked_placement: Option<String>,
+    blocked_placement: Option<BlockedPlacement>,
     placement_hit: Option<selection::Pick>,
     down: bool,
     stroke: bool,
@@ -722,7 +734,7 @@ impl Tray {
                 if press {
                     match check {
                         Ok(_) => self.pending = Some(Shape::Place(p, self.picked)),
-                        Err(_) => self.blocked_placement = Some(self.status.clone()),
+                        Err(_) => self.blocked_placement = Some(BlockedPlacement::new(&self.status, &p)),
                     }
                 }
                 if !press || check.is_err() {
@@ -1750,8 +1762,8 @@ fn edit(
         notice::history(&mut commands, caption);
     }
     let actions = t.actions(rt.world());
-    if let Some(reason) = t.blocked_placement.take() {
-        notice::blocked(&mut commands, t.tool, &reason);
+    if let Some(rejection) = t.blocked_placement.take() {
+        notice::blocked(&mut commands, t.tool, rejection);
     }
     let mut actions = actions.into_iter();
     while let Some(a) = actions.next() {
@@ -1806,8 +1818,8 @@ fn edit(
                 t.rejected(e);
                 if let Some((p, moving)) = building {
                     t.status = t.placement_reason(rt.world(), &p, moving, e);
+                    notice::blocked(&mut commands, t.tool, BlockedPlacement::new(&t.status, &p));
                     t.preview = Some((p, false));
-                    notice::blocked(&mut commands, t.tool, &t.status);
                 }
                 break;
             }
