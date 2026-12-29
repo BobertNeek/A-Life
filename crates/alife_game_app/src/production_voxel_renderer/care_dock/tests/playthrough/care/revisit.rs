@@ -6,8 +6,8 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
     Watch,
-    Pause,
-    Inspect,
+    Pause { offered: u64 },
+    Inspect { offered: u64 },
     Menu { retry: bool },
     Warning { retry: bool, hovered: bool },
     Loaded,
@@ -25,7 +25,7 @@ fn visible_text(w: &mut World, matches: impl Fn(&str) -> bool) -> Option<String>
         .map(|(t, ..)| t.0.clone())
 }
 
-fn visible(w: &mut World, matches: impl Fn(&str) -> bool) -> bool {
+pub(super) fn visible(w: &mut World, matches: impl Fn(&str) -> bool) -> bool {
     visible_text(w, matches).is_some()
 }
 
@@ -38,7 +38,8 @@ fn visible_texts(w: &mut World) -> Vec<String> {
 }
 
 fn visible_button(w: &mut World, label: &str) -> Vec2 {
-    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let window = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap();
+    let (scale, size) = (window.scale_factor(), window.size());
     let found = w
         .query::<(&Text, &ChildOf, &InheritedVisibility, &ComputedNode, Option<&bevy::ui::CalculatedClip>)>()
         .iter(w)
@@ -53,7 +54,8 @@ fn visible_button(w: &mut World, label: &str) -> Vec2 {
                 return None;
             }
             let at = w.get::<bevy::ui::UiGlobalTransform>(button)?.affine().transform_point2(Vec2::ZERO) / scale;
-            (at.is_finite() && at.x > 0.0 && at.y > 0.0).then_some(at)
+            let half = b_node.size() * (0.5 / scale);
+            ((at - half).cmpge(Vec2::ZERO).all() && (at + half).cmple(size).all()).then_some(at)
         });
     found.unwrap_or_else(|| {
         let shown = visible_texts(w);
@@ -82,6 +84,36 @@ fn save_diag(path: &Path) -> String {
     }
 }
 
+// Fieldglass saw a single remaining portion before the island resumed.
+// Independently check any surviving physical record of that bite. The animal
+// selected for the offer need not have been the one who ate it.
+fn pear_eater(w: &World, gift: WorldEntityId, offered: u64) -> Option<&str> {
+    let rt = runtime(w);
+    let eaten = rt.sealed_patches().iter().chain(rt.last_sealed_patches()).find(|p| {
+        let outcome = p.outcome();
+        p.header().world_tick.raw() >= offered
+            && outcome.outcome_tick <= scene(w).tick()
+            && outcome.joint.as_ref().is_some_and(|joint| {
+                joint.channel_outcomes.iter().any(|c| {
+                    c.physical.target_entity == Some(gift)
+                        && c.physical.contact == alife_core::PhysicalContactKind::Consumed
+                        && c.execution_evidence.is_some_and(|e| {
+                            e.succeeded
+                                && e.primitive == alife_world::HeadlessActionIds::EAT
+                                && e.command_target == Some(gift)
+                        })
+                })
+            })
+    })?;
+    let record = scene(w).organism_registry().get(eaten.header().organism_id)?;
+    if !record.lifecycle().is_alive() {
+        return None;
+    }
+    let body = scene(w).entity(record.world_entity_id())?;
+    eprintln!("single pear bite recorded for {:?} at {:?}", body.id, eaten.outcome().outcome_tick);
+    Some(&body.label)
+}
+
 fn saved(w: &World) -> String {
     std::fs::read_to_string(w.resource::<Run>().folder.join("state.json")).unwrap()
 }
@@ -104,17 +136,17 @@ impl Walk {
                 assert_eq!(w.resource::<State>().last_gift, Some(pear));
                 shot(w, "26-watch");
                 c.click(button(w, "Pause"));
-                Pause
+                Pause { offered: self.entered }
             }
-            Pause => {
+            Pause { offered } => {
                 c.button = None;
                 if !paused(w) || self.frames < 2 {
                     return wait;
                 }
                 c.tap(KeyCode::KeyZ);
-                Inspect
+                Inspect { offered }
             }
-            Inspect => {
+            Inspect { offered } => {
                 assert!(paused(w) && tick == self.entered);
                 if self.frames < 4 {
                     return wait;
@@ -124,13 +156,18 @@ impl Walk {
                 let (left, carrier, gone) = (food.bites_left, object.carried_by, object.consumed);
                 eprintln!("watched harvest {pear:?} tick={tick} stage={:?} bites_left={left} carrier={carrier:?} consumed={gone}", food.stage);
                 if left == 0 {
-                    assert!(gone && visible(w, |s| s.starts_with("Food eaten.")));
+                    assert!(gone);
+                    let caption = visible_text(w, |s| s.starts_with("Food eaten.")).expect("Fieldglass meal result");
+                    eprintln!("Inspected harvest: {caption}");
+                    if let Some(name) = pear_eater(w, pear, offered) {
+                        assert_eq!(caption, format!("Food eaten. {name} took the last bite here."));
+                    }
                 } else if gone {
                     assert!(visible(w, |s| s.starts_with("Food gone.")));
                 } else {
                     assert_eq!(left, 1);
                     assert!(visible(w, |s| s.ends_with("1 bite left")));
-                    assert!(!visible(w, |s| s.starts_with("Food eaten.") || s.contains("took a bite of your food")));
+                    assert!(!visible(w, |s| s.starts_with("Food eaten.") || s.contains("bite of your food")));
                 }
                 shot(w, "26a-harvest");
                 c.tap(KeyCode::Escape);
@@ -138,7 +175,13 @@ impl Walk {
             }
             Menu { retry } => {
                 c.button = None;
-                if self.frames < 4 || !visible(w, |s| s == "Reload last save") {
+                // Cancel at the original size. Return to the same save and use
+                // the actual Load button at the compact reading size.
+                if retry && self.frames == 2 {
+                    self.camera.display_scale = navigate::set_display_scale(w, Some(3.));
+                    c.at = Vec2::new(320., 180.);
+                }
+                if self.frames < 8 || !visible(w, |s| s == "Reload last save") {
                     return wait;
                 }
                 assert!(menu::is_open(w.resource::<menu::MenuState>()) && paused(w));
@@ -169,7 +212,8 @@ impl Walk {
                 };
                 let expected: serde_json::Value = serde_json::from_str(&saved(w)).unwrap();
                 let expected_tick = expected["tick"].as_u64().expect("saved state.json tick");
-                let line = format!("Seed {SEED}\nTick {expected_tick}\n");
+                let expected_population = expected["organisms"].as_array().expect("saved residents").len();
+                let line = format!("Day 1 · {expected_population} creatures\nSeed {SEED}\nTick {expected_tick}\n");
                 if !caption.contains(&line) {
                     let selected_diag = w
                         .resource::<menu::MenuState>()
@@ -198,7 +242,14 @@ impl Walk {
                     c.at = at;
                     return Stage::Revisit(Warning { retry, hovered: true });
                 }
-                if !retry {
+                if retry {
+                    assert_eq!(
+                        w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size(),
+                        Vec2::new(640., 360.)
+                    );
+                    assert!(visible_button(w, "Cancel").y < at.y);
+                    shot(w, "27b-continue-compact");
+                } else {
                     shot(w, "27-continue");
                 }
                 c.click(at);
@@ -218,6 +269,7 @@ impl Walk {
                 assert!(paused(w));
                 assert_eq!(saved(w), serde_json::to_string_pretty(&checkpoint(w)).unwrap());
                 assert_eq!(w.resource::<State>().last_gift, None, "old offer survived an explicit reload");
+                navigate::set_display_scale(w, self.camera.display_scale);
                 c.tap(KeyCode::Escape);
                 Back
             }
@@ -330,7 +382,8 @@ fn visible_queries_ignore_display_none_and_hidden_screens_and_pick_confirm_load_
 
     w.get_mut::<Node>(main_root).unwrap().display = Display::None;
     w.get_mut::<Node>(confirm_root).unwrap().display = Display::Flex;
-    let updated_heading = format!("Load Current Island?\nSeed {SEED}\nTick 1547\nUnsaved changes will be lost.");
+    let updated_heading =
+        format!("Load Current Island?\nDay 1 · 5 creatures\nSeed {SEED}\nTick 1547\nUnsaved changes will be lost.");
     w.get_mut::<Text>(confirm_heading).unwrap().0 = updated_heading.clone();
     app.update();
 
@@ -345,7 +398,7 @@ fn visible_queries_ignore_display_none_and_hidden_screens_and_pick_confirm_load_
     assert!(!is_shown(&InheritedVisibility::VISIBLE, laid_out, Some(&bevy::ui::CalculatedClip::FullyClipped)));
 
     let heading = visible_text(w, |s| s.contains("Unsaved changes will be lost.")).unwrap();
-    assert!(heading.contains(&format!("Seed {SEED}\nTick 1547\n")));
+    assert!(heading.contains(&format!("Day 1 · 5 creatures\nSeed {SEED}\nTick 1547\n")));
     let shown = visible_texts(w);
     assert_eq!(shown.len(), 2);
     assert!(shown.contains(&updated_heading) && shown.iter().any(|s| s == "Load"));

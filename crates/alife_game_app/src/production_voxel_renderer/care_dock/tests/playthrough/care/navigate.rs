@@ -47,6 +47,8 @@ pub(super) enum Step {
     ReadGuide,
     PageGuide,
     CloseGuide,
+    NextCreature,
+    PreviousCreature,
     Pack,
     CheckPack,
     OpenBasket,
@@ -61,7 +63,19 @@ pub(super) struct Probe {
     zoom: f32,
     forward: Vec3,
     guide_start: f32,
-    display_scale: Option<f32>,
+    pub(super) display_scale: Option<f32>,
+    cycled_to: Option<WorldEntityId>,
+}
+
+fn selected_creature(w: &World) -> WorldEntityId {
+    let selection = w.resource::<Fvr03ProductionVoxelSelectionResource>();
+    selection.selected.filter(|r| r.kind == StableVoxelRefKind::Creature).and_then(|r| r.stable_id)
+        .unwrap_or_else(|| {
+            let dock = w.resource::<State>();
+            let hud = w.resource::<status_hud::HudInput>();
+            panic!("expected a creature, got {selection:?}, dock captured={}, picker={}, release={}, HUD pointer={}, held={}, action={:?}",
+                dock.captured, dock.picker_open(), dock.release_gate, hud.pointer, hud.held, hud.action)
+        })
 }
 
 fn camera(w: &mut World) -> (Vec3, f32) {
@@ -76,8 +90,8 @@ fn camera(w: &mut World) -> (Vec3, f32) {
 }
 
 // The isolated test window remains hidden and 1920x1080. Change only Bevy's
-// logical DPI to exercise a 640x360 reading area at the end of the walk.
-fn guide_scale(w: &mut World, scale: Option<f32>) -> Option<f32> {
+// logical DPI to exercise a 640x360 reading area during the walk.
+pub(super) fn set_display_scale(w: &mut World, scale: Option<f32>) -> Option<f32> {
     let (window, mut primary) = w.query_filtered::<(Entity, &mut Window), With<PrimaryWindow>>().single_mut(w).unwrap();
     assert!(!primary.visible);
     let resolution = &mut primary.bypass_change_detection().resolution;
@@ -182,7 +196,7 @@ impl Walk {
                 if self.frames < 4 {
                     return wait;
                 }
-                self.camera.display_scale = guide_scale(w, Some(3.));
+                self.camera.display_scale = set_display_scale(w, Some(3.));
                 c.at = Vec2::new(240., 160.);
                 OpenGuide
             }
@@ -246,6 +260,32 @@ impl Walk {
                 assert!(!w.resource::<Fvr05ProductionUxStateResource>().show_help);
                 assert!(!menu::captures_input_state(w.resource::<menu::MenuState>()));
                 eprintln!("Care guide scrolled by wheel and button in {size:?} without island zoom");
+                // Leave the cursor where the guide's down arrow was. A passive hover
+                // on the newly exposed HUD must not eat the next shortcut.
+                let dock = w.resource::<State>();
+                let hud = w.resource::<status_hud::HudInput>();
+                eprintln!(
+                    "after guide at {:?}: dock captured={}, HUD pointer={}, held={}",
+                    c.at, dock.captured, hud.pointer, hud.held
+                );
+                shot(w, "31b-guide-closed");
+                c.tap(KeyCode::Tab);
+                NextCreature
+            }
+            NextCreature => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                self.camera.cycled_to = Some(selected_creature(w));
+                c.tap(KeyCode::ShiftLeft);
+                c.tap(KeyCode::Tab);
+                PreviousCreature
+            }
+            PreviousCreature => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert_ne!(Some(selected_creature(w)), self.camera.cycled_to, "Shift+Tab stayed on the same creature");
                 c.tap(KeyCode::Tab);
                 Pack
             }
@@ -253,10 +293,8 @@ impl Walk {
                 if self.frames < 4 {
                     return wait;
                 }
-                assert!(w
-                    .resource::<Fvr03ProductionVoxelSelectionResource>()
-                    .selected
-                    .is_some_and(|r| r.kind == StableVoxelRefKind::Creature));
+                assert_eq!(Some(selected_creature(w)), self.camera.cycled_to, "Tab did not undo Shift+Tab");
+                eprintln!("Tab and Shift+Tab cycled back to {:?} with cursor at {:?}", self.camera.cycled_to, c.at);
                 c.tap(KeyCode::KeyX);
                 CheckPack
             }
@@ -316,8 +354,8 @@ impl Walk {
                 assert!(scene(w).island_dressing_state().unwrap().satchel.contains_key(&self.fruit.unwrap().raw()));
                 assert!(button(w, "Find food").is_finite());
                 eprintln!("Placed a sweet root by mouse and kept the pear in the satchel at {size:?}");
-                guide_scale(w, self.camera.display_scale);
-                return Stage::Done;
+                set_display_scale(w, self.camera.display_scale);
+                return Stage::LiveShaper(live_shaper::Step::Resume);
             }
         };
         Stage::Navigate(next)

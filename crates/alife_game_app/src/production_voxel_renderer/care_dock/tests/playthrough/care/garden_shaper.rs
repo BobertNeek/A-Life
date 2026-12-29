@@ -49,7 +49,7 @@ pub(super) fn finish(w: &World, x: f32) -> Option<u8> {
 }
 
 fn visible_hint(w: &mut World, phrase: &str) -> bool {
-    w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(t, v)| v.get() && t.0.contains(phrase))
+    revisit::visible(w, |s| s.contains(phrase))
 }
 
 fn planted_bed(w: &World, tile: VoxelTileCoord) -> OrchardBed {
@@ -689,6 +689,10 @@ impl Walk {
                 if self.frames < 3 {
                     return wait;
                 }
+                live_shaper::pictures(
+                    w,
+                    &["Hearth oak", "Silver birch", "Autumn maple", "Highland pine", "River willow"],
+                );
                 c.click(button(w, "Hearth oak"));
                 Soil
             }
@@ -730,6 +734,7 @@ impl Walk {
                 if !visible_hint(w, "% grown here / Keep holding") {
                     self.missed_cues.push("held oak missing live growth progress");
                 }
+                assert!(!revisit::visible(w, |s| s == "Hearth acorn"));
                 shot(w, "12a-growing");
                 Mature(tree)
             }
@@ -751,8 +756,11 @@ impl Walk {
                 assert_eq!(world.village_snapshot().latest(), tree);
                 let acorn = world.entity_id(&format!("village-fruit-{tree}")).expect("oak dropped food");
                 assert_eq!(world.island_food(acorn).unwrap().visible_variety(), alife_world::FoodVariety::HearthAcorn);
-                if !visible_hint(w, "Grown here / Release") {
-                    self.missed_cues.push("no release hint for a fully grown oak");
+                if !visible_hint(w, "Acorn dropped / Release") {
+                    self.missed_cues.push("mature oak dropped an acorn without a harvest and release hint");
+                }
+                if !revisit::visible(w, |s| s == "Hearth acorn") {
+                    self.missed_cues.push("no visible landing marker for the fresh acorn");
                 }
                 eprintln!("held Grow through maturity for oak {tree}, food {acorn:?}");
                 shot(w, "12b-acorn");
@@ -768,6 +776,10 @@ impl Walk {
                 let village = scene(w).village_snapshot();
                 assert_eq!(village.latest(), self.building);
                 assert!(!village.pieces.contains_key(&tree));
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(!revisit::visible(w, |s| s == "Hearth acorn"));
                 assert!(scene(w).entity_id(&format!("village-fruit-{tree}")).is_none());
                 assert_eq!(finish(w, 92.), Some(1));
                 assert!(ground(w, 91., 191.).y > self.height);

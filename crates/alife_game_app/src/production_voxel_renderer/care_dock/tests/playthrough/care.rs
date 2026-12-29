@@ -15,6 +15,7 @@ use bevy::{
 };
 
 mod garden_shaper;
+mod live_shaper;
 mod navigate;
 mod player;
 mod revisit;
@@ -202,6 +203,7 @@ enum Stage {
     Serve(serve::Step),
     Revisit(revisit::Step),
     Navigate(navigate::Step),
+    LiveShaper(live_shaper::Step),
     Done,
 }
 
@@ -452,6 +454,7 @@ impl Walk {
             Serve(step) => self.serve(step, w, c),
             Revisit(step) => self.revisit(step, w, c, tick),
             Navigate(step) => self.navigate(step, w, c, tick),
+            LiveShaper(step) => self.live_shaper(step, w, c, tick),
             Done => {
                 let captures = &w.resource::<Run>().captures;
                 if !captures.iter().all(|p| p.metadata().is_ok_and(|m| m.len() > 0)) {

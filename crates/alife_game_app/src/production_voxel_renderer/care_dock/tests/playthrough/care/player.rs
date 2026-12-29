@@ -258,7 +258,16 @@ impl Walk {
             WakeForPet | WakeForPraise => {
                 // A gesture ignored in sleep is discarded. Wait for a real wake
                 // and make a new, visible player request through the keyboard.
-                if self.frames < 2 || scene(w).organism_registry().get(organism).unwrap().biochemistry().body.sleeping {
+                if self.frames < 2 {
+                    return wait;
+                }
+                if scene(w).organism_registry().get(organism).unwrap().biochemistry().body.sleeping {
+                    if self.frames == 4 {
+                        if !revisit::visible(w, |s| s == "Asleep") {
+                            self.missed_cues.push("sleeping creature had no visible state on its card");
+                        }
+                        shot(w, if step == WakeForPet { "01d-sleep-card" } else { "02c-sleep-card" });
+                    }
                     return wait;
                 }
                 c.at = position(w, p + Vec3::Y * 0.38);

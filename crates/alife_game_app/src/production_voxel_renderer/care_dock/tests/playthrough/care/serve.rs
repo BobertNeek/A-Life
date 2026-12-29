@@ -7,14 +7,20 @@ pub(super) enum Step {
     Find,
     Open,
     Packed,
-    Retrieve,
+    Look,
+    Widened,
+    Retrieve(VoxelTileCoord),
     SetDown(VoxelTileCoord),
     Offer,
     Check(VoxelTileCoord),
     Fieldglass,
 }
 
-fn clear_patch(world: &HeadlessWorld, at: Vec3) -> VoxelTileCoord {
+fn clear_patch(w: &mut World, at: Vec3) -> Option<VoxelTileCoord> {
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings, RayCastVisibility};
+    let mut patches = Vec::new();
+    let world = scene(w);
     let objects = world.object_snapshot_map();
     for dz in -5..=5 {
         for dx in -5..=5 {
@@ -25,11 +31,50 @@ fn clear_patch(world: &HeadlessWorld, at: Vec3) -> VoxelTileCoord {
                 && world.island_water_at(x, z).is_none()
                 && objects.values().all(|o| o.consumed || (x - o.position.x).hypot(z - o.position.z) > o.radius + 0.8)
             {
-                return t;
+                patches.push((t, ground(w, x, z)));
             }
         }
     }
-    panic!("no patch near the selected resident for the recovered pear");
+    // The hand can reach terrain behind the hearth. Require a clear view of
+    // both the resident and the pear, with room beside the portrait for the grip.
+    w.run_system_once(
+        move |mut rays: MeshRayCast,
+              obstacles: Query<(), With<PortraitObstacle>>,
+              cameras: Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>| {
+            let (cam, tf) = cameras.single().unwrap();
+            let view = cam.logical_viewport_rect().unwrap();
+            let filter = |e| obstacles.contains(e);
+            let settings =
+                MeshRayCastSettings::default().with_visibility(RayCastVisibility::Visible).with_filter(&filter);
+            let mut clear = |center: Vec3, width: f32| {
+                [-width, 0., width].into_iter().all(|side| {
+                    let p = center + tf.right() * side;
+                    let Ok(pixel) = cam.world_to_viewport(tf, p) else { return false };
+                    let Ok(ray) = cam.viewport_to_world(tf, pixel) else { return false };
+                    rays.cast_ray(ray, &settings).first().is_none_or(|(_, hit)| hit.distance >= ray.origin.distance(p))
+                })
+            };
+            if !clear(at + Vec3::Y * 0.45, 0.20) {
+                return None;
+            }
+            patches
+                .iter()
+                .filter_map(|&(tile, p)| {
+                    let uv = (cam.world_to_viewport(tf, p).ok()? - view.min) / view.size();
+                    let side = (uv.x - 0.5).abs();
+                    if !(0.14..0.40).contains(&side)
+                        || !(0.34..0.80).contains(&uv.y)
+                        || !clear(p + Vec3::Y * 0.16, 0.09)
+                    {
+                        return None;
+                    }
+                    Some((tile, (side - 0.25).hypot(uv.y - 0.62)))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(tile, _)| tile)
+        },
+    )
+    .unwrap()
 }
 
 impl Walk {
@@ -70,10 +115,28 @@ impl Walk {
                     "the shortcut should explain where the packed pear is"
                 );
                 assert!(scene(w).player_held_object().is_none());
-                c.tap(KeyCode::KeyX);
-                Retrieve
+                c.at = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size() * 0.5;
+                Look
             }
-            Retrieve => {
+            Look | Widened => {
+                if self.frames < 10 || w.resource::<Time<Real>>().elapsed_secs_f64() - self.since < 0.9 {
+                    return wait;
+                }
+                let id = self.who.unwrap().1;
+                let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
+                assert!(follow.enabled && follow.target_stable_id == Some(id), "Home lost the recipient");
+                if let Some(tile) = clear_patch(w, feet(w, id)) {
+                    c.tap(KeyCode::KeyX);
+                    Retrieve(tile)
+                } else {
+                    assert_eq!(step, Look, "no visible patch near {id:?} after zooming out");
+                    // Back out of the close portrait once, keeping Follow on the same resident.
+                    let lens = w.query_filtered::<&Projection, With<Fvr03ProductionVoxelCamera>>().single(w).unwrap();
+                    c.wheel = if matches!(lens, Projection::Orthographic(_)) { -7. } else { -4. };
+                    Widened
+                }
+            }
+            Retrieve(tile) => {
                 if self.frames < 4 {
                     return wait;
                 }
@@ -82,7 +145,7 @@ impl Walk {
                     return wait;
                 }
                 c.click(c.at);
-                SetDown(clear_patch(scene(w), feet(w, self.who.unwrap().1)))
+                SetDown(tile)
             }
             SetDown(tile) => {
                 c.button = None;
@@ -91,9 +154,6 @@ impl Walk {
                 assert_eq!(scene(w).player_held_object(), self.fruit);
                 assert!(scene(w).orchard_offering(id).is_none(), "can't offer fruit still held");
                 let p = ground(w, tile.x as f32 + 0.5, tile.z as f32 + 0.5);
-                if self.frames == 0 {
-                    aim(w, (feet(w, id) + p) * 0.5, Vec3::new(0.3, 5., 6.));
-                }
                 if self.frames < 4 {
                     return wait;
                 }
@@ -101,6 +161,14 @@ impl Walk {
                 if self.frames < 6 {
                     return wait;
                 }
+                let hand = w.resource::<god_hand::HandInteraction>();
+                assert_eq!(hand.placement_valid, Some(true), "invalid pear preview at {tile:?}");
+                assert!(
+                    hand.ground.is_some_and(|hit| hit.xz().distance(p.xz()) < 0.12),
+                    "pear cursor {:?} hit {:?}, expected {p:?}",
+                    c.at,
+                    hand.ground
+                );
                 if !w
                     .query::<(&Text, &InheritedVisibility)>()
                     .iter(w)
@@ -131,6 +199,7 @@ impl Walk {
                     return wait;
                 }
                 assert_eq!(action.label(), Some("Offer the nearest picked pear"));
+                navigate::check_view(w, "serve view", feet(w, id) + Vec3::Y * 0.45, 0.20);
                 shot(w, "23c-serve");
                 c.click(c.at);
                 Check(landing)
