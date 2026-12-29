@@ -271,7 +271,7 @@ fn cold_reload_reports_truthful_held_satchel_carried_eaten_missing_and_explicit_
     let checkpoint_json = save_portable_json(&world, &creatures);
     let unsaved_fig = world.spawn_player_food(at, FoodVariety::SunFig).unwrap();
     dock.record(care_dock::Action::Food, care_dock::Evidence::Placed(unsaved_fig));
-    dock.watch_food(unsaved_fig, world.tick().raw());
+    dock.watch_food(unsaved_fig, &world);
     dock.hand_focus = Some(care_dock::HandFocus { guard: None, gift: Some(unsaved_fig), point: Vec2::ZERO });
     assert_eq!(dock.last_gift, Some(unsaved_fig));
 

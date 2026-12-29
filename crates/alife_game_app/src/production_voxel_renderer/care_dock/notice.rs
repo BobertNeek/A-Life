@@ -68,19 +68,19 @@ impl State {
     }
 
     #[cfg(feature = "gpu-runtime")]
-    pub(in super::super) fn watch_food(&mut self, id: WorldEntityId, tick: u64) {
+    pub(in super::super) fn watch_food(&mut self, id: WorldEntityId, world: &alife_world::HeadlessWorld) {
         // Looking through the fieldglass may resolve a saved harvest before
         // the Hand has offered anything this session. Start observing now.
         self.last_gift = Some(id);
-        self.notice.bites = bites::Watch::starting_at(id, tick);
+        self.notice.bites = bites::Watch::watching(id, world);
     }
 
     #[cfg(feature = "gpu-runtime")]
-    pub(in super::super) fn pear_offered(&mut self, id: WorldEntityId, offered_at: u64) {
+    pub(in super::super) fn pear_offered(&mut self, id: WorldEntityId, world: &alife_world::HeadlessWorld) {
         self.notice.show("Pear placed nearby. Watch who takes a bite.");
         self.notice.when_paused = Some("Pear placed nearby. Resume to watch.".into());
         self.notice.offer = Some((id, "Find pear"));
-        self.watch_food(id, offered_at);
+        self.watch_food(id, world);
     }
 
     #[cfg(feature = "gpu-runtime")]
@@ -215,7 +215,7 @@ impl Feedback {
             (Action::Speech, Evidence::None) => return, // Opening the composer isn't speaking.
             (_, Evidence::Received) => return,          // Confirmed only by the matching body receipt.
             (_, Evidence::Unavailable) => "This action is unavailable right now.",
-            (_, Evidence::Asleep) => "The creature was asleep. Try again when it wakes.",
+            (_, Evidence::Asleep) => "The creature was asleep. Try another or wait for it to wake.",
             (Action::Praise | Action::Scold, Evidence::Unnoticed) => "The creature didn’t hear you.",
             (_, Evidence::Unnoticed) => "The creature didn’t feel that touch.",
             (Action::Food, Evidence::Rejected) => "Couldn’t place food. Try a clear patch of ground.",
@@ -245,24 +245,36 @@ impl Feedback {
 
 // Name the animal only when a sealed, completed bite identifies this very gift.
 // A food mesh disappearing, a grasp or a choice of Eat alone is not a bite.
-fn bite(frame: &LiveBrainPresentationFrame, gift: WorldEntityId) -> Option<&WorldOrganismPresentationRow> {
-    frame.tick_summaries.iter().find_map(|s| {
-        if !s.patch_sealed || s.world_tick_after != frame.authoritative_world_tick {
-            return None;
-        }
-        let took_bite = s.motor_execution.as_ref()?.channel_receipts.iter().any(|r| {
-            r.command.channel == alife_core::MotorChannel::Manipulation
-                && r.command.primitive == alife_world::HeadlessActionIds::EAT
-                && r.phase == alife_world::ActionPhase::Completed
-                && r.physical.contact == alife_core::PhysicalContactKind::Consumed
-                && r.command.target.and_then(|t| t.entity) == Some(gift)
-                && r.physical.target_entity == Some(gift)
-        });
-        if !took_bite {
-            return None;
-        }
-        frame.organisms().find(|row| status_hud::valid_row(row.world_entity_id, s.organism_id, row))
-    })
+fn bite(frame: &LiveBrainPresentationFrame, gift: WorldEntityId) -> Option<(&WorldOrganismPresentationRow, bool)> {
+    frame
+        .tick_summaries
+        .iter()
+        .filter_map(|s| {
+            if !s.patch_sealed
+                || s.world_tick_after != frame.authoritative_world_tick
+                || s.world_tick_before.raw().checked_add(1) != Some(s.world_tick_after.raw())
+            {
+                return None;
+            }
+            let receipt = s.motor_execution.as_ref()?.channel_receipts.iter().find(|r| {
+                r.command.channel == alife_core::MotorChannel::Manipulation
+                    && r.command.primitive == alife_world::HeadlessActionIds::EAT
+                    && r.phase == alife_world::ActionPhase::Completed
+                    && r.physical.contact == alife_core::PhysicalContactKind::Consumed
+                    && r.command.target.and_then(|t| t.entity) == Some(gift)
+                    && r.physical.target_entity == Some(gift)
+            })?;
+            let eater = frame.organisms().find(|row| status_hud::valid_row(row.world_entity_id, s.organism_id, row))?;
+            // Every bite reports Consumed contact. Only the last releases this food as consumed.
+            let finished = receipt.grip_transfers.iter().any(|t| {
+                t.kind == alife_world::GripTransferKind::Consumed
+                    && t.object == gift
+                    && t.previous_owner == Some(s.organism_id)
+                    && t.new_owner.is_none()
+            });
+            Some((eater, finished))
+        })
+        .max_by_key(|(_, finished)| *finished)
 }
 
 pub(super) fn spawn(world: &mut World) {
@@ -575,7 +587,7 @@ mod tests {
         assert!(feedback.text.contains("rub side to side"));
         feedback.care(Action::Pet, Evidence::Asleep);
         feedback.found();
-        assert!(feedback.text.contains("asleep"));
+        assert!(feedback.text.contains("asleep") && feedback.text.contains("Try another"));
         feedback.intro = Intro::Find;
         feedback.seconds = 0.;
         feedback.found();
@@ -687,11 +699,49 @@ mod tests {
         assert_eq!(dock.evidence[Action::Pet.index()], Evidence::Received);
     }
 
+    fn bite_summary(
+        organism_id: OrganismId,
+        before: Tick,
+        tick: Tick,
+        receipt: alife_world::HeadlessMotorChannelReceipt,
+    ) -> LiveBrainTickSummary {
+        LiveBrainTickSummary {
+            schema: crate::G03_LIVE_BRAIN_LOOP_SCHEMA,
+            schema_version: crate::G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
+            organism_id,
+            tick_before: before,
+            tick_after: tick,
+            world_tick_before: before,
+            world_tick_after: tick,
+            status: alife_core::BrainTickStatus::Normal,
+            selected_action_kind: None,
+            selected_action_id: None,
+            target_entity: None,
+            patch_sealed: true,
+            patch_sequence_id: Some(1),
+            patch_success: Some(true),
+            physical_contact: None,
+            action_failure: None,
+            motor_execution: Some(crate::LiveMotorExecutionTrace {
+                requested_channels: vec![],
+                channel_receipts: vec![receipt],
+            }),
+            sealed_patch_count: 1,
+            packed_record_count: 1,
+            memory_updates: 0,
+            topology_updates: 0,
+            learning_updates: 0,
+            invalid_or_rejected_action_count: 0,
+            last_diagnostic: None,
+            causal_stages: Vec::new(),
+        }
+    }
+
     #[test]
     fn only_a_matching_sealed_bite_can_name_the_eater_once() {
         use alife_core::{
-            ActionTarget, BrainTickStatus, ChannelCommand, Confidence, DurationTicks, Intensity, MotorChannel,
-            NormalizedScalar, PhysicalActionOutcome, PhysicalContactKind,
+            ActionTarget, ChannelCommand, Confidence, DurationTicks, Intensity, MotorChannel, NormalizedScalar,
+            PhysicalActionOutcome, PhysicalContactKind,
         };
         use alife_world::{ActionPhase, HeadlessActionIds, HeadlessMotorChannelReceipt, MotorIntensityAdjustment};
         let mut scene = super::super::tests::authoritative_world();
@@ -728,38 +778,11 @@ mod tests {
                 energy_cost: NormalizedScalar::new(0.04).unwrap(),
             },
         };
-        let summary = LiveBrainTickSummary {
-            schema: crate::G03_LIVE_BRAIN_LOOP_SCHEMA,
-            schema_version: crate::G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
-            organism_id: OrganismId(1),
-            tick_before: before,
-            tick_after: tick,
-            world_tick_before: before,
-            world_tick_after: tick,
-            status: BrainTickStatus::Normal,
-            selected_action_kind: None,
-            selected_action_id: None,
-            target_entity: None,
-            patch_sealed: true,
-            patch_sequence_id: Some(1),
-            patch_success: Some(true),
-            physical_contact: None,
-            action_failure: None,
-            motor_execution: Some(crate::LiveMotorExecutionTrace {
-                requested_channels: vec![],
-                channel_receipts: vec![receipt],
-            }),
-            sealed_patch_count: 1,
-            packed_record_count: 1,
-            memory_updates: 0,
-            topology_updates: 0,
-            learning_updates: 0,
-            invalid_or_rejected_action_count: 0,
-            last_diagnostic: None,
-            causal_stages: Vec::new(),
-        };
+        let summary = bite_summary(OrganismId(1), before, tick, receipt);
         let mut frame = LiveBrainPresentationFrame::from_authoritative_world(vec![summary], &scene).unwrap();
-        assert_eq!(bite(&frame, gift).unwrap().organism_id, OrganismId(1));
+        let (eater, finished) = bite(&frame, gift).unwrap();
+        assert_eq!(eater.organism_id, OrganismId(1));
+        assert!(!finished);
         assert!(bite(&frame, WorldEntityId(500)).is_none());
         frame.tick_summaries[0].patch_sealed = false;
         assert!(bite(&frame, gift).is_none());
@@ -788,6 +811,73 @@ mod tests {
         w.resource_mut::<State>().record(Action::Praise, Evidence::Queued);
         sync(w, size, false);
         assert_eq!(caption(w), "Praise offered.");
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn fieldglass_remembers_the_actual_last_bite_after_the_offer_expires() {
+        use alife_core::{channel_command_for_action, ExperienceSequenceId, MotorChannel, MotorCommandBundle};
+        use alife_world::{
+            create_canonical_new_game, CanonicalNewGameConfig, FoodStage, FoodVariety, HeadlessWorldCommand,
+        };
+
+        let config = CanonicalNewGameConfig::phase3(2026120804, 2).unwrap();
+        let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut scene = create_canonical_new_game(&config, &foundation).unwrap().world;
+        scene.enable_island_v2_for_new_game().unwrap();
+        let other = scene.organism_registry().get(OrganismId(1)).unwrap().world_entity_id();
+        let eater = OrganismId(2);
+        let actor = scene.organism_registry().get(eater).unwrap().world_entity_id();
+        let name = scene.entity(actor).unwrap().label.clone();
+        let at = scene.entity(actor).unwrap().position;
+        let gift = scene.spawn_player_food(at, FoodVariety::LanternPear).unwrap();
+        let selected = Some(StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(other),
+            chunk: VoxelChunkCoord { x: 0, z: 0 },
+            tile: None,
+        });
+        let mut follow = Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: Some(other) };
+        let size = Vec2::new(1280., 720.);
+        let mut app = super::super::tests::layout_app(size);
+        let w = app.world_mut();
+        w.resource_mut::<State>().pear_offered(gift, &scene);
+        let before = scene.tick();
+        let eat = HeadlessWorldCommand::eat(eater, gift).unwrap();
+        let channel = channel_command_for_action(MotorChannel::Manipulation, &eat).unwrap();
+        let bundle = MotorCommandBundle::new(eater, ExperienceSequenceId(1), before, vec![channel]).unwrap();
+        let outcome = scene.apply_registered_motor_bundle(&bundle, actor).unwrap();
+        assert_eq!(scene.try_advance_tick().unwrap(), outcome.outcome_tick);
+        let food = scene.island_food(gift).unwrap();
+        assert_eq!((food.stage, food.bites_left), (FoodStage::Composted, 0));
+        let summary = bite_summary(eater, before, outcome.outcome_tick, outcome.channel_receipts[0].clone());
+        let frame = LiveBrainPresentationFrame::from_authoritative_world(vec![summary], &scene).unwrap();
+        assert!(bite(&frame, gift).unwrap().1);
+        let mut mismatched = frame.clone();
+        let receipt = &mut mismatched.tick_summaries[0].motor_execution.as_mut().unwrap().channel_receipts[0];
+        receipt.grip_transfers.last_mut().unwrap().previous_owner = Some(OrganismId(1));
+        assert!(!bite(&mismatched, gift).unwrap().1);
+        w.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
+        sync(w, size, false);
+        assert_eq!(caption(w), format!("{name} took the last bite of your food."));
+
+        for _ in 0..40 {
+            scene.try_advance_tick().unwrap();
+        }
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        w.resource_mut::<State>().notice.seconds = 0.;
+        sync(w, size, false);
+        assert!(caption(w).is_empty());
+        for _ in 0..2 {
+            field_signs::glass::look(&scene, selected, &mut w.resource_mut::<State>(), &mut follow);
+            sync(w, size, false);
+            assert_eq!(caption(w), format!("Food eaten. {name} took the last bite here."));
+        }
+        sync(w, size, true);
+        field_signs::glass::look(&scene, selected, &mut w.resource_mut::<State>(), &mut follow);
+        sync(w, size, false);
+        assert_eq!(caption(w), "Food eaten. This was its last spot.");
     }
 
     #[cfg(feature = "production-voxel-frontend")]
@@ -842,7 +932,7 @@ mod tests {
         w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
         w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = selected;
         w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
-        w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
+        w.resource_mut::<State>().pear_offered(pear, &scene);
         sync(w, size, false);
         assert!(caption(w).contains("Resume"));
         assert!(w.resource::<State>().hand_focus.is_none());
@@ -922,7 +1012,7 @@ mod tests {
         let scene = super::super::tests::authoritative_world();
         let pear = scene.entity_id("food").unwrap();
         w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
-        w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
+        w.resource_mut::<State>().pear_offered(pear, &scene);
         sync(w, size, false);
         let button = w.query_filtered::<Entity, With<FindButton>>().single(w).unwrap();
         w.entity_mut(button).insert(InheritedVisibility::VISIBLE);
@@ -946,15 +1036,15 @@ mod tests {
         assert_eq!(click(w), Some(Control::FindGift));
         w.resource_mut::<State>().notice.seconds = 0.;
         assert_eq!(click(w), None);
-        w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
+        w.resource_mut::<State>().pear_offered(pear, &scene);
         w.resource_mut::<State>().last_gift = None;
         assert_eq!(click(w), None);
-        w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
+        w.resource_mut::<State>().pear_offered(pear, &scene);
         w.resource_mut::<State>().garden_note("Couldn’t offer the fruit.");
         assert_eq!(click(w), None);
         sync(w, size, false);
         assert!(w.get::<FindButton>(button).is_none());
-        w.resource_mut::<State>().pear_offered(pear, scene.tick().raw());
+        w.resource_mut::<State>().pear_offered(pear, &scene);
         sync(w, size, false);
         let replacement = w.query_filtered::<Entity, With<FindButton>>().single(w).unwrap();
         w.entity_mut(replacement).insert(InheritedVisibility::VISIBLE);

@@ -8,12 +8,76 @@ type Consumer = (WorldEntityId, OrganismId);
 pub(super) struct Watch {
     checked: Option<(WorldEntityId, u64)>,
     caption: Option<Consumer>,
+    portion: Portion,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Portion {
+    #[default]
+    Unknown,
+    OneLeft(alife_world::PhysicalTrackingKey),
+    Finished(alife_world::PhysicalTrackingKey),
 }
 
 impl Watch {
     #[cfg(any(feature = "gpu-runtime", test))]
     pub(super) fn starting_at(gift: WorldEntityId, tick: u64) -> Self {
-        Self { checked: Some((gift, tick)), caption: None }
+        Self { checked: Some((gift, tick)), ..Self::default() }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    pub(super) fn watching(gift: WorldEntityId, world: &alife_world::HeadlessWorld) -> Self {
+        let mut watch = Self::starting_at(gift, world.tick().raw());
+        if let Some(item) = world.entity(gift).filter(|o| o.kind == WorldObjectKind::Food && !o.consumed) {
+            if world.island_food(gift).is_some_and(|food| food.bites_left == 1) {
+                watch.portion = Portion::OneLeft(item.tracking_key);
+            }
+        }
+        watch
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
+impl State {
+    pub(in crate::production_voxel_renderer) fn fieldglass_note(
+        &mut self,
+        world: &alife_world::HeadlessWorld,
+        gift: WorldEntityId,
+        fallback: String,
+    ) {
+        let watch = &self.notice.bites;
+        let name = watch.caption.and_then(|(id, organism)| {
+            let (seen, tick) = watch.checked?;
+            let food = world.entity(gift)?;
+            if watch.portion != Portion::Finished(food.tracking_key)
+                || seen != gift
+                || tick > world.tick().raw()
+                || self.last_gift != Some(gift)
+                || food.kind != WorldObjectKind::Food
+                || !food.consumed
+                || food.carried_by.is_some()
+                || world.island_food(gift)?.bites_left != 0
+            {
+                return None;
+            }
+            let record = world.organism_registry().get(organism)?;
+            let body = world.entity(id)?;
+            (record.world_entity_id() == id
+                && record.lifecycle().is_alive()
+                && body.kind == WorldObjectKind::Agent
+                && body.organism_id == Some(organism)
+                && !body.consumed
+                && !body.label.trim().is_empty())
+            .then_some(body.label.as_str())
+        });
+        if let Some(name) = name {
+            // Looking again at this same finished gift is still the same watch.
+            let watch = std::mem::take(&mut self.notice.bites);
+            self.garden_note(format!("Food eaten. {name} took the last bite here."));
+            self.notice.bites = watch;
+        } else {
+            self.garden_note(fallback);
+        }
     }
 }
 
@@ -85,19 +149,24 @@ impl Feedback {
         let tick = frame.authoritative_world_tick.raw();
         let previous = self.bites.checked.replace((gift, tick));
         let same_gift = previous.is_some_and(|(id, last)| id == gift && last <= tick);
-        let food =
-            gift.is_valid() && frame.object(gift).is_none_or(|o| o.id == gift && o.kind == WorldObjectKind::Food);
-        let watching = same_gift && !blocked && food;
-        if self.bites.caption.is_some_and(|who| !watching || living(frame, who).is_none()) {
-            self.bites.caption = None;
-            self.seconds = 0.;
+        let food = frame.object(gift).filter(|o| gift.is_valid() && o.id == gift && o.kind == WorldObjectKind::Food);
+        let gone = food.filter(|o| o.consumed && o.carried_by.is_none()).map(|o| o.tracking_key);
+        let watching = same_gift && !blocked && food.is_some();
+        if !watching
+            || matches!(self.bites.portion, Portion::Finished(key) if Some(key) != gone)
+            || self.bites.caption.is_some_and(|who| living(frame, who).is_none())
+        {
+            self.bites.portion = Portion::Unknown;
+            if self.bites.caption.take().is_some() {
+                self.seconds = 0.;
+            }
         }
         if !watching {
             return;
         }
         let Some((_, last)) = previous.filter(|(_, last)| *last < tick) else { return };
-        let eater = if let Some(row) = bite(frame, gift) {
-            row
+        let (eater, finished) = if let Some(bite) = bite(frame, gift) {
+            bite
         } else {
             if tick - last == 1 {
                 return;
@@ -110,10 +179,19 @@ impl Feedback {
                 return;
             };
             let Some(row) = sample(gift, from, tick).and_then(|who| living(frame, who)) else { return };
-            row
+            // The retained channel has no grip transfers. A witnessed single
+            // remaining portion makes its exact Eat unambiguous even across a gap.
+            (row, gone.is_some_and(|key| self.bites.portion == Portion::OneLeft(key)))
         };
-        self.show(format!("{} took a bite of your food.", eater.object.label));
-        self.bites = Watch { checked: Some((gift, tick)), caption: Some((eater.world_entity_id, eater.organism_id)) };
+        let portion = if let Some(key) = gone.filter(|_| finished) {
+            self.show(format!("{} took the last bite of your food.", eater.object.label));
+            Portion::Finished(key)
+        } else {
+            self.show(format!("{} took a bite of your food.", eater.object.label));
+            Portion::Unknown
+        };
+        self.bites =
+            Watch { checked: Some((gift, tick)), caption: Some((eater.world_entity_id, eater.organism_id)), portion };
     }
 }
 
@@ -245,13 +323,16 @@ mod tests {
     #[cfg(feature = "gpu-runtime")]
     #[test]
     fn fieldglass_watches_from_inspection_not_from_the_last_render() {
-        let scene = authoritative_world();
+        let mut scene = authoritative_world();
+        for _ in 0..9 {
+            scene.try_advance_tick().unwrap();
+        }
         let gift = scene.entity_id("food").unwrap();
         let who = (scene.entity_id("agent").unwrap(), OrganismId(1));
         let mut frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
         let mut dock = State::default();
         dock.garden_note("Food · Fresh · 1 bite left");
-        dock.watch_food(gift, 9);
+        dock.watch_food(gift, &scene);
         // One or more ticks may elapse before the next HUD update.
         frame.authoritative_world_tick = Tick::new(11);
         dock.notice.observe_bites(
@@ -273,20 +354,23 @@ mod tests {
     #[cfg(feature = "gpu-runtime")]
     #[test]
     fn reoffering_a_picked_pear_cannot_replay_an_earlier_bite() {
-        let scene = authoritative_world();
+        let mut scene = authoritative_world();
         let gift = scene.entity_id("food").unwrap();
         let who = (scene.entity_id("agent").unwrap(), OrganismId(1));
         let mut frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
         let mut dock = State { last_gift: Some(gift), ..default() };
         dock.garden_note("Pear picked.");
         dock.notice.observe_bites(&frame, gift, false, Some(no_scan));
-        frame.authoritative_world_tick = Tick::new(3);
-        dock.pear_offered(gift, frame.authoritative_world_tick.raw());
+        for _ in 0..3 {
+            scene.try_advance_tick().unwrap();
+        }
+        frame.authoritative_world_tick = scene.tick();
+        dock.pear_offered(gift, &scene);
         dock.notice.observe_bites(&frame, gift, false, Some(no_scan));
         assert!(dock.notice.text.starts_with("Pear placed"));
         // The live worker can advance more than once before the next HUD
         // update. Start at the physical offer, even without a same-tick frame.
-        dock.pear_offered(gift, frame.authoritative_world_tick.raw());
+        dock.pear_offered(gift, &scene);
         frame.authoritative_world_tick = Tick::new(5);
         dock.notice.observe_bites(
             &frame,
@@ -302,6 +386,53 @@ mod tests {
         let absent = LiveBrainPresentationFrame::try_new(vec![], Tick::new(6), vec![]).unwrap();
         dock.notice.observe_bites(&absent, gift, false, Some(no_scan));
         assert_eq!(dock.notice.seconds, 0.);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn skipped_bites_only_identify_the_finisher_of_a_known_last_portion() {
+        use alife_world::{create_canonical_new_game, CanonicalNewGameConfig, FoodVariety, HeadlessWorldCommand};
+        let config = CanonicalNewGameConfig::phase3(2026120804, 1).unwrap();
+        let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut scene = create_canonical_new_game(&config, &foundation).unwrap().world;
+        scene.enable_island_v2_for_new_game().unwrap();
+        let resident = OrganismId(1);
+        let actor = scene.organism_registry().get(resident).unwrap().world_entity_id();
+        let who = (actor, resident);
+        let mut follow = Fvr04ProductionCreatureFollowResource { enabled: false, target_stable_id: None };
+        for (variety, portions) in [(FoodVariety::LanternPear, 1), (FoodVariety::HoneyMelon, 3)] {
+            let at = scene.entity(actor).unwrap().position;
+            let gift = scene.spawn_player_food(at, variety).unwrap();
+            let mut dock = State::default();
+            dock.watch_food(gift, &scene);
+            scene.try_advance_tick().unwrap();
+            let waiting = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
+            dock.notice.observe_bites(&waiting, gift, false, Some(no_scan));
+            assert!(dock.notice.bites.caption.is_none());
+            assert_eq!(scene.island_food(gift).unwrap().bites_left, portions);
+
+            let eat = HeadlessWorldCommand::eat(resident, gift).unwrap();
+            for _ in 0..portions {
+                assert!(scene.apply_command(&eat).unwrap().execution.succeeded);
+                scene.try_advance_tick().unwrap();
+            }
+            scene.try_advance_tick().unwrap();
+            let frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
+            // Only one exact bite survived. On a melon it could have been the first.
+            dock.notice.observe_bites(&frame, gift, false, Some(|_, _, _| Some(who)));
+            field_signs::glass::look(&scene, None, &mut dock, &mut follow);
+            if portions == 1 {
+                assert_eq!(
+                    &*dock.notice.text,
+                    format!("Food eaten. {} took the last bite here.", scene.entity(actor).unwrap().label)
+                );
+            } else {
+                assert_eq!(&*dock.notice.text, "Food eaten. This was its last spot.");
+            }
+            dock.reset();
+            field_signs::glass::look(&scene, None, &mut dock, &mut follow);
+            assert_eq!(&*dock.notice.text, "Food eaten. This was its last spot.");
+        }
     }
 
     #[test]

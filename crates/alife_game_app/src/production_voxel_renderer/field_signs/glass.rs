@@ -54,10 +54,13 @@ impl Sighting {
                 }
             }
             // Spoilage also sets consumed, but leaves the last bite intact.
-            Condition::Consumed if world.island_food(self.gift).is_some_and(|f| f.bites_left == 0) => {
-                "Food eaten. This was its last spot.".into()
-            }
-            Condition::Consumed => "Food gone. This was its last spot.".into(),
+            Condition::Consumed => match world.island_food(self.gift) {
+                Some(f) if f.bites_left == 0 => "Food eaten. This was its last spot.".into(),
+                Some(f) if f.stage == alife_world::FoodStage::Composted => {
+                    "Food gone. It turned to compost here.".into()
+                }
+                _ => "Food gone. This was its last spot.".into(),
+            },
         }
     }
 }
@@ -137,9 +140,9 @@ pub(in crate::production_voxel_renderer) fn look(
 ) {
     match sighting(world, dock.last_gift) {
         Ok(s) => {
-            dock.garden_note(s.note(world));
+            dock.fieldglass_note(world, s.gift, s.note(world));
             if world.entity(s.gift).is_some_and(|o| o.kind == WorldObjectKind::Food && !o.consumed) {
-                dock.watch_food(s.gift, world.tick().raw());
+                dock.watch_food(s.gift, world);
             }
             dock.garden_armed = false;
             dock.hand_focus = Some(care_dock::HandFocus { guard: selected, gift: Some(s.gift), point: s.point });
