@@ -17,9 +17,43 @@ pub(super) fn carried_position(save: &PortableSaveFile) -> Option<Vec3> {
     Some(world_position_for_render(obj.position, save.world.terrain.is_some()))
 }
 
+// A held creature takes priority. A loose object in the hand can have a
+// different recipient on the card. Use today's tile and chunk for either
+// resident, never a stale location from the last session.
+pub(super) fn returning_portrait(
+    residents: impl Iterator<Item = StableVoxelObjectRef>,
+    hand: Option<WorldEntityId>,
+    remembered: Option<WorldEntityId>,
+) -> Option<StableVoxelObjectRef> {
+    let mut recipient = None;
+    for resident in residents {
+        if resident.kind != StableVoxelRefKind::Creature || resident.stable_id.is_none() {
+            continue;
+        }
+        if resident.stable_id == hand {
+            return Some(resident);
+        }
+        if resident.stable_id == remembered {
+            recipient = Some(resident);
+            if hand.is_none() {
+                break;
+            }
+        }
+    }
+    recipient
+}
+
 pub(super) fn arrival_target(prepared: &Fvr04PreparedRuntimeScene, held: Option<Vec3>) -> Option<Vec3> {
     let terrain = prepared.candidate.runtime_state.terrain.as_ref().filter(|t| island::is_v2(t))?;
-    let p = held.or_else(|| prepared.creatures.creatures.first().map(|c| c.root_transform.translation))?;
+    let p = held.or_else(|| {
+        let selected = prepared.candidate.selected?;
+        prepared
+            .creatures
+            .creatures
+            .iter()
+            .find(|c| c.record.stable_ref == selected)
+            .map(|c| c.root_transform.translation)
+    })?;
     let floor = terrain.surface().height(p.x, p.z).unwrap_or(p.y);
     Some(Vec3::new(p.x, floor, p.z))
 }

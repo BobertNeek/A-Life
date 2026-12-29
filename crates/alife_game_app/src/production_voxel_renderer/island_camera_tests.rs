@@ -52,6 +52,30 @@ fn playing_a_new_island_frames_the_nursery_but_preserves_distance_presets_and_or
 }
 
 #[test]
+fn returning_portrait_uses_the_residents_current_tile_and_gives_a_carried_creature_priority() {
+    let resident = |n, x| {
+        let tile = VoxelTileCoord::new(x, 182);
+        StableVoxelObjectRef {
+            stable_id: Some(WorldEntityId(n)),
+            kind: StableVoxelRefKind::Creature,
+            tile: Some(tile),
+            chunk: VoxelChunkCoord::for_tile(16, tile),
+        }
+    };
+    let founder = resident(1, 92);
+    let child = resident(1530, 115);
+    let portrait = |held, saved| camera_navigation::returning_portrait([founder, child].into_iter(), held, saved);
+    let pear = Some(WorldEntityId(1529));
+    assert_eq!(portrait(None, child.stable_id), Some(child));
+    assert_eq!(portrait(pear, child.stable_id), Some(child));
+    assert_eq!(portrait(child.stable_id, founder.stable_id), Some(child));
+    assert_eq!(portrait(founder.stable_id, child.stable_id), Some(founder));
+    assert_eq!(portrait(None, pear), None);
+    assert_eq!(portrait(None, Some(WorldEntityId(77))), None);
+    assert_eq!(portrait(None, None), None);
+}
+
+#[test]
 fn arrival_frames_a_resident_away_from_the_coast_without_inheriting_portrait_zoom() {
     use Fvr03ProductionVoxelCameraMode::{Orbit, OrthographicIsometric};
     let target = Vec3::new(76.2, 9.8, -30.1);

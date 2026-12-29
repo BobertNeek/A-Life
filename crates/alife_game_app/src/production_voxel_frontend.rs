@@ -420,6 +420,11 @@ impl Fvr05ProductionUxSettings {
     }
 
     pub fn refresh_runtime_context(&mut self, default: &Self) {
+        // The profile is shared by several islands. Entity numbers are not.
+        // Compare only strings here, never open a path supplied by settings.
+        if self.source_save_path != default.source_save_path || self.runtime_save_path != default.runtime_save_path {
+            self.selected_stable_id = None;
+        }
         self.schema.clone_from(&default.schema);
         self.schema_version = default.schema_version;
         self.selected_profile = default.selected_profile;
@@ -1776,6 +1781,9 @@ fn resolve_launch_settings(
     let ui_settings_path = launch.interface_settings_path();
     let (mut ui_settings, ui_settings_load_error) =
         Fvr05ProductionUxSettings::load_or_recover(&ui_settings_path, default_ui);
+    if matches!(launch.world_source, ProductionWorldSource::NewGame { .. }) {
+        ui_settings.selected_stable_id = None;
+    }
     let player_settings_path = default_player_settings_path_for_launch(launch);
     let config_existed = player_settings_path.exists();
     let (mut player_settings, player_settings_recovery_notice) = PlayerSettings::load_or_recover(
@@ -2097,6 +2105,37 @@ mod tests {
                     .playback_mode(),
                 mode
             );
+        }
+    }
+
+    #[test]
+    fn remembered_portrait_belongs_only_to_the_same_reopened_island() {
+        let (fixture, mut launch) = fvr05_test_launch();
+        launch.ui_settings_path = Some(fixture.0.join("profile.json"));
+        let path = launch.interface_settings_path();
+        let diag = fvr05_test_diagnostics(&launch);
+        let meta = fvr05_test_save_metadata();
+        let mut profile = Fvr05ProductionUxSettings::default_for_launch(&launch, &diag, &meta);
+        profile.selected_stable_id = Some(1530);
+        profile.to_json_file(&path).unwrap();
+        let portrait = |launch: &ProductionVoxelLaunchConfig| {
+            let settings = resolve_launch_settings(launch, &launch.profile_id.budget(), &diag, &meta);
+            assert!(settings.ui_settings_load_error.is_none());
+            settings.ui_settings.selected_stable_id
+        };
+        assert_eq!(portrait(&launch), Some(1530));
+        launch.world_source = ProductionWorldSource::NewGame { seed: meta.deterministic_seed };
+        assert_eq!(portrait(&launch), None);
+        launch.world_source = ProductionWorldSource::LoadExisting;
+        for other_source in [true, false] {
+            let mut other = profile.clone();
+            if other_source {
+                other.source_save_path = "another-island.json".into();
+            } else {
+                other.runtime_save_path = "another-runtime.json".into();
+            }
+            other.to_json_file(&path).unwrap();
+            assert_eq!(portrait(&launch), None);
         }
     }
 

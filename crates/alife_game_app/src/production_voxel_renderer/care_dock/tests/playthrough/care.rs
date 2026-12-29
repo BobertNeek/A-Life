@@ -371,6 +371,14 @@ impl Walk {
                     .selected
                     .and_then(|r| r.stable_id)
                     .expect("resident in the portrait on Continue");
+                if w.contains_resource::<WorkshopCard>() {
+                    assert_eq!(
+                        scene(w).entity(selected).unwrap().label,
+                        workshop::NEWBORN_NAME,
+                        "returning lost the named newborn"
+                    );
+                    eprintln!("returning portrait restored {selected:?} {}", workshop::NEWBORN_NAME);
+                }
                 let p = feet(w, selected) + Vec3::Y * 0.45;
                 let at = position(w, p);
                 let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();

@@ -1309,6 +1309,7 @@ struct Fvr05OverlayGeometryCache {
 }
 struct Fvr04RuntimeSceneCandidate {
     runtime_state: Fvr04RuntimeSceneState,
+    selected: Option<StableVoxelObjectRef>,
     settings: Fvr03ProductionVoxelRendererSettings,
     visible_tiles: BTreeSet<VoxelTileCoord>,
     visible_chunks: BTreeSet<VoxelChunkCoord>,
@@ -2049,6 +2050,7 @@ fn spawn_production_scene_from_save_inner(
     let creature_settings =
         Fvr04ProductionCreatureRendererSettings::for_profile(summary.profile_id, summary.effective_population);
     let held = camera_navigation::carried_position(&save);
+    let hand = save.world.player_hold.as_ref().map(|h| h.object_id);
     let runtime_state = load_fvr04_runtime_state_from_save_inner(
         save,
         validate_assets.then_some(summary.asset_root.as_path()),
@@ -2057,8 +2059,17 @@ fn spawn_production_scene_from_save_inner(
     )?;
     let scene_assets = create_fvr04_runtime_scene_assets(app, &settings);
     let mut creature_spawn_context = Fvr04CreatureSpawnContext { settings: creature_settings };
-    let candidate = prepare_fvr04_runtime_scene_candidate(runtime_state, settings.clone(), &summary.ui_settings)?;
-    let selected = fvr04_runtime_scene_selection(&candidate.runtime_state, &candidate.visible_tiles);
+    let mut candidate = prepare_fvr04_runtime_scene_candidate(runtime_state, settings.clone(), &summary.ui_settings)?;
+    // Only a fresh launch can use the profile's portrait. Loading another
+    // world through the menu deliberately clears the previous selection.
+    if let Some(resident) = camera_navigation::returning_portrait(
+        candidate.runtime_state.creatures.iter().map(|c| c.stable_ref),
+        hand,
+        summary.ui_settings.selected_stable_id.map(WorldEntityId),
+    ) {
+        candidate.selected = Some(resident);
+    }
+    let selected = candidate.selected;
     let prepared = prepare_fvr04_runtime_scene(app.world_mut(), candidate, &mut creature_spawn_context)?;
     let arrival = camera_navigation::arrival_target(&prepared, held);
     let (mut scene, creature_scene) = spawn_fvr04_runtime_scene_candidate(app.world_mut(), prepared, &scene_assets);
@@ -2105,7 +2116,9 @@ fn spawn_production_scene_from_save_inner(
         .insert_resource(Fvr05ProductionUxStateResource::from_summary(summary))
         .insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: selected, selected })
         .insert_resource(Fvr04ProductionCreatureFollowResource {
-            enabled: summary.player_settings.gameplay.auto_follow_selection && summary.ui_settings.follow_selection,
+            enabled: summary.player_settings.gameplay.auto_follow_selection
+                && summary.ui_settings.follow_selection
+                && hand.is_none_or(|id| selected.and_then(|s| s.stable_id) == Some(id)),
             target_stable_id: selected
                 .and_then(|s| (s.kind == StableVoxelRefKind::Creature).then_some(s.stable_id).flatten()),
         });
@@ -2576,6 +2589,7 @@ fn prepare_fvr04_runtime_scene_candidate(
     let vfx_spawns =
         if runtime_state.terrain.is_some() { Vec::new() } else { fvr07_vfx_spawns(&settings, &tile_summaries_by_tile) };
     Ok(Fvr04RuntimeSceneCandidate {
+        selected: fvr04_runtime_scene_selection(&runtime_state, &visible_tiles),
         runtime_state,
         settings,
         visible_tiles,
@@ -2841,6 +2855,7 @@ fn spawn_fvr04_runtime_scene_candidate(
     let Fvr04PreparedRuntimeScene { candidate, creatures, lighting } = prepared;
     let Fvr04RuntimeSceneCandidate {
         runtime_state,
+        selected,
         settings,
         visible_tiles,
         visible_chunks,
@@ -2854,7 +2869,6 @@ fn spawn_fvr04_runtime_scene_candidate(
         vfx_spawns,
     } = candidate;
     let snapshot = &runtime_state.snapshot;
-    let selected = fvr04_runtime_scene_selection(&runtime_state, &visible_tiles);
     spawn_fvr04_prepared_lighting(world, lighting);
     if let Some(t) = runtime_state.terrain.as_ref() {
         world.insert_resource(creature_grounding::SelectedTerrain(t.clone()));
