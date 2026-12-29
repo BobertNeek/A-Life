@@ -15,6 +15,7 @@ pub(super) enum Step {
     Water,
     Fruit,
     Harvest,
+    PickEdge,
     PickUp,
     Store,
     Stored,
@@ -39,6 +40,10 @@ pub(super) fn finish(w: &World, x: f32) -> Option<u8> {
     scene(w).village_snapshot().terrain.finish.get(&alife_world::shaping::at(x, 195.)).copied()
 }
 
+fn visible_hint(w: &mut World, phrase: &str) -> bool {
+    w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(t, v)| v.get() && t.0.contains(phrase))
+}
+
 fn planted_bed(w: &World, tile: VoxelTileCoord) -> OrchardBed {
     scene(w)
         .ecology()
@@ -49,7 +54,7 @@ fn planted_bed(w: &World, tile: VoxelTileCoord) -> OrchardBed {
         .unwrap_or_else(|| panic!("planted bed missing at {tile:?}"))
 }
 
-// The survey buttons are icons, so use their accessible names instead of child text.
+// Use the same accessible action on the labeled and compact versions of the survey.
 fn survey_button(w: &mut World, label: &str) -> Vec2 {
     let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
     let (_, pose, _) = w
@@ -288,6 +293,14 @@ impl Walk {
                     return wait;
                 }
                 assert!(!paused(w));
+                // Allow the previous action receipt to finish. Leave the hand exactly
+                // where the Visit Bed click put it, including just outside the wood.
+                if !visible_hint(w, "Click the water drop on the toolbar") {
+                    if scene(w).tick().raw() < b.cycle_started.raw() + 120 {
+                        return wait;
+                    }
+                    self.missed_cues.push("no watering hint after visiting the sprouting bed");
+                }
                 shot(w, "08-orchard");
                 c.tap(KeyCode::KeyU);
                 Water
@@ -307,6 +320,17 @@ impl Walk {
                 Harvest
             }
             Harvest => {
+                assert!(paused(w));
+                if self.frames < 3 {
+                    return wait;
+                }
+                if !visible_hint(w, "Click the pear on the toolbar") {
+                    self.missed_cues.push("no harvest hint after visiting the ripening bed");
+                }
+                shot(w, "08b-ready");
+                PickEdge
+            }
+            PickEdge => {
                 assert!(paused(w));
                 let tile = self.bed.unwrap();
                 let soil = ground(w, tile.x as f32 + 0.5, tile.z as f32 + 0.5);
@@ -345,11 +369,7 @@ impl Walk {
                 let height = center.distance(position(w, soil + Vec3::Y * 1.44));
                 assert!(center.distance(size * 0.5) < size.y * 0.20, "bed off center {center:?}");
                 assert!(height > size.y * 0.08, "ripe bed too small to tend ({height} px/m)");
-                if !w
-                    .query::<(&Text, &InheritedVisibility)>()
-                    .iter(w)
-                    .any(|(t, v)| v.get() && t.0.contains("Click the pear on the toolbar"))
-                {
+                if !visible_hint(w, "Click the pear on the toolbar") {
                     self.missed_cues.push("no harvest hint over the ripe bed");
                 }
                 shot(w, "09-ripe");

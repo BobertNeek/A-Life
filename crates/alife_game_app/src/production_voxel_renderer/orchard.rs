@@ -25,15 +25,58 @@ struct Signs {
     icons: [Handle<Image>; 6],
     #[cfg(feature = "gpu-runtime")]
     bed: Option<(VoxelTileCoord, OrchardGesture)>,
+    // A brief state change cue when Visit Bed leaves the hand on nearby soil.
+    #[cfg(feature = "gpu-runtime")]
+    nearby: Option<(VoxelTileCoord, f64)>,
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn publish_bed(world: &mut World, bed: Option<(VoxelTileCoord, OrchardGesture)>) {
+    let Some(signs) = world.get_resource::<Signs>() else { return };
+    if signs.bed == bed && signs.nearby.is_none() {
+        return;
+    }
+    let hover = world.get_resource::<Fvr03ProductionVoxelSelectionResource>().and_then(|s| soil_tile(s.hovered));
+    let now = world.get_resource::<Time<Real>>().map_or(0., Time::elapsed_secs_f64);
+    let nearby = match (signs.bed, bed, hover) {
+        // Only a new action on the same plant gets a short announcement.
+        // Never extend it on a repeated frame, and dismiss it if the hand leaves.
+        (Some((old, was)), Some((tile, step @ (OrchardGesture::Water | OrchardGesture::Pick))), Some(at))
+            if old == tile
+                && was != step
+                && was != OrchardGesture::Sow
+                && at != tile
+                && at.x.abs_diff(tile.x) <= 1
+                && at.z.abs_diff(tile.z) <= 1
+                && !world
+                    .get_non_send::<ProductionGpuBrainRuntimeResource>()
+                    .is_some_and(|r| r.runtime.world().ecology().orchard_beds.iter().any(|other| other.tile == at)) =>
+        {
+            Some((at, now + 6.0))
+        }
+        (old, new, Some(at)) if old == new => signs.nearby.filter(|&(anchor, until)| anchor == at && now < until),
+        _ => None,
+    };
+    if signs.bed != bed || signs.nearby != nearby {
+        let mut signs = world.resource_mut::<Signs>();
+        signs.bed = bed;
+        signs.nearby = nearby;
+    }
 }
 
 #[cfg(feature = "gpu-runtime")]
 pub(super) fn bed_hint(world: &World) -> Option<&'static str> {
     // Match the published tool, including while the worker owns the world.
-    // Looking away, choosing another tile or moving onto UI dismisses the cue.
-    let (tile, gesture) = world.get_resource::<Signs>()?.bed?;
+    let signs = world.get_resource::<Signs>()?;
+    let (tile, gesture) = signs.bed?;
     let selection = world.get_resource::<Fvr03ProductionVoxelSelectionResource>()?;
-    if soil_tile(selection.selected)? != tile || soil_tile(selection.hovered)? != tile {
+    let at = soil_tile(selection.hovered)?;
+    if soil_tile(selection.selected)? != tile
+        || (at != tile
+            && !signs.nearby.is_some_and(|(anchor, until)| {
+                anchor == at && world.get_resource::<Time<Real>>().is_some_and(|time| time.elapsed_secs_f64() < until)
+            }))
+    {
         return None;
     }
     match gesture {
@@ -106,7 +149,7 @@ fn next_garden_step_matches_the_tool_for_the_selected_bed_under_the_hand() {
     let soil = VoxelTileCoord::new(93, 179);
     let here = Some(selected_soil(soil));
     let away = Some(selected_soil(VoxelTileCoord::new(94, 179)));
-    world.insert_resource(Signs { icons: default(), bed: Some((soil, OrchardGesture::Water)) });
+    world.insert_resource(Signs { icons: default(), bed: Some((soil, OrchardGesture::Water)), nearby: None });
     world.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: here, selected: here });
     assert!(bed_hint(&world).unwrap().contains("water drop"));
     world.resource_mut::<Signs>().bed = Some((soil, OrchardGesture::Watch));
@@ -116,6 +159,46 @@ fn next_garden_step_matches_the_tool_for_the_selected_bed_under_the_hand() {
     world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = away;
     assert_eq!(bed_hint(&world), None);
     world.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: here, selected: away });
+    assert_eq!(bed_hint(&world), None);
+}
+
+#[cfg(all(test, feature = "gpu-runtime"))]
+#[test]
+fn garden_announces_a_new_action_once_with_the_hand_parked_below_the_bed() {
+    use OrchardGesture::{Pick, Watch, Water};
+    let mut world = World::new();
+    world.insert_resource(Time::<Real>::default());
+    let tile = VoxelTileCoord::new(100, 182);
+    let seed = Some(selected_soil(tile));
+    let rail = Some(selected_soil(VoxelTileCoord::new(100, 183)));
+    world.insert_resource(Signs { icons: default(), bed: None, nearby: None });
+    world.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: rail, selected: seed });
+    let publish = |w: &mut World, step| publish_bed(w, Some((tile, step)));
+    publish(&mut world, Watch);
+    assert_eq!(bed_hint(&world), None);
+    publish(&mut world, Water);
+    assert!(bed_hint(&world).unwrap().contains("water drop"));
+    world.resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(5));
+    publish(&mut world, Water);
+    world.resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(2));
+    // The worker may own the simulation now. No further publish is needed to expire.
+    assert_eq!(bed_hint(&world), None);
+    publish(&mut world, Water);
+    assert_eq!(bed_hint(&world), None);
+    publish(&mut world, Watch);
+    publish(&mut world, Pick);
+    assert!(bed_hint(&world).unwrap().contains("pick it"));
+    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = None;
+    publish(&mut world, Pick);
+    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = rail;
+    publish(&mut world, Pick);
+    assert_eq!(bed_hint(&world), None);
+    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = seed;
+    assert!(bed_hint(&world).unwrap().contains("pick it"));
+    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered =
+        Some(selected_soil(VoxelTileCoord::new(100, 184)));
+    publish(&mut world, Watch);
+    publish(&mut world, Pick);
     assert_eq!(bed_hint(&world), None);
 }
 
@@ -230,6 +313,8 @@ pub(super) fn spawn_tool(world: &mut World, parent: Entity) {
         icons: handles,
         #[cfg(feature = "gpu-runtime")]
         bed: None,
+        #[cfg(feature = "gpu-runtime")]
+        nearby: None,
     });
 }
 
@@ -273,11 +358,7 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
         None
     };
     #[cfg(feature = "gpu-runtime")]
-    if let Some(mut signs) = world.get_resource_mut::<Signs>() {
-        if signs.bed != bed {
-            signs.bed = bed;
-        }
-    }
+    publish_bed(world, bed);
     if let Some((slot, label)) = art {
         for mut tip in world.query_filtered::<&mut Text, With<ToolTip>>().iter_mut(world) {
             ui_kit::set_text_if_changed(&mut tip, label);
