@@ -925,13 +925,15 @@ impl Walk {
             }
             RampStart(cancel) => {
                 c.button = None;
+                // Leave the card tooltip and inspect the live ground prompt.
+                c.at = position(w, ground(w, 91., 191.));
                 if self.frames < 3 {
                     return wait;
                 }
                 assert!(w.resource::<shaper::Tray>().active());
                 assert!(scene(w).village_snapshot().terrain == self.before.as_ref().unwrap().terrain);
                 assert!(visible_hint(w, "Click where the ramp starts"));
-                c.click(position(w, ground(w, 91., 191.)));
+                c.click(c.at);
                 RampEnd(cancel)
             }
             RampEnd(cancel) => {
