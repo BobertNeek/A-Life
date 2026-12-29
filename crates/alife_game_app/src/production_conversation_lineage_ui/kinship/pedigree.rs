@@ -134,7 +134,7 @@ pub(super) struct Album {
     pub(super) members: BTreeMap<u64, Member>,
     carriers: BTreeMap<u64, Vec<u64>>,
     pub(super) focus: u64,
-    pub(super) history: Vec<u64>,
+    pub(super) history: Vec<(u64, usize)>,
     pub(super) page: usize,
 }
 impl Album {
@@ -307,27 +307,30 @@ impl Album {
         if id == self.focus || !self.members.contains_key(&id) {
             return;
         }
-        if self.history.last() == Some(&id) {
-            self.history.pop();
-        } else {
-            if self.history.len() == 32 {
-                self.history.remove(0);
-            }
-            self.history.push(self.focus);
+        if self.history.last().is_some_and(|&(previous, _)| previous == id) {
+            self.back();
+            return;
         }
+        if self.history.len() == 32 {
+            self.history.remove(0);
+        }
+        let previous = self.focus;
+        self.history.push((previous, self.page));
         self.focus = id;
-        self.page = 0;
+        // When going up the tree, keep the child we came from in view.
+        self.page = self.children().iter().position(|&child| child == previous).map_or(0, |i| i / PAGE);
+    }
+    fn back(&mut self) {
+        if let Some((id, page)) = self.history.pop() {
+            self.focus = id;
+            self.page = page;
+        }
     }
     pub(super) fn activate(&mut self, action: Control) -> bool {
         let before = (self.focus, self.page);
         match action {
             Control::Visit(id) => self.visit(id),
-            Control::Back => {
-                if let Some(id) = self.history.pop() {
-                    self.focus = id;
-                    self.page = 0;
-                }
-            }
+            Control::Back => self.back(),
             Control::Earlier => self.page = self.page.saturating_sub(1),
             Control::Later => self.page = (self.page + 1).min(self.children().len().saturating_sub(1) / PAGE),
             _ => {}

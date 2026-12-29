@@ -98,6 +98,75 @@ fn kinship_pedigree_resolution_navigation_promotion_and_chronicle() {
 }
 
 #[test]
+fn mouse_visits_keep_the_youngest_child_on_the_parents_page() {
+    use alife_world::{StableVoxelObjectRef, VoxelChunkCoord, VoxelTileCoord};
+    use bevy::{
+        camera::NormalizedRenderTarget,
+        picking::{
+            backend::HitData,
+            events::{Pointer, PointerPress, PointerState},
+            hover::{HoverMap, Hovered},
+            pointer::{Location, PointerButton, PointerId},
+        },
+    };
+
+    let tile = VoxelTileCoord::new(0, 0);
+    let selected = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(WorldEntityId(1)),
+        chunk: VoxelChunkCoord::for_tile(16, tile),
+        tile: Some(tile),
+    };
+    let mut app = App::new();
+    app.init_resource::<PointerState>()
+        .init_resource::<HoverMap>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .add_message::<PointerPress>()
+        .insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: None, selected: Some(selected) })
+        .insert_resource(State { album: Album::new(family().members.into_values(), Some(1)), dirty: true, ..default() })
+        .add_systems(PreUpdate, ui_kit::update_pointer)
+        .add_systems(Update, (input, draw).chain());
+    app.update();
+
+    let mut click = |action: Control, expected| {
+        let w = app.world_mut();
+        let button = w
+            .query::<(Entity, &Control)>()
+            .iter(w)
+            .find_map(|(e, c)| (*c == action).then_some(e))
+            .unwrap_or_else(|| panic!("missing album control {action:?}"));
+        w.entity_mut(button).insert((Hovered(true), InheritedVisibility::VISIBLE));
+        let location =
+            Location { target: NormalizedRenderTarget::None { width: 420, height: 320 }, position: Vec2::ZERO };
+        w.write_message(PointerPress {
+            entity: button,
+            pointer: Pointer::new(PointerId::Mouse, location),
+            button: PointerButton::Primary,
+            hit: HitData::new(Entity::PLACEHOLDER, 0.0, None, None),
+            count: 1,
+        });
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        app.update();
+        let album = app.world().resource::<State>().album.as_ref().unwrap();
+        assert_eq!((album.focus, album.page), expected, "{action:?}");
+        assert_eq!(app.world().resource::<Fvr03ProductionVoxelSelectionResource>().selected, Some(selected));
+    };
+
+    click(Control::Later, (1, 1));
+    click(Control::Visit(6), (6, 0));
+    click(Control::Back, (1, 1));
+    click(Control::Visit(6), (6, 0));
+    click(Control::Visit(1), (1, 1));
+    click(Control::Visit(6), (6, 0));
+    // The other parent is deceased and has not been visited yet.
+    click(Control::Visit(2), (2, 1));
+    click(Control::Visit(6), (6, 0));
+}
+
+#[test]
 fn switching_windows_preserves_name_and_discards_background_requests() {
     let mut world = World::new();
     let primary = world.spawn((Window::default(), PrimaryWindow)).id();
