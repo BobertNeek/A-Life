@@ -31,6 +31,115 @@ fn keyboard_can_open_and_cancel_without_a_pointer_on_the_island() {
 }
 
 #[test]
+fn shaper_wheel_routes_compact_tiles_and_world_zoom_once() {
+    use bevy::input::mouse::{
+        MouseScrollUnit::{Line, Pixel},
+        MouseWheel,
+    };
+    let mut app = app();
+    app.add_message::<MouseWheel>()
+        .insert_resource(bevy::ui::UiScale(2.))
+        .add_systems(Update, camera_navigation::zoom_camera.after(input));
+    let w = app.world_mut();
+    let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+    let camera = w
+        .spawn((
+            Projection::Orthographic(OrthographicProjection::default_3d()),
+            Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::OrthographicIsometric },
+        ))
+        .id();
+    let zoom = |app: &App| match app.world().get::<Projection>(camera).unwrap() {
+        Projection::Orthographic(p) => p.scale,
+        _ => unreachable!(),
+    };
+    let at = |app: &App, action| {
+        tray::layout(app.world().resource::<Tray>(), Vec2::new(640., 360.))
+            .into_iter()
+            .find(|tile| tile.action == Some(action))
+            .unwrap()
+            .rect
+            .center()
+            * 2.
+    };
+    let wheel = |app: &mut App, point, unit, y| {
+        let w = app.world_mut();
+        w.get_mut::<Window>(window).unwrap().set_cursor_position(Some(point));
+        w.write_message(MouseWheel { window, unit, x: 0., y, phase: bevy::input::touch::TouchPhase::Moved });
+    };
+
+    // The worker can see a new cursor before the first Shaper hover update.
+    assert!(camera_navigation_only_between_ticks(app.world_mut()));
+    let shortcut = at(&app, Action::Toggle);
+    wheel(&mut app, shortcut, Line, -1.);
+    drive_camera_between_ticks(app.world_mut());
+    assert_eq!(zoom(&app), 1.);
+    app.update();
+    assert_eq!(zoom(&app), 1.);
+    {
+        let mut t = app.world_mut().resource_mut::<Tray>();
+        t.act(Action::Toggle);
+        t.act(Action::Tool(Tool::Build(3)));
+        t.picked = Some(42);
+        t.yaw = 1.25;
+    }
+    let card = at(&app, Action::Tool(Tool::Build(0)));
+    let arrow = at(&app, Action::Previous);
+    let undo = at(&app, Action::Undo);
+    let gutter = (undo + at(&app, Action::Redo)) * 0.5;
+    for (point, unit, y, page) in [
+        (card, Line, -1., 1),
+        (card, Line, -1., 2),
+        // Only Cairn occupies the middle. Keep the pointer over the empty
+        // first column to scroll back without hunting for a card.
+        (card, Line, 1., 1),
+        (arrow, Line, 1., 0),
+        (card, Pixel, -40., 0),
+        (card, Pixel, -60., 1),
+        (arrow, Pixel, -800., 1),
+        (undo, Line, 1., 1),
+    ] {
+        wheel(&mut app, point, unit, y);
+        app.update();
+        let t = app.world().resource::<Tray>();
+        assert_eq!((t.page, t.tool, t.picked, t.yaw), (page, Tool::Build(3), Some(42), 1.25));
+        assert_eq!(zoom(&app), 1.);
+    }
+    let hud = app.world_mut().spawn(UiPointer::Hovered).id();
+    wheel(&mut app, arrow, Line, 1.);
+    app.update();
+    assert_eq!(app.world().resource::<Tray>().page, 1);
+    assert_eq!(zoom(&app), 1.);
+    let _ = app.world_mut().despawn(hud);
+    wheel(&mut app, gutter, Line, 1.);
+    app.update();
+    assert!(zoom(&app) < 1.);
+    let before = zoom(&app);
+    app.insert_resource(settings_runtime::GamepadWorldInput { zoom_delta: 1., ..default() });
+    wheel(&mut app, undo, Line, -1.);
+    app.update();
+    assert!(zoom(&app) < before);
+    app.world_mut().remove_resource::<settings_runtime::GamepadWorldInput>();
+    let before = zoom(&app);
+
+    // A queued dab still belongs to the worker even after crossing the tray.
+    let queued = Some((Vec3::new(92., 0., 195.), true));
+    {
+        let mut t = app.world_mut().resource_mut::<Tray>();
+        t.act(Action::Tab(Tab::Sculpt));
+        t.down = true;
+        t.queued = queued;
+    }
+    let sculpt = at(&app, Action::Tool(Tool::Brush(Brush::Raise)));
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().clear();
+    wheel(&mut app, sculpt, Line, -1.);
+    app.update();
+    let t = app.world().resource::<Tray>();
+    assert_eq!((t.page, t.queued), (0, queued));
+    assert_eq!(zoom(&app), before);
+}
+
+#[test]
 fn a_compact_picker_owns_the_shaper_corner_until_closed() {
     let mut app = app();
     app.init_resource::<care_dock::State>().insert_resource(bevy::ui::UiScale(2.));
@@ -428,6 +537,153 @@ fn island_world() -> alife_world::HeadlessWorld {
 }
 
 #[test]
+fn moving_a_kiln_names_only_the_visible_unchanged_studio_and_keeps_the_move_armed() {
+    let world = island_world();
+    let village = world.village_snapshot();
+    let (&studio_id, studio) = village.pieces.iter().find(|(_, p)| p.kind == "studio").unwrap();
+    let (&kiln_id, kiln) = village.pieces.iter().find(|(_, p)| p.kind == "egg_incubator_cradle").unwrap();
+    // The moving piece itself and its permitted Pavilion host are never blockers.
+    let (&pavilion_id, pavilion) = village.pieces.iter().find(|(_, p)| p.kind == "hearth_pavilion").unwrap();
+    assert!(!world.placement_blocked_by(kiln, Some(kiln_id), kiln_id));
+    let nested = Piece { x: pavilion.x, z: pavilion.z, ..kiln.clone() };
+    assert!(!world.placement_blocked_by(&nested, Some(kiln_id), pavilion_id));
+    let y = world.terrain().unwrap().surface().height(studio.x, studio.z).unwrap();
+    let at = Vec3::new(studio.x, y, studio.z);
+    let camera = Transform::from_translation(at + Vec3::Y * 15.).looking_at(at, Vec3::NEG_Z);
+    for (obscured, stale, expected) in [
+        (false, false, "Overlaps Studio"),
+        (true, false, "Overlaps another structure"),
+        (false, true, "Overlaps another structure"),
+    ] {
+        let mut app = path_app(studio.x, true);
+        let w = app.world_mut();
+        *w.query_filtered::<&mut GlobalTransform, With<Fvr03ProductionVoxelCamera>>().single_mut(w).unwrap() =
+            GlobalTransform::from(camera);
+        let mut displayed = village.clone();
+        if stale {
+            Arc::make_mut(&mut displayed).pieces.get_mut(&studio_id).unwrap().x += 0.25;
+        }
+        models::publish(w, Some(displayed));
+        let mut bodies = vec![];
+        if obscured {
+            let mut walker = world.entity(world.entity_id("walker").unwrap()).unwrap().clone();
+            walker.position = Vec3f::new(at.x, at.y + 4., at.z);
+            bodies.push(walker);
+        }
+        w.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(
+            LiveBrainPresentationFrame::try_new(vec![], world.tick(), bodies).unwrap(),
+        ));
+        let mut t = w.resource_mut::<Tray>();
+        t.act(Action::Tool(Tool::Move));
+        t.aim(&world, Vec3::new(kiln.x, 0., kiln.z), true, false);
+        assert_eq!(t.picked, Some(kiln_id));
+        left_edge(w, true);
+        left_edge(w, false);
+        app.update();
+        let w = app.world_mut();
+        let mut t = w.resource_mut::<Tray>();
+        assert!(t.queued.is_some());
+        assert!(t.actions(&world).is_empty());
+        let (p, valid) = t.preview.as_ref().unwrap();
+        assert!(!*valid && p.kind == kiln.kind);
+        assert_eq!(world.preview_piece(p, t.picked), Err("Overlaps another structure"));
+        assert_eq!(t.picked, Some(kiln_id));
+        assert_eq!(t.status, expected);
+        assert_eq!(tray::hint_at(&t, Vec2::new(640., 360.)), format!("Moving Kiln\n{expected}"));
+        let reason = t.blocked_placement.take().unwrap();
+        let tool = t.tool;
+        notice::blocked(&mut w.commands(), tool, &reason);
+        w.flush();
+        assert_eq!(w.query::<&Text>().single(w).unwrap().0, format!("Can't place here. {expected}."));
+        assert_eq!(world.village_snapshot(), village);
+    }
+}
+
+#[test]
+fn bridge_can_span_the_river_but_cannot_land_an_end_in_it() {
+    let world = island_world();
+    let village = world.village_snapshot();
+    let (&id, bridge) = village.pieces.iter().find(|(_, p)| p.kind == "wooden_bridge").unwrap();
+    let i = STRUCTURES.iter().position(|&k| k == bridge.kind).unwrap();
+    let mut t = Tray { open: true, tool: Tool::Build(i), picked: Some(id), yaw: bridge.yaw, ..default() };
+    let center = Vec3::new(bridge.x, 0., bridge.z);
+    assert!(world.island_water_at(center.x, center.z).is_some());
+    t.aim(&world, center, false, false);
+    assert!(matches!(t.preview, Some((_, true))));
+    let shifted = center + Vec3::X * bridge.extent()[0];
+    t.aim(&world, shifted, false, false);
+    assert_eq!(world.preview_piece(&t.preview.as_ref().unwrap().0, Some(id)), Err("Needs dry footing"));
+    assert_eq!(t.status, "Set both ends on dry land");
+    t.aim(&world, shifted, true, false);
+    assert_eq!(t.blocked_placement.as_deref(), Some(t.status.as_str()));
+    assert!(t.actions(&world).is_empty());
+}
+
+#[test]
+fn a_small_pool_inside_an_otherwise_clear_footprint_identifies_water_at_the_center() {
+    let mut world = island_world();
+    let i = STRUCTURES.iter().position(|&k| k == "studio").unwrap();
+    let mut t = Tray { open: true, tool: Tool::Build(i), ..default() };
+    let at = (75..=105)
+        .flat_map(|x| (182..=205).map(move |z| Vec3::new(x as f32, 0., z as f32)))
+        .find(|&pos| {
+            t.aim(&world, pos, false, false);
+            matches!(t.preview, Some((_, true)))
+        })
+        .unwrap();
+    world
+        .shape_island(Shape::Paint {
+            tool: Brush::Water,
+            center: [at.x, at.z],
+            radius: 1.25,
+            strength: 1.5,
+            softness: 0.5,
+            target: 0.,
+        })
+        .unwrap();
+    assert!(world.island_water_at(at.x, at.z).is_some());
+    t.aim(&world, at, true, false);
+    assert_eq!(world.preview_piece(&t.preview.as_ref().unwrap().0, None), Err("Under water"));
+    assert_eq!(t.status, "Water at the center");
+    assert_eq!(t.blocked_placement.as_deref(), Some(t.status.as_str()));
+    assert!(t.actions(&world).is_empty());
+}
+
+#[test]
+fn a_dry_terrain_obstacle_is_not_water_at_the_center_or_corner() {
+    use alife_world::{TerrainData, WorldTerrain};
+    // The Island v2 bake has no obstacle boxes. Exercise the shared terrain
+    // validator with a dry solid narrower than the Studio's footprint.
+    let mut world = HeadlessWorld::new(42);
+    let data = TerrainData {
+        width: 2,
+        depth: 2,
+        origin_x: -10.,
+        origin_z: -10.,
+        spacing: 20.,
+        heights: vec![2.; 4],
+        obstacles: vec![[-0.1, -0.1, 0.1, 0.1, 2., 4.]],
+        water_level: None,
+    };
+    world.enable_terrain_for_new_game(WorldTerrain::new(data, default()).unwrap(), Vec3f::ZERO).unwrap();
+    let i = STRUCTURES.iter().position(|&k| k == "studio").unwrap();
+    for (at, raw, expected) in [
+        (Vec3::ZERO, "Under water", "Obstacle at the center"),
+        (Vec3::new(2.15, 0., 1.7), "Needs dry footing", "Corners need clear, dry land"),
+    ] {
+        let mut t = Tray { open: true, tool: Tool::Build(i), ..default() };
+        t.aim(&world, at, false, false);
+        let (piece, valid) = t.preview.as_ref().unwrap();
+        assert!(!*valid && world.island_water_at(piece.x, piece.z).is_none());
+        assert_eq!(world.preview_piece(piece, None), Err(raw));
+        assert_eq!(t.status, expected);
+        t.aim(&world, at, true, false);
+        assert_eq!(t.blocked_placement.as_deref(), Some(expected));
+        assert!(t.actions(&world).is_empty());
+    }
+}
+
+#[test]
 fn history_feedback_ends_with_the_next_stroke_or_exit_but_a_workshop_message_survives() {
     use bevy::ecs::system::RunSystemOnce;
     let mut app = app();
@@ -507,9 +763,7 @@ fn a_building_keeps_showing_real_progress_after_the_hand_lets_go() {
 fn advance_grow(tray: &mut Tray, world: &mut HeadlessWorld, seconds: f32) -> String {
     let step = tray.watch_growth(world);
     world.advance_shaping(seconds, None, tray.growth).unwrap();
-    if let Some(tending) = &mut tray.tending {
-        tending.finish_growth(&world.village_snapshot(), world, step);
-    }
+    tray.finish_growth(&world.village_snapshot(), world, step);
     tray::hint(tray)
 }
 
@@ -562,6 +816,57 @@ fn grow_shows_the_witnessed_acorn_through_release_but_never_replays_it() {
         tray.step_history(request, world.village_snapshot(), |v| world.restore_village(v));
         assert_eq!(world.entity_id(&label).is_some(), action == Action::Redo);
         assert!(!advance_grow(&mut tray, &mut world, 0.1).contains("dropped"));
+    }
+}
+
+#[test]
+fn grow_held_stem_keeps_only_its_own_acorn_across_maturity_and_release() {
+    let mut initial = island_world();
+    let (mut first, older, a) = plant_clear(&mut initial, "hearth_oak");
+    for _ in 0..2 {
+        advance_grow(&mut first, &mut initial, 0.2);
+    }
+    let (_, younger, b) = plant_clear(&mut initial, "hearth_oak");
+    let shown = initial.village_snapshot();
+    for (tree, base, mature) in [(older, a, 6), (younger, b, 8)] {
+        let mut world = initial.clone();
+        // Stem press, then a stationary ray onto soil near the root as
+        // the camera pulls back. No fresh mesh hit to replace the cache.
+        let mut tray = Tray {
+            open: true,
+            tab: Tab::Grow,
+            tool: Tool::Grow(0),
+            radius: a.distance(b) + 0.5,
+            down: true,
+            tend_only: true,
+            root_hit: Some((base.xz(), shown.revision, Some(tree))),
+            ..default()
+        };
+        tray.aim(&world, base, true, false);
+        let soil = base + Vec3::X * 0.03;
+        let label = format!("village-fruit-{tree}");
+        for frame in 1..=11 {
+            if frame > 1 {
+                tray.aim(&world, soil, false, false);
+            }
+            assert!(tray.actions(&world).is_empty());
+            let hint = advance_grow(&mut tray, &mut world, 0.2);
+            assert!(tray.down && tray.tend_only);
+            if frame < mature {
+                assert!(hint.contains("% grown\nKeep holding"), "{hint}");
+                assert!(world.entity_id(&label).is_none() && tray.landing().is_none());
+            } else {
+                assert_eq!(hint, "Acorn dropped / Release");
+                let tag = tray.tending.as_ref().unwrap().dropped.unwrap();
+                assert_eq!((tag.plant, tag.id), (tree, world.entity_id(&label).unwrap()));
+                assert_eq!(tag.at, world.entity(tag.id).unwrap().position);
+            }
+        }
+        let tag = tray.landing().unwrap();
+        tray.reset();
+        tray.aim(&world, soil, false, false);
+        assert_eq!(advance_grow(&mut tray, &mut world, 0.1), "Acorn dropped / Esc then drag");
+        assert!(tray.landing() == Some(tag));
     }
 }
 

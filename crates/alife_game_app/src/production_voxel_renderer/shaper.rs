@@ -12,6 +12,7 @@ mod models;
 pub(super) mod notice;
 mod selection;
 mod tray;
+pub(super) use tray::WheelInput;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
@@ -169,6 +170,7 @@ pub(super) struct Tray {
     open: bool,
     toggle_key: &'static str,
     block: bool,
+    wheel_idle: bool,
     right: Option<RightDrag>,
     turn_end: Option<(Vec2, Vec2)>,
     tab: Tab,
@@ -187,7 +189,8 @@ pub(super) struct Tray {
     pointer: Option<Vec3>,
     preview: Option<(Piece, bool)>,
     status: String,
-    blocked_placement: Option<&'static str>,
+    blocked_placement: Option<String>,
+    placement_hit: Option<selection::Pick>,
     down: bool,
     stroke: bool,
     last: Option<Vec3>,
@@ -221,6 +224,7 @@ impl Default for Tray {
             open: false,
             toggle_key: "F9",
             block: false,
+            wheel_idle: false,
             right: None,
             turn_end: None,
             tab: Tab::Build,
@@ -240,6 +244,7 @@ impl Default for Tray {
             preview: None,
             status: String::new(),
             blocked_placement: None,
+            placement_hit: None,
             down: false,
             stroke: false,
             last: None,
@@ -387,6 +392,7 @@ impl Tray {
     fn clear_status(&mut self) {
         self.status.clear();
         self.blocked_placement = None;
+        self.placement_hit = None;
         self.tending = None;
         self.root_hit = None;
         self.handoff = None;
@@ -426,6 +432,7 @@ impl Tray {
         self.clear_status();
     }
     fn interrupt(&mut self) {
+        self.wheel_idle = false;
         self.clear_gestures();
         self.reset_clock();
     }
@@ -638,6 +645,26 @@ impl Tray {
         true
     }
 
+    fn placement_reason(&mut self, world: &HeadlessWorld, p: &Piece, moving: Option<u64>, reason: &str) -> String {
+        match reason {
+            "Overlaps another structure" => {
+                let v = world.village_snapshot();
+                self.placement_hit
+                    .take()
+                    .and_then(|hit| hit.resolve(&v))
+                    .filter(|&id| world.placement_blocked_by(p, moving, id))
+                    .map_or_else(|| reason.into(), |id| format!("Overlaps {}", tray::name(&v.pieces[&id].kind)))
+            }
+            "Needs dry footing" if p.kind == "wooden_bridge" => "Set both ends on dry land".into(),
+            "Needs dry footing" => "Corners need clear, dry land".into(),
+            "Under water" if world.island_water_at(p.x, p.z).is_some() => "Water at the center".into(),
+            "Under water" if world.terrain().is_some_and(|t| t.surface().obstacle_at(p.x, p.z, 0.2)) => {
+                "Obstacle at the center".into()
+            }
+            _ => reason.into(),
+        }
+    }
+
     fn aim(&mut self, world: &alife_world::HeadlessWorld, pos: Vec3, press: bool, alternate: bool) {
         self.pointer = Some(pos);
         let center = [pos.x, pos.z];
@@ -655,7 +682,7 @@ impl Tray {
                 }
                 let check = world.preview_piece(&p, self.picked);
                 self.preview = Some((p.clone(), check.is_ok()));
-                if (!self.down || press) && self.firing.is_none() {
+                if press || self.firing.is_none() {
                     self.status = match check {
                         Ok(n) if self.picked.is_some() => {
                             format!("Move {}   /   Clears {}   /   Click to set", tray::name(&p.kind), n)
@@ -669,14 +696,17 @@ impl Tray {
                                 format!("{name} / Clears {n} / Click to place")
                             }
                         }
-                        Err(e) => e.into(),
+                        Err(e) => self.placement_reason(world, &p, self.picked, e),
                     };
                 }
                 if press {
                     match check {
                         Ok(_) => self.pending = Some(Shape::Place(p, self.picked)),
-                        Err(reason) => self.blocked_placement = Some(reason),
+                        Err(_) => self.blocked_placement = Some(self.status.clone()),
                     }
+                }
+                if !press || check.is_err() {
+                    self.placement_hit = None;
                 }
             }
             Tool::Remove | Tool::Move | Tool::Copy => {
@@ -1071,6 +1101,7 @@ fn input(
         t.block = false;
         return;
     };
+    t.wheel_idle = false;
     // Desktop can present several frames between authoritative updates.
     let now = time.elapsed_secs_f64();
     let dt = t.last_update.replace(now).map_or(0., |last| clamp_step_seconds(now - last));
@@ -1265,6 +1296,16 @@ fn input(
             t.pointer = None;
             t.preview = None;
             t.leave_root();
+            // Zoom runs after input and edit. Don't let a wheel sample become
+            // a second action after a click, a camera gesture or a queued stroke.
+            t.wheel_idle = t.open
+                && !right
+                && !pressed
+                && mouse.get_pressed().next().is_none()
+                && mouse.get_just_released().next().is_none()
+                && t.queued.is_none()
+                && t.release.is_none()
+                && t.pending.is_none();
             // Crossing UI ends the stroke. Never join the points on opposite
             // sides of the tray, even if the mouse stays down throughout.
             if t.down || finishing {
@@ -1405,7 +1446,8 @@ fn input(
             // A tap delivered with its release places once without starting a hold.
             t.down = left || matches!(t.tool, Tool::Brush(_) | Tool::Grow(_));
         }
-        if shift != t.alternate && matches!(t.tool, Tool::Grow(_) | Tool::Brush(_)) {
+        // Shift can already be up on the frame after a quick erase tap.
+        if shift != t.alternate && matches!(t.tool, Tool::Grow(_) | Tool::Brush(_)) && !path_noop(&t.status) {
             t.clear_status();
         }
         t.alternate = shift;
@@ -1416,6 +1458,14 @@ fn input(
             // Preserve the exact off-grid root across the queued button-down.
             t.root_hit = Some((base.xz(), revision, Some(id)));
             t.tend_only |= pressed;
+        }
+        if matches!(t.tool, Tool::Build(_)) && (pressed || (runtime.is_some() && t.firing.is_none())) {
+            // Keep the ordinary Move pick as evidence only. Its wall/roof hit
+            // must never replace the ground target, including on a queued tap.
+            let world = runtime.as_ref().map(|r| r.runtime.world());
+            t.placement_hit = pointer.stage.as_ref().and_then(|s| s.village.clone()).map(|v| {
+                selection::sample(v, surface, ray, ground, pointer.frame.as_deref(), &pointer.surface, world).0
+            });
         }
         if let Some(r) = runtime {
             t.aim(r.runtime.world(), pos, pressed, shift);
@@ -1452,13 +1502,39 @@ impl Tray {
             }
             return None;
         }
-        if tending.plants.is_empty() || tending.percent == 100 {
+        // A later completion nearby can change the revision while the
+        // player is still holding a mature root.
+        let watching_root = self.tend_only && (!v.growth.is_empty() || !v.forming.is_empty());
+        if tending.plants.is_empty() || (tending.percent == 100 && !watching_root) {
             return None;
         }
         // Object IDs increase on spawn. Borrow the ordered map's last key
         // before advance_shaping, even when the simulation tick is paused.
         let last_entity = world.object_snapshot_map().last_key_value().map_or(0, |(&id, _)| id);
         Some(GrowthStep { village: v.clone(), last_entity })
+    }
+
+    fn finish_growth(&mut self, v: &Village, world: &HeadlessWorld, step: Option<GrowthStep>) {
+        let Some(tending) = &mut self.tending else { return };
+        // Maturity bumps the design revision. Carry an established hit
+        // across this advance only, never across a restore or queued press.
+        if let (Some(before), Some(root), Some((_, revision, Some(id)))) =
+            (step.as_ref(), &tending.root, &mut self.root_hit)
+        {
+            if self.tend_only
+                && self.last.is_some()
+                && *revision == before.village.revision
+                && *revision != v.revision
+                && *id == root.id
+                && v.pieces.get(id).is_some_and(|p| before.village.pieces.get(id) == Some(p))
+            {
+                *revision = v.revision;
+            }
+        }
+        tending.finish_growth(v, world, step);
+        if tending.landing().is_some() {
+            self.handoff = None;
+        }
     }
 
     fn follow_growth(&mut self, v: &Village) {
@@ -1549,6 +1625,10 @@ impl Tray {
     }
 }
 
+fn path_noop(reason: &str) -> bool {
+    matches!(reason, "No path here" | "Path already here")
+}
+
 fn edit(
     mut commands: Commands,
     mut t: ResMut<Tray>,
@@ -1572,12 +1652,12 @@ fn edit(
     }
     let actions = t.actions(rt.world());
     if let Some(reason) = t.blocked_placement.take() {
-        notice::blocked(&mut commands, t.tool, reason);
+        notice::blocked(&mut commands, t.tool, &reason);
     }
     let mut actions = actions.into_iter();
     while let Some(a) = actions.next() {
         let building = match &a {
-            Shape::Place(p, _) => Some(tray::name(&p.kind)),
+            Shape::Place(p, moving) => Some((p.clone(), *moving)),
             _ => None,
         };
         let path = matches!(&a, Shape::Path { .. });
@@ -1609,7 +1689,9 @@ fn edit(
                 } else if place && !t.repeat {
                     t.tool = Tool::Move;
                 }
-                if let Some(name) = building {
+                if let Some((p, _)) = building {
+                    t.placement_hit = None;
+                    let name = tray::name(&p.kind);
                     let message = if moved {
                         format!("{name} moved.")
                     } else {
@@ -1620,13 +1702,14 @@ fn edit(
             }
             // Retracing a finished section is harmless. Keep dragging and
             // retain the one undo entry for the portion which did change.
-            Err("No path here" | "Path already here")
-                if path && (t.stroke || matches!(actions.as_slice(), [Shape::Path { .. }])) => {}
+            Err(e) if path && path_noop(e) && (t.stroke || matches!(actions.as_slice(), [Shape::Path { .. }])) => {}
             Err(e) => {
-                if building.is_some() {
-                    notice::placement(&mut commands, t.tool, format!("Can't place here. {e}."));
-                }
                 t.rejected(e);
+                if let Some((p, moving)) = building {
+                    t.status = t.placement_reason(rt.world(), &p, moving, e);
+                    t.preview = Some((p, false));
+                    notice::blocked(&mut commands, t.tool, &t.status);
+                }
                 break;
             }
         }
@@ -1641,12 +1724,7 @@ fn edit(
     }
     if let Some(v) = rt.world().island_dressing_state().and_then(|s| s.village.as_ref()) {
         t.clay = v.clay;
-        if let Some(tending) = &mut t.tending {
-            tending.finish_growth(v, rt.world(), step);
-            if tending.landing().is_some() {
-                t.handoff = None;
-            }
-        }
+        t.finish_growth(v, rt.world(), step);
         if let Some(id) = t.firing {
             let progress = v.progress(id);
             t.status = if progress >= 1. {

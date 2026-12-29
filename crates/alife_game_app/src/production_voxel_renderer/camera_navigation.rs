@@ -440,6 +440,7 @@ fn apply_zoom(
     time: Option<Res<Time>>,
     follow: Option<Res<Fvr04ProductionCreatureFollowResource>>,
     ui: bevy::prelude::Query<&UiPointer>,
+    #[cfg(feature = "production-voxel-frontend")] mut shaper: shaper::WheelInput,
     mut cameras: bevy::prelude::Query<
         (&mut Projection, Option<&Camera>, Option<&mut Transform>),
         With<Fvr03ProductionVoxelCamera>,
@@ -450,10 +451,19 @@ fn apply_zoom(
         return;
     };
     let scale_factor = window.resolution.base_scale_factor();
+    #[cfg(feature = "production-voxel-frontend")]
+    let mut pixel = false;
     let wheel_delta: f32 = wheel
         .read()
         .filter(|e| e.window == window_entity && window.focused)
-        .filter_map(|e| scroll_lines(e, scale_factor))
+        .filter_map(|e| {
+            let lines = scroll_lines(e, scale_factor)?;
+            #[cfg(feature = "production-voxel-frontend")]
+            if lines != 0. && e.unit == MouseScrollUnit::Pixel {
+                pixel = true;
+            }
+            Some(lines)
+        })
         .sum();
     let kbm_zoom = settings.as_deref().map_or(1.0, |s| {
         let k = &s.live_preview().kbm;
@@ -470,6 +480,13 @@ fn apply_zoom(
         return;
     }
     let over_ui = ui.iter().any(|i| *i != UiPointer::None);
+    // Shaper tiles use Pickable::IGNORE. Route the same normalized sample once,
+    // including when only the camera runs between simulation ticks.
+    #[cfg(feature = "production-voxel-frontend")]
+    let over_ui = over_ui
+        || (wheel_delta != 0.
+            && terrain.as_ref().is_some_and(|t| island::is_v2(&t.0))
+            && shaper.capture(window, travel.dock.as_deref(), wheel_delta, pixel));
     for (mut projection, view, pose) in &mut cameras {
         let wheel_inside = !over_ui
             && view.is_none_or(|c| {

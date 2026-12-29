@@ -44,7 +44,7 @@ pub(crate) struct Notice {
 enum Kind {
     Workshop,
     History,
-    Placement { tool: Tool, blocked: bool },
+    Placement { tool: Tool, blocked: Option<String> },
     StudioBall { ball: WorldEntityId, action: String, hints: bool },
 }
 
@@ -57,11 +57,11 @@ pub(super) fn history(commands: &mut Commands, label: &str) {
 }
 
 pub(super) fn placement(commands: &mut Commands, tool: Tool, label: String) {
-    enqueue(commands, label, Kind::Placement { tool, blocked: false });
+    enqueue(commands, label, Kind::Placement { tool, blocked: None });
 }
 
 pub(super) fn blocked(commands: &mut Commands, tool: Tool, reason: &str) {
-    enqueue(commands, format!("Can't place here. {reason}."), Kind::Placement { tool, blocked: true });
+    enqueue(commands, format!("Can't place here. {reason}."), Kind::Placement { tool, blocked: Some(reason.into()) });
 }
 
 pub(in crate::production_voxel_renderer) fn studio_ball(
@@ -275,7 +275,10 @@ pub(in crate::production_voxel_renderer) fn fade(
             Kind::History => !tray.active() || tray.down || tray.stroke,
             Kind::Placement { tool, blocked } => {
                 !tray.active()
-                    || (*blocked && matches!(tray.preview, Some((_, true))))
+                    || blocked.as_ref().is_some_and(|reason| match &tray.preview {
+                        Some((_, valid)) => *valid || (!tray.status.is_empty() && &tray.status != reason),
+                        None => false,
+                    })
                     || tray.tab != Tab::Build
                     || tray.tool != *tool
                     || ctx.menu.as_deref().is_some_and(menu::captures_input_state)
@@ -313,17 +316,23 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_site_warning_yields_to_a_valid_preview_even_when_the_same_card_stays_selected() {
+    fn a_bad_site_warning_yields_to_a_different_blocker_or_a_valid_preview_on_the_same_card() {
         let mut w = World::new();
         w.init_resource::<Time<Real>>();
         let tool = Tool::Build(3);
         let piece = Piece { kind: "studio".into(), x: 90., z: 194., yaw: 0., scale: 1., born: 0 };
         w.insert_resource(Tray { open: true, tool, preview: Some((piece.clone(), false)), ..default() });
         w.init_resource::<hearthling::ferracotta::kiln::Kiln>();
-        blocked(&mut w.commands(), tool, "Under water");
+        w.resource_mut::<Tray>().status = "Overlaps Kiln".into();
+        blocked(&mut w.commands(), tool, "Overlaps Kiln");
         w.flush();
         w.run_system_once(fade).unwrap();
-        assert_eq!(w.query::<&Text>().single(&w).unwrap().0, "Can't place here. Under water.");
+        assert_eq!(w.query::<&Text>().single(&w).unwrap().0, "Can't place here. Overlaps Kiln.");
+        w.resource_mut::<Tray>().status = "Overlaps Shrine".into();
+        w.run_system_once(fade).unwrap();
+        assert!(w.query::<&Notice>().iter(&w).next().is_none());
+        blocked(&mut w.commands(), tool, "Overlaps Shrine");
+        w.flush();
         w.resource_mut::<Tray>().preview = Some((piece, true));
         w.run_system_once(fade).unwrap();
         assert!(w.query::<&Notice>().iter(&w).next().is_none());

@@ -59,6 +59,7 @@ pub(super) fn name(kind: &str) -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum Style {
     Panel,
+    CardRow,
     Mode,
     Item,
     Button,
@@ -245,7 +246,12 @@ impl Tending {
 
 #[cfg(test)]
 pub(super) fn hint(t: &Tray) -> String {
-    layout(t, Vec2::new(1920., 1080.)).into_iter().find(|b| b.style == Style::Hint).unwrap().label
+    hint_at(t, Vec2::new(1920., 1080.))
+}
+
+#[cfg(test)]
+pub(super) fn hint_at(t: &Tray, size: Vec2) -> String {
+    layout(t, size).into_iter().find(|b| b.style == Style::Hint).unwrap().label
 }
 
 // A compact satchel extends across the corner shortcut. The same decision
@@ -255,6 +261,63 @@ pub(super) fn interactive_layout(t: &Tray, size: Vec2, dock: Option<&care_dock::
         return Vec::new();
     }
     layout(t, size)
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(in crate::production_voxel_renderer) struct WheelInput<'w, 's> {
+    tray: Option<ResMut<'w, Tray>>,
+    ui: Option<Res<'w, bevy::ui::UiScale>>,
+    hand: Option<Res<'w, god_hand::HandInteraction>>,
+    kiln: Option<Res<'w, hearthling::ferracotta::kiln::Kiln>>,
+    studio: Option<Res<'w, StudioSession>>,
+    scroll: Local<'s, Option<(Tab, f64, f32)>>,
+}
+
+impl WheelInput<'_, '_> {
+    pub(in crate::production_voxel_renderer) fn capture(
+        &mut self,
+        window: &Window,
+        dock: Option<&care_dock::State>,
+        lines: f32,
+        pixel: bool,
+    ) -> bool {
+        let Some(t) = self.tray.as_deref_mut() else { return false };
+        let Some(at) = window.cursor_position() else { return false };
+        if self.hand.as_ref().is_some_and(|h| h.held.is_some())
+            || self.kiln.as_ref().is_some_and(|k| k.active())
+            || self.studio.as_deref().is_some_and(StudioSession::is_open)
+        {
+            return false;
+        }
+        let scale = self.ui.as_ref().map_or(1., |s| s.0);
+        let layout = interactive_layout(t, window.size() / scale, dock);
+        // Keep the whole card row scrollable. On the last page, the cursor
+        // often stays where a full page had an item (e.g. Pavilion → Cairn).
+        let hit = |b: &Tile| b.rect.contains(at / scale);
+        let previous = self.scroll.take();
+        if !layout.iter().any(|b| b.style == Style::CardRow && hit(b))
+            || pages(t.tab) == 1
+            || !lines.is_finite()
+            || !t.wheel_idle
+        {
+            return layout.iter().any(hit);
+        }
+        // A touchpad can send dozens of samples, including inertia, per swipe.
+        // Accumulate one logical line and latch until quiet or direction reversal.
+        if pixel || lines.abs() < 1. {
+            let now = t.last_update.unwrap_or_default();
+            let prior = previous
+                .filter(|&(tab, last, sum)| tab == t.tab && now - last < 0.2 && sum.signum() == lines.signum())
+                .map_or(0., |(_, _, sum)| sum);
+            let sum = (prior + lines).clamp(-1., 1.);
+            *self.scroll = Some((t.tab, now, sum));
+            if prior.abs() == 1. || sum.abs() < 1. {
+                return true;
+            }
+        }
+        t.act(if lines > 0. { Action::Previous } else { Action::Page });
+        true
+    }
 }
 
 pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
@@ -332,7 +395,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     }
     let width = if page_count > 1 { 720. } else { 564. };
     let x = (WIDTH - width) * 0.5;
-    add(x, 53., width, 78., Panel, "", "", None, false, "");
+    add(x, 53., width, 78., CardRow, "", "", None, false, "");
     if page_count > 1 {
         add(6., 60., 40., 64., Button, "", "back", Some(Action::Previous), false, "Previous page");
         add(674., 60., 40., 64., Button, "", "next", Some(Action::Page), false, "Next page");
@@ -344,7 +407,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             "hearth_pavilion" => "Shelter with a warm hearth.",
             "studio" => "Place a Studio to shape clay balls",
             "wind_chime_arch" => "Roll a ball into the arch to ring it.",
-            "wooden_bridge" => "Span water to make a crossing.",
+            "wooden_bridge" => "For a crossing, set both ends on land.",
             "woven_nest_bed" => "A warm nest shelters a clay ball.",
             "camp_lantern" => "Warms nearby creatures at dusk and night.",
             "singing_stone_plate" => "Lead a creature onto it to play a note.",
@@ -499,7 +562,16 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
         add(358., 144., 39., 37., Button, "", "all_parts", Some(Action::Grid), t.grid, "Snap to grid   G");
     }
     let message = t.tending.as_ref().and_then(|g| g.caption(t.down)).unwrap_or_else(|| {
-        if !t.status.is_empty() {
+        // A later segment can still change the path, even after button-up
+        // while the worker owns the world. Success clears the earlier status.
+        let pending_path = (t.down || t.release.is_some()) && path_noop(&t.status);
+        if t.picked.is_some()
+            && matches!(t.tool, Tool::Build(_))
+            && matches!(t.preview, Some((_, false)))
+            && !t.status.is_empty()
+        {
+            format!("{}\n{}", selection(t), t.status)
+        } else if !t.status.is_empty() && !pending_path {
             t.status.clone()
         } else if t.down && t.tend_only {
             "Release to finish tending".into()
@@ -634,7 +706,7 @@ pub(super) fn draw(world: &mut World) {
         for (i, b) in tiles.iter().enumerate() {
             use Style::*;
             let hot = hover == Some(i);
-            let raised = matches!(b.style, Panel | Round);
+            let raised = matches!(b.style, Panel | CardRow | Round);
             let flat = matches!(b.style, Caption | Hint);
             let edge = if b.lit || (hot && b.style != Item) {
                 p.accent
@@ -661,7 +733,7 @@ pub(super) fn draw(world: &mut World) {
             });
             let radius = match b.style {
                 Round => 24.,
-                Panel => 16.,
+                Panel | CardRow => 16.,
                 _ => 7.,
             };
             let mut entity = world.spawn((
@@ -835,6 +907,28 @@ mod tests {
         assert!(
             hovering(&t, size, Action::Tool(Tool::Brush(Brush::Stone))).starts_with("Erase selected / Click for Stone")
         );
+    }
+
+    #[test]
+    fn unchanged_paths_report_only_after_the_last_segment_and_survive_shift_release() {
+        for (shift, reason) in [(true, "No path here"), (false, "Path already here")] {
+            let mut app = input_tests::path_app(86., true);
+            let mut t = app.world_mut().resource_mut::<Tray>();
+            t.alternate = shift;
+            t.down = true;
+            let guide = hint(&t);
+            t.rejected(reason);
+            assert_eq!(hint(&t), guide);
+            t.down = false;
+            t.release = Some(Vec3::X);
+            assert_eq!(hint(&t), guide);
+            t.release = None;
+            assert_eq!(hint(&t), reason);
+            app.update();
+            let t = app.world().resource::<Tray>();
+            assert!(!t.alternate);
+            assert_eq!(hint(t), reason);
+        }
     }
 
     #[test]
@@ -1033,6 +1127,9 @@ mod tests {
             t.page = i / 6;
             let text = hovering(&t, size, Action::Tool(Tool::Build(i)));
             assert!(text.starts_with("Pavilion selected") && text.contains(hint), "{text}");
+            if kind == "wooden_bridge" {
+                assert!(text.contains("both ends on land"));
+            }
         }
         t.act(Action::Tab(Tab::Grow));
         for (kind, hint) in [
