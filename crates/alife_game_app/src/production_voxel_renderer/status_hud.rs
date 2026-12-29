@@ -169,6 +169,8 @@ struct PhaseTip;
 #[derive(Component)]
 struct PauseLabel;
 #[derive(Component)]
+struct PauseIcon;
+#[derive(Component)]
 struct PlaybackTip(Control);
 #[derive(Component)]
 struct Stage;
@@ -407,6 +409,7 @@ const EMBEDDED: &[(&str, &[u8])] = &[
     ("Family", include_bytes!("../../../../assets/ui/kinship/family.png")),
     ("Next", include_bytes!("../../../../assets/ui/kinship/next.png")),
     ("Pause", include_bytes!("../../../../assets/ui/status_hud/paused.png")),
+    ("Resume", include_bytes!("../../../../assets/ui/status_hud/playing.png")),
     ("Garden", include_bytes!("../../../../assets/ui/orchard/sow.png")),
     ("Photos", include_bytes!("../../../../assets/ui/field_camera/shutter.png")),
 ];
@@ -449,7 +452,10 @@ fn control(
         ))
         .id();
     if let Some(image) = icons.0.get(label) {
-        world.spawn((skin::icon(image.clone(), 16.0), ChildOf(entity)));
+        let mut icon = world.spawn((skin::icon(image.clone(), 16.0), ChildOf(entity)));
+        if action == Control::Pause {
+            icon.insert(PauseIcon);
+        }
     } else if label != "Urgent" {
         world.spawn((skin::text(label, 13.0), ChildOf(entity)));
     }
@@ -982,6 +988,13 @@ fn sync_playback_labels(world: &mut World, paused: bool) {
     world.resource_mut::<HudSyncCache>().playback = signature;
     let action = if paused { "Resume" } else { "Pause" };
     set_text::<PauseLabel>(world, action);
+    // The symbol and verb both describe what a click will do.
+    let glyph = world.resource::<Icons>().0[action].clone();
+    for mut icon in world.query_filtered::<&mut ImageNode, With<PauseIcon>>().iter_mut(world) {
+        if icon.image != glyph {
+            icon.image = glyph.clone();
+        }
+    }
     let labels = std::array::from_fn::<_, { PLAYBACK.len() }, _>(|i| {
         let (control, _, speed) = PLAYBACK[i];
         let mut label = if control == Control::Pause {

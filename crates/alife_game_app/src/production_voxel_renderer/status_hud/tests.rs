@@ -269,7 +269,15 @@ fn playback_targets_stay_put_and_explain_speed_changes_while_paused() {
         let (caption, parent) = w.query_filtered::<(&Text, &ChildOf), With<PauseLabel>>().single(w).unwrap();
         let action = if paused { "Resume" } else { "Pause" };
         assert_eq!(caption.0, action);
-        assert_eq!(w.get::<Control>(parent.parent()), Some(&Control::Pause));
+        let button = parent.parent();
+        assert_eq!(w.get::<Control>(button), Some(&Control::Pause));
+        let (icon, parent, node) =
+            w.query_filtered::<(&ImageNode, &ChildOf, &ComputedNode), With<PauseIcon>>().single(w).unwrap();
+        let icons = &w.resource::<Icons>().0;
+        assert_eq!(parent.parent(), button);
+        assert_eq!(node.size(), Vec2::splat(16.));
+        assert_ne!(icons["Pause"], icons["Resume"]);
+        assert_eq!(icon.image, icons[action]);
         let mut controls = w.query::<(&Control, &AccessibilityNode, &ComputedNode, &UiGlobalTransform, &BorderColor)>();
         let mut tips = w.query::<(&PlaybackTip, &Text)>();
         let targets = PLAYBACK.map(|(control, _, _)| {
