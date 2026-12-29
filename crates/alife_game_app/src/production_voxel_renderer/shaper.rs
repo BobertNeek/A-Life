@@ -627,9 +627,21 @@ impl Tray {
                 if self.hold > 0. && !press {
                     return;
                 }
-                if matches!(tool, Brush::Soil | Brush::Grass | Brush::Stone | Brush::Sand | Brush::Restore)
-                    && self.last.is_some_and(|q| q.distance(pos) < self.radius * 0.18)
-                {
+                if self.tab == Tab::Paths {
+                    if self.last.is_some_and(|q| q.xz().distance(pos.xz()) < self.radius * 0.18) {
+                        return;
+                    }
+                    self.pending = Some(Shape::Path {
+                        tool,
+                        start: self.last.map_or(center, |p| p.xz().to_array()),
+                        end: center,
+                        radius: self.radius,
+                    });
+                    self.last = Some(pos);
+                    self.hold = 0.075;
+                    return;
+                }
+                if tool == Brush::Restore && self.last.is_some_and(|q| q.distance(pos) < self.radius * 0.18) {
                     return;
                 }
                 if tool == Brush::Ramp {
@@ -1005,6 +1017,15 @@ impl Tray {
                 self.firing = None;
             }
         }
+        // A quick path drag may begin and end before the runtime returns.
+        // Submit the whole strip once, even if the first point was already paved.
+        if let Some(Shape::Path { end, .. }) = &mut self.pending {
+            if let Some(to) = self.release.take() {
+                *end = to.xz().to_array();
+                self.last = Some(to);
+                self.down = false;
+            }
+        }
         let mut batch = Vec::new();
         if let Some(action) = self.pending.take() {
             self.append(action, &mut batch);
@@ -1067,6 +1088,7 @@ fn edit(
             Shape::Place(p, _) => Some(tray::name(&p.kind)),
             _ => None,
         };
+        let path = matches!(&a, Shape::Path { .. });
         let ramp = matches!(&a, Shape::Ramp { .. });
         let place = matches!(&a, Shape::Place(_, None));
         let moved = matches!(&a, Shape::Place(_, Some(_)));
@@ -1104,6 +1126,9 @@ fn edit(
                     notice::placement(&mut commands, t.tool, message);
                 }
             }
+            // Retracing a finished section is harmless. Keep dragging and
+            // retain the one undo entry for the portion which did change.
+            Err("No path here" | "Path already here") if path && t.stroke => {}
             Err(e) => {
                 if building.is_some() {
                     notice::placement(&mut commands, t.tool, format!("Can't place here. {e}."));

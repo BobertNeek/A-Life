@@ -839,11 +839,15 @@ fn worker_gap_keeps_both_path_ends_shift_and_one_undo() {
         assert!(end.x > 91.);
         let batch = tray.actions(&world);
         let brush = if shift { Brush::Restore } else { Brush::Soil };
-        assert!(batch.len() > 2);
+        let [Shape::Path { tool, start: from, end: to, radius }] = batch.as_slice() else {
+            panic!("expected one swept path segment, got {batch:?}");
+        };
+        assert_eq!((*tool, *from, *to, *radius), (brush, start.xz().to_array(), end.xz().to_array(), tray.radius));
+        let revision = world.village_snapshot().revision;
         for action in batch {
-            assert!(matches!(&action, Shape::Paint { tool, .. } if *tool == brush));
             tray.record(world.shape_island(action).unwrap());
         }
+        assert_eq!(world.village_snapshot().revision, revision + 1);
         assert!(tray.actions(&world).is_empty(), "replayed a completed drag");
         assert_eq!(tray.undo.len(), if shift { 2 } else { 1 });
         let village = world.village_snapshot();
@@ -857,6 +861,24 @@ fn worker_gap_keeps_both_path_ends_shift_and_one_undo() {
     assert_eq!(world.village_snapshot().terrain.finish.get(&alife_world::shaping::at(89., 195.)), Some(&1));
     world.restore_village(tray.undo.pop().unwrap()).unwrap();
     assert_eq!(world.village_snapshot().terrain.finish, before.terrain.finish);
+}
+
+#[test]
+fn the_eraser_card_and_shift_remove_only_paths_but_sculpt_restores_land() {
+    let scene = island_world();
+    let at = Vec3::new(91., 1., 195.);
+    let mut t = Tray { open: true, ..default() };
+    t.act(Action::Tab(Tab::Paths));
+    for (card, shift) in [(Brush::Stone, true), (Brush::Restore, false), (Brush::Restore, true)] {
+        t.act(Action::Tool(Tool::Brush(card)));
+        t.queued = Some((at, shift));
+        assert!(matches!(t.actions(&scene).as_slice(),
+            [Shape::Path { tool: Brush::Restore, start, end, .. }] if start == end));
+    }
+    t.act(Action::Tab(Tab::Sculpt));
+    t.act(Action::Tool(Tool::Brush(Brush::Restore)));
+    t.queued = Some((at, false));
+    assert!(matches!(t.actions(&scene).as_slice(), [Shape::Paint { tool: Brush::Restore, .. }]));
 }
 
 #[test]

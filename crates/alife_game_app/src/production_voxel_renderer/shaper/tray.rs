@@ -217,7 +217,8 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             }
             Tab::Paths | Tab::Sculpt => {
                 let Some(&b) = (if t.tab == Tab::Paths { PATHS } else { EARTH }).get(i) else { break };
-                let (label, icon) = brush(b);
+                let (label, icon) =
+                    if t.tab == Tab::Paths && b == Brush::Restore { ("Erase", "erase") } else { brush(b) };
                 (label.into(), icon, Tool::Brush(b))
             }
         };
@@ -238,6 +239,9 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             "egg_incubator_cradle" => "Place a Kiln to awaken a creature",
             "mixed" => "Picks a random plant for each spot.",
             "Ramp" => "Click two ends to grade the ground between them.",
+            "erase" if t.tab == Tab::Paths => "Remove only the path. Keep slopes and water.",
+            "erase" => "Reset the ground, paths and water here.",
+            "Brick" | "Stone" => "Laying this path clears plants and small rocks.",
             "hearth_oak" => "Mature oaks can drop hearth acorns.",
             "highland_pine" => "Mature pines can drop pine nuts.",
             "lantern_pear_tree" => "Mature trees can drop lantern pears.",
@@ -266,8 +270,9 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             _ if t.picked.is_some() => "Click to move. Esc to cancel.".into(),
             _ => "Click to place. Hold to build faster.".into(),
         },
-        Tab::Paths if t.alternate => "Restore ground   /   Release Shift to lay path".into(),
-        Tab::Paths => "Drag to lay a path. Shift to restore.".into(),
+        Tab::Paths if t.tool == Tool::Brush(Brush::Restore) => "Erase paths. Slopes and water stay.".into(),
+        Tab::Paths if t.alternate => "Erase paths. Release Shift to lay a path.".into(),
+        Tab::Paths => "Drag to lay a path. Shift erases paths.".into(),
         Tab::Grow => {
             let kind = match t.tool {
                 Tool::Grow(i) if i > 0 => FLORA[i - 1],
@@ -295,6 +300,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
                 }
                 _ => "Click the other end. Esc cancels.".into(),
             },
+            Tool::Brush(Brush::Restore) => "Reset ground, paths and water.".into(),
             Tool::Brush(b) if t.alternate => format!("{}   /   Release Shift to switch back", brush(b).0),
             Tool::Brush(Brush::Scoop | Brush::Pour) => format!("Clay in hand   {:.1} m³", t.clay),
             _ => "Drag to sculpt. [ and ] resize.".into(),
@@ -317,6 +323,15 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
         {
             add(7. + i as f32 * 43., 144., if i == 7 { 65. } else { 39. }, 37., Button, label, icon, Some(a), lit, tip);
         }
+    } else if t.tab == Tab::Paths || t.tool == Tool::Brush(Brush::Restore) {
+        // A finish covers the whole brush. Paint strength and softness have
+        // no effect on laying or erasing it, or on a full terrain reset.
+        let tip = "Brush width   [  ]";
+        add(8., 146., 76., 33., Caption, "Width", "", None, false, "");
+        add(84., 146., 33., 33., Button, "", "minus", Some(Action::Radius(-1.)), false, tip);
+        add(117., 146., 76., 33., Caption, &format!("{:.1} m", 2. * t.radius), "", None, false, "");
+        add(193., 146., 33., 33., Button, "", "plus", Some(Action::Radius(1.)), false, tip);
+        add(246., 144., 148., 37., Button, "Snap to grid", "all_parts", Some(Action::Grid), t.grid, "Snap to grid   G");
     } else {
         let grow = t.tab == Tab::Grow;
         for (x, caption, down, up) in [
@@ -641,6 +656,26 @@ pub(super) fn draw(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_show_the_full_swath_and_distinguish_erasing_from_resetting() {
+        let mut t = Tray { open: true, ..default() };
+        t.act(Action::Tab(Tab::Paths));
+        for size in [Vec2::new(640., 360.), Vec2::new(1920., 1080.)] {
+            let tiles = layout(&t, size);
+            assert!(tiles.iter().any(|b| b.label == "2.8 m"));
+            assert!(tiles.iter().any(|b| b.label == "Width"));
+            assert!(tiles.iter().any(|b| b.label == "Erase" && b.tip.contains("only the path")));
+            assert!(!tiles.iter().any(|b| matches!(b.action, Some(Action::Power(_) | Action::Soft))));
+            assert!(tiles.iter().any(|b| b.action == Some(Action::Grid)));
+        }
+        assert!(hint(&t).contains("Shift erases paths"));
+        t.act(Action::Tool(Tool::Brush(Brush::Restore)));
+        assert!(hint(&t).contains("Slopes and water stay"));
+        t.act(Action::Tab(Tab::Sculpt));
+        t.act(Action::Tool(Tool::Brush(Brush::Restore)));
+        assert!(hint(&t).contains("ground, paths and water"));
+    }
 
     #[test]
     fn ramp_displays_its_span_in_place_of_the_paint_strength() {
