@@ -47,6 +47,12 @@ pub(super) enum Step {
     ReadGuide,
     PageGuide,
     CloseGuide,
+    Pack,
+    CheckPack,
+    OpenBasket,
+    AimRoot,
+    PlaceRoot,
+    CheckRoot,
 }
 
 #[derive(Default)]
@@ -239,8 +245,78 @@ impl Walk {
                 }
                 assert!(!w.resource::<Fvr05ProductionUxStateResource>().show_help);
                 assert!(!menu::captures_input_state(w.resource::<menu::MenuState>()));
-                guide_scale(w, self.camera.display_scale);
                 eprintln!("Care guide scrolled by wheel and button in {size:?} without island zoom");
+                c.tap(KeyCode::Tab);
+                Pack
+            }
+            Pack => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(w
+                    .resource::<Fvr03ProductionVoxelSelectionResource>()
+                    .selected
+                    .is_some_and(|r| r.kind == StableVoxelRefKind::Creature));
+                c.tap(KeyCode::KeyX);
+                CheckPack
+            }
+            CheckPack => {
+                if self.frames < 5 {
+                    return wait;
+                }
+                assert!(w.resource::<State>().drawer.open);
+                let at = button(w, "Lantern pear");
+                assert!(at.cmpgt(Vec2::ZERO).all() && at.cmplt(size).all());
+                shot(w, "32-satchel-compact");
+                c.tap(KeyCode::Escape);
+                OpenBasket
+            }
+            OpenBasket => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(!w.resource::<State>().drawer.open);
+                assert!(!menu::captures_input_state(w.resource::<menu::MenuState>()));
+                let at = player::apple_button(w);
+                if c.at != at {
+                    c.at = at;
+                    return wait;
+                }
+                c.click(at);
+                AimRoot
+            }
+            AimRoot => {
+                c.button = None;
+                if self.frames < 5 {
+                    return wait;
+                }
+                assert!(w.resource::<State>().feed_open);
+                c.at = button(w, "Root");
+                assert!(c.at.cmpgt(Vec2::ZERO).all() && c.at.cmplt(size).all());
+                PlaceRoot
+            }
+            PlaceRoot => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert_eq!(w.resource::<State>().feed_focus, 1, "the cursor did not reach the root");
+                shot(w, "33-root-compact");
+                c.click(c.at);
+                CheckRoot
+            }
+            CheckRoot => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                let dock = w.resource::<State>();
+                assert!(!dock.feed_open && !dock.drawer.open);
+                let gift = dock.last_gift.expect("placed sweet root");
+                assert_eq!(scene(w).island_food(gift).unwrap().variety, alife_world::FoodVariety::SweetRoot);
+                assert!(scene(w).island_dressing_state().unwrap().satchel.contains_key(&self.fruit.unwrap().raw()));
+                assert!(button(w, "Find food").is_finite());
+                eprintln!("Placed a sweet root by mouse and kept the pear in the satchel at {size:?}");
+                guide_scale(w, self.camera.display_scale);
                 return Stage::Done;
             }
         };

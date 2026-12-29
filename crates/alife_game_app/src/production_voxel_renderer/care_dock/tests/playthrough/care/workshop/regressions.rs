@@ -10,6 +10,8 @@ use bevy_ferracotta::{ferracotta_core::CreatureBlueprint, StudioSession};
 enum Phase {
     #[default]
     Start,
+    LookAtFirst,
+    LookAtCopy,
     Load,
     Close,
     CheckMove,
@@ -50,6 +52,22 @@ pub(super) fn check_ball_position(w: &mut World, ball: WorldEntityId) {
     assert!(pose.translation.xz().distance(Vec2::new(actual.x, actual.z)) < 0.01);
 }
 
+// Both objects carry the same editable family. The visible serial and the
+// accessible caption must change together, before Load can move either ball.
+fn check_identity(w: &mut World, id: WorldEntityId, ending: &str) {
+    let serial = format!("#{}", id.raw());
+    let caption = w
+        .query::<(&Text, &AccessibilityNode, &InheritedVisibility)>()
+        .iter(w)
+        .find_map(|(text, label, visible)| {
+            (visible.get() && text.0.contains(&serial) && text.0.ends_with(ending))
+                .then(|| (text.0.as_str(), label.label()))
+        })
+        .expect("no visible identifier for the selected ball");
+    assert_eq!(caption.1, Some(caption.0));
+    eprintln!("Kiln displayed {}", caption.0);
+}
+
 fn check_paused_workshop(w: &mut World) {
     if !w.get_resource::<island::IslandAssets>().is_some_and(|a| a.spawned) {
         return;
@@ -57,6 +75,7 @@ fn check_paused_workshop(w: &mut World) {
     let t = &w.resource::<ProductionGpuBrainAuthorityResource>().telemetry;
     assert!(t.unavailable_reason.is_none(), "{t:?}");
     assert!(paused(w));
+    w.resource_mut::<Controls>().button = None;
     w.resource_scope(|w, mut trial: Mut<Trial>| {
         use Phase::*;
         const KILN: &str = "egg_incubator_cradle";
@@ -75,12 +94,32 @@ fn check_paused_workshop(w: &mut World) {
                     return;
                 }
                 pick_station(w, KILN);
-                Load
+                LookAtFirst
+            }
+            LookAtFirst | LookAtCopy => {
+                if !active || trial.frames < 4 {
+                    return;
+                }
+                assert_eq!(island.editing_ball, None);
+                let first = trial.phase == LookAtFirst;
+                let at = control(w, if first { "Next clay ball" } else { "Previous clay ball" });
+                if w.resource::<Controls>().at != at {
+                    w.resource_mut::<Controls>().at = at;
+                    return;
+                }
+                if first {
+                    check_identity(w, trial.first, "1 / 2");
+                } else {
+                    check_identity(w, trial.second, "2 / 2");
+                }
+                w.resource_mut::<Controls>().click(at);
+                if first { LookAtCopy } else { Load }
             }
             Load | Reload => {
                 if !active || trial.frames < 4 {
                     return;
                 }
+                check_identity(w, trial.first, "1 / 2");
                 w.resource_mut::<Controls>().tap(KeyCode::Enter);
                 if trial.phase == Load { Close } else { Fire }
             }
@@ -90,6 +129,7 @@ fn check_paused_workshop(w: &mut World) {
                 }
                 assert!(world.ball_at_kiln(trial.first));
                 check_ball_position(w, trial.first);
+                check_identity(w, trial.first, "loaded. Fire to awaken.");
                 if trial.phase == Close {
                     w.resource_mut::<Controls>().tap(KeyCode::Escape);
                     CheckMove

@@ -84,6 +84,12 @@ pub(in crate::production_voxel_renderer) fn ux() -> Fvr05ProductionUxStateResour
     }
 }
 
+pub(crate) fn open_picker(w: &mut World, basket: Option<bool>) {
+    let mut state = w.resource_mut::<State>();
+    state.feed_open = basket == Some(true);
+    state.drawer.open = basket == Some(false);
+}
+
 pub(crate) fn layout_app(size: Vec2) -> App {
     let mut app = App::new();
     app.add_plugins((
@@ -436,6 +442,44 @@ fn ceramic_controls_fit_small_and_large_viewports() {
 }
 
 #[test]
+fn food_choices_show_their_traits_and_follow_the_last_input_device() {
+    for (keys, expected) in [(vec![KeyCode::Enter], 1), (vec![KeyCode::ArrowRight, KeyCode::Enter], 2), (vec![], 1)] {
+        let mut app = input_app();
+        app.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
+        let w = app.world_mut();
+        let button = w
+            .query::<(Entity, &FeedChoice, &AccessibilityNode)>()
+            .iter(w)
+            .find_map(|(entity, choice, label)| {
+                let (name, _, detail) = BASKET[choice.0];
+                assert_eq!(label.label(), Some(name));
+                assert_eq!(label.description(), Some(detail));
+                (choice.0 == 1).then_some(entity)
+            })
+            .unwrap();
+        w.resource_mut::<State>().feed_open = true;
+        w.entity_mut(button).insert(UiPointer::Hovered);
+        collect_input(w);
+        assert_eq!(w.resource::<State>().feed_focus, 1);
+        if keys.is_empty() {
+            w.entity_mut(button).insert(UiPointer::Pressed);
+            w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        } else {
+            for key in keys {
+                w.resource_mut::<ButtonInput<KeyCode>>().press(key);
+                collect_input(w);
+                w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+            }
+        }
+        if w.resource::<State>().feed_open {
+            collect_input(w);
+        }
+        assert_eq!(w.resource_mut::<State>().take_feed_choice().unwrap().0, BASKET[expected].1);
+        assert!(!w.resource::<State>().feed_open);
+    }
+}
+
+#[test]
 fn keyboard_food_basket_cancels_planting_and_blocks_camera_keys() {
     let mut app = input_app();
     app.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
@@ -745,7 +789,7 @@ fn basket_retarget_hint_replaces_the_placement_prompt_and_respects_interruptions
     w.resource_mut::<State>().feed_open = true;
     sync(w);
     assert!(visible(w));
-    assert!(!w.query::<&Text>().iter(w).any(|text| text.0.starts_with("Choose a food")));
+    assert!(!w.query::<&Text>().iter(w).any(|text| text.0.starts_with("Click a food")));
     w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
     sync(w);
     assert!(!visible(w));

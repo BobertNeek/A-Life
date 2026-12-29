@@ -4,7 +4,18 @@ use super::*;
 use crate::player_settings::GameAction;
 
 const SLOTS: usize = 6;
+const MAX_ROWS: usize = 3;
 const GAP: f32 = 9.;
+const PANEL_PAD: f32 = 12.;
+const PANEL_BORDER: f32 = 1.5;
+const PANEL_GAP: f32 = 9.;
+const TOP_BAR_HEIGHT: f32 = 27.;
+const CELL_HEIGHT: f32 = 58.;
+const CELL_GAP: f32 = 6.;
+const DOCK_BORDER: f32 = 1.5;
+const HINT_LINE_HEIGHT: f32 = 18.;
+const MAX_HINT_CHARS: usize = 57;
+const HINT_CHAR_WIDTH: f32 = 8.5;
 const INTRO: &str = "Drag food, tools, toys or clay balls onto the satchel.";
 const EMPTY: &str = "Stored clay balls wait here without awakening.";
 
@@ -12,6 +23,7 @@ const EMPTY: &str = "Stored clay balls wait here without awakening.";
 pub(super) struct Drawer {
     pub open: bool,
     page: usize,
+    per_page: usize,
     reveal: Option<WorldEntityId>,
     message: Option<&'static str>,
     reader: MessageCursor<ActionRequest>,
@@ -41,7 +53,7 @@ struct Info(usize);
 struct Icon(usize);
 #[derive(Component)]
 struct Swatch(usize, usize);
-#[derive(Component, Clone, Copy, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 enum Button {
     Bag,
     Close,
@@ -64,6 +76,49 @@ struct Entry {
     colours: Option<[[u8; 3]; 3]>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    width: f32,
+    columns: usize,
+    rows: usize,
+    cell_width: f32,
+}
+
+impl Layout {
+    fn per_page(self) -> usize {
+        self.rows * self.columns
+    }
+}
+
+struct Page {
+    count: usize,
+    index: usize,
+    total: usize,
+    visible: Vec<Entry>,
+}
+
+fn panel_layout_for(viewport: Vec2, dock: Vec2, safe_bottom: f32) -> Layout {
+    let width = (dock.x - 4.).min(482.);
+    let columns = if width < 430. { 1 } else { 2 };
+    let inner_width = (width - 2. * (PANEL_PAD + PANEL_BORDER)).max(1.);
+    let chars_per_line = (inner_width / HINT_CHAR_WIDTH).floor().max(1.) as usize;
+    let hint_lines = MAX_HINT_CHARS.div_ceil(chars_per_line).max(2);
+    let chrome =
+        2. * (PANEL_BORDER + PANEL_PAD) + TOP_BAR_HEIGHT + 2. * PANEL_GAP + hint_lines as f32 * HINT_LINE_HEIGHT;
+    // Panel sits above DockRoot's padding box (safe_bottom + DOCK_BORDER + dock.y + GAP)
+    // and keeps the matching top safe margin (safe_bottom = BOTTOM + safe_inset_y).
+    let available = viewport.y - (safe_bottom + DOCK_BORDER + dock.y + GAP) - safe_bottom;
+    let rows = ((available - chrome + CELL_GAP) / (CELL_HEIGHT + CELL_GAP)).floor().clamp(1., MAX_ROWS as f32) as usize;
+    let cell_width = (width - 28. - (columns - 1) as f32 * CELL_GAP) / columns as f32;
+    Layout { width, columns, rows, cell_width }
+}
+
+fn panel_layout(world: &mut World, dock: Vec2) -> Layout {
+    let viewport = menu::ui_layout_size(world);
+    let safe_bottom = dock_bottom(world, viewport);
+    panel_layout_for(viewport, dock, safe_bottom)
+}
+
 pub(in crate::production_voxel_renderer) fn food_detail(
     variety: alife_world::FoodVariety,
     stage: alife_world::FoodStage,
@@ -80,6 +135,27 @@ pub(in crate::production_voxel_renderer) fn food_detail(
         FoodStage::Spoiled | FoodStage::Composted => return "Spoiled".into(),
     };
     format!("{age} · {bites} {}{count_suffix}", if bites == 1 { "bite" } else { "bites" })
+}
+
+pub(in crate::production_voxel_renderer) fn food_name(variety: alife_world::FoodVariety) -> &'static str {
+    use alife_world::FoodVariety::*;
+    match variety {
+        Root | SweetRoot => "Sweet root",
+        Fruit | LanternPear => "Lantern pear",
+        Sunberry => "Sunberry",
+        SunFig => "Sun fig",
+        GoldenPeach => "Golden peach",
+        HoneyMelon => "Honey melon",
+        LotusBulb => "Lotus bulb",
+        Seed | MeadowSeed => "Meadow seed",
+        HearthAcorn => "Hearth acorn",
+        PineNut => "Pine nut",
+        GoldenChantrelle => "Golden chanterelle",
+        SalveMoss => "Salve moss",
+        AlpineStarBerry => "Star berry",
+        VenomPuffShroom => "Venom puff",
+        SpoiledFood => "Spoiled food",
+    }
 }
 
 fn entry(world: &World, item: &alife_world::StoredItem) -> Entry {
@@ -101,25 +177,9 @@ fn entry(world: &World, item: &alife_world::StoredItem) -> Entry {
         Some(Care::Nest) => ("Woven nest", "Tool", "tool"),
         _ if item.object.kind == WorldObjectKind::Ball => ("Stitched ball", "Toy", "toy"),
         _ if item.object.kind == WorldObjectKind::Food => {
-            let name = match item.food.map(|f| f.visible_variety()) {
-                Some(Root | SweetRoot) => "Sweet root",
-                Some(Fruit | LanternPear) => "Lantern pear",
-                Some(Sunberry) => "Sunberry",
-                Some(SunFig) => "Sun fig",
-                Some(GoldenPeach) => "Golden peach",
-                Some(HoneyMelon) => "Honey melon",
-                Some(LotusBulb) => "Lotus bulb",
-                Some(Seed | MeadowSeed) => "Meadow seed",
-                Some(HearthAcorn) => "Hearth acorn",
-                Some(PineNut) => "Pine nut",
-                Some(GoldenChantrelle) => "Golden chanterelle",
-                Some(SalveMoss) => "Salve moss",
-                Some(AlpineStarBerry) => "Star berry",
-                Some(VenomPuffShroom) => "Venom puff",
-                Some(SpoiledFood) => "Spoiled food",
-                None => "Food",
-            };
-            (name, "Food", if name == "Lantern pear" { "pick" } else { "food" })
+            let variety = item.food.map(|f| f.visible_variety());
+            let name = variety.map_or("Food", food_name);
+            (name, "Food", if matches!(variety, Some(Fruit | LanternPear)) { "pick" } else { "food" })
         }
         _ => (item.object.label.as_str(), "Tool", "tool"),
     };
@@ -152,6 +212,7 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
     let panel = world
         .spawn((
             Panel,
+            DockPopup,
             ChildOf(root),
             UiPointer::None,
             FocusPolicy::Block,
@@ -168,9 +229,9 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
                 bottom: px(HEIGHT + GAP),
                 width: px(480),
                 flex_direction: FlexDirection::Column,
-                padding: UiRect::all(px(12)),
-                row_gap: px(9),
-                ..skin::border(1.5, 15.)
+                padding: UiRect::all(px(PANEL_PAD)),
+                row_gap: px(PANEL_GAP),
+                ..skin::border(PANEL_BORDER, 15.)
             },
         ))
         .id();
@@ -193,7 +254,7 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
                 ChildOf(top),
                 UiPointer::None,
                 FocusPolicy::Block,
-                skin::button(30., 27.),
+                skin::button(30., TOP_BAR_HEIGHT),
                 skin::label(Role::Button, label),
                 BackgroundColor(skin::WELL),
                 BorderColor::all(skin::SEAM),
@@ -206,7 +267,13 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
             Rows,
             ChildOf(panel),
             skin::decoration(),
-            Node { width: percent(100), flex_wrap: FlexWrap::Wrap, row_gap: px(6), column_gap: px(6), ..default() },
+            Node {
+                width: percent(100),
+                flex_wrap: FlexWrap::Wrap,
+                row_gap: px(CELL_GAP),
+                column_gap: px(CELL_GAP),
+                ..default()
+            },
         ))
         .id();
     for i in 0..SLOTS {
@@ -222,7 +289,7 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
                 Node {
                     display: Display::None,
                     width: px(222),
-                    height: px(58),
+                    height: px(CELL_HEIGHT),
                     padding: UiRect::all(px(5)),
                     column_gap: px(8),
                     align_items: AlignItems::Center,
@@ -274,7 +341,7 @@ fn take_hint(scene: &alife_world::HeadlessWorld, id: WorldEntityId) -> Option<&'
                 && scene.island_food(id).is_none_or(|f| matches!(f.visible_variety(), Fruit | LanternPear))
                 && scene.organism_registry().iter().any(|r| r.lifecycle().is_alive()) =>
         {
-            Some("Set the pear down nearby. Select a creature and use the garden tool to offer it.")
+            Some("Set it down near a creature. Select them, then click the pear beside the satchel.")
         }
         #[cfg(feature = "production-voxel-frontend")]
         WorldObjectKind::Token if scene.island_dressing_state()?.eggs.get(&id.raw())?.hatch_at != Tick::ZERO => {
@@ -335,8 +402,11 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
     let mut over = open && world.query_filtered::<&UiPointer, With<Panel>>().iter(world).any(|p| *p != UiPointer::None);
     let mut on_bag = false;
     let mut action = None;
-    for (&btn, pointer) in world.query::<(&Button, &UiPointer)>().iter(world) {
-        if (btn == Button::Bag || open) && *pointer != UiPointer::None {
+    for (&btn, pointer, node) in world.query::<(&Button, &UiPointer, Option<&Node>)>().iter(world) {
+        if (btn == Button::Bag || open)
+            && node.is_none_or(|n| n.display != Display::None)
+            && *pointer != UiPointer::None
+        {
             on_bag |= btn == Button::Bag;
             over = true;
             if click && *pointer == UiPointer::Pressed {
@@ -344,7 +414,7 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
             }
         }
     }
-    let mut buttons = world.query::<(Entity, &Button)>();
+    let mut buttons = world.query::<(Entity, &Button, Option<&Node>)>();
     let request = world.resource_scope(|world, mut state: Mut<State>| {
         let events = world.get_resource::<Messages<ActionRequest>>()?;
         let mut last = None;
@@ -352,7 +422,12 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
             if req.0.action == AccessibleAction::Click {
                 last = buttons
                     .iter(world)
-                    .find_map(|(e, &b)| (e.to_bits() == req.0.target_node.0 && (open || b == Button::Bag)).then_some(b))
+                    .find_map(|(e, &b, n)| {
+                        (e.to_bits() == req.0.target_node.0
+                            && (open || b == Button::Bag)
+                            && n.is_none_or(|n| n.display != Display::None))
+                        .then_some(b)
+                    })
                     .or(last);
             }
         }
@@ -440,82 +515,87 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
     Event { captured: dismissed || over || (action.is_some() && !escape), acted: action.is_some() }
 }
 
-pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
-    // Retire even behind another screen. A later pickup (or restored hold)
-    // of this same item is not a new satchel take.
-    #[cfg(feature = "gpu-runtime")]
-    if let Some((id, _)) = world.resource::<State>().drawer.taken {
-        if hidden || world.get_resource::<god_hand::HandInteraction>().and_then(|h| h.held) != Some(id) {
-            world.resource_mut::<State>().drawer.taken = None;
-        }
-    }
-    // Shaper owns input while open, so collect() cannot close the drawer
-    // during this switch. Do not let a hidden inventory reclaim Escape.
-    #[cfg(feature = "production-voxel-frontend")]
-    if hidden
-        && world.resource::<State>().drawer.open
-        && world.get_resource::<shaper::Tray>().is_some_and(|t| t.active())
-    {
-        world.resource_mut::<State>().drawer.open = false;
-    }
-    let drawer = &world.resource::<State>().drawer;
-    let (open, page, message, reveal) = (drawer.open && !hidden, drawer.page, drawer.message, drawer.reveal);
-    let width = (dock.x - 4.).min(482.);
-    let columns = if width < 430. { 1 } else { 2 };
-    let per_page = 3 * columns;
-    for mut n in world.query_filtered::<&mut Node, With<Panel>>().iter_mut(world) {
-        set_display_if_changed(&mut n, if open { Display::Flex } else { Display::None });
-        if n.width != px(width) || n.bottom != px(dock.y + GAP) {
-            n.width = px(width);
-            n.bottom = px(dock.y + GAP);
-        }
-    }
-    if !open {
-        return;
-    }
-    // The worker can own the runtime between ticks. An absent snapshot
-    // must not blank the drawer, reset the page or discard its slot IDs.
-    #[cfg(feature = "gpu-runtime")]
-    if world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_none() {
-        if let Some(message) = message {
-            for mut text in world.query_filtered::<&mut Text, With<Hint>>().iter_mut(world) {
-                set_text_if_changed(&mut text, message);
+fn sync_panel(world: &mut World, dock: Vec2, open: bool) -> Option<Layout> {
+    let layout = open.then(|| panel_layout(world, dock));
+    let mut just_closed = false;
+    for (mut n, mut ptr) in world.query_filtered::<(&mut Node, &mut UiPointer), With<Panel>>().iter_mut(world) {
+        if let Some(layout) = layout {
+            set_display_if_changed(&mut n, Display::Flex);
+            if n.width != px(layout.width) || n.bottom != px(dock.y + GAP) {
+                n.width = px(layout.width);
+                n.bottom = px(dock.y + GAP);
             }
+        } else if n.display != Display::None {
+            n.display = Display::None;
+            ptr.set_if_neq(UiPointer::None);
+            just_closed = true;
         }
-        return;
     }
-    #[cfg(feature = "gpu-runtime")]
-    let stored = world
-        .get_non_send::<ProductionGpuBrainRuntimeResource>()
-        .and_then(|r| r.runtime.world().island_dressing_state())
-        .map(|s| &s.satchel);
-    #[cfg(not(feature = "gpu-runtime"))]
-    let stored: Option<&BTreeMap<u64, alife_world::StoredItem>> = None;
+    if just_closed {
+        for mut ptr in
+            world.query_filtered::<&mut UiPointer, (Or<(With<Button>, With<Cell>)>, Without<Bag>)>().iter_mut(world)
+        {
+            ptr.set_if_neq(UiPointer::None);
+        }
+    }
+    layout
+}
+
+fn project_page(
+    world: &World,
+    stored: Option<&BTreeMap<u64, alife_world::StoredItem>>,
+    drawer: &Drawer,
+    per_page: usize,
+) -> Page {
     let count = stored.map_or(0, BTreeMap::len);
-    let pages = count.div_ceil(per_page).max(1);
+    let total = count.div_ceil(per_page).max(1);
     // IDs are assigned at spawn, so storing an older harvest can put it
-    // several pages behind newer items.
-    let page = reveal
-        .and_then(|id| stored?.keys().rev().position(|&key| key == id.raw()))
-        .map_or(page, |slot| slot / per_page)
-        .min(pages - 1);
-    let visible: Vec<_> = stored
+    // several pages behind newer items. When viewport height or width changes
+    // rows or columns, preserve the scroll position unless revealing an item.
+    let reveal_page =
+        drawer.reveal.and_then(|id| stored?.keys().rev().position(|&key| key == id.raw())).map(|slot| slot / per_page);
+    let index = if let Some(target) = reveal_page {
+        target
+    } else if drawer.per_page > 0 && drawer.per_page != per_page {
+        drawer.page.saturating_mul(drawer.per_page) / per_page
+    } else {
+        drawer.page
+    }
+    .min(total - 1);
+    let visible = stored
         .into_iter()
         .flat_map(|s| s.values().rev())
-        .skip(page * per_page)
+        .skip(index * per_page)
         .take(per_page)
         .map(|s| entry(world, s))
         .collect();
-    if reveal.is_some() || world.resource::<State>().drawer.page != page {
+    Page { count, index, total, visible }
+}
+
+fn apply_page(world: &mut World, layout: Layout, page: &Page) {
+    let per_page = layout.per_page();
+    let (message, reveal) = {
+        let drawer = &world.resource::<State>().drawer;
+        (drawer.message, drawer.reveal)
+    };
+    if reveal.is_some()
+        || world.resource::<State>().drawer.page != page.index
+        || world.resource::<State>().drawer.per_page != per_page
+    {
         let drawer = &mut world.resource_mut::<State>().drawer;
-        drawer.page = page;
+        drawer.page = page.index;
+        drawer.per_page = per_page;
         drawer.reveal = None;
     }
-    let title = if pages > 1 { format!("Satchel    {} / {}", page + 1, pages) } else { format!("Satchel    {count}") };
+    let title = if page.total > 1 {
+        format!("Satchel    {} / {}", page.index + 1, page.total)
+    } else {
+        format!("Satchel    {}", page.count)
+    };
     let held = world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some());
     let hint = message.unwrap_or(if held {
         "Select the satchel to store the held item."
-    } else if count == 0 {
+    } else if page.count == 0 {
         EMPTY
     } else {
         "Select an item to hold it, then click where it should go."
@@ -527,20 +607,23 @@ pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
         set_text_if_changed(&mut text, hint);
     }
     for mut n in world.query_filtered::<&mut Node, With<Empty>>().iter_mut(world) {
-        set_display_if_changed(&mut n, if count == 0 { Display::Flex } else { Display::None });
+        set_display_if_changed(&mut n, if page.count == 0 { Display::Flex } else { Display::None });
     }
     for mut n in world.query_filtered::<&mut Node, With<Rows>>().iter_mut(world) {
-        set_display_if_changed(&mut n, if count == 0 { Display::None } else { Display::Flex });
+        set_display_if_changed(&mut n, if page.count == 0 { Display::None } else { Display::Flex });
     }
-    let cell_width = (width - 28. - (columns - 1) as f32 * 6.) / columns as f32;
     let mut assignments = vec![];
-    for (entity, slot, cmd, mut node, mut a11y) in
-        world.query::<(Entity, &Cell, Option<&Button>, &mut Node, &mut AccessibilityNode)>().iter_mut(world)
+    for (entity, slot, cmd, mut node, mut ptr, mut a11y) in world
+        .query::<(Entity, &Cell, Option<&Button>, &mut Node, &mut UiPointer, &mut AccessibilityNode)>()
+        .iter_mut(world)
     {
-        let next = visible.get(slot.0);
+        let next = page.visible.get(slot.0);
         set_display_if_changed(&mut node, if next.is_some() { Display::Flex } else { Display::None });
-        if node.width != px(cell_width) {
-            node.width = px(cell_width);
+        if next.is_none() {
+            ptr.set_if_neq(UiPointer::None);
+        }
+        if node.width != px(layout.cell_width) {
+            node.width = px(layout.cell_width);
         }
         if let Some(item) = next {
             let label = format!("Take {}. {}.", item.label, item.detail);
@@ -560,36 +643,39 @@ pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
             world.entity_mut(e).remove::<Button>();
         }
     }
-    for (cmd, ptr, mut bg, mut border, mut n) in world
-        .query_filtered::<(&Button, &UiPointer, &mut BackgroundColor, &mut BorderColor, &mut Node), Without<Bag>>()
+    for (cmd, mut ptr, mut bg, mut border, mut n) in world
+        .query_filtered::<(&Button, &mut UiPointer, &mut BackgroundColor, &mut BorderColor, &mut Node), Without<Bag>>()
         .iter_mut(world)
     {
         if matches!(cmd, Button::Next | Button::Previous) {
-            let valid = if *cmd == Button::Next { page + 1 < pages } else { page > 0 };
+            let valid = if *cmd == Button::Next { page.index + 1 < page.total } else { page.index > 0 };
             set_display_if_changed(&mut n, if valid { Display::Flex } else { Display::None });
+            if !valid {
+                ptr.set_if_neq(UiPointer::None);
+            }
         }
         bg.set_if_neq(BackgroundColor(skin::button_color(*ptr, false)));
         border.set_if_neq(BorderColor::all(if *ptr == UiPointer::None { skin::SEAM } else { skin::AMBER }));
     }
     for (slot, mut text) in world.query::<(&NameOf, &mut Text)>().iter_mut(world) {
-        if let Some(item) = visible.get(slot.0) {
+        if let Some(item) = page.visible.get(slot.0) {
             set_text_if_changed(&mut text, &item.label);
         }
     }
     for (slot, mut text) in world.query::<(&Info, &mut Text)>().iter_mut(world) {
-        if let Some(item) = visible.get(slot.0) {
+        if let Some(item) = page.visible.get(slot.0) {
             set_text_if_changed(&mut text, &item.detail);
         }
     }
     for (slot, mut img) in world.query::<(&Icon, &mut ImageNode)>().iter_mut(world) {
-        if let Some(item) = visible.get(slot.0) {
+        if let Some(item) = page.visible.get(slot.0) {
             if img.image != item.icon {
                 img.image = item.icon.clone();
             }
         }
     }
     for (s, mut bg, mut n) in world.query::<(&Swatch, &mut BackgroundColor, &mut Node)>().iter_mut(world) {
-        if let Some(colours) = visible.get(s.0).and_then(|e| e.colours) {
+        if let Some(colours) = page.visible.get(s.0).and_then(|e| e.colours) {
             let [r, g, b] = colours[s.1];
             bg.set_if_neq(BackgroundColor(Color::srgb_u8(r, g, b)));
             set_display_if_changed(&mut n, Display::Flex);
@@ -597,6 +683,50 @@ pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
             set_display_if_changed(&mut n, Display::None);
         }
     }
+}
+
+pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
+    // Retire even behind another screen. A later pickup (or restored hold)
+    // of this same item is not a new satchel take.
+    #[cfg(feature = "gpu-runtime")]
+    if let Some((id, _)) = world.resource::<State>().drawer.taken {
+        if hidden || world.get_resource::<god_hand::HandInteraction>().and_then(|h| h.held) != Some(id) {
+            world.resource_mut::<State>().drawer.taken = None;
+        }
+    }
+    // Shaper owns input while open, so collect() cannot close the drawer
+    // during this switch. Do not let a hidden inventory reclaim Escape.
+    #[cfg(feature = "production-voxel-frontend")]
+    if hidden
+        && world.resource::<State>().drawer.open
+        && world.get_resource::<shaper::Tray>().is_some_and(|t| t.active())
+    {
+        world.resource_mut::<State>().drawer.open = false;
+    }
+    let open = world.resource::<State>().drawer.open && !hidden;
+    let Some(layout) = sync_panel(world, dock, open) else { return };
+    // The worker can own the runtime between ticks. An absent snapshot
+    // must not blank the drawer, reset the page or discard its slot IDs.
+    #[cfg(feature = "gpu-runtime")]
+    if world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_none() {
+        if let Some(message) = world.resource::<State>().drawer.message {
+            for mut text in world.query_filtered::<&mut Text, With<Hint>>().iter_mut(world) {
+                set_text_if_changed(&mut text, message);
+            }
+        }
+        return;
+    }
+    #[cfg(feature = "gpu-runtime")]
+    let page = {
+        let stored = world
+            .get_non_send::<ProductionGpuBrainRuntimeResource>()
+            .and_then(|r| r.runtime.world().island_dressing_state())
+            .map(|s| &s.satchel);
+        project_page(world, stored, &world.resource::<State>().drawer, layout.per_page())
+    };
+    #[cfg(not(feature = "gpu-runtime"))]
+    let page = project_page(world, None, &world.resource::<State>().drawer, layout.per_page());
+    apply_page(world, layout, &page);
 }
 
 #[cfg(test)]
@@ -633,7 +763,7 @@ mod tests {
         let who = scene.entity_id("agent").unwrap();
         scene.begin_player_hold(pear).unwrap();
         assert_eq!(scene.orchard_offering(who), None);
-        assert!(take_hint(&scene, pear).unwrap().contains("garden tool"));
+        assert!(take_hint(&scene, pear).unwrap().contains("pear beside the satchel"));
         scene.release_player_hold().unwrap();
         assert_eq!(scene.offer_orchard_fruit(who, harvest_tile(&scene, who).unwrap()).unwrap(), pear);
         assert_eq!(take_hint(&scene, pear), None);
@@ -703,5 +833,289 @@ mod tests {
         assert!(!world.resource::<State>().drawer.open);
         world.resource_mut::<State>().release_gate = false;
         assert!(collect(&mut world, false, false).acted);
+    }
+
+    fn stored_items(count: usize) -> (Vec<WorldEntityId>, BTreeMap<u64, alife_world::StoredItem>) {
+        let mut scene = super::super::tests::authoritative_world();
+        scene.enable_island_v2_for_new_game().unwrap();
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let food =
+                scene.spawn_player_food(Vec3f::new(97.5, 0., 186.5), alife_world::FoodVariety::LanternPear).unwrap();
+            scene.begin_player_hold(food).unwrap();
+            scene.store_held_item(food).unwrap();
+            ids.push(food);
+        }
+        let stored = scene.island_dressing_state().unwrap().satchel.clone();
+        (ids, stored)
+    }
+
+    fn set_viewport(app: &mut App, size: Vec2, safe: u8) {
+        let w = app.world_mut();
+        for mut win in w.query_filtered::<&mut Window, With<PrimaryWindow>>().iter_mut(w) {
+            win.resolution = (size.x as u32, size.y as u32).into();
+        }
+        for mut cam in w.query_filtered::<&mut Camera, With<Camera2d>>().iter_mut(w) {
+            if let Some(info) = cam.computed.target_info.as_mut() {
+                info.physical_size = size.as_uvec2();
+            }
+            if let Some(vp) = cam.viewport.as_mut() {
+                vp.physical_size = size.as_uvec2();
+            }
+        }
+        if safe < 100 {
+            let mut settings = settings_runtime::tests::test_state(std::path::Path::new("."));
+            settings.draft.display.safe_area_percent = safe;
+            settings.applied.display.safe_area_percent = safe;
+            w.insert_resource(settings);
+        } else {
+            w.remove_resource::<settings_runtime::PlayerSettingsState>();
+        }
+    }
+
+    fn sync_stored(world: &mut World, stored: &BTreeMap<u64, alife_world::StoredItem>) -> Layout {
+        let size = menu::ui_layout_size(world);
+        let dock = dock_size(size);
+        let open = world.resource::<State>().drawer.open;
+        let Some(layout) = sync_panel(world, dock, open) else { return panel_layout(world, dock) };
+        let page = project_page(world, Some(stored), &world.resource::<State>().drawer, layout.per_page());
+        apply_page(world, layout, &page);
+        layout
+    }
+
+    fn rect_of(node: &ComputedNode, tf: &bevy::ui::UiGlobalTransform) -> (Vec2, Vec2) {
+        let center = tf.affine().transform_point2(Vec2::ZERO);
+        let half = node.size() * 0.5;
+        (center - half, center + half)
+    }
+
+    fn click_button(world: &mut World, target: Button) -> Event {
+        let entity =
+            world.query::<(Entity, &Button)>().iter(world).find_map(|(e, &b)| (b == target).then_some(e)).unwrap();
+        world.entity_mut(entity).insert(UiPointer::Pressed);
+        let event = collect(world, false, true);
+        world.entity_mut(entity).insert(UiPointer::None);
+        event
+    }
+
+    fn visible_takes(world: &mut World) -> Vec<WorldEntityId> {
+        let mut items: Vec<_> = world
+            .query::<(&Cell, &Node, Option<&Button>)>()
+            .iter(world)
+            .filter(|(_, node, _)| node.display != Display::None)
+            .map(|(cell, _, btn)| match btn {
+                Some(Button::Take(id)) => (cell.0, *id),
+                _ => panic!("visible satchel cell {} missing Take button", cell.0),
+            })
+            .collect();
+        items.sort_by_key(|(slot, _)| *slot);
+        items.into_iter().map(|(_, id)| id).collect()
+    }
+
+    #[test]
+    fn full_satchel_fits_viewport_and_safe_area_across_window_sizes() {
+        let (_, stored) = stored_items(7);
+        for (size, safe, expected_cols, expected_rows) in [
+            (Vec2::new(640., 360.), 100, 2, 2),
+            (Vec2::new(640., 360.), 85, 2, 1),
+            (Vec2::new(1280., 720.), 100, 2, 3),
+            (Vec2::new(1280., 720.), 85, 2, 3),
+            (Vec2::new(360., 640.), 100, 1, 3),
+            (Vec2::new(360., 640.), 85, 1, 3),
+        ] {
+            let mut app = super::super::tests::layout_app(size);
+            set_viewport(&mut app, size, safe);
+            super::super::sync(app.world_mut());
+            let w = app.world_mut();
+            // The CPU layout harness has no font atlas; reserve wrapped hint and title heights.
+            for mut n in w.query_filtered::<&mut Node, With<Hint>>().iter_mut(w) {
+                n.min_height = px(2. * HINT_LINE_HEIGHT);
+            }
+            for mut n in w.query_filtered::<&mut Node, With<Title>>().iter_mut(w) {
+                n.min_height = px(20.);
+            }
+            w.resource_mut::<State>().drawer.open = true;
+            let layout = sync_stored(w, &stored);
+            assert_eq!((layout.columns, layout.rows), (expected_cols, expected_rows), "{size:?} safe={safe}");
+            app.update();
+
+            let w = app.world_mut();
+            let safe_bottom = dock_bottom(w, size);
+            let dock = dock_size(size);
+            let (panel_node, panel_tf) =
+                w.query_filtered::<(&ComputedNode, &bevy::ui::UiGlobalTransform), With<Panel>>().single(w).unwrap();
+            let (p_min, p_max) = rect_of(panel_node, panel_tf);
+            assert!(
+                p_min.y >= safe_bottom - 0.5 && p_max.y <= size.y - safe_bottom - dock.y,
+                "panel vertical bounds {p_min:?}..{p_max:?} violated {size:?} safe={safe}"
+            );
+            assert!(
+                p_min.x >= 0. && p_max.x <= size.x + 0.5,
+                "panel horizontal bounds {p_min:?}..{p_max:?} violated {size:?} safe={safe}"
+            );
+            let (title_node, title_tf) =
+                w.query_filtered::<(&ComputedNode, &bevy::ui::UiGlobalTransform), With<Title>>().single(w).unwrap();
+            let (t_min, t_max) = rect_of(title_node, title_tf);
+            assert!(
+                t_min.y >= safe_bottom - 0.5 && t_max.y <= p_max.y + 0.5 && t_min.x >= 0. && t_max.x <= size.x + 0.5,
+                "title clipped at {size:?} safe={safe}: {t_min:?}..{t_max:?}"
+            );
+            for target in [Button::Next, Button::Close] {
+                let (node, c_node, tf) = w
+                    .query::<(&Button, &Node, &ComputedNode, &bevy::ui::UiGlobalTransform)>()
+                    .iter(w)
+                    .find_map(|(&b, n, c, tf)| (b == target).then_some((n, c, tf)))
+                    .unwrap();
+                assert_eq!(node.display, Display::Flex);
+                let (b_min, b_max) = rect_of(c_node, tf);
+                assert!(
+                    b_min.y >= safe_bottom - 0.5
+                        && b_max.y <= p_max.y + 0.5
+                        && b_min.x >= 0.
+                        && b_max.x <= size.x + 0.5,
+                    "button clipped at {size:?} safe={safe}: {b_min:?}..{b_max:?}"
+                );
+                assert!(c_node.size().x >= 28. && c_node.size().y >= 26., "button too small: {:?}", c_node.size());
+            }
+            let visible_cells: Vec<_> = w
+                .query_filtered::<(&Node, &ComputedNode, &bevy::ui::UiGlobalTransform), With<Cell>>()
+                .iter(w)
+                .filter(|(n, ..)| n.display != Display::None)
+                .map(|(_, c, tf)| rect_of(c, tf))
+                .collect();
+            assert_eq!(visible_cells.len(), layout.per_page(), "{size:?} safe={safe}");
+            assert!(visible_cells.iter().all(|(c_min, c_max)| {
+                c_min.y >= p_min.y - 0.5
+                    && c_max.y <= p_max.y + 0.5
+                    && c_min.x >= p_min.x - 0.5
+                    && c_max.x <= p_max.x + 0.5
+            }));
+        }
+    }
+
+    #[test]
+    fn mouse_paging_reaches_every_stored_item_in_small_window() {
+        let (ids, stored) = stored_items(7);
+        let expected: Vec<_> = ids.into_iter().rev().collect();
+        for (safe, expected_pages) in [(100, 2), (85, 4)] {
+            let size = Vec2::new(640., 360.);
+            let mut app = super::super::tests::layout_app(size);
+            app.init_resource::<ButtonInput<KeyCode>>().init_resource::<ButtonInput<MouseButton>>();
+            set_viewport(&mut app, size, safe);
+            let w = app.world_mut();
+            w.resource_mut::<State>().drawer.open = true;
+            sync_stored(w, &stored);
+
+            let mut seen = Vec::new();
+            let prev_entity = w
+                .query::<(Entity, &Button)>()
+                .iter(w)
+                .find_map(|(e, &b)| (b == Button::Previous).then_some(e))
+                .unwrap();
+            let next_entity =
+                w.query::<(Entity, &Button)>().iter(w).find_map(|(e, &b)| (b == Button::Next).then_some(e)).unwrap();
+            for page_idx in 0..expected_pages {
+                assert_eq!(w.resource::<State>().drawer.page, page_idx);
+                seen.extend(visible_takes(w));
+                assert_eq!(w.get::<Node>(prev_entity).unwrap().display == Display::Flex, page_idx > 0);
+                assert_eq!(w.get::<Node>(next_entity).unwrap().display == Display::Flex, page_idx + 1 < expected_pages);
+                if page_idx + 1 < expected_pages {
+                    w.entity_mut(next_entity).insert(UiPointer::Pressed);
+                    let event = collect(w, false, true);
+                    assert!(event.acted && event.captured);
+                    if page_idx + 2 < expected_pages {
+                        w.entity_mut(next_entity).insert(UiPointer::None);
+                    }
+                    sync_stored(w, &stored);
+                }
+            }
+            assert_eq!(seen, expected);
+            assert_eq!(w.get::<UiPointer>(next_entity), Some(&UiPointer::None));
+            // Navigating back via Previous reaches page 0 cleanly and clears Previous pointer on hide.
+            for page_idx in (1..expected_pages).rev() {
+                w.entity_mut(prev_entity).insert(UiPointer::Pressed);
+                let event = collect(w, false, true);
+                assert!(event.acted && event.captured);
+                if page_idx > 1 {
+                    w.entity_mut(prev_entity).insert(UiPointer::None);
+                }
+                sync_stored(w, &stored);
+                assert_eq!(w.resource::<State>().drawer.page, page_idx - 1);
+            }
+            assert_eq!(w.get::<UiPointer>(prev_entity), Some(&UiPointer::None));
+            // Close button closes the drawer and clears stale pointer state.
+            let close_entity =
+                w.query::<(Entity, &Button)>().iter(w).find_map(|(e, &b)| (b == Button::Close).then_some(e)).unwrap();
+            let panel_entity = w.query_filtered::<Entity, With<Panel>>().single(w).unwrap();
+            w.entity_mut(panel_entity).insert(UiPointer::Hovered);
+            w.entity_mut(close_entity).insert(UiPointer::Pressed);
+            let event = collect(w, false, true);
+            assert!(event.acted && event.captured && !w.resource::<State>().drawer.open);
+            sync_stored(w, &stored);
+            assert_eq!(w.get::<UiPointer>(close_entity), Some(&UiPointer::None));
+            assert_eq!(w.get::<UiPointer>(panel_entity), Some(&UiPointer::None));
+        }
+    }
+
+    #[test]
+    fn resize_preserves_scroll_position_reveal_and_capture_state() {
+        let (ids, stored) = stored_items(7);
+        let oldest = ids[0];
+        let mut app = super::super::tests::layout_app(Vec2::new(640., 360.));
+        app.init_resource::<ButtonInput<KeyCode>>().init_resource::<ButtonInput<MouseButton>>();
+        set_viewport(&mut app, Vec2::new(640., 360.), 85);
+        let w = app.world_mut();
+        w.resource_mut::<State>().drawer.open = true;
+        assert_eq!(sync_stored(w, &stored).per_page(), 2);
+
+        // Advance to page 2 (items at reverse indices 4..6 = ids[2], ids[1]).
+        assert!(click_button(w, Button::Next).acted);
+        sync_stored(w, &stored);
+        assert!(click_button(w, Button::Next).acted);
+        sync_stored(w, &stored);
+        assert_eq!(w.resource::<State>().drawer.page, 2);
+        assert_eq!(visible_takes(w), vec![ids[2], ids[1]]);
+
+        // Relaxing safe area to 100% expands to 4/page and keeps ids[2], ids[1], ids[0] on page 1.
+        set_viewport(&mut app, Vec2::new(640., 360.), 100);
+        let w = app.world_mut();
+        assert_eq!(sync_stored(w, &stored).per_page(), 4);
+        assert_eq!(w.resource::<State>().drawer.page, 1);
+        assert_eq!(visible_takes(w), vec![ids[2], ids[1], oldest]);
+
+        // Growing to 1280x720 expands to 6/page, moving back to page 0.
+        set_viewport(&mut app, Vec2::new(1280., 720.), 100);
+        let w = app.world_mut();
+        assert_eq!(sync_stored(w, &stored).per_page(), 6);
+        assert_eq!(w.resource::<State>().drawer.page, 0);
+        assert_eq!(visible_takes(w).len(), 6);
+
+        // Hovering slot 5 before shrinking clears its pointer and removes its Take button when hidden.
+        let slot5 = w.query::<(Entity, &Cell)>().iter(w).find_map(|(e, c)| (c.0 == 5).then_some(e)).unwrap();
+        w.entity_mut(slot5).insert(UiPointer::Hovered);
+
+        // Reveal targeting the oldest item lands on its exact page after resizing to 640x360 @ 85% (2/page -> page 3).
+        w.resource_mut::<State>().drawer.reveal = Some(oldest);
+        set_viewport(&mut app, Vec2::new(640., 360.), 85);
+        let w = app.world_mut();
+        assert_eq!(sync_stored(w, &stored).per_page(), 2);
+        assert_eq!(w.resource::<State>().drawer.page, 3);
+        assert_eq!(w.resource::<State>().drawer.reveal, None);
+        assert_eq!(visible_takes(w), vec![oldest]);
+        assert_eq!(w.get::<Button>(slot5), None);
+        assert_eq!(w.get::<UiPointer>(slot5), Some(&UiPointer::None));
+
+        // On the last page, Next is Display::None and cannot act or capture even with stale UiPointer.
+        let next_entity =
+            w.query::<(Entity, &Button)>().iter(w).find_map(|(e, &b)| (b == Button::Next).then_some(e)).unwrap();
+        assert_eq!(w.get::<Node>(next_entity).unwrap().display, Display::None);
+        w.entity_mut(next_entity).insert(UiPointer::Pressed);
+        let stale_hover = collect(w, false, false);
+        assert!(!stale_hover.acted && !stale_hover.captured);
+        let panel_entity = w.query_filtered::<Entity, With<Panel>>().single(w).unwrap();
+        w.entity_mut(panel_entity).insert(UiPointer::Hovered);
+        let stale_click = collect(w, false, true);
+        assert!(!stale_click.acted && stale_click.captured && w.resource::<State>().drawer.open);
+        assert_eq!(w.resource::<State>().drawer.page, 3);
     }
 }

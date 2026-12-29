@@ -11,6 +11,8 @@ pub(in crate::production_voxel_renderer) struct Kiln {
     pub(in crate::production_voxel_renderer) pending_pick: Option<Ray3d>,
     editing: Option<(Option<WorldEntityId>, bool)>,
     studio_piece: u64,
+    // Match the exact accepted edit even if another island reuses the ball number.
+    last_studio: Option<(WorldEntityId, std::sync::Weak<CreatureBlueprint>)>,
     draft: Option<Box<CreatureBlueprint>>,
     screen: Option<furnace::Screen>,
     // Closing the turntable never cancels an accepted birth.
@@ -62,6 +64,34 @@ fn hit(p: &Piece, ground: f32, ray: Ray3d) -> Option<f32> {
     (near <= far).then_some(near)
 }
 
+pub(in crate::production_voxel_renderer) fn station_entry(w: &HeadlessWorld, ray: Ray3d) -> Option<(u64, f32)> {
+    if w.player_held_object().is_some() {
+        return None;
+    }
+    let terrain = w.terrain()?;
+    let v = w.village_snapshot();
+    v.pieces
+        .iter()
+        .filter(|(i, p)| station(p) && v.progress(**i) >= 1.)
+        .filter_map(|(&i, p)| Some((i, hit(p, terrain.surface().bed_height(p.x, p.z)?, ray)?)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+// Compare the first surface, not the center. A resident or a grabbable
+// object can protrude through the wall. The fixed incubator token cannot
+// take the click from its own Kiln.
+pub(in crate::production_voxel_renderer) fn body_blocks_station<'a>(
+    w: &HeadlessWorld,
+    ray: Ray3d,
+    t: f32,
+    objects: impl Iterator<Item = &'a alife_world::WorldObject>,
+    surface: &creature_grounding::RenderedTerrainSurface,
+) -> bool {
+    pick_object_bodies(objects, true, surface, &ray, ray.get_point(t), god_hand::chime_body_pick_id(w)).is_some_and(
+        |(entry, id, kind, _)| entry < f64::from(t) && (kind == WorldObjectKind::Agent || w.can_begin_player_hold(id)),
+    )
+}
+
 impl Kiln {
     pub(in crate::production_voxel_renderer) fn active(&self) -> bool {
         self.screen.is_some() || self.editing.is_some()
@@ -73,20 +103,8 @@ impl Kiln {
         frame: Option<&LiveBrainPresentationFrameResource>,
         surface: &creature_grounding::RenderedTerrainSurface,
     ) -> bool {
-        if w.player_held_object().is_some() {
-            return false;
-        }
+        let Some((i, t)) = station_entry(w, ray) else { return false };
         let Some(terrain) = w.terrain() else { return false };
-        let v = w.village_snapshot();
-        let Some((i, t)) = v
-            .pieces
-            .iter()
-            .filter(|(i, p)| station(p) && v.progress(**i) >= 1.)
-            .filter_map(|(&i, p)| Some((i, hit(p, terrain.surface().bed_height(p.x, p.z)?, ray)?)))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-        else {
-            return false;
-        };
         let dir = *ray.direction;
         if terrain
             .surface()
@@ -95,22 +113,8 @@ impl Kiln {
         {
             return false;
         }
-        // Only a visible station hit needs a body query. Use the hand's entry
-        // distance, including silhouettes with no ground behind the station.
-        // The Kiln's own fixed incubator token must not steal its clicks.
-        if let Some((entry, id, kind, _)) = frame.and_then(|f| {
-            pick_live_object_body_with_chime(
-                &f.current,
-                true,
-                surface,
-                &ray,
-                ray.get_point(t),
-                god_hand::chime_body_pick_id(w),
-            )
-        }) {
-            if entry < f64::from(t) && (kind == WorldObjectKind::Agent || w.can_begin_player_hold(id)) {
-                return false;
-            }
+        if frame.is_some_and(|f| body_blocks_station(w, ray, t, f.current.objects(), surface)) {
+            return false;
         }
         self.request = Some((i, None));
         true
@@ -133,6 +137,34 @@ impl Kiln {
             schedule.toggle_playback();
         }
     }
+    fn studio_success(&mut self, world: &HeadlessWorld, ball: WorldEntityId, action: &str) -> String {
+        self.last_studio = world
+            .island_dressing_state()
+            .and_then(|s| s.eggs.get(&ball.raw())?.form.as_ref())
+            .map(|form| (ball, Arc::downgrade(form)));
+        format!("Clay ball #{} {action}. Choose Load ball at the Kiln.", ball.raw())
+    }
+    fn latest_ball(&self, world: &HeadlessWorld) -> Option<WorldEntityId> {
+        let (id, design) = self.last_studio.as_ref()?;
+        let egg = world.island_dressing_state()?.eggs.get(&id.raw())?;
+        (egg.hatch_at != Tick::ZERO && Arc::ptr_eq(egg.form.as_ref()?, &design.upgrade()?)).then_some(*id)
+    }
+}
+
+// A fired ball can still exist while its birth is pending, including after a reload.
+fn selectable(w: &HeadlessWorld, id: WorldEntityId) -> bool {
+    w.island_dressing_state()
+        .and_then(|s| s.eggs.get(&id.raw()))
+        .is_some_and(|egg| egg.hatch_at != Tick::ZERO && available(w, id))
+}
+
+fn at_station(w: &HeadlessWorld, piece: u64) -> Option<WorldEntityId> {
+    w.island_dressing_state()?
+        .eggs
+        .keys()
+        .copied()
+        .map(WorldEntityId)
+        .find(|&id| selectable(w, id) && nearest_station(w, id) == Some(piece))
 }
 
 pub(super) fn install(app: &mut App) {
@@ -212,23 +244,17 @@ fn open(
         return;
     };
     let Some(s) = w.island_dressing_state() else { return };
-    if dropped.is_some_and(|id| !s.eggs.contains_key(&id.raw()) || !available(w, id)) {
+    if dropped.is_some_and(|id| !selectable(w, id)) {
         shaper::notice::show(&mut commands, "Clay ball unavailable");
         return;
     }
-    let id = dropped.or_else(|| {
-        s.eggs.keys().copied().map(WorldEntityId).find(|&id| available(w, id) && nearest_station(w, id) == Some(piece))
-    });
     if p.kind == KILN {
         let loaded = dropped.filter(|&b| load_ball(&mut r.runtime, frame.as_deref_mut(), b, piece));
-        let mut screen = furnace::Screen::new(piece, loaded);
-        screen.selected = id;
-        if dropped.is_some() && loaded.is_none() {
-            screen.message = "Could not load this ball";
-        }
-        kiln.screen = Some(screen);
+        kiln.screen =
+            Some(furnace::Screen::open(&kiln, r.runtime.world(), piece, dropped, loaded, &library.0[0].adult));
         return;
     }
+    let id = dropped.or_else(|| at_station(w, piece));
     let design = if let Some(id) = id {
         let Some(egg) = s.eggs.get(&id.raw()) else { return };
         let bp = egg.form.as_ref().unwrap_or(&library.0[0].adult).as_ref().clone();
@@ -277,21 +303,24 @@ fn finish(
                 Ok(()) => {
                     ux.last_error = None;
                     status_hud::show_studio_ball(&mut commands, r.runtime.world(), kiln.studio_piece, ball);
-                    message = Some("Clay ball updated");
+                    message = Some(kiln.studio_success(r.runtime.world(), ball, "updated"));
                 }
                 Err(e) => {
                     kiln.draft = Some(form);
                     ux.last_error = Some(e.to_string());
-                    message = Some("Ball unchanged. Studio draft kept for this session.");
+                    message = Some("Ball unchanged. Studio draft kept for this session.".into());
                 }
             }
         } else {
             kiln.draft = Some(form);
-            message = Some(if id.is_some() {
-                "Ball unavailable. Studio draft kept for this session."
-            } else {
-                "Draft kept for this session. Export a card in Studio to keep a copy."
-            });
+            message = Some(
+                if id.is_some() {
+                    "Ball unavailable. Studio draft kept for this session."
+                } else {
+                    "Draft kept for this session. Export a card in Studio to keep a copy."
+                }
+                .into(),
+            );
         }
     } else if let StudioOutcome::AcceptedAlternate(form) = result {
         // Copying an existing design makes an independent ball. It must not
@@ -300,11 +329,11 @@ fn finish(
         match r.runtime.create_studio_ball(kiln.studio_piece, form.clone()) {
             Ok(ball) => {
                 status_hud::show_studio_ball(&mut commands, r.runtime.world(), kiln.studio_piece, ball);
-                message = Some("Clay ball created. Choose Load ball at the Kiln.");
+                message = Some(kiln.studio_success(r.runtime.world(), ball, "created"));
                 ux.last_error = None;
             }
             Err(e) => {
-                message = Some("Could not place a ball. Studio draft kept for this session.");
+                message = Some("Could not place a ball. Studio draft kept for this session.".into());
                 ux.last_error = Some(e.to_string());
             }
         }
@@ -317,8 +346,8 @@ fn finish(
         if let Some(frame) = frame.as_deref_mut() {
             frame.refresh_world_objects(r.runtime.world());
         }
-        shaper::notice::show(&mut commands, message);
-        ux.last_action = message.into();
+        shaper::notice::show(&mut commands, message.clone());
+        ux.last_action = message;
     }
     kiln.end(&mut schedule);
     ux.settings.paused = schedule.is_paused();

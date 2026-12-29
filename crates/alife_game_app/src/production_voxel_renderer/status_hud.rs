@@ -29,6 +29,7 @@ mod workshop;
 pub(super) use workshop::show_studio_ball;
 const CARD_WIDTH: f32 = 262.0;
 const CARD_HEIGHT: f32 = 166.0;
+const BIO_WIDTH: f32 = 268.0;
 
 #[derive(Clone, Copy, Debug, Component, PartialEq, Eq)]
 enum Quantity {
@@ -756,7 +757,7 @@ pub(super) fn spawn(world: &mut World) {
             display: Display::None,
             bottom: Val::Px(12.0),
             left: Val::Px(CARD_WIDTH + 20.0),
-            width: Val::Px(268.0),
+            width: Val::Px(BIO_WIDTH),
             padding: UiRect::all(Val::Px(8.0)),
             row_gap: Val::Px(4.0),
             flex_direction: FlexDirection::Column,
@@ -1084,17 +1085,16 @@ fn sync_panels(
     debug: bool,
     card_visible: bool,
     card_bottom: f32,
+    inset: Vec2,
     has_alert: bool,
 ) -> Option<Entity> {
-    let (show_strip, show_card, inset, bg_color, border_color) = if let Some(live) =
+    let (show_strip, show_card, bg_color, border_color) = if let Some(live) =
         world.get_resource::<super::settings_runtime::PlayerSettingsState>().map(|s| s.live_preview())
     {
-        let safe = f32::from(live.display.safe_area_percent.clamp(85, 100));
         let op = f32::from(live.interface.hud_opacity_percent.clamp(25, 100)) / 100.0;
         (
             live.interface.show_status_bar,
             live.interface.show_creature_panel,
-            Some(size * (((100.0 - safe) * 0.5) * 0.01)),
             skin::PANEL.with_alpha(skin::PANEL.alpha() * op),
             if live.accessibility.high_contrast_mode { Color::WHITE } else { skin::BRONZE },
         )
@@ -1103,7 +1103,6 @@ fn sync_panels(
         (
             true,
             true,
-            None,
             if hc { skin::PANEL.with_alpha(1.0) } else { skin::PANEL },
             if hc { skin::IVORY } else { skin::BRONZE },
         )
@@ -1125,15 +1124,15 @@ fn sync_panels(
         if card || strip {
             bg.set_if_neq(BackgroundColor(bg_color));
             rim.set_if_neq(BorderColor::all(border_color));
-            if let Some(ins) = inset.filter(|_| card) {
-                let left = Val::Px(12.0 + ins.x);
+            if card {
+                let left = Val::Px(12.0 + inset.x);
                 if node.left != left {
                     node.left = left;
                 }
             }
         }
         let (active, enabled) = if card {
-            let bottom = Val::Px(card_bottom + inset.map_or(0.0, |v| v.y));
+            let bottom = Val::Px(card_bottom);
             if node.bottom != bottom {
                 node.bottom = bottom;
             }
@@ -1157,7 +1156,7 @@ fn sync_panels(
             int.set_if_neq(UiPointer::None);
         }
     }
-    sync_strip(world, size, inset.unwrap_or_default())
+    sync_strip(world, size, inset)
 }
 
 pub(super) fn sync(world: &mut World) {
@@ -1207,15 +1206,20 @@ pub(super) fn sync(world: &mut World) {
 
     let size = menu::ui_layout_size(world);
     let dock = care_dock::dock_size(size);
-    let card_bottom = if (size.x - dock.x) / 2.0 < CARD_WIDTH + 20.0 {
-        (size.y - care_dock::occupied_top(world, size) + 8.0).max(20.0 + dock.y)
-    } else {
-        12.0
-    };
+    let inset = care_dock::safe_inset(world, size);
+    let gap = (size.x - dock.x) * 0.5;
+    let card_right = inset.x + CARD_WIDTH + 12.;
+    // The measured dock already includes the bottom safe area. Keep the
+    // portrait to the left on wide screens and stack it only when necessary.
+    let stack_card = gap < card_right + 8.;
+    let stack_bio = bio_lens_open && gap < card_right + 8. + BIO_WIDTH + 8.;
+    let above = if stack_card || stack_bio { size.y - care_dock::occupied_top(world, size) + 8. } else { 0. };
+    let card_bottom = if stack_card { above } else { 12. + inset.y };
+    let bio_bottom = if stack_bio { above } else { card_bottom };
     let hide_hud = debug || station_open(world);
-    let card_visible = !hide_hud && name.is_some() && size.y >= card_bottom + CARD_HEIGHT + 55.0;
+    let card_visible = !hide_hud && name.is_some() && size.y >= card_bottom + CARD_HEIGHT + 55. + inset.y;
     let bio_visible = card_visible && bio_lens_open;
-    let strip = sync_panels(world, size, hide_hud, card_visible, card_bottom, alert.is_some());
+    let strip = sync_panels(world, size, hide_hud, card_visible, card_bottom, inset, alert.is_some());
     let (guide_open, guide_pages) = guide::sync(world, size, hide_hud);
     let guide_page = world.resource::<HudInput>().page;
 
@@ -1225,9 +1229,11 @@ pub(super) fn sync(world: &mut World) {
         .iter_mut(world)
     {
         set_display_if_changed(&mut node, if bio_visible { Display::Flex } else { Display::None });
-        let b = Val::Px(card_bottom);
-        if node.bottom != b {
+        let b = Val::Px(bio_bottom);
+        let left = px(card_right + 8.);
+        if node.bottom != b || node.left != left {
             node.bottom = b;
+            node.left = left;
         }
         vis.set_if_neq(if bio_visible { Visibility::Inherited } else { Visibility::Hidden });
         if acc.is_hidden() == bio_visible {

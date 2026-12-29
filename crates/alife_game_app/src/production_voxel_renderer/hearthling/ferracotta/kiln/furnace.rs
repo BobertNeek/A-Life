@@ -43,12 +43,13 @@ pub(super) struct Screen {
     piece: u64,
     loaded: Option<WorldEntityId>,
     pending: Option<Control>,
-    pub(super) selected: Option<WorldEntityId>,
+    selected: Option<WorldEntityId>,
+    latest: Option<WorldEntityId>,
     form: Option<Arc<CreatureBlueprint>>,
     count: usize,
     index: usize,
     empty_hint: &'static str,
-    pub(super) message: &'static str,
+    message: &'static str,
     insertion: f32,
     firing: Option<Firing>,
 }
@@ -84,12 +85,13 @@ fn empty_hint(stored: bool, carried: bool) -> &'static str {
 }
 
 impl Screen {
-    pub(super) fn new(piece: u64, id: Option<WorldEntityId>) -> Self {
+    fn new(piece: u64, id: Option<WorldEntityId>) -> Self {
         Self {
             piece,
             loaded: id,
             pending: None,
             selected: id,
+            latest: None,
             form: None,
             count: 0,
             index: 0,
@@ -99,29 +101,92 @@ impl Screen {
             firing: None,
         }
     }
+    pub(super) fn open(
+        kiln: &Kiln,
+        world: &HeadlessWorld,
+        piece: u64,
+        dropped: Option<WorldEntityId>,
+        loaded: Option<WorldEntityId>,
+        fallback: &Arc<CreatureBlueprint>,
+    ) -> Self {
+        let mut screen = Self::new(piece, loaded);
+        screen.latest = kiln.latest_ball(world);
+        // Only seed an empty turntable once. Never steer the arrows back to the Studio.
+        screen.selected = loaded.or(dropped).or_else(|| at_station(world, piece)).or(screen.latest);
+        let _ = screen.refresh(world, fallback, None);
+        if dropped.is_some() && loaded.is_none() {
+            screen.message = "Could not load this ball";
+        }
+        screen
+    }
     fn choose(&mut self, options: &[WorldEntityId], step: isize) {
         let i = options.iter().position(|id| Some(*id) == self.selected).unwrap_or(0);
         self.count = options.len();
         self.index = (i as isize + step).rem_euclid(self.count.max(1) as isize) as usize;
         self.selected = options.get(self.index).copied();
     }
+    fn refresh(
+        &mut self,
+        w: &HeadlessWorld,
+        fallback: &Arc<CreatureBlueprint>,
+        mut action: Option<Control>,
+    ) -> Option<Control> {
+        let state = w.island_dressing_state()?;
+        if self.loaded.is_none() {
+            let options: Vec<_> =
+                state.eggs.keys().copied().map(WorldEntityId).filter(|&id| selectable(w, id)).collect();
+            if options.is_empty() {
+                let stored = state.satchel.values().any(|i| i.egg.is_some());
+                let carried = state.eggs.keys().any(|&raw| {
+                    let id = WorldEntityId(raw);
+                    w.player_held_object() == Some(id) || w.entity(id).is_some_and(|o| o.carried_by.is_some())
+                });
+                self.empty_hint = if !stored && !carried && state.eggs.values().any(|e| e.hatch_at == Tick::ZERO) {
+                    "Awakening already requested."
+                } else {
+                    empty_hint(stored, carried)
+                };
+            }
+            let step = match action {
+                Some(Control::Previous) => -1,
+                Some(Control::Next) => 1,
+                _ => 0,
+            };
+            if step != 0 {
+                self.message = "";
+            }
+            let previous = self.selected;
+            self.choose(&options, step);
+            if previous != self.selected {
+                // Don't load the replacement under a player's click, or leave an
+                // old error covering the identity of the only remaining choice.
+                self.message = "";
+                if action == Some(Control::Load) {
+                    action = None;
+                }
+            }
+        }
+        self.form =
+            self.selected.and_then(|id| state.eggs.get(&id.raw())).map(|e| e.form.as_ref().unwrap_or(fallback).clone());
+        action
+    }
     fn caption(&self) -> String {
         let name = self.form.as_ref().map(|f| f.name.trim()).filter(|name| !name.is_empty()).unwrap_or("Clay ball");
-        let short: String = name.chars().take(30).collect();
-        let suffix = if short.len() < name.len() { "…" } else { "" };
+        let short: String = name.chars().take(30).map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let suffix = if name.chars().nth(30).is_some() { "…" } else { "" };
+        let Some(id) = self.selected else { return self.empty_hint.into() };
+        let ball = format!("{short}{suffix} #{}", id.raw());
         if self.firing.is_some() {
-            return format!("Awakening {short}{suffix}");
+            return format!("Awakening {ball}");
         }
         if !self.message.is_empty() {
-            return self.message.into();
+            return format!("{ball} · {}", self.message);
         }
+        let latest = if self.latest == Some(id) { " (latest from Studio)" } else { "" };
         if self.loaded.is_some() {
-            return format!("{short}{suffix} loaded. Fire to awaken.");
+            return format!("{ball}{latest} loaded. Fire to awaken.");
         }
-        if self.count == 0 {
-            return self.empty_hint.into();
-        }
-        format!("{short}{suffix}   {} / {}", self.index + 1, self.count)
+        format!("{ball}{latest}   {} / {}", self.index + 1, self.count)
     }
     fn enabled(&self, button: Control) -> bool {
         if self.firing.is_some() {
@@ -257,7 +322,7 @@ pub(super) fn operate(
         screen.pending = action;
     }
     let Some(mut r) = runtime else { return };
-    let mut action = screen.pending.take();
+    let action = screen.pending.take();
     let w = r.runtime.world();
     let v = w.village_snapshot();
     let Some(state) = w.island_dressing_state() else {
@@ -276,10 +341,7 @@ pub(super) fn operate(
         kiln.screen = None;
         return;
     }
-    if let Some(id) = screen
-        .loaded
-        .filter(|&id| state.editing_ball != Some(id) || !available(w, id) || !state.eggs.contains_key(&id.raw()))
-    {
+    if let Some(id) = screen.loaded.filter(|&id| state.editing_ball != Some(id) || !selectable(w, id)) {
         if state.editing_ball == Some(id) {
             r.runtime.reserve_clay_ball(None);
         }
@@ -287,34 +349,7 @@ pub(super) fn operate(
         shaper::notice::show(&mut commands, "Clay ball unavailable");
         return;
     }
-    if screen.loaded.is_none() {
-        let options: Vec<_> = state.eggs.keys().copied().map(WorldEntityId).filter(|&id| available(w, id)).collect();
-        if options.is_empty() {
-            screen.empty_hint = empty_hint(state.satchel.values().any(|i| i.egg.is_some()), !state.eggs.is_empty());
-        }
-        let step = match action {
-            Some(Control::Previous) => -1,
-            Some(Control::Next) => 1,
-            _ => 0,
-        };
-        if step != 0 {
-            screen.message = "";
-        }
-        let previous = screen.selected;
-        screen.choose(&options, step);
-        if previous != screen.selected {
-            // Don't load the replacement under a player's click, or leave an
-            // old error covering the identity of the only remaining choice.
-            screen.message = "";
-            if action == Some(Control::Load) {
-                action = None;
-            }
-        }
-    }
-    screen.form = screen
-        .selected
-        .and_then(|id| state.eggs.get(&id.raw()))
-        .map(|e| e.form.as_ref().unwrap_or(&library.0[0].adult).clone());
+    let action = screen.refresh(w, &library.0[0].adult, action);
     match action.filter(|c| screen.enabled(*c)) {
         Some(Control::Load) => {
             let Some(id) = screen.selected else { return };
@@ -673,9 +708,9 @@ mod tests {
         assert!(screen.caption().contains("set down"));
         screen.choose(&[WorldEntityId(31)], 0);
         assert!(screen.enabled(Control::Load));
-        assert_eq!(screen.caption(), "Clay ball   1 / 1");
+        assert_eq!(screen.caption(), "Clay ball #31   1 / 1");
         screen.message = "Could not load this ball";
-        assert_eq!(screen.caption(), screen.message);
+        assert_eq!(screen.caption(), "Clay ball #31 · Could not load this ball");
     }
 
     #[test]
@@ -684,11 +719,146 @@ mod tests {
         let mut form = CreatureBlueprint::preset_biped();
         form.name = "  Pebble ".into();
         screen.form = Some(Arc::new(form));
-        assert_eq!(screen.caption(), "Pebble loaded. Fire to awaken.");
+        assert_eq!(screen.caption(), "Pebble #41 loaded. Fire to awaken.");
         assert!(!screen.enabled(Control::Load) && screen.enabled(Control::Fire));
         screen.firing = Some(Firing::Waiting);
-        assert_eq!(screen.caption(), "Awakening Pebble");
+        assert_eq!(screen.caption(), "Awakening Pebble #41");
         assert!(!screen.enabled(Control::Fire) && screen.enabled(Control::Close));
+    }
+
+    fn workshop() -> (HeadlessWorld, u64, u64, Arc<CreatureBlueprint>) {
+        let config = alife_world::CanonicalNewGameConfig::phase3(2026122204, 1).unwrap();
+        let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut w = alife_world::create_canonical_new_game(&config, &foundation).unwrap().world;
+        w.enable_island_v2_for_new_game().unwrap();
+        let village = w.village_snapshot();
+        let piece = |kind: &str| village.pieces.iter().find_map(|(&id, p)| (p.kind == kind).then_some(id)).unwrap();
+        let mut design = CreatureBlueprint::preset_biped();
+        design.name = "Pebble".into();
+        design.auto_generate_variants();
+        (w, piece("studio"), piece(KILN), Arc::new(design))
+    }
+
+    #[test]
+    fn create_while_editing_then_update_the_original_tracks_the_exact_studio_result() {
+        let (mut w, studio, piece, form) = workshop();
+        let mut kiln = Kiln::default();
+        let first = w.create_studio_ball(studio, form.clone()).unwrap();
+        assert!(w.load_station_ball(first, studio));
+        let copy = w.create_studio_ball(studio, Arc::new((*form).clone())).unwrap();
+        let notice = kiln.studio_success(&w, copy, "created");
+        assert!(notice.contains(&format!("#{} created", copy.raw())));
+        assert!(w.reserve_clay_ball(None));
+
+        let open = |k: &Kiln, world: &HeadlessWorld| Screen::open(k, world, piece, None, None, &form);
+        let mut screen = open(&kiln, &w);
+        assert_eq!(screen.caption(), format!("Pebble #{} (latest from Studio)   2 / 2", copy.raw()));
+        assert!(screen.enabled(Control::Load) && !screen.enabled(Control::Fire));
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, None);
+        let _ = screen.refresh(&w, &form, Some(Control::Previous));
+        let _ = screen.refresh(&w, &form, None);
+        assert_eq!(screen.caption(), format!("Pebble #{}   1 / 2", first.raw()));
+        let _ = screen.refresh(&w, &form, Some(Control::Next));
+        assert_eq!(screen.selected, Some(copy));
+
+        // A successful edit of the older ball supersedes the copy, even with identical artwork.
+        assert!(w.load_station_ball(first, studio));
+        w.accept_clay_form(first, (*form).clone()).unwrap();
+        assert!(kiln.studio_success(&w, first, "updated").contains(&format!("#{} updated", first.raw())));
+        assert!(w.reserve_clay_ball(None));
+        assert_eq!(open(&kiln, &w).caption(), format!("Pebble #{} (latest from Studio)   1 / 2", first.raw()));
+        // A different snapshot with the same number and name must not inherit the marker.
+        let mut restored = w.clone();
+        restored.accept_clay_form(first, (*form).clone()).unwrap();
+        assert_eq!(open(&kiln, &restored).caption(), format!("Pebble #{}   1 / 2", first.raw()));
+
+        // A drop (even a failed insertion) and a ball left at the Kiln take precedence.
+        let failed = Screen::open(&kiln, &w, piece, Some(copy), None, &form);
+        assert_eq!(failed.selected, Some(copy));
+        assert!(!failed.enabled(Control::Fire) && failed.caption().contains("Could not load"));
+        assert!(w.load_station_ball(copy, piece));
+        let mut loaded = Screen::open(&kiln, &w, piece, Some(copy), Some(copy), &form);
+        let _ = loaded.refresh(&w, &form, Some(Control::Previous));
+        assert_eq!(loaded.caption(), format!("Pebble #{} loaded. Fire to awaken.", copy.raw()));
+        assert!(loaded.enabled(Control::Fire) && !loaded.enabled(Control::Next));
+        assert!(w.reserve_clay_ball(None));
+        let reopened = open(&kiln, &w);
+        assert_eq!(reopened.selected, Some(copy));
+        assert!(!reopened.enabled(Control::Fire));
+    }
+
+    #[test]
+    fn unavailable_studio_ball_never_transfers_a_load_or_marker_to_its_neighbor() {
+        use alife_core::{ActionCommand, ActionKind, Confidence, DurationTicks};
+        let (mut w, studio, piece, form) = workshop();
+        let mut kiln = Kiln::default();
+        let other = w.create_studio_ball(studio, form.clone()).unwrap();
+        let ball = w.create_studio_ball(studio, form.clone()).unwrap();
+        let _ = kiln.studio_success(&w, ball, "created");
+        let open = |world: &HeadlessWorld| Screen::open(&kiln, world, piece, None, None, &form);
+        let mut screen = open(&w);
+        assert_eq!(screen.selected, Some(ball));
+        w.begin_player_hold(ball).unwrap();
+        assert!(screen.refresh(&w, &form, Some(Control::Load)).is_none());
+        assert_eq!(screen.selected, Some(other));
+        assert!(!screen.caption().contains("latest"));
+        w.store_held_item(ball).unwrap();
+        assert_eq!(open(&w).selected, Some(other));
+        w.take_stored_item(ball, None).unwrap();
+        assert_eq!(open(&w).selected, Some(other));
+        assert_eq!(w.release_player_hold().unwrap(), Some(ball));
+        let _ = screen.refresh(&w, &form, None);
+        assert_eq!(screen.selected, Some(other));
+        assert_eq!(open(&w).selected, Some(ball));
+
+        let mut carried = w.clone();
+        let founder = OrganismId(1);
+        let body = w.organism_registry().get(founder).unwrap().world_entity_id();
+        carried.editor_move_object(ball, w.entity(body).unwrap().position).unwrap();
+        let grab = ActionCommand::new(
+            founder,
+            ActionKind::Hold,
+            Some(ball),
+            Confidence::new(0.9).unwrap(),
+            DurationTicks::new(1),
+        )
+        .unwrap();
+        assert!(carried.apply_command(&grab).unwrap().execution.succeeded);
+        assert_eq!(carried.entity(ball).unwrap().carried_by, Some(founder));
+        let mut waiting = open(&carried);
+        assert_eq!(waiting.selected, Some(other));
+        let _ = waiting.refresh(&w, &form, Some(Control::Next));
+        assert_eq!(waiting.selected, Some(ball));
+        assert!(waiting.caption().contains("latest from Studio"));
+
+        let mut chosen = open(&w);
+        assert!(matches!(chosen.refresh(&w, &form, Some(Control::Load)), Some(Control::Load)));
+        assert!(w.load_station_ball(chosen.selected.unwrap(), piece));
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, Some(ball));
+        w.set_island_hatch_limit(1);
+        assert!(!w.fire_clay_ball(ball).unwrap());
+        assert!(selectable(&w, ball));
+        w.set_island_hatch_limit(2);
+        assert!(w.fire_clay_ball(ball).unwrap());
+        assert!(w.reserve_clay_ball(None));
+        assert_eq!(open(&w).selected, Some(other));
+        w.advance_tick();
+        assert!(w.entity(ball).is_none());
+        assert_eq!(open(&w).caption(), format!("Pebble #{}   1 / 1", other.raw()));
+    }
+
+    #[test]
+    fn long_family_names_leave_the_ball_number_and_fire_instruction_intact() {
+        let id = WorldEntityId(u64::MAX);
+        let mut screen = Screen::new(1, Some(id));
+        screen.latest = Some(id);
+        let mut form = CreatureBlueprint::preset_biped();
+        form.name = "é".repeat(32);
+        screen.form = Some(Arc::new(form));
+        let caption = screen.caption();
+        assert!(caption.starts_with(&"é".repeat(30)));
+        assert!(caption.ends_with(&format!("… #{} (latest from Studio) loaded. Fire to awaken.", id.raw())));
+        assert!(caption.chars().count() <= 98);
     }
 
     #[test]

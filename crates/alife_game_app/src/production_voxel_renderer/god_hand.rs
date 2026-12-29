@@ -301,6 +301,9 @@ pub(super) struct HandInteraction {
     press_cursor: Option<Vec2>,
     ground_drag: Option<GroundDrag>,
     ground_hover: bool,
+    // Render-only, consumed once in PostUpdate. Never replace the terrain,
+    // object contact, selection, or drop target with a wall.
+    station_front: Option<Vec3>,
     pressed: Option<(StableVoxelObjectRef, f64, Vec2)>,
     pending_pluck: Option<(VoxelTileCoord, f64)>,
     pub held: Option<WorldEntityId>,
@@ -337,6 +340,17 @@ pub(super) struct HandInteraction {
 }
 
 impl HandInteraction {
+    fn can_point_at_station(&self, now: f64) -> bool {
+        self.held.is_none()
+            && self.leading.is_none()
+            && self.pressed.is_none()
+            && self.ground_drag.is_none()
+            && self.pending_pluck.is_none()
+            && self.rub.is_none()
+            && self.stroke.is_none()
+            && now >= self.release_until
+    }
+
     #[cfg(feature = "gpu-runtime")]
     pub(super) fn carry_hint(&self) -> Option<&'static str> {
         self.held?;
@@ -1204,7 +1218,7 @@ pub(super) fn input(
     mouse: Res<ButtonInput<MouseButton>>,
     keyboard: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    #[cfg(feature = "production-voxel-frontend")] mut kiln: Option<ResMut<hearthling::ferracotta::kiln::Kiln>>,
+    #[cfg(feature = "production-voxel-frontend")] mut stations: picking::StationPointer,
     mut hand: ResMut<HandInteraction>,
     mut selection: ResMut<Fvr03ProductionVoxelSelectionResource>,
     mut follow: ResMut<Fvr04ProductionCreatureFollowResource>,
@@ -1526,7 +1540,7 @@ pub(super) fn input(
                         let w = runtime.runtime.world();
                         #[cfg(feature = "production-voxel-frontend")]
                         if natural_drop {
-                            if let Some(kiln) = kiln.as_mut() {
+                            if let Some(kiln) = stations.kiln.as_mut() {
                                 kiln.drop_ball(w, released);
                             }
                         }
@@ -1602,9 +1616,13 @@ pub(super) fn input(
                 |s| s.live_preview().accessibility.hold_to_grab_timing.delay_seconds(true),
             );
             if hand.held.is_none() && now - started >= pluck_delay {
-                if let Ok(alife_world::orchard::OrchardReceipt::Picked(fruit_id)) =
+                if let Ok(receipt @ alife_world::orchard::OrchardReceipt::Picked(fruit_id)) =
                     runtime.runtime.tend_player_orchard(tile)
                 {
+                    if let Some(dock) = dock.as_deref_mut() {
+                        let paused = ux.as_deref().is_some_and(|ux| ux.settings.paused);
+                        orchard::show_tending(dock, runtime.runtime.world(), tile, receipt, paused);
+                    }
                     if runtime.runtime.begin_player_hold(fruit_id).is_ok() {
                         hand.carry = CarryGesture::Left;
                         hand.held = Some(fruit_id);
@@ -1665,6 +1683,18 @@ pub(super) fn input(
                     frame.refresh_world_objects(runtime.runtime.world());
                 }
             }
+        }
+        #[cfg(feature = "production-voxel-frontend")]
+        if hand.can_point_at_station(now)
+            && !mouse.any_pressed([MouseButton::Left, MouseButton::Right])
+            && !mouse.any_just_released([MouseButton::Left, MouseButton::Right])
+            && !dock.as_deref().is_some_and(care_dock::State::owns_ground_press)
+            && !ux.as_deref().is_some_and(|s| s.pending_food_move.is_some())
+            && terrain.as_ref().is_some_and(|s| island::is_v2(&s.0))
+        {
+            hand.station_front = frame.as_deref().and_then(|f| {
+                stations.hover(window, runtime.runtime.world(), &hand, selection.hovered, &f.current, &surface)
+            });
         }
         let contact = hand
             .leading
@@ -1854,7 +1884,7 @@ pub(super) fn animate(
     review: Option<Res<graphics_capture::ReviewPointer>>,
     menu: Option<Res<menu::MenuState>>,
     dock: Option<Res<care_dock::State>>,
-    hand: Res<HandInteraction>,
+    mut hand: ResMut<HandInteraction>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
@@ -1879,6 +1909,11 @@ pub(super) fn animate(
     let pose = tray.as_ref().and_then(|t| t.hand_pose());
     #[cfg(not(feature = "production-voxel-frontend"))]
     let (shaping, pose): (bool, Option<(Vec3, usize)>) = (false, None);
+    let station = hand
+        .bypass_change_detection()
+        .station_front
+        .take()
+        .filter(|_| !shaping && review.is_none() && hand.can_point_at_station(time.elapsed_secs_f64()));
     let drag = hand.dragged_ground();
     // A background screenshot has no focused OS window. Menu input stays
     // captured, but the requested marker may render over the unobscured island.
@@ -1900,7 +1935,7 @@ pub(super) fn animate(
             _ => None,
         }
     } else {
-        drag.or(hand.position)
+        drag.or(station).or(hand.position)
     };
     let visible = !family_capture
         && !menu_blocks_hand
@@ -1915,7 +1950,7 @@ pub(super) fn animate(
         4
     } else if hand.pressed.is_some() || drag.is_some() {
         2
-    } else if selection.hovered.is_some_and(|s| s.stable_id.is_some()) {
+    } else if station.is_some() || selection.hovered.is_some_and(|s| s.stable_id.is_some()) {
         1
     } else {
         0
@@ -1954,7 +1989,7 @@ pub(super) fn animate(
                         camera,
                         lens,
                         point,
-                        selection.hovered.is_some_and(|s| s.kind == StableVoxelRefKind::Creature),
+                        station.is_none() && selection.hovered.is_some_and(|s| s.kind == StableVoxelRefKind::Creature),
                     );
                     (floor - near).max(0.)
                 } else {
@@ -1965,7 +2000,9 @@ pub(super) fn animate(
                 // A distant backdrop can leave a large lift behind when the
                 // pointer returns to the foreground. Keep the eased part
                 // relative to the new depth so the palm can't fill the lens.
-                wrist.hover_lift = wrist.hover_lift.min(lift.max(0.35 * floor));
+                // A solid wall cannot be crossed while easing in. Keep the
+                // wrist and fingers blending, and ease back out as usual.
+                wrist.hover_lift = if station.is_some() { lift } else { wrist.hover_lift.min(lift.max(0.35 * floor)) };
                 let depth = (floor - wrist.lift(lift, dt)).max(2. * lens.near);
                 hover = Some(anchored_pose(
                     camera.rotation,
@@ -1989,7 +2026,9 @@ pub(super) fn animate(
     };
     let cursor = pointer.and_then(|(_, c)| c);
     if free_hover {
-        if let (Projection::Orthographic(_), Some((view, _)), Some(ground)) = (projection, pointer, hand.ground) {
+        if let (Projection::Orthographic(_), Some((view, _)), Some(ground)) =
+            (projection, pointer, station.or(hand.ground))
+        {
             let uv = review.as_ref().map(|p| p.0).or_else(|| cursor.map(|p| (p - view.min) / view.size()));
             if let Some(uv) = uv.filter(|uv| uv.is_finite() && view.height() > 0.) {
                 let scale = pointer_scale(extent);
@@ -1998,8 +2037,8 @@ pub(super) fn animate(
                 } else {
                     0.
                 };
-                let aim =
-                    ortho_aim(camera, uv, extent, view.width() / view.height(), ground, scale, wrist.lift(lift, dt));
+                let rise = if station.is_some() { 0. } else { wrist.lift(lift, dt) };
+                let aim = ortho_aim(camera, uv, extent, view.width() / view.height(), ground, scale, rise);
                 hover = Some(anchored_pose(camera.rotation, aim, scale, state));
             }
         }
@@ -2773,6 +2812,21 @@ mod tests {
             }
         }
         assert_eq!(ripe_garden_tile(Some(tile_ref), Some(&world)), Some(tile));
+        let mut dock = care_dock::State::default();
+        let previous = world.spawn_player_food(Vec3f::new(5., 0., 5.), alife_world::FoodVariety::SweetRoot).unwrap();
+        dock.last_gift = Some(previous);
+        let receipt = world.tend_orchard(tile).unwrap();
+        let alife_world::orchard::OrchardReceipt::Picked(pear) = receipt else { panic!("expected ripe pear") };
+        orchard::show_tending(&mut dock, &world, tile, receipt, true);
+        assert_ne!(previous, pear);
+        assert_eq!(dock.last_gift, Some(pear));
+        assert_eq!(dock.garden_effect, Some((tile, receipt)));
+        assert_eq!(world.last_player_gift(), dock.last_gift);
+        world.begin_player_hold(pear).unwrap();
+        world.release_player_hold().unwrap();
+        let mut follow = Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: None };
+        field_signs::glass::look(&world, None, &mut dock, &mut follow);
+        assert_eq!(dock.hand_focus.unwrap().gift, Some(pear));
     }
 
     #[test]

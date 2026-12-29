@@ -104,7 +104,7 @@ impl Walk {
                 if !w
                     .query::<(&Text, &InheritedVisibility)>()
                     .iter(w)
-                    .any(|(text, visible)| visible.get() && text.0.contains("garden tool"))
+                    .any(|(text, visible)| visible.get() && text.0.contains("click the pear beside the satchel"))
                 {
                     self.missed_cues.push("no serving hint for a retrieved pear");
                 }
@@ -121,10 +121,22 @@ impl Walk {
                 assert_eq!(scene(w).orchard_offering(id), self.fruit, "set-down pear must remain eligible");
                 assert!(matches!(orchard::plan(scene(w), selected), orchard::Plan::Offer(who) if who == id));
                 let landing = harvest_tile(scene(w), id).expect("clear serving spot");
-                c.tap(KeyCode::KeyU);
+                // Use the same toolbar slot that just changed from tending to serving.
+                // Move off the loose fruit first, then use an ordinary mouse press.
+                let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+                let (pose, visible, action) = w.query_filtered::<(&bevy::ui::UiGlobalTransform, &InheritedVisibility, &bevy::a11y::AccessibilityNode), With<orchard::GardenTool>>().single(w).unwrap();
+                assert!(visible.get());
+                c.at = pose.affine().transform_point2(Vec2::ZERO) / scale;
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert_eq!(action.label(), Some("Offer the nearest picked pear"));
+                shot(w, "23c-serve");
+                c.click(c.at);
                 Check(landing)
             }
             Check(landing) => {
+                c.button = None;
                 let pear = self.fruit.unwrap();
                 let p = feet(w, pear);
                 let target = Vec2::new(landing.x as f32 + 0.5, landing.z as f32 + 0.5);
@@ -159,7 +171,7 @@ impl Walk {
                 }
                 assert!(
                     w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(text, visible)| visible.get()
-                        && text.0.starts_with("Food · ")
+                        && text.0.starts_with("Lantern pear · Fresh · ")
                         && text.0.ends_with("1 bite left")),
                     "Fieldglass did not report the remaining pear"
                 );

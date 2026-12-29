@@ -139,6 +139,71 @@ fn gameplay_hud_layout_footprint_and_bio_lens_drawer_work() {
 }
 
 #[test]
+fn feed_and_satchel_controls_do_not_share_the_footprint_of_the_creature_card() {
+    use bevy::ui::UiGlobalTransform;
+    let live = authoritative_world();
+    let id = live.entity_id("agent").unwrap();
+    for (size, safe) in [
+        (Vec2::new(640., 360.), 100),
+        (Vec2::new(960., 540.), 100),
+        (Vec2::new(1280., 720.), 85),
+        (Vec2::new(1280., 720.), 100),
+        (Vec2::new(1920., 1080.), 100),
+    ] {
+        let mut app = care_dock::tests::layout_app(size);
+        let mut settings = settings_runtime::tests::test_state(&std::env::temp_dir());
+        settings.applied.display.safe_area_percent = safe;
+        settings.draft.display.safe_area_percent = safe;
+        app.insert_resource(settings);
+        app.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&live).unwrap());
+        spawn(app.world_mut());
+        app.world_mut().resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(id),
+            tile: None,
+            chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(0, 0)),
+        });
+        app.world_mut().resource_mut::<HudInput>().bio_lens_open = true;
+        for picker in [Some(true), Some(false), None] {
+            care_dock::tests::open_picker(app.world_mut(), picker);
+            for _ in 0..3 {
+                care_dock::sync(app.world_mut());
+                sync(app.world_mut());
+                app.update();
+            }
+            let w = app.world_mut();
+            let bounds = |(node, pose): (&ComputedNode, &UiGlobalTransform)| {
+                Rect::from_center_size(pose.affine().transform_point2(Vec2::ZERO), node.size())
+            };
+            let card = bounds(w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<Card>>().single(w).unwrap());
+            if picker.is_none() || size.y >= 540. {
+                assert!(card.width() > 200., "portrait missing {size:?} {picker:?}");
+            }
+            let bio = bounds(
+                w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<BioLensDrawer>>().single(w).unwrap(),
+            );
+            let label = match picker {
+                Some(true) => "Feed basket",
+                Some(false) => "Satchel drawer",
+                None => continue,
+            };
+            let popup = w
+                .query::<(&Name, &ComputedNode, &UiGlobalTransform)>()
+                .iter(w)
+                .find_map(|(name, n, t)| (name.as_str() == label).then(|| bounds((n, t))))
+                .unwrap();
+            assert!(
+                popup.width() > 0. && popup.min.cmpge(Vec2::ZERO).all() && popup.max.cmple(size).all(),
+                "{size:?} {label}: {popup:?}"
+            );
+            for panel in [card, bio] {
+                assert!(panel.intersect(popup).is_empty(), "{size:?} {label}: {panel:?} overlaps {popup:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn pregnancy_countdown_leaves_room_to_identify_a_founder() {
     let mut app = care_dock::tests::layout_app(Vec2::new(1280.0, 720.0));
     let mut world = authoritative_world();

@@ -33,7 +33,12 @@ pub(super) enum Step {
     Redo,
     Sculpt,
     Raise,
-    Close,
+    ChooseGrow,
+    Oak,
+    Soil,
+    Growing(u64),
+    Mature(u64),
+    UndoTree(u64),
 }
 
 pub(super) fn finish(w: &World, x: f32) -> Option<u8> {
@@ -391,6 +396,7 @@ impl Walk {
                 if self.frames < 3 {
                     return wait;
                 }
+                assert!(visible_hint(w, "Select a nearby creature, then click the pear beside the satchel"));
                 shot(w, "09b-picked");
                 c.at = position(
                     w,
@@ -593,9 +599,9 @@ impl Walk {
                 let here = ground(w, 91., 191.);
                 self.height = here.y;
                 c.click(position(w, here));
-                Close
+                ChooseGrow
             }
-            Close => {
+            ChooseGrow => {
                 c.button = None;
                 if self.frames < 3 {
                     return wait;
@@ -610,6 +616,90 @@ impl Walk {
                     "previous path confirmation outlived a new sculpt stroke"
                 );
                 shot(w, "12-path-terrain");
+                c.click(button(w, "Grow"));
+                Oak
+            }
+            Oak => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                c.click(button(w, "Hearth oak"));
+                Soil
+            }
+            Soil => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                // Keep the same camera as the path and leave room for the crown
+                // to grow without dropping a tree on a resident or the arch.
+                let world = scene(w);
+                let objects = world.object_snapshot_map();
+                let village = world.village_snapshot();
+                let (x, z) = (85..=89)
+                    .flat_map(|x| (190..=193).map(move |z| (x as f32, z as f32)))
+                    .find(|&(x, z)| {
+                        world.terrain().unwrap().walkable(x, z)
+                            && world.island_water_at(x, z).is_none()
+                            && village.pieces.values().all(|p| p.distance(x, z) >= 1.5)
+                            && objects
+                                .values()
+                                .all(|o| o.consumed || (o.position.x - x).hypot(o.position.z - z) > o.radius + 1.5)
+                    })
+                    .expect("open ground beside the new path");
+                let tree = village.latest() + 1;
+                c.click(position(w, ground(w, x, z)));
+                Growing(tree)
+            }
+            Growing(tree) => {
+                assert_eq!(c.button, Some(MouseButton::Left));
+                let village = scene(w).village_snapshot();
+                assert_eq!(village.pieces[&tree].kind, "hearth_oak");
+                let progress = village.progress(tree);
+                if progress < 0.3 {
+                    return wait;
+                }
+                assert!(progress < 1.);
+                assert!(scene(w).entity_id(&format!("village-fruit-{tree}")).is_none());
+                if !visible_hint(w, "% grown here / Keep holding") {
+                    self.missed_cues.push("held oak missing live growth progress");
+                }
+                shot(w, "12a-growing");
+                Mature(tree)
+            }
+            Mature(tree) => {
+                let world = scene(w);
+                let village = world.village_snapshot();
+                assert_eq!(village.latest(), tree, "holding still planted a second tree");
+                if village.progress(tree) < 1. {
+                    return wait;
+                }
+                let acorn = world.entity_id(&format!("village-fruit-{tree}")).expect("oak dropped food");
+                assert_eq!(world.island_food(acorn).unwrap().visible_variety(), alife_world::FoodVariety::HearthAcorn);
+                if !visible_hint(w, "Grown here / Release") && self.frames < 12 {
+                    return wait;
+                }
+                if !visible_hint(w, "Grown here / Release") {
+                    self.missed_cues.push("no release hint for a fully grown oak");
+                }
+                eprintln!("held Grow through maturity for oak {tree}, food {acorn:?}");
+                shot(w, "12b-acorn");
+                c.button = None;
+                UndoTree(tree)
+            }
+            UndoTree(tree) => {
+                if self.frames == 0 {
+                    c.tap(KeyCode::ControlLeft);
+                    c.tap(KeyCode::KeyZ);
+                    return wait;
+                }
+                let village = scene(w).village_snapshot();
+                assert_eq!(village.latest(), self.building);
+                assert!(!village.pieces.contains_key(&tree));
+                assert!(scene(w).entity_id(&format!("village-fruit-{tree}")).is_none());
+                assert_eq!(finish(w, 92.), Some(1));
+                assert!(ground(w, 91., 191.).y > self.height);
                 c.tap(KeyCode::Escape);
                 return Stage::Workshop(workshop::Step::Studio);
             }

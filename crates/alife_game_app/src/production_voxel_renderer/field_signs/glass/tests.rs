@@ -52,15 +52,18 @@ fn fieldglass_tracks_custody_and_requires_the_last_bite_for_eaten() {
     let at = world.entity(agent).unwrap().position;
     let melon = world.spawn_player_food(at, FoodVariety::HoneyMelon).unwrap();
     let watch = Some(melon);
-    assert_eq!(sighting(&world, watch).unwrap().note(&world), "Food · Fresh · 3 bites left");
+    assert_eq!(sighting(&world, watch).unwrap().note(&world), "Honey melon · Fresh · 3 bites left");
     let eat = HeadlessWorldCommand::eat(resident, melon).unwrap();
     world.apply_command(&eat).unwrap();
     let carried = sighting(&world, watch).unwrap();
     let name = world.entity(agent).unwrap().label.clone();
-    assert_eq!(carried.note(&world), format!("{name} has it · Fresh · 2 bites left"));
+    assert_eq!(carried.note(&world), format!("{name} has the honey melon · Fresh · 2 bites left"));
     assert_eq!(carried.point, Vec2::new(at.x, at.z));
     world.apply_command(&eat).unwrap();
-    assert_eq!(sighting(&world, watch).unwrap().note(&world), format!("{name} has it · Fresh · 1 bite left"));
+    assert_eq!(
+        sighting(&world, watch).unwrap().note(&world),
+        format!("{name} has the honey melon · Fresh · 1 bite left")
+    );
     world.apply_command(&eat).unwrap();
     assert_eq!(sighting(&world, watch).unwrap().note(&world), "Food eaten. This was its last spot.");
 
@@ -160,7 +163,7 @@ fn cold_reload_remembers_food_toy_and_harvest_offer_without_retargeting_older_pe
     follow.enabled = true;
     let seen_melon = sighting(&world, None).unwrap();
     assert_eq!(seen_melon.gift, melon);
-    assert_eq!(seen_melon.note(&world), "Food · Fresh · 3 bites left");
+    assert_eq!(seen_melon.note(&world), "Honey melon · Fresh · 3 bites left");
     look(&world, None, &mut dock, &mut follow);
     assert!(!follow.enabled);
     assert_eq!(dock.last_gift, Some(melon));

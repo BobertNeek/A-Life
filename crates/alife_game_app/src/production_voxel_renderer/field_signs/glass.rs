@@ -30,7 +30,12 @@ impl Sighting {
             Condition::Food => match world.island_food(self.gift) {
                 Some(f) if f.stage == alife_world::FoodStage::Spoiled => "The food has spoiled.".into(),
                 Some(f) => {
-                    format!("Food · {}", care_dock::food_detail(f.visible_variety(), f.stage, f.bites_left, " left"))
+                    let variety = f.visible_variety();
+                    format!(
+                        "{} · {}",
+                        care_dock::food_name(variety),
+                        care_dock::food_detail(variety, f.stage, f.bites_left, " left")
+                    )
                 }
                 None => "Your food is here.".into(),
             },
@@ -41,7 +46,8 @@ impl Sighting {
                 let name = world.entity(id).map_or("A creature", |body| body.label.as_str());
                 match world.island_food(self.gift) {
                     Some(f) => format!(
-                        "{name} has it · {}",
+                        "{name} has the {} · {}",
+                        care_dock::food_name(f.visible_variety()).to_ascii_lowercase(),
                         care_dock::food_detail(f.visible_variety(), f.stage, f.bites_left, " left")
                     ),
                     None => format!("{name} is carrying your gift."),

@@ -163,8 +163,37 @@ impl Walk {
                 let window = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap();
                 c.at = window.size() * 0.5;
                 assert!(target.distance(c.at) < window.height() * 0.04, "{kind} off center at {target:?}");
-                if self.frames == 4 {
+                // The centered cursor arrives in First on frame 5. Inspect a settled
+                // PostUpdate pose before requesting the screenshot and the next press.
+                let now = w.resource::<Time<Real>>().elapsed_secs_f64();
+                if self.frames == 5 {
+                    self.since = now;
+                }
+                if self.frames < 7 || now - self.since < 0.45 {
                     return wait;
+                }
+                let (camera, pose) = w
+                    .query_filtered::<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>()
+                    .single(w)
+                    .unwrap();
+                let ray = camera.viewport_to_world(pose, c.at).unwrap();
+                let (_, wall) = hearthling::ferracotta::kiln::station_entry(scene(w), ray).expect("framed station");
+                let pointed = w.query::<(&god_hand::HandPlayer, &Transform, &Visibility)>().single(w).is_ok_and(
+                    |(rig, tf, vis)| {
+                        let tip = rig.anchor(tf) - ray.origin;
+                        let depth = tip.dot(*ray.direction);
+                        *vis != Visibility::Hidden
+                            && depth > 0.
+                            && depth < wall
+                            && (tip - depth * *ray.direction).length() < 0.01
+                    },
+                );
+                if !pointed {
+                    self.missed_cues.push(if step == OpenKiln {
+                        "Hand did not point in front of the framed Kiln"
+                    } else {
+                        "Hand did not point in front of the framed Studio"
+                    });
                 }
                 shot(w, if step == OpenKiln { "16-kiln" } else { "12-studio-found" });
                 c.click(c.at);

@@ -428,7 +428,7 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
         } else if dock.garden_armed {
             Some("Click open soil where the green ring appears. Esc cancels.")
         } else if dock.feed_open {
-            Some("Choose a food to place it. Esc closes the basket.")
+            Some("Click a food to place it, or use Left, Right and Enter. Esc cancels.")
         } else {
             None
         };

@@ -291,7 +291,7 @@ fn gesture_art(g: OrchardGesture) -> (usize, &'static str) {
     match g {
         OrchardGesture::Sow => (0, "Plant a lantern pear here"),
         OrchardGesture::Water => (1, "Water these roots"),
-        OrchardGesture::Watch => (2, "Watch this plant grow"),
+        OrchardGesture::Watch => (2, "Check on this plant"),
         OrchardGesture::Pick => (3, "Pick a ripe lantern pear"),
     }
 }
@@ -339,7 +339,7 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
                         bed = Some((tile, g));
                         gesture_art(g)
                     }
-                    Plan::Offer(_) => (4, "Offer a harvested pear"),
+                    Plan::Offer(_) => (4, "Offer the nearest picked pear"),
                     Plan::Return(_) => (5, "Return to your pear garden"),
                     Plan::Choose => (0, "Choose open soil for a lantern pear"),
                     Plan::Full => (0, "Garden full. Tend an existing bed."),
@@ -386,6 +386,49 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
             a.set_disabled();
         }
     }
+}
+
+// The toolbar and a long press on ripe fruit must point Find at the
+// same harvest, even if the hand cannot lift the newly dropped pear.
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn show_tending(
+    dock: &mut care_dock::State,
+    live: &alife_world::HeadlessWorld,
+    tile: VoxelTileCoord,
+    receipt: alife_world::orchard::OrchardReceipt,
+    paused: bool,
+) {
+    use alife_world::orchard::OrchardReceipt;
+    let message = match receipt {
+        OrchardReceipt::Sown => {
+            if live.ecology().orchard_beds.iter().any(|bed| bed.tile == tile && bed.watered) {
+                "Pear planted. The rain has watered it."
+            } else {
+                "Pear planted. Click the water drop once it sprouts."
+            }
+        }
+        OrchardReceipt::Watered => "Watered. When it ripens, click the pear on the toolbar.",
+        OrchardReceipt::Watching => {
+            if live
+                .ecology()
+                .orchard_beds
+                .iter()
+                .any(|bed| bed.tile == tile && bed.stage(live.tick()) == alife_world::orchard::OrchardStage::Ripe)
+            {
+                "Ripe. Clear space beside the bed for the pear."
+            } else if paused {
+                "Growth is paused. Resume play to let the pear grow."
+            } else {
+                "Still growing. Come back when the fruit is ripe."
+            }
+        }
+        OrchardReceipt::Picked(id) => {
+            dock.last_gift = Some(id);
+            "Pear picked. Select a nearby creature, then click the pear beside the satchel."
+        }
+    };
+    dock.garden_note(message);
+    dock.garden_effect = Some((tile, receipt));
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -463,43 +506,13 @@ pub(super) fn drive_with_shortcut(
             }
         } else if let (true, false, Plan::Return(tile)) = (tool, dock.garden_armed, p) {
             selection.selected = Some(selected_soil(tile));
-            dock.garden_note("Back at the garden. Use the garden tool to tend this bed.");
+            dock.garden_note("Back at the garden. The button beside the satchel tends this bed.");
             follow.enabled = false;
             dock.hand_focus = Some(care_dock::HandFocus::bed(tile));
         } else if let Some(tile) = aim(&mut dock.garden_armed, tool && !commit_marker, commit_marker, soil) {
             match runtime.tend_player_orchard(tile) {
                 Ok(receipt) => {
-                    if let alife_world::orchard::OrchardReceipt::Picked(id) = receipt {
-                        dock.last_gift = Some(id);
-                    }
-                    use alife_world::orchard::OrchardReceipt;
-                    dock.garden_note(match receipt {
-                        OrchardReceipt::Sown => {
-                            if runtime.world().ecology().orchard_beds.iter().any(|bed| bed.tile == tile && bed.watered)
-                            {
-                                "Pear planted. The rain has watered it."
-                            } else {
-                                "Pear planted. Click the water drop once it sprouts."
-                            }
-                        }
-                        OrchardReceipt::Watered => "Watered. When it ripens, click the pear on the toolbar.",
-                        OrchardReceipt::Watching => {
-                            let live = runtime.world();
-                            if live.ecology().orchard_beds.iter().any(|bed| {
-                                bed.tile == tile && bed.stage(live.tick()) == alife_world::orchard::OrchardStage::Ripe
-                            }) {
-                                "Ripe. Clear space beside the bed for the pear."
-                            } else if ux.settings.paused {
-                                "Growth is paused. Resume play to let the pear grow."
-                            } else {
-                                "Still growing. Come back when the fruit is ripe."
-                            }
-                        }
-                        OrchardReceipt::Picked(_) => {
-                            "Pear picked. Select a nearby creature and use the garden tool to offer it."
-                        }
-                    });
-                    dock.garden_effect = Some((tile, receipt));
+                    show_tending(dock, runtime.world(), tile, receipt, ux.settings.paused);
                     if receipt == alife_world::orchard::OrchardReceipt::Watching {
                         wick_pot::observe_watch(dock, runtime.world(), tile);
                     }

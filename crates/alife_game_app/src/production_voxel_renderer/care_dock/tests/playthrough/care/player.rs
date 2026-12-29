@@ -149,6 +149,16 @@ fn lead_marker(w: &mut World) -> Option<Vec2> {
         .map(|(_, pose, _)| pose.affine().transform_point2(Vec2::ZERO) / scale)
 }
 
+pub(super) fn apple_button(w: &mut World) -> Vec2 {
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let (_, pose, _) = w
+        .query::<(&care_dock::Action, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
+        .iter(w)
+        .find(|(a, _, v)| **a == care_dock::Action::Food && v.get())
+        .expect("apple button");
+    pose.affine().transform_point2(Vec2::ZERO) / scale
+}
+
 fn basket_marker(w: &mut World) -> Option<Vec2> {
     use bevy::mesh::VertexAttributeValues;
     let (_, mesh) = w.query::<(&Name, &Mesh3d)>().iter(w).find(|(name, _)| name.as_str() == "Basket destination")?;
@@ -327,13 +337,7 @@ impl Walk {
                 assert!(paused(w) && !menu::is_open(w.resource::<menu::MenuState>()));
                 assert!(!w.resource::<State>().feed_open && w.resource::<State>().last_gift.is_none());
                 assert!(basket_marker(w).is_none());
-                let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
-                let (_, pose, _) = w
-                    .query::<(&care_dock::Action, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
-                    .iter(w)
-                    .find(|(a, _, v)| **a == care_dock::Action::Food && v.get())
-                    .expect("apple button");
-                c.at = pose.affine().transform_point2(Vec2::ZERO) / scale;
+                c.at = apple_button(w);
                 if self.frames < 4 {
                     return wait;
                 }

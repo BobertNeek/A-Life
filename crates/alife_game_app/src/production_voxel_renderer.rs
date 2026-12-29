@@ -4503,9 +4503,21 @@ fn pick_live_object_body_with_chime(
     ground_hit: Vec3,
     chime: Option<WorldEntityId>,
 ) -> Option<(f64, WorldEntityId, WorldObjectKind, Vec3)> {
+    pick_object_bodies(frame.objects(), terrain_bound, surface, ray, ground_hit, chime)
+}
+
+// Hover already has a nearest object. Test just that shape at the wall
+// without copying it or manufacturing a second presentation frame.
+fn pick_object_bodies<'a>(
+    objects: impl Iterator<Item = &'a alife_world::WorldObject>,
+    terrain_bound: bool,
+    surface: &creature_grounding::RenderedTerrainSurface,
+    ray: &bevy::shape::Ray3d,
+    ground_hit: Vec3,
+    chime: Option<WorldEntityId>,
+) -> Option<(f64, WorldEntityId, WorldObjectKind, Vec3)> {
     let max_dist = (ground_hit - ray.origin).length() + 0.5;
-    frame
-        .objects()
+    objects
         .filter(|o| {
             !o.consumed
                 && o.carried_by.is_none()

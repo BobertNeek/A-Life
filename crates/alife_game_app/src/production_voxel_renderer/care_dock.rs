@@ -16,7 +16,7 @@ use bevy::ui::{BorderColor, FocusPolicy, UiRect};
 mod notice;
 mod satchel;
 #[cfg(feature = "gpu-runtime")]
-pub(super) use satchel::food_detail;
+pub(super) use satchel::{food_detail, food_name};
 
 /// Full-colour reliefs are independent of the small, tintable feedback marks
 /// projected above a creature. Upload the baked meshes once per scene.
@@ -147,6 +147,7 @@ pub(crate) struct State {
     pending: Option<Action>,
     feed_open: bool,
     feed_focus: usize,
+    feed_hover: Option<usize>,
     feed_aim: Option<StableVoxelObjectRef>,
     feed_choice: Option<alife_world::FoodVariety>,
     drawer: satchel::Drawer,
@@ -290,6 +291,8 @@ struct Hotkey(crate::player_settings::GameAction);
 #[derive(Component)]
 struct FeedPicker;
 #[derive(Component)]
+struct DockPopup;
+#[derive(Component)]
 struct FeedHint;
 #[derive(Component)]
 struct FeedChoice(usize);
@@ -319,10 +322,11 @@ const BOTTOM: f32 = 12.0;
 const WIDTH: f32 = 608.0;
 const KEY: f32 = 62.0;
 const CARE_LABELS: [&str; 7] = ["Feed", "Pet", "Toy", "Praise", "Scold", "Tap", "Talk"];
-const BASKET: [(&str, alife_world::FoodVariety); 3] = [
-    ("Pear", alife_world::FoodVariety::LanternPear),
-    ("Root", alife_world::FoodVariety::SweetRoot),
-    ("Seed", alife_world::FoodVariety::MeadowSeed),
+// These describe the fresh food, never a prediction of what an animal will choose.
+const BASKET: [(&str, alife_world::FoodVariety, &str); 3] = [
+    ("Pear", alife_world::FoodVariety::LanternPear, "Warming"),
+    ("Root", alife_world::FoodVariety::SweetRoot, "Filling"),
+    ("Seed", alife_world::FoodVariety::MeadowSeed, "Keeps well"),
 ];
 const EMBEDDED: [(&str, &[u8]); 12] = [
     ("food", include_bytes!("../../../../assets/ui/care_dock/food.png")),
@@ -366,11 +370,15 @@ fn key_frame() -> impl Bundle {
         BorderColor::all(Color::NONE),
     )
 }
-fn dock_bottom(world: &World, size: Vec2) -> f32 {
+pub(super) fn safe_inset(world: &World, size: Vec2) -> Vec2 {
     let safe = world
         .get_resource::<super::settings_runtime::PlayerSettingsState>()
         .map_or(100, |s| s.live_preview().display.safe_area_percent.clamp(85, 100));
-    BOTTOM + f32::from(100 - safe) * 0.005 * size.y
+    size * (f32::from(100 - safe) * 0.005)
+}
+
+fn dock_bottom(world: &World, size: Vec2) -> f32 {
+    BOTTOM + safe_inset(world, size).y
 }
 pub(crate) fn dock_top_from_bottom(world: &World, size: Vec2) -> f32 {
     dock_bottom(world, size) + dock_size(size).y
@@ -416,6 +424,8 @@ fn spawn_feed_picker(world: &mut World, parent: Entity) {
     let picker = world
         .spawn((
             FeedPicker,
+            DockPopup,
+            GlobalZIndex(68),
             Name::new("Feed basket"),
             UiPointer::None,
             FocusPolicy::Block,
@@ -460,20 +470,23 @@ fn spawn_feed_picker(world: &mut World, parent: Entity) {
             ChildOf(picker),
         ))
         .id();
-    for (idx, (label, _)) in BASKET.into_iter().enumerate() {
+    for (idx, (label, _, detail)) in BASKET.into_iter().enumerate() {
+        let mut description = skin::label(Role::Button, label);
+        description.set_description(detail);
         let btn = world
             .spawn((
                 FeedChoice(idx),
                 UiPointer::None,
                 FocusPolicy::Block,
-                skin::label(Role::Button, label),
-                Node { border: UiRect::all(px(2)), ..skin::button(62., 34.) },
+                description,
+                Node { flex_direction: FlexDirection::Column, border: UiRect::all(px(2)), ..skin::button(86., 48.) },
                 BackgroundColor(skin::WELL),
                 BorderColor::all(skin::SEAM),
                 ChildOf(row),
             ))
             .id();
         world.spawn((skin::text(label, 15.0), ChildOf(btn)));
+        world.spawn((skin::text(detail, 12.0), ChildOf(btn)));
     }
 }
 
@@ -746,8 +759,17 @@ pub(crate) fn collect_input(world: &mut World) {
         } else if toggle_feed {
             state.feed_open = !feed_was_open;
             state.feed_focus = 0;
+            state.feed_hover = None;
             state.feed_aim = feed_aim;
         } else if feed_was_open {
+            // A stationary pointer must not steal focus back from the arrows.
+            let hover = choices.iter().find_map(|(_, idx, i)| (*i != UiPointer::None).then_some(*idx));
+            if state.feed_hover != hover {
+                state.feed_hover = hover;
+                if let Some(idx) = hover {
+                    state.feed_focus = idx;
+                }
+            }
             if prev_food {
                 state.feed_focus = (state.feed_focus + BASKET.len() - 1) % BASKET.len();
             }
@@ -1173,6 +1195,23 @@ pub(super) fn dispatch_with_feed_and_source(
 
 pub(super) fn occupied_top(world: &mut World, size: Vec2) -> f32 {
     let mut top = size.y - dock_top_from_bottom(world, size);
+    // At high DPI the portrait sits above the dock. Leave the open picker
+    // its measured height, including wrapped hints and extra satchel rows.
+    if world.get_resource::<State>().is_some_and(State::picker_open) {
+        let dock = dock_size(size);
+        let bottom = dock_bottom(world, size);
+        for (popup, layout) in world.query_filtered::<(&Node, &ComputedNode), With<DockPopup>>().iter(world) {
+            if popup.display == Display::None {
+                continue;
+            }
+            let offset = match popup.bottom {
+                Val::Px(px) => px,
+                Val::Percent(percent) => dock.y * percent * 0.01,
+                _ => dock.y,
+            };
+            top = top.min(size.y - bottom - offset - layout.size().y * layout.inverse_scale_factor());
+        }
+    }
     if world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.last_error.is_some()) {
         top -= 16.0;
     }
