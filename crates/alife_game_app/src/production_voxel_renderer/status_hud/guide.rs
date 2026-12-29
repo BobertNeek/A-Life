@@ -137,6 +137,7 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
         Page::Hand => format!(
             "Click a creature to see its needs. Click its name to rename it. {} to find it. {}\n\n\
              Drag empty ground to pan. Right-drag to orbit. Scroll to zoom.{}\n\n\
+             A creature can rest with its eyes open. Wait for the Asleep badge to clear before you pet or praise it.\n\n\
              Hold the left button and rub side to side for a second to pet. Hold the right button to lead. Release to let go.\n\n\
              Shift + right-click lifts a creature. Click open ground to set it down. Hold left to carry loose items.",
             match key(FindCreature) {
@@ -639,7 +640,9 @@ mod tests {
         assert!(island.contains("Unload to switch"));
         assert!(island.contains("only with Shaper open") && island.contains("Scoop clay, then hold Shift"));
         assert!(island.contains("hold Shift + left mouse") && island.contains("Press Esc, then drag an acorn"));
-        assert!(contents(Page::Hand, remap).contains("arrow beside the portrait"));
+        let mouse = contents(Page::Hand, remap);
+        assert!(mouse.contains("arrow beside the portrait"));
+        assert!(mouse.contains("eyes open") && mouse.contains("Asleep badge") && mouse.contains("pet or praise"));
         assert!(guide_text(Page::Hand, None).contains("Shift+Tab goes back"));
         let mut settings = settings_runtime::tests::test_state(std::path::Path::new("."));
         settings.draft.kbm.rebind_key(
