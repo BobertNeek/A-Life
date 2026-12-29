@@ -966,6 +966,11 @@ struct EncodedArtifact {
     digest: PortableAssetDigest,
 }
 
+enum AuthorityReopen<'a> {
+    PreparedSave(&'a EncodedArtifact),
+    ReusedSave { journal_len: usize },
+}
+
 impl EncodedArtifact {
     fn new(value: &impl Serialize) -> Result<Self, GameAppShellError> {
         let bytes = serde_json::to_vec_pretty(value)?;
@@ -1278,11 +1283,20 @@ impl GpuDurableSaveManifest {
         Ok(bytes)
     }
 
-    fn read_authority_save(
+    // Only for a save encoded by this publication. Check the pointer binding
+    // and every byte on disk, including EOF, on both sides of the commit.
+    fn verify_prepared_save(
         &self,
         pointer: &GpuCheckpointAuthorityPointerV1,
-    ) -> Result<PortableSaveFile, GameAppShellError> {
-        self.read_authority_save_with_proof(pointer, false).map(|(save, _)| save)
+        encoded: &EncodedArtifact,
+    ) -> Result<(), GameAppShellError> {
+        bail_if!(
+            pointer.save.size_bytes != u64::try_from(encoded.bytes.len()).unwrap_or(u64::MAX)
+                || pointer.save.digest != encoded.digest
+                || !file_equals_bytes(&self.authority_artifact_path(&pointer.save.file_name)?, &encoded.bytes)?,
+            invalid("GPU checkpoint authority save artifact mismatch")
+        );
+        Ok(())
     }
 
     fn read_authority_save_with_proof(
@@ -1296,17 +1310,25 @@ impl GpuDurableSaveManifest {
             &pointer.save.digest,
             "GPU checkpoint authority save artifact mismatch",
         )?;
-        let text = std::str::from_utf8(&bytes)
+        let save = Self::decode_authority_save(pointer, &bytes)?;
+        let proof = capture_proof.then(|| FileProof::for_bytes(&bytes));
+        drop(bytes);
+        save.validate_with_asset_root(&self.asset_root)?;
+        Ok((save, proof))
+    }
+
+    fn decode_authority_save(
+        pointer: &GpuCheckpointAuthorityPointerV1,
+        bytes: &[u8],
+    ) -> Result<PortableSaveFile, GameAppShellError> {
+        let text = std::str::from_utf8(bytes)
             .map_err(|_| invalid("GPU checkpoint authority save artifact must be UTF-8 JSON"))?;
         let save = PortableSaveFile::from_json_str(text)?;
         bail_if!(
             save.schema != pointer.save.save_schema || save.schema_version != pointer.save.save_schema_version,
             invalid("GPU checkpoint authority save schema identity mismatch")
         );
-        let proof = capture_proof.then(|| FileProof::for_bytes(&bytes));
-        drop(bytes);
-        save.validate_with_asset_root(&self.asset_root)?;
-        Ok((save, proof))
+        Ok(save)
     }
 
     /// Count at the validated generation, without another file operation after
@@ -1469,10 +1491,10 @@ impl GpuDurableSaveManifest {
             measure,
             &mut timing,
         )?;
-        let mut reopened = if prior.is_some() {
-            self.commit_reused_save_authority_pointer_profiled(base, &pointer, measure, &mut timing)?
+        let mut reopened = if let Some(encoded) = &encoded {
+            self.commit_authority_pointer(&base.save, &pointer, encoded)?
         } else {
-            self.commit_authority_pointer(&base.save, &pointer)?
+            self.commit_reused_save_authority_pointer_profiled(base, &pointer, measure, &mut timing)?
         };
         bail_if!(
             reopened.authority.generation() != Some(&pointer),
@@ -1569,10 +1591,13 @@ impl GpuDurableSaveManifest {
         &self,
         compatibility_save: &PortableSaveFile,
         pointer: &GpuCheckpointAuthorityPointerV1,
+        encoded: &EncodedArtifact,
     ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
         let mut timing = GpuSleepJournalPublicationTiming::default();
         pointer.validate()?;
-        let prepared_save = self.read_authority_save(pointer)?;
+        self.verify_prepared_save(pointer, encoded)?;
+        let prepared_save = Self::decode_authority_save(pointer, &encoded.bytes)?;
+        prepared_save.validate_with_asset_root(&self.asset_root)?;
         bail_if!(
             prepared_save != *compatibility_save
                 || pointer.asset_manifest_identity != asset_manifest_identity(&prepared_save)?,
@@ -1580,7 +1605,13 @@ impl GpuDurableSaveManifest {
         );
         let prepared = Arc::new(GpuExactSave::new(prepared_save)?);
         self.read_authority_journal(pointer, &prepared)?;
-        self.commit_prevalidated_authority_pointer_profiled(&prepared, pointer, false, &mut timing, None)
+        self.commit_prevalidated_authority_pointer_profiled(
+            &prepared,
+            pointer,
+            false,
+            &mut timing,
+            AuthorityReopen::PreparedSave(encoded),
+        )
     }
 
     fn commit_reused_save_authority_pointer_profiled(
@@ -1616,7 +1647,13 @@ impl GpuDurableSaveManifest {
                 Ok(self.read_authority_journal(pointer, &base.exact)?.entries.len())
             },
         )?;
-        self.commit_prevalidated_authority_pointer_profiled(&base.exact, pointer, measure, timing, Some(journal_len))
+        self.commit_prevalidated_authority_pointer_profiled(
+            &base.exact,
+            pointer,
+            measure,
+            timing,
+            AuthorityReopen::ReusedSave { journal_len },
+        )
     }
 
     fn commit_prevalidated_authority_pointer_profiled(
@@ -1625,7 +1662,7 @@ impl GpuDurableSaveManifest {
         pointer: &GpuCheckpointAuthorityPointerV1,
         measure: bool,
         timing: &mut GpuSleepJournalPublicationTiming,
-        reused_journal_len: Option<usize>,
+        reopen: AuthorityReopen<'_>,
     ) -> Result<GpuLoadedSaveManifest, GameAppShellError> {
         let prior_public_pointer = match fs::read(&self.save_path) {
             Ok(bytes) => Some(bytes),
@@ -1639,26 +1676,37 @@ impl GpuDurableSaveManifest {
         let reopen_res = timed(measure, &mut timing.manifest_reload_validation_wall_ns, || {
             verify_atomic_manifest(&self.save_path, &encoded)?;
             maybe_fail_authority_stage(AUTHORITY_STAGE_REOPEN)?;
-            if let Some(len) = reused_journal_len {
-                Ok(GpuLoadedSaveManifest {
-                    exact: Arc::clone(exact),
-                    digest: GpuSaveManifestDigest::for_authority(pointer.save.digest.clone(), pointer.authority_digest),
-                    authority: GpuCheckpointAuthoritySource::GenerationV1(pointer.clone()),
-                    verified_journal_len: Some(len),
-                    asset_lease: AssetLease::none(),
-                    #[cfg(feature = "epoch-reader-leases")]
-                    _reader: Default::default(),
-                })
-            } else {
-                // The streamed check established byte equality on the new
-                // file. Reuse those bytes for the full cold validation.
-                let reopened = self.decode_manifest_with_lease(&encoded, AssetLease::none())?;
-                bail_if!(
-                    reopened.authority.generation() != Some(pointer) || reopened.exact != *exact,
-                    invalid("GPU checkpoint exact generation failed reopen validation")
-                );
-                Ok(reopened)
-            }
+            let journal_len = match reopen {
+                AuthorityReopen::ReusedSave { journal_len } => journal_len,
+                AuthorityReopen::PreparedSave(artifact) => {
+                    // The public bytes were read back above. Bind their pointer to
+                    // the prepared decode, then re-read its entire immutable file.
+                    // External assets and the journal have independent lifetimes.
+                    bail_if!(
+                        parse_authority_pointer(&encoded)?.as_ref() != Some(pointer),
+                        invalid("GPU checkpoint exact generation failed reopen validation")
+                    );
+                    pointer.validate()?;
+                    self.verify_prepared_save(pointer, artifact)?;
+                    exact.save.validate_with_asset_root(&self.asset_root)?;
+                    self.read_authority_journal(pointer, exact)?.entries.len()
+                }
+            };
+            Ok(GpuLoadedSaveManifest {
+                exact: Arc::clone(exact),
+                digest: GpuSaveManifestDigest::for_authority(pointer.save.digest.clone(), pointer.authority_digest),
+                authority: GpuCheckpointAuthoritySource::GenerationV1(pointer.clone()),
+                verified_journal_len: Some(journal_len),
+                asset_lease: AssetLease::none(),
+                #[cfg(feature = "epoch-reader-leases")]
+                _reader: match reopen {
+                    AuthorityReopen::PreparedSave(_) => {
+                        crate::epoch_readers::Lease::from_save(&self.asset_root, &exact.save)
+                    }
+                    // The journal publisher attaches its reader with the next lease.
+                    AuthorityReopen::ReusedSave { .. } => Default::default(),
+                },
+            })
         });
         reopen_res.map_err(|reopen_error: GameAppShellError| {
             let rollback = self.restore_prior_authority_pointer(
@@ -1748,10 +1796,10 @@ impl GpuDurableSaveManifest {
             false,
             &mut GpuSleepJournalPublicationTiming::default(),
         )?;
-        // The cold reopen inside the rollback boundary checks the save,
+        // The reopen inside the rollback boundary checks the save,
         // pointer and journal. A further read could report an ordinary
         // failure after an already committed publication.
-        let mut published = self.commit_authority_pointer(replacement, &pointer)?;
+        let mut published = self.commit_authority_pointer(replacement, &pointer, encoded)?;
         record_committed_generation(
             &self.save_path,
             &self.asset_root,
@@ -2582,7 +2630,7 @@ mod tests {
         let (_, newer) = durable.compare_and_swap_loaded(&base.digest, &next).unwrap();
         assert!(!newer.same_exact_save(&base));
         assert_eq!(durable.load().unwrap(), newer);
-        assert_eq!(durable.read_authority_save(earlier).unwrap(), base.save);
+        assert_eq!(durable.read_authority_save_with_proof(earlier, false).unwrap().0, base.save);
         let journal = GpuSleepTransactionJournalV2::empty(&newer).unwrap();
         let previous = fs::read(durable.save_path()).unwrap();
         let required = root.join(&earlier.save.file_name);
@@ -2868,7 +2916,22 @@ mod tests {
             size_bytes: Some(asset_bytes.len() as u64),
             provenance: None,
         });
-        GpuDurableSaveManifest::publish_snapshot(&save_path, &root, &save).unwrap();
+        set_authority_test_failure(AuthorityTestFailureStage::Reopen);
+        assert!(matches!(
+            GpuDurableSaveManifest::publish_snapshot(&save_path, &root, &save),
+            Err(GameAppShellError::GpuCheckpointAuthorityPostCommitValidation {
+                committed_generation: 1,
+                last_known_good_generation: 0,
+                rollback_verified: true,
+                ..
+            })
+        ));
+        assert!(!save_path.exists());
+        assert_eq!(readers.try_protect().unwrap().paths().count(), 0);
+        let published = GpuDurableSaveManifest::publish_snapshot(&save_path, &root, &save).unwrap();
+        assert_eq!(readers.try_protect().unwrap().paths().collect::<Vec<_>>(), ["checkpoint.bin"]);
+        drop(published);
+        assert_eq!(readers.try_protect().unwrap().paths().count(), 0);
 
         let (_, loaded, proof) = GpuDurableSaveManifest::open_verified_with_proof(&save_path, &root).unwrap();
         let proof = proof.expect("ordinary save should yield a proof");

@@ -3,6 +3,298 @@
 use super::*;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[test]
+fn prepared_snapshot_matches_independent_cold_load_and_canonical_anchor() {
+    use alife_core::{FoundationWeightAsset, SensorProfile};
+    use alife_world::{
+        create_canonical_new_game,
+        persistence::{persist_creature_lifetime_state_asset, CreatureLifetimeStateAsset},
+        CanonicalNewGameConfig,
+    };
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let path = root.join("staged.json");
+    let foundation = FoundationWeightAsset::builtin_nano512_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
+    let game = create_canonical_new_game(&CanonicalNewGameConfig::phase3(73_131, 4).unwrap(), &foundation).unwrap();
+    let mut save = PortableSaveFile::from_headless_world(
+        "staged-residents",
+        &game.world,
+        RuntimeConfig::deterministic_default(game.world.seed(), BrainScaleTier::Nano512),
+        AssetManifest::empty(),
+        game.creatures,
+    )
+    .unwrap();
+    let state = CreatureLifetimeStateAsset {
+        schema_version: 1,
+        organism_id: save.creatures[0].organism_id,
+        memory_records: Vec::new(),
+        lifetime_weight_values: Vec::new(),
+    };
+    let (reference, entry) = persist_creature_lifetime_state_asset(root, &state).unwrap();
+    save.assets.entries.push(entry);
+    save.creatures[0].lifetime_state_asset = Some(reference);
+    for generation in 1..=2 {
+        let (durable, published) = GpuDurableSaveManifest::publish_snapshot_loaded(&path, root, &save).unwrap();
+        let cold = durable.load().unwrap();
+        assert_eq!(published, cold);
+        assert_eq!(published.authority_generation(), Some(generation));
+        assert_eq!(published.save, save);
+        assert_eq!(PortableSaveFile::from_json_file(&path).unwrap(), save);
+        assert_eq!(published.exact_save_anchor_digest().unwrap(), PortableAssetDigest::for_pretty_json(&save).unwrap());
+        let pointer = published.authority.generation().unwrap();
+        assert_eq!(fs::read(root.join(&pointer.save.file_name)).unwrap(), serde_json::to_vec_pretty(&save).unwrap());
+        assert_eq!(
+            durable.load_sleep_transaction_journal(&published).unwrap(),
+            GpuSleepTransactionJournalV2::empty(&cold).unwrap()
+        );
+    }
+}
+
+#[test]
+fn prepared_snapshot_reopen_rolls_back_same_length_save_journal_or_asset_damage() {
+    use alife_world::persistence::{AssetKind, AssetManifestEntry, AssetPresence};
+    let (root, durable, base) = publication_fixture("prepared-damage");
+    let prior = fs::read(durable.save_path()).unwrap();
+    let asset = root.join("required.bin");
+    let padded_id = format!("prepared-replacement-{}", "a".repeat(70 * 1024));
+    let mut next = current_authority_save(&padded_id);
+    next.assets.entries.push(AssetManifestEntry {
+        asset_id: "required".into(),
+        kind: AssetKind::Other,
+        relative_path: "required.bin".into(),
+        digest: PortableAssetDigest::for_bytes(b"good"),
+        presence: AssetPresence::Required,
+        schema_version: 1,
+        size_bytes: Some(4),
+        provenance: None,
+    });
+    fs::write(&asset, b"good").unwrap();
+    let (encoded, lease) = durable.encode_replacement(&next).unwrap();
+    assert!(encoded.bytes.len() > 64 * 1024, "must span multiple comparison chunks");
+    let guard = lock_cas(durable.save_path()).unwrap();
+    let journal = GpuSleepTransactionJournalV2::try_new(encoded.digest.0.clone(), next.world.tick, vec![]).unwrap();
+    let pointer = durable
+        .prepare_authority_generation_profiled(
+            &next,
+            base.authority.generation(),
+            Some(&encoded),
+            &journal,
+            false,
+            &mut Default::default(),
+        )
+        .unwrap();
+    durable.verify_prepared_save(&pointer, &encoded).unwrap();
+    let mut bad_size = pointer.clone();
+    bad_size.save.size_bytes -= 1;
+    assert!(durable.verify_prepared_save(&bad_size, &encoded).is_err());
+    let mut bad_digest = pointer.clone();
+    bad_digest.save.digest = PortableAssetDigest::for_bytes(b"other");
+    assert!(durable.verify_prepared_save(&bad_digest, &encoded).is_err());
+    let exact = Arc::new(
+        GpuExactSave::new(GpuDurableSaveManifest::decode_authority_save(&pointer, &encoded.bytes).unwrap()).unwrap(),
+    );
+    exact.save.validate_with_asset_root(durable.asset_root()).unwrap();
+    durable.read_authority_journal(&pointer, &exact).unwrap();
+    let save_artifact = root.join(&pointer.save.file_name);
+    let journal_artifact = root.join(&pointer.journal.file_name);
+    let save_original = fs::read(&save_artifact).unwrap();
+    let mut save_chunk2_valid_json = save_original.clone();
+    // Change a valid byte past the first read, independent of the save's field order.
+    let chunk2_idx = save_chunk2_valid_json
+        .windows(32)
+        .enumerate()
+        .skip(64 * 1024)
+        .find_map(|(at, bytes)| (bytes == [b'a'; 32]).then_some(at))
+        .unwrap();
+    save_chunk2_valid_json[chunk2_idx] = b'b';
+    assert!(PortableSaveFile::from_json_str(std::str::from_utf8(&save_chunk2_valid_json).unwrap()).is_ok());
+    let mut save_eof_trailing = save_original;
+    save_eof_trailing.push(b' ');
+    assert_eq!(PortableSaveFile::from_json_str(std::str::from_utf8(&save_eof_trailing).unwrap()).unwrap(), next);
+    let mut journal_damaged = fs::read(&journal_artifact).unwrap();
+    journal_damaged[0] ^= 1;
+    let mut asset_damaged = fs::read(&asset).unwrap();
+    asset_damaged[0] ^= 1;
+    // Damage one independently stored input after preparation. Both precommit
+    // and the rollback boundary must report the specific damaged artifact.
+    let cases = [
+        (&save_artifact, save_chunk2_valid_json, "GPU checkpoint authority save artifact mismatch"),
+        (&save_artifact, save_eof_trailing, "GPU checkpoint authority save artifact mismatch"),
+        (&journal_artifact, journal_damaged, "GPU checkpoint authority journal artifact mismatch"),
+        (&asset, asset_damaged, "digest mismatch"),
+    ];
+    for (file, damaged, expected_reason) in cases {
+        let original = fs::read(file).unwrap();
+        fs::write(file, damaged).unwrap();
+        let rejected = durable.commit_authority_pointer(&next, &pointer, &encoded).unwrap_err();
+        assert!(!matches!(rejected, GameAppShellError::GpuCheckpointAuthorityPostCommitValidation { .. }));
+        assert!(rejected.to_string().contains(expected_reason), "unexpected precommit error: {rejected}");
+        assert_eq!(fs::read(durable.save_path()).unwrap(), prior);
+        let result = durable.commit_prevalidated_authority_pointer_profiled(
+            &exact,
+            &pointer,
+            false,
+            &mut Default::default(),
+            AuthorityReopen::PreparedSave(&encoded),
+        );
+        match result {
+            Err(GameAppShellError::GpuCheckpointAuthorityPostCommitValidation {
+                committed_generation: 2,
+                last_known_good_generation: 1,
+                rollback_verified: true,
+                message,
+            }) => assert!(message.contains(expected_reason), "unexpected reopen error: {message}"),
+            other => panic!("expected verified gen-2->gen-1 rollback for {expected_reason}, got {other:?}"),
+        }
+        assert_eq!(fs::read(durable.save_path()).unwrap(), prior);
+        assert_eq!(durable.load().unwrap(), base);
+        fs::write(file, original).unwrap();
+    }
+    let committed = durable
+        .commit_prevalidated_authority_pointer_profiled(
+            &exact,
+            &pointer,
+            false,
+            &mut Default::default(),
+            AuthorityReopen::PreparedSave(&encoded),
+        )
+        .unwrap();
+    assert_eq!(committed.authority_generation(), Some(2));
+    assert_eq!(durable.load().unwrap(), committed);
+    drop(committed);
+    drop(guard);
+    drop(lease);
+    drop(base);
+    alife_storage::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn prepared_snapshot_fresh_and_legacy_promotion_rollback_and_commit() {
+    // A failed first publication must remove the newly created public manifest.
+    {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let save_path = root.join("fresh.json");
+        let fresh = current_authority_save("fresh-gen1");
+        let durable = GpuDurableSaveManifest {
+            _output_budget: alife_storage::budget_for(&save_path).unwrap(),
+            save_path: save_path.clone(),
+            asset_root: root.clone(),
+            requested_reparse_free: true,
+            owned_reclaim: None,
+        };
+        let (encoded, lease) = durable.encode_replacement(&fresh).unwrap();
+        let guard = lock_cas(&save_path).unwrap();
+        let journal =
+            GpuSleepTransactionJournalV2::try_new(encoded.digest.0.clone(), fresh.world.tick, vec![]).unwrap();
+        let pointer = durable
+            .prepare_authority_generation_profiled(
+                &fresh,
+                None,
+                Some(&encoded),
+                &journal,
+                false,
+                &mut Default::default(),
+            )
+            .unwrap();
+        let exact = Arc::new(
+            GpuExactSave::new(GpuDurableSaveManifest::decode_authority_save(&pointer, &encoded.bytes).unwrap())
+                .unwrap(),
+        );
+        let save_artifact = root.join(&pointer.save.file_name);
+        let mut damaged = fs::read(&save_artifact).unwrap();
+        damaged.push(b' ');
+        fs::write(&save_artifact, damaged).unwrap();
+        let result = durable.commit_prevalidated_authority_pointer_profiled(
+            &exact,
+            &pointer,
+            false,
+            &mut Default::default(),
+            AuthorityReopen::PreparedSave(&encoded),
+        );
+        match result {
+            Err(GameAppShellError::GpuCheckpointAuthorityPostCommitValidation {
+                committed_generation: 1,
+                last_known_good_generation: 0,
+                rollback_verified: true,
+                message,
+            }) => assert!(
+                message.contains("GPU checkpoint authority save artifact mismatch"),
+                "unexpected reopen error: {message}"
+            ),
+            other => panic!("expected verified gen-1->gen-0 rollback, got {other:?}"),
+        }
+        assert!(!save_path.exists());
+        drop(guard);
+        drop(lease);
+    }
+
+    // A failed upgrade must restore the compact legacy file byte for byte.
+    // A clean journal publication can then promote it.
+    {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        let legacy_path = root.join("legacy.json");
+        let legacy_save = current_authority_save("legacy-compact-promo");
+        let legacy_bytes = serde_json::to_vec(&legacy_save).unwrap();
+        assert_ne!(legacy_bytes, serde_json::to_vec_pretty(&legacy_save).unwrap());
+        fs::write(&legacy_path, &legacy_bytes).unwrap();
+        let (durable, base) = GpuDurableSaveManifest::open_loaded(&legacy_path, &root).unwrap();
+        assert_eq!(base.authority_generation(), None);
+        let journal = GpuSleepTransactionJournalV2::empty(&base).unwrap();
+        {
+            let encoded = EncodedArtifact::new(&base.save).unwrap();
+            let guard = lock_cas(&legacy_path).unwrap();
+            let pointer = durable
+                .prepare_authority_generation_profiled(
+                    &base.save,
+                    None,
+                    Some(&encoded),
+                    &journal,
+                    false,
+                    &mut Default::default(),
+                )
+                .unwrap();
+            let exact = Arc::new(
+                GpuExactSave::new(GpuDurableSaveManifest::decode_authority_save(&pointer, &encoded.bytes).unwrap())
+                    .unwrap(),
+            );
+            let save_artifact = root.join(&pointer.save.file_name);
+            let original = fs::read(&save_artifact).unwrap();
+            let mut damaged = original.clone();
+            damaged[0] ^= 1;
+            fs::write(&save_artifact, damaged).unwrap();
+            let result = durable.commit_prevalidated_authority_pointer_profiled(
+                &exact,
+                &pointer,
+                false,
+                &mut Default::default(),
+                AuthorityReopen::PreparedSave(&encoded),
+            );
+            match result {
+                Err(GameAppShellError::GpuCheckpointAuthorityPostCommitValidation {
+                    committed_generation: 1,
+                    last_known_good_generation: 0,
+                    rollback_verified: true,
+                    message,
+                }) => assert!(
+                    message.contains("GPU checkpoint authority save artifact mismatch"),
+                    "unexpected reopen error: {message}"
+                ),
+                other => panic!("expected verified legacy->gen-1 rollback, got {other:?}"),
+            }
+            assert_eq!(fs::read(&legacy_path).unwrap(), legacy_bytes);
+            assert_eq!(durable.load().unwrap(), base);
+            fs::write(&save_artifact, original).unwrap();
+            drop(guard);
+        }
+        let promoted = durable.publish_sleep_transaction_journal_profiled(&base, &journal, false).unwrap().published;
+        assert_eq!(promoted.authority_generation(), Some(1));
+        assert_eq!(promoted.save, legacy_save);
+        assert_eq!(durable.load().unwrap(), promoted);
+    }
+}
+
 fn backdate(path: &Path) -> SystemTime {
     let then = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
     OpenOptions::new().write(true).open(path).unwrap().set_modified(then).unwrap();

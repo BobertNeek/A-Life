@@ -28,6 +28,8 @@ fn invalid(msg: impl Into<String>) -> GameAppShellError {
 pub struct GpuCheckpointAssetStore {
     root: PathBuf,
     _output_budget: Option<alife_storage::OutputBudget>,
+    // Outside Windows the guard is held solely for its lifetime.
+    #[cfg_attr(not(windows), allow(dead_code))]
     asset_lease: AssetLease,
     pub(super) phenotypes: PhenotypeCache,
 }

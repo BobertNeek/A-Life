@@ -1036,6 +1036,8 @@ struct AssetLeaseSlot {
 /// `NotFound` returns an inactive lease; all other errors propagate).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AssetLease {
+    // Outside Windows the guard is held solely for its lifetime.
+    #[cfg_attr(not(windows), allow(dead_code))]
     slot: Option<Arc<AssetLeaseSlot>>,
 }
 
