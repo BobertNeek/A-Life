@@ -40,6 +40,13 @@ pub(super) enum Step {
     Wheel,
     Orbit,
     Release,
+    ScaleGuide,
+    OpenGuide,
+    CareGuide,
+    ScrollGuide,
+    ReadGuide,
+    PageGuide,
+    CloseGuide,
 }
 
 #[derive(Default)]
@@ -47,6 +54,8 @@ pub(super) struct Probe {
     ground: Vec3,
     zoom: f32,
     forward: Vec3,
+    guide_start: f32,
+    display_scale: Option<f32>,
 }
 
 fn camera(w: &mut World) -> (Vec3, f32) {
@@ -58,6 +67,28 @@ fn camera(w: &mut World) -> (Vec3, f32) {
         _ => panic!("expected the game's standard projection"),
     };
     (*pose.forward(), zoom)
+}
+
+// The isolated test window remains hidden and 1920x1080. Change only Bevy's
+// logical DPI to exercise a 640x360 reading area at the end of the walk.
+fn guide_scale(w: &mut World, scale: Option<f32>) -> Option<f32> {
+    let (window, mut primary) = w.query_filtered::<(Entity, &mut Window), With<PrimaryWindow>>().single_mut(w).unwrap();
+    assert!(!primary.visible);
+    let resolution = &mut primary.bypass_change_detection().resolution;
+    let old = resolution.scale_factor_override();
+    resolution.set_scale_factor_override(scale);
+    let factor = resolution.scale_factor();
+    w.write_message(bevy::window::WindowScaleFactorChanged { window, scale_factor: f64::from(factor) });
+    old
+}
+
+fn guide_text_top(w: &mut World) -> f32 {
+    let (_, pose, _, node) = w
+        .query::<(&Text, &bevy::ui::UiGlobalTransform, &InheritedVisibility, &ComputedNode)>()
+        .iter(w)
+        .find(|(text, _, visible, _)| visible.get() && text.0.contains("pick a food"))
+        .expect("Care instructions");
+    pose.affine().transform_point2(Vec2::ZERO).y - node.size().y * 0.5
 }
 
 impl Walk {
@@ -139,6 +170,77 @@ impl Walk {
                     self.camera.zoom
                 );
                 shot(w, "29-camera");
+                ScaleGuide
+            }
+            ScaleGuide => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                self.camera.display_scale = guide_scale(w, Some(3.));
+                c.at = Vec2::new(240., 160.);
+                OpenGuide
+            }
+            OpenGuide => {
+                if self.frames < 6 {
+                    return wait;
+                }
+                assert_eq!(size, Vec2::new(640., 360.));
+                click_hud(w, c, status_hud::Control::Help);
+                CareGuide
+            }
+            CareGuide => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(w.resource::<Fvr05ProductionUxStateResource>().show_help);
+                c.click(button(w, "Care"));
+                ScrollGuide
+            }
+            ScrollGuide => {
+                c.button = None;
+                c.at = Vec2::new(203., 195.);
+                if self.frames < 6 {
+                    return wait;
+                }
+                self.camera.guide_start = guide_text_top(w);
+                self.camera.zoom = camera(w).1;
+                shot(w, "30-guide-compact");
+                c.wheel = -1.;
+                ReadGuide
+            }
+            ReadGuide => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert_eq!(self.camera.zoom, camera(w).1, "the guide wheel also zoomed the world");
+                let top = guide_text_top(w);
+                assert!(top + 5. < self.camera.guide_start, "wheel did not reveal more guide text");
+                self.camera.guide_start = top;
+                let down = button(w, "Scroll down");
+                assert!(down.cmpgt(Vec2::ZERO).all() && down.cmplt(size).all());
+                c.click(down);
+                PageGuide
+            }
+            PageGuide => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(guide_text_top(w) < self.camera.guide_start, "guide button did not advance");
+                assert_eq!(self.camera.zoom, camera(w).1);
+                shot(w, "31-guide-end");
+                c.tap(KeyCode::Escape);
+                CloseGuide
+            }
+            CloseGuide => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(!w.resource::<Fvr05ProductionUxStateResource>().show_help);
+                assert!(!menu::captures_input_state(w.resource::<menu::MenuState>()));
+                guide_scale(w, self.camera.display_scale);
+                eprintln!("Care guide scrolled by wheel and button in {size:?} without island zoom");
                 return Stage::Done;
             }
         };

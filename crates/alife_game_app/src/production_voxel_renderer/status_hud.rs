@@ -348,6 +348,8 @@ pub(crate) enum Control {
     Photos,
     Help,
     Guide(guide::Page),
+    GuideUp,
+    GuideDown,
     #[cfg(feature = "gpu-runtime")]
     FindGift,
     #[cfg(feature = "gpu-runtime")]
@@ -930,6 +932,9 @@ pub(crate) fn collect_input(world: &mut World) {
             }
             return;
         }
+        if !blocked && world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|ux| ux.show_help) {
+            guide::scroll(world, &mut action);
+        }
         if action == Some(Control::BioLens) {
             input.bio_lens_open = !input.bio_lens_open;
             input.action = None;
@@ -1211,7 +1216,7 @@ pub(super) fn sync(world: &mut World) {
     let card_visible = !hide_hud && name.is_some() && size.y >= card_bottom + CARD_HEIGHT + 55.0;
     let bio_visible = card_visible && bio_lens_open;
     let strip = sync_panels(world, size, hide_hud, card_visible, card_bottom, alert.is_some());
-    let guide_open = guide::sync(world, size, hide_hud);
+    let (guide_open, guide_pages) = guide::sync(world, size, hide_hud);
     let guide_page = world.resource::<HudInput>().page;
 
     // Bio-Lens Drawer
@@ -1430,6 +1435,7 @@ pub(super) fn sync(world: &mut World) {
         let visible = match ctrl {
             Control::Find | Control::Follow | Control::Talk | Control::Next | Control::BioLens => card_visible,
             Control::Guide(_) | Control::CloseGuide => guide_open,
+            Control::GuideUp | Control::GuideDown => guide_pages,
             #[cfg(feature = "gpu-runtime")]
             Control::FindGift => guide_open && guide_page == guide::Page::Care,
             #[cfg(feature = "production-voxel-frontend")]

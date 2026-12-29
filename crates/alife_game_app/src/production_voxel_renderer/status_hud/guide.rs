@@ -1,6 +1,7 @@
 //! A mouse-accessible reference that leaves the island running and the dock usable.
 use super::*;
 use crate::player_settings::GameAction;
+use bevy::ui::ScrollPosition;
 
 #[derive(Component)]
 pub(super) struct Panel;
@@ -37,8 +38,12 @@ pub(super) fn spawn(world: &mut World) {
         "Island field guide",
     );
     world.entity_mut(panel).insert((Visibility::Hidden, GlobalZIndex(76)));
-    let row =
-        world.spawn((Node { column_gap: px(4.), align_items: AlignItems::Center, ..default() }, ChildOf(panel))).id();
+    let row = world
+        .spawn((
+            Node { column_gap: px(4.), flex_shrink: 0., align_items: AlignItems::Center, ..default() },
+            ChildOf(panel),
+        ))
+        .id();
     for (action, text, label) in [
         (Control::Guide(Page::Hand), "Hand", "Camera and hand"),
         (Control::Guide(Page::Care), "Care", "Food, gardening and speech"),
@@ -48,15 +53,36 @@ pub(super) fn spawn(world: &mut World) {
     ] {
         button(world, row, action, text, label);
     }
+    let viewport = world
+        .spawn((
+            ReadingPane::default(),
+            ScrollPosition(Vec2::ZERO),
+            Node {
+                min_height: px(0.),
+                flex_direction: FlexDirection::Column,
+                overflow: Overflow::scroll_y(),
+                ..default()
+            },
+            FocusPolicy::Pass,
+            ChildOf(panel),
+        ))
+        .id();
+    let contents = world
+        .spawn((
+            Node { flex_direction: FlexDirection::Column, row_gap: px(10.), flex_shrink: 0., ..default() },
+            FocusPolicy::Pass,
+            ChildOf(viewport),
+        ))
+        .id();
     #[cfg(feature = "gpu-runtime")]
     {
         let row = world
-            .spawn((FindGiftRow, Node { display: Display::None, ..default() }, Visibility::Hidden, ChildOf(panel)))
+            .spawn((FindGiftRow, Node { display: Display::None, ..default() }, Visibility::Hidden, ChildOf(contents)))
             .id();
         button(world, row, Control::FindGift, "Find last gift", "Find last gift");
     }
     #[cfg(feature = "production-voxel-frontend")]
-    workshop::spawn(world, panel);
+    workshop::spawn(world, contents);
     world.spawn((
         Body,
         Text::default(),
@@ -66,8 +92,18 @@ pub(super) fn spawn(world: &mut World) {
         Node { width: percent(100), ..default() },
         FocusPolicy::Pass,
         bevy::picking::Pickable::IGNORE,
-        ChildOf(panel),
+        ChildOf(contents),
     ));
+    let pages = world
+        .spawn((
+            PageButtons,
+            Node { display: Display::None, column_gap: px(6.), flex_shrink: 0., ..default() },
+            Visibility::Hidden,
+            ChildOf(panel),
+        ))
+        .id();
+    button(world, pages, Control::GuideUp, "Scroll up", "Scroll guide up");
+    button(world, pages, Control::GuideDown, "Scroll down", "Scroll guide down");
 }
 
 pub(super) fn button(world: &mut World, row: Entity, action: Control, text: &str, label: &str) {
@@ -149,7 +185,90 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
     }
 }
 
-pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> bool {
+#[derive(Component, Default)]
+struct ReadingPane {
+    page: Option<Page>,
+}
+
+#[derive(Component)]
+struct PageButtons;
+
+fn scroll_room(node: &ComputedNode) -> f32 {
+    ((node.content_size().y - node.size().y) * node.inverse_scale_factor()).max(0.)
+}
+
+// Called before the dock suppresses wheel zoom over the HUD. Mouse scrolling
+// belongs to the guide only while the pointer is over the open guide.
+pub(super) fn scroll(world: &mut World, action: &mut Option<Control>) {
+    use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+    let page_step = match *action {
+        Some(Control::GuideUp) => -1.,
+        Some(Control::GuideDown) => 1.,
+        _ => 0.,
+    };
+    if page_step != 0. {
+        *action = None;
+    }
+    let wheel =
+        if world.get_resource::<bevy::ecs::message::Messages<MouseWheel>>().is_some_and(|events| !events.is_empty())
+            && world
+                .query_filtered::<(&UiPointer, &InheritedVisibility), With<Panel>>()
+                .iter(world)
+                .any(|(i, visible)| visible.get() && *i != UiPointer::None)
+        {
+            world
+                .resource_mut::<bevy::ecs::message::Messages<MouseWheel>>()
+                .drain()
+                .filter(|e| e.y.is_finite())
+                .map(|e| {
+                    -e.y * match e.unit {
+                        MouseScrollUnit::Line => 42.,
+                        MouseScrollUnit::Pixel => 1.,
+                    }
+                })
+                .sum::<f32>()
+        } else {
+            0.
+        };
+    if wheel == 0. && page_step == 0. {
+        return;
+    }
+    for (mut scroll, node) in
+        world.query_filtered::<(&mut ScrollPosition, &ComputedNode), With<ReadingPane>>().iter_mut(world)
+    {
+        // Leave one line of context between clicks, even with larger text.
+        let step = (node.size().y * node.inverse_scale_factor() - 24.).max(12.);
+        let next = (scroll.0.y + page_step * step + wheel).clamp(0., scroll_room(node));
+        if scroll.0.y != next {
+            scroll.0.y = next;
+        }
+    }
+}
+
+fn sync_pages(world: &mut World, page: Option<Page>) -> bool {
+    let mut overflow = false;
+    for (mut pane, mut scroll, node) in
+        world.query::<(&mut ReadingPane, &mut ScrollPosition, &ComputedNode)>().iter_mut(world)
+    {
+        let room = scroll_room(node);
+        let offset = if pane.page != page || page.is_none() { 0. } else { scroll.0.y.clamp(0., room) };
+        if scroll.0.y != offset {
+            scroll.0.y = offset;
+        }
+        if pane.page != page {
+            pane.page = page;
+        }
+        overflow = page.is_some() && room > 0.5;
+    }
+    for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<PageButtons>>().iter_mut(world)
+    {
+        set_display_if_changed(&mut node, if overflow { Display::Flex } else { Display::None });
+        vis.set_if_neq(if overflow { Visibility::Inherited } else { Visibility::Hidden });
+    }
+    overflow
+}
+
+pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> (bool, bool) {
     let open = !blocked
         && world.resource::<Fvr05ProductionUxStateResource>().show_help
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
@@ -162,6 +281,7 @@ pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> bool {
     let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
     let inset =
         settings.map_or(0., |s| f32::from(100 - s.live_preview().display.safe_area_percent.clamp(85, 100)) * 0.005);
+    let text_scale = settings.map_or(1., |s| s.live_preview().accessibility.ui_text_size.scale());
     let margin = Vec2::splat(12.) + size * inset;
     let page = world.resource::<HudInput>().page;
     let text = open.then(|| {
@@ -195,29 +315,108 @@ pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> bool {
         }
         if open {
             let width = px((size.x - 2. * margin.x).clamp(0., 435.));
-            let top = px(margin.y + if size.x - 2. * margin.x < 355. { 82. } else { 50. });
-            if (n.left, n.top, n.width) != (px(margin.x), top, width) {
+            // A small window may have no room between the strip and the dock.
+            // Keep the tabs and close button in reach even there.
+            let below_strip = if size.x - 2. * margin.x < 355. { 82. } else { 50. };
+            let top = margin.y + if size.y - 2. * margin.y - below_strip >= 200. { below_strip } else { 0. };
+            let height = px((size.y - top - margin.y).max(0.));
+            if (n.left, n.top, n.width, n.max_height) != (px(margin.x), px(top), width, height) {
                 n.left = px(margin.x);
-                n.top = top;
+                n.top = px(top);
                 n.width = width;
+                n.max_height = height;
             }
         }
     }
     if let Some(text) = text {
         for (mut value, mut font) in world.query_filtered::<(&mut Text, &mut TextFont), With<Body>>().iter_mut(world) {
             set_text_if_changed(&mut value, &text);
-            let px = if size.y < 620. || size.x < 460. { 13. } else { 15. };
+            let px = if size.y < 620. || size.x < 460. { 13. } else { 15. } * text_scale;
             if font.font_size != bevy::text::FontSize::Px(px) {
                 font.font_size = bevy::text::FontSize::Px(px);
             }
         }
     }
-    open
+    (open, sync_pages(world, open.then_some(page)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_guide_scrolls_without_zooming_the_world_and_resets_for_each_tab() {
+        use bevy::ecs::message::Messages;
+        use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+        for size in [Vec2::new(320., 240.), Vec2::new(640., 360.), Vec2::new(800., 480.)] {
+            let mut app = care_dock::tests::layout_app(size);
+            let w = app.world_mut();
+            super::super::spawn(w);
+            w.init_resource::<ButtonInput<MouseButton>>();
+            w.init_resource::<Messages<MouseWheel>>();
+            w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
+            w.resource_mut::<HudInput>().page = Page::Care;
+            // This CPU layout fixture has no font atlas. Simulate a tall
+            // wrapped page, leaving the rest to the real flex layout.
+            w.query_filtered::<&mut Node, With<Body>>().single_mut(w).unwrap().min_height = px(510.);
+            for _ in 0..4 {
+                super::super::sync(app.world_mut());
+                app.update();
+            }
+            let w = app.world_mut();
+            let (panel, pose) =
+                w.query_filtered::<(&ComputedNode, &bevy::ui::UiGlobalTransform), With<Panel>>().single(w).unwrap();
+            let bottom = pose.affine().transform_point2(Vec2::ZERO).y + 0.5 * panel.size().y;
+            assert!(bottom <= size.y - 11., "guide bottom {bottom} at {size:?}");
+            let (pager, vis) = w.query_filtered::<(&ComputedNode, &Visibility), With<PageButtons>>().single(w).unwrap();
+            assert!(*vis == Visibility::Inherited && pager.size().y >= 28.);
+            let mut pane = w.query_filtered::<(&ComputedNode, &ScrollPosition), With<ReadingPane>>();
+            let offset =
+                |w: &mut World| w.query_filtered::<&ScrollPosition, With<ReadingPane>>().single(w).unwrap().0.y;
+            let (node, pos) = pane.single(w).unwrap();
+            let limit = scroll_room(node);
+            assert!(node.size().y >= 40. && limit > 0. && pos.0.y == 0.);
+            w.write_message(MouseWheel {
+                unit: MouseScrollUnit::Line,
+                x: 0.,
+                y: -1.,
+                window: Entity::PLACEHOLDER,
+                phase: bevy::input::touch::TouchPhase::Moved,
+            });
+            collect_input(w);
+            assert!(!w.resource::<Messages<MouseWheel>>().is_empty(), "guide stole island zoom");
+            let root = w.query_filtered::<Entity, With<Panel>>().single(w).unwrap();
+            assert_eq!(w.get::<Visibility>(root), Some(&Visibility::Inherited));
+            // The CPU layout app omits Bevy's visibility and pointer systems.
+            // A stale hover on a hidden node must not take a wheel event.
+            w.entity_mut(root).insert((UiPointer::Hovered, InheritedVisibility::HIDDEN));
+            collect_input(w);
+            assert!(!w.resource::<Messages<MouseWheel>>().is_empty());
+            w.entity_mut(root).insert(InheritedVisibility::VISIBLE);
+            collect_input(w);
+            assert!(w.resource::<Messages<MouseWheel>>().is_empty(), "wheel leaked past the visible guide");
+            assert!(w.resource::<HudInput>().pointer, "guide did not claim the pointer");
+            assert_eq!(offset(w), 42.);
+            for _ in 0..24 {
+                let mut action = Some(Control::GuideDown);
+                scroll(w, &mut action);
+                assert!(action.is_none());
+            }
+            assert_eq!(offset(w), limit);
+            scroll(w, &mut Some(Control::GuideUp));
+            assert!(offset(w) < limit);
+            w.resource_mut::<HudInput>().page = Page::Hand;
+            super::super::sync(w);
+            assert_eq!(offset(w), 0.);
+            w.query_filtered::<&mut Node, With<Body>>().single_mut(w).unwrap().min_height = px(20.);
+            for _ in 0..3 {
+                app.update();
+                super::super::sync(app.world_mut());
+            }
+            let w = app.world_mut();
+            assert_eq!(*w.query_filtered::<&Visibility, With<PageButtons>>().single(w).unwrap(), Visibility::Hidden);
+        }
+    }
 
     #[test]
     fn guide_teaches_mouse_controls_when_shortcuts_are_unassigned() {
