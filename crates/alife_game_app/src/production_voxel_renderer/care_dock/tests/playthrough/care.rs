@@ -556,6 +556,9 @@ fn care_walkthrough() {
     launch.app_launch.asset_root = assets;
     let (mut app, _) = crate::bevy_shell::build_production_voxel_frontend_app_shell(&launch).unwrap();
     load_workshop_card(&mut app);
+    if !reload {
+        workshop::load_clip_sample(&mut app);
+    }
     let world = app.world_mut();
     let mut win = world.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(world).unwrap();
     win.visible = false;

@@ -34,11 +34,17 @@ struct WorkshopCard {
     family: bevy_ferracotta::ferracotta_core::CreatureBlueprint,
 }
 
-fn load_workshop_card(app: &mut App) {
-    if let Some(path) = std::env::var_os("QUALIA_WORKSHOP_CARD").map(PathBuf::from) {
+impl WorkshopCard {
+    fn read(path: PathBuf) -> Self {
         let family = bevy_ferracotta::decode_card(&std::fs::read(&path).unwrap()).expect("editable PNG family");
         assert!(family.variants.is_some(), "provide a complete five-form family");
-        app.insert_resource(WorkshopCard { path, family });
+        Self { path, family }
+    }
+}
+
+fn load_workshop_card(app: &mut App) {
+    if let Some(path) = std::env::var_os("QUALIA_WORKSHOP_CARD").map(PathBuf::from) {
+        app.insert_resource(WorkshopCard::read(path));
     }
 }
 

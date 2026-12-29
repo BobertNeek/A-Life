@@ -3,6 +3,24 @@ use crate::production_conversation_lineage_ui::{speech_entry_text, SpeechInputCu
 
 pub(super) const NEWBORN_NAME: &str = "Cinder";
 
+// Exercise animation edits without substituting an animator's test rig for
+// the family the player actually takes to the Kiln.
+#[derive(Resource)]
+struct ClipSample(WorkshopCard);
+
+pub(super) fn load_clip_sample(app: &mut App) {
+    if let Some(path) = std::env::var_os("QUALIA_STUDIO_CLIP_CARD") {
+        let sample = WorkshopCard::read(path.into());
+        let family = &app.world().resource::<WorkshopCard>().family;
+        assert_ne!(sample.family.digest(), family.digest(), "provide a separate animation sample");
+        app.insert_resource(ClipSample(sample));
+    }
+}
+
+fn studio_source(w: &World) -> Option<&WorkshopCard> {
+    w.get_resource::<ClipSample>().map(|s| &s.0).or_else(|| w.get_resource::<WorkshopCard>())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
     Studio,
@@ -143,7 +161,7 @@ impl Walk {
                     return wait;
                 }
                 assert!(dressing.eggs.is_empty());
-                if let Some(card) = w.get_resource::<WorkshopCard>() {
+                if let Some(card) = studio_source(w) {
                     let path_buf = card.path.clone();
                     let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
                     w.write_message(FileDragAndDrop::DroppedFile { window, path_buf });
@@ -152,7 +170,7 @@ impl Walk {
             }
             CardReady => {
                 assert!(studio && dressing.eggs.is_empty());
-                if let Some(card) = w.get_resource::<WorkshopCard>() {
+                if let Some(card) = studio_source(w) {
                     // Decoding runs asynchronously. Click only after the full
                     // family is installed, even when a card has a large mesh.
                     let bank = w.resource::<bevy_ferracotta::StudioFormBank>();
@@ -174,7 +192,7 @@ impl Walk {
                 if self.frames < 6 {
                     return wait;
                 }
-                shot(w, "13-studio");
+                shot(w, if w.contains_resource::<ClipSample>() { "13a-clip-sample" } else { "13-studio" });
                 let bank = w.resource::<bevy_ferracotta::StudioFormBank>();
                 let form = bank.get_form(bank.active_form);
                 if w.contains_resource::<WorkshopCard>()
@@ -220,7 +238,7 @@ impl Walk {
                             return Stage::Workshop(Create);
                         }
                         let key = clip.keys.iter().find(|k| k.time > 0.).unwrap();
-                        let family = &w.resource::<WorkshopCard>().family;
+                        let family = &studio_source(w).unwrap().family;
                         let program = serde_json::to_vec(&serde_json::json!({
                             "version": 1, "expected_digest": family.digest_hex(), "form": bank.active_form,
                             "operations": [{"op": "rig", "edit": {"op": "delete_key", "name": clip.name, "time": key.time}}]
@@ -245,10 +263,14 @@ impl Walk {
                     }
                     RestoredKey => {
                         let restored = studio_family(w);
-                        assert!(restored == w.resource::<WorkshopCard>().family, "undo changed the source family");
+                        assert!(restored == studio_source(w).unwrap().family, "undo changed the source family");
                         eprintln!("Studio undo family {}", restored.digest_hex());
                         c.click(button(w, "Build"));
-                        Create
+                        if w.remove_resource::<ClipSample>().is_some() {
+                            Design
+                        } else {
+                            Create
+                        }
                     }
                     _ => unreachable!(),
                 }
@@ -258,6 +280,7 @@ impl Walk {
                 if self.frames < 4 {
                     return wait;
                 }
+                assert!(!w.contains_resource::<ClipSample>(), "animation sample must never enter the Kiln");
                 if w.contains_resource::<WorkshopCard>() {
                     assert!(
                         studio_family(w) == w.resource::<WorkshopCard>().family,
