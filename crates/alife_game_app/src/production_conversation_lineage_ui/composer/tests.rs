@@ -6,6 +6,31 @@ fn state() -> ProductionConversationLineageUiState {
 }
 
 #[test]
+fn speech_send_has_a_visible_verb_even_in_the_narrow_toolbar() {
+    let mut world = World::new();
+    let mut s = state();
+    s.prepare_typed_speech_fixture("eat food");
+    world.insert_resource(s);
+    spawn(&mut world);
+    let window = world.spawn((Window { visible: false, ..default() }, bevy::window::PrimaryWindow)).id();
+    for width in [1280u32, 400, 524, 960] {
+        world.get_mut::<Window>(window).unwrap().resolution.set(width as f32, 540.);
+        adapt(&mut world);
+        let (send, _, node) =
+            world.query::<(Entity, &Control, &Node)>().iter(&world).find(|(_, c, _)| **c == Control::Send).unwrap();
+        assert_eq!(node.display, Display::Flex);
+        assert_eq!(world.get::<AccessibilityNode>(send).unwrap().label(), Some("Say. Enter."));
+        assert!(
+            world
+                .query::<(&ChildOf, &Text, &Node)>()
+                .iter(&world)
+                .any(|(p, t, n)| p.parent() == send && t.0 == "Say" && n.display != Display::None),
+            "the send icon alone looks like an exit, width {width}"
+        );
+    }
+}
+
+#[test]
 fn ordinary_player_can_read_the_exact_draft_and_return_from_help_after_a_failed_send() {
     let mut world = World::new();
     let mut s = state();

@@ -51,6 +51,8 @@ impl Word {
 #[derive(Component)]
 struct AddressLabel;
 #[derive(Component)]
+struct SubmitLabel;
+#[derive(Component)]
 struct WordLabel;
 #[derive(Component)]
 struct PhrasePalette;
@@ -68,9 +70,17 @@ struct WordButton;
 struct Icons(BTreeMap<&'static str, Handle<Image>>);
 
 const CONTROLS: [Control; 4] = [Control::Address, Control::Send, Control::Cancel, Control::Help];
-const HELP: &str = "Type or pick words. Enter sends from the selected spot.\nTab switches between broadcast and a selected creature.\nA name at the start overrides Tab. Range still applies.\nEsc discards the draft. F1 returns to it.";
-const NAME_HELP: &str = "Use up to 32 characters. Enter confirms the name.\nEsc cancels. F1 returns to the draft.";
+const HELP: &str = "Click Say or press Enter to speak from this spot.\nUse the first button or Tab to choose who you address.\nA name at the start overrides Tab. Range still applies.\nEsc discards the draft. F1 returns to it.";
+const NAME_HELP: &str = "Use up to 32 characters. Click OK or press Enter.\nEsc cancels. F1 returns to the draft.";
 const WIDTH: f32 = 640.0;
+const SUBMIT_ICON_SPACE: f32 = 36.;
+fn submit_icon_space(pw: f32) -> f32 {
+    if pw >= 560. {
+        SUBMIT_ICON_SPACE
+    } else {
+        0.
+    }
+}
 const INSET: f32 = 16.0;
 const EMBEDDED: [(&str, &[u8]); 12] = [
     ("eat", include_bytes!("../../../../assets/ui/care_dock/food.png")),
@@ -182,7 +192,7 @@ pub(crate) fn spawn(world: &mut World) {
                 "broadcast",
                 "Address preference. Tab switches between broadcast and selected. A matching name takes priority.",
             ),
-            Control::Send => ("send", "Send speech. Enter."),
+            Control::Send => ("send", "Say. Enter."),
             Control::Cancel => ("cancel", "Cancel and discard draft. Escape."),
             Control::Help => ("help", "Keyboard help. F1. Typing returns to the draft."),
         };
@@ -208,8 +218,11 @@ pub(crate) fn spawn(world: &mut World) {
                 ChildOf(toolbar),
             ))
             .id();
-        let g = spawn_icon(world, btn, icons[icon].clone(), 32.0);
+        let g = spawn_icon(world, btn, icons[icon].clone(), if control == Control::Send { 24. } else { 32. });
         world.entity_mut(g).insert(Glyph(control));
+        if control == Control::Send {
+            world.spawn((SubmitLabel, ui_kit::live_label("Say", 15., ink::PORCELAIN), hidden_decor(), ChildOf(btn)));
+        }
     }
 
     world.spawn((
@@ -671,7 +684,7 @@ impl DraftAddress<'_> {
         };
         let description = format!("{title}. {detail}. Tab preference is {preference}.");
         // Reserve the buttons, gaps, panel edges and status icon. Keep the full name in AccessKit.
-        let budget = ((pw - 272.) / 14.).floor().max(4.) as usize;
+        let budget = ((pw - 272. - submit_icon_space(pw)) / 14.).floor().max(4.) as usize;
         let visible = if matches!(self, Self::Named(..) | Self::Selected(_)) && title.chars().count() > budget {
             format!("{}…", title.chars().take(budget - 1).collect::<String>())
         } else {
@@ -903,6 +916,15 @@ pub(crate) fn adapt(world: &mut World) {
     }
 
     let empty = draft.trim().is_empty();
+    // The arrow on its own looks like an exit. Keep the verb when space runs short.
+    let icon_space = submit_icon_space(pw);
+    let disabled = Color::srgb(0.55, 0.61, 0.61);
+    for (mut label, mut color) in
+        world.query_filtered::<(&mut Text, &mut TextColor), With<SubmitLabel>>().iter_mut(world)
+    {
+        set_text_if_changed(&mut label, if naming { "OK" } else { "Say" });
+        color.set_if_neq(TextColor(if empty { disabled } else { ink::PORCELAIN }));
+    }
     for (ctrl, mut a, mut node) in world.query::<(&Control, &mut AccessibilityNode, &mut Node)>().iter_mut(world) {
         let needs_spot = cue == SpeechInputCue::MissingSpot && !empty;
         let hide = match ctrl {
@@ -923,7 +945,9 @@ pub(crate) fn adapt(world: &mut World) {
             }
             Control::Help => a.set_toggled(if help { Toggled::True } else { Toggled::False }),
             Control::Send => {
-                a.set_label(if naming { "Confirm individual name. Enter." } else { "Send speech. Enter." })
+                node.width = px(48. + icon_space);
+                node.column_gap = px(4.);
+                a.set_label(if naming { "OK. Confirm name. Enter." } else { "Say. Enter." })
             }
             _ => {}
         }
@@ -940,14 +964,17 @@ pub(crate) fn adapt(world: &mut World) {
     }
 
     world.resource_scope(|world, icons: Mut<Icons>| {
-        for (glyph, mut img) in world.query::<(&Glyph, &mut ImageNode)>().iter_mut(world) {
+        for (glyph, mut img, mut node) in world.query::<(&Glyph, &mut ImageNode, &mut Node)>().iter_mut(world) {
+            if glyph.0 == Control::Send {
+                set_display_if_changed(&mut node, if icon_space > 0. { Display::Flex } else { Display::None });
+            }
             if glyph.0 == Control::Address {
                 let h = &icons.0[if selected { "selected" } else { "broadcast" }];
                 if img.image != *h {
                     img.image = h.clone();
                 }
             }
-            let c = if glyph.0 == Control::Send && empty { Color::srgb(0.45, 0.50, 0.50) } else { Color::WHITE };
+            let c = if glyph.0 == Control::Send && empty { disabled } else { Color::WHITE };
             if img.color != c {
                 img.color = c;
             }
