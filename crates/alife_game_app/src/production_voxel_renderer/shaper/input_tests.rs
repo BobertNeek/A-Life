@@ -407,7 +407,7 @@ fn grow_shows_the_witnessed_acorn_through_release_but_never_replays_it() {
     assert_eq!(world.island_food(acorn).unwrap().variety, FoodVariety::HearthAcorn);
     assert_eq!(advance_grow(&mut tray, &mut world, 0.1), "Acorn dropped / Release");
     tray.reset();
-    assert_eq!(tray::hint(&tray), "Acorn dropped / Fully grown here");
+    assert_eq!(tray::hint(&tray), "Acorn dropped / Esc then drag");
     tray.aim(&world, at + Vec3::X * 2., false, false);
     assert!(!advance_grow(&mut tray, &mut world, 0.1).contains("dropped"));
     tray.aim(&world, at, false, false);
@@ -419,6 +419,104 @@ fn grow_shows_the_witnessed_acorn_through_release_but_never_replays_it() {
         assert_eq!(world.entity_id(&label).is_some(), action == Action::Redo);
         assert!(!advance_grow(&mut tray, &mut world, 0.1).contains("dropped"));
     }
+}
+
+#[test]
+fn grow_release_and_each_close_leave_the_same_passive_tag_for_eight_real_seconds() {
+    use std::time::Duration;
+    for close in ["Esc", "F9", "Right", "X"] {
+        let mut scene = island_world();
+        let (mut tray, _, at) = plant_clear(&mut scene, "hearth_oak");
+        assert_eq!(advance_grow(&mut tray, &mut scene, 1.6), "Acorn dropped / Release");
+        let drop = tray.landing().unwrap();
+        let mut app = path_app(at.x, true);
+        let w = app.world_mut();
+        *w.query_filtered::<&mut GlobalTransform, With<Camera3d>>().single_mut(w).unwrap() =
+            GlobalTransform::from(Transform::from_translation(at + Vec3::Y * 80.).looking_at(at, Vec3::NEG_Z));
+        w.insert_resource(tray);
+        let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+        mouse.press(MouseButton::Left);
+        mouse.clear_just_pressed(MouseButton::Left);
+        mouse.release(MouseButton::Left);
+        app.update();
+        let w = app.world_mut();
+        assert_eq!(tray::hint(w.resource::<Tray>()), "Acorn dropped / Esc then drag");
+        w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        match close {
+            "Esc" => w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape),
+            "F9" => w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F9),
+            "Right" => w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right),
+            _ => {
+                // A world update on the way to the X already ended the plot receipt.
+                let mut t = w.resource_mut::<Tray>();
+                t.pointer = Some(at + Vec3::X * 3.);
+                assert!(!advance_grow(&mut t, &mut scene, 0.1).contains("dropped"));
+                let x = tray::layout(&t, Vec2::new(1280., 720.))
+                    .into_iter()
+                    .find(|b| b.action == Some(Action::Toggle))
+                    .unwrap()
+                    .rect
+                    .center();
+                w.query::<&mut Window>().single_mut(w).unwrap().set_cursor_position(Some(x));
+                w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            }
+        }
+        let frame =
+            LiveBrainPresentationFrame::try_new(vec![], Tick::ZERO, vec![scene.entity(drop.id).unwrap().clone()])
+                .unwrap();
+        w.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
+        w.init_resource::<Assets<Image>>();
+        w.init_resource::<tray::Display>();
+        w.resource_mut::<tray::Display>().portraits.insert("hearth_oak", default());
+        app.add_systems(PostUpdate, tray::draw);
+        app.update();
+        let w = app.world_mut();
+        assert!(!w.resource::<Tray>().active(), "{close}");
+        assert!(w.query::<&Landing>().single(w).is_ok_and(|tag| *tag == drop));
+        assert!(w.query::<&Text>().iter(w).any(|text| text.0 == "Hearth acorn"));
+        w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        w.resource_mut::<Time<Real>>().advance_by(Duration::from_secs(7));
+        app.update();
+        let w = app.world_mut();
+        assert!(!w.resource::<Tray>().captured());
+        assert!(w.resource::<Tray>().landing() == Some(drop));
+        w.resource_mut::<Time<Real>>().advance_by(Duration::from_secs(1));
+        app.update();
+        let w = app.world_mut();
+        assert!(w.resource::<Tray>().landing().is_none());
+        assert!(w.query::<&Landing>().iter(w).next().is_none());
+    }
+}
+
+#[test]
+fn grow_handoff_never_replays_after_pickup_move_replacement_or_interruption() {
+    let mut scene = island_world();
+    let (mut tray, _, _) = plant_clear(&mut scene, "hearth_oak");
+    advance_grow(&mut tray, &mut scene, 1.6);
+    let drop = tray.landing().unwrap();
+    tray.act(Action::Cancel);
+    let mut changed = scene.clone();
+    changed.begin_player_hold(drop.id).unwrap();
+    let mut moved = scene.clone();
+    moved.editor_move_object(drop.id, Vec3f::new(drop.at.x + 0.25, drop.at.y, drop.at.z)).unwrap();
+    let mut replaced = scene.clone();
+    replaced.set_food_variety(drop.id, FoodVariety::Sunberry).unwrap();
+    let mut removed = scene.clone();
+    removed.editor_remove_object(drop.id).unwrap();
+    for stale in [changed, moved, replaced, removed] {
+        tray.remember_landing(drop);
+        tray.watch_growth(&stale);
+        tray.watch_growth(&scene);
+        assert!(tray.landing().is_none());
+    }
+    for action in [Action::Toggle, Action::Tool(Tool::Grow(0)), Action::Undo] {
+        tray.remember_landing(drop);
+        tray.act(action);
+        assert!(tray.landing().is_none());
+    }
+    tray.remember_landing(drop);
+    tray.interrupt();
+    assert!(tray.landing().is_none());
 }
 
 #[test]
@@ -474,6 +572,16 @@ fn grow_marker_projects_the_live_root_and_passes_input_through_every_node() {
         w.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
     };
     publish(&mut w, food.clone());
+    assert!(landing::available(&w, drop));
+    w.init_resource::<care_dock::State>();
+    care_dock::tests::open_picker(&mut w, Some(true));
+    assert!(!landing::available(&w, drop));
+    care_dock::tests::open_picker(&mut w, None);
+    w.init_resource::<god_hand::HandInteraction>();
+    w.resource_mut::<god_hand::HandInteraction>().held = Some(drop.id);
+    assert!(!landing::available(&w, drop));
+    w.resource_mut::<god_hand::HandInteraction>().held = None;
+    assert!(landing::available(&w, drop));
     let parent = w.spawn_empty().id();
     landing::spawn(&mut w, parent, drop);
     let marker = w.query_filtered::<Entity, With<Landing>>().single(&w).unwrap();
@@ -522,6 +630,9 @@ fn grow_marker_projects_the_live_root_and_passes_input_through_every_node() {
     w.resource_mut::<tray::Display>().tiles = tray::layout(&tray, Vec2::new(960., 480.));
     assert!(!visible(&mut w));
     w.resource_mut::<tray::Display>().tiles.clear();
+    w.resource_mut::<tray::Display>().dock_top = Some(319.);
+    assert!(!visible(&mut w));
+    w.resource_mut::<tray::Display>().dock_top = None;
     for offset in [Vec3::Z * 8. + Vec3::X * 30., Vec3::NEG_Z * 8.] {
         w.entity_mut(camera).insert(view(offset));
         assert!(!visible(&mut w));
@@ -538,6 +649,7 @@ fn grow_marker_projects_the_live_root_and_passes_input_through_every_node() {
     let mut picked = food.clone();
     picked.label = format!("village-picked-{}", drop.plant);
     publish(&mut w, picked);
+    assert!(!landing::available(&w, drop));
     assert!(!visible(&mut w));
     let mut stale = food.clone();
     stale.carried_by = Some(OrganismId(1));
@@ -619,7 +731,7 @@ fn grow_follows_real_progress_through_release_and_tending_an_occupied_spot() {
     assert_eq!(done, "Fruit dropped / Release");
     assert_eq!(tray.undo.len(), 1);
     tray.reset();
-    assert_eq!(tray::hint(&tray), "Fruit dropped / Fully grown here");
+    assert_eq!(tray::hint(&tray), "Fruit dropped / Esc then drag");
     tray.act(Action::Erase);
     assert!(tray::hint(&tray).contains("Uproot") && !tray::hint(&tray).contains("dropped"));
 }

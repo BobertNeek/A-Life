@@ -128,7 +128,7 @@ impl Tending {
                 _ => "Food dropped",
             };
             return Some(if self.percent == 100 {
-                let hint = if held { "Release" } else { "Fully grown here" };
+                let hint = if held { "Release" } else { "Esc then drag" };
                 format!("{outcome} / {hint}")
             } else {
                 let hint = if held { "Keep holding" } else { "Hold to speed up" };
@@ -364,11 +364,12 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
 
 #[derive(Resource, Default)]
 pub(super) struct Display {
-    portraits: std::collections::BTreeMap<&'static str, Handle<Image>>,
+    pub(super) portraits: std::collections::BTreeMap<&'static str, Handle<Image>>,
     icons: std::collections::BTreeMap<&'static str, Handle<Image>>,
     root: Option<Entity>,
     landing: Option<Landing>,
     pub(super) tiles: Vec<Tile>,
+    pub(super) dock_top: Option<f32>,
     hover: Option<usize>,
 }
 
@@ -414,28 +415,37 @@ pub(super) fn draw(world: &mut World) {
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state);
     let ui = world.get_resource::<bevy::ui::UiScale>().map_or(1., |s| s.0);
     let size = win.size() / ui;
+    let cursor = win.cursor_position();
+    if world.resource::<Tray>().landing().is_some_and(|drop| !visible || !landing::available(world, drop)) {
+        let mut t = world.resource_mut::<Tray>();
+        t.handoff = None;
+        if let Some(g) = &mut t.tending {
+            g.dropped = None;
+        }
+    }
     let t = world.resource::<Tray>();
     let scale = if t.open { factor(size) } else { 1. };
     let mut tiles = if visible { layout(t, size) } else { vec![] };
-    let hover =
-        win.cursor_position().and_then(|p| tiles.iter().rposition(|b| b.rect.contains(p / ui) && b.action.is_some()));
+    let hover = cursor.and_then(|p| tiles.iter().rposition(|b| b.rect.contains(p / ui) && b.action.is_some()));
     if let Some(tip) = hover.map(|i| tiles[i].tip).filter(|tip| !tip.is_empty()) {
         if let Some(h) = tiles.iter_mut().find(|b| b.style == Style::Hint) {
             h.label = tip.into();
             h.lit = false;
         }
     }
-    // The marker belongs to the visible receipt. Two consecutive drops
-    // can have identical tray text but different identities and positions.
-    let landing = t.tending.as_ref().and_then(|g| g.dropped).filter(|_| {
-        t.open
-            && t.tab == Tab::Grow
-            && !t.block
-            && tiles.iter().any(|b| b.style == Style::Hint && b.lit)
-            && !world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.show_help)
-            && !world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.blocks_world_shortcuts())
-    });
-    if world.get_resource::<Display>().is_some_and(|d| d.tiles == tiles && d.hover == hover && d.landing == landing)
+    // The open tray owns the receipt. After closing, only the passive tag remains.
+    let landing = if t.open {
+        t.tending
+            .as_ref()
+            .and_then(|g| g.dropped)
+            .filter(|_| t.tab == Tab::Grow && !t.block && tiles.iter().any(|b| b.style == Style::Hint && b.lit))
+    } else {
+        t.landing()
+    };
+    let dock_top = (!t.open && landing.is_some()).then(|| care_dock::occupied_top(world, size));
+    if world
+        .get_resource::<Display>()
+        .is_some_and(|d| d.tiles == tiles && d.hover == hover && d.landing == landing && d.dock_top == dock_top)
         || (!visible && !world.contains_resource::<Display>())
     {
         return;
@@ -601,6 +611,7 @@ pub(super) fn draw(world: &mut World) {
         }
     }
     d.landing = landing;
+    d.dock_top = dock_top;
     d.tiles = tiles;
     d.hover = hover;
     world.insert_resource(d);

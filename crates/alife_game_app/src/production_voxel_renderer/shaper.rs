@@ -106,7 +106,7 @@ impl Tending {
 
     fn finish_growth(&mut self, v: &Village, world: &HeadlessWorld, step: Option<GrowthStep>) {
         self.refresh(v);
-        if self.dropped.is_some_and(|drop| !v.pieces.contains_key(&drop.plant) || !drop.present(world)) {
+        if self.dropped.is_some_and(|drop| !drop.present(world)) {
             self.dropped = None;
         }
         let Some(step) = step.filter(|s| v.growth.len() < s.village.growth.len()) else { return };
@@ -173,6 +173,7 @@ pub(super) struct Tray {
     pending: Option<Shape>,
     growth: Option<GrowArea>,
     tending: Option<Tending>,
+    handoff: Option<(Landing, f64)>,
     elapsed: f32,
     last_update: Option<f64>,
     clay: f32,
@@ -216,6 +217,7 @@ impl Default for Tray {
             pending: None,
             growth: None,
             tending: None,
+            handoff: None,
             elapsed: 0.,
             last_update: None,
             clay: 0.,
@@ -341,6 +343,13 @@ impl Tray {
         self.status.clear();
         self.blocked_placement = None;
         self.tending = None;
+        self.handoff = None;
+    }
+    fn landing(&self) -> Option<Landing> {
+        self.tending.as_ref().and_then(|g| g.dropped).or_else(|| self.handoff.map(|(drop, _)| drop))
+    }
+    fn remember_landing(&mut self, drop: Landing) {
+        self.handoff = Some((drop, self.last_update.unwrap_or_default() + 8.));
     }
     fn interrupt(&mut self) {
         self.reset();
@@ -370,6 +379,7 @@ impl Tray {
         // Cancelling that edit must not ALSO undo the previous stroke.
         let unfinished = self.queued.is_some()
             || (!self.stroke && (self.pending.is_some() || self.picked.is_some() || self.ramp.is_some()));
+        let landing = self.landing().filter(|_| self.open && self.tab == Tab::Grow);
         self.reset();
         self.selection = None;
         self.queued = None;
@@ -444,6 +454,9 @@ impl Tray {
                 self.cancel_move();
                 self.ramp = None;
             }
+        }
+        if let Some(drop) = landing.filter(|_| !self.open) {
+            self.remember_landing(drop);
         }
     }
     fn step_history(
@@ -684,6 +697,9 @@ fn input(
     // Desktop can present several frames between authoritative updates.
     let now = time.elapsed_secs_f64();
     let dt = t.last_update.replace(now).map_or(0., |last| (now - last).clamp(0., 0.25) as f32);
+    if t.handoff.is_some_and(|(_, until)| now >= until) {
+        t.handoff = None;
+    }
     t.elapsed = (t.elapsed + dt).min(0.6);
     t.hold -= dt;
     let left = mouse.pressed(MouseButton::Left);
@@ -894,6 +910,9 @@ fn input(
 
 impl Tray {
     fn watch_growth(&mut self, world: &HeadlessWorld) -> Option<GrowthStep> {
+        if self.handoff.is_some_and(|(drop, _)| !drop.present(world)) {
+            self.handoff = None;
+        }
         let v = world.island_dressing_state()?.village.as_ref()?;
         self.follow_growth(v);
         let tending = self.tending.as_mut()?;
@@ -902,7 +921,11 @@ impl Tray {
         if !self.down
             && tending.area.is_some_and(|([x, z], r)| self.pointer.is_none_or(|p| (p.x - x).hypot(p.z - z) > r))
         {
-            tending.dropped = None;
+            // Reaching the X crosses the edge of the plot. Retire the
+            // receipt, but keep its witness briefly for a possible close.
+            if let Some(drop) = tending.dropped.take().filter(|drop| drop.present(world)) {
+                self.remember_landing(drop);
+            }
             return None;
         }
         if tending.plants.is_empty() || tending.percent == 100 {
@@ -1010,6 +1033,7 @@ fn edit(
     let Some(mut runtime) = runtime else { return };
     let rt = &mut runtime.runtime;
     if rt.world().island_dressing_state().is_none() {
+        t.handoff = None;
         return;
     }
     let before = rt.world().island_dressing_state().and_then(|s| s.village.as_ref()).map(|v| v.revision);
@@ -1080,6 +1104,9 @@ fn edit(
         t.clay = v.clay;
         if let Some(tending) = &mut t.tending {
             tending.finish_growth(v, rt.world(), step);
+            if tending.dropped.is_some() {
+                t.handoff = None;
+            }
         }
         if let Some(id) = t.firing {
             let progress = v.progress(id);

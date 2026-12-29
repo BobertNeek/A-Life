@@ -29,11 +29,31 @@ impl Landing {
 
     pub(super) fn present(self, world: &HeadlessWorld) -> bool {
         world.entity(self.id).is_some_and(|o| self.matches(o))
-            && world.player_held_object() != Some(self.id)
+            && world.can_begin_player_hold(self.id)
+            && world
+                .island_dressing_state()
+                .and_then(|s| s.village.as_ref())
+                .is_some_and(|v| v.pieces.contains_key(&self.plant))
             && world
                 .island_food(self.id)
                 .is_some_and(|f| f.stage == FoodStage::Fresh && f.variety == self.variety && f.bites_left > 0)
     }
+}
+
+// Run after the hand and HUD have processed input. A stale frame must
+// retire the witness even if the worker owns the world until the next tick.
+pub(super) fn available(world: &World, drop: Landing) -> bool {
+    world
+        .get_resource::<LiveBrainPresentationFrameResource>()
+        .and_then(|f| f.current.object(drop.id))
+        .is_some_and(|o| drop.matches(o))
+        && !world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() || h.leading.is_some())
+        && !world.get_resource::<care_dock::State>().is_some_and(|d| d.owns_ground_press() || d.hand_focus.is_some())
+        && !world
+            .get_resource::<Fvr05ProductionUxStateResource>()
+            .is_some_and(|u| u.show_help || u.debug_mode || u.pending_food_move.is_some())
+        && !world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.blocks_world_shortcuts())
+        && !world.contains_resource::<graphics_capture::ReviewPointer>()
 }
 
 const SIZE: Vec2 = Vec2::new(120., 30.);
@@ -83,7 +103,7 @@ pub(super) fn spawn(world: &mut World, root: Entity, drop: Landing) {
     ));
 }
 
-fn anchor(camera: &Camera, pose: &GlobalTransform, at: Vec3, scale: f32, tiles: &[tray::Tile]) -> Option<Vec2> {
+fn anchor(camera: &Camera, pose: &GlobalTransform, at: Vec3, scale: f32, display: &tray::Display) -> Option<Vec2> {
     if !camera.is_active || !at.is_finite() || !scale.is_finite() || scale <= 0. {
         return None;
     }
@@ -96,7 +116,8 @@ fn anchor(camera: &Camera, pose: &GlobalTransform, at: Vec3, scale: f32, tiles: 
         && origin.y >= 56.
         && rect.min.cmpge(viewport.min / scale).all()
         && rect.max.cmplt(viewport.max / scale).all()
-        && !tiles.iter().any(|tile| !rect.intersect(tile.rect).is_empty()))
+        && display.dock_top.is_none_or(|top| rect.max.y < top)
+        && !display.tiles.iter().any(|tile| !rect.intersect(tile.rect).is_empty()))
     .then_some(origin)
 }
 
@@ -125,7 +146,7 @@ pub(super) fn sync(
                 return None;
             }
             let (camera, pose) = cameras.single().ok()?;
-            anchor(camera, pose, at, ui.as_ref().map_or(1., |s| s.0), &display.as_ref()?.tiles)
+            anchor(camera, pose, at, ui.as_ref().map_or(1., |s| s.0), display.as_deref()?)
         };
         if let Some(p) = project() {
             transform.set_if_neq(UiTransform::from_translation(bevy::ui::Val2::px(p.x, p.y)));
