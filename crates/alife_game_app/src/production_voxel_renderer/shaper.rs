@@ -535,14 +535,26 @@ impl Tray {
                     let name = tray::name(&p.kind);
                     self.status = if let Some(progress) = v.forming.get(&id) {
                         let percent = (progress * 100.).floor();
-                        format!("{name}   /   {percent:.0}% built   /   Click to {action}")
+                        if self.tool == Tool::Move {
+                            format!("{name} / {percent:.0}% built / Click to move\nShift + hold to build faster")
+                        } else {
+                            format!("{name}   /   {percent:.0}% built   /   Click to {action}")
+                        }
                     } else if self.tool == Tool::Move && matches!(p.kind.as_str(), "studio" | "egg_incubator_cradle") {
                         format!("{name} / Click to move / Esc then click to use")
                     } else {
                         format!("{name}   /   Click to {action}")
                     };
                     if press {
-                        if self.tool == Tool::Remove {
+                        if self.tool == Tool::Move && alternate {
+                            // Resume the existing build. Even if it finished between
+                            // the press and the worker handoff, never pick it up.
+                            if v.forming.contains_key(&id) {
+                                self.firing = self.down.then_some(id);
+                            } else {
+                                self.status = format!("{name} / Built / Release Shift to move");
+                            }
+                        } else if self.tool == Tool::Remove {
                             self.pending = Some(Shape::Remove(id))
                         } else if let Some(i) = STRUCTURES.iter().position(|k| *k == p.kind) {
                             self.picked = (self.tool == Tool::Move).then_some(id);
@@ -945,6 +957,7 @@ impl Tray {
             self.down &= held;
             if !self.down {
                 self.growth = None;
+                self.firing = None;
             }
         }
         let mut batch = Vec::new();

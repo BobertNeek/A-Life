@@ -333,10 +333,31 @@ fn a_building_keeps_showing_real_progress_after_the_hand_lets_go() {
     world.advance_shaping(duration * 0.25, None, None).unwrap();
     tray.aim(&world, at, false, false);
     assert!(tray.status.contains("50% built") && tray.status.contains("Click to move"));
+    assert!(tray.status.contains("Shift + hold"));
+    for held in [false, true] {
+        tray.down = held;
+        tray.queued = Some((at, true));
+        assert!(tray.actions(&world).is_empty());
+        assert_eq!(tray.firing, held.then_some(id));
+        assert!(tray.picked.is_none() && tray.undo.is_empty());
+        assert_eq!(tray.tool, Tool::Move);
+    }
+    world.advance_shaping(0.6, tray.firing, None).unwrap();
+    assert_eq!(world.village_snapshot().progress(id), 0.75);
+    tray.reset();
+    assert!(tray.firing.is_none());
+    // The building finishes while a Shift press is waiting for the world.
+    tray.queued = Some((at, true));
+    tray.down = true;
     world.advance_shaping(duration, None, None).unwrap();
+    assert!(tray.actions(&world).is_empty());
+    assert!(tray.picked.is_none() && tray.firing.is_none());
+    tray.reset();
     tray.aim(&world, at, false, false);
     assert!(!tray.status.contains('%') && tray.status.contains("Click to move"));
     assert!(tray.pending.is_none() && tray.picked.is_none());
+    tray.aim(&world, at, true, false);
+    assert_eq!(tray.picked, Some(id));
 }
 
 fn advance_grow(tray: &mut Tray, world: &mut HeadlessWorld, seconds: f32) -> String {
