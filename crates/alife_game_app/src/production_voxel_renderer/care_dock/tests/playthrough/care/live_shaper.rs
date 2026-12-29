@@ -39,18 +39,30 @@ pub(super) fn pictures(w: &mut World, labels: &[&str]) {
             .iter(w)
             .find(|(t, _, v)| v.get() && t.0 == *label)
             .unwrap_or_else(|| panic!("missing {label} card"));
-        let card = parent.parent();
-        let (image, _, node, _) = w
-            .query::<(&ImageNode, &ChildOf, &ComputedNode, &InheritedVisibility)>()
-            .iter(w)
-            .find(|(_, p, _, v)| v.get() && p.parent() == card)
-            .unwrap_or_else(|| panic!("missing {label} portrait"));
-        assert!(node.size().min_element() > 0., "collapsed {label} portrait");
-        let pixels =
-            w.resource::<Assets<Image>>().get(&image.image).unwrap_or_else(|| panic!("unloaded {label} portrait"));
-        assert_eq!((pixels.width(), pixels.height()), (240, 192), "{label}");
-        assert!(!portraits.contains(&image.image.id()), "duplicate portrait for {label}");
-        portraits.push(image.image.id());
+        let mut todo = vec![parent.parent()];
+        let mut images = Vec::new();
+        while let Some(entity) = todo.pop() {
+            if let Some(children) = w.get::<Children>(entity) {
+                todo.extend(children.iter());
+            }
+            let Some(image) = w.get::<ImageNode>(entity) else { continue };
+            let node = w.get::<ComputedNode>(entity).expect("portrait layout");
+            assert!(w.get::<InheritedVisibility>(entity).is_some_and(|vis| vis.get()), "hidden {label} portrait");
+            assert!(node.size().min_element() > 0., "collapsed {label} portrait");
+            let pixels =
+                w.resource::<Assets<Image>>().get(&image.image).unwrap_or_else(|| panic!("unloaded {label} portrait"));
+            assert_eq!((pixels.width(), pixels.height()), (240, 192), "{label}");
+            assert!(!images.contains(&image.image.id()), "repeated {label} layer");
+            images.push(image.image.id());
+        }
+        // Mixed combines the same pictures used on the individual cards.
+        if *label == "Mixed" {
+            assert_eq!(images.len(), 3, "missing Mixed planting layers");
+        } else {
+            assert_eq!(images.len(), 1, "expected a single {label} portrait");
+            assert!(!portraits.contains(&images[0]), "duplicate portrait for {label}");
+            portraits.push(images[0]);
+        }
     }
     eprintln!("loaded visible portraits {labels:?}");
 }
@@ -90,6 +102,21 @@ fn site(w: &World) -> alife_world::Piece {
         })
         .find(|p| world.preview_piece(p, None).is_ok())
         .expect("clear Studio site next to the path")
+}
+
+// An island can deliver a clutch during construction. Inherited artwork
+// can also be present on an ordinary egg. A new Studio ball, in contrast,
+// always has a founder genome, regardless of its artwork.
+fn check_no_studio_ball(w: &World, step: Step) {
+    let island = scene(w).island_dressing_state().unwrap();
+    assert!(island.editing_ball.is_none(), "unexpected reservation at {step:?}");
+    for (&id, egg) in &island.eggs {
+        assert!(
+            egg.genome.provenance.ordinary_birth && egg.genome.parent_genome_ids.len() == 2,
+            "unexpected founder ball {id} at {step:?}"
+        );
+        eprintln!("{step:?}: egg {id} inherited from two parents, due at {}", egg.hatch_at.raw());
+    }
 }
 
 fn path(w: &World, finish: u8) {
@@ -235,6 +262,7 @@ impl Walk {
                     return wait;
                 }
                 assert!(!w.resource::<shaper::Tray>().active());
+                check_no_studio_ball(w, step);
                 let p = &self.before.as_ref().unwrap().pieces[&self.building];
                 c.click(position(w, ground(w, p.x, p.z) + Vec3::Y * 1.3));
                 Editor
@@ -245,7 +273,7 @@ impl Walk {
                     return wait;
                 }
                 assert!(paused(w), "Studio should pause a running world by default");
-                assert!(scene(w).island_dressing_state().unwrap().eggs.is_empty());
+                check_no_studio_ball(w, step);
                 shot(w, "37b-entered-new-studio");
                 // Centre of the visible X in Studio's 1280 by 760 design space.
                 let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
@@ -258,7 +286,7 @@ impl Walk {
                     return wait;
                 }
                 assert!(!paused(w));
-                assert!(scene(w).island_dressing_state().unwrap().eggs.is_empty());
+                check_no_studio_ball(w, step);
                 c.tap(KeyCode::F9);
                 Reopen
             }
