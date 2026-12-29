@@ -46,10 +46,11 @@ Open **?** for the field guide and your current keys.
   Open the satchel and click the pear to take it out.
 - In **Shaper** (**F9** by default), click to start building. Hold the mouse button to
   finish faster. To help again later, select **Move**, then hold **Shift**
-  and the left button on the unfinished building.
+  and the left button on the unfinished building. Middle-drag to pan,
+  right-drag to orbit or right-click to cancel.
 - In **Grow**, select **Hearth oak** and click clear ground. Watch it branch
-  and leaf out. Come back in Grow and point at the base to check progress.
-  Hold there to speed up growth. Point at the grown oak to find a fresh
+  and leaf out. Hold the young stem or the base in Grow to speed it up.
+  Point at the base of the grown oak to find a fresh
   acorn, then press **Esc** and drag it from the marker to the satchel.
 - Drag to lay **Paths**. Brick and Stone clear plants. **Erase** removes
   paving and keeps the slope and water. In **Sculpt**, choose **Ramp**
