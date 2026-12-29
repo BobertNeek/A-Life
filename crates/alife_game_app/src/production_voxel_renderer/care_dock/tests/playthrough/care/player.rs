@@ -2,6 +2,13 @@ use super::*;
 use alife_world::{FoundingChemistryBreed, PlayerCareKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Visit {
+    Listener,
+    Pet,
+    Praise,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
     Guide,
     Browse,
@@ -25,9 +32,10 @@ pub(super) enum Step {
     Listen,
     Spoken,
     CheckHearing,
-    VisitListener(WorldEntityId),
-    CycleBack,
-    BackAtPortrait,
+    PausedMiss(Visit),
+    VisitResident(WorldEntityId, Visit),
+    CycleBack(Visit),
+    BackAtPortrait(Visit),
     Lift,
     Grab,
     Carry,
@@ -294,6 +302,11 @@ impl Walk {
                         eprintln!("{step:?} interrupted in sleep at {tick}, dock={evidence:?}");
                         if evidence == Evidence::Asleep {
                             shot(w, if step == Pet { "01c-pet-asleep" } else { "02b-praise-asleep" });
+                            if sleeping {
+                                assert!(!paused(w));
+                                c.tap(KeyCode::Space);
+                                return Stage::Player(PausedMiss(if step == Pet { Visit::Pet } else { Visit::Praise }));
+                            }
                         }
                         return Stage::Player(on_wake);
                     }
@@ -559,9 +572,54 @@ impl Walk {
                 assert_eq!(selected, Some(id), "hearing alone changed the selection");
                 shot(w, "04c-listener");
                 c.click(button(w, "Find listener"));
-                VisitListener(listener)
+                VisitResident(listener, Visit::Listener)
             }
-            VisitListener(listener) => {
+            PausedMiss(visit) => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(paused(w) && hand.is_none());
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id),
+                    Some(id)
+                );
+                let awake =
+                    w.query::<(&status_hud::Control, &InheritedVisibility)>().iter(w).find_map(|(control, vis)| {
+                        if let status_hud::Control::FindAwake(body, org, _) = *control {
+                            return vis.get().then_some((body, org));
+                        }
+                        None
+                    });
+                if let Some((body, org)) = awake {
+                    let row = scene(w).organism_registry().get(org).unwrap();
+                    assert!(row.lifecycle().is_alive() && !row.biochemistry().body.sleeping);
+                    assert_eq!(body, row.world_entity_id());
+                    assert_ne!(body, id);
+                    assert!(scene(w).last_player_care(org).is_none());
+                    let search = format!("{} is awake.", scene(w).entity(body).unwrap().label);
+                    assert!(revisit::visible(w, |s| s.contains(&search)));
+                    shot(w, "02d-awake-neighbour");
+                    c.click(button(w, "Find awake"));
+                    VisitResident(body, visit)
+                } else {
+                    let registry = scene(w).organism_registry();
+                    if registry.get(organism).unwrap().biochemistry().body.sleeping {
+                        assert!(
+                            registry.iter().all(|r| !r.lifecycle().is_alive() || r.biochemistry().body.sleeping),
+                            "an awake neighbour exists but no button was shown"
+                        );
+                        assert!(revisit::visible(w, |s| s.contains("Everyone is asleep. Resume")));
+                        shot(w, "02d-everyone-asleep");
+                    }
+                    c.tap(KeyCode::Space);
+                    if visit == Visit::Pet {
+                        WakeForPet
+                    } else {
+                        WakeForPraise
+                    }
+                }
+            }
+            VisitResident(listener, visit) => {
                 c.button = None;
                 assert!(paused(w) && tick == self.entered && hand.is_none());
                 if self.frames < 10 {
@@ -573,11 +631,19 @@ impl Walk {
                 assert!(follow.enabled && follow.target_stable_id == selected);
                 let at = position(w, feet(w, listener) + Vec3::Y * 0.45);
                 let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
-                assert!(at.distance(size * 0.5) < size.y * 0.25, "listener off centre at {at:?}");
-                shot(w, "04d-visit");
-                CycleBack
+                assert!(at.distance(size * 0.5) < size.y * 0.25, "resident off centre at {at:?}");
+                if visit == Visit::Listener {
+                    shot(w, "04d-visit");
+                } else {
+                    let other = scene(w).entity(listener).unwrap().organism_id.unwrap();
+                    assert!(scene(w).last_player_care(other).is_none());
+                    assert!(!revisit::visible(w, |s| s == "Find awake"));
+                    eprintln!("visited awake neighbour {listener:?} while paused without retrying care");
+                    shot(w, "02e-visited-awake");
+                }
+                CycleBack(visit)
             }
-            CycleBack => {
+            CycleBack(visit) => {
                 // Find the original resident through the same on-screen card.
                 assert!(paused(w) && tick == self.entered);
                 if c.button.take().is_some() {
@@ -590,15 +656,24 @@ impl Walk {
                     return wait;
                 }
                 click_portrait(w, c);
-                BackAtPortrait
+                BackAtPortrait(visit)
             }
-            BackAtPortrait => {
+            BackAtPortrait(visit) => {
                 c.button = None;
                 assert!(paused(w) && tick == self.entered);
                 if self.frames < 10 {
                     return wait;
                 }
-                Lift
+                if visit == Visit::Listener {
+                    Lift
+                } else {
+                    c.tap(KeyCode::Space);
+                    if visit == Visit::Pet {
+                        WakeForPet
+                    } else {
+                        WakeForPraise
+                    }
+                }
             }
             Lift => {
                 assert!(paused(w));
