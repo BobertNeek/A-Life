@@ -392,6 +392,7 @@ impl Walk {
                 }
                 assert!(basket_marker(w).is_none());
                 assert!(button(w, "Find food").is_finite());
+                assert!(revisit::visible(w, |s| s == "Feed Placed"), "expected the parked apple hover");
                 shot(w, "03b-placed");
                 c.tap(KeyCode::Enter);
                 Type
@@ -433,6 +434,7 @@ impl Walk {
                     w.query_filtered::<&bevy::window::CursorOptions, With<PrimaryWindow>>().single(w).unwrap().visible,
                     "the composer needs a normal pointer"
                 );
+                assert!(!revisit::visible(w, |s| s == "Feed Placed"), "apple tooltip covers the draft");
                 shot(w, "04-speech");
                 c.tap(KeyCode::Enter);
                 Listen
@@ -527,6 +529,7 @@ impl Walk {
                 {
                     self.missed_cues.push("no pause prompt after speech");
                 }
+                assert!(revisit::visible(w, |s| s == "Feed Placed"), "apple hover did not return after sending");
                 shot(w, "04b-spoken");
                 c.tap(KeyCode::Space);
                 Listen
@@ -816,6 +819,65 @@ impl Walk {
         };
         Stage::Player(next)
     }
+}
+
+#[test]
+fn speech_keeps_dock_hints_and_the_satchel_off_the_draft() {
+    use crate::production_voxel_renderer::care_dock::tests::{action_entity, layout_app};
+
+    let mut app = layout_app(Vec2::new(1920., 1080.));
+    app.init_resource::<ProductionConversationLineageUiState>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .add_systems(PostUpdate, parchment::sync_tooltips);
+    let w = app.world_mut();
+    w.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(w).unwrap().focused = true;
+    let speech = action_entity(w, Action::Speech);
+    let food = action_entity(w, Action::Food);
+    w.resource_mut::<State>().record(Action::Food, Evidence::Placed(WorldEntityId(41)));
+    w.entity_mut(speech).insert(UiPointer::Pressed);
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    care_dock::collect_input(w);
+    assert!(w.resource::<State>().speech_opened);
+    w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+
+    // Exercise every tooltip parent, including Garden and Satchel, with an unrelated HUD hint as a control.
+    let tips = w
+        .query_filtered::<(Entity, &ChildOf), With<parchment::Tooltip>>()
+        .iter(w)
+        .map(|(tip, parent)| (tip, parent.parent()))
+        .collect::<Vec<_>>();
+    assert_eq!(tips.len(), 9);
+    for &(_, key) in &tips {
+        w.entity_mut(key).insert(UiPointer::Hovered);
+    }
+    let other = w.spawn((Node::default(), UiPointer::Hovered)).id();
+    let label = parchment::tooltip(w, other, "Field guide", true);
+    let guide = w.get::<ChildOf>(label).unwrap().parent();
+    care_dock::collect_input(w);
+    care_dock::sync(w);
+    app.update();
+    let w = app.world_mut();
+    assert!(tips.iter().all(|&(tip, _)| w.get::<Visibility>(tip) == Some(&Visibility::Hidden)));
+    assert_eq!(w.get::<Visibility>(guide), Some(&Visibility::Inherited));
+    assert_eq!(w.get::<AccessibilityNode>(food).unwrap().value(), Some("Placed"));
+
+    w.resource_mut::<ProductionConversationLineageUiState>().clear_recorded_capture();
+    app.update();
+    let w = app.world_mut();
+    assert!(tips.iter().all(|&(tip, _)| w.get::<Visibility>(tip) == Some(&Visibility::Inherited)));
+
+    // A shortcut can open the composer between dock input and presentation.
+    w.resource_mut::<State>().drawer.open = true;
+    care_dock::sync(w);
+    assert!(w.query_filtered::<&Node, With<DockPopup>>().iter(w).any(|n| n.display == Display::Flex));
+    w.resource_mut::<ProductionConversationLineageUiState>().prepare_typed_speech_fixture("eat food");
+    care_dock::sync(w);
+    assert!(w.query_filtered::<&Node, With<DockPopup>>().iter(w).all(|n| n.display == Display::None));
+    w.entity_mut(food).insert(UiPointer::Pressed);
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    care_dock::collect_input(w);
+    assert!(w.resource::<State>().pending.is_none() && !w.resource::<State>().picker_open());
+    assert_eq!(crate::production_conversation_lineage_ui::speech_entry_text(w.resource()), "eat food|");
 }
 
 #[test]

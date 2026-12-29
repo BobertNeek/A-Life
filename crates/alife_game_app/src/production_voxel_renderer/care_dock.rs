@@ -1285,18 +1285,25 @@ pub(super) fn sync(world: &mut World) {
             )
         })
         .unwrap_or((true, 1.0, false, true));
+    #[cfg(feature = "gpu-runtime")]
+    let conversation_blocked =
+        world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|c| c.blocks_world_shortcuts());
+    #[cfg(not(feature = "gpu-runtime"))]
+    let conversation_blocked = false;
+    // Keyboard speech can open after collect_input. Close the higher satchel layer before this frame is drawn.
+    if conversation_blocked && world.resource::<State>().drawer.open {
+        world.resource_mut::<State>().drawer.open = false;
+    }
     let safe_bottom = dock_bottom(world, size);
     let hidden = debug || (!show_care_dock && !world.resource::<State>().drawer.open) || station_open(world);
     #[cfg(feature = "production-voxel-frontend")]
     let hidden = hidden || world.get_resource::<super::shaper::Tray>().is_some_and(|t| t.active());
     let s = world.resource::<State>();
     let feed_open = s.feed_open
+        && !conversation_blocked
         && !hidden
         && !s.drawer.open
         && !world.get_resource::<menu::MenuState>().is_some_and(|m| menu::is_open(m) || menu::is_captured(m));
-    #[cfg(feature = "gpu-runtime")]
-    let feed_open = feed_open
-        && !world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|c| c.blocks_world_shortcuts());
     let feed_focus = s.feed_focus;
     let show_aim = feed_open && !s.tools_suspended && !help && hints;
 

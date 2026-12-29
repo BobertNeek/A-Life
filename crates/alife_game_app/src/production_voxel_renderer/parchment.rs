@@ -84,15 +84,19 @@ pub(super) fn tooltip(world: &mut World, parent: Entity, label: &str, below: boo
 pub(super) fn sync_tooltips(
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     dock: Option<Res<super::care_dock::State>>,
+    #[cfg(feature = "gpu-runtime")] conversation: Option<Res<crate::ProductionConversationLineageUiState>>,
     parents: Query<(&UiPointer, Has<super::care_dock::ReliefKey>)>,
     mut tips: Query<(&ChildOf, &mut Visibility), With<Tooltip>>,
 ) {
     let show_hints = settings.is_none_or(|s| s.live_preview().gameplay.contextual_hints);
-    let picker_open = dock.is_some_and(|s| s.picker_open());
+    let dock_covered = dock.is_some_and(|s| s.picker_open());
+    // The composer shares the strip above the dock with these hints, even on a stationary hover.
+    #[cfg(feature = "gpu-runtime")]
+    let dock_covered = dock_covered || conversation.is_some_and(|s| s.blocks_world_shortcuts());
     for (parent, mut visible) in &mut tips {
         let hovered = parents
             .get(parent.parent())
-            .is_ok_and(|(pointer, key)| *pointer == UiPointer::Hovered && !(key && picker_open));
+            .is_ok_and(|(pointer, key)| *pointer == UiPointer::Hovered && !(key && dock_covered));
         let next = if show_hints && hovered { Visibility::Inherited } else { Visibility::Hidden };
         visible.set_if_neq(next);
     }
