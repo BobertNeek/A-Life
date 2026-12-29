@@ -98,11 +98,15 @@ fn brush(b: Brush) -> (&'static str, &'static str) {
 }
 
 const WIDTH: f32 = 720.;
-fn portrait(action: Option<Action>) -> Option<&'static str> {
+const PORTRAIT_SIZE: Vec2 = Vec2::new(95., 76.);
+// Back to front, in portrait coordinates (center x, top, height).
+const MIXED: [(&str, f32, f32, f32); 3] =
+    [("highland_pine", 28., 0., 70.), ("autumn_maple", 66., 11., 56.), ("wildflower_patch", 47.5, 40., 36.)];
+
+fn single_portrait(action: Option<Action>) -> Option<&'static str> {
     match action? {
         Action::Tool(Tool::Build(i)) => Some(STRUCTURES[i]),
-        Action::Tool(Tool::Grow(0)) => Some("hearth_oak"),
-        Action::Tool(Tool::Grow(i)) => Some(FLORA[i - 1]),
+        Action::Tool(Tool::Grow(i)) if i > 0 => Some(FLORA[i - 1]),
         _ => None,
     }
 }
@@ -232,6 +236,12 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
         let tip = match icon {
             "studio" => "Place a Studio to shape clay balls",
             "egg_incubator_cradle" => "Place a Kiln to awaken a creature",
+            "mixed" => "Picks a random plant for each spot.",
+            "hearth_oak" => "Mature oaks can drop hearth acorns.",
+            "highland_pine" => "Mature pines can drop pine nuts.",
+            "lantern_pear_tree" => "Mature trees can drop lantern pears.",
+            "golden_peach_tree" => "Mature trees can drop golden peaches.",
+            "sun_fig_tree" => "Mature trees can drop sun figs.",
             _ => "",
         };
         add(
@@ -265,10 +275,9 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             if t.erase || t.alternate {
                 let target = if kind == "mixed" { "all plants".into() } else { name(kind) };
                 format!("Uproot {target}   /   Drag to remove")
-            } else if matches!(kind, "marsh_reeds" | "lotus_pad_bloom") {
-                format!("{}   /   Hold in water to grow", name(kind))
             } else {
-                format!("{}   /   Hold to grow   /   Shift to uproot", name(kind))
+                let site = if matches!(kind, "marsh_reeds" | "lotus_pad_bloom") { " in water" } else { "" };
+                format!("Click to plant{site}. Hold to speed growth.\n{}   /   Shift to uproot", name(kind))
             }
         }
         Tab::Sculpt => match t.tool.modified(t.alternate) {
@@ -323,7 +332,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
                 "",
                 Some(Action::Erase),
                 t.erase || t.alternate,
-                "Remove plants",
+                "Toggle uprooting or hold Shift.",
             );
         } else {
             add(
@@ -362,6 +371,41 @@ pub(super) struct Display {
     pub(super) tiles: Vec<Tile>,
     hover: Option<usize>,
 }
+
+impl Display {
+    fn spawn_mixed(&self, world: &mut World, card: Entity, scale: f32) {
+        // Only the trees' transparent side margins extend beyond the frame.
+        let frame = world
+            .spawn((
+                Node {
+                    width: px(PORTRAIT_SIZE.x * scale),
+                    height: px(PORTRAIT_SIZE.y * scale),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                Pickable::IGNORE,
+                ChildOf(card),
+            ))
+            .id();
+        for (kind, center, top, height) in MIXED {
+            let width = height * PORTRAIT_SIZE.x / PORTRAIT_SIZE.y;
+            world.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px((center - width * 0.5) * scale),
+                    top: px(top * scale),
+                    width: px(width * scale),
+                    height: px(height * scale),
+                    ..default()
+                },
+                ImageNode::new(self.portraits[kind].clone()),
+                Pickable::IGNORE,
+                ChildOf(frame),
+            ));
+        }
+    }
+}
+
 pub(super) fn draw(world: &mut World) {
     let Some(win) = world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next() else { return };
     let visible = world.get_resource::<creature_grounding::SelectedTerrain>().is_some_and(|t| island::is_v2(&t.0))
@@ -502,8 +546,10 @@ pub(super) fn draw(world: &mut World) {
                 ));
             }
             let node = entity.id();
-            if !b.icon.is_empty() {
-                let model = portrait(b.action);
+            if b.action == Some(Action::Tool(Tool::Grow(0))) {
+                d.spawn_mixed(world, node, scale);
+            } else if !b.icon.is_empty() {
+                let model = single_portrait(b.action);
                 let handle = if let Some(kind) = model {
                     &d.portraits[kind]
                 } else {
@@ -513,7 +559,7 @@ pub(super) fn draw(world: &mut World) {
                 };
                 let h = scale
                     * match b.style {
-                        Item if model.is_some() => 76.,
+                        Item if model.is_some() => PORTRAIT_SIZE.y,
                         Item => 33.,
                         Round if b.label.is_empty() => 23.,
                         Button => 19.,
@@ -521,7 +567,11 @@ pub(super) fn draw(world: &mut World) {
                     };
                 let flip_x = matches!(b.action,Some(Action::Turn(d))if d<0.);
                 world.spawn((
-                    Node { width: px(if model.is_some() { 1.25 * h } else { h }), height: px(h), ..default() },
+                    Node {
+                        width: px(if model.is_some() { PORTRAIT_SIZE.x * scale } else { h }),
+                        height: px(h),
+                        ..default()
+                    },
                     ImageNode {
                         color: if model.is_some() { Color::WHITE } else { color },
                         flip_x,
@@ -559,6 +609,53 @@ pub(super) fn draw(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_groups_distinct_cached_portraits_in_one_scaled_frame() {
+        let mut world = World::new();
+        let mut images = Assets::<Image>::default();
+        let mut display = Display::default();
+        for (kind, ..) in MIXED {
+            assert!(FLORA.contains(&kind), "uncached portrait {kind}");
+            display.portraits.insert(kind, images.add(Image::default()));
+        }
+        assert_eq!(display.portraits.len(), 3);
+        for scale in [1., factor(Vec2::new(540., 360.))] {
+            let card = world.spawn_empty().id();
+            display.spawn_mixed(&mut world, card, scale);
+            let children = world.get::<Children>(card).unwrap();
+            assert_eq!(children.len(), 1);
+            let frame = children[0];
+            let node = world.get::<Node>(frame).unwrap();
+            assert_eq!((node.width, node.height), (Val::Px(95. * scale), Val::Px(76. * scale)));
+            let layers = world.get::<Children>(frame).unwrap();
+            assert_eq!(layers.len(), MIXED.len());
+            for (i, (kind, ..)) in MIXED.into_iter().enumerate() {
+                let entity = layers[i];
+                assert_eq!(world.get::<ImageNode>(entity).unwrap().image, display.portraits[kind]);
+                let pick = world.get::<Pickable>(entity).unwrap();
+                assert!(!pick.is_hoverable && !pick.should_block_lower);
+            }
+        }
+    }
+
+    #[test]
+    fn grow_explains_planting_and_speed_before_tending() {
+        let mut t = Tray { open: true, tab: Tab::Grow, ..default() };
+        for i in 0..=FLORA.len() {
+            t.tool = Tool::Grow(i);
+            let kind = if i == 0 { "mixed" } else { FLORA[i - 1] };
+            let text = hint(&t);
+            assert!(text.contains("Click to plant") && text.contains("Hold to speed growth"));
+            assert!(text.contains("Shift to uproot") && text.contains(&name(kind)));
+            assert_eq!(text.contains("in water"), matches!(kind, "marsh_reeds" | "lotus_pad_bloom"));
+            assert_eq!(text.lines().count(), 2);
+        }
+        t.tool = Tool::Grow(0);
+        t.alternate = true;
+        assert_eq!(hint(&t), "Uproot all plants   /   Drag to remove");
+    }
+
     #[test]
     fn grow_drop_cue_uses_the_existing_hint_at_both_widths() {
         let mut t = Tray { open: true, tab: Tab::Grow, tool: Tool::Grow(0), down: true, ..default() };
@@ -609,7 +706,13 @@ mod tests {
             for _ in 0..pages(tab) {
                 let list = layout(&t, Vec2::new(1024., 720.));
                 for b in list.iter().filter(|b| !b.icon.is_empty()) {
-                    if let Some(kind) = portrait(b.action) {
+                    if b.action == Some(Action::Tool(Tool::Grow(0))) {
+                        assert_eq!(b.label, "Mixed");
+                        assert!(single_portrait(b.action).is_none());
+                        assert!(b.tip.contains("random"));
+                        continue;
+                    }
+                    if let Some(kind) = single_portrait(b.action) {
                         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                             .join(format!("assets/care/shaper/{kind}.png"));
                         assert!(path.is_file(), "{}", path.display());
