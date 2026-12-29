@@ -157,6 +157,7 @@ impl BodyLanguage {
             (std::f32::consts::PI * (1.0 - (self.yawn_remaining / YAWN_SECONDS).clamp(0.0, 1.0))).sin()
         }
     }
+    #[cfg(feature = "production-voxel-frontend")]
     fn drowsiness_for(&self, anim: CreatureAnimationState) -> f32 {
         if anim == CreatureAnimationState::Sleeping {
             0.0
@@ -164,6 +165,7 @@ impl BodyLanguage {
             self.fatigue_intensity
         }
     }
+    #[cfg(feature = "production-voxel-frontend")]
     fn yawn_arc_for(&self, anim: CreatureAnimationState) -> f32 {
         if anim == CreatureAnimationState::Sleeping {
             0.0
@@ -171,6 +173,7 @@ impl BodyLanguage {
             self.yawn_arc()
         }
     }
+    #[cfg(feature = "production-voxel-frontend")]
     /// Grounded body-language posture for Ferracotta creatures (including Kilnkin):
     /// preserves hops, shivers, slouches, yawns, and limp rolls without pushing feet below ground.
     fn terracotta_pose(&self, anim: CreatureAnimationState, moving: bool, stride_phase: f32) -> (Vec3, Quat) {

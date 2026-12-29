@@ -2812,21 +2812,26 @@ mod tests {
             }
         }
         assert_eq!(ripe_garden_tile(Some(tile_ref), Some(&world)), Some(tile));
-        let mut dock = care_dock::State::default();
         let previous = world.spawn_player_food(Vec3f::new(5., 0., 5.), alife_world::FoodVariety::SweetRoot).unwrap();
-        dock.last_gift = Some(previous);
         let receipt = world.tend_orchard(tile).unwrap();
         let alife_world::orchard::OrchardReceipt::Picked(pear) = receipt else { panic!("expected ripe pear") };
-        orchard::show_tending(&mut dock, &world, tile, receipt, true);
         assert_ne!(previous, pear);
-        assert_eq!(dock.last_gift, Some(pear));
-        assert_eq!(dock.garden_effect, Some((tile, receipt)));
-        assert_eq!(world.last_player_gift(), dock.last_gift);
-        world.begin_player_hold(pear).unwrap();
-        world.release_player_hold().unwrap();
-        let mut follow = Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: None };
-        field_signs::glass::look(&world, None, &mut dock, &mut follow);
-        assert_eq!(dock.hand_focus.unwrap().gift, Some(pear));
+        assert_eq!(world.last_player_gift(), Some(pear));
+        assert_eq!(ripe_garden_tile(Some(tile_ref), Some(&world)), None);
+
+        #[cfg(feature = "gpu-runtime")]
+        {
+            let mut dock = care_dock::State::default();
+            dock.last_gift = Some(previous);
+            orchard::show_tending(&mut dock, &world, tile, receipt, true);
+            assert_eq!(dock.last_gift, Some(pear));
+            assert_eq!(dock.garden_effect, Some((tile, receipt)));
+            world.begin_player_hold(pear).unwrap();
+            world.release_player_hold().unwrap();
+            let mut follow = Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: None };
+            field_signs::glass::look(&world, None, &mut dock, &mut follow);
+            assert_eq!(dock.hand_focus.unwrap().gift, Some(pear));
+        }
     }
 
     #[test]

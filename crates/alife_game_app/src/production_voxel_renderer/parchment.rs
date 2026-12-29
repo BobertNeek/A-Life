@@ -16,6 +16,7 @@ pub(super) const AMBER: Color = Color::srgb_u8(217, 147, 59);
 pub(super) const CORAL: Color = Color::srgb_u8(201, 91, 72);
 pub(crate) const STONE: Color = Color::srgb_u8(184, 173, 155);
 pub(crate) const WELL: Color = Color::srgb_u8(237, 225, 205);
+#[cfg(feature = "gpu-runtime")]
 pub(crate) const HOVER: Color = Color::srgb_u8(245, 215, 169);
 
 pub(super) fn label(role: Role, text: impl Into<Box<str>>) -> AccessibilityNode {
