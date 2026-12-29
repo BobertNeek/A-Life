@@ -291,7 +291,7 @@ mod tests {
             }
             let body = host.translation;
             let field = island::field_view(body);
-            let heading = portrait_heading(field, body, 0., fit, |_, _| false);
+            let heading = portrait_heading(field, body, 0., fit, &[], |_, _| false);
             let camera = field_portrait(field, body, heading, fit, portrait_zoom(lens.fov));
             let world = app.world();
             let root = world.get::<CreatureVisualRig>(entity).unwrap().root;

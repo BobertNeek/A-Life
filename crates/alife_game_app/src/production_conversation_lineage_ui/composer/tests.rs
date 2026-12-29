@@ -231,3 +231,105 @@ fn cancel_or_escape_wins_send_and_edits_without_replay_into_a_reopened_draft() {
         }
     }
 }
+
+#[test]
+fn named_listener_range_ignores_nearby_bystanders_and_tracks_movement() {
+    use crate::bevy_shell::ProductionGpuBrainTickScheduleResource as Schedule;
+    use alife_core::{BiochemistryState, CreatureGenome, FoundationGeneticIdentity};
+    use alife_world::{
+        HeadlessScenarioBuilder, SpatialSpeechBus, StableVoxelObjectRef, VoxelChunkCoord, VoxelTileCoord,
+        WorldOrganismRecord, DEFAULT_SPEECH_HEARING_RADIUS,
+    };
+
+    let near = Vec3f::new(1.5, 0.5, 0.);
+    let edge = Vec3f::new(0.5, 0.5, DEFAULT_SPEECH_HEARING_RADIUS);
+    let mut sim = HeadlessScenarioBuilder::new(21)
+        .agent("Pip", OrganismId(1), near)
+        .agent("Ada", OrganismId(2), edge)
+        .build()
+        .unwrap();
+    for (name, org) in [("Pip", OrganismId(1)), ("Ada", OrganismId(2))] {
+        let genome = CreatureGenome::early_mammal_founder(
+            21,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
+        )
+        .unwrap();
+        let pheno = genome.express().unwrap();
+        let chem = BiochemistryState::new_with_age(&pheno, Tick::ZERO, Tick::ZERO).unwrap();
+        sim.register_organism_record(
+            WorldOrganismRecord::new(org, sim.entity_id(name).unwrap(), genome, pheno, chem, Tick::ZERO).unwrap(),
+        )
+        .unwrap();
+    }
+    let ada = sim.entity_id("Ada").unwrap();
+    let tile = StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Tile,
+        stable_id: None,
+        chunk: VoxelChunkCoord::new(0, 0),
+        tile: Some(VoxelTileCoord::new(0, 0)),
+    };
+    let mut w = World::new();
+    let mut s = state();
+    s.prepare_typed_speech_fixture("Ada, eat");
+    let selection = Fvr03ProductionVoxelSelectionResource { hovered: None, selected: Some(tile) };
+    let source = player_speech_position(&selection, &sim).unwrap();
+    let (to, _) = resolve_addressed_player_speech(&s.input, &sim).unwrap();
+    assert_eq!(to, Some(OrganismId(2)));
+    let mut bus = SpatialSpeechBus::default();
+    bus.emit(sim.emit_player_tokens(to, source, vec![LanguageTokenId::new(7).unwrap()]).unwrap()).unwrap();
+    assert!(bus.heard_tokens(OrganismId(1), near, sim.tick()).unwrap().is_empty());
+    assert!(bus.heard_tokens(OrganismId(2), edge, sim.tick()).unwrap().is_empty());
+    w.insert_resource(s);
+    w.insert_resource(selection);
+    w.insert_resource(Schedule::new(0));
+    w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&sim).unwrap());
+    let size = Vec2::new(492., 600.);
+    let mut cache = AdaptCache::default();
+    let mut update = |world: &World, sim: &HeadlessWorld| {
+        let result = address_update(world, Some(sim), &mut cache, size);
+        let s = world.resource::<ProductionConversationLineageUiState>();
+        cache.valid = true;
+        cache.input.clone_from(&s.input);
+        cache.selected = s.address_selected;
+        cache.size.0 = size.x.to_bits();
+        result
+    };
+    let far = "To Ada\nPick a closer spot";
+    let neutral = "To Ada\nName overrides Tab";
+    let (label, description) = update(&w, &sim).unwrap();
+    assert_eq!(label, far);
+    assert!(description.contains("To Ada. Pick a closer spot."));
+    assert!(update(&w, &sim).is_none());
+
+    w.resource_mut::<Schedule>().toggle_playback();
+    assert_eq!(update(&w, &sim).unwrap().0, neutral);
+    w.resource_mut::<Schedule>().toggle_playback();
+    assert_eq!(update(&w, &sim).unwrap().0, far);
+    w.resource_mut::<ProductionConversationLineageUiState>().input_cue = SpeechInputCue::Pending;
+    assert_eq!(update(&w, &sim).unwrap().0, neutral);
+    w.resource_mut::<ProductionConversationLineageUiState>().input_cue = SpeechInputCue::None;
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected =
+        Some(StableVoxelObjectRef { kind: StableVoxelRefKind::Creature, stable_id: sim.entity_id("Pip"), ..tile });
+    // A stable object alone cannot establish the selected creature's identity.
+    assert_eq!(update(&w, &sim).unwrap().0, neutral);
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(tile);
+    assert_eq!(update(&w, &sim).unwrap().0, far);
+
+    sim.editor_move_object(ada, Vec3f::new(edge.x, edge.y, edge.z + 1.)).unwrap();
+    assert_eq!(update(&w, &sim).unwrap().0, neutral); // stale frame, same tick
+    w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&sim).unwrap());
+    assert_eq!(update(&w, &sim).unwrap().0, far);
+    let inside = Vec3f::new(edge.x, edge.y, edge.z - 0.01);
+    sim.editor_move_object(ada, inside).unwrap();
+    assert_eq!(bus.heard_tokens(OrganismId(2), inside, sim.tick()).unwrap().len(), 1);
+    w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&sim).unwrap());
+    assert_eq!(update(&w, &sim).unwrap().0, neutral);
+    assert!(update(&w, &sim).is_none());
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected =
+        Some(StableVoxelObjectRef { tile: Some(VoxelTileCoord::new(2, 0)), ..tile });
+    assert_eq!(update(&w, &sim).unwrap().0, far);
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = None;
+    assert_eq!(update(&w, &sim).unwrap().0, neutral);
+    w.resource_mut::<ProductionConversationLineageUiState>().input = "eat".into();
+    assert_eq!(update(&w, &sim).unwrap().0, "Broadcast\nNo creature selected");
+}

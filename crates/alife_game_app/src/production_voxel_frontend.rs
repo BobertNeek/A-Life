@@ -72,10 +72,8 @@ fn normalize_windows_path(path: &Path) -> PathBuf {
         if let Some(text) = s.to_str() {
             OsString::from(text.to_lowercase())
         } else {
-            let units: Vec<u16> = s
-                .encode_wide()
-                .map(|u| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u })
-                .collect();
+            let units: Vec<u16> =
+                s.encode_wide().map(|u| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u }).collect();
             OsString::from_wide(&units)
         }
     }
@@ -1066,38 +1064,40 @@ impl ProductionVoxelLaunchConfig {
 
     pub(crate) fn validate_resume(&self, path: &Path, save: &PortableSaveFile) -> Result<(), GameAppShellError> {
         if let ProductionWorldSource::Resume { seed } = self.world_source {
-            let Some(records) = save.world.organism_records.as_deref() else {
-                return Err(invalid("Island resume requires the matching exact GPU checkpoint"));
-            };
-            let record_ids: std::collections::BTreeSet<u64> = records.iter().map(|r| r.organism_id().raw()).collect();
-            let creature_ids: std::collections::BTreeSet<u64> =
-                save.creatures.iter().map(|c| c.organism_id.raw()).collect();
-            let has_exact_peer = save
-                .creatures
-                .iter()
-                .any(|c| c.gpu_brain.as_ref().is_some_and(|b| b.exact_cognitive_state.is_some()));
-            let creatures_complete = record_ids.len() == records.len()
-                && creature_ids.len() == save.creatures.len()
-                && creature_ids == record_ids
-                && save.creatures.iter().all(|c| {
-                    if let Some(brain) = &c.gpu_brain {
-                        brain.exact_cognitive_state.is_some()
-                    } else {
-                        save.config.features.gpu_backend_enabled
-                            && save.world.tick > Tick::ZERO
-                            && has_exact_peer
-                            && records.iter().any(|r| {
-                                r.organism_id() == c.organism_id && is_unadmitted_birth_tick_newborn(save.world.tick, r)
-                            })
-                    }
-                });
-            if !same_path_identity(path, &self.island_path(seed)?)
-                || save.deterministic_seed != seed
-                || save.save_id != format!("phase3-new-game-{seed}")
-                || !creatures_complete
-            {
+            if !same_path_identity(path, &self.island_path(seed)?) {
                 return Err(invalid("Island resume requires the matching exact GPU checkpoint"));
             }
+            Self::validate_island_checkpoint(seed, save)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_island_checkpoint(seed: u64, save: &PortableSaveFile) -> Result<(), GameAppShellError> {
+        let Some(records) = save.world.organism_records.as_deref() else {
+            return Err(invalid("Island resume requires the matching exact GPU checkpoint"));
+        };
+        let record_ids: std::collections::BTreeSet<u64> = records.iter().map(|r| r.organism_id().raw()).collect();
+        let creature_ids: std::collections::BTreeSet<u64> =
+            save.creatures.iter().map(|c| c.organism_id.raw()).collect();
+        let has_exact_peer =
+            save.creatures.iter().any(|c| c.gpu_brain.as_ref().is_some_and(|b| b.exact_cognitive_state.is_some()));
+        let creatures_complete = record_ids.len() == records.len()
+            && creature_ids.len() == save.creatures.len()
+            && creature_ids == record_ids
+            && save.creatures.iter().all(|c| {
+                if let Some(brain) = &c.gpu_brain {
+                    brain.exact_cognitive_state.is_some()
+                } else {
+                    save.config.features.gpu_backend_enabled
+                        && save.world.tick > Tick::ZERO
+                        && has_exact_peer
+                        && records.iter().any(|r| {
+                            r.organism_id() == c.organism_id && is_unadmitted_birth_tick_newborn(save.world.tick, r)
+                        })
+                }
+            });
+        if save.deterministic_seed != seed || save.save_id != format!("phase3-new-game-{seed}") || !creatures_complete {
+            return Err(invalid("Island resume requires the matching exact GPU checkpoint"));
         }
         Ok(())
     }
@@ -1471,14 +1471,12 @@ fn admit_created_production_new_game(
     if is_reparse_point(&metadata) || !metadata.is_file() {
         return Err(invalid("saved world pointer must be a regular file"));
     }
-    let (summary, checked) = preflight_source_inner(&admitted, &created.asset_root, true, preview_scratch, || {
+    // The New Game branch only borrows the exact checkpoint for its checks.
+    let (summary, save) = preflight_source_inner(&admitted, &created.asset_root, true, preview_scratch, || {
         admitted.validate_resume(&created.save_path, &created.exact_save)?;
-        Ok(created.exact_save.clone())
+        Ok(created.exact_save)
     })?;
-    if checked != created.exact_save {
-        return Err(invalid("production New Game preflight changed the exact canonical save"));
-    }
-    Ok((admitted, summary, created.runtime, checked))
+    Ok((admitted, summary, created.runtime, save))
 }
 
 pub(crate) fn resolve_saved_world_scale_profile(launch: &ProductionVoxelLaunchConfig) -> ProductionVoxelLaunchConfig {
@@ -1657,10 +1655,12 @@ pub(crate) fn preflight_confirmed_world(
     preflight_source_inner(launch, &resolved_asset_root, true, false, || Ok(loaded.into_save()))
 }
 
+/// Set `save_already_validated` only for the exact save verified with its asset root
+/// by durable open or New Game publication. Renderer inputs use independent validation.
 fn preflight_source_inner(
     launch: &ProductionVoxelLaunchConfig,
     asset_root: &Path,
-    assets_already_validated: bool,
+    save_already_validated: bool,
     preview_scratch: bool,
     read_save: impl FnOnce() -> Result<PortableSaveFile, GameAppShellError>,
 ) -> Result<(ProductionVoxelLaunchSummary, PortableSaveFile), GameAppShellError> {
@@ -1711,17 +1711,17 @@ fn preflight_source_inner(
     let production_assets = validate_production_assets(&production_asset_manifest_path)?;
     trace.transition(ProductionAppState::LoadAssets)?;
 
-    let mut assets_validated = assets_already_validated;
     let (config, production_save, gpu_runtime_state) = match launch.world_source {
         ProductionWorldSource::LoadExisting | ProductionWorldSource::Resume { .. } => {
-            let ps = if assets_validated {
-                production_voxel_save_with_population_validated(save, launch.profile_id, population)?
+            // Durable open checked this exact input, including its original voxel state.
+            let ps = if save_already_validated {
+                migrate_verified_population(save, launch.profile_id, population)?
             } else {
-                assets_validated = true;
                 production_voxel_save_with_population(save, asset_root, launch.profile_id, population)?
             };
             let cfg = ps.config.clone();
             let gs = fvr06_gpu_runtime_save_state(launch, &runtime, &cfg, &ps)?;
+            // This setter validates the new runtime and its checkpoint anchor.
             let ps = ps.into_gpu_runtime_state(gs.clone())?;
             (cfg, ps, gs)
         }
@@ -1743,14 +1743,12 @@ fn preflight_source_inner(
             validate_exact_canonical_new_game_save(&save, seed, population, founder_class)?;
             let cfg = save.config.clone();
             let gs = fvr06_gpu_runtime_save_state(launch, &runtime, &cfg, &save)?;
+            if !save_already_validated {
+                save.validate_with_asset_root(asset_root)?;
+            }
             (cfg, save, gs)
         }
     };
-    if assets_validated {
-        production_save.validate_in_memory_contract()?;
-    } else {
-        production_save.validate_with_asset_root(asset_root)?;
-    }
     let backend_state = production_save.require_voxel_backend()?;
     let voxel_backend_schema = Some(backend_state.schema.clone());
     let voxel_materialized_chunks = backend_state.materialized_chunk_count;
@@ -1885,9 +1883,7 @@ fn resolve_launch_settings(
         launch.profile_id,
     );
     let player_settings_loaded = config_existed
-        && !player_settings_recovery_notice
-            .as_deref()
-            .is_some_and(|notice| notice.contains("restored safe defaults"));
+        && !player_settings_recovery_notice.as_deref().is_some_and(|notice| notice.contains("restored safe defaults"));
     if !player_settings_loaded {
         player_settings.display.resolution = launch.resolution;
         player_settings.gameplay.pause_on_focus_loss = ui_settings.pause_on_focus_loss;
@@ -1982,6 +1978,7 @@ pub(crate) fn production_voxel_save_with_population(
     production_voxel_save_with_population_checked(save, Some(asset_root), profile_id, target_population)
 }
 
+#[cfg(any(feature = "bevy-app", test))]
 pub(crate) fn production_voxel_save_with_population_validated(
     save: PortableSaveFile,
     profile_id: ProductionFrontendProfileId,
@@ -1991,7 +1988,7 @@ pub(crate) fn production_voxel_save_with_population_validated(
 }
 
 fn production_voxel_save_with_population_checked(
-    mut save: PortableSaveFile,
+    save: PortableSaveFile,
     asset_root: Option<&Path>,
     profile_id: ProductionFrontendProfileId,
     target_population: u16,
@@ -2000,6 +1997,16 @@ fn production_voxel_save_with_population_checked(
         Some(root) => save.validate_with_asset_root(root)?,
         None => save.validate_in_memory_contract()?,
     }
+    migrate_verified_population(save, profile_id, target_population)
+}
+
+/// Requires a fully validated source. Rebuild even same-profile voxel snapshots
+/// from the current objects, then validate the projected save before GPU admission.
+fn migrate_verified_population(
+    mut save: PortableSaveFile,
+    profile_id: ProductionFrontendProfileId,
+    target_population: u16,
+) -> Result<PortableSaveFile, GameAppShellError> {
     let agent_count = saved_residents(&save);
     if usize::from(target_population) != agent_count {
         return Err(invalid(format!(
@@ -2625,7 +2632,10 @@ mod tests {
 
         let resolved = resolve_launch_settings(&launch, &launch.profile_id.budget(), &diag, &meta);
         assert!(resolved.ui_settings_load_error.is_none());
-        assert!(resolved.player_settings_recovery_notice.as_deref().is_some_and(|n| n.contains("restored safe defaults")));
+        assert!(resolved
+            .player_settings_recovery_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("restored safe defaults")));
         assert!(!resolved.ui_settings.pause_on_focus_loss);
         assert_eq!(resolved.ui_settings.camera_mode, CameraViewMode::Orbit.runtime_label());
         assert_eq!(resolved.ui_settings.run_mode, Some(ProductionRunMode::FourX));
@@ -2856,5 +2866,76 @@ mod tests {
         let (summary, _) = preflight_at(&owned_launch, &src_save, &root).unwrap();
         assert_eq!(summary.asset_root, src_owned);
         assert_eq!(summary.shared_asset_root, owned_launch.app_launch.asset_root);
+    }
+
+    #[test]
+    fn preflight_flags_precede_input_and_population_budget_precedes_diagnostics() {
+        let (_fixture, mut launch) = fvr05_test_launch();
+        let root = production_fixture_root();
+        launch.disable_age_death = Some(true);
+        let error = preflight_source_inner(&launch, &root, false, false, || panic!("unexpected read")).unwrap_err();
+        assert!(error.to_string().contains("age-death overrides require New Game"), "{error}");
+
+        launch.disable_age_death = None;
+        launch.population = Some(launch.profile_id.budget().maximum_profile_population + 1);
+        launch.graphics_backend = "invalid".into();
+        let save = crate::tests::fixtures::current_scene_save(&root, 0);
+        let error = preflight_source_inner(&launch, &root, false, false, || Ok(save)).unwrap_err();
+        assert!(error.to_string().contains("allows up to"), "{error}");
+    }
+
+    #[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
+    #[test]
+    fn resume_preserves_the_durable_generation_and_refreshes_stale_same_profile_voxels() {
+        let root = production_fixture_root();
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let profile = ProductionFrontendProfileId::Balanced1080p;
+        let mut launch =
+            ProductionVoxelLaunchConfig::from_manifest(crate::default_environment_manifest_path(), None, profile)
+                .unwrap();
+        launch.ui_settings_path = Some(scratch.path().join("profile.json"));
+        launch.dry_run = true;
+        let mut empty = crate::tests::fixtures::current_scene_save(&root, 0);
+        let seed = empty.deterministic_seed;
+        empty.save_id = format!("phase3-new-game-{seed}");
+        launch.resume_island(seed).unwrap();
+        let path = &launch.app_launch.save_path;
+        let manifest = AssetManifest::from_json_file(&launch.app_launch.asset_manifest_path).unwrap();
+        let owned = crate::initialize_owned_world_asset_root(path, &launch.app_launch.asset_root, &manifest).unwrap();
+        for entry in &empty.assets.entries {
+            let src = root.join(&entry.relative_path);
+            let dst = owned.join(&entry.relative_path);
+            if src.exists() && !dst.exists() {
+                fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                fs::copy(src, dst).unwrap();
+            }
+        }
+        // A snapshot can preserve old anchors even though the last resident has gone.
+        let occupied = crate::tests::fixtures::current_scene_save(&root, 1);
+        empty.world.voxel_backend =
+            production_voxel_save_with_population(occupied, &root, profile, 1).unwrap().world.voxel_backend;
+        assert_eq!(empty.require_voxel_backend().unwrap().creature_anchors.len(), 1);
+        empty.validate_with_asset_root(&owned).unwrap();
+        for legacy in [true, false] {
+            if legacy {
+                empty.to_json_file(path).unwrap();
+            } else {
+                GpuDurableSaveManifest::publish_snapshot(path, &owned, &empty).unwrap();
+            }
+            let (summary, scene, _durable, loaded) = preflight_resume_with_durable(&launch).unwrap();
+            assert_eq!(summary.asset_root, owned);
+            assert_eq!(loaded.save, empty);
+            assert_eq!(summary.effective_population, 0);
+            assert_eq!(scene.gpu_runtime.as_ref(), Some(&summary.gpu_runtime_state));
+            assert!(scene.require_voxel_backend().unwrap().creature_anchors.is_empty());
+            scene.validate_with_asset_root(&owned).unwrap();
+            let replay = production_voxel_save_with_population_validated(loaded.save.clone(), profile, 0).unwrap();
+            assert_eq!(scene.world, replay.world);
+        }
+
+        // Reject invalid original state before a fresh projection could hide it.
+        empty.world.voxel_backend.as_mut().unwrap().world_seed ^= 1;
+        fs::write(path, serde_json::to_vec(&empty).unwrap()).unwrap();
+        assert!(preflight_resume_with_durable(&launch).is_err());
     }
 }

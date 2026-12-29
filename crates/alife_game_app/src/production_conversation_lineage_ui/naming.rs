@@ -54,11 +54,22 @@ fn shown(world: &World, mut entity: Entity) -> bool {
     }
 }
 
+// The dock samples shortcuts before the composer. Both must see the same
+// fresh press, including a move onto the name and click in one frame.
+pub(crate) fn rename_pressed(world: &mut World) -> bool {
+    world.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left)
+        && world.get_resource::<OpenInput>().is_some_and(|input| !input.pressed)
+        && world
+            .query_filtered::<(Entity, &UiPointer), With<RenameButton>>()
+            .iter(world)
+            .any(|(e, i)| *i == UiPointer::Pressed && shown(world, e))
+}
+
 fn collect_opening(world: &mut World) -> Option<bool> {
     let buttons: Vec<_> =
         world.query_filtered::<(Entity, &UiPointer), With<RenameButton>>().iter(world).map(|(e, i)| (e, *i)).collect();
     let down = world.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left);
-    let prev = world.resource::<OpenInput>().pressed;
+    let pressed = rename_pressed(world);
     let actions = world.resource_scope(|world, mut input: Mut<OpenInput>| {
         world
             .get_resource::<Messages<ActionRequest>>()
@@ -84,7 +95,7 @@ fn collect_opening(world: &mut World) -> Option<bool> {
     }
     let keys = world.resource::<ButtonInput<KeyCode>>();
     let kb = !crate::production_voxel_renderer::system_chord(keys) && keys.just_pressed(KeyCode::F2);
-    let ptr = (down && !prev && buttons.iter().any(|(e, i)| *i == UiPointer::Pressed && shown(world, *e)))
+    let ptr = pressed
         || actions.iter().any(|r| {
             r.action == AccessibleAction::Click
                 && buttons.iter().any(|(e, _)| e.to_bits() == r.target_node.0 && shown(world, *e))
@@ -171,16 +182,48 @@ pub(super) fn sync_ime_window(world: &mut World) {
 }
 
 fn collect_ordered_input(world: &mut World) {
-    let naming = world.resource::<ProductionConversationLineageUiState>().naming.is_some();
+    let state = world.resource::<ProductionConversationLineageUiState>();
+    let naming = state.naming.is_some();
+    let clicked = state.input_open
+        && state.naming.as_ref().map_or_else(
+            || world.get_resource::<care_dock::State>().is_some_and(|d| d.speech_opened),
+            |draft| draft.opening == Some(false),
+        );
     let msgs = world.resource_scope(|world, mut input: Mut<OpenInput>| {
         world
             .get_resource::<Messages<WindowEvent>>()
-            .map(|m| input.window_reader.read(m).filter(|_| naming).cloned().collect::<Vec<_>>())
+            .map(|m| input.window_reader.read(m).filter(|_| naming || clicked).cloned().collect::<Vec<_>>())
     });
-    if !naming {
+    if !naming && !clicked {
         return;
     }
     let kb_win = (!menu_blocked(world)).then(|| focused_primary_window(world)).flatten();
+    if clicked {
+        // Only WindowEvent orders keys relative to a real mouse press. The
+        // normal opening guards still discard unordered text and prevent Send.
+        let (Some(events), Some(window)) = (msgs, kb_win) else { return };
+        if crate::production_voxel_renderer::system_chord(world.resource()) {
+            return;
+        }
+        let Some(press) = events.iter().rposition(|ev| {
+            matches!(ev,
+                WindowEvent::MouseButtonInput(m)
+                    if m.window == window && m.button == MouseButton::Left && m.state == ButtonState::Pressed
+            )
+        }) else {
+            return;
+        };
+        let keys = events[press + 1..].iter().filter_map(|ev| match ev {
+            WindowEvent::KeyboardInput(k) if k.window == window && !k.repeat => Some(k),
+            _ => None,
+        });
+        append_player_speech_key_text(
+            &mut world.resource_mut::<ProductionConversationLineageUiState>().input,
+            keys,
+            false,
+        );
+        return;
+    }
     let ime_win = world.resource::<OpenInput>().ime_window.map(|(e, _)| e);
     let mut st = world.resource_mut::<ProductionConversationLineageUiState>();
     let Some(draft) = st.naming.as_mut() else { return };

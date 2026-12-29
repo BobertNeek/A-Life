@@ -197,6 +197,19 @@ fn save_chime_waits_for_confirmed_disk_completion_never_queued_or_failed() {
             crate::GpuManualCheckpointStatus::Failed { destination: path.clone(), message: "disk full".into() };
         let complete = crate::GpuManualCheckpointStatus::Complete { destination: path.clone(), checkpoint_tick: tick };
 
+        // A delayed status from the old request cannot acknowledge the
+        // rejected one. Neither a queue refresh nor its completion is a retry.
+        for status in [&queued, &complete] {
+            let tr = ux.poll_gpu_runtime_save_status(status);
+            apply_save_transition(tr, &ux, Some(&mut feedback), Some(&mut audio));
+            assert_eq!(feedback.kind, SaveBannerKind::Failed);
+            assert!(ux.last_error.is_some());
+            assert!(audio.pending.is_empty());
+        }
+
+        // Separate, accepted submissions. Keep the transition and chime
+        // checks independent of the rejected request above.
+        let mut ux = care_dock::tests::ux();
         let tr = ux.poll_gpu_runtime_save_status(&queued);
         apply_save_transition(tr, &ux, Some(&mut feedback), Some(&mut audio));
         assert_eq!(feedback.kind, SaveBannerKind::Pending);

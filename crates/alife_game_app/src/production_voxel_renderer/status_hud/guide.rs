@@ -106,7 +106,7 @@ pub(super) fn spawn(world: &mut World) {
     button(world, pages, Control::GuideDown, "Scroll down", "Scroll guide down");
 }
 
-pub(super) fn button(world: &mut World, row: Entity, action: Control, text: &str, label: &str) {
+pub(super) fn button(world: &mut World, row: Entity, action: Control, text: &str, label: &str) -> Entity {
     let close = action == Control::CloseGuide;
     let button = world
         .spawn((
@@ -120,7 +120,11 @@ pub(super) fn button(world: &mut World, row: Entity, action: Control, text: &str
             ChildOf(row),
         ))
         .id();
-    world.spawn((skin::text(text, if close { 18. } else { 14. }), ChildOf(button)));
+    let mut caption = world.spawn((skin::text(text, if close { 18. } else { 14. }), ChildOf(button)));
+    if matches!(action, Control::GuideUp | Control::GuideDown) {
+        caption.insert(ScrollCaption(action));
+    }
+    caption.id()
 }
 
 fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
@@ -252,8 +256,31 @@ pub(super) fn scroll(world: &mut World, action: &mut Option<Control>) {
     }
 }
 
-fn sync_pages(world: &mut World, page: Option<Page>) -> bool {
-    let mut overflow = false;
+#[derive(Component)]
+struct ScrollCaption(Control);
+
+#[derive(Default)]
+pub(super) struct ScrollBounds {
+    above: bool,
+    below: bool,
+}
+
+impl ScrollBounds {
+    pub(super) fn can_move(&self, control: Control) -> bool {
+        match control {
+            Control::GuideUp => self.above,
+            Control::GuideDown => self.below,
+            _ => false,
+        }
+    }
+
+    pub(super) fn visible(&self) -> bool {
+        self.above || self.below
+    }
+}
+
+fn sync_pages(world: &mut World, page: Option<Page>) -> ScrollBounds {
+    let mut bounds = ScrollBounds::default();
     for (mut pane, mut scroll, node) in
         world.query::<(&mut ReadingPane, &mut ScrollPosition, &ComputedNode)>().iter_mut(world)
     {
@@ -265,14 +292,29 @@ fn sync_pages(world: &mut World, page: Option<Page>) -> bool {
         if pane.page != page {
             pane.page = page;
         }
-        overflow = page.is_some() && room > 0.5;
+        if page.is_some() && room > 0.5 {
+            bounds.above = offset > 0.25;
+            bounds.below = room - offset > 0.25;
+        }
+    }
+    let overflow = bounds.visible();
+    if overflow {
+        for (caption, mut text) in world.query::<(&ScrollCaption, &mut Text)>().iter_mut(world) {
+            let label = match (caption.0, bounds.can_move(caption.0)) {
+                (Control::GuideUp, false) => "Top of page",
+                (Control::GuideUp, true) => "Scroll up",
+                (_, false) => "End of page",
+                (_, true) => "Scroll down",
+            };
+            set_text_if_changed(&mut text, label);
+        }
     }
     for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<PageButtons>>().iter_mut(world)
     {
         set_display_if_changed(&mut node, if overflow { Display::Flex } else { Display::None });
         vis.set_if_neq(if overflow { Visibility::Inherited } else { Visibility::Hidden });
     }
-    overflow
+    bounds
 }
 
 fn guide_text(page: Page, settings: Option<&settings_runtime::PlayerSettingsState>) -> String {
@@ -292,7 +334,7 @@ fn guide_text(page: Page, settings: Option<&settings_runtime::PlayerSettingsStat
     })
 }
 
-pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> (bool, bool) {
+pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> (bool, ScrollBounds) {
     let open = !blocked
         && world.resource::<Fvr05ProductionUxStateResource>().show_help
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
@@ -361,6 +403,14 @@ pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> (bool, bool)
 mod tests {
     use super::*;
 
+    fn check_scroll_button(w: &mut World, control: Control, label: &str, enabled: bool) {
+        let (_, acc, children) =
+            w.query::<(&Control, &AccessibilityNode, &Children)>().iter(w).find(|(c, _, _)| **c == control).unwrap();
+        assert!(!acc.is_hidden());
+        assert_eq!(!acc.is_disabled(), enabled, "{control:?}");
+        assert_eq!(w.get::<Text>(children[0]).unwrap().0, label);
+    }
+
     #[test]
     fn short_guide_scrolls_without_zooming_the_world_and_resets_for_each_tab() {
         use bevy::ecs::message::Messages;
@@ -393,6 +443,8 @@ mod tests {
             let (node, pos) = pane.single(w).unwrap();
             let limit = scroll_room(node);
             assert!(node.size().y >= 40. && limit > 0. && pos.0.y == 0.);
+            check_scroll_button(w, Control::GuideUp, "Top of page", false);
+            check_scroll_button(w, Control::GuideDown, "Scroll down", true);
             w.write_message(MouseWheel {
                 unit: MouseScrollUnit::Line,
                 x: 0.,
@@ -420,7 +472,12 @@ mod tests {
                 assert!(action.is_none());
             }
             assert_eq!(offset(w), limit);
+            super::super::sync(w);
+            check_scroll_button(w, Control::GuideDown, "End of page", false);
+            check_scroll_button(w, Control::GuideUp, "Scroll up", true);
             scroll(w, &mut Some(Control::GuideUp));
+            super::super::sync(w);
+            check_scroll_button(w, Control::GuideDown, "Scroll down", true);
             assert!(offset(w) < limit);
             w.resource_mut::<HudInput>().page = Page::Hand;
             super::super::sync(w);

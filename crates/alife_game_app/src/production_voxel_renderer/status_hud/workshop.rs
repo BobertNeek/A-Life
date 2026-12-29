@@ -1,5 +1,6 @@
 //! An explicit camera command. Station entry still belongs to the island picker.
 use super::*;
+use crate::production_voxel_renderer::hearthling::ferracotta::kiln::StudioDraft;
 use alife_world::{Piece, Village};
 use bevy::camera::ScalingMode;
 
@@ -37,6 +38,17 @@ pub(super) fn spawn(world: &mut World, panel: Entity) {
     for (station, label) in [(Station::Studio, "Find Studio"), (Station::Kiln, "Find Kiln")] {
         guide::button(world, row, Control::FindStation(station), label, label);
     }
+    let row = world
+        .spawn((
+            DraftRow,
+            Node { display: Display::None, column_gap: px(6.), ..default() },
+            Visibility::Hidden,
+            ChildOf(tools),
+        ))
+        .id();
+    let caption = guide::button(world, row, Control::FindDraft, "Find draft", "Find draft");
+    world.entity_mut(caption).insert(DraftLabel);
+    guide::button(world, row, Control::NextDraft, "Next draft", "Next draft");
     let mut status = skin::label(Role::Status, INSTRUCTION);
     status.set_live(accesskit::Live::Polite);
     world.spawn((
@@ -51,7 +63,78 @@ pub(super) fn spawn(world: &mut World, panel: Entity) {
     ));
 }
 
+#[derive(Component)]
+struct DraftRow;
+#[derive(Component)]
+struct DraftLabel;
+
+pub(super) fn draft_count(world: &mut World) -> usize {
+    world.query::<&StudioDraft>().single(world).ok().and_then(StudioDraft::choice).map_or(0, |(_, count, _)| count)
+}
+
+fn sync_drafts(world: &mut World, visible: bool) {
+    let choice = visible
+        .then(|| {
+            world.query::<&StudioDraft>().single(world).ok().and_then(StudioDraft::choice).map(|(i, count, name)| {
+                let label = if count == 1 { "Find draft".to_owned() } else { format!("Find draft {i}/{count}") };
+                (label, format!("Find draft {i} of {count}, {name}"), count)
+            })
+        })
+        .flatten();
+    for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<DraftRow>>().iter_mut(world) {
+        set_display_if_changed(&mut node, if choice.is_some() { Display::Flex } else { Display::None });
+        vis.set_if_neq(if choice.is_some() { Visibility::Inherited } else { Visibility::Hidden });
+    }
+    let Some((label, description, count)) = choice else { return };
+    for mut text in world.query_filtered::<&mut Text, With<DraftLabel>>().iter_mut(world) {
+        set_text_if_changed(&mut text, &label);
+    }
+    for (control, mut node, mut a11y) in world.query::<(&Control, &mut Node, &mut AccessibilityNode)>().iter_mut(world)
+    {
+        match control {
+            Control::FindDraft if a11y.label() != Some(description.as_str()) => a11y.set_label(description.as_str()),
+            Control::NextDraft => {
+                set_display_if_changed(&mut node, if count > 1 { Display::Flex } else { Display::None });
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn next_draft(world: &mut World) {
+    let Ok(mut drafts) = world.query::<&mut StudioDraft>().single_mut(world) else { return };
+    if drafts.choice().is_none_or(|(_, count, _)| count <= 1) {
+        return;
+    }
+    drafts.browse_next();
+    let Some((i, count, name)) = drafts.choice() else { return };
+    let label = format!("Draft {i} of {count} · {name:.24}");
+    hint(world, &label);
+}
+
+// Like Find Studio, this only moves the camera. A plain click on the
+// building opens the chosen draft. Dropping a clay ball still edits that ball.
+pub(super) fn find_draft(world: &mut World) {
+    let Some((i, _, _)) = world.query::<&StudioDraft>().single(world).ok().and_then(StudioDraft::choice) else {
+        return hint(world, "No draft in this session.");
+    };
+    let (id, view) = match locate(world, Station::Studio) {
+        Ok(found) => found,
+        Err(message) => return hint(world, message),
+    };
+    if !world.run_system_cached_with(frame, view).unwrap_or(false) {
+        return hint(world, RETRY);
+    }
+    let Ok(mut draft) = world.query::<&mut StudioDraft>().single_mut(world) else { return };
+    draft.select(id);
+    world.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
+    world
+        .resource_mut::<care_dock::State>()
+        .garden_note(format!("Click the Studio to edit draft {i}. Drop a ball to edit it instead."));
+}
+
 pub(super) fn sync(world: &mut World, visible: bool) {
+    sync_drafts(world, visible);
     for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<Tools>>().iter_mut(world) {
         set_display_if_changed(&mut node, if visible { Display::Flex } else { Display::None });
         vis.set_if_neq(if visible { Visibility::Inherited } else { Visibility::Hidden });
@@ -83,17 +166,15 @@ fn hint(world: &mut World, message: &str) {
 }
 
 impl Station {
-    fn nearest(self, village: &Village, from: Vec2) -> Result<&Piece, &'static str> {
+    fn nearest(self, village: &Village, from: Vec2) -> Result<(u64, &Piece), &'static str> {
         let (kind, missing, forming) = match self {
-            Self::Studio => (
-                "studio",
-                "No Studio. Click Shaper to build one.",
-                "Studio under construction. Try again after it finishes.",
-            ),
+            Self::Studio => {
+                ("studio", "No Studio. Click Shaper to build one.", "Studio under construction. Resume or open Shaper.")
+            }
             Self::Kiln => (
                 "egg_incubator_cradle",
                 "No Kiln. Click Shaper to build one.",
-                "Kiln under construction. Try again after it finishes.",
+                "Kiln under construction. Resume or open Shaper.",
             ),
         };
         let mut reason = missing;
@@ -107,7 +188,7 @@ impl Station {
                 let distance = p.distance(from.x, from.y);
                 if distance < best {
                     best = distance;
-                    found = Some(p);
+                    found = Some((id, p));
                 }
             } else {
                 reason = forming;
@@ -163,7 +244,7 @@ pub(in crate::production_voxel_renderer) fn show_studio_ball(
     });
 }
 
-fn locate(world: &mut World, station: Station) -> Result<View, &'static str> {
+fn locate(world: &mut World, station: Station) -> Result<(u64, View), &'static str> {
     if world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() || h.leading.is_some()) {
         return Err("Free your hand before finding a building.");
     }
@@ -183,9 +264,9 @@ fn locate(world: &mut World, station: Station) -> Result<View, &'static str> {
     let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>().ok_or(RETRY)?.runtime.world();
     let village = live.island_dressing_state().and_then(|d| d.village.as_deref()).ok_or(RETRY)?;
     let surface = live.terrain().ok_or(RETRY)?.surface();
-    let p = station.nearest(village, island::focus_on_surface(pose, surface).xz())?;
+    let (id, p) = station.nearest(village, island::focus_on_surface(pose, surface).xz())?;
     let ground = surface.bed_height(p.x, p.z).ok_or(RETRY)?;
-    Ok(station.view(p, ground, size.x / size.y.max(1.)))
+    Ok((id, station.view(p, ground, size.x / size.y.max(1.))))
 }
 
 // One cut, including in reduced motion. Leave projection mode and selection
@@ -219,7 +300,7 @@ pub(in crate::production_voxel_renderer) fn frame_station(
     world: &mut World,
     station: Station,
 ) -> Result<(), &'static str> {
-    let view = locate(world, station)?;
+    let (_, view) = locate(world, station)?;
     world.run_system_cached_with(frame, view).unwrap_or(false).then_some(()).ok_or(RETRY)
 }
 
@@ -246,18 +327,20 @@ mod tests {
     fn nearest_finished_station_tracks_moves_removal_and_construction() {
         let mut village = Village::default();
         let from = Vec2::new(15., 12.);
-        let find = |v: &Village| Station::Studio.nearest(v, from).map(|p| p.x);
+        let find = |v: &Village| Station::Studio.nearest(v, from).map(|(_, p)| p.x);
         village.pieces.insert(1, Piece { kind: "egg_incubator_cradle".into(), ..studio(15.) });
         assert!(find(&village).unwrap_err().contains("Shaper"));
-        assert_eq!(Station::Kiln.nearest(&village, from).unwrap().x, 15.);
+        assert_eq!(Station::Kiln.nearest(&village, from).unwrap().1.x, 15.);
         village.forming.insert(1, 0.9);
-        assert!(Station::Kiln.nearest(&village, from).unwrap_err().contains("construction"));
+        let kiln = Station::Kiln.nearest(&village, from).unwrap_err();
+        assert!(kiln.contains("construction") && kiln.contains("Shaper") && kiln.contains("Resume"));
         village.pieces.remove(&1);
         village.forming.remove(&1);
         assert!(Station::Kiln.nearest(&village, from).unwrap_err().contains("No Kiln"));
         village.pieces.insert(2, studio(20.));
         village.forming.insert(2, 0.99);
-        assert!(find(&village).unwrap_err().contains("construction"));
+        let message = find(&village).unwrap_err();
+        assert!(message.contains("construction") && message.contains("Shaper") && message.contains("Resume"));
         village.pieces.insert(3, studio(40.));
         village.pieces.insert(4, studio(32.));
         assert_eq!(find(&village), Ok(32.));

@@ -159,6 +159,42 @@ impl State {
     }
 
     #[cfg(feature = "gpu-runtime")]
+    pub(in super::super) fn produce_set_down(
+        &mut self,
+        world: &alife_world::HeadlessWorld,
+        id: WorldEntityId,
+        key: alife_world::PhysicalTrackingKey,
+        from: Vec2,
+    ) {
+        use alife_world::{FoodStage, FoodVariety};
+        let Some(item) = world.entity(id) else { return };
+        if !item.is_gathered_produce()
+            || item.tracking_key != key
+            || item.consumed
+            || item.carried_by.is_some()
+            || item.hazard_pain != 0.
+            || world.player_held_object().is_some()
+            || Vec2::new(item.position.x, item.position.z) == from
+        {
+            return;
+        }
+        let Some(food) = world.island_food(id) else { return };
+        if !matches!(food.stage, FoodStage::Fresh | FoodStage::Aging)
+            || food.bites_left == 0
+            || matches!(food.variety, FoodVariety::VenomPuffShroom | FoodVariety::SpoiledFood)
+        {
+            return;
+        }
+        let name = food_name(food.variety);
+        self.notice.show(format!("{name} set down. Watch for a bite."));
+        self.notice.when_paused = Some(format!("{name} set down. Resume to watch.").into());
+        let label = if food.variety == FoodVariety::HearthAcorn { "Find acorn" } else { "Find food" };
+        self.notice.offer = Some((id, label));
+        self.notice.crop_key = Some(key);
+        self.watch_food(id, world);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
     pub(in super::super) fn pear_offered_to(
         &mut self,
         pear: WorldEntityId,
@@ -187,6 +223,20 @@ impl State {
             return None;
         }
         let item = world.get_resource::<LiveBrainPresentationFrameResource>()?.current.object(id)?;
+        // The worker can own the runtime between input edges. Keep using
+        // the published object, and check the live one as well when present.
+        if let Some(key) = self.notice.crop_key {
+            if item.kind != WorldObjectKind::Food
+                || item.tracking_key != key
+                || item.hazard_pain != 0.
+                || world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_some_and(|r| {
+                    let live = r.runtime.world();
+                    live.entity(id) != Some(item) || live.player_held_object() == Some(id)
+                })
+            {
+                return None;
+            }
+        }
         (id.is_valid()
             && item.id == id
             && matches!(item.kind, WorldObjectKind::Food | WorldObjectKind::Ball | WorldObjectKind::ActivityToy)
@@ -280,6 +330,8 @@ pub(super) struct Feedback {
     #[cfg(feature = "gpu-runtime")]
     offer: Option<(WorldEntityId, &'static str)>,
     #[cfg(feature = "gpu-runtime")]
+    crop_key: Option<alife_world::PhysicalTrackingKey>,
+    #[cfg(feature = "gpu-runtime")]
     sleeping_offer: Option<SleepingOffer>,
     #[cfg(feature = "gpu-runtime")]
     inspection: Option<(WorldEntityId, alife_world::PhysicalTrackingKey)>,
@@ -311,6 +363,7 @@ impl Feedback {
         #[cfg(feature = "gpu-runtime")]
         {
             self.offer = None;
+            self.crop_key = None;
             self.sleeping_offer = None;
             self.inspection = None;
             self.bed = None;
@@ -349,6 +402,9 @@ impl Feedback {
             (Action::Praise | Action::Scold, Evidence::Unnoticed) => "The creature didn’t hear you.",
             (_, Evidence::Unnoticed) => "The creature didn’t feel that touch.",
             (Action::Food, Evidence::Rejected) => "Couldn’t place food. Try a clear patch of ground.",
+            (_, Evidence::NoToyAvailable) => "No toy available. Check the satchel or select a loose ball to roll.",
+            (_, Evidence::ToyNotPlaced) => "Couldn’t place the toy. Try again when there’s clear ground nearby.",
+            (_, Evidence::RollRejected) => "Couldn’t roll that ball. Free your hand and select a loose ball.",
             (_, Evidence::Rejected) => "Couldn’t reach a creature. Select one and try again.",
             (_, Evidence::None) => "Out of reach. Move the hand closer and try again.",
             (Action::Food, Evidence::Placed(_)) => "Food placed. Watch for a bite.",
@@ -590,7 +646,7 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
         } else if dock.garden_armed {
             Some("Click open soil where the green ring appears. Esc cancels.")
         } else if dock.feed_open {
-            Some("Click a food to place it, or use Left, Right and Enter. Esc cancels.")
+            Some("Click a food to place it in the teal ring. Or use Left/Right, then Enter. Esc cancels.")
         } else {
             None
         };
@@ -737,6 +793,40 @@ mod tests {
         let (text, label) = w.query_filtered::<(&Text, &AccessibilityNode), With<Caption>>().single(w).unwrap();
         assert_eq!(label.is_hidden(), text.0.is_empty());
         text.0.clone()
+    }
+
+    #[test]
+    fn basket_caption_names_the_landing_ring_until_a_card_commits() {
+        for size in [Vec2::new(640., 360.), Vec2::new(1920., 1080.)] {
+            let mut app = super::super::tests::layout_app(size);
+            let w = app.world_mut();
+            w.init_resource::<ButtonInput<MouseButton>>();
+            w.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
+            w.resource_mut::<State>().feed_open = true;
+            for (choice, mut pointer) in w.query::<(&FeedChoice, &mut UiPointer)>().iter_mut(w) {
+                if choice.0 == 1 {
+                    *pointer = UiPointer::Hovered;
+                }
+            }
+            collect_input(w);
+            sync(w, size, false);
+            assert_eq!(w.resource::<State>().feed_focus, 1);
+            let hint = caption(w);
+            assert!(hint.contains("teal ring") && hint.contains("Enter") && hint.contains("Esc"), "{hint}");
+
+            // Press Seed directly after hovering Root. No ground click follows.
+            for (choice, mut pointer) in w.query::<(&FeedChoice, &mut UiPointer)>().iter_mut(w) {
+                *pointer = if choice.0 == 2 { UiPointer::Pressed } else { UiPointer::None };
+            }
+            w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            collect_input(w);
+            let mut dock = w.resource_mut::<State>();
+            assert!(!dock.feed_open && dock.captured);
+            assert_eq!(dock.take_pending(), Some(Action::Food));
+            assert_eq!(dock.take_feed_choice(), Some((BASKET[2].1, None)));
+            sync(w, size, false);
+            assert_eq!(caption(w), "");
+        }
     }
 
     #[test]
@@ -1307,6 +1397,145 @@ mod tests {
         sync(w, size, false);
         assert_eq!(caption(w), "");
         assert!(w.query::<&Text>().iter(w).any(|t| t.0.contains("Load ball")));
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    fn grown_acorn() -> (alife_world::HeadlessWorld, WorldEntityId, u64) {
+        use alife_world::{create_canonical_new_game, CanonicalNewGameConfig, Piece, Shape};
+
+        // Use the same clear oak site and seed as the world's pickup and undo tests.
+        let config = CanonicalNewGameConfig::phase3(20261209, 4).unwrap();
+        let weights = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut scene = create_canonical_new_game(&config, &weights).unwrap().world;
+        scene.enable_island_v2_for_new_game().unwrap();
+        let site = (60..140)
+            .flat_map(|x| (160..210).map(move |z| [x as f32, z as f32]))
+            .find(|&[x, z]| {
+                let p = Piece { kind: "hearth_pavilion".into(), x, z, yaw: 0.4, scale: 1., born: 0 };
+                scene.preview_piece(&p, None).is_ok() && scene.terrain().unwrap().walkable(x, z)
+            })
+            .unwrap();
+        scene
+            .shape_island(Shape::Grow {
+                kind: "hearth_oak".into(),
+                center: site,
+                radius: 0.6,
+                density: 1.,
+                erase: false,
+            })
+            .unwrap();
+        let tree = scene.village_snapshot().latest();
+        scene.advance_shaping(1.6, None, Some((site, 1.))).unwrap();
+        let acorn = scene.entity_id(&format!("village-fruit-{tree}")).unwrap();
+        (scene, acorn, tree)
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn a_rolled_acorn_can_be_found_after_a_separate_take_and_set_down() {
+        use alife_world::FoodVariety;
+        let (mut scene, acorn, _) = grown_acorn();
+        let mut dock = State::default();
+        let original = scene.entity(acorn).unwrap();
+        let key = original.tracking_key;
+        let at = original.position;
+        scene.roll_player_toy(acorn, [1., 0.]).unwrap();
+        scene.try_advance_tick().unwrap();
+        assert!(scene.entity(acorn).unwrap().label.starts_with("village-rolled-"));
+        scene.begin_player_hold(acorn).unwrap();
+        scene.store_held_item(acorn).unwrap();
+        dock.produce_set_down(&scene, acorn, key, Vec2::ZERO);
+        assert!(dock.last_gift.is_none());
+        let actor = scene.organism_registry().get(OrganismId(1)).unwrap().world_entity_id();
+        scene.take_stored_item(acorn, Some(scene.entity(actor).unwrap().position)).unwrap();
+        let held = scene.entity(acorn).unwrap().position;
+        let from = Vec2::new(held.x, held.z);
+        scene.move_player_hold(at).unwrap();
+        dock.produce_set_down(&scene, acorn, key, from);
+        assert!(dock.last_gift.is_none());
+        assert_eq!(scene.release_player_hold().unwrap(), Some(acorn));
+        dock.produce_set_down(&scene, acorn, key, from);
+        assert_eq!(dock.notice.offer, Some((acorn, "Find acorn")));
+        for variety in [FoodVariety::SpoiledFood, FoodVariety::VenomPuffShroom] {
+            scene.set_food_variety(acorn, variety).unwrap();
+            let mut dock = State::default();
+            dock.produce_set_down(&scene, acorn, key, from);
+            assert!(dock.last_gift.is_none());
+        }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn moved_shaper_acorn_waits_for_find_and_only_a_sealed_bite_names_the_eater() {
+        use alife_core::{channel_command_for_action, ExperienceSequenceId, MotorChannel, MotorCommandBundle};
+        use alife_world::{FoodVariety, HeadlessWorldCommand};
+        use status_hud::HudInput;
+
+        let (mut scene, acorn, tree) = grown_acorn();
+        let original = scene.entity(acorn).unwrap();
+        let from = Vec2::new(original.position.x, original.position.z);
+        let key = original.tracking_key;
+        let eater = OrganismId(1);
+        let actor = scene.organism_registry().get(eater).unwrap().world_entity_id();
+        let at = scene.entity(actor).unwrap().position;
+        let other = scene.organism_registry().get(OrganismId(2)).unwrap().world_entity_id();
+        let meal = scene.spawn_player_food(scene.entity(other).unwrap().position, FoodVariety::LanternPear).unwrap();
+        let size = Vec2::new(1280., 720.);
+        let mut app = super::super::tests::layout_app(size);
+        let w = app.world_mut();
+        w.init_resource::<HudInput>();
+        w.init_resource::<Messages<ActionRequest>>();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        let mut dock = w.resource_mut::<State>();
+        dock.pear_offered(meal, &scene);
+        dock.produce_set_down(&scene, meal, scene.entity(meal).unwrap().tracking_key, from);
+        assert_eq!(dock.notice.offer, Some((meal, "Find pear")));
+        scene.begin_player_hold(acorn).unwrap();
+        scene.move_player_hold(at).unwrap();
+        assert_eq!(scene.release_player_hold().unwrap(), Some(acorn));
+        assert_eq!(scene.entity_id(&format!("village-picked-{tree}")), Some(acorn));
+        dock.produce_set_down(&scene, acorn, key, Vec2::new(at.x, at.z));
+        dock.produce_set_down(&scene, acorn, scene.entity(meal).unwrap().tracking_key, from);
+        assert_eq!(dock.last_gift, Some(meal));
+        dock.produce_set_down(&scene, acorn, key, from);
+        assert_eq!(scene.last_player_gift(), Some(meal));
+        assert_eq!(dock.last_gift, Some(acorn));
+        assert!(dock.hand_focus.is_none() && dock.framing.is_none());
+        assert_eq!(dock.evidence[Action::Food.index()], Evidence::None);
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&scene).unwrap());
+        sync(w, size, false);
+        assert_eq!(caption(w), "Hearth acorn set down. Resume to watch.");
+        let (button, control, label) = w.query::<(Entity, &Control, &FindButton)>().single(w).unwrap();
+        assert_eq!((*control, label.0), (Control::FindOffer(acorn), "Find acorn"));
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = false;
+        sync(w, size, false);
+        assert_eq!(caption(w), "Hearth acorn set down. Watch for a bite.");
+        w.entity_mut(button).insert(InheritedVisibility::VISIBLE);
+        w.write_message(ActionRequest(accesskit::ActionRequest {
+            action: AccessibleAction::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(button.to_bits()),
+            data: None,
+        }));
+        status_hud::collect_input(w);
+        assert_eq!(w.resource::<HudInput>().action, Some(Control::FindGift));
+        let mut follow = Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: Some(other) };
+        field_signs::glass::look(&scene, None, &mut w.resource_mut::<State>(), &mut follow);
+        assert_eq!(w.resource::<State>().hand_focus.unwrap().gift, Some(acorn));
+
+        let before = scene.tick();
+        let eat = HeadlessWorldCommand::eat(eater, acorn).unwrap();
+        let channel = channel_command_for_action(MotorChannel::Manipulation, &eat).unwrap();
+        let bundle = MotorCommandBundle::new(eater, ExperienceSequenceId(1), before, vec![channel]).unwrap();
+        let outcome = scene.apply_registered_motor_bundle(&bundle, actor).unwrap();
+        assert_eq!(scene.try_advance_tick().unwrap(), outcome.outcome_tick);
+        let summary = bite_summary(eater, before, outcome.outcome_tick, outcome.channel_receipts[0].clone());
+        let frame = LiveBrainPresentationFrame::from_authoritative_world(vec![summary], &scene).unwrap();
+        w.insert_resource(LiveBrainPresentationFrameResource::from_current_frame(frame));
+        sync(w, size, false);
+        assert_eq!(caption(w), format!("{} took the last bite of your food.", scene.entity(actor).unwrap().label));
+        assert!(w.get::<FindButton>(button).is_none());
     }
 
     #[cfg(feature = "gpu-runtime")]

@@ -81,6 +81,7 @@ pub(in crate::production_voxel_renderer) fn ux() -> Fvr05ProductionUxStateResour
         })).unwrap(),
         last_action: String::new(), last_error: None, profile_recovery_pending: false, pending_food_move: None,
         #[cfg(feature = "gpu-runtime")] last_manual_checkpoint_status: None,
+        #[cfg(feature = "gpu-runtime")] manual_save_rejected: false,
     }
 }
 
@@ -88,6 +89,25 @@ pub(crate) fn open_picker(w: &mut World, basket: Option<bool>) {
     let mut state = w.resource_mut::<State>();
     state.feed_open = basket == Some(true);
     state.drawer.open = basket == Some(false);
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn editor_controls(w: &mut World) -> [Entity; 3] {
+    w.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
+    status_hud::spawn(w);
+    status_hud::sync(w);
+    let talk = w
+        .query::<(Entity, &status_hud::Control)>()
+        .iter(w)
+        .find_map(|(e, c)| (*c == status_hud::Control::Talk).then_some(e))
+        .unwrap();
+    let name = w.query_filtered::<Entity, With<status_hud::RenameButton>>().single(w).unwrap();
+    [talk, action_entity(w, Action::Speech), name]
+}
+
+#[cfg(feature = "gpu-runtime")]
+pub(crate) fn picker_open(w: &World) -> bool {
+    w.resource::<State>().picker_open()
 }
 
 pub(crate) fn layout_app(size: Vec2) -> App {
@@ -278,6 +298,36 @@ fn collect_input_captures_hover_press_wheel_and_prevents_repeat_drag_dispatch() 
     app.update();
     assert!(!app.world().resource::<State>().captured);
     assert_eq!(app.world().resource::<WorldReaderRuns>().0, before + 1);
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn dock_capture_ends_a_lead_even_before_runtime_returns_but_keeps_a_carry() {
+    let mut app = input_app();
+    let w = app.world_mut();
+    let mut telemetry = crate::GpuBrainAuthorityTelemetry::pending("N2048");
+    telemetry.authoritative = true;
+    w.insert_resource(ProductionGpuBrainAuthorityResource { telemetry });
+    let mut window = Window { focused: true, ..default() };
+    window.set_cursor_position(Some(Vec2::splat(50.)));
+    w.spawn((window, PrimaryWindow));
+    let button = action_entity(w, Action::Pet);
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+    let id = WorldEntityId(41);
+    w.resource_mut::<god_hand::HandInteraction>().leading = Some(id);
+    collect_input(w);
+    god_hand::release_interrupted_lead(w);
+    assert_eq!(w.resource::<god_hand::HandInteraction>().leading, Some(id));
+    w.entity_mut(button).insert(UiPointer::Hovered);
+    collect_input(w);
+    assert!(w.resource::<State>().captured);
+    god_hand::release_interrupted_lead(w);
+    assert!(w.resource::<god_hand::HandInteraction>().leading.is_none());
+    assert!(w.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Right));
+    w.resource_mut::<god_hand::HandInteraction>().held = Some(id);
+    collect_input(w);
+    god_hand::release_interrupted_lead(w);
+    assert_eq!(w.resource::<god_hand::HandInteraction>().held, Some(id));
 }
 
 #[test]

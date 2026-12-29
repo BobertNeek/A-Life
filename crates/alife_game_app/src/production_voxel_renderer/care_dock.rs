@@ -107,6 +107,9 @@ pub(super) enum Evidence {
     Asleep,
     Unnoticed,
     Rejected,
+    NoToyAvailable,
+    ToyNotPlaced,
+    RollRejected,
     Unavailable,
 }
 impl Evidence {
@@ -119,6 +122,9 @@ impl Evidence {
             Self::Asleep => Some("Asleep"),
             Self::Unnoticed => Some("Not sensed"),
             Self::Rejected => Some("Rejected"),
+            Self::NoToyAvailable => Some("Offer failed"),
+            Self::ToyNotPlaced => Some("Not placed"),
+            Self::RollRejected => Some("Roll failed"),
             Self::Unavailable => Some("Unavailable"),
             Self::None => None,
         }
@@ -640,8 +646,9 @@ pub(crate) fn collect_input(world: &mut World) {
     let menu_blocked =
         world.get_resource::<menu::MenuState>().is_some_and(|s| menu::is_open(s) || menu::is_captured(s));
     #[cfg(feature = "gpu-runtime")]
-    let conv_blocked =
-        world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.blocks_world_shortcuts());
+    let conv_blocked = world
+        .get_resource::<ProductionConversationLineageUiState>()
+        .is_some_and(|s| s.blocks_dock_input(world, world.resource::<State>().feed_open));
     #[cfg(not(feature = "gpu-runtime"))]
     let conv_blocked = false;
     let ux = world.resource::<Fvr05ProductionUxStateResource>();
@@ -675,7 +682,6 @@ pub(crate) fn collect_input(world: &mut World) {
     let cursor = primary.and_then(Window::cursor_position);
     let focused = primary.is_none_or(|w| w.focused);
     let blocked = menu_blocked || conv_blocked || debug || !focused || station_open(world);
-    let drawer = satchel::collect(world, blocked, left_just && !release_gate);
 
     let controls: Vec<_> = world.query::<(Entity, &Action)>().iter(world).map(|(e, a)| (e.to_bits(), *a)).collect();
     let feed_was_open = world.resource::<State>().feed_open;
@@ -702,6 +708,17 @@ pub(crate) fn collect_input(world: &mut World) {
     let hud = world.get_resource::<status_hud::HudInput>();
     let hud_pointer = hud.is_some_and(|i| i.pointer);
     let hud_talk = hud.is_some_and(|i| i.action == Some(status_hud::Control::Talk));
+    let click = click_ptr.or(accessible_click).or(hud_talk.then_some(Action::Speech));
+    // Storage mutates the live world immediately, before the composer can
+    // consume the first letter. Keep the actual Talk click and pointer capture.
+    #[cfg(feature = "gpu-runtime")]
+    let opening_editor = !blocked
+        && world.contains_resource::<ProductionConversationLineageUiState>()
+        && (click == Some(Action::Speech)
+            || (left_just && crate::production_conversation_lineage_ui::rename_pressed(world)));
+    #[cfg(not(feature = "gpu-runtime"))]
+    let opening_editor = false;
+    let drawer = satchel::collect(world, blocked || opening_editor, left_just && !release_gate);
     let feed_enabled = world.get_resource::<creature_grounding::SelectedTerrain>().is_some_and(|t| island::is_v2(&t.0));
     let food_slot = world.get_resource::<settings_runtime::PlayerSettingsState>().map_or_else(
         || Action::Food.binding().default_slot(),
@@ -743,8 +760,7 @@ pub(crate) fn collect_input(world: &mut World) {
         || (feed_was_open
             && world.query_filtered::<&UiPointer, With<FeedPicker>>().iter(world).any(|i| *i != UiPointer::None));
     let pointer = toolbar_hover || other_pointer;
-    let click = click_ptr.or(accessible_click).or(hud_talk.then_some(Action::Speech));
-    let toggle_feed = feed_enabled && !blocked && (feed_key || click == Some(Action::Food));
+    let toggle_feed = feed_enabled && !blocked && !opening_editor && (feed_key || click == Some(Action::Food));
     let feed_aim = (toggle_feed && feed_key)
         .then(|| world.get_resource::<Fvr03ProductionVoxelSelectionResource>().and_then(|s| s.hovered))
         .flatten();
@@ -768,7 +784,7 @@ pub(crate) fn collect_input(world: &mut World) {
         world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() || h.leading.is_some());
     let ground_click = left_just && !pointer;
     let tool = pointer_tool.or(accessible_tool).filter(|_| !blocked && click.is_none());
-    let other_tool = tool.is_some() || click.is_some_and(|a| a != Action::Food);
+    let other_tool = opening_editor || tool.is_some() || click.is_some_and(|a| a != Action::Food);
     if !blocked && cancel_feed && !feed_was_open && !drawer.acted {
         if world.resource::<State>().garden_armed {
             world.resource_mut::<State>().put_away();
@@ -1145,6 +1161,31 @@ fn dispatch_core_with_feed_and_source(
     }
 }
 
+#[cfg(any(feature = "gpu-runtime", test))]
+fn rejected_care(
+    action: Action,
+    selected: Option<StableVoxelObjectRef>,
+    world: &alife_world::HeadlessWorld,
+) -> Evidence {
+    if action != Action::Toy {
+        return Evidence::Rejected;
+    }
+    if selected
+        .and_then(|s| s.stable_id)
+        .and_then(|id| world.entity(id))
+        .is_some_and(|o| o.kind == WorldObjectKind::Ball)
+    {
+        return Evidence::RollRejected;
+    }
+    let Some((recipient, _)) = care_target(world, selected) else { return Evidence::Rejected };
+    // A free pool slot doesn't guarantee room for the ball and table.
+    if world.can_offer_player_play(Some(recipient)) {
+        Evidence::ToyNotPlaced
+    } else {
+        Evidence::NoToyAvailable
+    }
+}
+
 #[cfg(test)]
 fn dispatch_core_with_feed(
     port: &mut impl CarePort,
@@ -1212,7 +1253,7 @@ pub(super) fn dispatch_with_feed_and_source(
             Err(error) => {
                 ux.last_error = Some(error.to_string());
                 ux.last_action = format!("{} rejected; world authority declined the request", action.label());
-                Evidence::Rejected
+                rejected_care(action, selected, runtime.world())
             }
         }
     }
@@ -1483,7 +1524,7 @@ pub(super) fn sync(world: &mut World) {
         }
     });
 
-    apply_feedback(world, availability, evidence, error);
+    apply_feedback(world, availability, evidence, error, selected_ball);
     #[cfg(feature = "gpu-runtime")]
     super::field_signs::glass::sync(world, debug);
 }
@@ -1534,11 +1575,19 @@ fn sync_keys(world: &mut World, width: f32) {
     }
 }
 
-fn apply_feedback(world: &mut World, availability: [bool; 7], evidence: [Evidence; 7], error: bool) {
+fn apply_feedback(
+    world: &mut World,
+    availability: [bool; 7],
+    evidence: [Evidence; 7],
+    error: bool,
+    selected_ball: Option<bool>,
+) {
     world.resource_scope(|world, icons: Mut<Icons>| {
         for (marker, mut img, mut vis) in world.query::<(&Marker, &mut ImageNode, &mut Visibility)>().iter_mut(world) {
             let cue = match evidence[marker.0.index()] {
-                Evidence::Rejected => Some(("failed", skin::CORAL)),
+                Evidence::Rejected | Evidence::NoToyAvailable | Evidence::ToyNotPlaced | Evidence::RollRejected => {
+                    Some(("failed", skin::CORAL))
+                }
                 Evidence::Unavailable | Evidence::Asleep | Evidence::Unnoticed => Some(("unavailable", skin::IVORY)),
                 Evidence::Queued => Some(("pending", skin::AMBER)),
                 Evidence::Received | Evidence::Placed(_) | Evidence::Rolled(_) => Some(("placement", skin::SAGE)),
@@ -1559,7 +1608,17 @@ fn apply_feedback(world: &mut World, availability: [bool; 7], evidence: [Evidenc
             img.color = color;
         }
     }
-    let ev_labels = evidence.map(Evidence::label);
+    let mut ev_labels = evidence.map(Evidence::label);
+    // A dimmed button needs a live explanation, not a fabricated failure marker.
+    let toy = Action::Toy.index();
+    let toy_hint = match selected_ball {
+        Some(false) => Some("Roll unavailable"),
+        None if !availability[toy] && world.resource::<DockLabelCache>().button_target.is_some() => {
+            Some("No toy available")
+        }
+        _ => None,
+    };
+    ev_labels[toy] = toy_hint.or(ev_labels[toy]);
     if world.resource::<DockLabelCache>().evidence != Some(ev_labels) {
         let mut cache = world.resource_mut::<DockLabelCache>();
         let target_changed = cache.evidence.is_none();
@@ -1567,6 +1626,10 @@ fn apply_feedback(world: &mut World, availability: [bool; 7], evidence: [Evidenc
         let target = cache.button_target.clone();
         for (tip, mut text) in world.query::<(&CareTooltip, &mut Text)>().iter_mut(world) {
             let i = tip.0.index();
+            if let (Action::Toy, Some(hint)) = (tip.0, toy_hint) {
+                set_text_if_changed(&mut text, hint);
+                continue;
+            }
             let lbl = match (tip.0, evidence[i]) {
                 (Action::Food, Evidence::Placed(_)) => "Food placed".to_owned(),
                 (Action::Scold | Action::Slap, _) => {

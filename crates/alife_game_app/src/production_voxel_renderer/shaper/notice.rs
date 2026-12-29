@@ -271,7 +271,11 @@ pub(in crate::production_voxel_renderer) fn fade(
         // A station notice hides the care banner. Give it back as soon as
         // the player follows the guide, picks something up or switches tools.
         let superseded = match &n.kind {
-            Kind::Workshop => false,
+            Kind::Workshop => {
+                tray.active()
+                    || ctx.ux.as_ref().is_some_and(|u| u.show_help)
+                    || ctx.menu.as_deref().is_some_and(menu::captures_input_state)
+            }
             Kind::History => !tray.active() || tray.down || tray.stroke,
             Kind::Placement { tool, blocked } => {
                 !tray.active()
@@ -296,6 +300,31 @@ pub(in crate::production_voxel_renderer) fn fade(
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn workshop_notice_yields_when_the_player_follows_its_guide_or_reopens_shaper() {
+        let mut w = World::new();
+        w.init_resource::<Time<Real>>();
+        w.init_resource::<Tray>();
+        w.init_resource::<hearthling::ferracotta::kiln::Kiln>();
+        w.insert_resource(care_dock::tests::ux());
+        let visible = |w: &mut World| {
+            w.run_system_once(fade).unwrap();
+            w.query::<&Notice>().iter(w).next().is_some()
+        };
+        show(&mut w.commands(), "Draft kept for this session. Use ? > Island > Find draft.");
+        w.flush();
+        assert!(visible(&mut w));
+        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
+        assert!(!visible(&mut w));
+        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = false;
+        assert!(!visible(&mut w));
+        show(&mut w.commands(), "Studio 3% built. Resume or open Shaper to keep building.");
+        w.flush();
+        assert!(visible(&mut w));
+        w.resource_mut::<Tray>().open = true;
+        assert!(!visible(&mut w));
+    }
 
     #[test]
     fn placement_stays_visible_after_a_click_then_yields_to_a_new_tool() {

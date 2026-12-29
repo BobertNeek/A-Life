@@ -335,6 +335,172 @@ mod find_awake {
 }
 
 #[test]
+fn bio_lens_labels_follow_contract_inputs_and_raw_readings() {
+    let mut row = sample_row();
+    let d = &mut row.biochemistry.homeostasis.drives;
+    d.hunger = 0.01;
+    d.pain = 0.02;
+    d.temperature_stress = 0.03;
+    d.fatigue = 0.04;
+    d.fear = 0.05;
+    d.loneliness = 0.06;
+    d.curiosity = 0.07;
+    d.brain_atp = 0.08;
+    d.reproductive_drive = 0.09;
+    d.extension[0] = 0.10;
+    let h = &mut row.biochemistry.homeostasis.hormones;
+    h.adrenaline = 0.12;
+    h.cortisol = 0.13;
+    h.dopamine = 0.14;
+    h.oxytocin = 0.15;
+    h.serotonin = 0.16;
+    // Contract order, independent of the drawer's priority order.
+    let expected = [
+        ("Hunger", "Drive"),
+        ("Pain", "Drive"),
+        ("Temperature stress", "Stress"),
+        ("Fatigue", "Drive"),
+        ("Fear", "Drive"),
+        ("Loneliness", "Drive"),
+        ("Curiosity", "Drive"),
+        ("Brain fuel (ATP)", "Fuel"),
+        ("Mating drive", "Drive"),
+        ("Boredom", "Drive"),
+        ("Retired slot", "Reserved"),
+        ("Adrenaline", "Hormone"),
+        ("Cortisol", "Hormone"),
+        ("Dopamine", "Hormone"),
+        ("Oxytocin", "Hormone"),
+        ("Serotonin", "Hormone"),
+    ];
+    for (i, (name, kind)) in expected.into_iter().enumerate() {
+        let id = format!("n{}", 256 + i);
+        let ch = BIO_CHANNELS.into_iter().find(|ch| ch.label().1 == id).unwrap();
+        assert_eq!(ch.label(), (name, id.as_str(), kind));
+        let value = ch.value(&row);
+        if i == 10 {
+            assert_eq!(value, None);
+            assert_eq!(ch.reading(value), "n266");
+        } else {
+            assert_eq!(value, Some((i + 1) as f32 / 100.0));
+            assert_eq!(ch.reading(value), format!("0.{:02}", i + 1));
+        }
+    }
+    for v in [f32::NAN, -0.1, 1.1] {
+        row.biochemistry.homeostasis.drives.temperature_stress = v;
+        assert_eq!(BioChannel::Temp.reading(BioChannel::Temp.value(&row)), "N/A");
+    }
+    assert_eq!(BioChannel::Temp.reading(Some(0.0)), "0.00");
+    assert_eq!(BioChannel::Temp.reading(Some(1.0)), "1.00");
+}
+
+fn bio_lens_app(size: Vec2) -> App {
+    let mut app = care_dock::tests::layout_app(size);
+    let mut live = with_needs(|id, bio| {
+        bio.homeostasis.drives.hunger = if id == OrganismId(1) { 0.31 } else { 0.64 };
+    });
+    let id = live.entity_id("agent").unwrap();
+    live.rename_agent(id, "Long name for a wee Hearthling").unwrap();
+    let w = app.world_mut();
+    w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&live).unwrap());
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(id),
+        tile: None,
+        chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(0, 0)),
+    });
+    spawn(w);
+    w.resource_mut::<HudInput>().bio_lens_open = true;
+    sync(w);
+    app
+}
+
+#[test]
+fn bio_lens_compact_rows_clear_the_card_strip_and_dock() {
+    use bevy::ui::UiGlobalTransform;
+    for (size, height, row_height) in
+        [(Vec2::new(640., 360.), 198., 19.), (Vec2::new(640., 335.), 182., 17.), (Vec2::new(360., 640.), 198., 19.)]
+    {
+        let mut app = bio_lens_app(size);
+        let w = app.world_mut();
+        // UiSurface has no font atlas. Reserve the widest label and a 1.00 reading.
+        for (text, mut node, value) in w.query::<(&Text, &mut Node, Has<BioLensValue>)>().iter_mut(w) {
+            if value {
+                node.min_width = px(27);
+            } else if text.0 == "Temperature stress" {
+                node.min_width = px(108);
+            } else if text.0 == "Mating drive" {
+                node.min_width = px(80);
+            }
+        }
+        app.update();
+        let w = app.world_mut();
+        let bounds = |(n, t): (&ComputedNode, &UiGlobalTransform)| {
+            Rect::from_center_size(t.affine().transform_point2(Vec2::ZERO), n.size())
+        };
+        let drawer =
+            bounds(w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<BioLensDrawer>>().single(w).unwrap());
+        let card = bounds(w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<Card>>().single(w).unwrap());
+        assert_eq!(drawer.size(), Vec2::new(268., height));
+        assert!(drawer.min.x >= 0. && drawer.max.x <= size.x && drawer.min.y >= 55.);
+        assert!(drawer.max.y <= size.y - care_dock::dock_top_from_bottom(w, size));
+        assert!(drawer.intersect(card).is_empty());
+        assert_eq!(w.query_filtered::<&Text, With<NameText>>().single(w).unwrap().0, "Long name for a wee Hearthling");
+        let mut cells = Vec::new();
+        for (cell, node, pose) in w.query::<(&BioLensCell, &ComputedNode, &UiGlobalTransform)>().iter(w) {
+            let rect = bounds((node, pose));
+            assert!(rect.min.cmpge(drawer.min).all() && rect.max.cmple(drawer.max).all());
+            assert!(rect.width() >= if cell.0 == BioChannel::Temp { 138. } else { 110. });
+            assert_eq!(rect.height(), row_height);
+            assert!(cells.iter().all(|other| rect.intersect(*other).is_empty()));
+            cells.push(rect);
+        }
+        assert_eq!(cells.len(), 16);
+    }
+}
+
+#[test]
+fn bio_lens_hover_blocks_world_input_and_clears_on_stale_selection() {
+    let mut app = bio_lens_app(Vec2::new(640., 360.));
+    let w = app.world_mut();
+    w.init_resource::<ButtonInput<MouseButton>>();
+    let drawer = w.query_filtered::<Entity, With<BioLensDrawer>>().single(w).unwrap();
+    let detail = w.query_filtered::<Entity, With<BioLensDetail>>().single(w).unwrap();
+    let cell = w.query::<(Entity, &BioLensCell)>().iter(w).find(|(_, c)| c.0 == BioChannel::Hunger).unwrap().0;
+    let value = w.query::<(Entity, &BioLensValue)>().iter(w).find(|(_, c)| c.0 == BioChannel::Hunger).unwrap().0;
+    assert_eq!(w.get::<Text>(value).unwrap().0, "0.31");
+    w.entity_mut(cell).insert((InheritedVisibility::VISIBLE, UiPointer::Hovered));
+    sync(w);
+    collect_input(w);
+    assert_eq!(w.get::<Text>(detail).unwrap().0, "n256 · Drive");
+    assert!(w.resource::<HudInput>().pointer);
+    w.entity_mut(cell).insert(UiPointer::None);
+    sync(w);
+    assert_eq!(w.get::<Text>(detail).unwrap().0, BIO_HINT);
+    w.entity_mut(cell).insert(UiPointer::Pressed);
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    collect_input(w);
+    let input = w.resource::<HudInput>();
+    assert!(input.pointer && input.held && input.action.is_none());
+    let other = w
+        .resource::<LiveBrainPresentationFrameResource>()
+        .current
+        .organisms()
+        .find(|r| r.organism_id == OrganismId(2))
+        .unwrap()
+        .world_entity_id;
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected.as_mut().unwrap().stable_id = Some(other);
+    sync(w);
+    assert_eq!(w.get::<Text>(value).unwrap().0, "0.64");
+    w.remove_resource::<LiveBrainPresentationFrameResource>();
+    sync(w);
+    assert_eq!(w.get::<Visibility>(drawer), Some(&Visibility::Hidden));
+    assert!(w.get::<AccessibilityNode>(drawer).unwrap().is_hidden());
+    assert_eq!(w.get::<UiPointer>(cell), Some(&UiPointer::None));
+    assert_eq!(w.get::<Text>(detail).unwrap().0, BIO_HINT);
+}
+
+#[test]
 fn gameplay_hud_layout_footprint_and_bio_lens_drawer_work() {
     let size = Vec2::new(1920.0, 1080.0);
     let mut app = care_dock::tests::layout_app(size);

@@ -207,6 +207,13 @@ impl Tending {
         if self.plants.is_empty() {
             return None;
         }
+        if self.dry {
+            let status = self.root.as_ref().map_or_else(
+                || "Pond plants need water".to_owned(),
+                |root| format!("{} / Dry at {}%", root.name, self.percent),
+            );
+            return Some(format!("{status}\nSculpt / Water or Spring"));
+        }
         if let Some(drop) = self.dropped {
             use FoodVariety::*;
             let outcome = match drop.variety {
@@ -319,6 +326,8 @@ impl WheelInput<'_, '_> {
         true
     }
 }
+
+const WIDTH_TIP: &str = "Brush width   [  ]";
 
 pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     use Style::*;
@@ -501,7 +510,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     } else if t.tab == Tab::Paths || t.tool == Tool::Brush(Brush::Restore) {
         // A finish covers the whole brush. Paint strength and softness have
         // no effect on laying or erasing it, or on a full terrain reset.
-        let tip = "Brush width   [  ]";
+        let tip = WIDTH_TIP;
         add(8., 146., 76., 33., Caption, "Width", "", None, false, "");
         add(84., 146., 33., 33., Button, "", "minus", Some(Action::Radius(-1.)), false, tip);
         add(117., 146., 76., 33., Caption, &format!("{:.1} m", 2. * t.radius), "", None, false, "");
@@ -510,7 +519,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     } else {
         let grow = t.tab == Tab::Grow;
         for (x, caption, down, up) in [
-            (7., format!("{:.1} m", t.radius), Action::Radius(-1.), Action::Radius(1.)),
+            (7., format!("{:.1} m", 2. * t.radius), Action::Radius(-1.), Action::Radius(1.)),
             (139., format!("{:.0}%", 100. * t.power), Action::Power(-1.), Action::Power(1.)),
         ] {
             if matches!(down, Action::Power(_)) && t.tool == Tool::Brush(Brush::Ramp) {
@@ -522,7 +531,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
                 continue;
             }
             let tip = if x < 10. {
-                "Brush radius   [  ]"
+                WIDTH_TIP
             } else if grow {
                 "Plant density"
             } else {
@@ -928,6 +937,27 @@ mod tests {
             let t = app.world().resource::<Tray>();
             assert!(!t.alternate);
             assert_eq!(hint(t), reason);
+        }
+    }
+
+    #[test]
+    fn switching_brush_tabs_keeps_the_same_width_on_the_dial() {
+        let mut tray = Tray { open: true, ..default() };
+        for (step, width) in [(0., "2.8 m"), (1., "3.8 m"), (-100., "1.5 m"), (100., "48.0 m")] {
+            tray.act(Action::Tab(Tab::Paths));
+            tray.act(Action::Radius(step));
+            for tab in [Tab::Paths, Tab::Grow, Tab::Sculpt] {
+                tray.act(Action::Tab(tab));
+                for size in [Vec2::new(640., 360.), Vec2::new(1920., 1080.)] {
+                    let tiles = layout(&tray, size);
+                    assert!(tiles.iter().any(|tile| tile.label == width));
+                    assert_eq!(tiles.iter().filter(|tile| tile.tip == WIDTH_TIP).count(), 2);
+                }
+            }
+            // Broaden or shrink a terrain stroke, then resume the same path.
+            tray.act(Action::Radius(if step > 0. { -1. } else { 1. }));
+            tray.act(Action::Tab(Tab::Paths));
+            assert!(layout(&tray, Vec2::new(1280., 720.)).iter().any(|tile| tile.label == width));
         }
     }
 

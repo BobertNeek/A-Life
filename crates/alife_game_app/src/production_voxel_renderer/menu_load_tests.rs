@@ -83,7 +83,7 @@ fn confirmed_startup_load_releases_input_and_respects_pause() {
     }
 }
 
-fn frame(app: &mut App, codes: &[KeyCode], repeat: bool) {
+pub(super) fn frame(app: &mut App, codes: &[KeyCode], repeat: bool) {
     let window = app
         .world_mut()
         .query_filtered::<Entity, With<PrimaryWindow>>()
@@ -314,6 +314,41 @@ mod quit_with_composer {
         assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused);
         assert!(app.should_exit().is_none());
     }
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn earlier_completion_cannot_acknowledge_a_rejected_save() {
+    use crate::GpuManualCheckpointStatus as Status;
+    use save_feedback::{SaveBannerKind, SaveFeedbackState, SaveStatusTransition};
+
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let mut ui = ux();
+    ui.ui_settings_path = scratch.path().join("player.json");
+    let destination = scratch.path().join("island.json");
+    let checkpoint_tick = alife_core::Tick(7);
+    let queued = Status::Queued { destination: destination.clone(), checkpoint_tick: alife_core::Tick(6) };
+    let resumed = Status::Queued { destination: destination.clone(), checkpoint_tick };
+    let complete = Status::Complete { destination, checkpoint_tick };
+    assert_eq!(ui.poll_gpu_runtime_save_status(&queued), SaveStatusTransition::Pending);
+
+    // Invalid profile settings fail before dispatch, leaving the first request in flight.
+    ui.settings.validation_receipt.clear();
+    assert!(!save(&mut ui, None));
+    assert_eq!(ui.last_action, "UX settings save failed");
+    let error = ui.last_error.clone().unwrap();
+    let mut feedback = SaveFeedbackState::default();
+    feedback.mark_failed(&ui.last_action, Some(&error));
+    // Finishing a pending sleep journal can start the original checkpoint at a later tick.
+    let transition = ui.poll_gpu_runtime_save_status(&resumed);
+    assert_eq!(feedback.apply_transition(transition, &ui.last_action, ui.last_error.as_deref()), None);
+    assert_eq!(feedback.kind, SaveBannerKind::Failed);
+    let transition = ui.poll_gpu_runtime_save_status(&complete);
+    assert_eq!(feedback.apply_transition(transition, &ui.last_action, ui.last_error.as_deref()), None);
+    assert_eq!(feedback.kind, SaveBannerKind::Failed);
+    assert_eq!(ui.last_error, Some(error));
+    assert_eq!(ui.gpu_runtime_state.last_safe_checkpoint.world_tick, checkpoint_tick);
+    assert_eq!(ui.last_manual_checkpoint_status.as_ref(), Some(&complete));
 }
 
 #[cfg(feature = "gpu-runtime")]

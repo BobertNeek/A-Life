@@ -3,7 +3,7 @@ mod field_camera;
 mod garden_survey;
 pub(super) mod island_map;
 #[cfg(feature = "gpu-runtime")]
-mod native_close;
+pub(super) mod native_close;
 #[cfg(all(test, feature = "production-voxel-frontend"))]
 mod native_close_playtest;
 pub(super) mod sanctuary;
@@ -443,6 +443,7 @@ impl MenuState {
         #[cfg(feature = "gpu-runtime")]
         {
             self.quit = None;
+            ux.manual_save_rejected = true;
         }
         ux.last_error = Some(message);
         if persistence == QuitPersistence::Stopped {
@@ -1541,7 +1542,7 @@ pub(crate) fn handle_input(world: &mut World) {
 fn handle_input_with_availability(world: &mut World, availability: LoadAvailability) {
     let before = world.resource::<MenuState>().screen;
     if world.contains_resource::<sanctuary::Shelf>() {
-        sanctuary::prepare(world);
+        sanctuary::prepare_for_input(world);
     }
     let primary = world
         .query_filtered::<(Entity, &Window), With<PrimaryWindow>>()
@@ -1786,7 +1787,15 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
     }
     island_map::handle(world, &mut outcome, focused, left_pressed, cursor);
     if world.contains_resource::<sanctuary::Shelf>() {
-        sanctuary::handle(world, before, &mut outcome, availability, focused && !conversation_open, shortcuts);
+        sanctuary::handle(
+            world,
+            before,
+            selected_before,
+            &mut outcome,
+            availability,
+            focused && !conversation_open,
+            shortcuts,
+        );
     }
     #[cfg(feature = "gpu-runtime")]
     if before != world.resource::<MenuState>().screen
@@ -1893,6 +1902,11 @@ pub(super) fn save(
     #[cfg(feature = "gpu-runtime")] runtime: Option<&mut crate::GpuLiveBrainRuntime>,
 ) -> bool {
     ux.persist_ui_settings();
+    #[cfg(feature = "gpu-runtime")]
+    {
+        // Only an accepted checkpoint request can supersede a failed submission.
+        ux.manual_save_rejected = true;
+    }
     if ux.last_error.is_some() {
         return false;
     }
@@ -2403,11 +2417,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
                     node.flex_direction = FlexDirection::Column; node.flex_wrap = FlexWrap::NoWrap;
                     node.row_gap = Val::Px(6.0); node.overflow = Overflow::clip();
                 }
-                Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete => {
-                    let (p, g) = (UiRect::all(Val::Px(if size.y < 300.0 { 7.0 } else { 21.0 })), Val::Px(if size.y < 300.0 { 6.0 } else { 14.0 }));
-                    if node.padding != p { node.padding = p; }
-                    if node.row_gap != g { node.row_gap = g; }
-                }
+                Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete => {}
                 s if s.illustrated() => {
                     if s == Screen::Garden {
                         node.width = Val::Px(garden_width);
@@ -2450,10 +2460,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
             }
         } else if let Some(b) = button {
             match b.screen {
-                Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete => {
-                    let h = Val::Px(if size.y < 300.0 { 29.0 } else { 36.0 });
-                    if node.height != h { node.height = h; }
-                }
+                Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete => {}
                 Screen::Closed | Screen::Map | Screen::Settings => {
                     if b.screen == Screen::Closed && b.action == Action::Open {
                         node.right = Val::Px(16.0 + inset_x); node.top = Val::Px(16.0 + inset_y);

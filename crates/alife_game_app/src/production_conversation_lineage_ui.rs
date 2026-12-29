@@ -66,6 +66,7 @@ mod bubbles;
 pub(crate) mod composer;
 pub(crate) mod kinship;
 mod naming;
+pub(crate) use naming::rename_pressed;
 
 const MAX_TYPED_CHARS: usize = 512;
 const MAX_COHORT_SIZE: usize = 16;
@@ -695,6 +696,25 @@ impl ProductionConversationLineageUiState {
 
     pub const fn blocks_world_shortcuts(&self) -> bool {
         self.captures_menu_input() || self.name_pointer_capture
+    }
+    // The dock can store a held item before the composer sees the first typed character.
+    // An open food picker still owns Enter to confirm its choice.
+    pub(crate) fn blocks_dock_input(&self, world: &World, feed_open: bool) -> bool {
+        if self.blocks_world_shortcuts() {
+            return true;
+        }
+        let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() else { return false };
+        if keys.get_just_pressed().next().is_none() || crate::production_voxel_renderer::system_chord(keys) {
+            return false;
+        }
+        let rename = keys.just_pressed(KeyCode::F2)
+            && world
+                .get_resource::<Fvr03ProductionVoxelSelectionResource>()
+                .and_then(|s| s.selected)
+                .is_some_and(|s| s.kind == StableVoxelRefKind::Creature && s.stable_id.is_some());
+        rename
+            || (!feed_open
+                && settings_runtime::is_action_just_pressed(world.get_resource(), keys, GameAction::OpenSpeech))
     }
     pub(crate) const fn captures_menu_input(&self) -> bool {
         self.input_open || self.lineage_open || self.input_capture_held || self.family_open || self.family_capture

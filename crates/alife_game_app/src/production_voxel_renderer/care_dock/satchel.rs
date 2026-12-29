@@ -175,6 +175,11 @@ fn entry(world: &World, item: &alife_world::StoredItem) -> Entry {
         Some(Care::LeafBoat) => ("Leaf boat", "Toy", "toy"),
         Some(Care::Lantern) => ("Camp lantern", "Tool", "tool"),
         Some(Care::Nest) => ("Woven nest", "Tool", "tool"),
+        None if item.object.kind == WorldObjectKind::Ball
+            && alife_world::is_player_plaything_label(&item.object.label) =>
+        {
+            ("Offered ball", "Care dock toy", "toy")
+        }
         _ if item.object.kind == WorldObjectKind::Ball => ("Stitched ball", "Toy", "toy"),
         _ if item.object.kind == WorldObjectKind::Food => {
             let variety = item.food.map(|f| f.visible_variety());
@@ -341,7 +346,13 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
 #[cfg(feature = "gpu-runtime")]
 fn take_hint(scene: &alife_world::HeadlessWorld, id: WorldEntityId) -> Option<&'static str> {
     use alife_world::FoodVariety::{Fruit, LanternPear};
-    match scene.entity(id)?.kind {
+    let object = scene.entity(id)?;
+    match object.kind {
+        WorldObjectKind::Ball
+            if scene.island_care(id).is_none() && alife_world::is_player_plaything_label(&object.label) =>
+        {
+            Some("Click clear ground to set it down. Right-drag the ball, then release to roll.")
+        }
         WorldObjectKind::Food
             if scene.ecology().orchard_beds.iter().any(|bed| bed.last_fruit == Some(id) && !bed.offered)
                 && scene.island_food(id).is_none_or(|f| matches!(f.visible_variety(), Fruit | LanternPear))
@@ -749,6 +760,54 @@ mod tests {
         assert_eq!(food_detail(VenomPuffShroom, Fresh, 1, ""), "Causes discomfort");
         assert_eq!(food_detail(VenomPuffShroom, Fresh, 1, " left"), "Causes discomfort");
         assert_eq!(food_detail(LanternPear, Composted, 1, " left"), "Spoiled");
+    }
+
+    #[test]
+    fn satchel_distinguishes_the_offered_ball_from_island_toys() {
+        use alife_world::island_dressing::IslandCareKind;
+        let mut scene = super::super::tests::authoritative_world();
+        scene.enable_island_v2_for_new_game().unwrap();
+        let offered = scene.offer_player_play(OrganismId(1)).unwrap();
+        let care = &scene.island_dressing_state().unwrap().care;
+        let island_toy = |kind| care.iter().find_map(|(&id, c)| (c.kind == kind).then_some(WorldEntityId(id))).unwrap();
+        let ball = island_toy(IslandCareKind::Ball);
+        let wheel = island_toy(IslandCareKind::BellWheel);
+        for id in [ball, wheel, offered] {
+            scene.begin_player_hold(id).unwrap();
+            scene.store_held_item(id).unwrap();
+        }
+        let mut app = super::super::tests::layout_app(Vec2::new(640., 360.));
+        let w = app.world_mut();
+        w.resource_mut::<State>().drawer.open = true;
+        sync_stored(w, &scene.island_dressing_state().unwrap().satchel);
+        for (id, expected) in [
+            (offered, "Take Offered ball. Care dock toy."),
+            (ball, "Take Stitched ball. Toy."),
+            (wheel, "Take Bell wheel. Toy."),
+        ] {
+            let (_, label) =
+                w.query::<(&Button, &AccessibilityNode)>().iter(w).find(|(b, _)| **b == Button::Take(id)).unwrap();
+            assert_eq!(label.label(), Some(expected));
+        }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn only_a_retrieved_offer_explains_setting_down_and_rolling() {
+        let mut scene = super::super::tests::authoritative_world();
+        scene.enable_island_v2_for_new_game().unwrap();
+        for (label, offered) in [(alife_world::PLAYER_PLAYTHING_LABELS[3], true), ("player-plaything-extra", false)] {
+            let id = scene.spawn_toy(label, Vec3f::new(97.5, 0., 186.5), true).unwrap();
+            scene.begin_player_hold(id).unwrap();
+            scene.store_held_item(id).unwrap();
+            assert_eq!(take_hint(&scene, id), None);
+            scene.take_stored_item(id, None).unwrap();
+            assert_eq!(
+                take_hint(&scene, id),
+                offered.then_some("Click clear ground to set it down. Right-drag the ball, then release to roll.")
+            );
+            scene.store_held_item(id).unwrap();
+        }
     }
 
     #[cfg(feature = "gpu-runtime")]

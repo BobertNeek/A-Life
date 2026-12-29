@@ -95,6 +95,137 @@ fn key(code: KeyCode, text: Option<&str>, repeat: bool) -> KeyboardInput {
 }
 
 #[test]
+fn opening_name_or_speech_with_x_does_not_also_use_the_satchel() {
+    let mut app = care_dock::tests::layout_app(Vec2::new(1280., 720.));
+    let w = app.world_mut();
+    w.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(w).unwrap().focused = true;
+    w.init_resource::<ButtonInput<MouseButton>>();
+    w.init_resource::<ProductionConversationLineageUiState>();
+    w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(WorldEntityId(1)),
+        chunk: alife_world::VoxelChunkCoord::new(0, 0),
+        tile: None,
+    });
+    for opener in [None, Some(KeyCode::F2), Some(KeyCode::Enter), Some(KeyCode::NumpadEnter)] {
+        let mut keys = ButtonInput::default();
+        for code in opener.into_iter().chain([KeyCode::KeyX]) {
+            keys.press(code);
+            keys.release(code);
+        }
+        w.insert_resource(keys);
+        care_dock::collect_input(w);
+        // Probe before sync can hide the drawer. Only an open satchel consumes Escape here.
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::Escape);
+        w.insert_resource(keys);
+        care_dock::collect_input(w);
+        assert_eq!(w.resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::Escape), opener.is_some(), "{opener:?}");
+    }
+}
+
+#[test]
+fn pointer_typing_reserves_shortcuts_and_keeps_only_text_after_the_click() {
+    use crate::production_voxel_renderer::status_hud;
+    use bevy::input::mouse::MouseButtonInput;
+    let live = world();
+    let selected = Some(StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: live.entity_id("founder"),
+        chunk: alife_world::VoxelChunkCoord::new(0, 0),
+        tile: None,
+    });
+    for index in 0..3 {
+        let mut app = care_dock::tests::layout_app(Vec2::new(1920., 1080.));
+        let w = app.world_mut();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.init_resource::<ButtonInput<KeyCode>>();
+        w.init_resource::<Messages<WindowEvent>>();
+        w.init_resource::<ProductionConversationLineageUiState>();
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&live).unwrap());
+        w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = selected;
+        let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+        w.get_mut::<Window>(window).unwrap().focused = true;
+        let controls = care_dock::tests::editor_controls(w);
+        let button = controls[index];
+        assert!(shown(w, button));
+        composer::spawn(w);
+        // A stale press as the window loses focus must not start an editor.
+        w.get_mut::<Window>(window).unwrap().focused = false;
+        w.entity_mut(button).insert((UiPointer::Pressed, InheritedVisibility::VISIBLE));
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
+        status_hud::collect_input(w);
+        care_dock::collect_input(w);
+        assert_eq!(collect_opening(w), None);
+        assert!(!w.resource::<ProductionConversationLineageUiState>().input_open && !care_dock::tests::picker_open(w));
+        let release = |w: &mut World| {
+            w.entity_mut(button).insert(UiPointer::None);
+            w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+            w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+            status_hud::collect_input(w);
+            care_dock::collect_input(w);
+            composer::collect_input(w);
+        };
+        w.get_mut::<Window>(window).unwrap().focused = true;
+        release(w);
+
+        // Supply the post-picking control and button states, plus the ordered
+        // window stream that distinguishes text before and after the press.
+        w.entity_mut(button).insert(UiPointer::Pressed);
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        for (code, text) in [(KeyCode::KeyB, "b"), (KeyCode::KeyX, "x"), (KeyCode::KeyE, "e"), (KeyCode::KeyU, "u")] {
+            if code == KeyCode::KeyX {
+                w.write_message(WindowEvent::MouseButtonInput(MouseButtonInput {
+                    window,
+                    button: MouseButton::Left,
+                    state: ButtonState::Pressed,
+                }));
+            }
+            w.resource_mut::<ButtonInput<KeyCode>>().press(code);
+            w.write_message(WindowEvent::KeyboardInput(KeyboardInput { window, ..key(code, Some(text), false) }));
+        }
+        status_hud::collect_input(w);
+        care_dock::collect_input(w);
+        // Inspect before sync hides any accidental satchel or basket.
+        assert!(!care_dock::tests::picker_open(w), "control {index}");
+        if button == controls[2] {
+            assert_eq!(collect_opening(w), Some(false));
+            // Substitute only the runtime's identity-checked draft.
+            open(&mut w.resource_mut::<ProductionConversationLineageUiState>(), draft(&live, Some(false)));
+            sync_ime_window(w);
+            collect_ordered_input(w);
+            assert!(!edit(
+                &mut w.resource_mut::<ProductionConversationLineageUiState>(),
+                &ButtonInput::default(),
+                [].iter(),
+                None
+            ));
+        } else {
+            assert!(w.resource::<care_dock::State>().speech_opened);
+            composer::collect_input(w);
+        }
+        let state = w.resource::<ProductionConversationLineageUiState>();
+        assert_eq!(state.input, "xeu", "control {index}");
+        assert!(state.blocks_world_shortcuts());
+        assert_eq!(w.resource::<Fvr03ProductionVoxelSelectionResource>().selected, selected);
+
+        release(w);
+        let mut state = w.resource_mut::<ProductionConversationLineageUiState>();
+        assert_eq!(state.input, "xeu", "replayed opening text");
+        if state.naming.is_some() {
+            cancel(&mut state);
+        } else {
+            composer::apply_controls(&mut state, &ButtonInput::default(), Some(composer::Control::Cancel));
+        }
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
+        status_hud::collect_input(w);
+        care_dock::collect_input(w);
+        assert!(care_dock::tests::picker_open(w), "fresh X after closing control {index}");
+    }
+}
+
+#[test]
 fn naming_keyboard_pointer_validation_and_cancel_contracts() {
     for enter in [KeyCode::Enter, KeyCode::NumpadEnter] {
         let mut w = world();

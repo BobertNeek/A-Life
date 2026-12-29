@@ -86,11 +86,18 @@ impl SurveyMap {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Hit {
+    pub tile: VoxelTileCoord,
+    pub uv: Vec2,
+    pub overview: bool,
+}
+
 pub(super) fn pick(
     plots: &[(VoxelTileCoord, OrchardStage)],
     selected: Option<VoxelTileCoord>,
     normalized: Vec2,
-) -> Option<VoxelTileCoord> {
+) -> Option<Hit> {
     let map = SurveyMap::new(plots, selected);
     let p = (normalized + Vec2::splat(0.5)) * SIZE;
     let overview = map.overview.filter(|_| p.x < STRIP);
@@ -100,10 +107,15 @@ pub(super) fn pick(
             let (pos, radius) =
                 if let Some(view) = overview { (view.pin(*tile), 10.) } else { (map.detailed_pin(*tile)?, 13.) };
             let distance = p.distance_squared(pos.as_vec2());
-            (distance <= radius * radius).then_some((distance, *tile))
+            (distance <= radius * radius).then_some((distance, *tile, pos))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, t)| t)
+        .map(|(_, tile, pos)| Hit {
+            tile,
+            // Centre the overlay on the painted texel, without changing the hit test.
+            uv: (pos.as_vec2() + Vec2::splat(0.5)) / SIZE,
+            overview: overview.is_some(),
+        })
 }
 
 fn rgba(c: [u8; 3]) -> Rgba<u8> {
@@ -272,6 +284,19 @@ mod tests {
         pixel.as_vec2() / SIZE - Vec2::splat(0.5)
     }
 
+    fn check_pin(
+        beds: &[(VoxelTileCoord, OrchardStage)],
+        selected: Option<VoxelTileCoord>,
+        tile: VoxelTileCoord,
+        pixel: IVec2,
+        overview: bool,
+    ) {
+        let hit = pick(beds, selected, aim(pixel)).unwrap();
+        assert_eq!(hit.tile, tile);
+        assert_eq!(hit.overview, overview);
+        assert_eq!(hit.uv, (pixel.as_vec2() + Vec2::splat(0.5)) / SIZE);
+    }
+
     #[test]
     fn island_orchard_and_distant_new_seeds_are_individually_selectable() {
         let beds = plots(&[
@@ -300,7 +325,7 @@ mod tests {
                 assert_eq!(map.detail.center, first.detail.center);
                 for &(tile, _) in group {
                     let pixel = map.detailed_pin(tile).expect("whole neighbourhood in view");
-                    assert_eq!(pick(&beds, selected, aim(pixel)), Some(tile));
+                    check_pin(&beds, selected, tile, pixel, false);
                     assert!(map.detail.position(pixel.as_vec2()).distance(point(tile)) <= map.detail.units);
                     for &(next, _) in group {
                         if next != tile {
@@ -310,10 +335,27 @@ mod tests {
                 }
                 for &(tile, _) in other {
                     assert!(map.detailed_pin(tile).is_none());
-                    assert_eq!(pick(&beds, selected, aim(all.pin(tile))), Some(tile));
+                    check_pin(&beds, selected, tile, all.pin(tile), true);
                 }
                 assert_eq!(pick(&beds, selected, aim(IVec2::new(42, 108))), None);
             }
+        }
+    }
+
+    #[test]
+    fn overlapping_overview_targets_change_at_the_nearest_pin_boundary() {
+        let beds = plots(&[(100, 182), (119, 86), (122, 86)]);
+        let selected = Some(beds[0].0);
+        let all = SurveyMap::new(&beds, selected).overview.unwrap();
+        let [left, right] = [beds[1].0, beds[2].0].map(|tile| all.pin(tile).as_vec2());
+        assert!(left.distance(right) < 10.);
+        let middle = (left + right) * 0.5;
+        for (dx, i, pin) in [(-0.25, 1, left), (0.25, 2, right)] {
+            let cursor = (middle + Vec2::X * dx) / SIZE - Vec2::splat(0.5);
+            let hit = pick(&beds, selected, cursor).unwrap();
+            assert_eq!(hit.tile, beds[i].0);
+            assert_eq!(hit.uv, (pin + Vec2::splat(0.5)) / SIZE);
+            assert!(hit.overview);
         }
     }
 
@@ -325,7 +367,7 @@ mod tests {
             let map = SurveyMap::new(beds, None);
             assert!(map.overview.is_none());
             for &(tile, _) in beds {
-                assert_eq!(pick(beds, None, aim(map.detailed_pin(tile).unwrap())), Some(tile));
+                check_pin(beds, None, tile, map.detailed_pin(tile).unwrap(), false);
             }
             assert_eq!(pick(beds, None, aim(IVec2::ZERO)), None);
         }

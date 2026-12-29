@@ -364,8 +364,21 @@ impl Opening {
 
 #[derive(Component)]
 struct Illustration;
-#[derive(Component)]
-struct Caption;
+#[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
+struct Caption {
+    phase: &'static str,
+    seconds: u32,
+}
+
+impl Caption {
+    fn label(self) -> String {
+        if self.seconds < 3 {
+            format!("{}    •    Shift to skip", self.phase)
+        } else {
+            format!("{}    •    {} s    •    Shift to skip", self.phase, self.seconds)
+        }
+    }
+}
 
 type AlternateWarmToken = (RetainedViewEntity, MeshPipelineKey, CachedRenderPipelineId);
 
@@ -753,6 +766,28 @@ impl Transition {
     }
 }
 
+// Use the same readiness checks for the cover and for entering the draw check.
+// The total number of pipelines is unknown while assets arrive.
+fn loading_assets(
+    island: Option<&IslandAssets>,
+    water: Option<&water_surface::BakedWater>,
+    dressing: Option<&sanctuary_render::Dressing>,
+) -> Option<&'static str> {
+    let island = island?;
+    if !island.spawned {
+        return Some("Loading the island");
+    }
+    if island.v2 {
+        if water.is_none() {
+            return Some("Preparing water");
+        }
+        if dressing.is_some_and(|d| !d.initial_scenes_attached()) {
+            return Some("Placing the village");
+        }
+    }
+    None
+}
+
 // The demo and older worlds have no v2 water or sanctuary. They still need
 // the render thread to confirm opaque draws and a quiet pipeline queue.
 fn initial_draw_check(
@@ -761,16 +796,10 @@ fn initial_draw_check(
     dressing: Option<&sanctuary_render::Dressing>,
     settings: Option<&crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>,
 ) -> u8 {
-    let Some(island) = island else { return CHECK_FINAL };
-    if !island.spawned {
+    if loading_assets(island, water, dressing).is_some() {
         return STREAMING;
     }
-    if !island.v2 {
-        return CHECK_FINAL;
-    }
-    if water.is_none() || dressing.is_some_and(|d| !d.initial_scenes_attached()) {
-        return STREAMING;
-    }
+    let Some(island) = island.filter(|i| i.v2) else { return CHECK_FINAL };
     check_stage_for_mode(desired_alternate_mode(Some(island), settings))
 }
 
@@ -786,7 +815,7 @@ fn reveal(
     keys: Res<ButtonInput<KeyCode>>,
     window: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut picture: Query<(Entity, &mut ImageNode, &mut BackgroundColor), With<Illustration>>,
-    mut caption: Query<&mut TextColor, With<Caption>>,
+    mut caption: Query<(&mut Caption, &mut Text, &mut TextColor)>,
     chunks: Query<(Entity, &TerrainLod), Without<NoFrustumCulling>>,
     mut transition: Local<Transition>,
 ) {
@@ -803,6 +832,8 @@ fn reveal(
         if renderer_benchmark::enabled() && std::env::var("ALIFE_RENDER_SCENERY_TRACE").as_deref() == Ok("observe") {
             return;
         }
+        let initial =
+            Caption { phase: if island.is_some() { "Loading the island" } else { "Loading the world" }, seconds: 0 };
         commands
             .spawn((
                 Name::new("First light"),
@@ -819,13 +850,9 @@ fn reveal(
                 },
             ))
             .with_child((
-                Caption,
+                initial,
                 Node { position_type: PositionType::Absolute, bottom: percent(5), width: percent(100), ..default() },
-                Text::new(if island.is_some() {
-                    "Loading the island    •    Shift to skip"
-                } else {
-                    "Loading the world    •    Shift to skip"
-                }),
+                Text::new(initial.label()),
                 TextLayout::justify(Justify::Center),
                 TextFont::from_font_size(18.),
                 TextColor(Color::srgb(1., 0.93, 0.79)),
@@ -897,8 +924,20 @@ fn reveal(
         if alpha < 1. {
             image.color.set_alpha(alpha);
             bg.0.set_alpha(alpha);
-            if let Ok(mut c) = caption.single_mut() {
-                c.0.set_alpha(alpha);
+        }
+        if let Ok((mut old, mut label, mut color)) = caption.single_mut() {
+            if alpha < 1. {
+                color.0.set_alpha(alpha);
+            } else if transition.fade.is_none() {
+                let current = Caption {
+                    phase: loading_assets(island.as_deref(), water.as_deref(), dressing.as_deref())
+                        .unwrap_or("Preparing views"),
+                    seconds: elapsed as u32,
+                };
+                if old.phase != current.phase || (current.seconds >= 3 && old.seconds != current.seconds) {
+                    label.0 = current.label();
+                    *old = current;
+                }
             }
         }
     }
@@ -944,6 +983,19 @@ mod tests {
         let id = 1000 + recorded.next_id;
         recorded.next_id += 1;
         Ok(CachedRenderPipelineId::new(id))
+    }
+
+    #[test]
+    fn opening_gives_elapsed_time_without_guessing_a_completion_percentage() {
+        let mut caption = Caption { phase: "Preparing views", seconds: 0 };
+        assert_eq!(caption.label(), "Preparing views    •    Shift to skip");
+        caption.seconds = 2;
+        assert!(!caption.label().contains("2 s"));
+        caption.seconds = 3;
+        assert_eq!(caption.label(), "Preparing views    •    3 s    •    Shift to skip");
+        caption.seconds = 46;
+        assert!(caption.label().contains("46 s"));
+        assert_eq!(loading_assets(None, None, None), None);
     }
 
     #[test]

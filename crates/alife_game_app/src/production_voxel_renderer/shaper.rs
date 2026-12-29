@@ -103,6 +103,7 @@ struct Tending {
     plants: Vec<u64>,
     dropped: Option<Landing>,
     percent: u8,
+    dry: bool,
 }
 
 impl Tending {
@@ -132,6 +133,7 @@ impl Tending {
             }
         }
         self.refresh(v);
+        self.check_water(v, world);
         if self.dropped.is_some_and(|drop| !drop.present(world)) {
             self.dropped = None;
         }
@@ -151,6 +153,14 @@ impl Tending {
                 break;
             }
         }
+    }
+
+    fn check_water(&mut self, v: &Village, world: &HeadlessWorld) {
+        self.dry = self.percent < 100
+            && self
+                .plants
+                .iter()
+                .any(|id| v.growth.contains_key(id) && v.pieces.get(id).is_some_and(|p| p.needs_water(world)));
     }
 
     fn refresh(&mut self, v: &Village) {
@@ -178,6 +188,7 @@ pub(super) struct Tray {
     page: usize,
     yaw: f32,
     radius: f32,
+    path_radius: f32,
     power: f32,
     soft: f32,
     grid: bool,
@@ -232,6 +243,7 @@ impl Default for Tray {
             page: 0,
             yaw: 0.,
             radius: 2.8,
+            path_radius: 1.4,
             power: 0.45,
             soft: 0.65,
             grid: false,
@@ -490,7 +502,7 @@ impl Tray {
                     Tab::Sculpt => Tool::Brush(Brush::Raise),
                 };
                 if t == Tab::Paths {
-                    self.radius = 1.4;
+                    self.radius = self.path_radius;
                 }
             }
             Action::Tool(t) => {
@@ -506,7 +518,12 @@ impl Tray {
             Action::Turn(d) => {
                 self.yaw += d * if self.snap { std::f32::consts::PI / 12. } else { 0.045 };
             }
-            Action::Radius(d) => self.radius = (self.radius + d * 0.5).clamp(0.75, 24.),
+            Action::Radius(d) => {
+                self.radius = (self.radius + d * 0.5).clamp(0.75, 24.);
+                if self.tab == Tab::Paths {
+                    self.path_radius = self.radius;
+                }
+            }
             Action::Power(d) => self.power = (self.power + 0.15 * d).clamp(0.1, 3.),
             Action::Soft => self.soft = if self.soft > 0.8 { 0.05 } else { self.soft + 0.3 },
             Action::Grid => self.grid = !self.grid,
@@ -567,9 +584,11 @@ impl Tray {
             point.x = point.x.round();
             point.z = point.z.round();
         }
-        // A sculpt tool shapes the bed, even beside a bridge. Use the height
-        // of the snapped point, not the original hit on the slope or deck.
-        if matches!(self.tool, Tool::Brush(Brush::Level | Brush::Ramp)) {
+        // Keep the clay hand and paint target on the bed at the snapped
+        // coordinates. Level and Ramp also need the bed under a deck.
+        if (self.grid && matches!(self.tool, Tool::Brush(_)))
+            || matches!(self.tool, Tool::Brush(Brush::Level | Brush::Ramp))
+        {
             point.y = surface.bed_height(point.x, point.z).unwrap_or(point.y);
         }
         point
@@ -639,6 +658,7 @@ impl Tray {
             let root = PlantRoot { id, base: Vec2::new(plant.x, plant.z), name: tray::name(&plant.kind), loose };
             *g = Tending { root: Some(root), plants: vec![id], dropped, ..default() };
             g.refresh(v);
+            g.check_water(v, world);
             self.handoff = None;
             self.status.clear();
         }
@@ -1078,6 +1098,60 @@ impl StationPointer<'_, '_> {
     }
 }
 
+// The desktop worker can consume Pause or defer Menu before Update. Give
+// the closed toggle first refusal even on its very first frame of hover.
+pub(super) fn toggle_press_pending(world: &mut World) -> bool {
+    use bevy::window::WindowEvent;
+    if !world.contains_resource::<Tray>()
+        || !world.get_resource::<ButtonInput<MouseButton>>().is_some_and(|m| m.just_pressed(MouseButton::Left))
+    {
+        return false;
+    }
+    let Ok((window, win)) = world.query_filtered::<(Entity, &Window), With<PrimaryWindow>>().single(world) else {
+        return false;
+    };
+    let Some(events) = world.get_resource::<Messages<WindowEvent>>() else { return false };
+    let scale = world.get_resource::<bevy::ui::UiScale>().map_or(1., |s| s.0);
+    let layout = tray::interactive_layout(world.resource::<Tray>(), win.size() / scale, world.get_resource());
+    let owns = |at: Vec2| layout.iter().any(|tile| tile.rect.contains(at / scale));
+    // A temporary reader can also see the previous batch. A second quick
+    // press on the HUD alone must not force a synchronous worker handoff.
+    let mut reader = events.get_cursor();
+    let mut samples = reader.read(events);
+    while let Some(at) = left_press_position(&mut samples, window) {
+        if owns(at) {
+            return true;
+        }
+    }
+    win.cursor_position().is_some_and(owns)
+}
+
+// A whole excursion can arrive between two grass samples. Only inspect
+// motion belonging to this stroke, never the approach or motion after lift.
+fn stroke_interrupted(
+    events: &[&bevy::window::WindowEvent],
+    window: Entity,
+    pressed: bool,
+    blocked: impl Fn(Vec2) -> bool,
+) -> bool {
+    use bevy::window::WindowEvent;
+    let mut held = !pressed;
+    for event in events {
+        match event {
+            WindowEvent::MouseButtonInput(b) if b.window == window && b.button == MouseButton::Left => {
+                if held && !b.state.is_pressed() {
+                    break;
+                }
+                held = b.state.is_pressed();
+            }
+            WindowEvent::CursorLeft(e) if held && e.window == window => return true,
+            WindowEvent::CursorMoved(m) if held && m.window == window && blocked(m.position) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn input(
     mut t: ResMut<Tray>,
@@ -1289,9 +1363,31 @@ fn input(
             return;
         }
         let hit = layout.iter().rev().find(|b| b.rect.contains(cursor / scale));
-        let over_control =
-            || controls.iter().any(|(p, ..)| *p != UiPointer::None) || (pressed && over_control_at(cursor));
-        if hit.is_some() || (t.open && over_control()) {
+        // Picking assigns a batched press to the final hover. Only override it
+        // for a known Shaper press that moved onto a real control. Keep hover
+        // blocking for holds, uncertain samples and ordinary closed-hand input.
+        let hovered = (t.open || pressed) && controls.iter().any(|(p, ..)| *p != UiPointer::None);
+        let on_control = pressed && over_control_at(cursor);
+        let crossed = t.open
+            && pressed
+            && press_at.is_some()
+            && hovered
+            && !on_control
+            && win.cursor_position().is_some_and(over_control_at);
+        // The tray (including the closed toggle) is drawn above the HUD with
+        // Pickable::IGNORE. Don't also click the control under the final hover.
+        if pressed && hovered && (hit.is_some() || crossed) {
+            mouse.clear_just_pressed(MouseButton::Left);
+        }
+        let over_control = on_control || (hovered && !crossed);
+        let interrupted = t.open
+            && painting
+            && t.tool != Tool::Brush(Brush::Ramp)
+            && (t.down || finishing || (pressed && left))
+            && stroke_interrupted(&frame_events, window, pressed, |at| {
+                layout.iter().any(|tile| tile.rect.contains(at / scale)) || over_control_at(at)
+            });
+        if hit.is_some() || (t.open && over_control) || (interrupted && !pressed) {
             t.block = true;
             t.pointer = None;
             t.preview = None;
@@ -1328,7 +1424,7 @@ fn input(
                 || pointer.ux.as_ref().is_some_and(|u| u.pending_food_move.is_some())
                 || hand.as_ref().is_some_and(|h| h.leading.is_some())
                 || pointer.review.is_some()
-                || over_control())
+                || over_control)
         {
             return;
         }
@@ -1472,7 +1568,10 @@ fn input(
         } else if pressed {
             t.queued = Some((pos, shift));
         }
-        if pressed && !left && matches!(t.tab, Tab::Grow | Tab::Paths) {
+        if crossed || interrupted {
+            // Keep the initial dab even if this same batch left the painting area.
+            t.reset();
+        } else if pressed && !left && matches!(t.tab, Tab::Grow | Tab::Paths) {
             t.down = false;
             t.growth = None;
         }

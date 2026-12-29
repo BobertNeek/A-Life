@@ -80,6 +80,7 @@ fn pose(p: &Piece, s: &alife_world::TerrainSurface, progress: f32) -> Transform 
     Transform::from_xyz(p.x, y, p.z).with_rotation(rotation).with_scale(scale * p.scale)
 }
 fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius: f32, ramp: Option<Vec3>) -> Mesh {
+    let mut cells = std::array::from_fn::<_, 2, _>(|_| island::earthworks::water_sampler(s));
     let mut pts = vec![];
     let mut idx = vec![];
     let width = (radius * 0.022).clamp(0.035, 0.13);
@@ -88,9 +89,10 @@ fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius:
         for i in 0..=n {
             let t = i as f32 / n as f32;
             let norm = (curve((t + 0.001).min(1.)) - curve((t - 0.001).max(0.))).normalize_or_zero().perp();
-            for side in [-1., 1.] {
+            for (cell, side) in cells.iter_mut().zip([-1., 1.]) {
                 let Vec2 { x, y: z } = curve(t) + side * width * norm;
-                let y = s.bed_height(x, z).unwrap_or(at.y).max(s.water_height_at(x, z).unwrap_or(0.));
+                let water = cell(x, z);
+                let y = s.bed_height(x, z).unwrap_or(at.y).max(water.unwrap_or(0.));
                 pts.push([x, y + 0.077, z]);
             }
             if i < n {
@@ -378,8 +380,8 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
         let _ = world.despawn(e);
     }
     if let Some(at) = point.or(ramp).filter(|_| preview.is_some() || matches!(tool, Tool::Brush(_) | Tool::Grow(_))) {
-        let mesh =
-            world.resource_mut::<Assets<Mesh>>().add(outline(&s, at, preview.as_ref().map(|v| &v.0), radius, ramp));
+        let ring = outline(&s, at, preview.as_ref().map(|v| &v.0), radius, ramp);
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(ring);
         let default_ring = if matches!(tool, Tool::Grow(_)) && uprooting { 5 } else { 6 };
         let mat = stage.colors[preview.as_ref().map_or(default_ring, |v| if v.1 { 4 } else { 5 })].clone();
         stage.ring = Some(
@@ -432,6 +434,65 @@ mod tests {
         }
         for [x, z] in [[85.2, 191.], [83.6, 191.], [88., 192.4], [88., 189.6], [92.4, 191.], [91., 191.]] {
             assert!(vertices.iter().any(|p| (p[0] - x).hypot(p[2] - z) < 0.09), "missing mark near {x}, {z}");
+        }
+    }
+
+    #[test]
+    fn oblique_path_and_sculpt_rings_clear_the_pool_triangle_at_the_ground_hit() {
+        use alife_world::shaping::STEP;
+        let mut scene = input_tests::island_world();
+        scene
+            .shape_island(Shape::Paint {
+                tool: Brush::Water,
+                center: [88., 195.],
+                radius: 1.4,
+                strength: 0.45,
+                softness: 0.65,
+                target: 0.,
+            })
+            .unwrap();
+        let terrain = scene.terrain().unwrap();
+        let s = terrain.surface();
+        let hit = Vec3::new(88., s.bed_height(88., 195.).unwrap(), 195.);
+
+        // The northwest pool cell has no wet neighbors beyond its two
+        // outside edges. Construct the first water triangle independently.
+        let level = |i: i32, j: i32| s.water_height_at(i as f32 * STEP, j as f32 * STEP).unwrap();
+        let a = level(124, 276);
+        let b = (a + level(124, 277)) * 0.5;
+        let c = (a + level(124, 277) + level(125, 276) + level(125, 277)) * 0.25;
+        for tab in [Tab::Paths, Tab::Sculpt] {
+            let mut app = input_tests::oblique_brush_app(&scene, hit, (tab == Tab::Sculpt).then_some(Brush::Drain));
+            app.update();
+            let w = app.world_mut();
+            assert!(w.resource::<Tray>().pointer.unwrap().distance(hit) < 0.001);
+            w.init_resource::<Assets<Mesh>>();
+            w.init_resource::<Assets<StandardMaterial>>();
+            project_with(w, |_, _| None);
+            let ring = w.resource::<Stage>().ring.unwrap();
+            let mesh = w.resource::<Assets<Mesh>>().get(&w.get::<Mesh3d>(ring).unwrap().0).unwrap();
+            let Some(bevy::mesh::VertexAttributeValues::Float32x3(vertices)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!("missing brush outline");
+            };
+            let mut samples = 0;
+            let (pairs, remainder) = vertices.as_chunks::<2>();
+            assert!(remainder.is_empty(), "outline must have an inner and outer vertex at each angle");
+            for pair in pairs {
+                let center = (Vec3::from(pair[0]) + Vec3::from(pair[1])) * 0.5;
+                let r = center.xz().distance(hit.xz());
+                assert!((r - 1.4).abs() < 0.001 || (r - 0.13).abs() < 0.001);
+                for &[x, y, z] in pair {
+                    let u = x / STEP - 123.5;
+                    let v = z / STEP - 275.5;
+                    if 0. <= u && u <= v && v <= 1. {
+                        let sheet = a * (1. - v) + b * (v - u) + c * u;
+                        assert!((y - sheet - 0.077).abs() < 0.001, "{tab:?} at {x}, {z}: y={y}, sheet={sheet}");
+                        samples += 1;
+                    }
+                }
+            }
+            assert!(samples > 0);
         }
     }
 

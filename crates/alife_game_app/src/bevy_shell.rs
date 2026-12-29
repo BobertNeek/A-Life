@@ -653,11 +653,60 @@ fn resume_age(source: &PortableSaveFile, cached: &PortableSaveFile) -> ResumeAge
 }
 
 #[cfg(feature = "gpu-runtime")]
-type PreparedGpuRuntimeLaunch = (
-    AppShellLaunchConfig,
-    alife_world::RuntimeConfig,
-    Option<(crate::GpuDurableSaveManifest, crate::GpuLoadedSaveManifest)>,
-);
+type PreparedGpuRuntimeLaunch =
+    (AppShellLaunchConfig, Option<RuntimeScene>, Option<(crate::GpuDurableSaveManifest, crate::GpuLoadedSaveManifest)>);
+
+// A preset is only the initial scene when we publish it. A current checkpoint
+// can differ even at the same tick (for example, a paused player picked up a resident).
+#[cfg(feature = "gpu-runtime")]
+#[derive(Debug)]
+struct RuntimeScene {
+    generation: crate::GpuLoadedSaveManifest,
+    population: u16,
+}
+
+#[cfg(feature = "gpu-runtime")]
+fn checked_runtime_population(
+    save: &PortableSaveFile,
+    profile_id: crate::ProductionFrontendProfileId,
+) -> Result<u16, GameAppShellError> {
+    let pop = save.world.objects.iter().filter(|o| o.kind == WorldObjectKind::Agent).count();
+    let cap = profile_id.budget().maximum_profile_population;
+    if pop > usize::from(cap) {
+        return Err(GameAppShellError::InvalidProductionFrontend {
+            message: format!("saved world population {pop} exceeds this graphics profile's capacity of {cap}; select a larger profile"),
+        });
+    }
+    Ok(pop as u16)
+}
+
+#[cfg(feature = "gpu-runtime")]
+impl RuntimeScene {
+    fn update_summary(&self, launch: &ProductionVoxelLaunchConfig, summary: &mut ProductionVoxelLaunchSummary) {
+        // Keep the source path, preflight receipt and this launch's device/profile.
+        // Only the live roster and checkpoint come from the selected generation.
+        let gpu = &mut summary.gpu_runtime_state;
+        let profile = summary.profile_id.label();
+        let tick = self.generation.save.world.tick;
+        summary.effective_population = self.population;
+        summary.save_metadata.object_count = self.generation.save.world.objects.len();
+        summary.save_metadata.creature_count = usize::from(self.population);
+        gpu.validation_profile = format!(
+            "FVR06:{profile}:population={}:graphics={}:mode={}",
+            self.population,
+            summary.diagnostics.graphics_backend,
+            launch.gpu_mode.label()
+        );
+        if let [bucket] = gpu.class_bucket_allocations.as_mut_slice() {
+            bucket.brain_class = self.generation.save.config.brain_class;
+            bucket.max_creatures = self.population.max(1);
+        }
+        let checkpoint = &mut gpu.last_safe_checkpoint;
+        checkpoint.world_tick = tick;
+        checkpoint.checkpoint_label = format!("{profile}:{}:tick={}", gpu.selected_backend_mode, tick.raw());
+        summary.save_metadata.gpu_runtime_checkpoint_label.clone_from(&checkpoint.checkpoint_label);
+    }
+}
 
 #[cfg(feature = "gpu-runtime")]
 struct VerifiedRuntimeSave {
@@ -721,7 +770,7 @@ fn prepare_production_gpu_runtime_launch_at(
         // reopen must never substitute or publish a cached demo checkpoint.
         let mut runtime_launch = launch.app_launch.clone();
         runtime_launch.asset_root = asset_root.to_path_buf();
-        return Ok((runtime_launch, source.config.clone(), None));
+        return Ok((runtime_launch, None, None));
     }
     let copy_from_owned = crate::is_owned_store_directory(asset_root)
         && !crate::production_voxel_frontend::same_path_identity(&runtime_save_path, &launch.app_launch.save_path);
@@ -736,7 +785,9 @@ fn prepare_production_gpu_runtime_launch_at(
             Some(owned)
         } else if runtime_save_path.try_exists()? {
             return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "existing runtime checkpoint lacks its own owned asset store; refusing to alias source owned assets".into(),
+                message:
+                    "existing runtime checkpoint lacks its own owned asset store; refusing to alias source owned assets"
+                        .into(),
             });
         } else {
             None
@@ -791,18 +842,14 @@ fn prepare_production_gpu_runtime_launch_at(
             }
             ResumeAge::Older => None,
             ResumeAge::Current => {
-                let pop = loaded.save.world.objects.iter().filter(|o| o.kind == WorldObjectKind::Agent).count();
-                let cap = profile_id.budget().maximum_profile_population;
-                if pop > usize::from(cap) {
-                    return Err(GameAppShellError::InvalidProductionFrontend {
-                        message: format!("saved world population {pop} exceeds this graphics profile's capacity of {cap}; select a larger profile"),
-                    });
-                }
-                Some((manifest, loaded, existing_runtime_assets))
+                let population = checked_runtime_population(&loaded.save, profile_id)?;
+                // Share the immutable generation until the preset has been dropped.
+                // Never reopen a pointer that another writer may already have advanced.
+                let scene = RuntimeScene { generation: loaded.clone(), population };
+                Some((manifest, loaded, existing_runtime_assets, scene))
             }
         }
-    } else if !launch.dry_run
-        && !crate::production_voxel_frontend::same_path_identity(&runtime_save_path, &legacy_path)
+    } else if !launch.dry_run && !crate::production_voxel_frontend::same_path_identity(&runtime_save_path, &legacy_path)
     {
         let legacy_assets = if copy_from_owned {
             distinct_owned_store(&legacy_path)
@@ -813,17 +860,13 @@ fn prepare_production_gpu_runtime_launch_at(
             Some(assets) => open_existing_verified_runtime_save(&legacy_path, &assets)?.map(|v| (v, assets)),
             None => None,
         };
-        if let Some((VerifiedRuntimeSave { manifest: legacy_manifest, loaded: legacy_loaded, journal_len }, legacy_assets)) =
-            legacy_verified
+        if let Some((
+            VerifiedRuntimeSave { manifest: legacy_manifest, loaded: legacy_loaded, journal_len },
+            legacy_assets,
+        )) = legacy_verified
         {
             if resume_age(source, &legacy_loaded.save) == ResumeAge::Current {
-                let pop = legacy_loaded.save.world.objects.iter().filter(|o| o.kind == WorldObjectKind::Agent).count();
-                let cap = profile_id.budget().maximum_profile_population;
-                if pop > usize::from(cap) {
-                    return Err(GameAppShellError::InvalidProductionFrontend {
-                        message: format!("saved world population {pop} exceeds this graphics profile's capacity of {cap}; select a larger profile"),
-                    });
-                }
+                let population = checked_runtime_population(&legacy_loaded.save, profile_id)?;
                 let journal = (journal_len > 0)
                     .then(|| legacy_manifest.load_sleep_transaction_journal(&legacy_loaded))
                     .transpose()?;
@@ -851,7 +894,9 @@ fn prepare_production_gpu_runtime_launch_at(
                 } else {
                     published
                 };
-                Some((durable, loaded, target_assets))
+                // Migration published this exact snapshot. Reuse the legacy copy.
+                let scene = RuntimeScene { generation: legacy_loaded, population };
+                Some((durable, loaded, target_assets, scene))
             } else {
                 None
             }
@@ -861,14 +906,17 @@ fn prepare_production_gpu_runtime_launch_at(
     } else {
         None
     };
-    let (durable, loaded, effective_asset_root) = match prepared {
-        Some(existing) => existing,
-        None => publish_into_runtime_save(source)?,
+    let (durable, loaded, effective_asset_root, scene) = match prepared {
+        Some((durable, loaded, root, scene)) => (durable, loaded, root, Some(scene)),
+        None => {
+            let (durable, loaded, root) = publish_into_runtime_save(source)?;
+            (durable, loaded, root, None)
+        }
     };
     let mut runtime_launch = launch.app_launch.clone();
     runtime_launch.save_path = runtime_save_path;
     runtime_launch.asset_root = effective_asset_root;
-    Ok((runtime_launch, source.config.clone(), Some((durable, loaded))))
+    Ok((runtime_launch, scene, Some((durable, loaded))))
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -1113,7 +1161,7 @@ pub fn build_production_voxel_frontend_app_shell(
     let resolved = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
     #[cfg(feature = "gpu-runtime")]
     {
-        let (admitted, summary, runtime, scene_save) = prepare_production_runtime_with_save(&resolved)?;
+        let (admitted, summary, runtime, scene_save) = prepare_production_runtime(&resolved)?;
         build_production_voxel_frontend_app_shell_with_scene_save(&admitted, summary, runtime, None, Some(scene_save))
     }
     #[cfg(not(feature = "gpu-runtime"))]
@@ -1125,14 +1173,6 @@ pub fn build_production_voxel_frontend_app_shell(
 
 #[cfg(feature = "gpu-runtime")]
 fn prepare_production_runtime(
-    launch: &ProductionVoxelLaunchConfig,
-) -> Result<(ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, crate::GpuLiveBrainRuntime), GameAppShellError>
-{
-    prepare_production_runtime_with_save(launch).map(|(admitted, summary, runtime, _)| (admitted, summary, runtime))
-}
-
-#[cfg(feature = "gpu-runtime")]
-fn prepare_production_runtime_with_save(
     launch: &ProductionVoxelLaunchConfig,
 ) -> Result<
     (ProductionVoxelLaunchConfig, ProductionVoxelLaunchSummary, crate::GpuLiveBrainRuntime, PortableSaveFile),
@@ -1152,15 +1192,23 @@ fn prepare_production_runtime_with_save(
     }
 
     let (mut summary, save) = crate::production_voxel_frontend::preflight_with_save(launch)?;
-    let (runtime_launch, world_config, prepared) = prepare_production_gpu_runtime_launch(launch, &summary, &save)?;
+    let (runtime_launch, scene, prepared) = prepare_production_gpu_runtime_launch(launch, &summary, &save)?;
     summary.asset_root = runtime_launch.asset_root.clone();
+    let world_config = save.config.clone();
+    let scene_save = if let Some(scene) = scene {
+        drop(save);
+        scene.update_summary(launch, &mut summary);
+        scene.generation.into_save()
+    } else {
+        save
+    };
     let runtime = match prepared {
         Some((durable, loaded)) => {
             restore_production_runtime_from_loaded(&runtime_launch, &world_config, &summary, durable, loaded, None)?
         }
         None => restore_production_runtime(&runtime_launch, &world_config, &summary, None)?,
     };
-    Ok((launch.clone(), summary, runtime, save))
+    Ok((launch.clone(), summary, runtime, scene_save))
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -1694,7 +1742,7 @@ pub fn run_production_voxel_frontend_window(
     let resolved = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
     #[cfg(feature = "gpu-runtime")]
     {
-        let (admitted, summary, runtime, scene_save) = prepare_production_runtime_with_save(&resolved)?;
+        let (admitted, summary, runtime, scene_save) = prepare_production_runtime(&resolved)?;
         run_prepared_window_with_scene_save(&admitted, summary, runtime, None, Some(scene_save))
     }
     #[cfg(not(feature = "gpu-runtime"))]
@@ -1872,7 +1920,11 @@ mod production_schedule_regression_tests {
         assert_eq!(s.observe_frame(0.0).unwrap(), 4);
     }
 
-    fn copy_scene_assets(fixture_root: &std::path::Path, asset_root: &std::path::Path, save: &alife_world::PortableSaveFile) {
+    fn copy_scene_assets(
+        fixture_root: &std::path::Path,
+        asset_root: &std::path::Path,
+        save: &alife_world::PortableSaveFile,
+    ) {
         std::fs::create_dir_all(asset_root).unwrap();
         for entry in &save.assets.entries {
             let source = fixture_root.join(&entry.relative_path);
@@ -1881,6 +1933,53 @@ mod production_schedule_regression_tests {
                 std::fs::create_dir_all(target.parent().unwrap()).unwrap();
                 std::fs::copy(&source, &target).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn load_existing_scene_tracks_the_selected_checkpoint_even_when_paused() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel");
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let assets = scratch.path().join("assets");
+        let preset = crate::tests::fixtures::current_scene_save(&root, 1);
+        let paused = crate::tests::fixtures::current_scene_save(&root, 2);
+        let mut current = paused.clone();
+        copy_scene_assets(&root, &assets, &current);
+        let mut world = current.restore_headless_world().unwrap();
+        let held = world.organism_entity_ids()[1].1;
+        world.begin_player_hold(held).unwrap();
+        current.replace_headless_world_snapshot(&world).unwrap();
+        let mut launch =
+            crate::ProductionVoxelLaunchConfig::default_from_manifest(crate::default_environment_manifest_path())
+                .unwrap();
+        launch.app_launch.save_path = scratch.path().join("preset.json");
+        let profile = crate::ProductionFrontendProfileId::MinSpecComfort1080p;
+        // Same roster and tick with a different hand, then a newer roster than the preset.
+        for (source, tick) in [(&paused, paused.world.tick), (&preset, alife_core::Tick::new(15))] {
+            current.world.tick = tick;
+            let path = scratch.path().join(format!("runtime-{}.json", tick.raw()));
+            crate::GpuDurableSaveManifest::publish_snapshot(&path, &assets, &current).unwrap();
+            let (runtime, scene, prepared) =
+                super::prepare_production_gpu_runtime_launch_at(&launch, path.clone(), profile, &assets, source)
+                    .unwrap();
+            assert_eq!(runtime.save_path, path);
+            assert_eq!(launch.app_launch.save_path, scratch.path().join("preset.json"));
+            let scene = scene.unwrap();
+            assert_eq!(scene.population, 2);
+            let (_, loaded) = prepared.unwrap();
+            assert!(scene.generation.same_exact_save(&loaded));
+            let save = scene.generation.into_save();
+            assert_eq!(save, loaded.save);
+            assert_eq!(save.world.player_hold.as_ref().unwrap().object_id, held);
+            let projected = crate::production_voxel_frontend::production_voxel_save_with_population_validated(
+                save,
+                profile,
+                scene.population,
+            )
+            .unwrap();
+            assert_eq!(projected.world.tick, tick);
+            assert!(crate::saved_terrain_view(&projected).unwrap().creatures.iter().any(|c| c.stable_id == held));
         }
     }
 
@@ -1902,8 +2001,8 @@ mod production_schedule_regression_tests {
         let profile = crate::ProductionFrontendProfileId::MinSpecComfort1080p;
         let runtime_path = scratch.path().join("runtime/MinSpecComfort1080p_4242_runtime_save.json");
 
-        // Fresh publish creates a verified durable generation and returns it for reuse.
-        let (runtime_launch, _, prepared) = super::prepare_production_gpu_runtime_launch_at(
+        // Fresh publish creates a verified durable generation and reuses the source scene.
+        let (runtime_launch, scene, prepared) = super::prepare_production_gpu_runtime_launch_at(
             &launch,
             runtime_path.clone(),
             profile,
@@ -1911,6 +2010,7 @@ mod production_schedule_regression_tests {
             &source,
         )
         .unwrap();
+        assert!(scene.is_none());
         let (durable, loaded) = prepared.unwrap();
         assert_eq!(runtime_launch.save_path, runtime_path);
         assert_eq!(loaded.save, source);
@@ -2043,14 +2143,8 @@ mod production_schedule_regression_tests {
         // Non-file pointers (directories and symlinks) must never be accepted.
         let dir_pointer = scratch.path().join("dir_pointer");
         std::fs::create_dir_all(&dir_pointer).unwrap();
-        assert!(super::prepare_production_gpu_runtime_launch_at(
-            &launch,
-            dir_pointer,
-            profile,
-            &asset_root,
-            &source,
-        )
-        .is_err());
+        assert!(super::prepare_production_gpu_runtime_launch_at(&launch, dir_pointer, profile, &asset_root, &source,)
+            .is_err());
         let link_pointer = scratch.path().join("linked_runtime_save.json");
         #[cfg(unix)]
         {
@@ -2158,14 +2252,10 @@ mod production_schedule_regression_tests {
         assert!(!target_b.exists());
 
         std::fs::remove_file(&sidecar_b).unwrap();
-        let (_, _, migrated) = super::prepare_production_gpu_runtime_launch_at(
-            &launch,
-            target_b.clone(),
-            profile,
-            &asset_root,
-            &source,
-        )
-        .unwrap();
+        let (_, scene, migrated) =
+            super::prepare_production_gpu_runtime_launch_at(&launch, target_b.clone(), profile, &asset_root, &source)
+                .unwrap();
+        assert_eq!(scene.unwrap().generation.into_save(), legacy_current);
         assert_eq!(migrated.unwrap().1.save, legacy_current);
         assert!(target_b.is_file());
 
@@ -2177,14 +2267,9 @@ mod production_schedule_regression_tests {
         let mut foreign = legacy_current.clone();
         foreign.save_id = "foreign-world".into();
         foreign.to_json_file(&legacy_c).unwrap();
-        let (_, _, published) = super::prepare_production_gpu_runtime_launch_at(
-            &launch,
-            target_c.clone(),
-            profile,
-            &asset_root,
-            &source,
-        )
-        .unwrap();
+        let (_, _, published) =
+            super::prepare_production_gpu_runtime_launch_at(&launch, target_c.clone(), profile, &asset_root, &source)
+                .unwrap();
         assert_eq!(published.unwrap().1.save, source);
 
         // Case D: broken player_hold on legacy_path must fail without creating target.
@@ -2304,14 +2389,9 @@ mod production_schedule_regression_tests {
         launch.app_launch.save_path = source_save;
         launch.dry_run = false;
 
-        let err = super::prepare_production_gpu_runtime_launch_at(
-            &launch,
-            runtime_save,
-            profile,
-            &source_owned,
-            &source,
-        )
-        .expect_err("R4: pre-existing unowned runtime cache must never alias source owned store");
+        let err =
+            super::prepare_production_gpu_runtime_launch_at(&launch, runtime_save, profile, &source_owned, &source)
+                .expect_err("R4: pre-existing unowned runtime cache must never alias source owned store");
         assert!(err.to_string().contains("lacks its own owned asset store"), "{err}");
         assert!(!runtime_owned.exists(), "refused legacy cache must not create a partial owned store");
     }

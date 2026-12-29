@@ -1,4 +1,5 @@
 //! Drive the real menu buttons and asynchronous shelf with isolated save files.
+use super::super::load_tests::frame;
 use super::*;
 use crate::{GpuDurableSaveManifest, GpuLiveBrainRuntime, GpuManualCheckpointStatus};
 use alife_core::Tick;
@@ -9,9 +10,13 @@ fn modified(path: &Path, order: u64) {
 }
 
 fn fixture_save(label: &str) -> PortableSaveFile {
-    let world = alife_world::HeadlessScenarioBuilder::new(21).food(label, Vec3f::ZERO, 0.25).build().unwrap();
+    fixture_with_identity(label, 21, "island")
+}
+
+fn fixture_with_identity(label: &str, seed: u64, id: &str) -> PortableSaveFile {
+    let world = alife_world::HeadlessScenarioBuilder::new(seed).food(label, Vec3f::ZERO, 0.25).build().unwrap();
     PortableSaveFile::from_headless_world(
-        "island",
+        id,
         &world,
         alife_world::RuntimeConfig::deterministic_default(world.seed(), alife_core::BrainScaleTier::Nano512),
         alife_world::AssetManifest::empty(),
@@ -45,6 +50,12 @@ fn opened_menu(root: &Path, current: &Path) -> App {
 }
 
 fn menu_with_shelf(mut app: App, root: &Path, current: &Path) -> App {
+    configure_shelf(&mut app, root, current);
+    settle(&mut app);
+    app
+}
+
+fn configure_shelf(app: &mut App, root: &Path, current: &Path) {
     app.add_plugins(MinimalPlugins).init_resource::<Messages<ActionRequest>>().init_resource::<Shelf>();
     let mut ux = app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>();
     ux.ui_settings_path = root.join("settings.json");
@@ -52,11 +63,14 @@ fn menu_with_shelf(mut app: App, root: &Path, current: &Path) -> App {
     ux.source_save_path = current.to_owned();
     ux.settings.runtime_save_path = current.display().to_string();
     app.world_mut().resource_mut::<MenuState>().open(true);
-    settle(&mut app);
-    app
 }
 
 fn click(app: &mut App, action: Action) {
+    queue_click(app, action);
+    settle(app);
+}
+
+fn queue_click(app: &mut App, action: Action) {
     let world = app.world_mut();
     let screen = world.resource::<MenuState>().screen;
     let target = world
@@ -70,7 +84,6 @@ fn click(app: &mut App, action: Action) {
         target_node: accesskit::NodeId(target.to_bits()),
         data: None,
     }));
-    settle(app);
 }
 
 fn observe(app: &mut App, status: GpuManualCheckpointStatus) {
@@ -248,11 +261,121 @@ fn continue_after_save_in_main_includes_the_unmanaged_island_beside_six_owned_sl
     app.update();
     click(&mut app, Action::Worlds);
     let cards = &app.world().resource::<Shelf>().catalog.slots;
-    assert_eq!(cards.len(), SLOT_COUNT);
+    assert_eq!(cards.len(), SLOT_COUNT + 1);
+    assert!(cards.iter().any(|s| !s.managed && s.target.path == current && s.target.digest == digest));
     for (path, bytes) in originals {
         assert!(cards.iter().any(|s| s.managed && s.target.path == path));
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
+}
+
+// Drive the real Continue and Worlds scans. Only the GPU runtime swap is simulated.
+fn switch_from_launcher(root: &Path, count: usize) -> (App, PathBuf, PathBuf) {
+    let original = root.join("phase3-new-game-21.json");
+    let snapshot = fixture_with_identity("original", 21, "phase3-new-game-21");
+    GpuDurableSaveManifest::publish_snapshot(&original, root, &snapshot).unwrap();
+    modified(&original, 1);
+    for n in 1..=count {
+        publish(root, &root.join(format!("world-slots/world-{n}/sanctuary.json")), "managed", n as u64 + 1);
+    }
+    let active = root.join(format!("world-slots/world-{count}/sanctuary.json"));
+    let mut app = super::super::load_tests::input_app();
+    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().save_metadata.save_id = snapshot.save_id;
+    let mut app = menu_with_shelf(app, root, &original);
+    click(&mut app, Action::Continue);
+    assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().path, active);
+    {
+        let mut ux = app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>();
+        ux.source_save_path = active.clone();
+        ux.settings.runtime_save_path = active.display().to_string();
+        ux.settings.source_save_path = active.display().to_string();
+        ux.save_metadata.save_id = "island".into();
+    }
+    {
+        let mut state = app.world_mut().resource_mut::<MenuState>();
+        state.note_loaded_pause(true);
+        state.finish_load();
+    }
+    settle(&mut app);
+    app.update();
+    (app, original, active)
+}
+
+#[test]
+fn worlds_keeps_only_the_launched_island_beside_numbered_worlds() {
+    for count in [1, SLOT_COUNT] {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let root = scratch.path();
+        // Explicit ResumeSeed can select an older Island in the same profile.
+        let other = root.join("phase3-new-game-22.json");
+        let neighbor = fixture_with_identity("neighbor", 22, "phase3-new-game-22");
+        GpuDurableSaveManifest::publish_snapshot(&other, root, &neighbor).unwrap();
+        modified(&other, 99);
+        let (mut app, original, active) = switch_from_launcher(root, count);
+        let digest = GpuDurableSaveManifest::open_loaded(&original, root).unwrap().1.digest;
+        click(&mut app, Action::Worlds);
+        let cards = &app.world().resource::<Shelf>().catalog.slots;
+        assert_eq!(cards.len(), count + 1);
+        assert_eq!(cards.iter().filter(|s| s.managed).count(), count);
+        let idx = cards.iter().position(|s| !s.managed && s.target.path == original).unwrap();
+        let rows = app.world().resource::<MenuState>().rows();
+        assert!(!rows.iter().any(|r| r.0 == Action::Sanctuary(Control::Delete(idx))));
+        click(&mut app, Action::Sanctuary(Control::Load(idx)));
+        assert_heading(&mut app, Screen::ConfirmLoad, "Load Launcher Island?");
+        let target = app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap();
+        assert_eq!(target.path, original);
+        assert_eq!(target.digest, digest);
+
+        // A cold recovery directly into a numbered World has no validated launcher.
+        let recovered = opened_menu(root, &active);
+        assert_eq!(recovered.world().resource::<Shelf>().catalog.slots[0].target.path, active);
+    }
+}
+
+#[test]
+fn continue_rechecks_the_launched_island_without_retargeting_a_bad_or_missing_pointer() {
+    for replacement in [Some((22, "phase3-new-game-21")), Some((21, "foreign")), None] {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let root = scratch.path();
+        let (mut app, original, active) = switch_from_launcher(root, 1);
+        modified(&original, 2); // A tie still favors the active numbered World.
+        click(&mut app, Action::Worlds);
+        assert_eq!(app.world().resource::<Shelf>().catalog.slots[0].target.path, active);
+        modified(&original, 3);
+        click(&mut app, Action::Back);
+        assert_eq!(app.world().resource::<Shelf>().catalog.slots[0].target.path, original);
+        if let Some((seed, id)) = replacement {
+            let impostor = fixture_with_identity("replacement", seed, id);
+            GpuDurableSaveManifest::publish_snapshot(&original, root, &impostor).unwrap();
+            modified(&original, 3);
+            assert!(verified_manifest(&original, root).is_ok());
+        } else {
+            fs::remove_file(&original).unwrap();
+        }
+        click(&mut app, Action::Continue);
+        assert_recovery_menu(&mut app, "Launcher Island");
+        let cards = &app.world().resource::<Shelf>().catalog.slots;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].target.path, active);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_launcher_cannot_fall_back_to_a_numbered_world_or_reuse_a_cached_proof() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let (mut app, original, active) = switch_from_launcher(scratch.path(), 1);
+    modified(&original, 3);
+    click(&mut app, Action::Worlds);
+    click(&mut app, Action::Back);
+    assert_eq!(app.world().resource::<Shelf>().catalog.slots[0].target.path, original);
+    let _lock = fs::File::options().read(true).share_mode(0).open(&original).unwrap();
+    click(&mut app, Action::Continue);
+    assert_recovery_menu(&mut app, "Launcher Island");
+    let cards = &app.world().resource::<Shelf>().catalog.slots;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].target.path, active);
 }
 
 #[test]
@@ -835,6 +958,65 @@ fn confirmed_switch_to_a_same_tick_world_still_saves_that_world_on_quit() {
     assert_eq!(fs::read(&current).unwrap(), original);
 }
 
+#[cfg(feature = "production-voxel-frontend")]
+#[test]
+#[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
+fn rejected_close_retains_retry_after_an_older_save_finishes_at_the_same_tick() {
+    use save_feedback::{SaveBannerKind, SaveFeedbackState};
+
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let (mut app, launch, current, _) = live_menu(scratch.path());
+    // Dismiss the opening menu while paused, just as before an in-game quick save.
+    app.world_mut().resource_mut::<MenuState>().close(false);
+    // Freeze the first request and make a later edit before any persistence poll.
+    let (id, tick, lock) = app.world_mut().resource_scope(|world, mut ux: Mut<Fvr05ProductionUxStateResource>| {
+        let mut owner = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>().unwrap();
+        let rt = &mut owner.runtime;
+        let id = rt.world().organism_entity_ids()[0].1;
+        rt.rename_player_creature(id, "Cedar").unwrap();
+        assert!(save(&mut ux, Some(&mut *rt)));
+        rt.rename_player_creature(id, "Linden").unwrap();
+        let lock =
+            fs::File::options().read(true).write(true).open(ux.ui_settings_path.with_added_extension("lock")).unwrap();
+        lock.try_lock().unwrap();
+        (id, rt.world().tick(), lock)
+    });
+    app.world_mut().resource_mut::<MenuState>().native_close_requested = true;
+    app.update();
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::QuitFailed);
+    let error = app.world().resource::<Fvr05ProductionUxStateResource>().last_error.clone().unwrap();
+    assert!(error.contains("Another session is saving this profile"));
+    drop(lock);
+    wait_for_save(&mut app, &current, tick);
+    let observed_complete = |app: &App| {
+        matches!(
+            app.world().resource::<Fvr05ProductionUxStateResource>().last_manual_checkpoint_status,
+            Some(GpuManualCheckpointStatus::Complete { .. })
+        )
+    };
+    wait_for_menu(&mut app, observed_complete);
+    let saved_name = || {
+        let (_, saved) = GpuDurableSaveManifest::open_loaded(&current, &launch.app_launch.asset_root).unwrap();
+        assert_eq!(saved.save.world.tick, tick);
+        saved.save.world.objects.iter().find(|o| o.id == id).unwrap().label.clone()
+    };
+    assert_eq!(saved_name(), "Cedar");
+    assert_eq!(app.world().resource::<Fvr05ProductionUxStateResource>().last_error, Some(error));
+    click(&mut app, Action::Back);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::Main);
+    assert_eq!(app.world().resource::<SaveFeedbackState>().kind, SaveBannerKind::Failed);
+    assert!(app.should_exit().is_none());
+    settle(&mut app); // Release Stay and refresh the Main shelf before retrying.
+
+    click(&mut app, Action::Save);
+    wait_for_save(&mut app, &current, tick);
+    wait_for_menu(&mut app, observed_complete);
+    assert_eq!(app.world().resource::<SaveFeedbackState>().kind, SaveBannerKind::Saved);
+    assert_eq!(saved_name(), "Linden");
+    click(&mut app, Action::Continue);
+    assert_eq!(app.world().resource::<MenuState>().slot_to_load.as_ref().unwrap().path, current);
+}
+
 #[cfg(all(windows, feature = "production-voxel-frontend"))]
 #[test]
 #[ignore = "Requires Vulkan and production new-game assets. Silent windowless app."]
@@ -973,15 +1155,16 @@ fn active_slot_path_aliases_block_deletion_and_prevent_duplicate_cards() {
     publish(root, &world1, "one", 1);
     publish(root, &world2, "two", 2);
 
-    let mut aliases = vec![root.join(".").join("world-slots").join("world-1").join("sanctuary.json")];
+    let dotted = root.join(".").join("world-slots").join("world-1").join("sanctuary.json");
+    #[cfg(not(windows))]
+    let aliases = [dotted];
     #[cfg(windows)]
-    {
+    let aliases = {
         let canonical = fs::canonicalize(&world1).unwrap();
         let text = canonical.to_str().unwrap();
         let upper = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text).to_ascii_uppercase());
-        aliases.push(canonical);
-        aliases.push(upper);
-    }
+        [dotted, canonical, upper]
+    };
 
     for alias in aliases {
         let cat = catalog(&slots, &alias, root, Screen::Worlds, None);
@@ -1340,7 +1523,7 @@ fn created_world_transition_to_confirm_load_skips_dead_new_world_scan() {
     let mut app = opened_menu(root, &current);
     click(&mut app, Action::NewWorld);
     let scans_before = app.world().resource::<Shelf>().scans_started;
-    let target = selected_save(&created, true, 21, 0, 1, 0, created_digest.clone());
+    let target = verified_save(&created, true, root).unwrap();
     app.world_mut().resource_mut::<MenuState>().sanctuary_busy = true;
     app.world_mut().resource_mut::<Shelf>().operation =
         Some(IoTaskPool::get().spawn(async move { Ok(ShelfChange::Created(target)) }));
@@ -1359,4 +1542,147 @@ fn created_world_transition_to_confirm_load_skips_dead_new_world_scan() {
     assert_eq!(selection.path, created);
     assert_eq!(selection.digest, created_digest);
     assert_eq!(app.world().resource::<Shelf>().scans_started, scans_before);
+}
+
+// Model the instant before a scan returns without blocking an I/O worker.
+fn scanning(root: &Path, screen: Screen) -> (App, ScanResult) {
+    let current = root.join("island.json");
+    publish(root, &current, "current", 1);
+    let mut app = super::super::load_tests::input_app();
+    configure_shelf(&mut app, root, &current);
+    let mut menu = app.world_mut().resource_mut::<MenuState>();
+    menu.screen = screen;
+    if screen == Screen::Main {
+        menu.selected = MAIN.iter().position(|r| r.0 == Action::Continue).unwrap();
+    }
+    app.insert_resource(Shelf {
+        screen,
+        scan: Some(IoTaskPool::get().spawn(std::future::pending())),
+        continue_pending: screen == Screen::Main,
+        ..default()
+    });
+    app.update();
+    let catalog = catalog(&root.join("world-slots"), &current, root, screen, None);
+    assert_eq!(catalog.slots.len(), 1);
+    (app, ScanResult { catalog, verified: default() })
+}
+
+// Wait for just this task, without advancing the app past the input under test.
+fn ready(app: &App) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.world().resource::<Shelf>().scan.as_ref().is_some_and(|task| !task.is_finished()) {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
+fn complete_on_next_frame(app: &mut App, result: ScanResult) {
+    app.world_mut().resource_mut::<Shelf>().scan = Some(IoTaskPool::get().spawn(async move { result }));
+    ready(app);
+}
+
+#[test]
+fn scan_completion_preserves_visible_new_and_navigation_from_back() {
+    for navigate in [false, true] {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let (mut app, result) = scanning(scratch.path(), Screen::Worlds);
+        if navigate {
+            frame(&mut app, &[KeyCode::ArrowDown], false);
+            frame(&mut app, &[], false);
+        }
+        let menu = app.world().resource::<MenuState>();
+        assert_eq!(menu.rows()[menu.selected].0, if navigate { Action::Back } else { Action::NewWorld });
+        complete_on_next_frame(&mut app, result);
+        if navigate {
+            frame(&mut app, &[KeyCode::ArrowDown, KeyCode::Enter], false);
+        } else {
+            frame(&mut app, &[], false);
+            let menu = app.world().resource::<MenuState>();
+            assert_eq!(menu.rows()[menu.selected].0, Action::NewWorld);
+            assert_eq!(app.world().resource::<Shelf>().catalog.slots.len(), 1);
+            frame(&mut app, &[KeyCode::Enter], false);
+        }
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::NewWorld);
+        ready(&app);
+    }
+}
+
+#[test]
+fn scan_completion_respects_pressed_back_before_enter() {
+    for pointer in [true, false] {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let (mut app, result) = scanning(scratch.path(), Screen::Worlds);
+        if pointer {
+            let world = app.world_mut();
+            let mut buttons = world.query::<(&MenuButton, &mut UiPointer)>();
+            let (_, mut press) =
+                buttons.iter_mut(world).find(|(b, _)| b.screen == Screen::Worlds && b.action == Action::Back).unwrap();
+            *press = UiPointer::Pressed;
+            world.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        } else {
+            queue_click(&mut app, Action::Back);
+        }
+        complete_on_next_frame(&mut app, result);
+        frame(&mut app, &[KeyCode::Enter], false);
+        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Main);
+        assert!(app.world().resource::<MenuState>().slot_to_load.is_none());
+        ready(&app);
+    }
+}
+
+#[test]
+fn scan_completion_cannot_follow_redirected_continue() {
+    for simultaneous in [true, false] {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let (mut app, result) = scanning(scratch.path(), Screen::Main);
+        if !simultaneous {
+            frame(&mut app, &[KeyCode::Tab], false);
+        }
+        complete_on_next_frame(&mut app, result);
+        frame(&mut app, if simultaneous { &[KeyCode::Tab] } else { &[] }, false);
+        let menu = app.world().resource::<MenuState>();
+        assert_eq!(menu.screen, Screen::Main);
+        assert_eq!(menu.rows()[menu.selected].0, Action::Worlds);
+        assert!(menu.slot_to_load.is_none());
+        assert_main_hint(&mut app, Action::Continue, "Continue", "Reload last save");
+    }
+}
+
+#[test]
+fn scan_completion_after_escape_requires_fresh_continue() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let (mut app, _) = scanning(scratch.path(), Screen::Main);
+    frame(&mut app, &[], false);
+    assert!(app.world().resource::<Shelf>().continue_pending);
+    frame(&mut app, &[KeyCode::Escape], false);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::Closed);
+    assert!(app.world().resource::<Shelf>().scan.is_none());
+    frame(&mut app, &[], false);
+    frame(&mut app, &[KeyCode::Escape], false);
+    ready(&app);
+    frame(&mut app, &[], false);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::Main);
+    queue_click(&mut app, Action::Continue);
+    app.update();
+    assert_main_hint(&mut app, Action::Continue, "Continue", "Checking saves…");
+    ready(&app);
+    app.update();
+    let menu = app.world().resource::<MenuState>();
+    assert_eq!(menu.screen, Screen::ConfirmLoad);
+    assert_eq!(menu.load_phase, LoadPhase::Confirming);
+    assert_eq!(menu.slot_to_load.as_ref().unwrap().path, scratch.path().join("island.json"));
+}
+
+#[test]
+fn scan_completion_cannot_transfer_continue_to_new_checkpoint() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let (mut app, _) = scanning(scratch.path(), Screen::Main);
+    let destination = scratch.path().join("world-slots/world-1/sanctuary.json");
+    let digest = publish(scratch.path(), &destination, "newer", 2);
+    observe(&mut app, GpuManualCheckpointStatus::Complete { destination, checkpoint_tick: Tick(1) });
+    app.update();
+    ready(&app);
+    app.update();
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::Main);
+    assert_eq!(app.world().resource::<Shelf>().catalog.slots[0].target.digest, digest);
 }

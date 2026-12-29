@@ -31,7 +31,8 @@ use bevy::{
         Component, Cuboid, DetectChanges, DetectChangesMut, DirectionalLight, Entity, EulerRot, GlobalTransform,
         Handle, Image, KeyCode, Local, Mesh, Mesh3d, MeshMaterial3d, MessageReader, MessageWriter, MouseButton, Name,
         Node, ParamSet, PositionType, Projection, Quat, Res, ResMut, Resource, StandardMaterial, Text, TextColor,
-        TextFont, Time, Torus, Transform, Update, Val, Vec2, Vec3, Visibility, Window, With, Without, World,
+        TextFont, Time, Torus, Transform, Update, Val, Vec2, Vec3, Vec3Swizzles, Visibility, Window, With, Without,
+        World,
     },
     render::{render_resource::PrimitiveTopology, view::screenshot::Screenshot},
     shape::InfinitePlane3d,
@@ -1421,6 +1422,9 @@ pub struct Fvr05ProductionUxStateResource {
     pending_food_move: Option<WorldEntityId>,
     #[cfg(feature = "gpu-runtime")]
     last_manual_checkpoint_status: Option<crate::GpuManualCheckpointStatus>,
+    // The runtime can still be publishing an older request when the next Save fails locally.
+    #[cfg(feature = "gpu-runtime")]
+    manual_save_rejected: bool,
 }
 
 impl Fvr05ProductionUxStateResource {
@@ -1465,6 +1469,8 @@ impl Fvr05ProductionUxStateResource {
             pending_food_move: None,
             #[cfg(feature = "gpu-runtime")]
             last_manual_checkpoint_status: None,
+            #[cfg(feature = "gpu-runtime")]
+            manual_save_rejected: false,
         }
     }
 
@@ -1537,6 +1543,7 @@ impl Fvr05ProductionUxStateResource {
         });
         match runtime.request_manual_checkpoint(target.clone()) {
             Ok(_) => {
+                self.manual_save_rejected = false;
                 self.last_error = None;
                 self.last_action = if create_world {
                     format!("Queued exact GPU world save: {}", target.display())
@@ -1545,6 +1552,7 @@ impl Fvr05ProductionUxStateResource {
                 };
             }
             Err(error) => {
+                self.manual_save_rejected = true;
                 self.last_error = Some(error.to_string());
                 self.last_action = "GPU checkpoint save failed; prior save retained".into();
             }
@@ -1575,6 +1583,10 @@ impl Fvr05ProductionUxStateResource {
                 self.gpu_runtime_state.last_safe_checkpoint.world_tick = *checkpoint_tick;
                 self.gpu_runtime_state.last_safe_checkpoint.checkpoint_label =
                     format!("{}:GpuAuthoritative:checkpoint-tick={}", self.profile_id.label(), checkpoint_tick.raw());
+                // Record what reached disk without reporting the newer edit as saved.
+                if self.manual_save_rejected {
+                    return save_feedback::SaveStatusTransition::None;
+                }
                 self.last_error = None;
                 self.last_action = format!("Saved exact GPU checkpoint asynchronously: {}", destination.display());
                 save_feedback::SaveStatusTransition::Complete
@@ -1584,6 +1596,11 @@ impl Fvr05ProductionUxStateResource {
                 self.last_action =
                     format!("GPU checkpoint save failed; prior save retained: {}", destination.display());
                 save_feedback::SaveStatusTransition::Failed
+            }
+            // The runtime can requeue an older request at a new tick after
+            // flushing a sleep journal. Only submission can acknowledge Retry.
+            crate::GpuManualCheckpointStatus::Queued { .. } if self.manual_save_rejected => {
+                save_feedback::SaveStatusTransition::None
             }
             crate::GpuManualCheckpointStatus::Queued { .. } => save_feedback::SaveStatusTransition::Pending,
             crate::GpuManualCheckpointStatus::Idle => save_feedback::SaveStatusTransition::None,
@@ -1937,6 +1954,7 @@ fn apply_production_runtime_load(world: &mut World) {
             ux.asset_root = resolved_asset_root;
             ux.population = population;
             ux.last_manual_checkpoint_status = None;
+            ux.manual_save_rejected = false;
             ux.pending_food_move = None;
             ux.save_metadata.save_id = loaded_save_id.clone();
             ux.save_metadata.deterministic_seed = loaded_seed;
@@ -2291,6 +2309,13 @@ fn spawn_production_scene_from_save_inner(
     app.add_systems(Update, animate_fvr07_production_vfx.in_set(ProductionVoxelPresentationSet::ProceduralAnimation));
     #[cfg(feature = "gpu-runtime")]
     {
+        app.add_systems(
+            Update,
+            god_hand::interrupt_lead_on_exit
+                .in_set(ProductionVoxelPresentationSet::Input)
+                .before(handle_fvr03_mouse_selection)
+                .before(god_hand::input),
+        );
         app.add_systems(
             Update,
             god_hand::release_interrupted_lead
@@ -4211,7 +4236,7 @@ fn sync_v0_player_control_strip(
             text.push_str(" Resume play to deliver the stimulus.");
         }
         #[cfg(feature = "gpu-runtime")]
-        match ux.last_manual_checkpoint_status.as_ref() {
+        match ux.last_manual_checkpoint_status.as_ref().filter(|_| !ux.manual_save_rejected) {
             Some(crate::GpuManualCheckpointStatus::Queued { .. }) => text.push_str(" | Saving..."),
             Some(crate::GpuManualCheckpointStatus::Complete { .. }) => text.push_str(" | Saved"),
             _ => {}
@@ -4688,6 +4713,20 @@ fn admitted_pick_sphere_entry(ray: &bevy::shape::Ray3d, center: Vec3, radius: f3
     (mid - ((r * r - perp2).max(0.0) / len2).sqrt()).max(0.0)
 }
 
+const CREATURE_PICK_BODY: &[(f32, f32)] = &[(0.35, 0.40), (0.90, 0.48), (1.35, 0.38)];
+
+fn body_entry(ray: &bevy::shape::Ray3d, base: Vec3, samples: &[(f32, f32)], max_dist: f32) -> Option<f64> {
+    samples
+        .iter()
+        .filter_map(|&(lift, r)| {
+            let c = base + Vec3::Y * lift;
+            let along = (c - ray.origin).dot(*ray.direction);
+            (along >= 0.0 && along <= max_dist && (ray.origin + *ray.direction * along).distance_squared(c) <= r * r)
+                .then(|| admitted_pick_sphere_entry(ray, c, r))
+        })
+        .min_by(f64::total_cmp)
+}
+
 fn pick_live_object_body_with_chime(
     frame: &LiveBrainPresentationFrame,
     terrain_bound: bool,
@@ -4726,23 +4765,13 @@ fn pick_object_bodies<'a>(
                 WorldObjectKind::ActivityToy => {
                     (live_food_projection::care_object_center(o, terrain_bound, surface), &chime_shape)
                 }
-                WorldObjectKind::Agent => (pos, &[(0.35, 0.40), (0.90, 0.48), (1.35, 0.38)]),
+                WorldObjectKind::Agent => (pos, CREATURE_PICK_BODY),
                 WorldObjectKind::Food | WorldObjectKind::Ball => {
                     (live_food_projection::care_object_center(o, terrain_bound, surface), &[(0.0, 0.42)])
                 }
                 _ => (pos, &[(0.30, 0.42)]),
             };
-            let nearest = samples
-                .iter()
-                .filter_map(|&(lift, r)| {
-                    let c = base + Vec3::Y * lift;
-                    let along = (c - ray.origin).dot(*ray.direction);
-                    (along >= 0.0
-                        && along <= max_dist
-                        && (ray.origin + *ray.direction * along).distance_squared(c) <= r * r)
-                        .then(|| admitted_pick_sphere_entry(ray, c, r))
-                })
-                .min_by(f64::total_cmp)?;
+            let nearest = body_entry(ray, base, samples, max_dist)?;
             Some((nearest, o.id, o.kind, pos))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.raw().cmp(&b.1.raw())))
@@ -5423,19 +5452,48 @@ fn portrait_heading(
     body: Vec3,
     yaw: f32,
     framing: portrait::Framing,
+    neighbours: &[Vec3],
     mut blocked: impl FnMut(Vec3, Vec3) -> bool,
 ) -> f32 {
     let size = framing.size;
     let face = body + Vec3::Y * (0.87 * size);
+    // Pick a heading on entry only. A passing resident must not make a
+    // stationary camera swing around, or change the player's selection.
+    let mut best = (u8::MAX, yaw + 0.43);
     for offset in [0.43, -0.43, 0.0, 0.86, -0.86, 1.32, -1.32] {
         let angle = yaw + offset;
         let lens = field_portrait(field, body, angle, framing, 1.0);
         let eye = lens.translation - lens.forward() * 0.18;
-        if [0.0, -0.28, 0.28].into_iter().all(|side| !blocked(face + lens.right() * (side * size), eye)) {
+        let samples = [0.0, -0.28, 0.28].map(|side| face + lens.right() * (side * size));
+        if samples.iter().any(|&p| blocked(p, eye)) {
+            continue;
+        }
+        if neighbours.is_empty() {
             return angle;
         }
+        // The centre decides whom a click would reach. If a crowd leaves no
+        // completely clear view, prefer that over two unobstructed edges.
+        let mut cost = 0;
+        for (p, weight) in samples.into_iter().zip([3, 1, 1]) {
+            let Ok(dir) = bevy::prelude::Dir3::new(p - eye) else { continue };
+            let ray = bevy::shape::Ray3d::new(eye, dir);
+            let limit = p.distance(eye) + 0.5;
+            let target = body_entry(&ray, body, CREATURE_PICK_BODY, limit).unwrap_or(f64::from(limit));
+            if neighbours
+                .iter()
+                .any(|&other| body_entry(&ray, other, CREATURE_PICK_BODY, limit).is_some_and(|hit| hit < target))
+            {
+                cost += weight;
+            }
+        }
+        if cost == 0 {
+            return angle;
+        }
+        if cost < best.0 {
+            best = (cost, angle);
+        }
     }
-    yaw + 0.43
+    best.1
 }
 
 fn encounter_camera(field: Transform, body: Vec3, yaw: f32, amount: f32) -> Transform {
@@ -5542,13 +5600,31 @@ fn sync_fvr04_camera_follow(
                 .map(|o| {
                     use bevy::picking::mesh_picking::ray_cast::{MeshRayCastSettings, RayCastVisibility};
                     use bevy::prelude::{Dir3, Ray3d};
-                    let heading = if perspective && !obstacles.is_empty() {
+                    let heading = if perspective {
+                        let neighbours: Vec<_> = roots
+                            .iter()
+                            .filter(|(root, pose, _)| {
+                                root.stable_id != id
+                                    && pose.translation.xz().distance_squared(body.xz()) <= (framing.reach + 1.).powi(2)
+                                    && frame.as_ref().and_then(|f| f.current.object(root.stable_id)).is_some_and(
+                                        |other| {
+                                            other.kind == WorldObjectKind::Agent
+                                                && !other.consumed
+                                                && other.carried_by.is_none()
+                                        },
+                                    )
+                            })
+                            .map(|(_, pose, _)| pose.translation)
+                            .collect();
                         let filter = |e| obstacles.contains(e);
                         let cfg = MeshRayCastSettings::default()
                             .with_visibility(RayCastVisibility::Visible)
                             .with_filter(&filter)
                             .always_early_exit();
-                        portrait_heading(field, body, o.body_yaw, framing, |origin, end| {
+                        portrait_heading(field, body, o.body_yaw, framing, &neighbours, |origin, end| {
+                            if obstacles.is_empty() {
+                                return false;
+                            }
                             let d = end - origin;
                             Dir3::new(d).ok().is_some_and(|dir| {
                                 rays.cast_ray(Ray3d::new(origin, dir), &cfg)
@@ -5556,8 +5632,6 @@ fn sync_fvr04_camera_follow(
                                     .is_some_and(|(_, h)| h.distance <= d.length())
                             })
                         })
-                    } else if perspective {
-                        o.body_yaw + 0.43
                     } else {
                         o.body_yaw
                     };
@@ -6220,17 +6294,46 @@ mod tests {
     }
 
     #[test]
+    fn finding_a_recipient_in_a_group_keeps_them_in_front_of_the_hand() {
+        let body = Vec3::new(99.25, 9.84, 186.4);
+        let field = island::field_view(body);
+        let yaw = 0.9;
+        let framing = portrait::Framing::from(0.88);
+        let angle = |others: &[Vec3]| portrait_heading(field, body, yaw, framing, others, |_, _| false);
+        let initial = angle(&[]);
+        let axis = Vec3::new(initial.cos(), 0., initial.sin());
+        let neighbour = body + axis;
+        let in_front = |heading| {
+            let eye = field_portrait(field, body, heading, framing, 1.).translation;
+            let aim = body + Vec3::Y * 0.87 * framing.size;
+            let ray = bevy::shape::Ray3d::new(eye, bevy::prelude::Dir3::new(aim - eye).unwrap());
+            let depth = |base| body_entry(&ray, base, CREATURE_PICK_BODY, 6.);
+            let target = depth(body).unwrap();
+            depth(neighbour).is_none_or(|hit| hit >= target)
+        };
+        assert!(!in_front(initial), "the original view should pick the neighbour");
+        assert!(in_front(angle(&[neighbour])));
+        assert_eq!(angle(&[body - axis, body + axis * 7., neighbour + Vec3::Y * 4.]), initial);
+
+        // Scenery takes priority even if the only open view is crowded.
+        let only_open = portrait_heading(field, body, yaw, framing, &[neighbour], |_, eye| {
+            (eye - body).xz().normalize().dot(axis.xz()) < 0.99
+        });
+        assert_eq!(only_open, initial);
+    }
+
+    #[test]
     fn portrait_camera_clears_posts_and_frames_every_age() {
         let body = Vec3::new(99.25, 9.84, 186.4);
         let field = island::field_view(body);
         let yaw = std::f32::consts::FRAC_PI_2;
         let post = body + Vec3::new(-0.8, 0.9, 2.1);
-        let angle = portrait_heading(field, body, yaw, 1.0.into(), |s, e| {
+        let angle = portrait_heading(field, body, yaw, 1.0.into(), &[], |s, e| {
             let t = (post.z - s.z) / (e.z - s.z);
             (0.0..=1.0).contains(&t) && (s.lerp(e, t).x - post.x).abs() < 0.25
         });
         assert!(field_portrait(field, body, angle, 1.0, 1.0).translation.x > body.x);
-        assert_eq!(portrait_heading(field, body, yaw, 1.0.into(), |_, _| false), yaw + 0.43);
+        assert_eq!(portrait_heading(field, body, yaw, 1.0.into(), &[], |_, _| false), yaw + 0.43);
 
         assert_eq!(portrait_zoom(island::FIELD_FOV), 0.0);
         assert!((portrait_zoom(0.55) - 1.0).abs() < 1e-5);

@@ -316,6 +316,9 @@ pub(super) struct HandInteraction {
     carry: CarryGesture,
     #[cfg(feature = "gpu-runtime")]
     lifted_from: Option<(Vec2, Vec3)>,
+    // Unlike lifted_from, retain the original support after the drag threshold.
+    #[cfg(feature = "gpu-runtime")]
+    pickup: Option<(alife_world::PhysicalTrackingKey, Vec2)>,
     #[cfg(feature = "gpu-runtime")]
     lead_origin: Option<Vec2>,
     pub placement_valid: Option<bool>,
@@ -366,6 +369,13 @@ impl HandInteraction {
         }
     }
 
+    #[cfg(feature = "gpu-runtime")]
+    fn end_lead(&mut self, now: f64) {
+        self.leading = None;
+        self.lead_origin = None;
+        self.release_until = now + 0.18;
+    }
+
     // A stationary press takes the hand without walking toward the
     // ground behind the creature's head. Show only the aim we submit.
     #[cfg(feature = "gpu-runtime")]
@@ -391,6 +401,26 @@ impl HandInteraction {
     }
 
     #[cfg(feature = "gpu-runtime")]
+    fn remember_pickup(&mut self, item: &alife_world::WorldObject) {
+        if item.kind == WorldObjectKind::Food {
+            self.pickup.get_or_insert_with(|| (item.tracking_key, Vec2::new(item.position.x, item.position.z)));
+        }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    fn deliberate_drop(&self, mouse: &ButtonInput<MouseButton>, natural: bool) -> bool {
+        // A lost button state can end a hold without a player release.
+        natural
+            && self.placement_valid == Some(true)
+            && !self.pending_menu_cancel
+            && match self.carry {
+                CarryGesture::Left => mouse.just_released(MouseButton::Left),
+                CarryGesture::Right(_) => mouse.just_released(MouseButton::Right),
+                CarryGesture::Pinned => mouse.any_just_pressed([MouseButton::Left, MouseButton::Right]),
+            }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
     fn is_unentered_restored_hold(&self, id: WorldEntityId) -> bool {
         self.held == Some(id) && self.restored_hold.is_some_and(|r| r.id == id && !r.entered_gameplay)
     }
@@ -398,6 +428,7 @@ impl HandInteraction {
     #[cfg(feature = "gpu-runtime")]
     pub(super) fn pin(&mut self, id: WorldEntityId) {
         self.held = Some(id);
+        self.pickup = None;
         self.lifted_from = None;
         self.pressed = None;
         self.ground_drag = None;
@@ -414,6 +445,7 @@ impl HandInteraction {
     #[cfg(feature = "gpu-runtime")]
     pub(super) fn stored(&mut self) {
         self.held = None;
+        self.pickup = None;
         self.lifted_from = None;
         self.placement_valid = None;
         self.awaiting_valid_drop = false;
@@ -734,6 +766,7 @@ fn clear_hold_state(hand: &mut HandInteraction) {
     #[cfg(feature = "gpu-runtime")]
     {
         hand.lifted_from = None;
+        hand.pickup = None;
         hand.carry = CarryGesture::Left;
         hand.flick = None;
         hand.direct_prey_aim = None;
@@ -841,6 +874,7 @@ fn live_gpu_runtime_temporarily_absent(world: &World) -> bool {
 #[cfg(feature = "gpu-runtime")]
 trait HandRuntimePort {
     fn world(&self) -> &alife_world::HeadlessWorld;
+    fn lead_by_hand(&mut self, id: WorldEntityId, target: Vec3f) -> bool;
     fn stop_leading(&mut self);
     fn release_player_hold(&mut self) -> Result<Option<WorldEntityId>, String>;
 }
@@ -849,6 +883,9 @@ trait HandRuntimePort {
 impl HandRuntimePort for crate::GpuLiveBrainRuntime {
     fn world(&self) -> &alife_world::HeadlessWorld {
         Self::world(self)
+    }
+    fn lead_by_hand(&mut self, id: WorldEntityId, target: Vec3f) -> bool {
+        Self::lead_by_hand(self, id, target)
     }
     fn stop_leading(&mut self) {
         Self::stop_leading(self);
@@ -862,6 +899,9 @@ impl HandRuntimePort for crate::GpuLiveBrainRuntime {
 impl HandRuntimePort for alife_world::HeadlessWorld {
     fn world(&self) -> &alife_world::HeadlessWorld {
         self
+    }
+    fn lead_by_hand(&mut self, id: WorldEntityId, target: Vec3f) -> bool {
+        Self::lead_by_hand(self, id, target)
     }
     fn stop_leading(&mut self) {
         Self::stop_leading(self);
@@ -905,7 +945,7 @@ fn cancel_for_menu_with_port(hand: &mut HandInteraction, runtime: &mut impl Hand
         match runtime.release_player_hold() {
             Ok(id) => id.is_some(),
             Err(error) => {
-                detach_denied_reopened_chime(hand);
+                recover_denied_release(hand, runtime.world());
                 return CancelForMenuOutcome::ReleaseFailed(error);
             }
         }
@@ -914,6 +954,63 @@ fn cancel_for_menu_with_port(hand: &mut HandInteraction, runtime: &mut impl Hand
     };
     clear_hold_state(hand);
     CancelForMenuOutcome::Cleared { released }
+}
+
+/// A cursor can leave and return without a mouse-up, even within one frame.
+/// Drop only the pointer's lead. The normal hand systems release the world
+/// constraint before the next tick, including when a modal owns the input.
+#[cfg(feature = "gpu-runtime")]
+pub(super) fn interrupt_lead_on_exit(
+    mut events: MessageReader<bevy::window::WindowEvent>,
+    windows: Query<Entity, With<PrimaryWindow>>,
+    mut hand: ResMut<HandInteraction>,
+    time: Res<Time<bevy::time::Real>>,
+) {
+    use bevy::window::WindowEvent;
+    if hand.leading.is_some() {
+        if let Ok(window) = windows.single() {
+            if events.read().any(|event| match event {
+                WindowEvent::CursorLeft(e) => e.window == window,
+                WindowEvent::WindowFocused(e) => e.window == window && !e.focused,
+                _ => false,
+            }) {
+                hand.end_lead(time.elapsed_secs_f64());
+            }
+        }
+    }
+    events.clear();
+}
+
+// Only a fresh creature press can start a lead. Updating the aim uses the
+// same world API, so first confirm the world still owns this gesture.
+#[cfg(feature = "gpu-runtime")]
+fn update_lead(
+    hand: &mut HandInteraction,
+    runtime: &mut impl HandRuntimePort,
+    mouse: &ButtonInput<MouseButton>,
+    cursor: Option<Vec2>,
+    now: f64,
+) -> Option<String> {
+    let id = hand.leading?;
+    let owned = runtime.world().led_creature() == Some(id);
+    let active = owned && cursor.is_some() && !mouse.pressed(MouseButton::Left);
+    if active && mouse.pressed(MouseButton::Right) {
+        let aim = hand
+            .lead_ground(cursor)
+            .map(|p| Vec3f::new(p.x, p.y, p.z))
+            .or_else(|| runtime.world().entity(id).map(|o| o.position));
+        if aim.is_some_and(|p| runtime.lead_by_hand(id, p)) {
+            return None;
+        }
+    }
+    runtime.stop_leading();
+    hand.end_lead(now);
+    // Lost focus, cancellation and a vanished body are not a player release.
+    if active && mouse.just_released(MouseButton::Right) && !mouse.pressed(MouseButton::Right) {
+        let body = runtime.world().entity(id)?;
+        return Some(format!("You let go of {}.", body.label));
+    }
+    None
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -942,9 +1039,7 @@ fn release_interrupted_lead_with_port(
         return (false, None);
     }
     runtime.stop_leading();
-    hand.leading = None;
-    hand.lead_origin = None;
-    hand.release_until = now + 0.18;
+    hand.end_lead(now);
     (false, None)
 }
 
@@ -961,9 +1056,16 @@ fn reset_chime_hand(hand: &mut HandInteraction) {
 }
 
 #[cfg(feature = "gpu-runtime")]
-fn detach_denied_reopened_chime(hand: &mut HandInteraction) {
+fn recover_denied_release(hand: &mut HandInteraction, world: &alife_world::HeadlessWorld) {
     if hand.reopened_chime.is_some() {
         reset_chime_hand(hand);
+    } else if hand.held.is_some_and(|id| {
+        world.player_held_object() == Some(id) && world.entity(id).is_some_and(|o| o.kind == WorldObjectKind::Agent)
+    }) {
+        // A building can finish under a raised resident before a menu,
+        // focus loss or Escape tries to put them down. Wait for a new click.
+        hand.placement_valid = Some(false);
+        hand.awaiting_valid_drop = true;
     }
 }
 
@@ -1438,18 +1540,13 @@ pub(super) fn input(
                 hand.rub = None;
             }
         }
-        if let Some(id) = hand.leading {
-            let still_down =
-                window.focused && !esc && mouse.pressed(MouseButton::Right) && !mouse.pressed(MouseButton::Left);
-            let aim = hand
-                .lead_ground(window.cursor_position())
-                .map(|p| Vec3f::new(p.x, p.y, p.z))
-                .or_else(|| runtime.runtime.world().entity(id).map(|o| o.position));
-            if !still_down || !aim.is_some_and(|p| runtime.runtime.lead_by_hand(id, p)) {
-                runtime.runtime.stop_leading();
-                hand.leading = None;
-                hand.lead_origin = None;
-                hand.release_until = now + 0.18;
+        if hand.leading.is_some() {
+            let cursor = window.cursor_position().filter(|_| window.focused && !esc);
+            if let Some(message) = update_lead(&mut hand, &mut runtime.runtime, &mouse, cursor, now) {
+                let hints = settings.as_deref().is_none_or(|s| s.live_preview().gameplay.contextual_hints);
+                if let Some(dock) = dock.as_deref_mut().filter(|_| hints) {
+                    dock.garden_note(message);
+                }
             }
         } else if runtime.runtime.world().led_creature().is_some() {
             runtime.runtime.stop_leading();
@@ -1513,6 +1610,12 @@ pub(super) fn input(
                     && hand.carry.needs_final_aim(&mouse)
                     && !runtime.runtime.world().player_holds_original_chime()
                 {
+                    // A pinned item can receive its first aim on the set-down click.
+                    if hand.pickup.is_none() {
+                        if let Some(item) = hand.held.and_then(|id| runtime.runtime.world().entity(id)) {
+                            hand.remember_pickup(item);
+                        }
+                    }
                     hand.placement_valid =
                         Some(pointer_ground.is_some_and(|p| runtime.runtime.move_player_hold(p).is_ok()));
                 }
@@ -1544,7 +1647,7 @@ pub(super) fn input(
                         }
                         Err(error) => {
                             hand.pressed = None;
-                            detach_denied_reopened_chime(&mut hand);
+                            recover_denied_release(&mut hand, runtime.runtime.world());
                             if let Some(ux) = ux.as_deref_mut() {
                                 ux.last_error = Some(error.to_string());
                                 ux.last_action = "Hand release failed; hold retained".into();
@@ -1555,6 +1658,13 @@ pub(super) fn input(
                             return;
                         }
                     };
+                    if native_island && hand.deliberate_drop(&mouse, natural_drop) {
+                        if let (Some(id), Some((key, from)), Some(dock)) =
+                            (released.filter(|&id| hand.held == Some(id)), hand.pickup, dock.as_deref_mut())
+                        {
+                            dock.produce_set_down(runtime.runtime.world(), id, key, from);
+                        }
+                    }
                     let resume_follow = std::mem::take(&mut hand.resume_follow_after_drop);
                     clear_hold_state(&mut hand);
                     hand.pending_menu_cancel = false;
@@ -1681,11 +1791,10 @@ pub(super) fn input(
             }
         }
         if hand.held.is_some() {
-            if hand.restored_hold.is_some() {
-                hand.direct_prey_aim = None;
-                hand.placement_valid = None;
-            } else {
-                hand.direct_prey_aim = None;
+            hand.direct_prey_aim = None;
+            // Preserve a rejected landing while the cursor is still pinned
+            // to the saved pose. A fresh aim below replaces the warning.
+            if hand.restored_hold.is_none() {
                 hand.placement_valid = Some(false);
                 if REOPENED_CHIME_COMMIT_REVIEW {
                     if let Some(grip) = hand.reopened_chime.as_mut() {
@@ -1696,10 +1805,14 @@ pub(super) fn input(
                 if let Some(p) = carry_ground.filter(|_| allows_held_motion(&mut hand, window.cursor_position())) {
                     let desired = Vec3f::new(p.x, p.y, p.z);
                     let terrain_bound = runtime.runtime.world().terrain().is_some();
-                    let current = hand.held.and_then(|id| runtime.runtime.world().entity(id)).map(|o| o.position);
+                    let held = hand.held.and_then(|id| runtime.runtime.world().entity(id));
+                    let current = held.map(|o| o.position);
                     if runtime.runtime.world().player_holds_original_chime() {
                         submit_chime_direct_aim(&mut hand, desired, |aim| runtime.runtime.move_player_hold(aim));
                     } else if runtime.runtime.world().island_dressing_state().is_some() {
+                        if let Some(item) = held {
+                            hand.remember_pickup(item);
+                        }
                         let accepted = runtime.runtime.move_player_hold(desired).is_ok();
                         hand.placement_valid = Some(accepted);
                         hand.direct_prey_aim =
@@ -2211,7 +2324,10 @@ pub(super) fn release_interrupted_lead(world: &mut World) {
         .query_filtered::<&Window, With<PrimaryWindow>>()
         .iter(world)
         .any(|w| w.focused && w.cursor_position().is_some());
+    // Crossing the dock during a carry is intentional. A lead has no
+    // destination there and must not keep walking to the last island hit.
     let playing = ordinary_world_input(world)
+        && !world.get_resource::<care_dock::State>().is_some_and(care_dock::State::blocks_hud_shortcuts)
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
         && !world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|c| c.blocks_world_shortcuts());
     let now = world.get_resource::<Time<bevy::time::Real>>().map_or(0.0, |t| t.elapsed_secs_f64());
@@ -2235,18 +2351,20 @@ pub(super) fn release_interrupted_lead(world: &mut World) {
                 r.runtime.stop_leading();
             }
         }
-    } else if !live_gpu_runtime_temporarily_absent(world) {
-        if let Some(mut hand) = world.get_resource_mut::<HandInteraction>() {
-            if hand.pending_menu_cancel {
-                clear_transient_gestures(&mut hand);
-                clear_hold_state(&mut hand);
-                hand.pending_menu_cancel = false;
-            }
-            if hand.leading.is_some() {
-                hand.leading = None;
-                hand.lead_origin = None;
-                hand.release_until = now + 0.18;
-            }
+    } else if live_gpu_runtime_temporarily_absent(world) {
+        // Capture can end before the worker returns. The orphan check will
+        // retire the constraint on return, even with the button still down.
+        if has_lead && !pending_cancel && !(pressed && focused && playing) {
+            world.resource_mut::<HandInteraction>().end_lead(now);
+        }
+    } else if let Some(mut hand) = world.get_resource_mut::<HandInteraction>() {
+        if hand.pending_menu_cancel {
+            clear_transient_gestures(&mut hand);
+            clear_hold_state(&mut hand);
+            hand.pending_menu_cancel = false;
+        }
+        if hand.leading.is_some() {
+            hand.end_lead(now);
         }
     }
     if let Some(err) = release_error {
@@ -2439,6 +2557,50 @@ mod tests {
         assert_eq!(hand.lead_ground(Some(Vec2::X * 3.)), Some(Vec3::Z));
         hand.leading = None;
         assert_eq!(hand.lead_ground(Some(Vec2::X * 3.)), None);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn crop_notice_requires_a_new_drop_edge_and_the_original_support() {
+        let mut hand = HandInteraction { placement_valid: Some(true), ..default() };
+        let mut mouse = ButtonInput::default();
+        assert!(hand.carry.released(&mouse, None));
+        assert!(!hand.deliberate_drop(&mouse, true));
+        mouse.press(MouseButton::Left);
+        mouse.release(MouseButton::Left);
+        assert!(hand.deliberate_drop(&mouse, true));
+        assert!(!hand.deliberate_drop(&mouse, false), "Escape or focus loss");
+        hand.placement_valid = Some(false);
+        assert!(!hand.deliberate_drop(&mouse, true));
+        let mut scene = alife_world::HeadlessScenarioBuilder::new(17).food("fruit", Vec3f::ZERO, 0.5).build().unwrap();
+        // The production Island lifts along Y. A flat scenario lifts along Z,
+        // which is one of the two ground coordinates used by the crop prompt.
+        scene.enable_terrain_for_new_game(alife_world::island_terrain(), Vec3f::new(90., 0., 193.)).unwrap();
+        let id = scene.entity_id("fruit").unwrap();
+        let initial = scene.entity(id).unwrap();
+        let from = Vec2::new(initial.position.x, initial.position.z);
+        let key = initial.tracking_key;
+        scene.begin_player_hold(id).unwrap();
+        hand.remember_pickup(scene.entity(id).unwrap());
+        let at = [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y]
+            .into_iter()
+            .map(|direction| from + direction)
+            .find(|p| scene.terrain().unwrap().walkable(p.x, p.y))
+            .unwrap();
+        let held = scene.move_player_hold(Vec3f::new(at.x, 0., at.y)).unwrap();
+        assert_eq!(Vec2::new(held.x, held.z), at);
+        hand.remember_pickup(scene.entity(id).unwrap());
+        assert_eq!(hand.pickup, Some((key, from)));
+        hand.stored();
+        assert!(hand.pickup.is_none());
+        hand.pin(id);
+        hand.placement_valid = Some(true);
+        mouse.clear();
+        assert!(!hand.deliberate_drop(&mouse, true));
+        mouse.press(MouseButton::Right);
+        assert!(hand.deliberate_drop(&mouse, true));
+        hand.pending_menu_cancel = true;
+        assert!(!hand.deliberate_drop(&mouse, true));
     }
 
     #[cfg(feature = "gpu-runtime")]
@@ -2935,6 +3097,162 @@ mod tests {
 
     #[cfg(feature = "gpu-runtime")]
     #[test]
+    fn only_an_owned_right_release_names_the_creature_and_stops_the_walk() {
+        let mut scene = alife_world::HeadlessScenarioBuilder::new(4108)
+            .agent("walker", OrganismId(1), Vec3f::ZERO)
+            .build()
+            .unwrap();
+        let id = scene.entity_id("walker").unwrap();
+        let cursor = Some(Vec2::X * 20.);
+        let mut mouse = ButtonInput::default();
+        mouse.press(MouseButton::Right);
+        mouse.clear();
+        let start = |w: &mut alife_world::HeadlessWorld| {
+            assert!(w.lead_by_hand(id, Vec3f::new(4., 0., 0.)));
+            HandInteraction {
+                leading: Some(id),
+                lead_origin: Some(Vec2::ZERO),
+                ground: Some(Vec3::X * 4.),
+                ..default()
+            }
+        };
+
+        let mut hand = start(&mut scene);
+        assert_eq!(update_lead(&mut hand, &mut scene, &mouse, cursor, 0.), None);
+        assert_eq!(scene.led_creature(), Some(id));
+        // The body is still eligible, but the constraint has ended.
+        scene.stop_leading();
+        assert_eq!(update_lead(&mut hand, &mut scene, &mouse, cursor, 1.), None);
+        assert!(hand.leading.is_none() && hand.lead_origin.is_none() && scene.led_creature().is_none());
+
+        mouse.release(MouseButton::Right);
+        let mut hand = start(&mut scene);
+        assert_eq!(update_lead(&mut hand, &mut scene, &mouse, None, 2.), None);
+        assert!(hand.leading.is_none() && scene.led_creature().is_none());
+
+        let mut hand = start(&mut scene);
+        scene.stop_leading();
+        assert_eq!(update_lead(&mut hand, &mut scene, &mouse, cursor, 2.), None);
+
+        let mut hand = start(&mut scene);
+        scene.rename_agent(id, "Fern").unwrap();
+        let before = scene.entity(id).unwrap().position;
+        assert_eq!(update_lead(&mut hand, &mut scene, &mouse, cursor, 3.).as_deref(), Some("You let go of Fern."));
+        assert!(hand.leading.is_none() && hand.lead_origin.is_none() && scene.led_creature().is_none());
+        assert_eq!(update_lead(&mut hand, &mut scene, &mouse, cursor, 3.), None);
+        scene.try_advance_tick().unwrap();
+        assert_eq!(scene.entity(id).unwrap().position, before);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn lost_lead_does_not_resume_on_reentry_or_affect_an_unrelated_hold() {
+        use bevy::window::{CursorEntered, CursorLeft, WindowEvent, WindowFocused};
+        let mut app = App::new();
+        app.add_message::<WindowEvent>()
+            .init_resource::<Time<bevy::time::Real>>()
+            .init_resource::<HandInteraction>()
+            .add_systems(Update, interrupt_lead_on_exit);
+        let window = app.world_mut().spawn(PrimaryWindow).id();
+        let other = app.world_mut().spawn_empty().id();
+        let who = WorldEntityId(18);
+        for (exit, back) in [
+            (WindowEvent::CursorLeft(CursorLeft { window }), WindowEvent::CursorEntered(CursorEntered { window })),
+            (
+                WindowEvent::WindowFocused(WindowFocused { window, focused: false }),
+                WindowEvent::WindowFocused(WindowFocused { window, focused: true }),
+            ),
+        ] {
+            let mut hand = app.world_mut().resource_mut::<HandInteraction>();
+            hand.leading = Some(who);
+            hand.lead_origin = Some(Vec2::X);
+            app.world_mut().write_message(WindowEvent::CursorLeft(CursorLeft { window: other }));
+            app.update();
+            assert_eq!(app.world().resource::<HandInteraction>().leading, Some(who));
+            app.world_mut().write_message(exit);
+            app.world_mut().write_message(back);
+            app.update();
+            let hand = app.world().resource::<HandInteraction>();
+            assert!(hand.leading.is_none() && hand.lead_origin.is_none());
+        }
+        app.world_mut().resource_mut::<HandInteraction>().held = Some(who);
+        app.world_mut().write_message(WindowEvent::CursorLeft(CursorLeft { window }));
+        app.update();
+        let hand = app.world().resource::<HandInteraction>();
+        assert_eq!(hand.held, Some(who));
+        assert!(!hand.pending_menu_cancel);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn menu_rejection_keeps_a_reopened_resident_in_hand_until_a_clear_click() {
+        use alife_core::BrainScaleTier;
+        use alife_world::{
+            create_canonical_new_game,
+            persistence::{AssetManifest, PortableSaveFile, RuntimeConfig},
+            CanonicalNewGameConfig, Piece, Shape,
+        };
+        let config = CanonicalNewGameConfig::phase3(20261209, 4).unwrap();
+        let f = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let created = create_canonical_new_game(&config, &f).unwrap();
+        let mut w = created.world;
+        w.enable_island_v2_for_new_game().unwrap();
+        let (_, id) = w.organism_entity_ids()[0];
+        let v = w.village_snapshot();
+        let (&roof, pavilion) = v.pieces.iter().find(|(_, p)| p.kind == "hearth_pavilion").unwrap();
+        w.shape_island(Shape::Remove(roof)).unwrap();
+        w.shape_island(Shape::Place(pavilion.clone(), None)).unwrap();
+        w.advance_shaping(31., None, None).unwrap();
+        let kiln = Piece { kind: "egg_incubator_cradle".into(), x: 96., z: 183., yaw: 0., scale: 1., born: 0 };
+        w.shape_island(Shape::Place(kiln, None)).unwrap();
+        w.advance_shaping(8., None, None).unwrap();
+        w.begin_player_hold(id).unwrap();
+        let saved = w.move_player_hold(Vec3f::new(95.33, 0., 182.85)).unwrap();
+        w.advance_shaping(1.5, None, None).unwrap();
+        w.advance_shaping(1., None, None).unwrap();
+
+        // The landing disappeared under the Hand, but the raised pose
+        // remains valid through save, load and the opening menu.
+        let save = PortableSaveFile::from_headless_world(
+            "held-over-new-building",
+            &w,
+            RuntimeConfig::deterministic_default(config.world_seed, BrainScaleTier::Nano512),
+            AssetManifest::empty(),
+            created.creatures,
+        )
+        .unwrap();
+        let mut w = save.restore_headless_world().unwrap();
+        let mut hand = HandInteraction::default();
+        sync_hand_hold_from_world(&mut hand, &w);
+        assert_eq!(cancel_for_menu_with_port(&mut hand, &mut w), CancelForMenuOutcome::PreservedRestoredHold);
+        let cursor = Vec2::new(405., 220.);
+        advance_restored_hold(&mut hand, true, Some(cursor));
+        assert!(matches!(cancel_for_menu_with_port(&mut hand, &mut w), CancelForMenuOutcome::ReleaseFailed(_)));
+        assert_eq!(hand.held, Some(id));
+        assert_eq!(w.player_held_object(), Some(id));
+        assert_eq!(w.entity(id).unwrap().position, saved);
+        assert_eq!(hand.carry_hint(), Some("No room here. Move to clear ground to set down."));
+        advance_restored_hold(&mut hand, true, Some(cursor + Vec2::X * 15.));
+        assert!(hand.restored_hold.is_none());
+        let at = Vec3f::new(pavilion.x, 0., pavilion.z);
+        hand.placement_valid = Some(w.move_player_hold(at).is_ok());
+        assert_eq!(hand.carry_hint(), Some("Click clear ground to set down."));
+        assert_eq!(
+            native_drop_decision(true, true, false, hand.placement_valid, &mut hand.awaiting_valid_drop, false),
+            NativeDropDecision::DeferAndTrack
+        );
+        assert_eq!(
+            native_drop_decision(true, true, false, hand.placement_valid, &mut hand.awaiting_valid_drop, true),
+            NativeDropDecision::Proceed
+        );
+        assert_eq!(w.release_player_hold().unwrap(), Some(id));
+        assert_eq!(w.player_held_object(), None);
+        assert_eq!(w.entity(id).unwrap().position.x, at.x);
+        assert_eq!(w.entity(id).unwrap().position.z, at.z);
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
     fn quicksave_hold_of_creature_and_newborn_restores_playably_without_hidden_opening_drop() {
         use alife_core::BrainScaleTier;
         use alife_world::{
@@ -3108,6 +3426,9 @@ mod tests {
         impl HandRuntimePort for FailingReleasePort<'_> {
             fn world(&self) -> &alife_world::HeadlessWorld {
                 self.0
+            }
+            fn lead_by_hand(&mut self, id: WorldEntityId, target: Vec3f) -> bool {
+                self.0.lead_by_hand(id, target)
             }
             fn stop_leading(&mut self) {
                 self.0.stop_leading();

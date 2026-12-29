@@ -68,7 +68,7 @@ struct WordButton;
 struct Icons(BTreeMap<&'static str, Handle<Image>>);
 
 const CONTROLS: [Control; 4] = [Control::Address, Control::Send, Control::Cancel, Control::Help];
-const HELP: &str = "Type or pick words. Enter sends from the selected spot.\nTab switches between nearby and selected. A name takes priority.\nEsc discards the draft. F1 returns to it.";
+const HELP: &str = "Type or pick words. Enter sends from the selected spot.\nTab switches between broadcast and a selected creature.\nA name at the start overrides Tab. Range still applies.\nEsc discards the draft. F1 returns to it.";
 const NAME_HELP: &str = "Use up to 32 characters. Enter confirms the name.\nEsc cancels. F1 returns to the draft.";
 const WIDTH: f32 = 640.0;
 const INSET: f32 = 16.0;
@@ -90,6 +90,10 @@ const EMBEDDED: [(&str, &[u8]); 12] = [
 #[derive(Default)]
 struct AdaptCache {
     valid: bool,
+    fallback: Fallback,
+    named: Option<(WorldEntityId, OrganismId)>,
+    far: bool,
+    roster: Option<Vec<(WorldEntityId, OrganismId, String)>>,
     size: (u32, u32),
     bottom: u32,
     help: bool,
@@ -174,7 +178,10 @@ pub(crate) fn spawn(world: &mut World) {
         let (icon, label) = match control {
             Control::Word(w) => (w.token(), w.token()),
             Control::KeepDraft => unreachable!("draft recovery is in the word row"),
-            Control::Address => ("broadcast", "Address: nearby listeners or a name in your draft. Tab toggles selected creature; a name takes precedence."),
+            Control::Address => (
+                "broadcast",
+                "Address preference. Tab switches between broadcast and selected. A matching name takes priority.",
+            ),
             Control::Send => ("send", "Send speech. Enter."),
             Control::Cancel => ("cancel", "Cancel and discard draft. Escape."),
             Control::Help => ("help", "Keyboard help. F1. Typing returns to the draft."),
@@ -208,7 +215,14 @@ pub(crate) fn spawn(world: &mut World) {
     world.spawn((
         AddressLabel,
         ui_kit::live_label("", 14.0, ink::PORCELAIN),
-        Node { margin: UiRect::left(px(8.)), ..default() },
+        TextLayout::no_wrap(),
+        Node {
+            min_width: px(0.),
+            max_height: px(48.),
+            overflow: Overflow::clip(),
+            margin: UiRect::left(px(8.)),
+            ..default()
+        },
         hidden_decor(),
         ChildOf(toolbar),
     ));
@@ -306,7 +320,10 @@ pub(crate) fn spawn(world: &mut World) {
         world.spawn((WordLabel, ui_kit::live_label(w.token(), 15.0, ink::PORCELAIN), hidden_decor(), ChildOf(btn)));
     }
 
-    let mut ea = a11y(Role::TextInput, "Speech draft. Enter sends, Tab changes address, Escape cancels. A name in the draft overrides selected addressing.");
+    let mut ea = a11y(
+        Role::TextInput,
+        "Speech draft. Enter sends, Tab changes the address preference, Escape cancels. A matching name overrides Tab.",
+    );
     ea.add_action(AccessibleAction::Focus);
     ea.add_action(AccessibleAction::SetValue);
     world.spawn((
@@ -488,6 +505,266 @@ pub(crate) fn composer_height(world: &World, size: Vec2) -> Option<f32> {
     state.input_open.then(|| height(state, size, speech_composer_bottom(world, size)))
 }
 
+// The sender resolves a name before consulting Tab. Never use a scene label as a
+// parser or as proof of life (a paused rename can predate the next published tick).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Fallback {
+    #[default]
+    Broadcast,
+    Selected(WorldEntityId, OrganismId),
+    Unknown,
+}
+
+fn fallback(world: &World, prefer_selected: bool) -> Fallback {
+    if !prefer_selected {
+        return Fallback::Broadcast;
+    }
+    let Some(selection) = world.get_resource::<Fvr03ProductionVoxelSelectionResource>() else {
+        return Fallback::Unknown;
+    };
+    let Some(target) = selection.selected.filter(|s| s.kind == StableVoxelRefKind::Creature) else {
+        return Fallback::Broadcast;
+    };
+    let Some(scene) = world.get_resource::<Fvr04ProductionCreatureSceneResource>() else {
+        return Fallback::Unknown;
+    };
+    match (target.stable_id, selected_organism(selection, scene)) {
+        (Some(id), Some(org)) if scene.sample_for_stable_id(id).is_some_and(|s| s.stable_id == id) => {
+            Fallback::Selected(id, org)
+        }
+        _ => Fallback::Unknown,
+    }
+}
+
+struct AddressBook<'a> {
+    sim: &'a HeadlessWorld,
+    frame: &'a crate::bevy_shell::LiveBrainPresentationFrame,
+}
+
+impl<'a> AddressBook<'a> {
+    fn current(sim: &'a HeadlessWorld, frame: &'a crate::bevy_shell::LiveBrainPresentationFrame) -> Option<Self> {
+        (frame.authoritative_world_tick == sim.tick()
+            && frame.organism_count() == sim.organism_registry().len()
+            && frame.organisms().all(|row| {
+                let Some(record) = sim.organism_registry().get(row.organism_id) else { return false };
+                record.world_entity_id() == row.world_entity_id
+                    && record.lifecycle().is_alive() == row.lifecycle.is_alive()
+                    && sim.entity(row.world_entity_id).is_some_and(|obj| {
+                        obj.kind == WorldObjectKind::Agent
+                            && obj.organism_id == Some(row.organism_id)
+                            && obj.consumed == row.object.consumed
+                            && obj.label == row.object.label
+                    })
+            }))
+        .then_some(Self { sim, frame })
+    }
+
+    fn roster(&self) -> impl Iterator<Item = (WorldEntityId, OrganismId, &'a str)> + 'a {
+        self.frame
+            .organisms()
+            .filter(|r| r.lifecycle.is_alive() && !r.object.consumed)
+            .map(|r| (r.world_entity_id, r.organism_id, r.object.label.as_str()))
+    }
+
+    // current() already checked registry ownership and lifecycle against the world.
+    // Check the two published poses as well: a hand edit can move a body within a tick.
+    fn live_position(&self, id: WorldEntityId, org: OrganismId) -> Option<Vec3f> {
+        let row = self.frame.organism(id)?;
+        let body = self.frame.object(id)?;
+        let obj = self.sim.entity(id)?;
+        (id.is_valid()
+            && org.is_valid()
+            && row.organism_id == org
+            && row.lifecycle.is_alive()
+            && [obj, body, &row.object].into_iter().all(|o| {
+                o.id == id
+                    && o.kind == WorldObjectKind::Agent
+                    && o.organism_id == Some(org)
+                    && !o.consumed
+                    && o.position == obj.position
+            }))
+        .then_some(obj.position)
+    }
+
+    // Only the explicit addressee matters, even with another creature at the Hand.
+    fn distant(&self, world: &World, id: WorldEntityId, org: OrganismId) -> Option<bool> {
+        let schedule = world.get_resource::<crate::bevy_shell::ProductionGpuBrainTickScheduleResource>()?;
+        if schedule.is_paused()
+            || schedule.performance_failed()
+            || world.resource::<ProductionConversationLineageUiState>().input_cue != SpeechInputCue::None
+            || player_translation_pending(world)
+        {
+            return None;
+        }
+        let selection = world.get_resource::<Fvr03ProductionVoxelSelectionResource>()?;
+        let spot = selection.selected.filter(|s| s.is_stable())?;
+        let source = player_speech_position(selection, self.sim).ok()?;
+        if let Some(key) = spot.stable_id {
+            match spot.kind {
+                StableVoxelRefKind::Creature => {
+                    let Fallback::Selected(_, who) = fallback(world, true) else { return None };
+                    self.live_position(key, who)?;
+                }
+                StableVoxelRefKind::Hazard | StableVoxelRefKind::Resource => {
+                    let obj = self.frame.object(key)?;
+                    if obj.id != key
+                        || obj.consumed
+                        || obj.position != source
+                        || obj.kind == WorldObjectKind::Agent
+                        || obj.kind != self.sim.entity(key)?.kind
+                        || (spot.kind == StableVoxelRefKind::Hazard && obj.kind != WorldObjectKind::Hazard)
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        // Match alife_world::speech::distance, including height and the excluded boundary.
+        let listener = self.live_position(id, org)?;
+        let (x, y, z) = (listener.x - source.x, listener.y - source.y, listener.z - source.z);
+        let distance = (x * x + y * y + z * z).sqrt();
+        distance.is_finite().then_some(distance >= alife_world::DEFAULT_SPEECH_HEARING_RADIUS)
+    }
+
+    fn address(&self, input: &str, fallback: Fallback) -> DraftAddress<'a> {
+        let Ok((explicit, _)) = resolve_addressed_player_speech(input, self.sim) else {
+            return DraftAddress::Ambiguous;
+        };
+        if let Some(org) = explicit {
+            return self
+                .roster()
+                .find(|&(_, id, _)| id == org)
+                .map_or(DraftAddress::Unknown, |(id, org, name)| DraftAddress::Named(name, id, org));
+        }
+        match fallback {
+            Fallback::Broadcast => DraftAddress::Broadcast,
+            Fallback::Selected(id, org) => self
+                .roster()
+                .find(|&(i, o, _)| i == id && o == org)
+                .map_or(DraftAddress::Unknown, |(_, _, name)| DraftAddress::Selected(name)),
+            Fallback::Unknown => DraftAddress::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DraftAddress<'a> {
+    Named(&'a str, WorldEntityId, OrganismId),
+    Selected(&'a str),
+    Broadcast,
+    Ambiguous,
+    Unknown,
+}
+
+impl DraftAddress<'_> {
+    fn labels(&self, pw: f32, prefer_selected: bool, far: bool) -> (String, String) {
+        let preference = if prefer_selected { "selected" } else { "broadcast" };
+        let (title, detail) = match self {
+            Self::Named(name, ..) if far => (format!("To {name}"), "Pick a closer spot"),
+            Self::Named(name, ..) => (format!("To {name}"), "Name overrides Tab"),
+            Self::Selected(name) => (format!("To {name}"), "Selected · Tab to switch"),
+            Self::Broadcast if prefer_selected => ("Broadcast".into(), "No creature selected"),
+            Self::Broadcast => ("Broadcast".into(), "Tab to prefer selected"),
+            Self::Ambiguous => ("Ambiguous name".into(), "Use a unique name"),
+            Self::Unknown => ("Address checked on send".into(), "A name overrides Tab"),
+        };
+        let description = format!("{title}. {detail}. Tab preference is {preference}.");
+        // Reserve the buttons, gaps, panel edges and status icon. Keep the full name in AccessKit.
+        let budget = ((pw - 272.) / 14.).floor().max(4.) as usize;
+        let visible = if matches!(self, Self::Named(..) | Self::Selected(_)) && title.chars().count() > budget {
+            format!("{}…", title.chars().take(budget - 1).collect::<String>())
+        } else {
+            title
+        };
+        (format!("{visible}\n{detail}"), description)
+    }
+}
+
+// Keep roster changes separate from draft layout, scrolling and focus. Compare
+// only creature identities and labels, never all island objects on a tick.
+fn address_update(
+    world: &World,
+    sim: Option<&HeadlessWorld>,
+    cache: &mut AdaptCache,
+    size: Vec2,
+) -> Option<(String, String)> {
+    let s = world.resource::<ProductionConversationLineageUiState>();
+    let resized = cache.size.0 != size.x.to_bits();
+    if s.naming.is_some() {
+        return (!cache.valid || !cache.naming || resized).then(|| ("Rename".into(), String::new()));
+    }
+    let book = sim.and_then(|sim| {
+        AddressBook::current(sim, &world.get_resource::<LiveBrainPresentationFrameResource>()?.current)
+    });
+    let fallback = fallback(world, s.address_selected);
+    let same_roster = match (&book, &cache.roster) {
+        (Some(book), Some(roster)) => book.roster().eq(roster.iter().map(|(i, o, n)| (*i, *o, n.as_str()))),
+        (None, None) => true,
+        _ => false,
+    };
+    let same_draft = same_roster && cache.valid && !cache.naming && cache.input == s.input;
+    let unchanged = same_draft && !resized && cache.selected == s.address_selected && cache.fallback == fallback;
+    if !same_roster {
+        cache.roster = book.as_ref().map(|b| b.roster().map(|(i, o, n)| (i, o, n.to_owned())).collect());
+    }
+    cache.fallback = fallback;
+    // The name still overrides Tab after movement or reselection. Recheck the two
+    // endpoints without parsing the draft or allocating labels on a steady frame.
+    let address = if let (true, Some((id, org))) = (same_draft, cache.named) {
+        let book = book.as_ref()?;
+        let far = book.distant(world, id, org).unwrap_or(false);
+        if unchanged && far == cache.far {
+            return None;
+        }
+        cache.far = far;
+        DraftAddress::Named(&book.frame.organism(id)?.object.label, id, org)
+    } else {
+        if unchanged {
+            return None;
+        }
+        let address = book.as_ref().map_or(DraftAddress::Unknown, |b| b.address(&s.input, fallback));
+        cache.named = match address {
+            DraftAddress::Named(_, id, org) => Some((id, org)),
+            _ => None,
+        };
+        cache.far = cache.named.and_then(|(id, org)| book.as_ref()?.distant(world, id, org)).unwrap_or(false);
+        address
+    };
+    Some(address.labels(width(size), s.address_selected, cache.far))
+}
+
+fn sync_address(world: &mut World, size: Vec2) {
+    let update = world.resource_scope(|world, mut input: Mut<InputState>| {
+        let sim = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|owner| owner.runtime.world());
+        address_update(world, sim, &mut input.cache, size)
+    });
+    let Some((context, description)) = update else { return };
+    for (mut label, mut node) in world.query_filtered::<(&mut Text, &mut Node), With<AddressLabel>>().iter_mut(world) {
+        set_text_if_changed(&mut label, &context);
+        set_display_if_changed(&mut node, if width(size) >= 460. { Display::Flex } else { Display::None });
+    }
+    type AddressReaders = Or<(With<ProductionSpeechEntryPanel>, With<Help>, With<Control>)>;
+    for (mut a, control) in
+        world.query_filtered::<(&mut AccessibilityNode, Option<&Control>), AddressReaders>().iter_mut(world)
+    {
+        if control.is_some_and(|c| *c != Control::Address) {
+            continue;
+        }
+        if description.is_empty() {
+            a.clear_description();
+        } else if a.description() != Some(description.as_str()) {
+            a.set_description(description.as_str());
+        }
+    }
+}
+
+fn player_translation_pending(world: &World) -> bool {
+    world
+        .get_non_send::<ProductionSpeechTranslationWorker>()
+        .is_some_and(|w| w.active_key() == Some(SpeechTranslationJobKey::Player))
+}
+
 pub(crate) fn adapt(world: &mut World) {
     naming::sync_ime_window(world);
     if !world.resource::<ProductionConversationLineageUiState>().input_open {
@@ -514,6 +791,7 @@ pub(crate) fn adapt(world: &mut World) {
     }
 
     let size = menu::ui_layout_size(world);
+    sync_address(world, size);
     let bottom = speech_composer_bottom(world, size);
     let (size_bits, bottom_bits) = ((size.x.to_bits(), size.y.to_bits()), bottom.to_bits());
     let (help, selected, naming, cue, err, unchanged, changed_data) = {
@@ -522,12 +800,7 @@ pub(crate) fn adapt(world: &mut World) {
         let preedit = state.naming.as_ref().map_or("", |d| d.preedit.as_str());
         let err = state.naming.as_ref().and_then(|d| d.error).or(state.input_error);
         let mut cue = state.input_cue;
-        if cue == SpeechInputCue::None
-            && !naming
-            && world
-                .get_non_send::<ProductionSpeechTranslationWorker>()
-                .is_some_and(|w| w.active_key() == Some(SpeechTranslationJobKey::Player))
-        {
+        if cue == SpeechInputCue::None && !naming && player_translation_pending(world) {
             cue = SpeechInputCue::Pending;
         }
         let c = &world.resource::<InputState>().cache;
@@ -596,29 +869,12 @@ pub(crate) fn adapt(world: &mut World) {
         set_text_if_changed(&mut shown, &text);
         set_display_if_changed(&mut node, if help { Display::None } else { Display::Flex });
         a.set_value(draft.clone());
-        a.set_label(if naming { "Individual name. Up to 32 characters. Enter confirms; Escape cancels." } else { "Speech draft. Enter sends, Tab changes address, Escape cancels. A name in the draft overrides selected addressing." });
+        a.set_label(if naming { "Individual name. Up to 32 characters. Enter confirms; Escape cancels." } else { "Speech draft. Enter sends, Tab changes the address preference, Escape cancels. A matching name overrides Tab." });
         if help {
             a.set_hidden();
         } else {
             a.clear_hidden();
         }
-    }
-    for (mut label, mut node) in world.query_filtered::<(&mut Text, &mut Node), With<AddressLabel>>().iter_mut(world) {
-        let context = if naming {
-            "Rename"
-        } else if selected {
-            if pw >= 550. {
-                "Prefer selected · Tab to switch"
-            } else {
-                "Prefer selected"
-            }
-        } else if pw >= 550. {
-            "Nearby listeners · Tab to switch"
-        } else {
-            "Nearby listeners"
-        };
-        set_text_if_changed(&mut label, context);
-        set_display_if_changed(&mut node, if pw >= 460. { Display::Flex } else { Display::None });
     }
     for (mut node, mut a, mut ht) in
         world.query_filtered::<(&mut Node, &mut AccessibilityNode, &mut Text), With<Help>>().iter_mut(world)
@@ -659,7 +915,11 @@ pub(crate) fn adapt(world: &mut World) {
         match *ctrl {
             Control::Address => {
                 a.set_toggled(if selected { Toggled::True } else { Toggled::False });
-                a.set_label(if selected { "Prefer the selected creature when available, otherwise nearby listeners. Tab toggles nearby listeners. A name in the draft takes precedence." } else { "Address nearby listeners or a name in the draft. Tab toggles selected creature." });
+                a.set_label(if selected {
+                    "Prefer the selected creature. Tab changes this preference."
+                } else {
+                    "Prefer broadcast. Tab changes this preference."
+                });
             }
             Control::Help => a.set_toggled(if help { Toggled::True } else { Toggled::False }),
             Control::Send => {
@@ -744,3 +1004,109 @@ fn sync_focus(world: &mut World, open: bool, help: bool) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn draft_address_avoids_guessing_without_a_current_world_and_survives_hidden_labels() {
+    let mut world = World::new();
+    let mut state = super::speech_completion_state_tests::state();
+    state.prepare_typed_speech_fixture("Pip, eat");
+    state.input_cue = SpeechInputCue::Pending;
+    world.insert_resource(state);
+    spawn(&mut world);
+    adapt(&mut world);
+    let label = world.query_filtered::<Entity, With<AddressLabel>>().single(&world).unwrap();
+    let entry = world.query_filtered::<Entity, With<ProductionSpeechEntryPanel>>().single(&world).unwrap();
+    assert!(world.get::<Text>(label).unwrap().0.contains("checked on send"));
+    world.spawn((Window { resolution: (400, 600).into(), ..default() }, bevy::window::PrimaryWindow));
+    apply_controls(&mut world.resource_mut(), &ButtonInput::default(), Some(Control::Address));
+    adapt(&mut world);
+    assert_eq!(world.get::<Node>(label).unwrap().display, Display::None);
+    let a = world.get::<AccessibilityNode>(entry).unwrap();
+    assert_eq!(a.value(), Some("Pip, eat"));
+    assert!(a.description().is_some_and(|s| s.contains("checked on send") && s.contains("broadcast")));
+    assert_eq!(world.resource::<InputFocus>().get(), Some(entry));
+    assert_eq!(world.resource::<ProductionConversationLineageUiState>().input_cue, SpeechInputCue::Pending);
+    apply_controls(&mut world.resource_mut(), &ButtonInput::default(), Some(Control::Help));
+    adapt(&mut world);
+    assert!(world.query_filtered::<&Text, With<Help>>().single(&world).unwrap().0.contains("overrides Tab"));
+    assert!(world.get::<AccessibilityNode>(entry).unwrap().is_hidden());
+}
+
+#[cfg(test)]
+#[test]
+fn draft_address_follows_sender_precedence_identity_and_live_roster() {
+    use alife_core::{BiochemistryState, CreatureGenome, FoundationGeneticIdentity};
+    use alife_world::{
+        HeadlessScenarioBuilder, StableVoxelObjectRef, VoxelChunkCoord, VoxelTileCoord, WorldOrganismRecord,
+    };
+
+    let mut sim = HeadlessScenarioBuilder::new(21)
+        .agent("Pip", OrganismId(1), Vec3f::ZERO)
+        .agent("猫 Élan", OrganismId(2), Vec3f::new(3., 0., 0.))
+        .agent("Pip Junior", OrganismId(3), Vec3f::new(6., 0., 0.))
+        .build()
+        .unwrap();
+    for (name, org) in [("Pip", OrganismId(1)), ("猫 Élan", OrganismId(2)), ("Pip Junior", OrganismId(3))] {
+        let genome = CreatureGenome::early_mammal_founder(
+            21,
+            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
+        )
+        .unwrap();
+        let pheno = genome.express().unwrap();
+        let chem = BiochemistryState::new_with_age(&pheno, Tick::ZERO, Tick::ZERO).unwrap();
+        sim.register_organism_record(
+            WorldOrganismRecord::new(org, sim.entity_id(name).unwrap(), genome, pheno, chem, Tick::ZERO).unwrap(),
+        )
+        .unwrap();
+    }
+    let pip = sim.entity_id("Pip").unwrap();
+    let frame = LiveBrainPresentationFrameResource::from_authoritative_world(&sim).unwrap();
+    let book = AddressBook::current(&sim, &frame.current).unwrap();
+    let selected = Fallback::Selected(pip, OrganismId(1));
+    for fallback in [Fallback::Broadcast, selected] {
+        for input in ["  猫 ÉLAN, eat ", "creature 2: look", "猫 Élan!"] {
+            assert_eq!(
+                book.address(input, fallback),
+                DraftAddress::Named("猫 Élan", sim.entity_id("猫 Élan").unwrap(), OrganismId(2))
+            );
+        }
+        assert_eq!(book.address("Pip Junior, eat", fallback), DraftAddress::Ambiguous);
+    }
+    assert_eq!(book.address("look at 猫 Élan", selected), DraftAddress::Selected("Pip"));
+    assert_eq!(book.address("Piper", Fallback::Broadcast), DraftAddress::Broadcast);
+    assert_eq!(book.address("eat", Fallback::Selected(pip, OrganismId(2))), DraftAddress::Unknown);
+
+    let mut world = World::new();
+    world.insert_resource(frame);
+    let mut s = super::speech_completion_state_tests::state();
+    s.prepare_typed_speech_fixture("eat");
+    world.insert_resource(s);
+    world.insert_resource(Fvr03ProductionVoxelSelectionResource {
+        hovered: None,
+        selected: Some(StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Tile,
+            stable_id: None,
+            chunk: VoxelChunkCoord::new(0, 0),
+            tile: Some(VoxelTileCoord::new(1, 1)),
+        }),
+    });
+    let size = Vec2::new(520., 600.);
+    let mut cache = AdaptCache::default();
+    let labels = address_update(&world, Some(&sim), &mut cache, size).unwrap();
+    assert_eq!(labels.0, "Broadcast\nNo creature selected");
+    cache.valid = true;
+    cache.selected = true;
+    cache.input = "eat".into();
+    cache.size.0 = size.x.to_bits();
+    assert!(address_update(&world, Some(&sim), &mut cache, size).is_none());
+    sim.rename_agent(pip, "eat").unwrap();
+    assert!(address_update(&world, Some(&sim), &mut cache, size).unwrap().0.contains("checked on send"));
+    world.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&sim).unwrap());
+    assert_eq!(address_update(&world, Some(&sim), &mut cache, size).unwrap().0, "To eat\nName overrides Tab");
+    let long = "猫".repeat(32);
+    for pw in [460., WIDTH] {
+        let (short, full) = DraftAddress::Named(&long, pip, OrganismId(1)).labels(pw, false, false);
+        assert!(short.ends_with("…\nName overrides Tab") && full.contains(&long));
+    }
+}

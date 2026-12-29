@@ -25,7 +25,7 @@ fn slap_warns_before_input_and_only_reports_the_recorded_outcome() {
     cache.button_target = Some("Pip".into());
     cache.evidence = None;
     let mut evidence = [Evidence::None; 7];
-    apply_feedback(w, [true; 7], evidence, false);
+    apply_feedback(w, [true; 7], evidence, false, None);
     assert_eq!(tip(w, Action::Slap), "Slap Pip (can hurt)");
     assert_eq!(tip(w, Action::Scold), "Scold Pip");
     assert_eq!(button(w, Action::Slap).description(), Some("Button targets Pip."));
@@ -36,12 +36,12 @@ fn slap_warns_before_input_and_only_reports_the_recorded_outcome() {
         (Evidence::Unavailable, "Unavailable"),
     ] {
         evidence[Action::Slap.index()] = event;
-        apply_feedback(w, [true; 7], evidence, false);
+        apply_feedback(w, [true; 7], evidence, false, None);
         assert_eq!(tip(w, Action::Slap), format!("Slap (can hurt) · {status}"));
         assert_eq!(button(w, Action::Slap).value(), Some(status));
     }
     evidence[Action::Scold.index()] = Evidence::Unnoticed;
-    apply_feedback(w, [true; 7], evidence, false);
+    apply_feedback(w, [true; 7], evidence, false, None);
     assert_eq!(tip(w, Action::Scold), "Scold · Not sensed");
     sync(w);
     assert_eq!(tip(w, Action::Slap), "Slap (can hurt) · No target");
@@ -78,4 +78,59 @@ fn unbinding_slap_removes_only_the_shortcut_and_secondary_restores_it() {
     assert_eq!(badge(w), "Q");
     let label = button(w, Action::Slap).label().unwrap();
     assert!(label.contains(" Q.") && label.contains("under the pointer") && label.contains("follow"));
+}
+
+#[test]
+fn toy_button_explains_live_availability_without_faking_a_rejection() {
+    let mut app = tests::layout_app(Vec2::new(1280., 720.));
+    let w = app.world_mut();
+    w.resource_mut::<DockLabelCache>().button_target = Some("Pip".into());
+    let evidence = [Evidence::None; 7];
+    let mut available = [true; 7];
+    available[Action::Toy.index()] = false;
+    apply_feedback(w, available, evidence, false, None);
+    assert_eq!(tip(w, Action::Toy), "No toy available");
+    assert_eq!(button(w, Action::Toy).value(), Some("No toy available"));
+    let (_, marker) = w.query::<(&Marker, &Visibility)>().iter(w).find(|(m, _)| m.0 == Action::Toy).unwrap();
+    assert_eq!(*marker, Visibility::Hidden);
+
+    // Same creature and receipt. An explicit ball overrides the offer pool.
+    apply_feedback(w, available, evidence, false, Some(false));
+    assert_eq!(tip(w, Action::Toy), "Roll unavailable");
+    assert_eq!(button(w, Action::Toy).value(), Some("Roll unavailable"));
+    apply_feedback(w, [true; 7], evidence, false, None);
+    assert_eq!(tip(w, Action::Toy), "Toy");
+    assert_eq!(button(w, Action::Toy).value(), None);
+}
+
+#[test]
+fn failed_toy_captions_distinguish_placement_capacity_and_an_explicit_nudge() {
+    let size = Vec2::new(1280., 720.);
+    let mut app = tests::layout_app(size);
+    let w = app.world_mut();
+    let mut scene = tests::authoritative_world();
+    let id = scene.entity_id("agent").unwrap();
+    let target = contextual_target(Action::Toy, None, None, Some(id), &scene).unwrap();
+    let ball = scene.spawn_toy("loose", Vec3f::new(4., 0., 0.), true).unwrap();
+    let selected = StableVoxelObjectRef { kind: StableVoxelRefKind::Resource, stable_id: Some(ball), ..target };
+    w.resource_mut::<State>().record(Action::Toy, Evidence::Placed(ball));
+    w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+    let mut check = |scene: &alife_world::HeadlessWorld, aim, expected, hint: &str| {
+        let result = rejected_care(Action::Toy, aim, scene);
+        assert_eq!(result, expected);
+        w.resource_mut::<State>().record(Action::Toy, result);
+        notice::sync(w, size, false);
+        let text = w.query_filtered::<&Text, With<notice::Caption>>().single(w).unwrap();
+        assert!(text.0.contains(hint), "{}", text.0);
+        assert_eq!(w.resource::<State>().last_gift, Some(ball));
+    };
+    check(&scene, Some(target), Evidence::ToyNotPlaced, "clear ground");
+    let mut ecology = scene.ecology().clone();
+    ecology.config.max_world_objects = scene.object_count();
+    scene.configure_ecology(ecology).unwrap();
+    check(&scene, Some(target), Evidence::NoToyAvailable, "No toy available");
+    let aim = contextual_target(Action::Toy, Some(selected), Some(target), Some(id), &scene);
+    assert_eq!(aim, Some(selected));
+    check(&scene, aim, Evidence::RollRejected, "Couldn’t roll");
+    check(&scene, None, Evidence::Rejected, "Select one");
 }

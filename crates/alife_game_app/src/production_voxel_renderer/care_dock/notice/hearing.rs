@@ -170,6 +170,27 @@ fn listeners(
     Audience::confirmed(receipts, selected)
 }
 
+// A position can justify a tip about where to speak, never a claim that anyone heard.
+fn beyond_ring(frame: &LiveBrainPresentationFrame, source: Vec3f) -> bool {
+    let source = Vec3::from_array(source.to_array());
+    let mut saw_body = false;
+    for row in frame.organisms() {
+        if !status_hud::valid_row(row.world_entity_id, row.organism_id, row) {
+            continue;
+        }
+        let Some(body) = frame.object(row.world_entity_id) else { return false };
+        if body.consumed || body.organism_id != Some(row.organism_id) || body.position != row.object.position {
+            return false;
+        }
+        let distance = source.distance(Vec3::from_array(body.position.to_array()));
+        if !distance.is_finite() || distance < alife_world::DEFAULT_SPEECH_HEARING_RADIUS {
+            return false;
+        }
+        saw_body = true;
+    }
+    saw_body
+}
+
 impl Feedback {
     fn speech(
         &mut self,
@@ -187,8 +208,13 @@ impl Feedback {
             return;
         };
         if self.hearing.seen != spoken {
-            self.show("Words spoken. The ring shows how far sound travels.");
-            self.when_paused = Some("Words spoken. Resume to listen for a reply.".into());
+            let (hint, paused) = if beyond_ring(frame, emission.1) {
+                ("Words spoken. Try a spot closer to a creature.", "Words spoken. Try a closer spot, then resume.")
+            } else {
+                ("Words spoken. The ring shows how far sound travels.", "Words spoken. Resume to see who hears you.")
+            };
+            self.show(hint);
+            self.when_paused = Some(paused.into());
             self.hearing.seen = spoken;
             self.hearing.caption =
                 Some(Speech::Waiting { through: tick.saturating_add(alife_world::DEFAULT_UTTERANCE_LIFETIME_TICKS) });
@@ -316,6 +342,29 @@ mod tests {
 
     fn no_scan(_: Emission, _: u64, _: u64) -> Option<Audience> {
         panic!("unexpected hearing scan")
+    }
+
+    #[test]
+    fn speech_outside_the_ring_suggests_a_closer_spot_without_claiming_a_listener() {
+        let scene = authoritative_world();
+        let mut frame = LiveBrainPresentationFrame::from_authoritative_world(vec![], &scene).unwrap();
+        let who = (scene.entity_id("agent").unwrap(), OrganismId(1));
+        let origin = frame.object(who.0).unwrap().position;
+        let edge = alife_world::DEFAULT_SPEECH_HEARING_RADIUS;
+        let mut feedback = Feedback::default();
+        for (id, offset, far) in [(1, 0., false), (2, edge - 0.1, false), (3, edge, true), (4, edge + 1., true)] {
+            // A body without a registered organism must not suppress the hint.
+            let pos = Vec3f::new(origin.x + offset, origin.y, origin.z);
+            feedback.speech(&frame, Some((id, pos)), Some(no_scan));
+            assert_eq!(feedback.text.contains("closer"), far);
+            assert_eq!(feedback.when_paused.as_deref().unwrap().contains("closer"), far);
+            assert!(matches!(feedback.hearing.caption, Some(Speech::Waiting { .. })));
+        }
+        // A later confirmed receipt wins even if the bodies were far away in the first presentation.
+        frame.authoritative_world_tick = Tick::new(1);
+        feedback.speech(&frame, feedback.hearing.seen, Some(|_, _, _| Audience::confirmed([who].into_iter(), None)));
+        assert_eq!(&*feedback.text, "agent heard you.");
+        assert!(feedback.when_paused.is_none());
     }
 
     #[test]

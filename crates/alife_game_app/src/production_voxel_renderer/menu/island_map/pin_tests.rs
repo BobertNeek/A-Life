@@ -13,7 +13,7 @@ fn mounted(pins: &[Marker]) -> (World, Entity, Vec<Entity>) {
 }
 
 fn add_pins(world: &mut World, pins: &[Marker]) -> (Entity, Vec<Entity>) {
-    world.init_resource::<Atlas>();
+    world.insert_resource(Atlas { pins: pins.to_vec(), ..default() });
     world.init_resource::<HoverMap>();
     let mut state = MenuState { screen: Screen::Map, ..default() };
     refresh_pin_rows(&mut state, pins);
@@ -164,6 +164,85 @@ fn check_text(w: &World, entity: Entity, area: Rect) {
 }
 
 #[test]
+fn compact_places_keep_their_names_and_actions_after_resize() {
+    let mut live = alife_world::HeadlessWorld::new(26);
+    live.enable_island_v2_for_new_game().unwrap();
+    assert!(markers(&live, [false; 4]).is_empty());
+    let mut pins = markers(&live, [false, false, false, true]);
+    assert_eq!(pins.len(), 14);
+    let mut resident = marker(Pin::Creature(WorldEntityId(1)), "Cinder");
+    resident.uv = pins.iter().find(|m| m.label == "Nursery").unwrap().uv;
+    pins.push(resident);
+    let (mut w, line, buttons) = mounted(&pins);
+    fit(&mut w, Vec2::new(540., 360.) * 0.85, 1.18);
+    let i = buttons.iter().position(|&button| w.get::<Node>(button).unwrap().height == Val::Px(16.)).unwrap();
+    let button = buttons[i];
+    let action = w.get::<MenuButton>(button).unwrap().action;
+    assert_eq!(action, Action::MapPin(pins[i].pin));
+    point_at(&mut w, button);
+    assert_eq!(caption(&mut w, line), pins[i].accessible);
+    assert_eq!(w.resource::<MenuState>().selected, 0);
+    let mut state = w.resource_mut::<MenuState>();
+    state.input(
+        &ButtonInput::default(),
+        true,
+        true,
+        false,
+        None,
+        false,
+        &[(Screen::Map, action)],
+        true,
+        false,
+        LoadAvailability::Unavailable,
+    );
+    assert_eq!(state.map_action.take(), Some(action));
+    state.selected = MAP.len() + i;
+    w.resource_mut::<HoverMap>().clear();
+    fit(&mut w, Vec2::new(1920., 1080.), 1.0);
+    assert_eq!(caption(&mut w, line), format!("Focus · {}", pins[i].accessible));
+    assert_eq!(w.get::<Node>(button).unwrap().height, Val::Px(22.));
+    let mut kb = ButtonInput::default();
+    kb.press(KeyCode::Enter);
+    let mut state = w.resource_mut::<MenuState>();
+    state.input(&kb, false, false, true, None, false, &[], true, false, LoadAvailability::Unavailable);
+    assert_eq!(state.map_action.take(), Some(action));
+}
+
+fn check_places(w: &mut World, pins: &[Entity], frame: Rect, square: Rect) {
+    let mut named = 0;
+    let mut places = 0;
+    let river = w.query_filtered::<Entity, With<RiverLabel>>().single(w).unwrap();
+    let mut occupied: Vec<_> = pins.iter().map(|&e| bounds(w, e)).collect();
+    if w.get::<Node>(river).unwrap().display != Display::None {
+        let rect = bounds(w, river);
+        assert!(occupied.iter().all(|b| rect.intersect(*b).is_empty()));
+        occupied.push(rect);
+    }
+    for (i, &entity) in pins.iter().enumerate() {
+        let button = w.get::<MenuButton>(entity).unwrap();
+        let Action::MapPin(Pin::Place(_)) = button.action else { continue };
+        places += 1;
+        let rect = occupied[i];
+        assert_inside(rect, frame);
+        assert!(rect.min.y >= square.min.y && rect.max.y <= square.max.y);
+        assert!(rect.size().min_element() >= 16.);
+        for (j, &other) in occupied.iter().enumerate() {
+            assert!(i == j || rect.intersect(other).is_empty(), "{rect:?} overlaps {other:?} on {square:?}");
+        }
+        let text = w.get::<Children>(entity).unwrap()[0];
+        if w.get::<Node>(text).unwrap().display != Display::None {
+            check_text(w, text, rect);
+            named += 1;
+        }
+    }
+    assert_eq!(places, 14);
+    assert!(named > 0);
+    if square.width() >= 800. {
+        assert_eq!(named, places);
+    }
+}
+
+#[test]
 fn map_controls_and_long_pin_captions_fit_without_moving_the_chart() {
     use crate::player_settings::UiTextSize;
     use crate::production_voxel_renderer::{care_dock, settings_runtime};
@@ -171,6 +250,10 @@ fn map_controls_and_long_pin_captions_fit_without_moving_the_chart() {
     use bevy::text::{self, FontAtlasSet, LayoutCx, ScaleCx};
     use bevy::ui::{ui_layout_system, widget, ComputedUiRenderTargetInfo};
 
+    let mut live = alife_world::HeadlessWorld::new(26);
+    live.enable_island_v2_for_new_game().unwrap();
+    live.tend_orchard(VoxelTileCoord::new(95, 190)).unwrap();
+    let island = markers(&live, [true; 4]);
     for (width, height, large, percent) in [
         (540., 360., false, 100),
         (540., 360., true, 100),
@@ -216,11 +299,13 @@ fn map_controls_and_long_pin_captions_fit_without_moving_the_chart() {
                 node.display = Display::None;
             }
         }
-        let mut top = marker(Pin::Creature(WorldEntityId(1)), &format!("{}, urgent", "W".repeat(32)));
-        let mut bottom = marker(Pin::Creature(WorldEntityId(2)), &format!("{}, urgent", "M".repeat(32)));
+        let mut top = marker(Pin::Creature(WorldEntityId(999_001)), &format!("{}, urgent", "W".repeat(32)));
+        let mut bottom = marker(Pin::Creature(WorldEntityId(999_002)), &format!("{}, urgent", "M".repeat(32)));
         top.uv.y = 0.0;
         bottom.uv.y = 1.0;
-        let (line, pins) = add_pins(w, &[top.clone(), bottom.clone()]);
+        let mut rows = vec![top.clone(), bottom.clone()];
+        rows.extend_from_slice(&island);
+        let (line, pins) = add_pins(w, &rows);
         let chart = w.query_filtered::<Entity, With<Chart>>().single(w).unwrap();
         let panel = w.get::<ChildOf>(chart).unwrap().parent();
         let slot = w.get::<ChildOf>(line).unwrap().parent();
@@ -241,6 +326,7 @@ fn map_controls_and_long_pin_captions_fit_without_moving_the_chart() {
         let frame = bounds(w, panel);
         assert_inside(frame, Rect::from_center_size(size * 0.5, size * (f32::from(percent) * 0.01)));
         assert_inside(square, frame);
+        check_places(w, &pins, frame, square);
         let caption_area = bounds(w, slot);
         assert_inside(caption_area, frame);
         assert!(bounds(w, pins[1]).max.y <= caption_area.min.y);

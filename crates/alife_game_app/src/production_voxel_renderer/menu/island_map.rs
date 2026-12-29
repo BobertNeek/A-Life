@@ -14,7 +14,10 @@ pub(in crate::production_voxel_renderer) enum Filter {
     Places,
 }
 
-#[cfg_attr(not(feature = "gpu-runtime"), expect(dead_code, reason = "Only the live world populates map pins."))]
+#[cfg_attr(
+    not(any(feature = "gpu-runtime", test)),
+    expect(dead_code, reason = "Only the live world populates map pins.")
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::production_voxel_renderer) enum Pin {
     Creature(WorldEntityId),
@@ -31,6 +34,7 @@ pub(super) struct Atlas {
     binding: Option<alife_world::TerrainBinding>,
     refresh: Option<(Option<alife_world::TerrainBinding>, alife_core::Tick, [bool; 4])>,
     pins: Vec<Marker>,
+    area: Option<MapArea>,
     portrait: Handle<Image>,
     #[cfg(feature = "gpu-runtime")]
     chart_task: Option<Task<Image>>,
@@ -45,6 +49,7 @@ impl Default for Atlas {
             binding: None,
             refresh: None,
             pins: Vec::new(),
+            area: None,
             portrait: Handle::default(),
             #[cfg(feature = "gpu-runtime")]
             chart_task: None,
@@ -138,7 +143,14 @@ pub(super) fn fit(world: &mut World, safe: Vec2, text_scale: f32) -> f32 {
             node.height = Val::Px(caption);
         }
     }
-    bar_width.max(side) + frame
+    let area = MapArea { side: (side - 3.0).max(1.0), width: bar_width.max(side), font };
+    if let Some(mut atlas) = world.get_resource_mut::<Atlas>() {
+        if atlas.area != Some(area) {
+            atlas.area = Some(area);
+            arrange_places(world);
+        }
+    }
+    area.width + frame
 }
 
 pub(super) fn mount(panel: &mut ChildSpawner) {
@@ -355,7 +367,7 @@ fn chart_image(inland: &[f32]) -> Image {
     )
 }
 
-#[cfg(feature = "gpu-runtime")]
+#[cfg(any(feature = "gpu-runtime", test))]
 fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 4]) -> Vec<Marker> {
     use alife_world::island_dressing::IslandCareKind;
     let Some(terrain) = world.terrain() else { return Vec::new() };
@@ -448,6 +460,139 @@ fn markers(world: &alife_world::HeadlessWorld, filters: [bool; 4]) -> Vec<Marker
     out
 }
 
+// Logical pixels, relative to the centre of the chart. Its side can be much
+// smaller than the panel, leaving room for names on either side of the map.
+#[derive(Clone, Copy, PartialEq)]
+struct MapArea {
+    side: f32,
+    width: f32,
+    font: f32,
+}
+
+fn pin_size(pin: Pin) -> f32 {
+    match pin {
+        Pin::Creature(_) => 27.0,
+        Pin::Egg(_) => 18.0,
+        _ => 16.0,
+    }
+}
+
+impl MapArea {
+    fn project(self, uv: Vec2) -> Vec2 {
+        (uv - Vec2::splat(0.5)) * self.side
+    }
+
+    fn arrange(self, pins: &[Marker]) -> (Vec<Rect>, bool) {
+        let area =
+            Rect::from_center_size(Vec2::ZERO, (Vec2::new(self.width, self.side) - Vec2::splat(4.0)).max(Vec2::ZERO));
+        let places = || pins.iter().enumerate().filter(|(_, m)| matches!(m.pin, Pin::Place(_)));
+        let mut boxes: Vec<_> = pins
+            .iter()
+            .map(|m| {
+                let size = if matches!(m.pin, Pin::Place(_)) { 6.0 } else { pin_size(m.pin) };
+                Rect::from_center_size(self.project(m.uv), Vec2::splat(size))
+            })
+            .collect();
+        let clear = |rect: Rect, taken: &[Rect]| {
+            let padded = Rect::from_center_size(rect.center(), rect.size() + Vec2::splat(6.0));
+            area.contains(rect.min) && area.contains(rect.max) && taken.iter().all(|r| padded.intersect(*r).is_empty())
+        };
+
+        // Reserve an actual clickable target for every place before expanding
+        // any labels. A resident can be exactly on the nursery's coordinates.
+        for (i, m) in places() {
+            let anchor = std::mem::replace(&mut boxes[i], Rect::EMPTY);
+            let at = anchor.center();
+            let target = move |p| Rect::from_center_size(p, Vec2::splat(pin_size(m.pin)));
+            let mut rect = target(at);
+            if !clear(rect, &boxes) {
+                // Only displaced targets need a search. Stable row order breaks ties.
+                let cells = (area.size() / 8.0).as_ivec2();
+                let distance = |r: &Rect| r.center().distance_squared(at);
+                rect = (0..cells.y)
+                    .flat_map(|y| {
+                        (0..cells.x)
+                            .map(move |x| target(area.min + Vec2::new(x as f32, y as f32) * 8.0 + Vec2::splat(8.0)))
+                    })
+                    .filter(|r| clear(*r, &boxes))
+                    .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                    .unwrap_or(rect);
+                boxes.push(anchor);
+            }
+            boxes[i] = rect;
+        }
+
+        for (i, m) in places() {
+            let at = self.project(m.uv);
+            // Default mono font advances by about 0.60 em. Include the border,
+            // both six-pixel insets and a rounding allowance.
+            let w = (m.label.chars().count() as f32 * self.font * 0.61).ceil() + 16.0;
+            let size = Vec2::new(w, 22.0);
+            let outward = if at.x < 0.0 { -1.0 } else { 1.0 };
+            let compact = boxes[i];
+            boxes[i] = Rect::from_center_size(at, Vec2::splat(6.0));
+            let label = [8.0, 20.0, 32.0]
+                .into_iter()
+                .flat_map(|gap| {
+                    let x = outward * (w * 0.5 + gap);
+                    let y = 11.0 + gap;
+                    [(x, 0.), (-x, 0.), (0., -y), (0., y), (x, -11.), (x, 11.), (-x, -11.), (-x, 11.)]
+                        .map(|(dx, dy)| Rect::from_center_size(at + Vec2::new(dx, dy), size))
+                })
+                .find(|r| clear(*r, &boxes));
+            if let Some(label) = label {
+                boxes.push(boxes[i]); // keep the anchor clear of later labels
+                boxes[i] = label;
+            } else {
+                boxes[i] = compact;
+            }
+        }
+        // Silver Run is also named in the lake button's full readout.
+        let start = self.project(Vec2::new(0.425, 0.625));
+        let river = Rect::from_corners(start, start + Vec2::new(self.font * 6.1 + 12.0, self.font * 1.2 + 6.0));
+        let show_river = clear(river, &boxes);
+        boxes.truncate(pins.len());
+        (boxes, show_river)
+    }
+}
+
+fn arrange_places(world: &mut World) {
+    let atlas = world.resource::<Atlas>();
+    let Some(area) = atlas.area else { return };
+    let (boxes, river) = area.arrange(&atlas.pins);
+    for mut node in world.query_filtered::<&mut Node, With<RiverLabel>>().iter_mut(world) {
+        set_display_if_changed(&mut node, if river { Display::Flex } else { Display::None });
+    }
+    let places: Vec<_> = world
+        .query_filtered::<(Entity, &MenuButton), With<MarkerNode>>()
+        .iter(world)
+        .filter(|(_, b)| matches!(b.action, Action::MapPin(Pin::Place(_))))
+        .map(|(e, b)| (e, b.index - MAP.len()))
+        .collect();
+    for (entity, i) in places {
+        let rect = boxes[i];
+        let compact = rect.height().round() < 22.0;
+        let offset = rect.min + Vec2::splat(area.side * 0.5);
+        let mut node = world.get_mut::<Node>(entity).unwrap();
+        node.left = Val::Px(offset.x);
+        node.top = Val::Px(offset.y);
+        node.width = Val::Px(rect.width());
+        node.height = Val::Px(rect.height().round());
+        node.border_radius = BorderRadius::all(Val::Px(if compact { 8.0 } else { 5.0 }));
+        let parts = world.get::<Children>(entity).unwrap();
+        let (text, dot) = (parts[0], parts[1]);
+        set_display_if_changed(
+            &mut world.get_mut::<Node>(text).unwrap(),
+            if compact { Display::None } else { Display::Flex },
+        );
+        let anchor = if compact { rect.center() } else { area.project(world.resource::<Atlas>().pins[i].uv) };
+        let offset = anchor - rect.min - Vec2::splat(4.0); // one-pixel border + dot radius
+        let mut node = world.get_mut::<Node>(dot).unwrap();
+        node.left = Val::Px(offset.x);
+        node.top = Val::Px(offset.y);
+    }
+}
+
 fn mount_marker(world: &mut World, chart: Entity, m: &Marker, index: usize, portrait: &Handle<Image>) {
     let (place, creature, egg, memorial) = (
         matches!(m.pin, Pin::Place(_)),
@@ -467,21 +612,9 @@ fn mount_marker(world: &mut World, chart: Entity, m: &Marker, index: usize, port
         paper::SAGE
     };
     let (x, y) = (m.uv.x * 100.0, m.uv.y * 100.0);
-    let lift = if place && x > 76.0 { 24.0 } else { 0.0 };
-    let dim = if creature {
-        27.0
-    } else if egg {
-        18.0
-    } else {
-        16.0
-    };
+    let dim = pin_size(m.pin);
     let mut layout = if place {
-        Node {
-            height: Val::Px(22.0),
-            padding: UiRect::horizontal(Val::Px(6.0)),
-            align_items: AlignItems::Center,
-            ..paper::border(1.0, 5.0)
-        }
+        Node { align_items: AlignItems::Center, justify_content: JustifyContent::Center, ..paper::border(1.0, 5.0) }
     } else {
         let mut n = paper::button(dim, dim);
         if creature || egg {
@@ -490,14 +623,10 @@ fn mount_marker(world: &mut World, chart: Entity, m: &Marker, index: usize, port
         n
     };
     layout.position_type = PositionType::Absolute;
-    if place && x > 86.0 {
-        layout.right = Val::Percent(100.0 - x);
-    } else {
-        layout.left = Val::Percent(x);
-    }
+    layout.left = Val::Percent(x);
     layout.top = Val::Percent(y);
-    layout.margin.top = Val::Px(if place { -31.0 - lift } else { -dim / 2.0 });
     if !place {
+        layout.margin.top = Val::Px(-dim / 2.0);
         layout.margin.left = Val::Px(-dim / 2.0);
     }
     world
@@ -526,11 +655,10 @@ fn mount_marker(world: &mut World, chart: Entity, m: &Marker, index: usize, port
                     paper::decoration(),
                 ));
             } else if place {
-                pin.spawn((paper::text(&m.label, 13.0), TextLayout::no_wrap()));
+                pin.spawn((paper::text(&m.label, LABEL_SIZE), TextLayout::no_wrap()));
                 pin.spawn((
                     Node {
                         position_type: PositionType::Absolute,
-                        top: Val::Px(22.0 + lift),
                         width: Val::Px(6.0),
                         height: Val::Px(6.0),
                         border_radius: BorderRadius::all(Val::Percent(50.0)),
@@ -670,6 +798,7 @@ pub(super) fn sync(world: &mut World) {
         }
         refresh_pin_rows(&mut world.resource_mut::<MenuState>(), &pins);
         world.resource_mut::<Atlas>().pins = pins;
+        arrange_places(world);
         // The layout pass may already have focused the old, now despawned button.
         sync_menu_focus(world);
     }

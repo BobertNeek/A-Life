@@ -146,8 +146,7 @@ fn a_link_to_another_save_is_never_a_recovery_destination() {
 
 #[test]
 fn inspect_rejects_stripped_creatures_inconsistent_residents_and_broken_holds_while_accepting_valid_hold() {
-    let fixture_root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel");
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel");
     let (root, mut launch) = fixture();
     launch.app_launch.asset_root = fixture_root.clone();
 
@@ -303,10 +302,12 @@ fn cold_load_then_confirm_another_world_with_a_malformed_profile() {
     launch.require_gpu = true;
     launch.ui_settings_path = Some(root.path().join("profile.json"));
     launch.world_source = ProductionWorldSource::NewGame { seed: 261227 };
-    let (_, original, runtime) = prepare_production_runtime(&launch).unwrap();
+    let (_, original, runtime, scene_save) = prepare_production_runtime(&launch).unwrap();
     drop(runtime);
     let launcher = original.save_path;
     let (_, loaded) = GpuDurableSaveManifest::open_loaded(&launcher, &assets).unwrap();
+    assert_eq!(scene_save, loaded.save, "New Game must hand the exact committed save to the scene");
+    drop(scene_save);
     let first = slot(root.path(), 2);
     GpuDurableSaveManifest::publish_snapshot(&first, &assets, &loaded.save).unwrap();
     launch.world_source = ProductionWorldSource::LoadExisting;

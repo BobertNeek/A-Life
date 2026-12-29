@@ -207,8 +207,11 @@ pub fn run_production_voxel_player_window(
     let mut launch = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
     let failure = match launch.world_source {
         ProductionWorldSource::Resume { .. } => match prepare_production_runtime(&launch) {
-            Ok((admitted, summary, runtime)) => {
-                return run_prepared_window(&admitted, summary, runtime, None).map(Some)
+            Ok((admitted, summary, runtime, scene_save)) => {
+                // Keep the admitted generation even if the launcher pointer changes during GPU restore.
+                // Only an explicitly confirmed recovery should suppress the opening menu.
+                return super::run_prepared_window_with_scene_save(&admitted, summary, runtime, None, Some(scene_save))
+                    .map(Some);
             }
             Err(error) if launcher_save_failed(&launch, &error) => error,
             Err(error) => return Err(error),

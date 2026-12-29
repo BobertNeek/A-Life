@@ -498,6 +498,7 @@ pub(super) fn install(app: &mut App) {
 struct InputCursors {
     wheel: MessageCursor<MouseWheel>,
     focus: MessageCursor<WindowFocused>,
+    leave: MessageCursor<bevy::window::CursorLeft>,
     close: MessageCursor<WindowCloseRequested>,
     accessibility: MessageCursor<ActionRequest>,
 }
@@ -518,11 +519,13 @@ impl InputCursors {
             })
         }
         let focus = fresh(world, &mut self.focus);
+        // A live right-button lead ends on exit, even if the cursor has already returned.
+        let leave = fresh(world, &mut self.leave);
         let close = fresh(world, &mut self.close);
         // Sample every cursor, even when another event already requires Update.
         // Menu and HUD readers must still receive the original action exactly once.
         let accessibility = fresh(world, &mut self.accessibility);
-        FrameInput { wheel: fresh(world, &mut self.wheel), full_update: focus || close || accessibility }
+        FrameInput { wheel: fresh(world, &mut self.wheel), full_update: focus || leave || close || accessibility }
     }
 }
 
@@ -1093,6 +1096,26 @@ mod tests {
 
     fn waiting(world: &World, camera_only: bool) -> bool {
         super::input_waiting(world, camera_only, InputCursors::default().sample(world))
+    }
+
+    #[test]
+    fn leaving_the_window_reclaims_the_lead_even_if_the_pointer_returns_before_update() {
+        use bevy::window::{CursorEntered, CursorLeft};
+        let mut w = test_world();
+        let mut cursors = InputCursors::default();
+        w.init_resource::<Messages<CursorLeft>>();
+        w.init_resource::<Messages<CursorEntered>>();
+        let window = Entity::PLACEHOLDER;
+        let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+        mouse.press(MouseButton::Right);
+        mouse.clear();
+        assert!(!input_waiting(&w, true, cursors.sample(&w)));
+        w.write_message(CursorLeft { window });
+        w.write_message(CursorEntered { window });
+        let frame = cursors.sample(&w);
+        assert!(frame.full_update && input_waiting(&w, true, frame));
+        assert!(!input_waiting(&w, false, cursors.sample(&w)));
+        assert!(w.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Right));
     }
 
     #[test]

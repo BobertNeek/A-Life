@@ -93,6 +93,10 @@ pub(crate) fn try_hud_input_between_ticks(world: &mut World) -> bool {
     if !ordinary_world_input(world) {
         return false;
     }
+    #[cfg(feature = "production-voxel-frontend")]
+    if shaper::toggle_press_pending(world) {
+        return false;
+    }
     world.run_system_cached(hud_input_during_tick).unwrap_or(false)
 }
 

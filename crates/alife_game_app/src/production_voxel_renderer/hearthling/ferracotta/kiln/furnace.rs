@@ -86,6 +86,14 @@ fn empty_hint(stored: bool, carried: bool) -> &'static str {
     }
 }
 
+impl Kiln {
+    pub(in crate::production_voxel_renderer) fn request_close(&mut self) -> bool {
+        let Some(screen) = self.screen.as_mut() else { return false };
+        screen.queue(Some(Control::Close));
+        true
+    }
+}
+
 impl Screen {
     fn new(piece: u64, id: Option<WorldEntityId>) -> Self {
         Self {
@@ -320,7 +328,7 @@ pub(super) fn operate(
             .find_map(|(entity, &c, _)| (entity.to_bits() == r.0.target_node.0 && screen.enabled(c)).then_some(c))
     });
     requests.clear();
-    let action = if keys.just_pressed(KeyCode::Escape) {
+    let action = if screen.pending == Some(Control::Close) || keys.just_pressed(KeyCode::Escape) {
         Some(Control::Close)
     } else if keys.just_pressed(KeyCode::Backspace) && screen.enabled(Control::Unload) {
         Some(Control::Unload)
@@ -886,6 +894,209 @@ mod tests {
     }
 
     #[test]
+    fn crowded_studio_reopens_the_failed_copy_without_targeting_a_ball() {
+        let (mut w, studio, furnace, form) = workshop();
+        let mut kiln = Kiln::default();
+        let first = w.create_studio_ball(studio, form.clone()).unwrap();
+        let mut source = first;
+        for _ in 0..32 {
+            let Ok(ball) = w.create_studio_ball(studio, Arc::new((*form).clone())) else { break };
+            source = ball;
+        }
+        assert_ne!(first, source);
+        kiln.studio_success(&w, source, "created");
+        assert!(w.load_station_ball(source, studio));
+        let mut copy = (*form).clone();
+        copy.variants.as_mut().unwrap().baby.coat.primary_rgb = [32, 64, 96];
+        copy.validate().unwrap();
+        let copy = Arc::new(copy);
+        let before = w.island_dressing_state().unwrap().eggs.clone();
+        let result = w.create_studio_ball(studio, copy.clone());
+        assert_eq!(result, Err(alife_core::ScaffoldContractError::InvalidBounds));
+        assert!(w.reserve_clay_ball(None));
+
+        let mut ui = World::new();
+        KeptForm::after_create(copy.clone(), studio, result.ok()).store(&mut ui.commands(), None, false);
+        ui.flush();
+        let draft = ui.query::<&StudioDraft>().single(&ui).unwrap();
+        assert_eq!(kiln.studio_target(&w, studio, None, Some(draft)), None);
+        assert!(draft.form() == copy.as_ref());
+        assert_eq!(kiln.studio_target(&w, studio, Some(first), Some(draft)), Some(first));
+        assert_eq!(Screen::open(&kiln, &w, furnace, None, None, &form).selected, Some(source));
+        assert!(w.island_dressing_state().unwrap().eggs == before);
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, None);
+
+        // Clear one spot, then drop another ball instead of reopening the failed design.
+        w.begin_player_hold(source).unwrap();
+        w.store_held_item(source).unwrap();
+        assert!(w.load_station_ball(first, studio));
+        let new_form = Arc::new((*form).clone());
+        let new_ball = w.create_studio_ball(studio, new_form.clone()).unwrap();
+        kiln.studio_success(&w, new_ball, "created");
+        assert!(w.reserve_clay_ball(None));
+        use bevy::ecs::system::RunSystemOnce;
+        ui.run_system_once(move |mut commands: Commands, mut drafts: Query<&mut StudioDraft>| {
+            KeptForm::after_create(new_form.clone(), studio, Some(new_ball)).store(
+                &mut commands,
+                Some(&mut *drafts.single_mut().unwrap()),
+                false,
+            );
+        })
+        .unwrap();
+        let draft = ui.query::<&StudioDraft>().single(&ui).unwrap();
+        assert_eq!(kiln.studio_target(&w, studio, None, Some(draft)), Some(new_ball));
+        assert!(draft.form() == copy.as_ref(), "lost the failed copy during an unrelated Create ball");
+
+        // Even loading the same save replaces the scene and drops its draft.
+        crate::production_voxel_renderer::despawn_fvr04_runtime_scene(&mut ui);
+        assert!(ui.query::<&StudioDraft>().iter(&ui).next().is_none());
+        assert_eq!(kiln.studio_target(&w, studio, None, None), Some(new_ball));
+    }
+
+    #[test]
+    fn small_island_guide_browses_only_the_current_scenes_kept_drafts() {
+        use crate::production_voxel_renderer::status_hud;
+        use bevy::a11y::{AccessibilityNode, ActionRequest};
+
+        let mut app = care_dock::tests::layout_app(Vec2::new(360., 640.));
+        let w = app.world_mut();
+        status_hud::spawn(w);
+        w.init_resource::<Messages<ActionRequest>>();
+        w.init_resource::<ButtonInput<MouseButton>>();
+        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
+        let kept = |name: &str| {
+            let mut form = CreatureBlueprint::preset_biped();
+            form.name = name.to_owned();
+            KeptForm { form: Box::new(form), reopen_at: Some(7), backup: false }
+        };
+        let mut drafts = kept("Pebble").first();
+        drafts.keep(kept("Bramble"), false);
+        let scene = w.spawn((Fvr04ProductionRuntimeSceneRoot, drafts)).id();
+        let button = |w: &mut World, label: &str| {
+            w.query::<(Entity, &AccessibilityNode)>()
+                .iter(w)
+                .find(|(_, n)| n.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .0
+        };
+        let press = |w: &mut World, id: Entity| {
+            // Exercise delivery even for a late accessibility request. This
+            // small layout harness doesn't install the visibility plugin.
+            w.entity_mut(id).insert(InheritedVisibility::VISIBLE);
+            w.write_message(ActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: accesskit::NodeId(id.to_bits()),
+                data: None,
+            }));
+            status_hud::collect_input(w);
+            status_hud::sync(w);
+        };
+        status_hud::sync(w);
+        let next = button(w, "Next draft");
+        press(w, next);
+        assert_eq!(w.get::<StudioDraft>(scene).unwrap().choice(), Some((2, 2, "Bramble")));
+        let island = button(w, "Shaper, Studio and Kiln");
+        press(w, island);
+        app.update();
+        let w = app.world_mut();
+        let choose = button(w, "Find draft 2 of 2, Bramble");
+        for button in [choose, next] {
+            assert!(!w.get::<AccessibilityNode>(button).unwrap().is_hidden());
+            let size = w.get::<ComputedNode>(button).unwrap().size();
+            assert!(size.x >= 100. && size.y >= 28., "unreachable draft at {size:?}");
+        }
+        press(w, next);
+        assert_eq!(button(w, "Find draft 1 of 2, Pebble"), choose);
+        assert_eq!(w.get::<StudioDraft>(scene).unwrap().form().name, "Bramble");
+        press(w, choose);
+        assert!(w.resource::<Fvr05ProductionUxStateResource>().show_help, "no live scene to frame");
+        assert_eq!(w.get::<StudioDraft>(scene).unwrap().form().name, "Bramble");
+        w.despawn(scene);
+        press(w, choose);
+        assert!(w.get::<AccessibilityNode>(choose).unwrap().is_hidden());
+        assert!(w.get::<AccessibilityNode>(next).unwrap().is_hidden());
+        assert!(w.resource::<Fvr05ProductionUxStateResource>().show_help);
+    }
+
+    #[test]
+    fn successive_blocked_copies_stay_separate_and_recall_does_not_load_a_ball() {
+        let (mut w, studio, _, a) = workshop();
+        let mut kiln = Kiln::default();
+        let source = w.create_studio_ball(studio, a.clone()).unwrap();
+        let mut b = (*a).clone();
+        b.name = "Bramble".into();
+        b.variants.as_mut().unwrap().baby.coat.primary_rgb = [13, 85, 155];
+        b.validate().unwrap();
+        let b = Arc::new(b);
+        let mut drafts = KeptForm::after_create(a.clone(), studio, None).first();
+        // A failed copy from a different dropped ball is independent,
+        // even when a retry arrives while the doorway is still blocked.
+        for _ in 0..2 {
+            drafts.keep(KeptForm::after_create(b.clone(), studio, None), false);
+        }
+        assert_eq!(drafts.choice(), Some((2, 2, "Bramble")));
+        assert!(drafts.form() == b.as_ref());
+        drafts.browse_next();
+        assert_eq!(drafts.choice(), Some((1, 2, "Pebble")));
+        assert!(drafts.form() == b.as_ref(), "browsing changed the pending edit");
+        drafts.select(studio);
+        assert_eq!(kiln.studio_target(&w, studio, None, Some(&drafts)), None);
+        assert_eq!(kiln.studio_target(&w, studio, Some(source), Some(&drafts)), Some(source));
+        assert!(drafts.form() == a.as_ref());
+        let mut edited = (*a).clone();
+        edited.name = "Pip".into();
+        drafts.keep(KeptForm { form: Box::new(edited.clone()), reopen_at: None, backup: false }, true);
+        assert_eq!(drafts.choice(), Some((1, 2, "Pip")));
+        let copy = w.create_studio_ball(studio, Arc::new(edited.clone())).unwrap();
+        kiln.studio_success(&w, copy, "created");
+        drafts.keep(KeptForm::after_create(Arc::new(edited), studio, Some(copy)), true);
+        assert_eq!(drafts.choice(), Some((1, 1, "Bramble")));
+        assert!(drafts.form() == b.as_ref());
+        assert_eq!(kiln.studio_target(&w, studio, None, Some(&drafts)), Some(copy));
+        assert_eq!(w.island_dressing_state().unwrap().editing_ball, None);
+        assert!(w.island_dressing_state().unwrap().eggs[&source.raw()].form.as_deref() == Some(a.as_ref()));
+    }
+
+    #[test]
+    fn copying_a_dropped_ball_preserves_the_separate_session_draft() {
+        let (mut w, studio, _, form) = workshop();
+        let mut kiln = Kiln::default();
+        let source = w.create_studio_ball(studio, form.clone()).unwrap();
+        let mut saved = (*form).clone();
+        saved.variants.as_mut().unwrap().baby.coat.primary_rgb = [32, 64, 96];
+        saved.validate().unwrap();
+        let saved = Arc::new(saved);
+        let mut draft = KeptForm::after_create(saved.clone(), studio, None).first();
+        // Same unbound state as keeping a draft with the checkmark at an empty Studio.
+        draft.reopen_at = None;
+        assert_eq!(kiln.studio_target(&w, studio, Some(source), Some(&draft)), Some(source));
+        assert!(w.load_station_ball(source, studio));
+        let mut schedule = ProductionGpuBrainTickScheduleResource::new(0);
+        kiln.begin(Some(source), false, &mut schedule);
+        assert!(!schedule.is_paused());
+        w.advance_tick();
+
+        // Create ball on the dropped original, without opening the saved draft.
+        let copied = Arc::new((*form).clone());
+        let copy = w.create_studio_ball(studio, copied.clone()).unwrap();
+        kiln.studio_success(&w, copy, "created");
+        let mut ui = World::new();
+        KeptForm::after_create(copied, studio, Some(copy)).store(&mut ui.commands(), Some(&mut draft), false);
+        assert!(w.reserve_clay_ball(None));
+        kiln.end(&mut schedule);
+        assert_eq!(kiln.studio_target(&w, studio, None, Some(&draft)), Some(copy));
+        for ball in [source, copy] {
+            assert!(w.island_dressing_state().unwrap().eggs[&ball.raw()].form.as_deref() == Some(form.as_ref()));
+            w.begin_player_hold(ball).unwrap();
+            w.store_held_item(ball).unwrap();
+        }
+        assert_eq!(kiln.studio_target(&w, studio, None, Some(&draft)), None);
+        assert!(draft.form() == saved.as_ref(), "copying another ball erased the only editable draft");
+        assert!(w.island_dressing_state().unwrap().eggs.is_empty());
+    }
+
+    #[test]
     fn reopening_studio_edits_the_local_copy_without_overwriting_its_source() {
         let (mut w, studio, furnace, form) = workshop();
         let mut kiln = Kiln::default();
@@ -896,8 +1107,8 @@ mod tests {
         assert!(w.reserve_clay_ball(None));
 
         assert_eq!(at_station(&w, studio), Some(original));
-        assert_eq!(kiln.studio_target(&w, studio, Some(original)), Some(original));
-        let target = kiln.studio_target(&w, studio, None).unwrap();
+        assert_eq!(kiln.studio_target(&w, studio, Some(original), None), Some(original));
+        let target = kiln.studio_target(&w, studio, None, None).unwrap();
         assert_eq!(target, copy);
         assert!(w.load_station_ball(target, studio));
         let mut edited = (*form).clone();
@@ -915,7 +1126,7 @@ mod tests {
         // Returning to the Studio must not pull the copy back from the Kiln.
         assert!(w.load_station_ball(copy, furnace));
         assert!(w.reserve_clay_ball(None));
-        assert_eq!(kiln.studio_target(&w, studio, None), Some(original));
+        assert_eq!(kiln.studio_target(&w, studio, None, None), Some(original));
     }
 
     #[test]
@@ -1024,6 +1235,51 @@ mod tests {
         assert_eq!(w.entity(wrong).unwrap().position, position);
         assert_eq!(kiln.latest_ball(&w), Some(wrong));
         assert_eq!(w.tick(), tick);
+    }
+
+    #[test]
+    fn native_close_in_kiln_preempts_queued_fire_and_preserves_accepted_birth() {
+        use crate::production_voxel_renderer::menu;
+        use bevy::window::{PrimaryWindow, WindowCloseRequested};
+
+        let (mut world, studio, piece, form) = workshop();
+        let ball = world.create_studio_ball(studio, form.clone()).unwrap();
+        assert!(world.load_station_ball(ball, piece));
+        let mut screen = Screen::open(&Kiln::default(), &world, piece, Some(ball), Some(ball), &form);
+        screen.queue(Some(Control::Fire));
+        let mut app = App::new();
+        app.add_message::<WindowCloseRequested>()
+            .init_resource::<Messages<ActionRequest>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<menu::MenuState>()
+            .insert_resource(Wardrobe(Vec::new()))
+            .insert_resource(Kiln { screen: Some(screen), ..default() })
+            .add_systems(PreUpdate, menu::native_close::collect_requests)
+            .add_systems(Update, operate);
+        let window = app.world_mut().spawn(PrimaryWindow).id();
+        let close = |app: &mut App| {
+            app.world_mut().write_message(WindowCloseRequested { window });
+            app.update();
+            assert!(!menu::quit_captures_input(app.world().resource()));
+        };
+        // The worker still owns the runtime. Even a simultaneous Enter must lose to Close.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        close(&mut app);
+        let mut kiln = app.world_mut().resource_mut::<Kiln>();
+        let screen = kiln.screen.as_mut().unwrap();
+        assert!(screen.pending.take() == Some(Control::Close));
+        assert_eq!(screen.loaded, Some(ball));
+
+        // Once accepted, Close skips only the reveal. Publication still owns this exact ball.
+        let genome = world.island_dressing_state().unwrap().eggs[&ball.raw()].genome.id;
+        assert!(world.fire_clay_ball(ball).unwrap());
+        assert!(world.reserve_clay_ball(None));
+        screen.firing = Some(Firing::Waiting);
+        kiln.fired = Some(FiredBall { at: world.tick(), ball, genome, selected: None });
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        close(&mut app);
+        let kiln = app.world().resource::<Kiln>();
+        assert!(!kiln.active() && kiln.fired.is_some_and(|f| f.ball == ball && f.genome == genome));
     }
 
     #[test]
