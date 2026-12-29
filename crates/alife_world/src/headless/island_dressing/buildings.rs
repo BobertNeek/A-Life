@@ -5,7 +5,7 @@ use crate::sanctuary::Building;
 pub(super) const OFFER_RADIUS: f32 = 0.5;
 
 impl Piece {
-    fn pavilion_blocks_offer(&self, start: Vec3f, end: Vec3f, body: f32) -> bool {
+    fn pavilion_blocks_offer(&self, start: Vec3f, end: Vec3f, body: f32, radius: f32) -> bool {
         let (s, c) = self.yaw.sin_cos();
         let local = |at: Vec3f| {
             let (x, z) = (at.x - self.x, at.z - self.z);
@@ -15,13 +15,13 @@ impl Piece {
         let k = self.scale;
         for side in [-1., 1.] {
             // hearth_pavilion.glb Frame_Timber below 1 m: |x|=2.8455..3.3945,
-            // z=-1.735..0.840. Check the food disk and the walk to it separately.
+            // z=-1.735..0.840. Check the gift disk and the walk to it separately.
             let x = side * 3.12 * k;
             let z = -0.4475 * k;
             let (w, h) = (0.2745 * k, 1.2875 * k);
             let (ax, az) = (a.x - x, a.z - z);
             let (bx, bz) = (b.x - x, b.z - z);
-            if (bx.abs() - w).max(0.).hypot((bz.abs() - h).max(0.)) < OFFER_RADIUS {
+            if (bx.abs() - w).max(0.).hypot((bz.abs() - h).max(0.)) < radius {
                 return true;
             }
             // Allow escape from an old overlap. Inside the bench, leave by
@@ -44,7 +44,7 @@ impl Piece {
             // The four low RiverShingle/Granite plinths extend up to 0.619 m from their posts.
             for row in [-1., 1.] {
                 let center = Vec3f::new(side * 3.45 * k, 0., row * 2.84 * k);
-                if (b.x - center.x).hypot(b.z - center.z) < 0.62 * k + OFFER_RADIUS
+                if (b.x - center.x).hypot(b.z - center.z) < 0.62 * k + radius
                     || motion_sphere_entry(a, b, center, 0.62 * k + body).is_some()
                 {
                     return true;
@@ -59,16 +59,21 @@ impl HeadlessWorld {
     /// Room for a creature-directed basket or harvested pear. Explicit ground
     /// aims and ordinary movement keep their own rules.
     pub fn food_offer_clears_fixtures(&self, start: Vec3f, end: Vec3f) -> bool {
+        self.offer_clears_fixtures(start, end, OFFER_RADIUS)
+    }
+
+    pub(in crate::headless) fn offer_clears_fixtures(&self, start: Vec3f, end: Vec3f, radius: f32) -> bool {
         if self.island_dressing_state().is_none() {
             return true;
         }
         let village = self.village_snapshot();
         !village.pieces.iter().any(|(id, p)| match p.kind.as_str() {
             "hearth_pavilion" => {
-                !village.forming.contains_key(id) && p.pavilion_blocks_offer(start, end, self.locomotion_body_radius())
+                !village.forming.contains_key(id)
+                    && p.pavilion_blocks_offer(start, end, self.locomotion_body_radius(), radius)
             }
             "wooden_bridge" | "stepping_stones" => false,
-            _ => !p.plant() && p.distance(end.x, end.z) < OFFER_RADIUS,
+            _ => !p.plant() && p.distance(end.x, end.z) < radius,
         })
     }
 

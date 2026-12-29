@@ -281,8 +281,11 @@ impl HeadlessWorld {
         if chime {
             self.revalidate_original_chime_seat(id, hold.last_ground, ground, !initial_pickup)?;
         }
-        // Keep initial pickup and unchanged projected ground available for
-        // recovery. Check only the destination, allowing carrying across rocks.
+        // A stationary aim can become occupied while construction progresses.
+        // Keep initial pickup available for recovery from an old overlap.
+        if !chime && !initial_pickup && ground == hold.last_ground {
+            self.check_resident_landing(id, ground)?;
+        }
         if !chime && !initial_pickup && ground != hold.last_ground {
             let object = self.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
             let blocked = if object.kind == WorldObjectKind::Agent {
@@ -339,6 +342,20 @@ impl HeadlessWorld {
         self.player_hold.as_mut().unwrap().last_ground = ground;
         Ok(raised)
     }
+    // The hand can stay over a forming Kiln or hearth until it becomes solid.
+    // Check the actual landing again even when release has no final aim sample.
+    fn check_resident_landing(&self, id: WorldEntityId, ground: Vec3f) -> Result<(), ScaffoldContractError> {
+        if self.entity(id).is_some_and(|o| o.kind == WorldObjectKind::Agent)
+            && self
+                .masonry_hit(ground, ground, self.locomotion_body_radius(), |_, at| {
+                    (sphere_distance_squared(at, Vec3f::ZERO) < 1.).then_some(0.)
+                })
+                .is_some()
+        {
+            return Err(ScaffoldContractError::InvalidActionDecision);
+        }
+        Ok(())
+    }
     pub fn release_player_hold(&mut self) -> Result<Option<WorldEntityId>, ScaffoldContractError> {
         self.release_player_hold_to(ReleaseTo::Ground)
     }
@@ -355,6 +372,7 @@ impl HeadlessWorld {
             self.revalidate_original_chime_seat(hold.object_id, hold.last_ground, hold.last_ground, false)?;
         }
         if self.entity(hold.object_id).is_some() {
+            self.check_resident_landing(hold.object_id, hold.last_ground)?;
             self.set_player_object_position(hold.object_id, hold.last_ground)?;
             self.finish_village_pickup(hold.object_id, destination);
         }

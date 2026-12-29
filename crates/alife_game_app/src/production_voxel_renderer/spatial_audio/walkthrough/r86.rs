@@ -182,9 +182,10 @@ fn r86_peer_replies_stay_unique_through_pause_worker_batches_and_restart() {
 #[test]
 fn r86_rolling_rattle_strikes_the_original_table_once() {
     let game = stage();
-    // Registry iteration has no stable order. From the fourth launch position,
-    // the third founder stands between the rattle and the table.
-    for (index, founder) in game.receipt.founders.iter().enumerate() {
+    // Check all four first offers on the untouched island, then repeat
+    // the fourth with the third founder stepping into the lane.
+    for (index, intercepted) in [(0, false), (1, false), (2, false), (3, false), (3, true)] {
+        let founder = &game.receipt.founders[index];
         let mut world = game.world.clone();
         let ball = world.offer_player_play(founder.organism_id).unwrap();
         let table = world.entity_id("player-activity-toy").unwrap();
@@ -192,6 +193,17 @@ fn r86_rolling_rattle_strikes_the_original_table_once() {
         assert!(world.island_care(table).is_none());
         let start = point(world.entity(ball).unwrap().position);
         let aim_offset = toy_play::default_aim(&world, world.entity(ball).unwrap());
+        if intercepted {
+            let middle = start.lerp(at, 0.5);
+            // Offset from the center line so neither endpoint overlaps the blocker.
+            let side = aim_offset.normalize().perp() * 0.8;
+            let pos = alife_core::Vec3f::new(middle.x + side.x, middle.y, middle.z + side.y);
+            let id = game.receipt.founders[2].world_entity_id;
+            world.editor_move_object(id, pos).unwrap();
+            let blocker = world.entity(id).unwrap();
+            assert!(start.distance(point(blocker.position)) > blocker.radius + world.entity(ball).unwrap().radius);
+            assert!(at.distance(point(blocker.position)) > blocker.radius + world.entity(table).unwrap().radius);
+        }
         let (mut app, mut tape) = fixture();
         aim(&mut app, at);
         let mut sounds = CommittedSounds::seeded(&world);
@@ -206,7 +218,7 @@ fn r86_rolling_rattle_strikes_the_original_table_once() {
         let rattle = world.entity(ball).unwrap();
         let end = point(rattle.position);
         assert_ne!(start, end);
-        if index == 3 {
+        if intercepted {
             let blocker = world.entity(game.receipt.founders[2].world_entity_id).unwrap();
             let separation = end.distance(point(blocker.position)) - rattle.radius - blocker.radius;
             assert!(separation.abs() < 0.0001);

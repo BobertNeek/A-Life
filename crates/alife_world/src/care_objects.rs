@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub const PLAYER_PLAYTHING_LABELS: [&str; 4] =
     ["player-plaything", "player-plaything-2", "player-plaything-3", "player-plaything-4"];
 const PLAYER_PLAYTHING_PROTECT_RADIUS: f32 = 2.0;
+const BALL_RADIUS: f32 = 0.3;
+const TABLE_RADIUS: f32 = 0.5;
 
 pub fn is_player_plaything_label(label: &str) -> bool {
     let normalized = label.trim().to_ascii_lowercase();
@@ -227,7 +229,7 @@ impl HeadlessWorld {
             position,
             nutrition: 0.0,
             hazard_pain: 0.0,
-            radius: if movable { 0.3 } else { 0.5 },
+            radius: if movable { BALL_RADIUS } else { TABLE_RADIUS },
             token_id: None,
         })
     }
@@ -235,6 +237,11 @@ impl HeadlessWorld {
     /// Whether a bounded persistent plaything can be reused or spawned for
     /// `recipient` without stealing a toy from another living creature or the Hand.
     pub fn can_offer_player_play(&self, recipient: Option<OrganismId>) -> bool {
+        let free = self.ecology().config.max_world_objects.saturating_sub(self.object_count());
+        let table = usize::from(self.entity_id("player-activity-toy").is_none());
+        if free < table {
+            return false;
+        }
         let mut has_unspawned = false;
         for label in PLAYER_PLAYTHING_LABELS {
             match self.entity_id(label).and_then(|id| self.entity(id)) {
@@ -243,7 +250,7 @@ impl HeadlessWorld {
                 None => has_unspawned = true,
             }
         }
-        has_unspawned && self.object_count() < self.ecology().config.max_world_objects
+        has_unspawned && free > table
     }
 
     /// Offer a bounded, persistent/reusable physical plaything to `organism`
@@ -259,27 +266,9 @@ impl HeadlessWorld {
             .ok_or(ScaffoldContractError::InvalidId)?;
         let actor_position = object.position;
         let actor_yaw = object.body_yaw;
-        let ground = |world: &HeadlessWorld, mut p: Vec3f, radius: f32| -> Result<Vec3f, ScaffoldContractError> {
-            if let Some(terrain) = world.terrain() {
-                let mut limits = terrain.limits();
-                limits.body_radius = radius;
-                let surface = terrain.surface();
-                if !surface.walkable_with(p.x, p.z, limits) {
-                    return Err(ScaffoldContractError::InvalidActionDecision);
-                }
-                p.y = surface.height(p.x, p.z).ok_or(ScaffoldContractError::InvalidId)?;
-            }
-            Ok(p)
-        };
-        let position = ground(
-            self,
-            Vec3f::new(
-                actor_position.x + 1.5 * actor_yaw.cos(),
-                actor_position.y,
-                actor_position.z + 1.5 * actor_yaw.sin(),
-            ),
-            0.3,
-        )?;
+        if !self.can_offer_player_play(Some(organism)) {
+            return Err(ScaffoldContractError::InvalidActionDecision);
+        }
         let mut staged = self.clone();
         let reusable = PLAYER_PLAYTHING_LABELS
             .into_iter()
@@ -297,6 +286,14 @@ impl HeadlessWorld {
                 ))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let position = staged
+            .plaything_site(
+                actor_position,
+                [1.5 * actor_yaw.cos(), 1.5 * actor_yaw.sin()],
+                BALL_RADIUS,
+                reusable.map(|r| r.3),
+            )
+            .ok_or(ScaffoldContractError::InvalidActionDecision)?;
         let toy = if let Some((_, _, label, id, kind, token_id)) = reusable {
             if kind == WorldObjectKind::Token && token_id == Some(1) {
                 // Explicitly replace the old development prop on a new player
@@ -315,7 +312,9 @@ impl HeadlessWorld {
         };
         // The activity toy has a persistent fixed location after placement.
         if staged.entity_id("player-activity-toy").is_none() {
-            let station_position = ground(&staged, Vec3f::new(position.x + 1.5, position.y, position.z + 1.5), 0.5)?;
+            let station_position = staged
+                .plaything_site(position, [1.5, 1.5], TABLE_RADIUS, None)
+                .ok_or(ScaffoldContractError::InvalidActionDecision)?;
             staged.spawn_toy("player-activity-toy", station_position, false)?;
         }
         staged.record_last_player_gift(toy);
