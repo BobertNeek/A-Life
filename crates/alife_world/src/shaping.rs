@@ -86,6 +86,17 @@ pub enum Brush {
     Grass,
     Sand,
 }
+impl Brush {
+    pub(crate) fn finish(self) -> Option<u8> {
+        match self {
+            Self::Soil => Some(1),
+            Self::Stone => Some(2),
+            Self::Sand => Some(3),
+            Self::Grass => Some(4),
+            _ => None,
+        }
+    }
+}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Water {
     /// Metres above the local bed. Explicit dry cells also mask the baked river.
@@ -154,14 +165,36 @@ pub(crate) fn ramp_samples(
     let h0 = terrain.surface().bed_height(a[0], a[1]).ok_or("Outside island")?;
     let h1 = terrain.surface().bed_height(b[0], b[1]).ok_or("Outside island")?;
 
+    let samples = segment_samples(a, b, radius + WATER_MARGIN);
+    water.open_cells(terrain, samples.iter().map(|&(k, _, _)| k));
+    Ok(samples.into_iter().filter(move |&(_, d, _)| d < radius).map(move |(k, d, t)| (k, d, h0 + (h1 - h0) * t)))
+}
+
+// Distance and fraction along a nonzero segment, relative to its start.
+fn project(u: f64, v: f64, du: f64, dv: f64) -> (f64, f64) {
+    let t = ((u * du + v * dv) / (du * du + dv * dv)).clamp(0., 1.);
+    ((u - t * du).hypot(v - t * dv), t)
+}
+
+pub(crate) fn segment_distance(a: [f32; 2], b: [f32; 2], x: f32, z: f32) -> f32 {
+    if a == b {
+        return (x - a[0]).hypot(z - a[1]);
+    }
+    let ([ax, az], [bx, bz]) = (a.map(f64::from), b.map(f64::from));
+    project(f64::from(x) - ax, f64::from(z) - az, bx - ax, bz - az).0 as f32
+}
+
+pub(crate) fn segment_samples(a: [f32; 2], b: [f32; 2], radius: f32) -> Vec<(u32, f32, f32)> {
+    if a == b {
+        return paint_samples(a, radius, 0.).collect();
+    }
     // Scan across the dominant axis. With slope <= 1, every point within
     // reach lies within two radii of the clamped line on that scanline.
     let (a, b) = (a.map(f64::from), b.map(f64::from));
     let major = usize::from((b[1] - a[1]).abs() > (b[0] - a[0]).abs());
     let minor = 1 - major;
     let (du, dv) = (b[major] - a[major], b[minor] - a[minor]);
-    let length_sq = du * du + dv * dv;
-    let reach = f64::from(radius + WATER_MARGIN);
+    let reach = f64::from(radius);
     let step = f64::from(STEP);
     let range =
         |lo: f64, hi: f64| ((lo / step).ceil() as i32).max(1 - EDGE)..=((hi / step).floor() as i32).min(EDGE - 1);
@@ -171,16 +204,14 @@ pub(crate) fn ramp_samples(
         let center = a[minor] + (u / du).clamp(0., 1.) * dv;
         for j in range(center - 2. * reach, center + 2. * reach) {
             let v = f64::from(j) * step - a[minor];
-            let t = ((u * du + v * dv) / length_sq).clamp(0., 1.);
-            let d = (u - t * du).hypot(v - t * dv);
+            let (d, t) = project(u, v, du, dv);
             if d <= reach {
                 let k = if major == 0 { cell(i, j) } else { cell(j, i) };
                 samples.push((k, d as f32, t as f32));
             }
         }
     }
-    water.open_cells(terrain, samples.iter().map(|&(k, _, _)| k));
-    Ok(samples.into_iter().filter(move |&(_, d, _)| d < radius).map(move |(k, d, t)| (k, d, h0 + (h1 - h0) * t)))
+    samples
 }
 
 impl Relief {
@@ -288,16 +319,8 @@ impl Relief {
                     water.revision = water.revision.wrapping_add(1);
                     continue;
                 }
-                _ => {
-                    self.finish.insert(
-                        k,
-                        match tool {
-                            Brush::Soil => 1,
-                            Brush::Stone => 2,
-                            Brush::Sand => 3,
-                            _ => 4,
-                        },
-                    );
+                Brush::Soil | Brush::Stone | Brush::Sand | Brush::Grass => {
+                    self.finish.insert(k, tool.finish().expect("finish brush"));
                     continue;
                 }
             };

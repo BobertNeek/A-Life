@@ -164,6 +164,7 @@ pub enum Shape {
     Place(Piece, Option<u64>),
     Remove(u64),
     Paint { tool: Brush, center: [f32; 2], radius: f32, strength: f32, softness: f32, target: f32 },
+    Path { tool: Brush, start: [f32; 2], end: [f32; 2], radius: f32 },
     Ramp { start: [f32; 2], end: [f32; 2], radius: f32, softness: f32 },
     Grow { kind: String, center: [f32; 2], radius: f32, density: f32, erase: bool },
 }
@@ -471,12 +472,34 @@ impl HeadlessWorld {
                     |_, [x, z]| protected_foundation(&old, x, z, None),
                 );
                 if matches!(tool, Brush::Soil | Brush::Stone) {
-                    for (i, r) in island_dressing().iter().enumerate() {
-                        if clearable(&r.kind) && (r.position[0] - center[0]).hypot(r.position[2] - center[1]) < radius {
-                            v.cleared.insert(i);
-                        }
+                    v.clear_for_paving(center, center, radius);
+                }
+            }
+            Shape::Path { tool, start, end, radius } => {
+                let finish = tool.finish();
+                if (finish.is_none() && tool != Brush::Restore)
+                    || !brush_footprint_valid(start, radius)
+                    || !brush_footprint_valid(end, radius)
+                {
+                    return Err("Invalid path");
+                }
+                // A path only edits the finish, even on a protected foundation.
+                let (a, b) = if start < end { (start, end) } else { (end, start) };
+                let mut edits = land::segment_samples(a, b, radius);
+                edits.retain(|&(k, d, _)| d < radius && old.terrain.finish.get(&k).copied() != finish);
+                if matches!(tool, Brush::Soil | Brush::Stone) {
+                    v.clear_for_paving(a, b, radius);
+                }
+                if edits.is_empty() && v.cleared.len() == old.cleared.len() && v.pieces.len() == old.pieces.len() {
+                    return Err(if finish.is_none() { "No path here" } else { "Path already here" });
+                }
+                let map = &mut Arc::make_mut(&mut v.terrain).finish;
+                for (k, _, _) in edits {
+                    if let Some(material) = finish {
+                        map.insert(k, material);
+                    } else {
+                        map.remove(&k);
                     }
-                    v.pieces.retain(|_, p| !p.plant() || (p.x - center[0]).hypot(p.z - center[1]) >= radius);
                 }
             }
             Shape::Ramp { start, end, radius, softness } => {
@@ -595,6 +618,15 @@ impl Village {
     }
     pub fn progress(&self, id: u64) -> f32 {
         self.forming.get(&id).or_else(|| self.growth.get(&id)).copied().unwrap_or(1.)
+    }
+    fn clear_for_paving(&mut self, a: [f32; 2], b: [f32; 2], radius: f32) {
+        let hit = |x, z| land::segment_distance(a, b, x, z) < radius;
+        for (i, r) in island_dressing().iter().enumerate() {
+            if clearable(&r.kind) && hit(r.position[0], r.position[2]) {
+                self.cleared.insert(i);
+            }
+        }
+        self.pieces.retain(|_, p| !p.plant() || !hit(p.x, p.z));
     }
     fn sync_spans(&mut self) {
         let r = Arc::make_mut(&mut self.terrain);
@@ -1869,6 +1901,106 @@ mod tests {
         w.advance_village().unwrap();
         assert_ne!(before, w.village().unwrap().water);
         assert!(w.village().unwrap().water.depth.len() > before.depth.len());
+    }
+
+    #[test]
+    fn path_restore_under_studio_preserves_slope_and_water_through_undo_and_reload() {
+        let mut w = world();
+        let [x, z] = INITIAL_STUDIO_XZ;
+        let k = land::at(x, z);
+        let mut setup = (*w.village_snapshot()).clone();
+        assert!(protected_foundation(&setup, x, z, None));
+        let relief = Arc::make_mut(&mut setup.terrain);
+        relief.heights.extend([(k, 12.), (k + 1, 13.)]);
+        relief.springs.insert(k);
+        relief.drains.insert(k + 1);
+        relief.finish.insert(k + 2, 1);
+        Arc::make_mut(&mut setup.water).depth.extend([(k, 1.25), (k + 1, 0.)]);
+        w.restore_village(Arc::new(setup)).unwrap();
+        let path = |tool| Shape::Path { tool, start: land::point(k), end: land::point(k + 1), radius: 0.5 };
+        let before = w.shape_island(path(Brush::Sand)).unwrap();
+        let paved = w.shape_island(path(Brush::Restore)).unwrap();
+        let mut expected = (*before).clone();
+        expected.revision += 1;
+        Arc::make_mut(&mut expected.terrain).finish.extend([(k, 3), (k + 1, 3)]);
+        assert_eq!(*paved, expected);
+        let mut loaded = reload(&w);
+        expected = (*before).clone();
+        expected.revision += 2;
+        assert_eq!(*loaded.village_snapshot(), expected);
+        loaded.restore_village(paved.clone()).unwrap();
+        expected = (*paved).clone();
+        expected.revision += 2;
+        assert_eq!(*loaded.village_snapshot(), expected);
+    }
+
+    #[test]
+    fn path_validates_before_edit_and_covers_taps_tiny_segments_and_long_diagonals() {
+        let mut w = world();
+        let before = w.village_snapshot();
+        let tap = |tool, end, radius| Shape::Path { tool, start: [0., 0.], end, radius };
+        for bad in [
+            Shape::Path { tool: Brush::Restore, start: [f32::NAN, 0.], end: [0., 0.], radius: 1. },
+            tap(Brush::Raise, [0., 0.], 1.),
+            tap(Brush::Grass, [449., 0.], 1.),
+            tap(Brush::Grass, [0., f32::NAN], 1.),
+            tap(Brush::Grass, [0., 0.], 0.49),
+            tap(Brush::Grass, [0., 0.], f32::INFINITY),
+        ] {
+            assert_eq!(w.shape_island(bad), Err("Invalid path"));
+        }
+        assert_eq!(w.shape_island(tap(Brush::Restore, [0., 0.], 0.5)), Err("No path here"));
+        assert_eq!(w.village_snapshot(), before);
+        w.shape_island(tap(Brush::Grass, [0., 0.], 0.5)).unwrap();
+        let one = w.village_snapshot();
+        assert_eq!(one.terrain.finish[&land::cell(0, 0)], 4);
+        assert_eq!(w.shape_island(tap(Brush::Grass, [0., f32::MIN_POSITIVE], 0.5)), Err("Path already here"));
+        assert_eq!(w.village_snapshot(), one);
+
+        let key = |i| land::cell(-512 + i, 512 - i);
+        let line = |tool, i, j| Shape::Path { tool, start: land::point(key(i)), end: land::point(key(j)), radius: 0.5 };
+        w.shape_island(line(Brush::Sand, 0, 1024)).unwrap();
+        let paved = w.village_snapshot();
+        assert_eq!(paved.revision, one.revision + 1);
+        assert_eq!(paved.terrain.finish.len(), 1025 + 2 * 1024);
+        for i in 0..=1024 {
+            assert_eq!(paved.terrain.finish[&key(i)], 3);
+        }
+        w.shape_island(line(Brush::Restore, 1024, 0)).unwrap();
+        assert!(w.village_snapshot().terrain.finish.is_empty());
+    }
+
+    #[test]
+    fn path_clears_live_plants_only_inside_brick_and_stone() {
+        let mut w = world();
+        let (_, id, fruit) = grown_oak(&mut w);
+        let oak = w.village_snapshot();
+        let p = &oak.pieces[&id];
+        let path = |tool, z| Shape::Path { tool, start: [p.x - 2., z], end: [p.x + 2., z], radius: 0.5 };
+        for tool in [Brush::Sand, Brush::Grass, Brush::Restore] {
+            w.shape_island(path(tool, p.z)).unwrap();
+            assert_eq!(w.village_snapshot().pieces, oak.pieces);
+            assert_eq!(w.village_snapshot().cleared, oak.cleared);
+            assert!(w.entity(fruit).is_some());
+        }
+        for (tool, finish) in [(Brush::Soil, 1), (Brush::Stone, 2)] {
+            let mut w = w.clone();
+            w.shape_island(path(tool, p.z + 0.5)).unwrap();
+            assert!(w.entity(fruit).is_some());
+            w.shape_island(path(tool, p.z)).unwrap();
+            let paved = w.village_snapshot();
+            assert_eq!(paved.terrain.finish[&land::at(p.x, p.z)], finish);
+            assert!(!paved.pieces.contains_key(&id));
+            assert!(w.entity(fruit).is_none());
+            assert_eq!(w.shape_island(path(tool, p.z)), Err("Path already here"));
+            assert_eq!(w.village_snapshot(), paved);
+            // Clearing new growth on an unchanged finish still needs an undo.
+            w.shape_island(grow_at("woodland_fern", [p.x, p.z], false)).unwrap();
+            let planted = w.shape_island(path(tool, p.z)).unwrap();
+            assert_eq!(w.village_snapshot().pieces, paved.pieces);
+            w.restore_village(planted.clone()).unwrap();
+            assert_eq!(w.village_snapshot().growth, planted.growth);
+        }
     }
 
     #[test]
