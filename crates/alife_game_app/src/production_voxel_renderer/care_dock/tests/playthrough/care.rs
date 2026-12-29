@@ -15,7 +15,9 @@ use bevy::{
 };
 
 mod garden_shaper;
+mod navigate;
 mod player;
+mod revisit;
 mod serve;
 mod workshop;
 
@@ -25,6 +27,7 @@ const SEED: u64 = 1797992995685;
 struct Controls {
     at: Vec2,
     button: Option<MouseButton>,
+    wheel: f32,
     keys: Vec<(KeyCode, Option<char>)>,
 }
 
@@ -47,6 +50,7 @@ fn send_input(
     mut last: Local<(Option<MouseButton>, Vec<KeyCode>, Option<Vec2>)>,
     mut events: MessageWriter<WindowEvent>,
     mut mouse: MessageWriter<MouseButtonInput>,
+    mut wheel: MessageWriter<bevy::input::mouse::MouseWheel>,
     mut keys: MessageWriter<KeyboardInput>,
 ) {
     let (window, mut primary) = windows.single_mut().unwrap();
@@ -57,6 +61,18 @@ fn send_input(
     if last.2 != Some(controls.at) {
         let delta = last.2.replace(controls.at).map(|p| controls.at - p);
         events.write(WindowEvent::CursorMoved(CursorMoved { window, position: controls.at, delta }));
+    }
+    if controls.wheel != 0. {
+        use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+        let turn = MouseWheel {
+            window,
+            phase: bevy::input::touch::TouchPhase::Moved,
+            unit: MouseScrollUnit::Line,
+            x: 0.,
+            y: std::mem::take(&mut controls.wheel),
+        };
+        events.write(WindowEvent::MouseWheel(turn));
+        wheel.write(turn);
     }
     if last.0 != controls.button {
         for (button, state) in [(last.0, ButtonState::Released), (controls.button, ButtonState::Pressed)] {
@@ -184,6 +200,8 @@ enum Stage {
     SetSpeed(crate::ProductionRunMode),
     Resume,
     Serve(serve::Step),
+    Revisit(revisit::Step),
+    Navigate(navigate::Step),
     Done,
 }
 
@@ -198,6 +216,7 @@ struct Walk {
     food_spawn: u64,
     food_preview: Option<Vec2>,
     route: player::Route,
+    camera: navigate::Probe,
     corner: usize,
     bed: Option<VoxelTileCoord>,
     beds_before: usize,
@@ -430,6 +449,8 @@ impl Walk {
                 Serve(serve::Step::Find)
             }
             Serve(step) => self.serve(step, w, c),
+            Revisit(step) => self.revisit(step, w, c, tick),
+            Navigate(step) => self.navigate(step, w, c, tick),
             Done => {
                 let captures = &w.resource::<Run>().captures;
                 if !captures.iter().all(|p| p.metadata().is_ok_and(|m| m.len() > 0)) {

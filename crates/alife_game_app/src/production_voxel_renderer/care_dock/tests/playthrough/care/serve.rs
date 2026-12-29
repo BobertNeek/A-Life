@@ -160,7 +160,7 @@ impl Walk {
                 assert!(
                     w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(text, visible)| visible.get()
                         && text.0.starts_with("Food · ")
-                        && text.0.contains("bite")),
+                        && text.0.ends_with("1 bite left")),
                     "Fieldglass did not report the remaining pear"
                 );
                 let p = feet(w, pear);
@@ -168,7 +168,8 @@ impl Walk {
                 let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
                 assert!(at.distance(size * 0.5) < size.y * 0.16, "pear off center: {at:?}");
                 shot(w, "25-fieldglass");
-                return Stage::Done;
+                c.click(button(w, "Resume"));
+                return Stage::Revisit(revisit::Step::Watch);
             }
         };
         Stage::Serve(next)
