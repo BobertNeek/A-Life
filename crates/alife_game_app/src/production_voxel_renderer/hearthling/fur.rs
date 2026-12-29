@@ -7,7 +7,7 @@ use bevy::{
     mesh::{MeshTag, MeshVertexBufferLayoutRef},
     pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MaterialPlugin},
     render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError},
-    shader::ShaderRef,
+    shader::{ShaderDefVal, ShaderRef},
 };
 
 pub(super) type Coat = ExtendedMaterial<StandardMaterial, HearthlingFurExtension>;
@@ -34,6 +34,27 @@ pub(super) struct HearthlingFurExtension {
     #[uniform(105)]
     families: [Vec4; 32],
 }
+fn normalize_fur_fragment_shader_defs(shader_defs: &mut Vec<ShaderDefVal>) {
+    // Keep soft penumbrae where a single shadow texel covers a strip of ear or cheek,
+    // and drop projection/shadow defs that hearthling_fur.wesl ignores so both camera
+    // projections share one ShaderCache module entry.
+    shader_defs.retain(|def| {
+        !matches!(
+            def,
+            ShaderDefVal::Bool(name, _)
+                if matches!(
+                    name.as_ref(),
+                    "SHADOW_FILTER_METHOD_HARDWARE_2X2"
+                        | "SHADOW_FILTER_METHOD_GAUSSIAN"
+                        | "VIEW_PROJECTION_PERSPECTIVE"
+                        | "VIEW_PROJECTION_ORTHOGRAPHIC"
+                        | "VIEW_PROJECTION_NONSTANDARD"
+                )
+        )
+    });
+    shader_defs.push("SHADOW_FILTER_METHOD_GAUSSIAN".into());
+}
+
 impl MaterialExtension for HearthlingFurExtension {
     fn fragment_shader() -> ShaderRef {
         "shaders/hearthling_fur.wesl".into()
@@ -45,9 +66,8 @@ impl MaterialExtension for HearthlingFurExtension {
         _: &MeshVertexBufferLayoutRef,
         _: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        // Keep soft penumbrae where a single shadow texel covers a strip of ear or cheek.
         if let Some(fragment) = &mut descriptor.fragment {
-            fragment.shader_defs.push("SHADOW_FILTER_METHOD_GAUSSIAN".into());
+            normalize_fur_fragment_shader_defs(&mut fragment.shader_defs);
         }
         Ok(())
     }
@@ -374,4 +394,46 @@ fn coat_materials_pigment_tags_wetness_and_shake_work() {
     sk.sample(Tick::new(2), 0.60, true, 0.25, 0.1);
     sk.sample(Tick::new(3), 0.58, false, 0.25, 0.1);
     assert!(!sk.take_wet_shake_trigger());
+
+    let mut persp = vec![
+        ShaderDefVal::from("DISTANCE_FOG"),
+        ShaderDefVal::from("VIEW_PROJECTION_PERSPECTIVE"),
+        ShaderDefVal::from("SHADOW_FILTER_METHOD_HARDWARE_2X2"),
+        ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
+    ];
+    let mut ortho = vec![
+        ShaderDefVal::from("DISTANCE_FOG"),
+        ShaderDefVal::from("VIEW_PROJECTION_ORTHOGRAPHIC"),
+        ShaderDefVal::from("SHADOW_FILTER_METHOD_GAUSSIAN"),
+        ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
+    ];
+    normalize_fur_fragment_shader_defs(&mut persp);
+    normalize_fur_fragment_shader_defs(&mut ortho);
+    assert_eq!(persp, ortho);
+    assert_eq!(
+        persp,
+        vec![
+            ShaderDefVal::from("DISTANCE_FOG"),
+            ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
+            ShaderDefVal::from("SHADOW_FILTER_METHOD_GAUSSIAN"),
+        ]
+    );
+    let mut ultra_persp =
+        vec![ShaderDefVal::from("VIEW_PROJECTION_PERSPECTIVE"), ShaderDefVal::from("SHADOW_FILTER_METHOD_TEMPORAL")];
+    let mut ultra_ortho =
+        vec![ShaderDefVal::from("VIEW_PROJECTION_ORTHOGRAPHIC"), ShaderDefVal::from("SHADOW_FILTER_METHOD_TEMPORAL")];
+    normalize_fur_fragment_shader_defs(&mut ultra_persp);
+    normalize_fur_fragment_shader_defs(&mut ultra_ortho);
+    assert_eq!(ultra_persp, ultra_ortho);
+    assert_eq!(
+        ultra_persp,
+        vec![ShaderDefVal::from("SHADOW_FILTER_METHOD_TEMPORAL"), ShaderDefVal::from("SHADOW_FILTER_METHOD_GAUSSIAN")]
+    );
+    let mut nonstandard = vec![
+        ShaderDefVal::from("DISTANCE_FOG"),
+        ShaderDefVal::from("VIEW_PROJECTION_NONSTANDARD"),
+        ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
+    ];
+    normalize_fur_fragment_shader_defs(&mut nonstandard);
+    assert_eq!(nonstandard, persp);
 }

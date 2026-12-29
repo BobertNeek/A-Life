@@ -9,9 +9,13 @@ use bevy::{
     },
     color::Mix,
     image::ImageSampler,
-    pbr::{Material, MaterialPlugin},
-    render::render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat},
-    shader::{Shader, ShaderRef},
+    mesh::MeshVertexBufferLayoutRef,
+    pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin},
+    render::render_resource::{
+        AsBindGroup, Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension,
+        TextureFormat,
+    },
+    shader::{Shader, ShaderDefVal, ShaderRef},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, ShaderType)]
@@ -73,6 +77,35 @@ fn refresh_range_indices(
 struct SkyLibrary {
     _shader: Handle<Shader>,
 }
+// Dual-stage island shaders that neither sample shadows nor read Bevy's
+// projection-specific depth helpers compile to identical WGSL across both
+// camera projections. Dropping unused view/shadow defs lets ShaderCache reuse
+// the compiled module for both projections while keeping vertex and fragment
+// defs identical within each pipeline.
+pub(super) fn strip_unshadowed_view_shader_defs(descriptor: &mut RenderPipelineDescriptor) {
+    let strip = |defs: &mut Vec<ShaderDefVal>| {
+        defs.retain(|def| {
+            !matches!(
+                def,
+                ShaderDefVal::Bool(name, _)
+                    if matches!(
+                        name.as_ref(),
+                        "VIEW_PROJECTION_PERSPECTIVE"
+                            | "VIEW_PROJECTION_ORTHOGRAPHIC"
+                            | "VIEW_PROJECTION_NONSTANDARD"
+                            | "SHADOW_FILTER_METHOD_HARDWARE_2X2"
+                            | "SHADOW_FILTER_METHOD_GAUSSIAN"
+                            | "SHADOW_FILTER_METHOD_TEMPORAL"
+                    )
+            )
+        });
+    };
+    strip(&mut descriptor.vertex.shader_defs);
+    if let Some(fragment) = &mut descriptor.fragment {
+        strip(&mut fragment.shader_defs);
+    }
+}
+
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 struct Sky {
     #[uniform(0)]
@@ -90,6 +123,15 @@ impl Material for Sky {
     }
     fn enable_prepass() -> bool {
         false
+    }
+    fn specialize(
+        _: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        _: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        strip_unshadowed_view_shader_defs(descriptor);
+        Ok(())
     }
 }
 
@@ -614,6 +656,35 @@ mod tests {
         assert_eq!(
             (tex.texture_descriptor.mip_level_count, &tex.data.as_deref().unwrap()[..px.len()]),
             (3, px.as_slice())
+        );
+
+        let make_desc = |proj: &'static str, shadow: &'static str| {
+            let defs = vec![
+                ShaderDefVal::from("DISTANCE_FOG"),
+                ShaderDefVal::from(proj),
+                ShaderDefVal::from(shadow),
+                ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
+            ];
+            RenderPipelineDescriptor {
+                vertex: bevy::render::render_resource::VertexState { shader_defs: defs.clone(), ..default() },
+                fragment: Some(bevy::render::render_resource::FragmentState { shader_defs: defs, ..default() }),
+                ..default()
+            }
+        };
+        let mut persp = make_desc("VIEW_PROJECTION_PERSPECTIVE", "SHADOW_FILTER_METHOD_HARDWARE_2X2");
+        let mut ortho = make_desc("VIEW_PROJECTION_ORTHOGRAPHIC", "SHADOW_FILTER_METHOD_GAUSSIAN");
+        let mut ultra = make_desc("VIEW_PROJECTION_NONSTANDARD", "SHADOW_FILTER_METHOD_TEMPORAL");
+        strip_unshadowed_view_shader_defs(&mut persp);
+        strip_unshadowed_view_shader_defs(&mut ortho);
+        strip_unshadowed_view_shader_defs(&mut ultra);
+        assert_eq!(persp.vertex.shader_defs, ortho.vertex.shader_defs);
+        assert_eq!(persp.vertex.shader_defs, ultra.vertex.shader_defs);
+        assert_eq!(persp.vertex.shader_defs, persp.fragment.as_ref().unwrap().shader_defs);
+        assert_eq!(persp.fragment.as_ref().unwrap().shader_defs, ortho.fragment.as_ref().unwrap().shader_defs);
+        assert_eq!(persp.fragment.as_ref().unwrap().shader_defs, ultra.fragment.as_ref().unwrap().shader_defs);
+        assert_eq!(
+            persp.vertex.shader_defs,
+            vec![ShaderDefVal::from("DISTANCE_FOG"), ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3)]
         );
     }
 }
