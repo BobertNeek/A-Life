@@ -317,7 +317,7 @@ impl AssetManifest {
         let first_err = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers.saturating_sub(1));
             for _ in 0..workers.saturating_sub(1) {
-                handles.push(scope.spawn(&worker_body));
+                handles.push(scope.spawn(worker_body));
             }
             let mut best = worker_body();
             for handle in handles {

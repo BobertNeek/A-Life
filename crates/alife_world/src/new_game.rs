@@ -1101,7 +1101,7 @@ fn build_founder_slots(
     let per_worker = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers - 1);
         for _ in 0..workers - 1 {
-            handles.push(scope.spawn(&run_worker));
+            handles.push(scope.spawn(run_worker));
         }
         let mut collected = run_worker();
         for handle in handles {
