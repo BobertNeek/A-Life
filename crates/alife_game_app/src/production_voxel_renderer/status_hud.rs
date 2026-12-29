@@ -178,6 +178,8 @@ struct Stage;
 #[derive(Component)]
 struct Age;
 #[derive(Component)]
+struct SleepBadge;
+#[derive(Component)]
 struct NameText;
 #[derive(Component)]
 struct AlertName;
@@ -722,6 +724,28 @@ pub(super) fn spawn(world: &mut World) {
             world.spawn((Unknown(q), skin::text("—", 9.0), ChildOf(track)));
             skin::tooltip(world, meter, q.meter_label(), false);
         }
+        // Use the spare cell beside Mood so the name and life stage keep their full width.
+        if pair == [Quantity::Mood] {
+            let badge = world
+                .spawn((
+                    SleepBadge,
+                    Visibility::Hidden,
+                    Node {
+                        margin: UiRect::left(Val::Auto),
+                        padding: UiRect::horizontal(Val::Px(8.0)),
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(4.0),
+                        ..skin::border(1.0, 8.0)
+                    },
+                    BackgroundColor(skin::WELL),
+                    BorderColor::all(skin::SEAM),
+                    skin::decoration(),
+                    ChildOf(row),
+                ))
+                .id();
+            world.spawn((skin::icon(icons.0["Moon"].clone(), 13.0), ChildOf(badge)));
+            world.spawn((skin::text("Asleep", 12.0), TextLayout::no_wrap(), ChildOf(badge)));
+        }
     }
     let footer = world
         .spawn((
@@ -1194,6 +1218,7 @@ pub(super) fn sync(world: &mut World) {
         })
     });
     let (stage, age) = row.map_or(("—", "—".to_string()), |r| stage_and_age(r, tick));
+    let asleep = row.is_some_and(|r| r.body.sleeping);
     let alert = frame
         .into_iter()
         .flat_map(LiveBrainPresentationFrame::organisms)
@@ -1326,14 +1351,24 @@ pub(super) fn sync(world: &mut World) {
         }
     }
 
-    if card_visible {
-        let card_desc = format!("{stage}. {age}.");
-        if world.resource::<HudSyncCache>().card_desc != card_desc {
-            for mut desc in world.query_filtered::<&mut AccessibilityNode, With<Card>>().iter_mut(world) {
+    for mut vis in world.query_filtered::<&mut Visibility, With<SleepBadge>>().iter_mut(world) {
+        vis.set_if_neq(if card_visible && asleep { Visibility::Inherited } else { Visibility::Hidden });
+    }
+    let card_desc = if card_visible {
+        let sleep = if asleep { " Asleep." } else { "" };
+        format!("{stage}. {age}.{sleep}")
+    } else {
+        String::new()
+    };
+    if world.resource::<HudSyncCache>().card_desc != card_desc {
+        for mut desc in world.query_filtered::<&mut AccessibilityNode, With<Card>>().iter_mut(world) {
+            if card_desc.is_empty() {
+                desc.clear_description();
+            } else {
                 desc.set_description(card_desc.as_str());
             }
-            world.resource_mut::<HudSyncCache>().card_desc = card_desc;
         }
+        world.resource_mut::<HudSyncCache>().card_desc = card_desc;
     }
     set_text::<Stage>(world, stage);
     set_text::<Age>(world, &age);
@@ -1546,6 +1581,7 @@ pub(super) fn navigation_input_allowed(dock: Option<Res<care_dock::State>>, hud:
         Some(Control::Find | Control::Follow | Control::Next | Control::Urgent) => true,
         #[cfg(feature = "gpu-runtime")]
         Some(Control::FindListener(..)) => true,
+        None if dock.as_ref().is_some_and(|s| s.passive_toolbar_hover && !s.tools_suspended) => true,
         _ => care_dock::world_input_allowed(dock),
     }
 }

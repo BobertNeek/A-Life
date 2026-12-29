@@ -172,6 +172,7 @@ pub(crate) struct State {
     #[cfg(feature = "gpu-runtime")]
     pub(super) garden_effect: Option<(VoxelTileCoord, alife_world::orchard::OrchardReceipt)>,
     captured: bool,
+    pub(super) passive_toolbar_hover: bool,
     release_gate: bool,
     pressed: [bool; 7],
     pub(crate) speech_opened: bool,
@@ -629,15 +630,16 @@ pub(crate) fn collect_input(world: &mut World) {
         world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|s| s.blocks_world_shortcuts());
     #[cfg(not(feature = "gpu-runtime"))]
     let conv_blocked = false;
-    let debug = world.resource::<Fvr05ProductionUxStateResource>().debug_mode;
-    let (left_down, left_just) = {
+    let ux = world.resource::<Fvr05ProductionUxStateResource>();
+    let debug = ux.debug_mode;
+    let editing = ux.show_help || ux.pending_food_move.is_some() || world.resource::<State>().garden_armed;
+    let (left_down, left_just, mouse_idle) = {
         let m = world.resource::<ButtonInput<MouseButton>>();
-        (m.pressed(MouseButton::Left), m.just_pressed(MouseButton::Left))
+        let idle = m.get_pressed().next().is_none()
+            && m.get_just_pressed().next().is_none()
+            && m.get_just_released().next().is_none();
+        (m.pressed(MouseButton::Left), m.just_pressed(MouseButton::Left), idle)
     };
-    let pointer_base = world
-        .query_filtered::<&UiPointer, Or<(With<Action>, With<DockRoot>)>>()
-        .iter(world)
-        .any(|i| *i != UiPointer::None);
     let mut pressed = [false; 7];
     for (a, i) in world.query::<(&Action, &UiPointer)>().iter(world) {
         pressed[a.index()] = *i == UiPointer::Pressed;
@@ -710,13 +712,23 @@ pub(crate) fn collect_input(world: &mut World) {
         .then(|| choices.iter().find(|(_, _, i)| *i == UiPointer::Pressed).map(|(_, c, _)| *c))
         .flatten()
         .or(accessible_food);
-    let pointer = drawer.captured
-        || pointer_base
-        || visible_tools.iter().any(|(_, _, i)| *i != UiPointer::None)
+    let mut toolbar_hover = false;
+    let mut toolbar_press = false;
+    for &pointer in world
+        .query_filtered::<&UiPointer, Or<(With<Action>, With<DockRoot>)>>()
+        .iter(world)
+        .chain(visible_tools.iter().map(|(_, _, i)| i))
+    {
+        toolbar_hover |= pointer == UiPointer::Hovered;
+        toolbar_press |= pointer == UiPointer::Pressed;
+    }
+    let other_pointer = toolbar_press
+        || drawer.captured
         || hud_pointer
         || choices.iter().any(|(_, _, i)| *i != UiPointer::None)
         || (feed_was_open
             && world.query_filtered::<&UiPointer, With<FeedPicker>>().iter(world).any(|i| *i != UiPointer::None));
+    let pointer = toolbar_hover || other_pointer;
     let click = click_ptr.or(accessible_click).or(hud_talk.then_some(Action::Speech));
     let toggle_feed = feed_enabled && !blocked && (feed_key || click == Some(Action::Food));
     let feed_aim = (toggle_feed && feed_key)
@@ -738,6 +750,8 @@ pub(crate) fn collect_input(world: &mut World) {
             }
         }
     }
+    let engaged =
+        world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() || h.leading.is_some());
     let ground_click = left_just && !pointer;
     let tool = pointer_tool.or(accessible_tool).filter(|_| !blocked && click.is_none());
     let other_tool = tool.is_some() || click.is_some_and(|a| a != Action::Food);
@@ -804,14 +818,20 @@ pub(crate) fn collect_input(world: &mut World) {
         if !blocked && (click.is_some() || tool.is_some() || feed_click.is_some() || drawer.acted) && left_down {
             state.release_gate = true;
         }
-        state.captured = (!blocked
-            && (pointer
-                || accessible_click.is_some()
-                || tool.is_some()
-                || feed_click.is_some()
-                || feed_was_open
-                || state.feed_open))
-            || state.release_gate;
+        let command_capture =
+            accessible_click.is_some() || tool.is_some() || feed_click.is_some() || feed_was_open || state.feed_open;
+        state.captured = (!blocked && (pointer || command_capture)) || state.release_gate;
+        // Closing the compact guide can reveal the dock under a stationary cursor.
+        // Keep pointer capture for the hand and wheel, but leave creature shortcuts available.
+        state.passive_toolbar_hover = toolbar_hover
+            && !other_pointer
+            && !blocked
+            && !command_capture
+            && !editing
+            && !drawer.acted
+            && !state.drawer.open
+            && !engaged
+            && mouse_idle;
         state.pending = if blocked {
             None
         } else if state.feed_choice.is_some() {
@@ -820,8 +840,6 @@ pub(crate) fn collect_input(world: &mut World) {
             click.filter(|&a| a != Action::Speech && !(a == Action::Food && feed_enabled))
         };
     }
-    let engaged =
-        world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() || h.leading.is_some());
     // Crossing the bar is part of dragging an object to the satchel. An
     // explicit care command still ends a conflicting carry or gesture.
     if !blocked

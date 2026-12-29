@@ -131,7 +131,7 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
     };
     match page {
         Page::Hand => format!(
-            "Click a creature to see its needs. Click its name to rename it. {} to find it. {} visits the next one.\n\n\
+            "Click a creature to see its needs. Click its name to rename it. {} to find it. {}\n\n\
              Drag empty ground to pan. Right-drag to orbit. Scroll to zoom.{}\n\n\
              Hold the left button and rub side to side for a second to pet. Hold the right button to lead. Release to let go.\n\n\
              Shift + right-click lifts a creature. Click open ground to set it down. Hold left to carry loose items.",
@@ -139,7 +139,11 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
                 "Unbound" => "Click its portrait".to_owned(),
                 k => format!("Click its portrait or press {k}"),
             },
-            shortcut(NextCreature, "The arrow beside the portrait"),
+            match key(NextCreature) {
+                "Unbound" => "Click the arrow beside the portrait for the next creature.".to_owned(),
+                "Tab" => "Tab selects the next creature. Shift+Tab goes back.".to_owned(),
+                k => format!("{k} selects the next creature."),
+            },
             match key(CameraReset) {
                 "Unbound" => String::new(),
                 k => format!(" {k} resets the view."),
@@ -162,7 +166,8 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
         Page::Island => format!(
             "Choose Create ball in Studio. Set it down if held. At the Kiln, choose Load ball, then Fire to awaken a creature.\n\n\
              Drag items to the satchel. {} to open it. Stored balls wait for you.\n\n\
-             {} to open Shaper. Click to build. Hold to finish faster. Drag to lay paths or shape land. Middle-drag pans. R turns a building. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
+             {} to open Shaper. R turns a building. Click to build. In Grow, plant a Hearth oak for acorns. Hold to build or grow faster.\n\n\
+             Drag to lay paths or shape land. Middle-drag pans. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
             match key(Inventory) {
                 "Unbound" => "Click the satchel".to_owned(),
                 k => format!("Click it or press {k}"),
@@ -268,6 +273,23 @@ fn sync_pages(world: &mut World, page: Option<Page>) -> bool {
     overflow
 }
 
+fn guide_text(page: Page, settings: Option<&settings_runtime::PlayerSettingsState>) -> String {
+    contents(page, |action| {
+        // The Hand page teaches the reversible gesture when either slot has Tab.
+        // Keys still lists the player's preferred binding.
+        if page == Page::Hand
+            && action == GameAction::NextCreature
+            && settings_runtime::action_keys(settings, action).any(|key| key == KeyCode::Tab)
+        {
+            return "Tab";
+        }
+        settings.map_or_else(
+            || action.default_slot().primary.map_or("Unbound", crate::player_settings::BindableKey::label),
+            |s| s.first_key_label(action),
+        )
+    })
+}
+
 pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> (bool, bool) {
     let open = !blocked
         && world.resource::<Fvr05ProductionUxStateResource>().show_help
@@ -284,14 +306,7 @@ pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> (bool, bool)
     let text_scale = settings.map_or(1., |s| s.live_preview().accessibility.ui_text_size.scale());
     let margin = Vec2::splat(12.) + size * inset;
     let page = world.resource::<HudInput>().page;
-    let text = open.then(|| {
-        contents(page, |a| {
-            settings.map_or_else(
-                || a.default_slot().primary.map_or("Unbound", crate::player_settings::BindableKey::label),
-                |s| s.first_key_label(a),
-            )
-        })
-    });
+    let text = open.then(|| guide_text(page, settings));
     #[cfg(feature = "gpu-runtime")]
     for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<FindGiftRow>>().iter_mut(world)
     {
@@ -418,12 +433,157 @@ mod tests {
         }
     }
 
+    fn navigation_app() -> App {
+        use bevy::{ecs::message::Messages, input::mouse::MouseWheel};
+        let mut app = care_dock::tests::layout_app(Vec2::new(640., 360.));
+        super::super::spawn(app.world_mut());
+        app.init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Messages<MouseWheel>>()
+            .init_resource::<menu::MenuState>()
+            .init_resource::<god_hand::HandInteraction>()
+            .insert_resource(Fvr04ProductionCreatureFollowResource { enabled: false, target_stable_id: None })
+            .add_systems(
+                Update,
+                (
+                    collect_input,
+                    care_dock::collect_input,
+                    menu::handle_input,
+                    handle_fvr04_camera_follow_input.run_if(menu::world_input_allowed).run_if(navigation_input_allowed),
+                )
+                    .chain(),
+            );
+        let w = app.world_mut();
+        w.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(w).unwrap().focused = true;
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        for n in 1..=3 {
+            let stable_id = WorldEntityId(n);
+            w.spawn((
+                ProductionCreatureAssemblyRoot { stable_id, organism_id: OrganismId(n), display_only: true },
+                Fvr03ProductionVoxelCreatureMarker { stable_id, tile: VoxelTileCoord::new(n as i32, 0) },
+            ));
+        }
+        app
+    }
+
+    fn navigate(w: &mut World, keys: &[KeyCode]) -> Option<WorldEntityId> {
+        let mut input = w.resource_mut::<ButtonInput<KeyCode>>();
+        input.reset_all();
+        for &key in keys {
+            input.press(key);
+        }
+        w.run_schedule(Update);
+        w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id)
+    }
+
+    #[test]
+    fn closing_compact_guide_leaves_creature_shortcuts_available_over_the_dock() {
+        use bevy::{ecs::system::RunSystemOnce, ui::UiGlobalTransform};
+        let mut app = navigation_app();
+        let w = app.world_mut();
+        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
+        w.resource_mut::<HudInput>().page = Page::Care;
+        w.query_filtered::<&mut Node, With<Body>>().single_mut(w).unwrap().min_height = px(510.);
+        for _ in 0..4 {
+            super::super::sync(app.world_mut());
+            app.update();
+        }
+        // The CPU layout fixture omits picking. Use the real button centre for both hits.
+        let w = app.world_mut();
+        let (down, at) = w
+            .query::<(Entity, &Control, &UiGlobalTransform)>()
+            .iter(w)
+            .find_map(|(e, c, t)| (*c == Control::GuideDown).then(|| (e, t.affine().transform_point2(Vec2::ZERO))))
+            .unwrap();
+        let under = w
+            .query_filtered::<(Entity, &ComputedNode, &UiGlobalTransform), With<care_dock::Action>>()
+            .iter(w)
+            .find_map(|(e, n, t)| n.contains_point(*t, at).then_some(e))
+            .expect("guide button above care toolbar");
+        w.entity_mut(down).insert((UiPointer::Pressed, InheritedVisibility::VISIBLE));
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        assert_eq!(navigate(w, &[]), None);
+        w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        w.entity_mut(down).insert(UiPointer::Hovered);
+        assert_eq!(navigate(w, &[KeyCode::Tab]), None);
+        assert_eq!(navigate(w, &[KeyCode::Escape]), None);
+        assert!(!w.resource::<Fvr05ProductionUxStateResource>().show_help);
+        w.entity_mut(down).insert((UiPointer::None, InheritedVisibility::HIDDEN));
+        w.entity_mut(under).insert(UiPointer::Hovered);
+        for _ in 0..3 {
+            assert_eq!(navigate(w, &[]), None);
+        }
+        assert!(w.run_system_once(menu::world_input_allowed).unwrap());
+        assert!(!w.run_system_once(care_dock::world_input_allowed).unwrap());
+        assert_eq!(navigate(w, &[KeyCode::Tab]), Some(WorldEntityId(1)));
+        assert_eq!(
+            w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap().kind,
+            StableVoxelRefKind::Creature
+        );
+        assert_eq!(navigate(w, &[KeyCode::ShiftLeft, KeyCode::Tab]), Some(WorldEntityId(3)));
+        assert!(!w.run_system_once(care_dock::world_input_allowed).unwrap());
+    }
+
+    #[test]
+    fn toolbar_hover_respects_bindings_and_keeps_presses_and_trays_exclusive() {
+        use crate::player_settings::{BindingSlotIndex, GamepadAction};
+        let mut app = navigation_app();
+        let w = app.world_mut();
+        let button = w
+            .query::<(Entity, &care_dock::Action)>()
+            .iter(w)
+            .find_map(|(e, a)| (*a == care_dock::Action::Pet).then_some(e))
+            .unwrap();
+        w.entity_mut(button).insert(UiPointer::Hovered);
+        let mut settings = settings_runtime::tests::test_state(std::path::Path::new("."));
+        assert_eq!(
+            settings.draft.kbm.rebind_key(GameAction::NextCreature, BindingSlotIndex::Secondary, BindableKey::KeyD),
+            None
+        );
+        w.insert_resource(settings);
+        assert_eq!(navigate(w, &[KeyCode::Tab]), None);
+        assert_eq!(navigate(w, &[KeyCode::KeyD]), Some(WorldEntityId(1)));
+        w.insert_resource(settings_runtime::GamepadWorldInput {
+            just_pressed: vec![GamepadAction::NextCreature],
+            ..default()
+        });
+        assert_eq!(navigate(w, &[]), Some(WorldEntityId(2)));
+        w.remove_resource::<settings_runtime::GamepadWorldInput>();
+        w.resource_mut::<god_hand::HandInteraction>().held = Some(WorldEntityId(9));
+        assert_eq!(navigate(w, &[KeyCode::KeyD]), Some(WorldEntityId(2)));
+        assert_eq!(w.resource::<god_hand::HandInteraction>().held, Some(WorldEntityId(9)));
+        w.resource_mut::<god_hand::HandInteraction>().held = None;
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+        assert_eq!(navigate(w, &[KeyCode::KeyD]), Some(WorldEntityId(2)));
+        w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        w.entity_mut(button).insert(UiPointer::Pressed);
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        assert_eq!(navigate(w, &[KeyCode::KeyD]), Some(WorldEntityId(2)));
+        w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+        w.entity_mut(button).insert(UiPointer::Hovered);
+        assert_eq!(navigate(w, &[KeyCode::KeyX]), Some(WorldEntityId(2)));
+        assert_eq!(navigate(w, &[KeyCode::KeyD]), Some(WorldEntityId(2)));
+        assert_eq!(navigate(w, &[KeyCode::Escape]), Some(WorldEntityId(2)));
+        assert_eq!(navigate(w, &[KeyCode::KeyD]), Some(WorldEntityId(3)));
+    }
+
     #[test]
     fn guide_teaches_mouse_controls_when_shortcuts_are_unassigned() {
         for page in [Page::Hand, Page::Care, Page::Island] {
             assert!(!contents(page, |_| "Unbound").contains("Unbound"));
         }
         let remap = |a| if a == GameAction::ToggleShaper { "Q" } else { "Unbound" };
+        assert!(contents(Page::Island, remap).contains("Hearth oak for acorns"));
+        assert!(contents(Page::Hand, remap).contains("arrow beside the portrait"));
+        assert!(guide_text(Page::Hand, None).contains("Shift+Tab goes back"));
+        let mut settings = settings_runtime::tests::test_state(std::path::Path::new("."));
+        settings.draft.kbm.rebind_key(
+            GameAction::NextCreature,
+            crate::player_settings::BindingSlotIndex::Secondary,
+            BindableKey::KeyD,
+        );
+        let changed = guide_text(Page::Hand, Some(&settings));
+        assert!(changed.contains("selects the next creature") && !changed.contains("Tab"));
         assert!(contents(Page::Island, remap).contains("press Q to open Shaper"));
         assert!(contents(Page::Keys, remap).contains("Q Shaper"));
         let hand = contents(Page::Hand, remap);

@@ -100,6 +100,57 @@ fn need_meters_urgent_alert_pregnancy_and_debug_lines_preserve_truth() {
     assert_eq!(debug_familiarity_line(&PresentationEvidence::Unknown), "familiarity: unknown (no interaction history)");
 }
 
+fn sleep_first_resident(world: &mut HeadlessWorld) {
+    use alife_core::BodyEventDelta;
+    let events = BTreeMap::from([(1, BodyEventDelta { sleep_recovery: 1.0, ..BodyEventDelta::zero() })]);
+    world.try_advance_tick_with_body_events(&events).unwrap();
+}
+
+#[test]
+fn sleep_badge_and_description_follow_the_selected_body_on_each_sync() {
+    let mut app = care_dock::tests::layout_app(Vec2::new(640., 360.));
+    let mut live = authoritative_world();
+    let first = live.entity_id("agent").unwrap();
+    let other = live.entity_id("other").unwrap();
+    let long_name = "Long name for a wee Hearthling";
+    live.rename_agent(first, long_name).unwrap();
+    let w = app.world_mut();
+    spawn(w);
+    let card = w.query_filtered::<Entity, With<Card>>().single(w).unwrap();
+    let badge = w.query_filtered::<Entity, With<SleepBadge>>().single(w).unwrap();
+    let check = |w: &mut World, id: Option<WorldEntityId>, asleep: bool| {
+        w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = id.map(|id| StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(id),
+            tile: None,
+            chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(0, 0)),
+        });
+        sync(w);
+        let expected = if asleep { Visibility::Inherited } else { Visibility::Hidden };
+        assert_eq!(w.get::<Visibility>(badge), Some(&expected));
+        let desc = w.get::<AccessibilityNode>(card).unwrap();
+        assert_eq!(desc.is_hidden(), id.is_none());
+        assert_eq!(desc.description(), id.map(|_| if asleep { "Baby. Day 1. Asleep." } else { "Baby. Day 1." }));
+        if id == Some(first) {
+            assert_eq!(w.query_filtered::<&Text, With<NameText>>().single(w).unwrap().0, long_name);
+        }
+    };
+
+    w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&live).unwrap());
+    check(w, Some(first), false);
+    sleep_first_resident(&mut live);
+    w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&live).unwrap());
+    check(w, Some(first), true);
+    check(w, Some(first), true);
+    check(w, Some(other), false);
+    check(w, Some(first), true);
+    check(w, None, false);
+    check(w, Some(first), true);
+    live.try_advance_tick().unwrap();
+    w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&live).unwrap());
+    check(w, Some(first), false);
+}
+
 #[test]
 fn gameplay_hud_layout_footprint_and_bio_lens_drawer_work() {
     let size = Vec2::new(1920.0, 1080.0);
@@ -209,6 +260,7 @@ fn pregnancy_countdown_leaves_room_to_identify_a_founder() {
     let mut world = authoritative_world();
     let id = world.entity_id("agent").unwrap();
     world.rename_agent(id, "founder-01").unwrap();
+    sleep_first_resident(&mut world);
     app.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap());
     let w = app.world_mut();
     spawn(w);
@@ -227,8 +279,19 @@ fn pregnancy_countdown_leaves_room_to_identify_a_founder() {
     let age = w.query_filtered::<Entity, With<Age>>().single(w).unwrap();
     w.get_mut::<Node>(stage).unwrap().min_width = Val::Px(58.0);
     w.get_mut::<Node>(age).unwrap().min_width = Val::Px(72.0);
+    let badge = w.query_filtered::<Entity, With<SleepBadge>>().single(w).unwrap();
+    let (text, _, mut label) =
+        w.query::<(&Text, &ChildOf, &mut Node)>().iter_mut(w).find(|(_, parent, _)| parent.parent() == badge).unwrap();
+    assert_eq!(text.0, "Asleep");
+    label.min_width = Val::Px(44.0);
     app.update();
     let w = app.world_mut();
+    let (badge, vis, pick) =
+        w.query_filtered::<(&ComputedNode, &Visibility, &Pickable), With<SleepBadge>>().single(w).unwrap();
+    assert_eq!(*vis, Visibility::Inherited);
+    assert!(!pick.should_block_lower && !pick.is_hoverable);
+    assert!((44.0..=117.0).contains(&badge.size().x) && (13.0..=20.0).contains(&badge.size().y));
+    assert_eq!(w.query::<&Meter>().iter(w).count(), QUANTITIES.len());
     let rename = w.query_filtered::<&ComputedNode, With<RenameButton>>().single(w).unwrap();
     assert!(rename.size().x >= 96.0, "name space {:?}", rename.size());
     assert_eq!(w.query_filtered::<&Text, With<NameText>>().single(w).unwrap().0, "founder-01");
