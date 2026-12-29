@@ -10,6 +10,7 @@ mod input_tests;
 mod landing;
 mod models;
 pub(super) mod notice;
+mod selection;
 mod tray;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -176,6 +177,7 @@ pub(super) struct Tray {
     last_update: Option<f64>,
     clay: f32,
     queued: Option<(Vec3, bool)>,
+    selection: Option<selection::Pick>,
     release: Option<Vec3>,
     alternate: bool,
 }
@@ -218,6 +220,7 @@ impl Default for Tray {
             last_update: None,
             clay: 0.,
             queued: None,
+            selection: None,
             release: None,
             alternate: false,
         }
@@ -342,6 +345,7 @@ impl Tray {
     fn interrupt(&mut self) {
         self.reset();
         self.cancel_move();
+        self.selection = None;
         self.queued = None;
         self.release = None;
         self.pending = None;
@@ -367,6 +371,7 @@ impl Tray {
         let unfinished = self.queued.is_some()
             || (!self.stroke && (self.pending.is_some() || self.picked.is_some() || self.ramp.is_some()));
         self.reset();
+        self.selection = None;
         self.queued = None;
         self.release = None;
         self.preview = None;
@@ -514,10 +519,13 @@ impl Tray {
             }
             Tool::Remove | Tool::Move | Tool::Copy => {
                 let v = world.village_snapshot();
-                let selected = v.pieces.iter().filter(|(_, q)| !q.plant() && q.distance(pos.x, pos.z) < 0.45).min_by(
-                    |(_, a), (_, b)| (a.x - pos.x).hypot(a.z - pos.z).total_cmp(&(b.x - pos.x).hypot(b.z - pos.z)),
-                );
-                if let Some((&id, p)) = selected {
+                self.preview = None;
+                let selected = match self.selection.take() {
+                    _ if world.player_held_object().is_some() => None,
+                    Some(pick) => pick.resolve(&v),
+                    None => selection::footprint(&v, pos),
+                };
+                if let Some((id, p)) = selected.and_then(|id| v.pieces.get(&id).map(|p| (id, p))) {
                     self.preview = Some((p.clone(), self.tool != Tool::Remove));
                     let action = match self.tool {
                         Tool::Remove => "remove",
@@ -618,6 +626,7 @@ fn interrupt(mut tray: ResMut<Tray>) {
 #[derive(bevy::ecs::system::SystemParam)]
 struct StationPointer<'w, 's> {
     events: MessageReader<'w, 's, bevy::window::WindowEvent>,
+    stage: Option<Res<'w, models::Stage>>,
     view: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
     frame: Option<Res<'w, LiveBrainPresentationFrameResource>>,
     surface: Res<'w, creature_grounding::RenderedTerrainSurface>,
@@ -800,18 +809,44 @@ fn input(
     }
     let Some(terrain) = terrain else { return };
     let dir = *ray.direction;
-    let Some(hit) = terrain.0.surface().ray_hit(
-        Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z),
-        Vec3f::new(dir.x, dir.y, dir.z),
-        4000.,
-    ) else {
+    let ground = terrain
+        .0
+        .surface()
+        .ray_hit(Vec3f::new(ray.origin.x, ray.origin.y, ray.origin.z), Vec3f::new(dir.x, dir.y, dir.z), 4000.)
+        .map(|p| Vec3::new(p.x, p.y, p.z));
+    let selecting = matches!(t.tool, Tool::Move | Tool::Copy | Tool::Remove);
+    let point = if selecting {
+        if t.queued.is_some() || !t.history.is_empty() || (runtime.is_none() && !pressed) {
+            return;
+        }
+        let world = runtime.as_ref().map(|r| r.runtime.world());
+        let village = pointer
+            .stage
+            .as_ref()
+            .and_then(|s| s.village.clone())
+            .or_else(|| world.map(HeadlessWorld::village_snapshot));
+        let Some(village) = village else { return };
+        let (pick, point) = selection::sample(
+            village,
+            terrain.0.surface(),
+            ray,
+            ground,
+            pointer.frame.as_deref(),
+            &pointer.surface,
+            world,
+        );
+        t.selection = point.map(|_| pick);
+        point
+    } else {
+        ground
+    };
+    let Some(mut pos) = point else {
         if t.down || finishing {
             t.reset();
         }
         return;
     };
-    let mut pos = Vec3::new(hit.x, hit.y, hit.z);
-    if t.grid {
+    if t.grid && !selecting {
         pos.x = pos.x.round();
         pos.z = pos.z.round();
     }

@@ -22,7 +22,7 @@ pub(in crate::production_voxel_renderer) struct Kiln {
 }
 
 const KILN: &str = "egg_incubator_cradle";
-fn station(piece: &Piece) -> bool {
+pub(in crate::production_voxel_renderer) fn station(piece: &Piece) -> bool {
     matches!(piece.kind.as_str(), KILN | "studio")
 }
 
@@ -42,8 +42,20 @@ fn nearest_station(w: &HeadlessWorld, id: WorldEntityId) -> Option<u64> {
 // Intersect the ray against the local box, including the roof, instead of
 // using the ground under the cursor (often several metres behind the wall).
 fn hit(p: &Piece, ground: f32, ray: Ray3d) -> Option<f32> {
+    station_hit(p, ground, ray, 1.)
+}
+
+pub(in crate::production_voxel_renderer) fn station_hit(
+    p: &Piece,
+    ground: f32,
+    ray: Ray3d,
+    progress: f32,
+) -> Option<f32> {
     let [x, z] = p.extent();
     let height = if p.kind == KILN { 1.43 } else { 3.37 } * p.scale;
+    // Match the vertical pull of living_clay.wesl while the Shaper is open.
+    let u = (progress / 0.58).clamp(0., 1.);
+    let height = height * (0.58 + 0.42 * u * u * (3. - 2. * u));
     let rot = Quat::from_rotation_y(-p.yaw);
     let origin = rot * (ray.origin - Vec3::new(p.x, ground + height * 0.5, p.z));
     let dir = rot * *ray.direction;

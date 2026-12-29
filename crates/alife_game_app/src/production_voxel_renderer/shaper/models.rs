@@ -8,12 +8,12 @@ use bevy::{
 };
 use std::collections::BTreeMap;
 #[derive(Resource, Default)]
-struct Stage {
+pub(super) struct Stage {
     roots: BTreeMap<u64, (Entity, String)>,
     ghost: Option<(Entity, String)>,
     ring: Option<Entity>,
     load: Option<Entity>,
-    village: Option<Arc<Village>>,
+    pub(super) village: Option<Arc<Village>>,
     colors: Vec<Handle<StandardMaterial>>,
     motes: Vec<Entity>,
     bead: Option<Handle<Mesh>>,
@@ -121,7 +121,7 @@ pub(super) fn capture(world: &mut World) {
     publish(world, village);
 }
 
-fn publish(world: &mut World, village: Option<Arc<Village>>) {
+pub(super) fn publish(world: &mut World, village: Option<Arc<Village>>) {
     if let Some(mut stage) = world.get_resource_mut::<Stage>() {
         stage.village = village;
     } else if village.is_some() {

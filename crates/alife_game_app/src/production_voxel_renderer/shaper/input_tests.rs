@@ -1,5 +1,7 @@
 use super::*;
 
+mod picking;
+
 fn app() -> App {
     let mut app = App::new();
     app.add_message::<bevy::window::WindowEvent>()
