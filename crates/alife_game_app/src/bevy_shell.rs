@@ -1177,6 +1177,14 @@ fn automated_audio_modes_never_open_an_output_by_default() {
     assert!(frontend_audio_enabled(false, false, true, Some(true)));
 }
 
+fn startup_io_task_pool_threads(available: usize) -> usize {
+    (available / 2).clamp(1, 4)
+}
+
+fn startup_async_compute_task_pool_threads(available: usize) -> usize {
+    available.saturating_sub(2).clamp(1, 6)
+}
+
 fn review_window(mut window: Window, timed: bool, measuring: bool, background: bool) -> Window {
     if timed && measuring && background {
         window.mode = WindowMode::Windowed;
@@ -1239,13 +1247,26 @@ fn build_production_voxel_frontend_app_shell_with_scene_save(
         #[cfg(feature = "vfx-hanabi")]
         app.init_resource::<Assets<bevy_hanabi::prelude::EffectAsset>>();
     } else {
-        #[cfg(windows)]
+        let available_threads = bevy::tasks::available_parallelism();
         bevy::tasks::IoTaskPool::get_or_init(|| {
-            bevy::tasks::TaskPoolBuilder::new()
-                .num_threads(((bevy::tasks::available_parallelism() + 2) / 4).clamp(1, 4))
-                .thread_name("IO Task Pool".into())
-                .stack_size(16 * 1024 * 1024)
-                .build()
+            let builder = bevy::tasks::TaskPoolBuilder::new()
+                .num_threads(startup_io_task_pool_threads(available_threads))
+                .thread_name("IO Task Pool".into());
+            #[cfg(windows)]
+            let builder = builder.stack_size(16 * 1024 * 1024);
+            builder.build()
+        });
+        // Bevy's PipelineCache compiles render pipelines on AsyncComputeTaskPool;
+        // default TaskPoolOptions gives it only 25% of cores (2 threads on 8-core).
+        // Pre-initializing here scales cold pipeline compilation while reserving
+        // headroom for main/render/simulation threads and leaving ComputeTaskPool intact.
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(|| {
+            let builder = bevy::tasks::TaskPoolBuilder::new()
+                .num_threads(startup_async_compute_task_pool_threads(available_threads))
+                .thread_name("Async Compute Task Pool".into());
+            #[cfg(windows)]
+            let builder = builder.stack_size(16 * 1024 * 1024);
+            builder.build()
         });
         let measuring = launch.record_performance || crate::production_voxel_renderer::renderer_benchmark::enabled();
         let present_mode = if crate::production_voxel_renderer::renderer_benchmark::uncapped(launch.record_performance)
@@ -1693,6 +1714,17 @@ fn close_after_production_smoke_timeout(
         eprintln!("Timed out waiting for {} screenshot readbacks", screenshots.iter().len());
         exit.write(AppExit::error());
     }
+}
+
+#[test]
+fn startup_task_pool_thread_budgets_scale_io_and_async_pipeline_compilers() {
+    assert_eq!((startup_io_task_pool_threads(1), startup_async_compute_task_pool_threads(1)), (1, 1));
+    assert_eq!((startup_io_task_pool_threads(2), startup_async_compute_task_pool_threads(2)), (1, 1));
+    assert_eq!((startup_io_task_pool_threads(3), startup_async_compute_task_pool_threads(3)), (1, 1));
+    assert_eq!((startup_io_task_pool_threads(4), startup_async_compute_task_pool_threads(4)), (2, 2));
+    assert_eq!((startup_io_task_pool_threads(6), startup_async_compute_task_pool_threads(6)), (3, 4));
+    assert_eq!((startup_io_task_pool_threads(8), startup_async_compute_task_pool_threads(8)), (4, 6));
+    assert_eq!((startup_io_task_pool_threads(16), startup_async_compute_task_pool_threads(16)), (4, 6));
 }
 
 #[test]

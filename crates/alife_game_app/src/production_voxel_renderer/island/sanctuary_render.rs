@@ -755,7 +755,14 @@ impl Dressing {
     }
 
     fn attach_ready(&mut self, world: &mut World) {
-        let mut remaining = SCENES_PER_FRAME;
+        // Behind the opaque opening cover while initial scenes are streaming,
+        // attach every ready scene immediately so materials enter PipelineCache
+        // without trickling across the live camera-panning frame budget.
+        let mut remaining = if world.get_resource::<Opening>().is_some_and(Opening::is_streaming) {
+            usize::MAX
+        } else {
+            SCENES_PER_FRAME
+        };
         self.pending.retain(|req| {
             if remaining == 0 || !world.resource::<Assets<WorldAsset>>().contains(&req.scene) {
                 return true;
@@ -887,4 +894,93 @@ fn hearth_animation_and_scene_budget_preserve_waiting_models() {
             && world.get::<WorldAssetRoot>(first).unwrap().0 == delayed
             && world.query::<&WorldAssetRoot>().iter(&world).count() == SCENES_PER_FRAME + 2
     );
+}
+
+#[test]
+fn opening_streaming_attaches_ready_scenes_and_restores_budget_after_streaming() {
+    let mut world = World::new();
+    let mut assets = Assets::<WorldAsset>::default();
+    let (delayed, ready) = (assets.reserve_handle(), assets.add(WorldAsset::new(World::new())));
+    world.insert_resource(assets);
+    world.insert_resource(Opening::for_test(true));
+    let mut time = Time::<()>::default();
+    time.advance_by(std::time::Duration::from_secs(1));
+    world.insert_resource(time);
+    let total_ready = SCENES_PER_FRAME + 5;
+    let mut d = Dressing {
+        active: BTreeMap::new(),
+        models: BTreeMap::new(),
+        next_update: 0.22,
+        focus: Vec2::ZERO,
+        pending: Vec::new(),
+        settled_rain: None,
+        village: None,
+        buildings: default(),
+    };
+    d.pending.push(DressingRequest {
+        index: 0,
+        lod: 0,
+        distance: 0.0,
+        small: false,
+        tree: false,
+        scene: delayed.clone(),
+    });
+    for i in 1..=total_ready {
+        d.pending.push(DressingRequest {
+            index: i,
+            lod: 0,
+            distance: i as f32,
+            small: false,
+            tree: false,
+            scene: ready.clone(),
+        });
+    }
+    world.insert_resource(d);
+    update(&mut world, Vec3::ZERO, Transform::IDENTITY, false);
+    let d = world.resource::<Dressing>();
+    assert_eq!(d.active.len(), total_ready);
+    assert_eq!(d.pending.len(), 1);
+    assert_eq!(d.pending[0].index, 0);
+    assert!(!d.initial_scenes_attached());
+
+    // Once opening leaves STREAMING (e.g. during fade-out), live SCENES_PER_FRAME budget resumes immediately.
+    world.insert_resource(Opening::for_test(false));
+    {
+        let mut d = world.resource_mut::<Dressing>();
+        for i in (total_ready + 1)..=(total_ready + SCENES_PER_FRAME + 2) {
+            d.pending.push(DressingRequest {
+                index: i,
+                lod: 0,
+                distance: i as f32,
+                small: false,
+                tree: false,
+                scene: ready.clone(),
+            });
+        }
+    }
+    update(&mut world, Vec3::ZERO, Transform::IDENTITY, false);
+    let d = world.resource::<Dressing>();
+    assert_eq!(d.active.len(), total_ready + SCENES_PER_FRAME);
+    assert_eq!(d.pending.len(), 3);
+
+    // Removing Opening keeps the live SCENES_PER_FRAME budget enforced.
+    world.remove_resource::<Opening>();
+    let base = total_ready + SCENES_PER_FRAME + 2;
+    {
+        let mut d = world.resource_mut::<Dressing>();
+        for i in (base + 1)..=(base + SCENES_PER_FRAME + 1) {
+            d.pending.push(DressingRequest {
+                index: i,
+                lod: 0,
+                distance: i as f32,
+                small: false,
+                tree: false,
+                scene: ready.clone(),
+            });
+        }
+    }
+    update(&mut world, Vec3::ZERO, Transform::IDENTITY, false);
+    let d = world.resource::<Dressing>();
+    assert_eq!(d.active.len(), total_ready + 2 * SCENES_PER_FRAME);
+    assert_eq!(d.pending.len(), 4);
 }

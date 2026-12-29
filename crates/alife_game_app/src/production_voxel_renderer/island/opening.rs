@@ -194,6 +194,23 @@ pub(in crate::production_voxel_renderer) struct OpeningState {
     _blit: Handle<bevy::shader::Shader>,
 }
 
+impl Opening {
+    pub(super) fn is_streaming(&self) -> bool {
+        self.stage.load(Ordering::Acquire) == STREAMING
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(streaming: bool) -> Self {
+        Self(Arc::new(OpeningState {
+            stage: AtomicU8::new(if streaming { STREAMING } else { FINISHED }),
+            compiled: AtomicUsize::new(0),
+            render_stages: None,
+            illustration: Handle::default(),
+            _blit: Handle::default(),
+        }))
+    }
+}
+
 #[derive(Component)]
 struct Illustration;
 #[derive(Component)]

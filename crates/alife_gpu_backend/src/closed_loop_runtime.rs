@@ -48,8 +48,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::closed_loop_buffers::GpuFixedSlotUpload;
 use crate::closed_loop_pipeline::{
-    GpuDecodeMappedRecordsDiagnostic as PipelineDecodeMappedRecordsDiagnostic, GpuFastPlasticityMalformedReceipt,
-    GpuSelectorDiagnosticEnableError as PipelineSelectorDiagnosticEnableError,
+    parallel_kernel_compile_allowed, GpuDecodeMappedRecordsDiagnostic as PipelineDecodeMappedRecordsDiagnostic,
+    GpuFastPlasticityMalformedReceipt, GpuSelectorDiagnosticEnableError as PipelineSelectorDiagnosticEnableError,
     GpuSelectorDiagnosticErrorReceipt as PipelineSelectorDiagnosticErrorReceipt,
     GpuSelectorDiagnosticFailureClass as PipelineSelectorDiagnosticFailureClass, GPU_SELECTOR_DIAGNOSTIC_RECORD_WORDS,
 };
@@ -2971,7 +2971,11 @@ impl GpuClosedLoopBackend {
         let plasticity_timestamp_resources = GpuTimestampResources::new(&required.device, &required.queue)?;
         let kernels = match live {
             Some(live) => Arc::clone(&live.kernels),
-            None => GpuClosedLoopKernelSet::new(&required.device).map_err(map_gpu_contract_error)?,
+            None => {
+                let info = required.adapter.get_info();
+                let parallel = parallel_kernel_compile_allowed(info.backend, info.device_type);
+                GpuClosedLoopKernelSet::new(&required.device, parallel).map_err(map_gpu_contract_error)?
+            }
         };
         Ok(Self {
             #[cfg(feature = "hot-weight-workbench")]

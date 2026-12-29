@@ -1469,8 +1469,125 @@ const SHADER_LABELS: [&str; 9] = [
     "closed-loop-replay-learning-wgsl",
 ];
 
+const KERNEL_COMPILE_MAX_WORKERS: usize = 8;
+const KERNEL_COMPILE_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum KernelPipelineConstants {
+    None,
+    Learning,
+    Microstep(u32),
+}
+
+const KERNEL_PIPELINE_SPECS: [(usize, &str, KernelPipelineConstants); 34] = [
+    (0, "encode_perception", KernelPipelineConstants::None),
+    (1, "recurrent_microstep", KernelPipelineConstants::Microstep(0)),
+    (1, "recurrent_microstep", KernelPipelineConstants::Microstep(1)),
+    (1, "recurrent_microstep", KernelPipelineConstants::Microstep(2)),
+    (1, "recurrent_microstep", KernelPipelineConstants::Microstep(3)),
+    (1, "recurrent_microstep", KernelPipelineConstants::Microstep(4)),
+    (1, "recurrent_microstep", KernelPipelineConstants::Microstep(5)),
+    (1, "recurrent_microstep", KernelPipelineConstants::Microstep(6)),
+    (1, "recurrent_microstep", KernelPipelineConstants::Microstep(7)),
+    (1, "update_kv_scratchpad", KernelPipelineConstants::None),
+    (1, "clear_v11_work", KernelPipelineConstants::None),
+    (2, "clear_diagnostics", KernelPipelineConstants::None),
+    (3, "decode_candidates", KernelPipelineConstants::None),
+    (4, "add_candidate_memory_context", KernelPipelineConstants::None),
+    (3, "consequence_rollout_top2", KernelPipelineConstants::None),
+    (3, "select_candidate", KernelPipelineConstants::None),
+    (3, "decode_speech_payload", KernelPipelineConstants::None),
+    (5, "prevalidate_eligibility", KernelPipelineConstants::None),
+    (5, "accumulate_recurrent_eligibility", KernelPipelineConstants::None),
+    (5, "accumulate_decoder_eligibility", KernelPipelineConstants::None),
+    (5, "finalize_pending_eligibility", KernelPipelineConstants::None),
+    (5, "discard_pending_eligibility_arrays", KernelPipelineConstants::None),
+    (5, "finalize_discard_pending_eligibility", KernelPipelineConstants::None),
+    (6, "initialize_fast_plasticity", KernelPipelineConstants::Learning),
+    (6, "apply_fast_plasticity", KernelPipelineConstants::Learning),
+    (6, "capture_fast_plasticity_replay", KernelPipelineConstants::None),
+    (6, "finalize_fast_plasticity", KernelPipelineConstants::Learning),
+    (7, "initialize_sleep_transaction", KernelPipelineConstants::None),
+    (7, "copy_sleep_weight_banks", KernelPipelineConstants::None),
+    (8, "replay_sleep_learning", KernelPipelineConstants::Learning),
+    (7, "consolidate_fast_weights", KernelPipelineConstants::Learning),
+    (7, "finalize_sleep_staging", KernelPipelineConstants::Learning),
+    (7, "reset_sleep_mutable_state", KernelPipelineConstants::None),
+    (7, "finalize_sleep_commit", KernelPipelineConstants::None),
+];
+
+pub(crate) fn parallel_kernel_compile_allowed(backend: wgpu::Backend, device_type: wgpu::DeviceType) -> bool {
+    // Hardware Vulkan compiles WGSL -> SPIR-V and vkCreateComputePipelines lock-free
+    // across threads. Keep DX12 sequential because wgpu-hal shares one IDxcCompiler3
+    // instance per device, and keep CPU/software Vulkan fixtures sequential to avoid
+    // multi-thread LLVM JIT spikes.
+    backend == wgpu::Backend::Vulkan && device_type != wgpu::DeviceType::Cpu
+}
+
+fn kernel_compile_worker_count(available: usize, item_count: usize) -> usize {
+    available.clamp(1, KERNEL_COMPILE_MAX_WORKERS).min(item_count.max(1))
+}
+
+fn compile_indexed_parallel<T: Send>(count: usize, parallel: bool, build: &(impl Fn(usize) -> T + Sync)) -> Vec<T> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let available = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+    let workers = if parallel { kernel_compile_worker_count(available, count) } else { 1 };
+    if workers <= 1 {
+        return (0..count).map(build).collect();
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let run_worker = || {
+        let mut out = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= count {
+                break;
+            }
+            out.push((index, build(index)));
+        }
+        out
+    };
+    let per_worker: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("alife-gpu-kernel-compile".into())
+                .stack_size(KERNEL_COMPILE_STACK_BYTES)
+                .spawn_scoped(scope, run_worker)
+            {
+                handles.push(handle);
+            }
+        }
+        let mut results = Vec::with_capacity(handles.len() + 1);
+        results.push(run_worker());
+        let mut first_panic = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(chunk) => results.push(chunk),
+                Err(payload) => {
+                    first_panic.get_or_insert(payload);
+                }
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+        results
+    });
+    let mut slots: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    for chunk in per_worker {
+        for (index, item) in chunk {
+            slots[index] = Some(item);
+        }
+    }
+    slots.into_iter().map(|slot| slot.expect("every indexed kernel item must be built")).collect()
+}
+
 impl GpuClosedLoopKernelSet {
-    pub(crate) fn new(device: &wgpu::Device) -> Result<Arc<Self>, GpuClosedLoopError> {
+    pub(crate) fn new(device: &wgpu::Device, parallel: bool) -> Result<Arc<Self>, GpuClosedLoopError> {
         let sources: [std::borrow::Cow<'static, str>; 9] = [
             CLOSED_LOOP_ENCODE_WGSL,
             CLOSED_LOOP_RECURRENT_WGSL,
@@ -1502,6 +1619,7 @@ impl GpuClosedLoopKernelSet {
             device,
             layout,
             &source_refs,
+            parallel,
             #[cfg(feature = "hot-shaders")]
             hot_shader_state,
         )))
@@ -1511,6 +1629,7 @@ impl GpuClosedLoopKernelSet {
         device: &wgpu::Device,
         layout: wgpu::BindGroupLayout,
         sources: &[&str; 9],
+        parallel: bool,
         #[cfg(feature = "hot-shaders")] hot_shader_state: Option<HotShaderDiskState>,
     ) -> Self {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1518,71 +1637,65 @@ impl GpuClosedLoopKernelSet {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let [encode_shader, recurrent_shader, clear_shader, decode_shader, memory_context_shader, eligibility_shader, plasticity_shader, consolidate_shader, replay_sleep_shader] =
-            std::array::from_fn(|i| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(SHADER_LABELS[i]),
-                    source: wgpu::ShaderSource::Wgsl(sources[i].into()),
-                })
-            });
-        let pipe = |shader: &wgpu::ShaderModule, entry: &'static str| {
-            create_compute_pipeline(device, &pipeline_layout, shader, entry, &[])
-        };
-        let learning_pipe = |shader: &wgpu::ShaderModule, entry: &'static str| {
-            let constants: &[(&str, f64)] = if cfg!(feature = "n4096-selective-plasticity") {
-                &[("selective_plasticity_enabled", 1.0)]
-            } else {
-                &[]
-            };
-            create_compute_pipeline(device, &pipeline_layout, shader, entry, constants)
-        };
-        let recurrent_pipelines = [0_u32, 1, 2, 3, 4, 5, 6, 7].map(|step| {
-            create_compute_pipeline(
-                device,
-                &pipeline_layout,
-                &recurrent_shader,
-                "recurrent_microstep",
-                &[("microstep_index", step as f64)],
-            )
+        let shaders = compile_indexed_parallel(sources.len(), parallel, &|i| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(SHADER_LABELS[i]),
+                source: wgpu::ShaderSource::Wgsl(sources[i].into()),
+            })
         });
-        Self {
+        let learning_constants: &[(&str, f64)] =
+            if cfg!(feature = "n4096-selective-plasticity") { &[("selective_plasticity_enabled", 1.0)] } else { &[] };
+        let pipelines = compile_indexed_parallel(KERNEL_PIPELINE_SPECS.len(), parallel, &|i| {
+            let (shader_index, entry, kind) = KERNEL_PIPELINE_SPECS[i];
+            let microstep;
+            let constants: &[(&str, f64)] = match kind {
+                KernelPipelineConstants::None => &[],
+                KernelPipelineConstants::Learning => learning_constants,
+                KernelPipelineConstants::Microstep(step) => {
+                    microstep = [("microstep_index", step as f64)];
+                    &microstep
+                }
+            };
+            create_compute_pipeline(device, &pipeline_layout, &shaders[shader_index], entry, constants)
+        });
+        let mut pipelines = pipelines.into_iter();
+        let mut next_pipe = || pipelines.next().expect("all closed-loop compute pipelines must be compiled");
+        let encode_pipeline = next_pipe();
+        let recurrent_pipelines = std::array::from_fn(|_| next_pipe());
+        let built = Self {
             bind_group_layout: layout,
-            encode_pipeline: pipe(&encode_shader, "encode_perception"),
+            encode_pipeline,
             recurrent_pipelines,
-            update_kv_scratchpad_pipeline: pipe(&recurrent_shader, "update_kv_scratchpad"),
-            clear_v11_work_pipeline: pipe(&recurrent_shader, "clear_v11_work"),
-            clear_diagnostics_pipeline: pipe(&clear_shader, "clear_diagnostics"),
-            decode_pipeline: pipe(&decode_shader, "decode_candidates"),
-            memory_context_pipeline: pipe(&memory_context_shader, "add_candidate_memory_context"),
-            consequence_rollout_top2_pipeline: pipe(&decode_shader, "consequence_rollout_top2"),
-            select_pipeline: pipe(&decode_shader, "select_candidate"),
-            speech_decode_pipeline: pipe(&decode_shader, "decode_speech_payload"),
-            prevalidate_eligibility_pipeline: pipe(&eligibility_shader, "prevalidate_eligibility"),
-            recurrent_eligibility_pipeline: pipe(&eligibility_shader, "accumulate_recurrent_eligibility"),
-            decoder_eligibility_pipeline: pipe(&eligibility_shader, "accumulate_decoder_eligibility"),
-            finalize_pending_eligibility_pipeline: pipe(&eligibility_shader, "finalize_pending_eligibility"),
-            discard_pending_eligibility_arrays_pipeline: pipe(
-                &eligibility_shader,
-                "discard_pending_eligibility_arrays",
-            ),
-            finalize_discard_pending_eligibility_pipeline: pipe(
-                &eligibility_shader,
-                "finalize_discard_pending_eligibility",
-            ),
-            initialize_fast_plasticity_pipeline: learning_pipe(&plasticity_shader, "initialize_fast_plasticity"),
-            apply_fast_plasticity_pipeline: learning_pipe(&plasticity_shader, "apply_fast_plasticity"),
-            capture_fast_plasticity_replay_pipeline: pipe(&plasticity_shader, "capture_fast_plasticity_replay"),
-            finalize_fast_plasticity_pipeline: learning_pipe(&plasticity_shader, "finalize_fast_plasticity"),
-            initialize_sleep_transaction_pipeline: pipe(&consolidate_shader, "initialize_sleep_transaction"),
-            copy_sleep_weight_banks_pipeline: pipe(&consolidate_shader, "copy_sleep_weight_banks"),
-            replay_sleep_learning_pipeline: learning_pipe(&replay_sleep_shader, "replay_sleep_learning"),
-            consolidate_fast_weights_pipeline: learning_pipe(&consolidate_shader, "consolidate_fast_weights"),
-            finalize_sleep_staging_pipeline: learning_pipe(&consolidate_shader, "finalize_sleep_staging"),
-            reset_sleep_mutable_state_pipeline: pipe(&consolidate_shader, "reset_sleep_mutable_state"),
-            finalize_sleep_commit_pipeline: pipe(&consolidate_shader, "finalize_sleep_commit"),
+            update_kv_scratchpad_pipeline: next_pipe(),
+            clear_v11_work_pipeline: next_pipe(),
+            clear_diagnostics_pipeline: next_pipe(),
+            decode_pipeline: next_pipe(),
+            memory_context_pipeline: next_pipe(),
+            consequence_rollout_top2_pipeline: next_pipe(),
+            select_pipeline: next_pipe(),
+            speech_decode_pipeline: next_pipe(),
+            prevalidate_eligibility_pipeline: next_pipe(),
+            recurrent_eligibility_pipeline: next_pipe(),
+            decoder_eligibility_pipeline: next_pipe(),
+            finalize_pending_eligibility_pipeline: next_pipe(),
+            discard_pending_eligibility_arrays_pipeline: next_pipe(),
+            finalize_discard_pending_eligibility_pipeline: next_pipe(),
+            initialize_fast_plasticity_pipeline: next_pipe(),
+            apply_fast_plasticity_pipeline: next_pipe(),
+            capture_fast_plasticity_replay_pipeline: next_pipe(),
+            finalize_fast_plasticity_pipeline: next_pipe(),
+            initialize_sleep_transaction_pipeline: next_pipe(),
+            copy_sleep_weight_banks_pipeline: next_pipe(),
+            replay_sleep_learning_pipeline: next_pipe(),
+            consolidate_fast_weights_pipeline: next_pipe(),
+            finalize_sleep_staging_pipeline: next_pipe(),
+            reset_sleep_mutable_state_pipeline: next_pipe(),
+            finalize_sleep_commit_pipeline: next_pipe(),
             #[cfg(feature = "hot-shaders")]
             hot_shader_state,
-        }
+        };
+        debug_assert!(pipelines.next().is_none());
+        built
     }
 
     /// Checks `crates/alife_gpu_backend/shaders/*.wgsl` mtimes and rebuilds all
@@ -1611,8 +1724,11 @@ impl GpuClosedLoopKernelSet {
             validate_production_shader_contract(source, entries)?;
         }
         let source_refs: [&str; 9] = std::array::from_fn(|i| owned[i].as_str());
+        // wgpu validation error scopes are thread-local; keep live hot-reload
+        // on the calling thread so validation failures are always captured.
         let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let rebuilt = Self::build_from_sources(device, self.bind_group_layout.clone(), &source_refs, Some(current));
+        let rebuilt =
+            Self::build_from_sources(device, self.bind_group_layout.clone(), &source_refs, false, Some(current));
         if pollster::block_on(error_scope.pop()).is_some() {
             return Err(GpuClosedLoopError::LayoutMismatch);
         }
@@ -4093,6 +4209,30 @@ mod lifecycle_tests {
         assert_eq!(authority.submission_succeeded(91, &[(8, 11, 0)]), Err(GpuClosedLoopError::SubmissionFailed));
         assert_eq!(authority.begin(92), Err(GpuClosedLoopError::SubmissionFailed));
         assert_eq!(authority.active_sides.get(&(8, 11)), Some(&1));
+    }
+
+    #[test]
+    fn parallel_indexed_compiler_preserves_index_order_and_backend_policy() {
+        assert!(parallel_kernel_compile_allowed(wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu));
+        assert!(parallel_kernel_compile_allowed(wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu));
+        assert!(parallel_kernel_compile_allowed(wgpu::Backend::Vulkan, wgpu::DeviceType::VirtualGpu));
+        assert!(!parallel_kernel_compile_allowed(wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu));
+        for backend in [wgpu::Backend::Dx12, wgpu::Backend::Metal, wgpu::Backend::Gl, wgpu::Backend::Noop] {
+            assert!(!parallel_kernel_compile_allowed(backend, wgpu::DeviceType::DiscreteGpu));
+        }
+        assert_eq!(kernel_compile_worker_count(1, 34), 1);
+        assert_eq!(kernel_compile_worker_count(8, 34), 8);
+        assert_eq!(kernel_compile_worker_count(16, 34), 8);
+        assert_eq!(kernel_compile_worker_count(8, 4), 4);
+        assert_eq!(kernel_compile_worker_count(8, 0), 1);
+        assert_eq!(KERNEL_PIPELINE_SPECS.len(), 34);
+        assert!(KERNEL_PIPELINE_SPECS.iter().all(|(shader_idx, _, _)| *shader_idx < SHADER_LABELS.len()));
+        for count in [0, 1, 9, 34] {
+            let expected: Vec<usize> = (0..count).map(|i| i * 3 + 7).collect();
+            for parallel in [false, true] {
+                assert_eq!(compile_indexed_parallel(count, parallel, &|i| i * 3 + 7), expected);
+            }
+        }
     }
 
     #[cfg(feature = "hot-shaders")]

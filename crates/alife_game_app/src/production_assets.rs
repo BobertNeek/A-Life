@@ -134,14 +134,27 @@ pub(crate) fn validate_production_assets_inner(
     validate_manifest_header(manifest)?;
 
     let mut asset_ids = BTreeSet::new();
+    let mut pre_err: Option<(usize, GameAppShellError)> = None;
+    for (idx, entry) in manifest.entries.iter().enumerate() {
+        if let Err(err) = validate_production_asset_entry_identity(entry, &mut asset_ids) {
+            pre_err = Some((idx, err));
+            break;
+        }
+    }
+    let check_len = pre_err.as_ref().map_or(manifest.entries.len(), |(idx, _)| *idx);
+    let workers =
+        std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1).min(8).min(check_len);
+    validate_production_asset_entries_parallel(root, &manifest.entries[..check_len], workers)?;
+    if let Some((_, err)) = pre_err {
+        return Err(err);
+    }
+
     let mut committed_asset_bytes = 0_u64;
     let mut largest_asset_bytes = 0_u64;
     let mut generated_assets = 0_usize;
     let mut external_assets = 0_usize;
     let mut final_art_entries = 0_usize;
-
     for entry in &manifest.entries {
-        validate_production_asset_entry(root, entry, &mut asset_ids)?;
         if entry.generated {
             generated_assets += 1;
         }
@@ -169,6 +182,79 @@ pub(crate) fn validate_production_assets_inner(
     })
 }
 
+fn validate_production_asset_entry_identity<'a>(
+    entry: &'a ProductionVoxelAssetEntry,
+    asset_ids: &mut BTreeSet<&'a str>,
+) -> Result<(), GameAppShellError> {
+    require_production_asset_id(&entry.asset_id)?;
+    require_production_asset_id(&entry.usage_category)?;
+    if !asset_ids.insert(entry.asset_id.as_str()) {
+        return Err(invalid_asset("duplicate production asset id"));
+    }
+    Ok(())
+}
+
+fn validate_production_asset_entries_parallel(
+    root: &Path,
+    entries: &[ProductionVoxelAssetEntry],
+    workers: usize,
+) -> Result<(), GameAppShellError> {
+    if entries.len() < 4 || workers <= 1 {
+        for entry in entries {
+            validate_production_asset_entry_contents(root, entry)?;
+        }
+        return Ok(());
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next_index = AtomicUsize::new(0);
+    let earliest_err = AtomicUsize::new(entries.len());
+    let worker_body = || -> Option<(usize, GameAppShellError)> {
+        let mut local_first: Option<(usize, GameAppShellError)> = None;
+        loop {
+            let idx = next_index.fetch_add(1, Ordering::Relaxed);
+            if idx >= entries.len() || idx >= earliest_err.load(Ordering::Acquire) {
+                break;
+            }
+            if let Err(err) = validate_production_asset_entry_contents(root, &entries[idx]) {
+                earliest_err.fetch_min(idx, Ordering::AcqRel);
+                if local_first.as_ref().is_none_or(|(best, _)| idx < *best) {
+                    local_first = Some((idx, err));
+                }
+            }
+        }
+        local_first
+    };
+    let first_err = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        for _ in 1..workers {
+            if let Ok(handle) =
+                std::thread::Builder::new().name("alife-prod-asset-check".into()).spawn_scoped(scope, worker_body)
+            {
+                handles.push(handle);
+            }
+        }
+        let mut best = worker_body();
+        let mut first_panic = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(Some((idx, err))) if best.as_ref().is_none_or(|(b, _)| idx < *b) => best = Some((idx, err)),
+                Ok(_) => {}
+                Err(payload) => {
+                    first_panic.get_or_insert(payload);
+                }
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+        best
+    });
+    if let Some((_, err)) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn validate_manifest_header(manifest: &ProductionVoxelAssetManifest) -> Result<(), GameAppShellError> {
     if manifest.schema != FVR07_PRODUCTION_ASSET_MANIFEST_SCHEMA
         || manifest.schema_version != FVR07_PRODUCTION_ASSET_MANIFEST_SCHEMA_VERSION
@@ -182,6 +268,7 @@ fn validate_manifest_header(manifest: &ProductionVoxelAssetManifest) -> Result<(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_production_asset_entry(
     root: &Path,
     entry: &ProductionVoxelAssetEntry,
@@ -192,6 +279,13 @@ fn validate_production_asset_entry(
     if !asset_ids.insert(entry.asset_id.clone()) {
         return Err(invalid_asset("duplicate production asset id"));
     }
+    validate_production_asset_entry_contents(root, entry)
+}
+
+fn validate_production_asset_entry_contents(
+    root: &Path,
+    entry: &ProductionVoxelAssetEntry,
+) -> Result<(), GameAppShellError> {
     validate_production_asset_local_path(&entry.local_path)?;
     let path = root.join(&entry.local_path);
     if !path.is_file() {
@@ -327,5 +421,57 @@ mod tests {
         entry.local_path = "crates/alife_world/assets/absent-island.bin".into();
         let error = check(&entry).unwrap_err().to_string();
         assert!(error.contains(&entry.asset_id) && error.contains(&entry.local_path), "{error}");
+    }
+
+    #[test]
+    fn parallel_production_asset_validation_preserves_sequential_error_order() {
+        let path = default_production_asset_manifest_path();
+        let bytes = std::fs::read(&path).unwrap();
+        let mut manifest: ProductionVoxelAssetManifest = serde_json::from_slice(&bytes).unwrap();
+        let root = production_asset_validation_root(&path);
+        manifest.entries.sort_by_key(|e| e.size_bytes);
+        manifest.entries.truncate(8);
+        assert!(manifest.entries.len() >= 6);
+
+        let summary = validate_production_assets_inner(&root, &path, &manifest).unwrap();
+        assert_eq!(summary.asset_count, manifest.entries.len());
+        validate_production_asset_entries_parallel(&root, &manifest.entries, 4).unwrap();
+
+        // Earlier digest mismatch beats both a later duplicate ID and a later missing file.
+        let mut digest_first = manifest.clone();
+        let bad_hash = u64::from_str_radix(&digest_first.entries[1].digest[8..], 16).unwrap() ^ 1;
+        digest_first.entries[1].digest = format!("fnv1a64:{bad_hash:016x}");
+        digest_first.entries[3].local_path = "crates/alife_world/assets/missing-mid.bin".into();
+        digest_first.entries[4].asset_id = digest_first.entries[0].asset_id.clone();
+        digest_first.entries[5].local_path = "crates/alife_world/assets/missing-later.bin".into();
+        let err = validate_production_assets_inner(&root, &path, &digest_first).unwrap_err().to_string();
+        assert!(err.contains("digest mismatch") && err.contains(&digest_first.entries[1].asset_id), "{err}");
+        let parallel_err =
+            validate_production_asset_entries_parallel(&root, &digest_first.entries[..4], 4).unwrap_err().to_string();
+        assert!(
+            parallel_err.contains("digest mismatch") && parallel_err.contains(&digest_first.entries[1].asset_id),
+            "{parallel_err}"
+        );
+
+        // Earlier duplicate ID beats a later missing file.
+        let mut dup_first = manifest.clone();
+        dup_first.entries[2].asset_id = dup_first.entries[0].asset_id.clone();
+        dup_first.entries[5].local_path = "crates/alife_world/assets/missing-later.bin".into();
+        let err = validate_production_assets_inner(&root, &path, &dup_first).unwrap_err().to_string();
+        assert!(err.contains("duplicate production asset id"), "{err}");
+
+        // Same-index duplicate ID beats same-index missing file, matching sequential order.
+        let mut same_idx_dup = manifest.clone();
+        same_idx_dup.entries[3].asset_id = same_idx_dup.entries[0].asset_id.clone();
+        same_idx_dup.entries[3].local_path = "crates/alife_world/assets/missing-same.bin".into();
+        let err = validate_production_assets_inner(&root, &path, &same_idx_dup).unwrap_err().to_string();
+        assert!(err.contains("duplicate production asset id"), "{err}");
+
+        // Same-index invalid asset_id beats duplicate and missing file checks.
+        let mut same_idx_bad_id = manifest;
+        same_idx_bad_id.entries[3].asset_id = "INVALID_ID".into();
+        same_idx_bad_id.entries[3].local_path = "crates/alife_world/assets/missing-same.bin".into();
+        let err = validate_production_assets_inner(&root, &path, &same_idx_bad_id).unwrap_err().to_string();
+        assert!(err.contains("invalid production asset identifier"), "{err}");
     }
 }
