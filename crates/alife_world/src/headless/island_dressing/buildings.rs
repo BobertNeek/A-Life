@@ -2,6 +2,55 @@ use super::*;
 use crate::sanctuary::Building;
 
 impl HeadlessWorld {
+    /// Feet follow the terrain. Test only the masonry in XZ, leaving the open
+    /// pavilion floor, the hearth's heat source and the Kiln's clay socket intact.
+    /// Transform to a unit circle so movement retains the ordinary swept entry
+    /// and overlap escape rules, while air carries can test just the landing.
+    pub(in crate::headless) fn masonry_hit(
+        &self,
+        start: Vec3f,
+        end: Vec3f,
+        radius: f32,
+        hit: impl Fn(Vec3f, Vec3f) -> Option<f64>,
+    ) -> Option<(f64, WorldEntityId)> {
+        let state = self.island_dressing_state()?;
+        // The finished Kiln is rendered from the live care token. Its stone
+        // base reaches 0.659 m and the door jambs reach 0.737 m at unit scale.
+        let kilns = state.care.iter().filter_map(|(&id, care)| {
+            if care.kind != IslandCareKind::Incubator {
+                return None;
+            }
+            let o = self.entity(WorldEntityId(id))?;
+            if o.consumed || o.carried_by.is_some() || self.player_held_object() == Some(o.id) {
+                return None;
+            }
+            let r = 0.74 * care.scale + radius;
+            let local = |at: Vec3f| Vec3f::new((at.x - o.position.x) / r, 0., (at.z - o.position.z) / r);
+            hit(local(start), local(end)).map(|t| (t, o.id))
+        });
+        // The hearth stones span x=-1.38..1.32, z=-1.24..0.52 about the
+        // coals. Fit the low masonry, excluding the roof, in pavilion space.
+        let village = self.village_snapshot();
+        let hearths = village.pieces.iter().filter_map(|(&id, p)| {
+            if p.kind != "hearth_pavilion" || village.forming.contains_key(&id) {
+                return None;
+            }
+            let (s, c) = p.yaw.sin_cos();
+            let local = |at: Vec3f| {
+                let (x, z) = (at.x - p.x, at.z - p.z);
+                Vec3f::new(
+                    (x * c - z * s) / (1.50 * p.scale + radius),
+                    0.,
+                    (x * s + z * c + 2.36 * p.scale) / (1.05 * p.scale + radius),
+                )
+            };
+            let entry = hit(local(start), local(end))?;
+            let o = self.entity(self.entity_id(&super::village::piece_label(id, p))?)?;
+            (!o.consumed).then_some((entry, o.id))
+        });
+        kilns.chain(hearths).min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.raw().cmp(&b.1.raw())))
+    }
+
     pub fn building_position(&self, building: Building) -> Vec3f {
         self.island_dressing_state()
             .and_then(|s| s.buildings.get(&building))

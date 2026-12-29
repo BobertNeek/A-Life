@@ -284,6 +284,13 @@ impl HeadlessWorld {
                 // be rescued without deepening it or creating another overlap.
                 // Do not use the escape-aware motion query for static placement.
                 let body_radius = self.locomotion_body_radius();
+                let masonry = self.masonry_hit(hold.last_ground, ground, body_radius, |from, to| {
+                    let next = sphere_distance_squared(to, Vec3f::ZERO);
+                    (next <= 1.0 && next < sphere_distance_squared(from, Vec3f::ZERO)).then_some(1.)
+                });
+                if masonry.is_some() {
+                    return Err(ScaffoldContractError::InvalidId);
+                }
                 self.objects.values().any(|obstacle| {
                     if obstacle.kind != WorldObjectKind::Obstacle || obstacle.consumed {
                         return false;

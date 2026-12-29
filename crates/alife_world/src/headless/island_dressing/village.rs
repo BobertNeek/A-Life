@@ -1262,6 +1262,71 @@ mod tests {
     }
 
     #[test]
+    fn masonry_stops_leading_and_voluntary_steps_on_island_ground() {
+        let mut w = world();
+        let (org, body) = w.organism_entity_ids()[0];
+        let fire = w.entity_id("island-landmark-pavilion_hearth").unwrap();
+        let kiln = w.entity_id(&Building::Kiln.site().id).unwrap();
+        let step = HeadlessWorldCommand::structured(org, HeadlessActionIds::STEP_FORWARD, ActionKind::Move, None, None)
+            .unwrap();
+        // Start one step outside the stonework. The old walkthrough entered
+        // the left jamb of the hearth and then walked under the Kiln door.
+        for (x, z, target_x, solid) in [(93.36, 182.99, 94.139, fire), (96.14, 184.64, 96.621, kiln)] {
+            w.editor_move_object(body, Vec3f::new(x, 0., z)).unwrap();
+            w.objects.get_mut(&body.raw()).unwrap().body_yaw = 0.;
+            let start = w.entity(body).unwrap().position;
+            let target = w.terrain().unwrap().resolve_move(start, Vec3f::new(target_x, 0., z)).unwrap();
+            assert!(w.grounded_unladen_endpoint(start, start).is_some());
+            assert!(w.grounded_unladen_endpoint(start, target).is_none());
+            assert!(w.lead_by_hand(body, target));
+            w.try_advance_tick().unwrap();
+            assert_eq!(w.entity(body).unwrap().position, start);
+            assert_eq!(w.entity(body).unwrap().grounded_physical.velocity, Vec3f::ZERO);
+            w.stop_leading();
+            let result = w.apply_command(&step).unwrap();
+            assert_eq!(result.execution.physical.contact, PhysicalContactKind::Blocked);
+            assert_eq!(result.execution.physical.target_entity, Some(solid));
+            assert_eq!(result.execution.physical.displacement, Vec3f::ZERO);
+            let batch = w.begin_registered_motor_batch().unwrap();
+            assert_eq!(batch.first_motion_blocker_cached(start, target, Some(&batch.cache)), Some(solid));
+        }
+        // Two clear endpoints do not make a clear segment through the Kiln.
+        let at = w.entity(body).unwrap().position;
+        let far = Vec3f::new(98.2, 0., at.z);
+        assert!(w.grounded_unladen_endpoint(far, far).is_some());
+        assert!(w.grounded_unladen_endpoint(at, far).is_none());
+        // The apron and the passage between the two structures remain open.
+        let mut at = Vec3f::new(93.05, 0., 182.99);
+        for (x, z) in [(93.05, 184.17), (95.86, 184.17), (96.92, 182.99)] {
+            at = w.grounded_unladen_endpoint(at, Vec3f::new(x, 0., z)).unwrap();
+            assert_eq!(Some(at.y), w.terrain().unwrap().surface().height(x, z));
+        }
+    }
+
+    #[test]
+    fn masonry_allows_old_overlap_escape_and_tracks_shaper_removal() {
+        let mut w = world();
+        let (_, body) = w.organism_entity_ids()[0];
+        w.editor_move_object(body, Vec3f::new(96.621, 0., 184.64)).unwrap();
+        let mut w = reload(&w);
+        let inside = w.entity(body).unwrap().position;
+        let kiln = w.entity(w.entity_id(&Building::Kiln.site().id).unwrap()).unwrap().position;
+        let outside = w.grounded_unladen_endpoint(inside, Vec3f::new(95.86, 0., 184.64)).unwrap();
+        assert!(w.grounded_unladen_endpoint(inside, kiln).is_none());
+        assert!(w.grounded_unladen_endpoint(outside, inside).is_none());
+        w.begin_player_hold(body).unwrap();
+        assert!(w.move_player_hold(kiln).is_err());
+        w.move_player_hold(outside).unwrap();
+        assert!(w.move_player_hold(inside).is_err());
+        w.release_player_hold().unwrap();
+        let (&id, _) = w.village().unwrap().pieces.iter().find(|(_, p)| p.kind == Building::Kiln.asset()).unwrap();
+        let old = w.shape_island(Shape::Remove(id)).unwrap();
+        assert!(w.grounded_unladen_endpoint(outside, inside).is_some());
+        w.restore_village(old).unwrap();
+        assert!(w.grounded_unladen_endpoint(outside, inside).is_none());
+    }
+
+    #[test]
     fn village_kilns_relocate_occupants_and_fire_independently() {
         let mut w = world();
         let p = free(&w, "egg_incubator_cradle");
@@ -1649,15 +1714,23 @@ mod tests {
         w.shape_island(Shape::Place(pav2.clone(), None)).unwrap();
         let pid = w.village().unwrap().latest();
         let inside2 = Vec3f::new(pav2.x, w.terrain().unwrap().surface().height(pav2.x, pav2.z).unwrap(), pav2.z);
-        // Not functional while still forming.
+        // A rotated fireplace has a stone jamb past the radius of the
+        // coals. It should only block movement once it has formed.
+        let (sin, cos) = pav2.yaw.sin_cos();
+        let [h2x, h2z] = pav2.hearth();
+        let jamb = Vec3f::new(h2x + 1.17 * cos, inside2.y, h2z - 1.17 * sin);
+        assert!(w.grounded_unladen_endpoint(jamb, jamb).is_some());
         assert_ne!(w.village_shelter(inside2), Some(crate::IslandShelter::Pavilion));
         w.advance_shaping(3.0, Some(pid), None).unwrap();
         // Both original and second pavilion provide shelter and thermal warmth.
         let pav1 = w.building_position(Building::Pavilion);
         assert_eq!(w.village_shelter(pav1), Some(crate::IslandShelter::Pavilion));
         assert_eq!(w.village_shelter(inside2), Some(crate::IslandShelter::Pavilion));
-        let [h2x, h2z] = pav2.hearth();
-        let near_h2 = Vec3f::new(h2x + 0.9, w.terrain().unwrap().surface().height(h2x + 0.9, h2z).unwrap(), h2z);
+        assert!(w.grounded_unladen_endpoint(jamb, jamb).is_none());
+        // Stand in front of the finished fire on real walkable ground.
+        let near_h2 = w
+            .grounded_unladen_endpoint(inside2, Vec3f::new(pav2.x - 0.8 * sin, inside2.y, pav2.z - 0.8 * cos))
+            .unwrap();
         assert!(w.village_warmth(near_h2, crate::headless::island_life::PAVILION_HEARTH_WARMTH_RADIUS));
         // Second pavilion hearth also emits sensory radiant warmth on tactile_contact[3].
         let org = OrganismId(1);

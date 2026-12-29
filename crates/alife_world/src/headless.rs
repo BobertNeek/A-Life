@@ -8635,6 +8635,9 @@ impl HeadlessWorld {
         body_radius: f32,
         motor_cache: Option<&HeadlessMotorCache>,
     ) -> Option<WorldEntityId> {
+        // Kilns remain care tokens and hearths retain their heat source.
+        // Rank their masonry alongside ordinary obstacles in both motor paths.
+        let masonry = self.masonry_hit(start, end, body_radius, |a, b| motion_sphere_entry(a, b, Vec3f::ZERO, 1.));
         if let Some(cache) = motor_cache {
             let reach = distance(start, end) + body_radius;
             cache
@@ -8644,6 +8647,7 @@ impl HeadlessWorld {
                     motion_sphere_entry(start, end, object.position, object.radius + body_radius)
                         .map(|entry| (entry, object.id))
                 })
+                .chain(masonry)
                 .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.raw().cmp(&b.1.raw())))
                 .map(|(_, id)| id)
         } else {
@@ -8654,6 +8658,7 @@ impl HeadlessWorld {
                     motion_sphere_entry(start, end, object.position, object.radius + body_radius)
                         .map(|entry| (entry, object.id))
                 })
+                .chain(masonry)
                 .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.raw().cmp(&b.1.raw())))
                 .map(|(_, id)| id)
         }
