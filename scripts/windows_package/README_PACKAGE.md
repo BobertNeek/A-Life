@@ -31,10 +31,13 @@ Open **?** for the field guide and your current keys.
 
 - Open the apple to offer food. The creature decides whether to eat. Use
   **? → Care → Find last gift** to check where an offering went.
-- Open the speech bubble, type a word and press **Enter**. When a creature
-  hears you, click **Find listener** to see how it responds.
-- Click the sprout above to open **Garden**. Pick a pin or use the arrows,
-  then click **Visit Bed**. **Find Soil** takes you to a planting spot.
+- Open the speech bubble and type a word. **Tab** switches between the
+  selected creature and everyone nearby. A name in the message takes
+  priority. Press **Enter** to speak. Click **Find listener** to visit
+  the named creature that heard you.
+- Click the sprout above to open **Garden**. Click a pin on the left to
+  zoom in. Pick a bed in the middle or use the arrows, then click
+  **Visit Bed**. **Find Soil** takes you to a planting spot.
   The button beside the satchel changes as you tend a bed. Use it to sow,
   water sprouts and pick the ripe pear. Resume play to let the plants grow.
   Hold the pear on the plant to lift it, or click the pear on the toolbar
@@ -60,7 +63,9 @@ Open **?** for the field guide and your current keys.
   or Water and Drain. Shift with Spring drains. **Restore** resets
   ground, paths and water. Use the curved arrows to undo and redo.
 - Use **? → Island → Find Studio**. Click the building and choose **Create
-  ball**. Note the number. Choose **Find Kiln** beside it or in **? → Island**,
+  ball**. Note the number. If you made a copy, reopen the Studio to keep
+  editing it while it’s there in this session. Drop another ball on the
+  Studio to switch. Choose **Find Kiln** by the number or in **? → Island**,
   then click the Kiln. Match the number before choosing **Load ball** and
   **Fire**. **Skip** ends the close-up. The newborn stays on the island.
   Click its portrait to find it or its name to rename it.
