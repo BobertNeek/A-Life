@@ -42,7 +42,7 @@ pub(super) enum Step {
     Position,
     SetDown,
     StartLead,
-    Lead,
+    Lead([u32; 3]),
     PointAcross,
     Blocked,
     Around,
@@ -686,7 +686,12 @@ impl Walk {
             Grab => {
                 assert_eq!(hover, Some(id));
                 assert!(!w.resource::<Fvr04ProductionCreatureFollowResource>().enabled);
-                c.tap(KeyCode::ShiftLeft);
+                if self.frames == 0 {
+                    // Hold Shift before button down. Its release and the
+                    // mouse press reach the game in the same frame.
+                    c.tap(KeyCode::ShiftLeft);
+                    return wait;
+                }
                 c.button = Some(MouseButton::Right);
                 Carry
             }
@@ -718,11 +723,14 @@ impl Walk {
             StartLead => {
                 assert_eq!(hover, Some(id));
                 c.button = Some(MouseButton::Right);
-                Lead
+                c.drag_to = Some(position(w, self.route.points[3]));
+                Lead(navigate::camera(w).0.to_array().map(f32::to_bits))
             }
-            Lead => {
+            Lead(direction) => {
                 assert_eq!(scene(w).led_creature(), Some(id));
-                c.at = position(w, self.route.points[3]);
+                let before = Vec3::from_array(direction.map(f32::from_bits));
+                assert!(before.distance(navigate::camera(w).0) < 1e-4, "a quick lead turned the camera");
+                eprintln!("fast right drag kept its creature and camera at tick {tick}");
                 PointAcross
             }
             PointAcross | Blocked | Around => {

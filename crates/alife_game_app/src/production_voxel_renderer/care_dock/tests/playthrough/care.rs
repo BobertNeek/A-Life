@@ -27,6 +27,7 @@ const SEED: u64 = 1797992995685;
 #[derive(Resource, Default)]
 struct Controls {
     at: Vec2,
+    drag_to: Option<Vec2>,
     button: Option<MouseButton>,
     wheel: f32,
     keys: Vec<(KeyCode, Option<char>)>,
@@ -84,6 +85,16 @@ fn send_input(
             }
         }
         last.0 = controls.button;
+    }
+    // Reproduce a short press and drag delivered in the same window update.
+    // The window exposes the end point. Only the ordered events have both.
+    if let Some(position) = controls.drag_to.take() {
+        assert!(controls.button.is_some());
+        let delta = Some(position - controls.at);
+        controls.at = position;
+        last.2 = Some(position);
+        w.set_cursor_position(Some(position));
+        events.write(WindowEvent::CursorMoved(CursorMoved { window, position, delta }));
     }
     let mut send = |key_code, state, ch: Option<char>| {
         let msg = KeyboardInput {

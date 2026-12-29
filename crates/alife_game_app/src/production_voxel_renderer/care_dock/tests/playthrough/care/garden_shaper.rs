@@ -45,6 +45,14 @@ pub(super) enum Step {
     RampEnd(bool),
     Graded,
     RampRestored,
+    SelectPour,
+    EmptyHand,
+    Scooped,
+    Poured(u32),
+    RecoverClay(u32),
+    CheckRestored(bool),
+    SelectPool,
+    Pool,
     PaveSlope,
     ReselectBrick,
     EraseCard,
@@ -437,12 +445,18 @@ impl Walk {
                 assert_eq!(beds.len(), self.beds_before + 1);
                 let bed = planted_bed(w, tile);
                 assert!(!bed.watered && bed.last_fruit.is_none());
+                if self.frames < 2 {
+                    return wait;
+                }
+                let i = beds.iter().position(|b| b.tile == tile).unwrap();
+                let neighbour = beds[(i + beds.len() - 1) % beds.len()];
+                assert!(paused(w) && visible_hint(w, "Pear planted. Resume to let it sprout."));
+                shot(w, "07b-seed-paused");
                 eprintln!("sown {bed:?}");
                 // Visit a real starter bed first. A stale selection or a stationary
                 // camera must not pass the trip back to the newly planted seed.
                 assert!(self.beds_before > 0);
-                let i = beds.iter().position(|b| b.tile == tile).unwrap();
-                Survey(beds[(i + beds.len() - 1) % beds.len()])
+                Survey(neighbour)
             }
             Survey(target) => {
                 if self.frames == 0 {
@@ -535,6 +549,7 @@ impl Walk {
                     return Stage::Garden(Survey(planted_bed(w, self.bed.unwrap())));
                 }
                 assert!(!target.watered && target.last_fruit.is_none());
+                assert!(paused(w) && visible_hint(w, "Resume to let the pear sprout."));
                 shot(w, "07d-bed-return");
                 c.tap(KeyCode::Space);
                 Leaves
@@ -545,8 +560,9 @@ impl Walk {
                     return wait;
                 }
                 assert!(!paused(w));
-                // Allow the previous action receipt to finish. Leave the hand exactly
-                // where the Visit Bed click put it, including just outside the wood.
+                // Leave the hand exactly where Visit Bed put it, even off the wood.
+                // The live action now takes precedence over the earlier visit cue.
+                assert!(!visible_hint(w, "Resume to let the pear sprout."));
                 if !visible_hint(w, "Click the water drop on the toolbar") {
                     if scene(w).tick().raw() < b.cycle_started.raw() + 120 {
                         return wait;
@@ -560,6 +576,11 @@ impl Walk {
             Water => {
                 let bed = planted_bed(w, self.bed.unwrap());
                 assert!(bed.watered);
+                if self.frames < 2 {
+                    return wait;
+                }
+                assert!(!paused(w) && visible_hint(w, "Watered. Hold the pear"));
+                shot(w, "08a-watered");
                 eprintln!("watered {bed:?}");
                 Fruit
             }
@@ -1065,8 +1086,111 @@ impl Walk {
                 assert!(ground(w, 91., 191.).y > self.height);
                 eprintln!("cancelled a ramp, graded open land, one undo restored hill and path");
                 shot(w, "12-ramp-undone");
-                c.click(button(w, "Paths"));
-                PaveSlope
+                // Next-page arrow, measured in scaled card intervals.
+                let last = button(w, "Terrace");
+                c.click(last + (last - button(w, "Ramp")) * (74. / 104.));
+                SelectPour
+            }
+            SelectPour => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                c.click(button(w, "Pour"));
+                EmptyHand
+            }
+            EmptyHand | SelectPool => {
+                c.button = None;
+                c.at = position(w, ground(w, 88., 195.));
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert_eq!(finish(w, 88.), Some(1));
+                let clay = step == EmptyHand;
+                if self.frames == 3 {
+                    if clay {
+                        assert!(visible_hint(w, "Pour needs clay.") && visible_hint(w, "Shift for Scoop"));
+                    } else {
+                        assert!(visible_hint(w, "Shift for Water"));
+                    }
+                }
+                if self.frames < 5 {
+                    // Hold through PostUpdate so the changed hint is visible.
+                    // The Shift release then follows button-down in the same batch.
+                    c.tap(KeyCode::ShiftLeft);
+                    return wait;
+                }
+                assert!(visible_hint(w, if clay { "Release Shift for Pour" } else { "Release Shift for Drain" }));
+                c.click(c.at);
+                if clay {
+                    Scooped
+                } else {
+                    Pool
+                }
+            }
+            Scooped => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                let now = scene(w).village_snapshot();
+                let hill = self.before.as_ref().unwrap();
+                assert!(now.clay > hill.clay);
+                assert_ne!(now.terrain.heights, hill.terrain.heights);
+                assert_eq!(now.terrain.finish, hill.terrain.finish);
+                assert!(visible_hint(w, "Pour raises ground"));
+                shot(w, "12-scoop");
+                c.click(position(w, ground(w, 91., 195.)));
+                Poured(now.clay.to_bits())
+            }
+            Poured(_) | RecoverClay(_) | Pool => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                let now = scene(w).village_snapshot();
+                let hill = self.before.as_ref().unwrap();
+                assert_eq!(now.terrain.finish, hill.terrain.finish);
+                let next = match step {
+                    Poured(load) => {
+                        assert!(now.clay < f32::from_bits(load));
+                        shot(w, "12-pour");
+                        RecoverClay(load)
+                    }
+                    RecoverClay(load) => {
+                        assert_eq!(now.clay.to_bits(), load);
+                        CheckRestored(false)
+                    }
+                    Pool => {
+                        let key = alife_world::shaping::at(88., 195.);
+                        assert!(now.water.depth.get(&key).is_some_and(|d| *d > 0.));
+                        assert_eq!(now.terrain.heights, hill.terrain.heights);
+                        shot(w, "12-pool");
+                        CheckRestored(true)
+                    }
+                    _ => unreachable!(),
+                };
+                c.tap(KeyCode::ControlLeft);
+                c.tap(KeyCode::KeyZ);
+                next
+            }
+            CheckRestored(water) => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                let now = scene(w).village_snapshot();
+                let hill = self.before.as_ref().unwrap();
+                assert_eq!(now.terrain, hill.terrain);
+                assert_eq!(now.water, hill.water);
+                assert_eq!(now.clay, hill.clay);
+                if water {
+                    eprintln!("Shift scooped clay and added water over brick, pouring and Undo preserved the path");
+                    c.click(button(w, "Paths"));
+                    PaveSlope
+                } else {
+                    c.click(button(w, "Drain"));
+                    SelectPool
+                }
             }
             PaveSlope => {
                 c.button = None;
@@ -1258,11 +1382,15 @@ impl Walk {
                 let village = scene(w).village_snapshot();
                 let start = self.before.as_ref().unwrap();
                 assert_eq!(village.pieces, start.pieces, "holding the stem planted behind it");
-                if village.progress(tree) <= start.progress(tree) + 0.025 {
+                // This walk runs after input in Update. A single long frame
+                // can grow the tree past our threshold before PostUpdate has
+                // replaced the hover hint with the held one.
+                if self.frames == 0 || village.progress(tree) <= start.progress(tree) + 0.025 {
                     assert!(self.frames < 16);
                     return wait;
                 }
-                assert!(visible_hint(w, "% grown\nKeep holding"));
+                assert!(visible_hint(w, "% grown\nKeep holding"), "no held stem hint after drawing the press");
+                shot(w, "12a-stem-held");
                 let oak = &village.pieces[&tree];
                 c.at = position(w, ground(w, oak.x, oak.z));
                 Branches(tree)
