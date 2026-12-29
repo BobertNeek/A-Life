@@ -9,6 +9,8 @@ pub(super) enum Step {
     ClearGround,
     Plant,
     Survey(OrchardBed),
+    Point(OrchardBed),
+    Marked(OrchardBed),
     Visit(OrchardBed),
     Arrive(OrchardBed),
     Leaves,
@@ -38,6 +40,7 @@ pub(super) enum Step {
     Soil,
     Growing(u64),
     Mature(u64),
+    Grown(u64),
     UndoTree(u64),
 }
 
@@ -68,6 +71,37 @@ fn survey_button(w: &mut World, label: &str) -> Vec2 {
         .find(|(a, _, v)| v.get() && a.label() == Some(label) && !a.is_hidden() && !a.is_disabled())
         .unwrap_or_else(|| panic!("no available survey button {label}"));
     pose.affine().transform_point2(Vec2::ZERO) / scale
+}
+
+// Click a visible marker in the terrain image, independent of the map's
+// pick projection. The starter orchard's last two beds are the two
+// southernmost pins in the rightmost column, in tile order.
+fn penultimate_pin(w: &mut World) -> Vec2 {
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let (_, image, node, pose, _) = w
+        .query::<(&Name, &ImageNode, &ComputedNode, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
+        .iter(w)
+        .find(|(name, _, _, _, v)| v.get() && name.as_str() == "Orchard terrain survey")
+        .unwrap();
+    let chart = w.resource::<Assets<Image>>().get(&image.image).unwrap();
+    let pixels = chart.data.as_deref().unwrap();
+    let (width, height) = (chart.width() as usize, chart.height() as usize);
+    let ink = |x: usize, y: usize| {
+        let i = (x + y * width) * 4;
+        pixels[i..i + 3] == [90, 70, 52]
+    };
+    let mut pins = Vec::new();
+    for x in 8..width - 8 {
+        for y in 8..height - 8 {
+            if ink(x - 8, y) && ink(x + 8, y) && ink(x, y - 8) && ink(x, y + 8) {
+                pins.push((x, y));
+            }
+        }
+    }
+    assert!(pins.len() >= 2, "no distinct neighbouring bed markers");
+    let (x, y) = pins[pins.len() - 2];
+    let uv = Vec2::new((x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32);
+    pose.affine().transform_point2((uv - Vec2::splat(0.5)) * node.size()) / scale
 }
 
 // Island v2 starts with authored orchard beds, so KeyU on a creature returns to
@@ -128,7 +162,7 @@ impl Walk {
         let hand = scene(w).player_held_object();
         let dressing = scene(w).island_dressing_state().unwrap();
         let wait = self.stage;
-        if let Survey(target) | Visit(target) | Arrive(target) = step {
+        if let Survey(target) | Point(target) | Marked(target) | Visit(target) | Arrive(target) = step {
             assert!(paused(w) && hand.is_none() && w.resource::<god_hand::HandInteraction>().held.is_none());
             assert_eq!(scene(w).tick(), planted_bed(w, self.bed.unwrap()).cycle_started);
             assert_eq!(planted_bed(w, target.tile), target);
@@ -240,6 +274,37 @@ impl Walk {
                 assert!(menu::is_open(w.resource::<menu::MenuState>()));
                 let back = Some(target.tile) == self.bed;
                 c.click(survey_button(w, if back { "Next planted bed" } else { "Previous planted bed" }));
+                if back {
+                    Visit(target)
+                } else {
+                    Point(target)
+                }
+            }
+            Point(target) => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                let beds = &scene(w).ecology().orchard_beds;
+                assert_eq!(beds.last(), Some(&target));
+                let count = beds.len();
+                assert!(visible_hint(w, &format!("Bed {count} of {count}  ·  ")));
+                c.click(penultimate_pin(w));
+                Marked(target)
+            }
+            Marked(target) => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                let count = scene(w).ecology().orchard_beds.len();
+                assert!(
+                    visible_hint(w, &format!("Bed {} of {count}  ·  ", count - 1)),
+                    "clicking an adjacent orchard pin did not mark that bed"
+                );
+                eprintln!("marked a neighbouring bed with a map click");
+                shot(w, "07c-orchard");
+                c.click(survey_button(w, "Next planted bed"));
                 Visit(target)
             }
             Visit(target) => {
@@ -675,11 +740,17 @@ impl Walk {
                 if village.progress(tree) < 1. {
                     return wait;
                 }
-                let acorn = world.entity_id(&format!("village-fruit-{tree}")).expect("oak dropped food");
-                assert_eq!(world.island_food(acorn).unwrap().visible_variety(), alife_world::FoodVariety::HearthAcorn);
-                if !visible_hint(w, "Grown here / Release") && self.frames < 12 {
+                Grown(tree)
+            }
+            Grown(tree) => {
+                if self.frames < 2 {
                     return wait;
                 }
+                assert_eq!(c.button, Some(MouseButton::Left));
+                let world = scene(w);
+                assert_eq!(world.village_snapshot().latest(), tree);
+                let acorn = world.entity_id(&format!("village-fruit-{tree}")).expect("oak dropped food");
+                assert_eq!(world.island_food(acorn).unwrap().visible_variety(), alife_world::FoodVariety::HearthAcorn);
                 if !visible_hint(w, "Grown here / Release") {
                     self.missed_cues.push("no release hint for a fully grown oak");
                 }

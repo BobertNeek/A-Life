@@ -186,7 +186,12 @@ fn pointed_bed(world: &mut World) -> Option<VoxelTileCoord> {
     if !node.contains_point(*pose, cursor) {
         return None;
     }
-    chart::pick(&world.get_resource::<Survey>()?.plots, pose.affine().inverse().transform_point2(cursor) / node.size())
+    let survey = world.get_resource::<Survey>()?;
+    chart::pick(
+        &survey.plots,
+        survey.selected().map(|r| r.0),
+        pose.affine().inverse().transform_point2(cursor) / node.size(),
+    )
 }
 
 pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: bool) {

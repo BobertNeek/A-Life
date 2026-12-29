@@ -33,20 +33,22 @@ Open **?** for the field guide and your current keys.
   **? → Care → Find last gift** to check where an offering went.
 - Open the speech bubble, type a word and press **Enter**. When a creature
   hears you, click **Find listener** to see how it responds.
-- Click open soil, then the garden tool. Open **Garden** on the top bar
-  to check each bed. Choose **Visit Bed** to go back. Use the water drop
-  on sprouts and the pear icon to harvest. If the sides are crowded,
-  move loose items away from the frame and try again.
-- For a fresh harvest, select a nearby creature and click the garden tool
-  to offer it the pear. To keep it for later, hold the left button on the
-  pear and press **X**. Open the satchel and click the pear to take it out.
-- Use **? → Island → Find Studio**, click the building, then choose **Create
-  ball**. Use **Find Kiln** on the same guide page and click the Kiln.
-  Choose the ball, **Load ball** and **Fire**. Click the newborn’s portrait
-  after the close-up or click its name to rename it.
-- Open **Shaper** (**F9** by default) to build, lay paths or reshape terrain.
-  Click once to start building or hold to finish faster. Use the curved
-  arrows to undo and redo a change.
+- Click the sprout above to open **Garden**. Pick a pin or use the arrows,
+  then click **Visit Bed**. **Find Soil** takes you to a planting spot.
+  The button beside the satchel changes as you tend a bed. Use it to sow,
+  water sprouts and pick ripe pears. Resume play to let the plants grow.
+  If the bed is crowded, move loose items away from the frame.
+- To offer a fresh pear, select a creature near it and click the pear beside
+  the satchel. To save the pear for later, hold the left button on the fruit
+  and press **X**. Open the satchel and click the pear to take it out.
+- Open **Shaper** (**F9** by default). Click to start building or hold to
+  finish faster. Drag to lay paths or shape land. In **Grow**, choose a
+  Hearth oak and hold on clear ground to grow it and watch for an acorn.
+  Use the curved arrows to undo and redo changes.
+- Use **? → Island → Find Studio**. Click the building and choose **Create
+  ball**. Note the ball number. Use **Find Kiln** on the same guide page
+  and click the Kiln. Choose the matching number, then **Load ball** and
+  **Fire**. Click the newborn’s portrait to find it or its name to rename it.
 
 Press **Esc** for **Save**, **Worlds**, **Settings** and **Quit**. **Worlds**
 lists your saves. **Play** takes you back to the current island. **Load**
