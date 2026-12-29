@@ -366,10 +366,12 @@ impl Walk {
             ShrinkBrush => {
                 c.button = None;
                 assert!(paused(w) && tick == self.entered && w.resource::<shaper::Tray>().active());
-                if self.frames >= 2 && revisit::visible(w, |s| s == "0.9 m" || s == "0.8 m") {
+                // Grow reports full width, including the 0.75 m minimum radius.
+                // Use the smallest brush regardless of the last Paths setting.
+                if self.frames >= 2 && revisit::visible(w, |s| s == "1.5 m") {
                     return Stage::Sapling(Plant);
                 }
-                assert!(self.frames < 24, "could not shrink Grow brush radius to a single sapling");
+                assert!(self.frames < 24, "could not narrow the Grow brush to its 1.5 m minimum width");
                 if self.frames.is_multiple_of(2) {
                     c.tap(KeyCode::BracketLeft);
                 }

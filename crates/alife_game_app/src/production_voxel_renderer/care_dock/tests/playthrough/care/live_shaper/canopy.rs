@@ -87,8 +87,8 @@ pub(super) fn advance(walk: &Walk, step: Step, w: &mut World, c: &mut Controls, 
         Widen(id) => {
             assert_eq!(v.latest(), id + 1);
             assert_eq!(v.pieces[&(id + 1)].kind, "coastal_cypress");
-            // Paths left a 1.4 m radius. Widen only after both single seeds.
-            if !revisit::visible(w, |s| s == "15.4 m") {
+            // Paths left a 1.4 m radius. Widen to 15.4 m (30.8 m width) after both seeds.
+            if !revisit::visible(w, |s| s == "30.8 m") {
                 if !walk.frames.is_multiple_of(2) {
                     c.tap(KeyCode::BracketRight);
                 }

@@ -20,6 +20,7 @@ enum Phase {
     CheckCancel,
     Reload,
     Fire,
+    LoseFocus,
     Skip,
     CheckBirth(OrganismId, WorldEntityId),
     CheckVisit(OrganismId, WorldEntityId),
@@ -29,6 +30,7 @@ enum Phase {
 enum Interrupt {
     Escape,
     WindowClose,
+    FocusBeforeHatch,
 }
 
 #[derive(Resource)]
@@ -101,7 +103,7 @@ fn check_paused_workshop(w: &mut World) {
     }
     let t = &w.resource::<ProductionGpuBrainAuthorityResource>().telemetry;
     assert!(t.unavailable_reason.is_none(), "{t:?}");
-    assert!(paused(w));
+    assert_eq!(paused(w), w.resource::<Trial>().phase != Phase::LoseFocus);
     w.resource_mut::<Controls>().button = None;
     w.resource_scope(|w, mut trial: Mut<Trial>| {
         use Phase::*;
@@ -162,7 +164,13 @@ fn check_paused_workshop(w: &mut World) {
                     CheckMove
                 } else {
                     w.resource_mut::<Controls>().tap(KeyCode::Enter);
-                    Skip
+                    if matches!(trial.interrupt, Interrupt::FocusBeforeHatch) {
+                        w.resource_mut::<ProductionGpuBrainTickScheduleResource>().toggle_playback();
+                        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = false;
+                        LoseFocus
+                    } else {
+                        Skip
+                    }
                 }
             }
             CheckMove => {
@@ -207,6 +215,15 @@ fn check_paused_workshop(w: &mut World) {
                 pick_station(w, KILN);
                 Reload
             }
+            LoseFocus => {
+                assert!(active);
+                assert_eq!(island.eggs[&trial.first.raw()].hatch_at, Tick::ZERO);
+                assert_eq!(island.editing_ball, None);
+                eprintln!("Losing Kiln focus after accepted Fire at {tick}, before the hatch");
+                let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+                w.write_message(bevy::window::WindowFocused { window, focused: false });
+                Skip
+            }
             Skip => {
                 if tick == trial.tick.raw() {
                     return;
@@ -220,6 +237,11 @@ fn check_paused_workshop(w: &mut World) {
                 eprintln!("Interrupting Fire with {:?} before publication of {id:?}", trial.interrupt);
                 match trial.interrupt {
                     Interrupt::Escape => w.resource_mut::<Controls>().tap(KeyCode::Escape),
+                    Interrupt::FocusBeforeHatch => {
+                        let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+                        w.write_message(bevy::window::WindowFocused { window, focused: true });
+                        w.resource_mut::<Controls>().tap(KeyCode::Escape);
+                    }
                     Interrupt::WindowClose => {
                         let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
                         w.write_message(bevy::window::WindowCloseRequested { window });
@@ -306,9 +328,11 @@ fn paused_kiln_fire_interrupted_by_close_still_publishes_newborn_and_clears_ball
     let interrupt = match std::env::var("QUALIA_KILN_TEST_CHILD").as_deref() {
         Ok("escape") => Interrupt::Escape,
         Ok("window-close") => Interrupt::WindowClose,
+        Ok("focus-before-hatch") => Interrupt::FocusBeforeHatch,
         Err(std::env::VarError::NotPresent) => {
             run_isolated("escape");
             run_isolated("window-close");
+            run_isolated("focus-before-hatch");
             return;
         }
         value => panic!("unexpected QUALIA_KILN_TEST_CHILD: {value:?}"),
@@ -385,6 +409,12 @@ fn paused_kiln_fire_interrupted_by_close_still_publishes_newborn_and_clears_ball
         .insert_resource(menu::MenuState::default())
         .init_resource::<Controls>()
         .add_systems(First, send_input.before(PickingSystems::Input))
+        // Force one render frame between accepting Fire at 1x and the next
+        // dispatch. No world tick is fabricated or advanced by the harness.
+        .configure_sets(
+            Update,
+            ProductionVoxelPresentationSet::LiveGpuTick.run_if(|trial: Res<Trial>| trial.phase != Phase::LoseFocus),
+        )
         .add_systems(Update, check_paused_workshop.after(ProductionVoxelPresentationSet::LiveGpuTick))
         .add_systems(Last, |mut windows: Query<&mut Window, With<PrimaryWindow>>| {
             let mut primary = windows.single_mut().unwrap();

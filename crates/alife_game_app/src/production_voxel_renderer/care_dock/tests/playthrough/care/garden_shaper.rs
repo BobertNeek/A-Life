@@ -60,8 +60,17 @@ pub(super) enum Step {
     Pool,
     PondPage(usize),
     PlantLotus,
+    YoungLotus(u64),
+    SculptPond(Lotus),
+    PondTools(Lotus),
+    PaintPond(Lotus),
+    ReturnToGrow(Lotus),
+    InspectLotus(Lotus),
+    HoldLotus(Lotus),
     TendLotus(u64),
     LotusBulb(u64),
+    UndoWater(u64, WorldEntityId),
+    UndoDrain(u64, WorldEntityId),
     RemovePool(u64, WorldEntityId),
     PaveSlope,
     ReselectBrick,
@@ -88,6 +97,7 @@ pub(super) enum Step {
     FindAcorn(Acorn),
     LiftAcorn(Acorn),
     DragAcorn(Acorn),
+    InterruptedAcorn(Acorn, [u32; 3], [u32; 2], Option<WorldEntityId>),
     Dropped(Acorn, Option<WorldEntityId>),
     FocusCrop(Acorn, [u32; 3], Option<WorldEntityId>),
     UndoTree(Acorn, [u32; 3]),
@@ -98,6 +108,56 @@ pub(super) struct Acorn {
     tree: u64,
     id: WorldEntityId,
     key: alife_world::PhysicalTrackingKey,
+}
+
+// Keep the hill snapshot in Walk::before for the original pool Undo checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Lotus {
+    pad: u64,
+    root: [u32; 2],
+    progress: u32,
+    refill: bool,
+}
+
+impl Lotus {
+    fn check(self, w: &World, wet: bool) -> f32 {
+        let world = scene(w);
+        let v = world.village_snapshot();
+        let plant = v.pieces.get(&self.pad).unwrap_or_else(|| panic!("lost {self:?}"));
+        assert_eq!(plant.kind, "lotus_pad_bloom");
+        assert_eq!([plant.x, plant.z].map(f32::to_bits), self.root, "moved {self:?}");
+        assert_eq!(v.latest(), self.pad, "tending planted another piece beside {self:?}");
+        assert_eq!(world.island_water_at(plant.x, plant.z).is_some(), wet, "wrong water at {plant:?}");
+        let growth = v.progress(self.pad);
+        if !wet {
+            assert_eq!(growth, f32::from_bits(self.progress), "dry Lotus {} grew or reset", self.pad);
+        }
+        assert!(
+            growth < 1. && world.entity_id(&format!("village-fruit-{}", self.pad)).is_none(),
+            "premature bulb or maturity at {growth} for {self:?}"
+        );
+        growth
+    }
+
+    fn shot(self, w: &mut World, name: &'static str) {
+        let at = Vec2::from_array(self.root.map(f32::from_bits));
+        let (root, _, _) = w
+            .query::<(Entity, &Name, &GlobalTransform)>()
+            .iter(w)
+            .find(|(_, n, t)| n.as_str() == "lotus_pad_bloom" && t.translation().xz().distance(at) < 0.01)
+            .unwrap_or_else(|| panic!("{name}: missing Lotus {} at {at:?}", self.pad));
+        let mut todo = vec![root];
+        while let Some(e) = todo.pop() {
+            if w.get::<Mesh3d>(e).is_some() && w.get::<InheritedVisibility>(e).is_some_and(|v| v.get()) {
+                shot(w, name);
+                return;
+            }
+            if let Some(children) = w.get::<Children>(e) {
+                todo.extend(children.iter());
+            }
+        }
+        panic!("{name}: no visible Lotus mesh at {at:?}");
+    }
 }
 
 // Click the bottom of the visible landing tag, where its diamond points.
@@ -1390,7 +1450,121 @@ impl Walk {
                 assert!(scene(w).island_water_at(88., 195.).is_some());
                 let pad = scene(w).village_snapshot().latest() + 1;
                 c.click(c.at);
-                TendLotus(pad)
+                YoungLotus(pad)
+            }
+            YoungLotus(pad) => {
+                let v = scene(w).village_snapshot();
+                let plant = &v.pieces[&pad];
+                assert_eq!(c.button, Some(MouseButton::Left));
+                if v.progress(pad) < 0.25 {
+                    return wait;
+                }
+                let lotus = Lotus {
+                    pad,
+                    root: [plant.x, plant.z].map(f32::to_bits),
+                    progress: v.progress(pad).to_bits(),
+                    refill: false,
+                };
+                lotus.check(w, true);
+                // Release over the tray before the close-up moves the ground under the pointer.
+                c.button = None;
+                c.at = button(w, "Sculpt");
+                aim(w, ground(w, plant.x, plant.z), Vec3::new(0.2, 4.5, 3.));
+                SculptPond(lotus)
+            }
+            SculptPond(lotus) => {
+                c.click(button(w, "Sculpt"));
+                PondTools(lotus)
+            }
+            PondTools(lotus) => {
+                c.button = None;
+                if self.frames == 2 {
+                    c.at = button(w, "Raise");
+                    c.wheel = -1.;
+                }
+                if self.frames < 5 {
+                    return wait;
+                }
+                c.click(button(w, if lotus.refill { "Water" } else { "Drain" }));
+                PaintPond(lotus)
+            }
+            PaintPond(mut lotus) => {
+                c.button = None;
+                let [x, z] = lotus.root.map(f32::from_bits);
+                c.at = position(w, ground(w, x, z));
+                if self.frames < 3 {
+                    return wait;
+                }
+                // Drain acts before the frame's growth step. Include passive
+                // growth during the switch to Sculpt in the frozen reading.
+                let action = if lotus.refill { "Drag to add water" } else { "Drain clears water and springs" };
+                assert!(visible_hint(w, action), "missing {action:?} before painting {lotus:?}");
+                let progress = lotus.check(w, !lotus.refill);
+                if !lotus.refill {
+                    lotus.progress = progress.to_bits();
+                }
+                c.click(c.at);
+                ReturnToGrow(lotus)
+            }
+            ReturnToGrow(lotus) => {
+                c.button = None;
+                c.at = button(w, "Grow");
+                lotus.check(w, lotus.refill);
+                if self.frames < 2 {
+                    return wait;
+                }
+                c.click(c.at);
+                InspectLotus(lotus)
+            }
+            InspectLotus(lotus) => {
+                c.button = None;
+                let [x, z] = lotus.root.map(f32::from_bits);
+                c.at = position(w, ground(w, x, z));
+                let progress = lotus.check(w, lotus.refill);
+                if self.frames < 3 {
+                    return wait;
+                }
+                if lotus.refill {
+                    assert!(progress > f32::from_bits(lotus.progress), "Water did not restart {lotus:?}: {progress}");
+                    assert!(
+                        visible_hint(w, "Lotus / ") && visible_hint(w, "% grown\nHold to tend"),
+                        "missing wet Lotus hint after refill at {progress}"
+                    );
+                }
+                c.click(c.at);
+                HoldLotus(Lotus { progress: progress.to_bits(), ..lotus })
+            }
+            HoldLotus(lotus) => {
+                assert_eq!(c.button, Some(MouseButton::Left));
+                let progress = lotus.check(w, lotus.refill);
+                if !lotus.refill {
+                    if self.frames < 4 {
+                        return wait;
+                    }
+                    let percent = ((progress * 20.) as u8).min(19) * 5;
+                    let hint = format!("Lotus / Dry at {percent}%\nSculpt / Water or Spring");
+                    assert!(revisit::visible(w, |s| s == hint.as_str()), "expected {hint:?} while holding {lotus:?}");
+                    lotus.shot(w, "12-pool-lotus-dry");
+                    c.button = None;
+                    c.at = button(w, "Sculpt");
+                    SculptPond(Lotus { refill: true, ..lotus })
+                } else {
+                    if self.frames == 0 || progress < f32::from_bits(lotus.progress) + 0.08 {
+                        return wait;
+                    }
+                    assert!(
+                        visible_hint(w, "% grown\nKeep holding"),
+                        "missing resumed hold at {progress} for {lotus:?}"
+                    );
+                    eprintln!(
+                        "Lotus {} resumed from {:.2}% to {:.2}% under Grow",
+                        lotus.pad,
+                        f32::from_bits(lotus.progress) * 100.,
+                        progress * 100.
+                    );
+                    lotus.shot(w, "12-pool-lotus-resumed");
+                    TendLotus(lotus.pad)
+                }
             }
             TendLotus(pad) => {
                 let v = scene(w).village_snapshot();
@@ -1414,7 +1588,28 @@ impl Walk {
                 shot(w, "12-pool-lotus");
                 c.tap(KeyCode::ControlLeft);
                 c.tap(KeyCode::KeyZ);
-                RemovePool(pad, bulb)
+                UndoWater(pad, bulb)
+            }
+            UndoWater(pad, bulb) | UndoDrain(pad, bulb) => {
+                if self.frames == 0 && matches!(step, UndoWater(..)) {
+                    path_view(w);
+                }
+                if self.frames < 2 {
+                    return wait;
+                }
+                let v = scene(w).village_snapshot();
+                let plant = &v.pieces[&pad];
+                let wet = matches!(step, UndoDrain(..));
+                assert_eq!(scene(w).island_water_at(plant.x, plant.z).is_some(), wet, "{step:?}");
+                assert_eq!(v.progress(pad), 1., "water history rewound Lotus {pad}");
+                assert_eq!(scene(w).entity_id(&format!("village-fruit-{pad}")), Some(bulb), "{step:?}");
+                c.tap(KeyCode::ControlLeft);
+                c.tap(KeyCode::KeyZ);
+                if wet {
+                    RemovePool(pad, bulb)
+                } else {
+                    UndoDrain(pad, bulb)
+                }
             }
             RemovePool(pad, bulb) => {
                 if self.frames < 4 {
@@ -1811,10 +2006,61 @@ impl Walk {
                 let hit = grip.ground.unwrap();
                 assert!(hit.x < 82. && hit.xz().distance(feet(w, acorn.id).xz()) < 0.12);
                 shot(w, "12e-acorn-drag");
-                c.button = None;
-                Dropped(acorn, w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id))
+                let pose = feet(w, acorn.id).to_array().map(f32::to_bits);
+                let aim = c.at.to_array().map(f32::to_bits);
+                let selected = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id);
+                c.focus_change = Some(false);
+                InterruptedAcorn(acorn, pose, aim, selected)
+            }
+            InterruptedAcorn(acorn, pose, aim, selected) => {
+                assert!(paused(w) && scene(w).tick().raw() == self.entered);
+                assert_eq!(hand, Some(acorn.id), "focus or late release dropped the harvest");
+                assert_eq!(w.resource::<god_hand::HandInteraction>().held, hand);
+                assert_eq!(scene(w).entity(acorn.id).unwrap().tracking_key, acorn.key);
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id),
+                    selected
+                );
+                if self.frames <= 6 {
+                    assert_eq!(feet(w, acorn.id).to_array().map(f32::to_bits), pose, "refocus moved the harvest");
+                }
+                let landing = Vec2::from_array(aim.map(f32::from_bits));
+                match self.frames {
+                    0 => {
+                        c.at = landing + Vec2::X * 64.;
+                        c.focus_change = Some(true);
+                    }
+                    1 => {
+                        let scale =
+                            w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+                        let icon =
+                            w.query_filtered::<&bevy::ui::UiGlobalTransform, With<satchel::Bag>>().single(w).unwrap();
+                        c.at = icon.affine().transform_point2(Vec2::ZERO) / scale;
+                    }
+                    4 => {
+                        assert!(w.resource::<State>().captured && c.button == Some(MouseButton::Left));
+                        c.button = None; // delayed mouse-up over the bag
+                    }
+                    6 => {
+                        assert!(!dressing.satchel.contains_key(&acorn.id.raw()));
+                        assert!(!w.resource::<State>().drawer.open);
+                        shot(w, "12e-acorn-refocus");
+                        c.at = landing;
+                    }
+                    9 => {
+                        let grip = w.resource::<god_hand::HandInteraction>();
+                        assert_eq!(grip.placement_valid, Some(true));
+                        assert!(grip.ground.unwrap().xz().distance(feet(w, acorn.id).xz()) < 0.12);
+                        c.click(landing);
+                        c.release_in_frame = true;
+                        return Stage::Garden(Dropped(acorn, selected));
+                    }
+                    _ => {}
+                }
+                return wait;
             }
             Dropped(acorn, selected) => {
+                c.button = None;
                 let p = check_harvest(w, acorn);
                 // Landing is still under the cursor before any request to frame it.
                 assert!(position(w, p).distance(c.at) < 2., "unexpected focus or bad set-down at {p:?}");

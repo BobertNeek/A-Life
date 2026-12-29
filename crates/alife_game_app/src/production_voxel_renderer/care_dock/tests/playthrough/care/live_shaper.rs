@@ -35,6 +35,11 @@ pub(super) enum Step {
     Enter,
     Editor,
     Return,
+    RevisitStudio,
+    Away,
+    ExitStudio,
+    PausedOutside,
+    ResumeOutside,
     Reopen,
     Undo,
     Redo,
@@ -196,6 +201,11 @@ impl Walk {
                 | Enter
                 | Editor
                 | Return
+                | RevisitStudio
+                | Away
+                | ExitStudio
+                | PausedOutside
+                | ResumeOutside
                 | ReturnGarden
                 | AimPear
                 | PickPear
@@ -436,6 +446,57 @@ impl Walk {
                 }
                 assert!(!paused(w));
                 check_no_studio_ball(w, step);
+                let p = &self.before.as_ref().unwrap().pieces[&self.building];
+                c.click(position(w, ground(w, p.x, p.z) + Vec3::Y * 1.3));
+                RevisitStudio
+            }
+            RevisitStudio => {
+                c.button = None;
+                if self.frames < 8 || !w.resource::<bevy_ferracotta::StudioSession>().is_open() {
+                    return wait;
+                }
+                assert!(paused(w));
+                let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+                w.write_message(bevy::window::WindowFocused { window, focused: false });
+                Away
+            }
+            Away => {
+                assert!(paused(w) && w.resource::<bevy_ferracotta::StudioSession>().is_open());
+                assert_eq!(tick, self.entered);
+                if self.frames < 6 {
+                    return wait;
+                }
+                let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+                w.write_message(bevy::window::WindowFocused { window, focused: true });
+                ExitStudio
+            }
+            ExitStudio => {
+                assert!(paused(w) && w.resource::<bevy_ferracotta::StudioSession>().is_open());
+                if self.frames < 4 {
+                    return wait;
+                }
+                let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
+                c.click(Vec2::new(119., 44.) * (size.x / 1280.).min(size.y / 760.));
+                PausedOutside
+            }
+            PausedOutside => {
+                c.button = None;
+                assert!(paused(w), "leaving Studio cancelled the focus-loss pause");
+                assert_eq!(tick, self.entered);
+                if self.frames < 6 || w.resource::<bevy_ferracotta::StudioSession>().is_open() {
+                    return wait;
+                }
+                check_no_studio_ball(w, step);
+                shot(w, "37c-paused-after-focus-loss");
+                c.tap(KeyCode::Space);
+                ResumeOutside
+            }
+            ResumeOutside => {
+                if self.frames < 4 || tick <= self.entered {
+                    return wait;
+                }
+                assert!(!paused(w));
+                eprintln!("Studio returned to play normally, kept a focus-loss pause, then resumed on Space");
                 c.tap(KeyCode::F9);
                 Reopen
             }

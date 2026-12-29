@@ -67,6 +67,9 @@ pub(super) enum Step {
     InspectBio,
     ReadBio,
     CloseBio,
+    CompactShaper,
+    SelectShrine,
+    CloseShaper,
 }
 
 #[derive(Default)]
@@ -660,6 +663,37 @@ impl Walk {
                     return wait;
                 }
                 assert!(!w.resource::<status_hud::HudInput>().bio_lens_open);
+                assert_eq!(Some(selected_creature(w)), self.camera.cycled_to);
+                c.tap(KeyCode::F9);
+                CompactShaper
+            }
+            CompactShaper => {
+                if self.frames < 5 {
+                    return wait;
+                }
+                assert_eq!(size, Vec2::new(640., 360.));
+                assert!(w.resource::<shaper::Tray>().active());
+                live_shaper::pictures(w, &["Pavilion", "Shrine", "Kiln", "Studio", "Sundial", "Chime arch"]);
+                // The selected creature used to cover the leftmost cards here.
+                c.click(button(w, "Shrine"));
+                SelectShrine
+            }
+            SelectShrine => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert_eq!(Some(selected_creature(w)), self.camera.cycled_to);
+                assert!(revisit::visible(w, |s| s.contains("Shrine selected")));
+                shot(w, "33d-shaper-compact");
+                c.tap(KeyCode::F9);
+                CloseShaper
+            }
+            CloseShaper => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(!w.resource::<shaper::Tray>().active());
                 assert_eq!(Some(selected_creature(w)), self.camera.cycled_to);
                 set_display_scale(w, self.camera.display_scale);
                 return Stage::LiveShaper(live_shaper::Step::Resume);

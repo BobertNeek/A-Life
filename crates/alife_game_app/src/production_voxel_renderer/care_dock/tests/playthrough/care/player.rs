@@ -1002,6 +1002,7 @@ fn lift_leaves_portrait_follow_before_framing_the_starter_obstacle() {
     let mut app = App::new();
     app.add_plugins(bevy::input::InputPlugin)
         .add_message::<WindowEvent>()
+        .add_message::<bevy::window::WindowFocused>()
         .init_resource::<Controls>()
         .insert_resource(Fvr03ProductionVoxelSelectionResource { selected: None, hovered: None })
         .insert_resource(Fvr04ProductionCreatureFollowResource {

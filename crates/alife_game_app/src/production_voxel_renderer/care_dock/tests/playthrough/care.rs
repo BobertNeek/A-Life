@@ -29,6 +29,8 @@ const SEED: u64 = 1797992995685;
 struct Controls {
     at: Vec2,
     repress_right: bool,
+    focus_change: Option<bool>,
+    release_in_frame: bool,
     drag_to: Option<Vec2>,
     button: Option<MouseButton>,
     wheel: f32,
@@ -52,7 +54,7 @@ fn send_input(
     mut controls: ResMut<Controls>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     mut last: Local<(Option<MouseButton>, Vec<KeyCode>, Option<Vec2>)>,
-    mut events: MessageWriter<WindowEvent>,
+    (mut events, mut focus): (MessageWriter<WindowEvent>, MessageWriter<bevy::window::WindowFocused>),
     mut mouse: MessageWriter<MouseButtonInput>,
     mut wheel: MessageWriter<bevy::input::mouse::MouseWheel>,
     mut keys: MessageWriter<KeyboardInput>,
@@ -60,7 +62,13 @@ fn send_input(
     let (window, mut primary) = windows.single_mut().unwrap();
     let w = primary.bypass_change_detection();
     assert!(!w.visible);
-    w.focused = true;
+    let changed = controls.focus_change.take();
+    w.focused = changed.unwrap_or(true);
+    if let Some(focused) = changed {
+        let event = bevy::window::WindowFocused { window, focused };
+        events.write(WindowEvent::WindowFocused(event.clone()));
+        focus.write(event);
+    }
     if std::mem::take(&mut controls.repress_right) {
         assert_eq!(last.0.take(), Some(MouseButton::Right));
         assert_eq!(controls.button, Some(MouseButton::Right));
@@ -94,6 +102,13 @@ fn send_input(
             }
         }
         last.0 = controls.button;
+    }
+    if std::mem::take(&mut controls.release_in_frame) {
+        let button = controls.button.take().unwrap();
+        let up = MouseButtonInput { button, state: ButtonState::Released, window };
+        events.write(WindowEvent::MouseButtonInput(up));
+        mouse.write(up);
+        last.0 = None;
     }
     // Reproduce a short press and drag delivered in the same window update.
     // The window exposes the end point. Only the ordered events have both.
