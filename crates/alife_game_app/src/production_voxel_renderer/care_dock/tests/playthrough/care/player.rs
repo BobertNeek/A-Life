@@ -32,6 +32,7 @@ pub(super) enum Step {
     Composer,
     Type,
     Send,
+    Say,
     Listen,
     Spoken,
     CheckHearing,
@@ -469,10 +470,18 @@ impl Walk {
                 );
                 assert!(!revisit::visible(w, |s| s == "Food placed"), "apple tooltip covers the draft");
                 shot(w, "04-speech");
-                c.tap(KeyCode::Enter);
+                c.at = button(w, "Say");
+                Say
+            }
+            Say => {
+                assert!(paused(w));
+                c.click(button(w, "Say"));
                 Listen
             }
             Listen => {
+                if c.button.take().is_some() {
+                    c.at = apple_button(w);
+                }
                 let Some(emitted) = self.utterance.as_ref() else {
                     let Some((uid, source)) = w.resource::<ProductionConversationLineageUiState>().last_player_emission
                     else {

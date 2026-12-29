@@ -313,7 +313,7 @@ pub(super) fn advance(walk: &Walk, step: Step, w: &mut World, c: &mut Controls, 
             assert!(scene(w).ecology().orchard_beds.contains(&bed), "visit tended the bed");
             assert!(!w.resource::<Fvr04ProductionCreatureFollowResource>().enabled);
             shot(w, "53-bed-selected");
-            return Stage::Done;
+            return super::boat::begin(w);
         }
     };
     Stage::LiveShaper(live_shaper::Step::Chime(Step { phase: next, ..step }))

@@ -2051,6 +2051,14 @@ impl Walk {
                         let grip = w.resource::<god_hand::HandInteraction>();
                         assert_eq!(grip.placement_valid, Some(true));
                         assert!(grip.ground.unwrap().xz().distance(feet(w, acorn.id).xz()) < 0.12);
+                        c.tap(KeyCode::F9);
+                    }
+                    12 => {
+                        assert!(!w.resource::<shaper::Tray>().active());
+                        assert!(
+                            revisit::visible(w, |s| s == "Shaper needs a free hand. Click clear ground to set down.")
+                        );
+                        shot(w, "12e-free-hand");
                         c.click(landing);
                         c.release_in_frame = true;
                         return Stage::Garden(Dropped(acorn, selected));
@@ -2075,6 +2083,8 @@ impl Walk {
                     w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.and_then(|s| s.stable_id),
                     selected
                 );
+                assert!(!w.resource::<shaper::Tray>().active());
+                assert!(!revisit::visible(w, |s| s.starts_with("Shaper needs a free hand.")));
                 assert!(revisit::visible(w, |s| s == "Hearth acorn set down. Resume to watch."));
                 assert!(revisit::visible(w, |s| s == "Find acorn"));
                 shot(w, "12f-acorn-down");

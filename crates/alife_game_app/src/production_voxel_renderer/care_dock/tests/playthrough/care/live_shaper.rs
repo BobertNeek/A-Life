@@ -2,6 +2,7 @@
 //! Check actual projected meshes on screen, independently of save state.
 use super::*;
 
+mod boat;
 mod canopy;
 mod chime;
 
@@ -58,6 +59,7 @@ pub(super) enum Step {
     BagPear(WorldEntityId),
     Canopy(canopy::Step),
     Chime(chime::Step),
+    Boat(boat::Step),
 }
 
 pub(super) fn pictures(w: &mut World, labels: &[&str]) {
@@ -212,6 +214,7 @@ impl Walk {
                 | BagPear(_)
                 | Canopy(_)
                 | Chime(_)
+                | Boat(_)
         ) {
             assert!(!paused(w));
             assert_eq!(
@@ -723,6 +726,7 @@ impl Walk {
             }
             Canopy(phase) => return canopy::advance(self, phase, w, c, tick),
             Chime(phase) => return chime::advance(self, phase, w, c, tick),
+            Boat(phase) => return boat::advance(self, phase, w, c, tick),
         };
         Stage::LiveShaper(next)
     }

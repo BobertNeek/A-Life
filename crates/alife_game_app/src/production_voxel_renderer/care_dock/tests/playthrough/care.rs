@@ -267,6 +267,11 @@ enum Stage {
     Revisit(revisit::Step),
     Navigate(navigate::Step),
     LiveShaper(live_shaper::Step),
+    MenuForQuit,
+    ClickQuit,
+    QuitWarning,
+    Stay,
+    ConfirmStay,
     Done,
 }
 
@@ -295,6 +300,7 @@ struct Walk {
     remaining: u64,
     shots: usize,
     sapling: sapling::Probe,
+    profile_lock: Option<std::fs::File>,
     // Collect independent visual failures through the last capture. Actions,
     // authority and save checks still fail immediately on an invalid state.
     missed_cues: Vec<&'static str>,
@@ -535,6 +541,70 @@ impl Walk {
             Revisit(step) => self.revisit(step, w, c, tick),
             Navigate(step) => self.navigate(step, w, c, tick),
             LiveShaper(step) => self.live_shaper(step, w, c, tick),
+            MenuForQuit => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(paused(w));
+                c.tap(KeyCode::Escape);
+                ClickQuit
+            }
+            ClickQuit => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert!(menu::is_open(w.resource::<menu::MenuState>()));
+                c.at = button(w, "Quit");
+                if self.frames < 6 {
+                    return wait;
+                }
+                let ux = w.resource::<Fvr05ProductionUxStateResource>();
+                let path = ux.ui_settings_path.with_added_extension("lock");
+                assert_eq!(path.parent().unwrap(), w.resource::<Run>().folder);
+                let lock = std::fs::File::options().read(true).write(true).open(path).unwrap();
+                lock.try_lock().unwrap();
+                self.profile_lock = Some(lock);
+                c.click(c.at);
+                QuitWarning
+            }
+            QuitWarning => {
+                c.button = None;
+                if self.frames < 6 {
+                    return wait;
+                }
+                assert_eq!(tick, self.entered);
+                assert!(menu::quit_captures_input(w.resource::<menu::MenuState>()));
+                let ux = w.resource::<Fvr05ProductionUxStateResource>();
+                assert!(ux.last_error.as_deref().is_some_and(|e| e.contains("Another session is saving this profile")));
+                assert!(w
+                    .query::<(&Text, &InheritedVisibility)>()
+                    .iter(w)
+                    .any(|(t, v)| v.get() && t.0.starts_with("Save file busy") && t.0.contains("Quitting")));
+                assert!(button(w, "Retry save and quit").is_finite());
+                c.at = button(w, "Stay in game");
+                shot(w, "57-quit-file-busy");
+                drop(self.profile_lock.take().unwrap());
+                Stay
+            }
+            Stay => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                c.click(button(w, "Stay in game"));
+                ConfirmStay
+            }
+            ConfirmStay => {
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                assert_eq!(tick, self.entered);
+                assert!(paused(w) && menu::is_open(w.resource::<menu::MenuState>()));
+                assert!(!menu::quit_captures_input(w.resource::<menu::MenuState>()));
+                assert!(button(w, "Quit").is_finite());
+                shot(w, "58-stayed-in-game");
+                Done
+            }
             Done => {
                 let captures = &w.resource::<Run>().captures;
                 if !captures.iter().all(|p| p.metadata().is_ok_and(|m| m.len() > 0)) {
