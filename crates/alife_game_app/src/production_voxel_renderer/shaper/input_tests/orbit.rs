@@ -68,6 +68,57 @@ fn batched_drag_preserves_move_and_ramp_then_click_cancels_only_one_step() {
 }
 
 #[test]
+fn path_release_then_orbit_keeps_the_strip_but_an_overlap_still_cancels() {
+    let world = island_world();
+    for overlap in [true, false] {
+        let mut app = path_app(86., true);
+        left_edge(app.world_mut(), true);
+        app.update();
+        let w = app.world_mut();
+        let from = w.resource::<Tray>().queued.unwrap().0;
+        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        let (window, mut win) = w.query::<(Entity, &mut Window)>().single_mut(w).unwrap();
+        let start = win.cursor_position().unwrap();
+        let lift = start + Vec2::X * 85.;
+        let end = lift + Vec2::X * 100.;
+        win.set_cursor_position(Some(end));
+        let moved =
+            |from, position| WindowEvent::CursorMoved(CursorMoved { window, position, delta: Some(position - from) });
+        let right =
+            |state| WindowEvent::MouseButtonInput(MouseButtonInput { window, button: MouseButton::Right, state });
+        w.write_message(moved(start, lift));
+        if !overlap {
+            left_edge(w, false);
+        }
+        w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+        w.write_message(right(ButtonState::Pressed));
+        if overlap {
+            left_edge(w, false);
+        }
+        w.write_message(moved(lift, end));
+        w.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Right);
+        w.write_message(right(ButtonState::Released));
+        app.update();
+
+        let mut t = app.world_mut().resource_mut::<Tray>();
+        assert_eq!(t.open, !overlap);
+        assert!(!t.down && t.right.is_none());
+        assert_eq!(t.turn_sample(Some(end)), (!overlap).then_some((lift, end)));
+        let batch = t.actions(&world);
+        if overlap {
+            assert!(batch.is_empty());
+            continue;
+        }
+        let [Shape::Path { tool: Brush::Soil, start, end, .. }] = batch.as_slice() else {
+            panic!("expected one path, got {batch:?}");
+        };
+        assert_eq!(*start, from.xz().to_array());
+        assert!(end[0] > 91. && end[0] < 95., "orbit extended the strip to {end:?}");
+        assert!(t.actions(&world).is_empty());
+    }
+}
+
+#[test]
 fn a_drag_started_on_the_tray_or_with_shift_cannot_turn_or_cancel() {
     for shift in [false, true] {
         let mut app = path_app(92., true);

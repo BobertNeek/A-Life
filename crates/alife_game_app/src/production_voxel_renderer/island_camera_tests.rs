@@ -469,6 +469,50 @@ fn parked_edge_and_interrupted_drags_cannot_steal_the_camera() {
 
 #[cfg(feature = "production-voxel-frontend")]
 #[test]
+fn shaper_orbit_after_path_lift_in_the_same_update_turns_through_release() {
+    use bevy::{
+        input::{mouse::MouseButtonInput, ButtonState},
+        window::WindowEvent,
+    };
+    let mut app = shaper::input_tests::path_app(92., true);
+    app.init_resource::<Time>()
+        .insert_resource(camera_scene(ProductionFrontendProfileId::Balanced1080p))
+        .insert_resource(Fvr04ProductionCreatureFollowResource { enabled: false, target_stable_id: None })
+        .add_systems(PostUpdate, camera_navigation::pan_camera);
+    let w = app.world_mut();
+    let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+    let camera = w.query_filtered::<Entity, With<Fvr03ProductionVoxelCamera>>().single(w).unwrap();
+    let pose = Transform::from_xyz(92., 32., 215.).looking_at(Vec3::new(92., 0., 195.), Vec3::Y);
+    w.entity_mut(camera).insert(pose);
+    let edge = |w: &mut World, button, state: ButtonState| {
+        let mut mouse = w.resource_mut::<ButtonInput<MouseButton>>();
+        if state.is_pressed() {
+            mouse.press(button);
+        } else {
+            mouse.release(button);
+        }
+        w.write_message(WindowEvent::MouseButtonInput(MouseButtonInput { window, button, state }));
+    };
+    edge(w, MouseButton::Left, ButtonState::Pressed);
+    app.update();
+    let w = app.world_mut();
+    w.resource_mut::<ButtonInput<MouseButton>>().clear();
+    edge(w, MouseButton::Left, ButtonState::Released);
+    edge(w, MouseButton::Right, ButtonState::Pressed);
+    app.update();
+    let w = app.world_mut();
+    assert!(w.resource::<shaper::Tray>().active());
+    assert_eq!(w.get::<Transform>(camera), Some(&pose));
+    w.resource_mut::<ButtonInput<MouseButton>>().clear();
+    w.get_mut::<Window>(window).unwrap().set_cursor_position(Some(Vec2::new(720., 360.)));
+    edge(w, MouseButton::Right, ButtonState::Released);
+    app.update();
+    assert_ne!(app.world().get::<Transform>(camera).unwrap().rotation, pose.rotation);
+    assert!(app.world().resource::<shaper::Tray>().active());
+}
+
+#[cfg(feature = "production-voxel-frontend")]
+#[test]
 fn shaper_orbit_uses_the_world_pivot_across_worker_frames_and_stops_at_the_hud() {
     let mut app = shaper::input_tests::path_app(92., true);
     app.init_resource::<Time>()

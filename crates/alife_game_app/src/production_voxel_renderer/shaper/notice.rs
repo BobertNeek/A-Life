@@ -43,6 +43,7 @@ pub(crate) struct Notice {
 
 enum Kind {
     Workshop,
+    Carry(WorldEntityId, &'static str),
     History,
     Placement { tool: Tool, blocked: Option<BlockedPlacement> },
     StudioBall { ball: WorldEntityId, action: String, hints: bool },
@@ -50,6 +51,12 @@ enum Kind {
 
 pub(crate) fn show(commands: &mut Commands, label: impl Into<String>) {
     enqueue(commands, label.into(), Kind::Workshop);
+}
+
+pub(super) fn carry(commands: &mut Commands, hand: Option<&god_hand::HandInteraction>) {
+    let Some(hand) = hand else { return };
+    let (Some(id), Some(hint)) = (hand.held, hand.carry_hint()) else { return };
+    enqueue(commands, format!("Shaper needs a free hand. {hint}"), Kind::Carry(id, hint));
 }
 
 pub(super) fn history(commands: &mut Commands, label: &str) {
@@ -106,8 +113,11 @@ fn shortcut(world: &mut World, kind: &Kind, label: &mut String) -> Option<Weak<C
 
 fn enqueue(commands: &mut Commands, mut label: String, kind: Kind) {
     commands.queue(move |world: &mut World| {
-        let old = world.query_filtered::<Entity, With<Notice>>().iter(world).next();
-        if let Some(e) = old {
+        let existing = world.query::<(Entity, &Notice)>().iter(world).next();
+        if let Some((e, old)) = existing {
+            if matches!(kind, Kind::Carry(..)) && matches!(old.kind, Kind::Workshop) {
+                return;
+            }
             world.despawn(e);
         }
         let form = shortcut(world, &kind, &mut label);
@@ -274,6 +284,8 @@ pub(in crate::production_voxel_renderer) fn fade(
     ctx: StudioContext,
     mut notices: Query<(Entity, &mut Notice)>,
     workshop: Res<hearthling::ferracotta::kiln::Kiln>,
+    studio: Option<Res<bevy_ferracotta::StudioSession>>,
+    save: Option<Res<save_feedback::SaveFeedbackState>>,
 ) {
     let tray = &ctx.tray;
     for (e, mut n) in &mut notices {
@@ -281,6 +293,21 @@ pub(in crate::production_voxel_renderer) fn fade(
         // A station notice hides the care banner. Give it back as soon as
         // the player follows the guide, picks something up or switches tools.
         let superseded = match &n.kind {
+            Kind::Carry(id, hint) => {
+                tray.active()
+                    || ctx.hand.as_ref().is_none_or(|h| h.held != Some(*id) || h.carry_hint() != Some(*hint))
+                    || ctx
+                        .ux
+                        .as_ref()
+                        .is_some_and(|u| u.show_help || save_feedback::is_save_failure_action(&u.last_action))
+                    || save.as_ref().is_some_and(|s| s.kind == save_feedback::SaveBannerKind::Failed)
+                    || ctx.menu.as_deref().is_some_and(|m| {
+                        menu::captures_input_state(m) || menu::is_captured(m) || menu::quit_captures_input(m)
+                    })
+                    || ctx.speech.as_ref().is_some_and(|s| s.blocks_world_shortcuts())
+                    || ctx.dock.as_ref().is_some_and(|d| d.picker_open())
+                    || studio.as_deref().is_some_and(bevy_ferracotta::StudioSession::is_open)
+            }
             Kind::Workshop => {
                 tray.active()
                     || ctx.ux.as_ref().is_some_and(|u| u.show_help)

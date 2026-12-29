@@ -1181,6 +1181,7 @@ fn input(
     mut follow: Option<ResMut<Fvr04ProductionCreatureFollowResource>>,
     hand: Option<Res<god_hand::HandInteraction>>,
     mut travel: camera_navigation::CameraTravel,
+    mut commands: Commands,
 ) {
     let Ok((window, win)) = windows.single() else {
         t.interrupt();
@@ -1229,7 +1230,22 @@ fn input(
         let painting = matches!(t.tool, Tool::Brush(_) | Tool::Grow(_));
         let mut edge_shift = None;
         let mut closed_drag = None;
-        let press_at = if right {
+        // A stroke can end and an orbit start in one update. ButtonInput
+        // alone can't distinguish that sequence from a two-button cancel.
+        let left = mouse.pressed(MouseButton::Left);
+        let released_before_turn =
+            right_down && t.right.is_none() && !pressed && !left && mouse.just_released(MouseButton::Left) && {
+                let mut edges = frame_events.iter().filter_map(|event| match event {
+                    bevy::window::WindowEvent::MouseButtonInput(b)
+                        if b.window == window && matches!(b.button, MouseButton::Left | MouseButton::Right) =>
+                    {
+                        Some((b.button, b.state.is_pressed()))
+                    }
+                    _ => None,
+                });
+                edges.next() == Some((MouseButton::Left, false)) && edges.next() == Some((MouseButton::Right, true))
+            };
+        let press_at = if right && !released_before_turn {
             None
         } else if t.open && painting && (pressed || mouse.just_released(MouseButton::Left)) {
             // Grow and Paths finish with the last held modifier. Only Sculpt
@@ -1262,7 +1278,6 @@ fn input(
         } else {
             None
         };
-        let left = mouse.pressed(MouseButton::Left);
         let finishing = !left
             && !pressed
             && t.down
@@ -1270,7 +1285,16 @@ fn input(
             && painting
             && t.tool != Tool::Brush(Brush::Ramp)
             && (t.last.is_some() || t.queued.is_some());
+        use crate::player_settings::GameAction::ToggleShaper;
+        let settings = settings.as_deref();
         if policy.held_object {
+            // A blocked shortcut must leave the Hand's click or drag intact.
+            if !t.open
+                && !ux_input::system_chord(&keys)
+                && settings_runtime::is_action_just_pressed(settings, &keys, ToggleShaper)
+            {
+                notice::carry(&mut commands, hand.as_deref());
+            }
             t.clear_gestures();
             return;
         }
@@ -1280,8 +1304,6 @@ fn input(
                 t.reset();
             }
         }
-        use crate::player_settings::GameAction::ToggleShaper;
-        let settings = settings.as_deref();
         t.toggle_key = settings.map_or("F9", |s| s.first_key_label(ToggleShaper));
         // While editing, rotate, grid and brush size keep their local meanings.
         // The close button and Escape are always available in that case.
@@ -1307,7 +1329,9 @@ fn input(
         if !right {
             t.right = None;
         }
-        let abort = (right_down || t.right.is_some()) && (pressed || left || mouse.just_released(MouseButton::Left));
+        let abort = !released_before_turn
+            && (right_down || t.right.is_some())
+            && (pressed || left || mouse.just_released(MouseButton::Left));
         if t.open && (keys.clear_just_pressed(KeyCode::Escape) || abort) {
             if abort {
                 mouse.clear_just_pressed(MouseButton::Left);
@@ -1399,7 +1423,16 @@ fn input(
             && stroke_interrupted(&frame_events, window, pressed, |at| {
                 layout.iter().any(|tile| tile.rect.contains(at / scale)) || over_control_at(at)
             });
-        if hit.is_some() || (t.open && over_control) || (interrupted && !pressed) {
+        // On resize or DPI change the tray already uses the new window, but
+        // the camera catches up in PostUpdate. An old card can now be grass.
+        let stale_view = t.open
+            && pointer.view.single().is_ok_and(|(camera, _)| {
+                camera.logical_target_size().is_some_and(|size| !size.abs_diff_eq(win.size(), 0.01))
+            });
+        if stale_view && pressed && hit.is_none() && !over_control {
+            notice::history(&mut commands, "View changed. Click again.");
+        }
+        if hit.is_some() || (t.open && over_control) || stale_view || (interrupted && !pressed) {
             t.block = true;
             t.pointer = None;
             t.preview = None;

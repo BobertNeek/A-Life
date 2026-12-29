@@ -169,6 +169,90 @@ fn a_compact_picker_owns_the_shaper_corner_until_closed() {
 }
 
 #[test]
+fn held_shaper_shortcut_explains_the_satchel_click_without_taking_it_or_retrying() {
+    let mut scene = island_world();
+    let (mut tray, _, _) = plant_clear(&mut scene, "hearth_oak");
+    advance_grow(&mut tray, &mut scene, 1.6);
+    let acorn = tray.landing().unwrap().id;
+    scene.begin_player_hold(acorn).unwrap();
+    scene.store_held_item(acorn).unwrap();
+    scene.take_stored_item(acorn, None).unwrap();
+
+    let mut app = app();
+    app.init_resource::<god_hand::HandInteraction>().add_systems(Update, notice::fade.after(input));
+    let w = app.world_mut();
+    w.resource_mut::<god_hand::HandInteraction>().pin(scene.player_held_object().unwrap());
+    w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F9);
+    app.update();
+    let w = app.world_mut();
+    assert_eq!(w.query::<&Text>().single(w).unwrap().0, "Shaper needs a free hand. Click clear ground to set down.");
+    assert_eq!(w.resource::<god_hand::HandInteraction>().held, Some(acorn));
+    assert!(!w.resource::<Tray>().captured());
+
+    // The Hand owns the next click even with F9 still down.
+    w.resource_mut::<ButtonInput<KeyCode>>().clear();
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    app.update();
+    let w = app.world_mut();
+    assert!(!w.resource::<Tray>().captured());
+    assert!(w.resource::<ButtonInput<MouseButton>>().just_pressed(MouseButton::Left));
+    assert_eq!(scene.release_player_hold().unwrap(), Some(acorn));
+    w.resource_mut::<god_hand::HandInteraction>().stored();
+    w.resource_mut::<ButtonInput<MouseButton>>().reset_all();
+    app.update();
+    let w = app.world_mut();
+    assert!(!w.resource::<Tray>().captured());
+    assert!(w.query::<&notice::Notice>().iter(w).next().is_none());
+    let mut keys = w.resource_mut::<ButtonInput<KeyCode>>();
+    keys.release(KeyCode::F9);
+    keys.press(KeyCode::F9);
+    app.update();
+    assert!(app.world().resource::<Tray>().active());
+}
+
+#[test]
+fn held_shaper_shortcut_respects_remaps_chords_and_save_errors_during_a_drag() {
+    use crate::player_settings::{BindableKey, BindingSlotIndex::Primary, GameAction};
+    let mut app = app();
+    let mut settings = settings_runtime::tests::test_state(std::path::Path::new("."));
+    settings.draft.kbm.rebind_key(GameAction::ToggleShaper, Primary, BindableKey::KeyC);
+    app.insert_resource(settings)
+        .init_resource::<god_hand::HandInteraction>()
+        .init_resource::<save_feedback::SaveFeedbackState>()
+        .add_systems(Update, notice::fade.after(input));
+    let id = WorldEntityId(7);
+    app.world_mut().resource_mut::<god_hand::HandInteraction>().held = Some(id);
+    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    let press = |app: &mut App, key, ctrl| {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        if ctrl {
+            keys.press(KeyCode::ControlLeft);
+        }
+        keys.press(key);
+        app.update();
+        let w = app.world_mut();
+        assert!(!w.resource::<Tray>().captured());
+        assert_eq!(w.resource::<god_hand::HandInteraction>().held, Some(id));
+        assert!(w.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left));
+        w.query::<&Text>().iter(w).next().map(|t| t.0.clone())
+    };
+    assert_eq!(press(&mut app, KeyCode::F9, false), None);
+    assert_eq!(press(&mut app, KeyCode::KeyC, true), None);
+    app.init_resource::<ProductionConversationLineageUiState>();
+    app.world_mut().resource_mut::<ProductionConversationLineageUiState>().open_player_speech_input();
+    assert_eq!(press(&mut app, KeyCode::KeyC, false), None);
+    app.world_mut().remove_resource::<ProductionConversationLineageUiState>();
+    let hint = press(&mut app, KeyCode::KeyC, false).unwrap();
+    assert_eq!(hint, "Shaper needs a free hand. Release over clear ground to set down.");
+    app.world_mut()
+        .resource_mut::<save_feedback::SaveFeedbackState>()
+        .mark_failed("Quit save failed", Some("disk full"));
+    assert_eq!(press(&mut app, KeyCode::KeyC, false), None);
+    assert_eq!(app.world().resource::<save_feedback::SaveFeedbackState>().kind, save_feedback::SaveBannerKind::Failed);
+}
+
+#[test]
 fn shaper_follows_both_bound_keys_and_leaves_the_previous_key_for_care() {
     use crate::player_settings::{BindableKey, BindingSlotIndex::*, GameAction};
     let mut app = app();
@@ -667,6 +751,112 @@ fn fast_build_tap_uses_the_valid_preview_even_if_the_pointer_ends_over_undo() {
     assert_eq!(village.pieces[&id].kind, p.kind);
     assert!(village.forming.contains_key(&id));
     assert_eq!(tray.undo.len(), 1);
+}
+
+#[test]
+fn shaper_resize_and_dpi_never_turn_a_page_press_into_a_build() {
+    use bevy::{
+        camera::RenderTargetInfo,
+        window::{CursorMoved, WindowEvent, WindowResolution},
+    };
+
+    let next = |t: &Tray, size| {
+        tray::layout(t, size).into_iter().find(|b| b.action == Some(Action::Page)).unwrap().rect.center()
+    };
+    let tap = |w: &mut World, at| {
+        let (window, mut win) = w.query::<(Entity, &mut Window)>().single_mut(w).unwrap();
+        win.set_cursor_position(Some(at));
+        w.write_message(WindowEvent::CursorMoved(CursorMoved { window, position: at, delta: None }));
+        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        left_edge(w, true);
+        left_edge(w, false);
+    };
+    for scale in [1.0_f32, 2.] {
+        let mut scene = island_world();
+        let mut app = path_app(92., true);
+        let w = app.world_mut();
+        let p = aim_studio(w, &scene);
+        let tool = w.resource::<Tray>().tool;
+        // Same compact tray, either enlarge the window or go from 200% to
+        // 100% on the same physical target. The aspect ratio stays 16:9.
+        let small = Vec2::new(640., 360.);
+        let large = Vec2::new(1280., 720.);
+        let physical_size = (small * scale).as_uvec2();
+        let camera = w.query_filtered::<Entity, With<Fvr03ProductionVoxelCamera>>().single(w).unwrap();
+        w.get_mut::<Camera>(camera).unwrap().computed.target_info =
+            Some(RenderTargetInfo { physical_size, scale_factor: scale });
+        let mut win = w.query::<&mut Window>().single_mut(w).unwrap();
+        win.resolution = WindowResolution::new(physical_size.x, physical_size.y).with_scale_factor_override(scale);
+        assert_eq!(win.size(), small);
+        let arrow = next(w.resource::<Tray>(), small);
+        assert!(!tray::layout(w.resource::<Tray>(), large).iter().any(|b| b.rect.contains(arrow)));
+        tap(w, arrow);
+        // A new client size is visible to Update before the camera refresh.
+        w.query::<&mut Window>().single_mut(w).unwrap().resolution = (1280, 720).into();
+        app.update();
+        let t = app.world().resource::<Tray>();
+        assert!(t.queued.is_none() && t.pending.is_none(), "page press reached the world at {scale}x");
+        assert!(t.block && t.preview.is_none() && t.pointer.is_none());
+        assert_eq!((t.page, t.tool), (0, tool));
+
+        let w = app.world_mut();
+        assert_eq!(w.query::<&Text>().single(w).unwrap().0, "View changed. Click again.");
+        w.get_mut::<Camera>(camera).unwrap().computed.target_info =
+            Some(RenderTargetInfo { physical_size: large.as_uvec2(), scale_factor: 1. });
+        let arrow = next(w.resource::<Tray>(), large);
+        tap(w, arrow);
+        app.update();
+        let t = app.world().resource::<Tray>();
+        assert_eq!((t.page, t.tool), (1, tool));
+        assert!(t.block && t.queued.is_none());
+
+        let w = app.world_mut();
+        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        w.query::<&mut Window>().single_mut(w).unwrap().set_cursor_position(Some(large * 0.5));
+        app.update();
+        let mut t = app.world_mut().resource_mut::<Tray>();
+        let at = t.pointer.expect("ground after resize");
+        assert!(at.xz().distance(Vec2::new(p.x, p.z)) < 0.01);
+        t.aim(&scene, at, false, false);
+        let (preview, true) = t.preview.clone().unwrap() else { panic!("expected a legal Studio") };
+        assert_eq!(preview.kind, p.kind);
+
+        tap(app.world_mut(), large * 0.5);
+        app.update();
+        let mut t = app.world_mut().resource_mut::<Tray>();
+        let actions = t.actions(&scene);
+        assert!(matches!(actions.as_slice(), [Shape::Place(piece, None)] if piece == &preview));
+        t.record(scene.shape_island(actions.into_iter().next().unwrap()).unwrap());
+        assert!(t.actions(&scene).is_empty());
+        assert_eq!(t.undo.len(), 1);
+    }
+}
+
+#[test]
+fn resized_shaper_never_applies_a_stale_erase_or_stroke_press() {
+    for remove in [false, true] {
+        let mut app = path_app(92., true);
+        let w = app.world_mut();
+        if remove {
+            w.resource_mut::<Tray>().act(Action::Tool(Tool::Remove));
+        }
+        // The camera still describes the old 1280x720 view. This point is
+        // valid ground in either window but the two rays differ.
+        w.query::<&mut Window>().single_mut(w).unwrap().resolution = (1600, 900).into();
+        w.query::<&mut Window>().single_mut(w).unwrap().set_cursor_position(Some(Vec2::new(640., 360.)));
+        left_edge(w, true);
+        app.update();
+        let t = app.world().resource::<Tray>();
+        assert!(t.block && !t.down && t.pointer.is_none());
+        assert!(t.queued.is_none() && t.pending.is_none() && !t.stroke);
+        let w = app.world_mut();
+        assert_eq!(w.query::<&Text>().single(w).unwrap().0, "View changed. Click again.");
+        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        left_edge(w, false);
+        app.update();
+        let t = app.world().resource::<Tray>();
+        assert!(t.queued.is_none() && t.pending.is_none() && t.release.is_none());
+    }
 }
 
 #[test]
