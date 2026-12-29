@@ -70,6 +70,12 @@ fn produce(kind: &str) -> Option<FoodVariety> {
         _ => return None,
     })
 }
+// Both labels occupy the same plant's fruit slot. Only the original drop
+// belongs to the design. A stored item may still carry either label.
+fn produce_source(label: &str) -> Option<u64> {
+    label.strip_prefix("village-fruit-").or_else(|| label.strip_prefix("village-picked-"))?.parse().ok()
+}
+
 fn authored(kind: &str) -> Option<&'static crate::island_dressing::IslandPlacement> {
     island_dressing().iter().find(|r| r.kind == kind)
 }
@@ -623,6 +629,38 @@ impl HeadlessWorld {
             },
         )
     }
+    fn relabel_produce(&mut self, fruit: WorldEntityId, mut name: String) {
+        while self.labels.contains_key(&name) {
+            name.push('-');
+        }
+        let object = self.objects.get_mut(&fruit.raw()).unwrap();
+        self.labels.remove(&object.label);
+        self.labels.insert(name.clone(), fruit);
+        object.label = name;
+    }
+
+    // Record the transfer on successful set-down, including the release
+    // inside store_held_item. A failed pickup never changes ownership.
+    pub(in crate::headless) fn mark_picked_produce(&mut self, fruit: WorldEntityId) {
+        let Some(o) = self.entity(fruit).filter(|o| o.kind == WorldObjectKind::Food) else { return };
+        let Some(id) = o.label.strip_prefix("village-fruit-").and_then(|s| s.parse::<u64>().ok()) else { return };
+        if self.village().is_some_and(|v| v.pieces.contains_key(&id)) {
+            self.relabel_produce(fruit, format!("village-picked-{id}"));
+        }
+    }
+
+    fn picked_produce(&self, id: u64) -> Option<WorldEntityId> {
+        self.entity_id(&format!("village-picked-{id}")).filter(|&fruit| self.island_food(fruit).is_some())
+    }
+
+    pub(super) fn produce_slot_taken(&self, label: &str) -> bool {
+        produce_source(label).is_some_and(|id| {
+            self.village().is_none_or(|v| !v.pieces.contains_key(&id))
+                || self.entity_id(&format!("village-fruit-{id}")).is_some()
+                || self.picked_produce(id).is_some()
+        })
+    }
+
     pub fn restore_village(&mut self, design: Arc<Village>) -> Result<(), &'static str> {
         if self.island_dressing_state().is_none_or(|s| s.editing_ball.is_some()) || self.player_held_object().is_some()
         {
@@ -716,6 +754,16 @@ impl HeadlessWorld {
                 if self.entity(fruit).is_some_and(|o| o.carried_by.is_none() && !o.consumed) {
                     self.editor_remove_object(fruit)?;
                 }
+            }
+            // Undo can reuse a piece number. A harvest must neither be
+            // removed with its tree nor occupy a future plant's fruit slot.
+            if let Some(fruit) = self.picked_produce(id) {
+                self.relabel_produce(fruit, format!("harvest-{}", fruit.raw()));
+            }
+        }
+        for item in self.dressing_mut().satchel.values_mut() {
+            if item.food.is_some() && produce_source(&item.object.label).is_some_and(|id| !v.pieces.contains_key(&id)) {
+                item.object.label = format!("harvest-{}", item.object.id.raw());
             }
         }
         for (&id, p) in &v.pieces {
@@ -843,7 +891,7 @@ impl HeadlessWorld {
     fn grow_produce(&mut self, id: u64, p: &Piece) -> Result<(), ScaffoldContractError> {
         if let Some(variety) = produce(&p.kind) {
             let name = format!("village-fruit-{id}");
-            if self.entity_id(&name).is_none() {
+            if self.entity_id(&name).is_none() && self.picked_produce(id).is_none() {
                 let terrain = self.terrain().unwrap();
                 // Terrain walkability alone misses trunks, rocks and hearths.
                 // Only test solids when fruit is due. An obstructed site can
@@ -2196,6 +2244,111 @@ mod tests {
         assert_eq!(w.entity_id(&name), Some(fruit));
     }
 
+    fn grown_oak(w: &mut HeadlessWorld) -> (Arc<Village>, u64, WorldEntityId) {
+        let site = free(w, "hearth_pavilion");
+        let at = [site.x, site.z];
+        let before = w.shape_island(grow_at("hearth_oak", at, false)).unwrap();
+        let tree = w.village_snapshot().latest();
+        w.advance_shaping(1.6, None, Some((at, 1.))).unwrap();
+        let acorn = w.entity_id(&format!("village-fruit-{tree}")).unwrap();
+        assert_eq!(w.island_food(acorn).unwrap().variety, FoodVariety::HearthAcorn);
+        (before, tree, acorn)
+    }
+
+    #[test]
+    fn shaper_acorn_survives_set_down_and_undo_without_an_extra_crop() {
+        let mut w = world();
+        let (before, tree, acorn) = grown_oak(&mut w);
+        let oak = w.village_snapshot();
+        let p = &oak.pieces[&tree];
+        let resident = w.entity(w.organism_entity_ids()[0].1).unwrap().position;
+        let at = w.safe_spot(&oak, acorn, resident, w.entity(acorn).unwrap().radius).unwrap();
+        let key = w.entity(acorn).unwrap().tracking_key;
+        let food = w.island_food(acorn).unwrap();
+        let prior_gift = w.last_player_gift();
+        w.begin_player_hold(acorn).unwrap();
+        w.move_player_hold(at).unwrap();
+        assert_eq!(w.restore_village(before.clone()), Err("Put down the held object first"));
+        assert_eq!(w.shape_island(grow_at("hearth_oak", [p.x, p.z], true)), Err("Put down the held object first"));
+        assert_eq!(w.player_held_object(), Some(acorn));
+        assert_eq!(w.village_snapshot(), oak);
+        assert_eq!(w.release_player_hold().unwrap(), Some(acorn));
+        let mut w = reload(&w);
+        let count = w.object_count();
+        w.grow_produce(tree, p).unwrap();
+        assert_eq!(w.object_count(), count);
+        w.restore_village(before.clone()).unwrap();
+        assert_eq!(w.entity(acorn).unwrap().position, at);
+        assert_eq!(w.entity(acorn).unwrap().tracking_key, key);
+        assert_eq!(w.island_food(acorn), Some(food));
+        assert_eq!(w.last_player_gift(), prior_gift);
+
+        // Redo must own its own drop. Undo still removes that unpicked fruit.
+        w.restore_village(oak).unwrap();
+        let next = w.entity_id(&format!("village-fruit-{tree}")).unwrap();
+        assert_ne!(next, acorn);
+        w.restore_village(before).unwrap();
+        assert!(w.entity(next).is_none() && w.island_food(next).is_none());
+        assert_eq!(w.entity(acorn).unwrap().tracking_key, key);
+    }
+
+    #[test]
+    fn shaper_acorn_from_satchel_survives_uproot_before_and_after_retry() {
+        let mut w = world();
+        let (_, tree, acorn) = grown_oak(&mut w);
+        let oak = w.village_snapshot();
+        let p = &oak.pieces[&tree];
+        let key = w.entity(acorn).unwrap().tracking_key;
+        let resident = w.entity(w.organism_entity_ids()[0].1).unwrap().position;
+        w.begin_player_hold(acorn).unwrap();
+        w.store_held_item(acorn).unwrap();
+        let packed = reload(&w);
+        for retry in [false, true] {
+            let mut w = packed.clone();
+            assert!(w.entity(acorn).is_none() && w.player_held_object().is_none());
+            let label = format!("village-fruit-{tree}");
+            if retry {
+                w.tick = Tick::new(120);
+                w.advance_village().unwrap();
+            }
+            let next = w.entity_id(&label);
+            assert_eq!(next.is_some(), retry);
+            w.take_stored_item(acorn, Some(resident)).unwrap();
+            assert_eq!(w.player_held_object(), Some(acorn));
+            assert_eq!(w.release_player_hold().unwrap(), Some(acorn));
+            let at = w.entity(acorn).unwrap().position;
+            assert_eq!(w.entity_id(&label), next);
+            assert_eq!(w.entity_id(&format!("village-picked-{tree}")), (!retry).then_some(acorn));
+            w.shape_island(grow_at("hearth_oak", [p.x, p.z], true)).unwrap();
+            assert!(!w.village_snapshot().pieces.contains_key(&tree));
+            assert!(next.is_none_or(|id| w.entity(id).is_none()));
+            assert_eq!(w.entity(acorn).unwrap().tracking_key, key);
+            assert_eq!(w.entity(acorn).unwrap().position, at);
+            assert_eq!(w.island_food(acorn).unwrap().variety, FoodVariety::HearthAcorn);
+            assert!(w.take_stored_item(acorn, None).is_err());
+        }
+    }
+
+    #[test]
+    fn shaper_acorn_packed_during_undo_cannot_claim_a_reused_piece_number() {
+        let mut w = world();
+        let (before, tree, acorn) = grown_oak(&mut w);
+        let p = w.village_snapshot().pieces[&tree].clone();
+        w.begin_player_hold(acorn).unwrap();
+        w.store_held_item(acorn).unwrap();
+        w.restore_village(before).unwrap();
+        let mut w = reload(&w);
+        let at = [p.x, p.z];
+        w.shape_island(grow_at("sunberry_bush", at, false)).unwrap();
+        assert_eq!(w.village_snapshot().latest(), tree);
+        w.take_stored_item(acorn, None).unwrap();
+        w.release_player_hold().unwrap();
+        w.advance_shaping(1.6, None, Some((at, 1.))).unwrap();
+        let berry = w.entity_id(&format!("village-fruit-{tree}")).unwrap();
+        assert_eq!(w.island_food(berry).unwrap().variety, FoodVariety::Sunberry);
+        assert_eq!(w.island_food(acorn).unwrap().variety, FoodVariety::HearthAcorn);
+    }
+
     #[test]
     fn food_plants_grow_fast_when_held_and_undo_cleans_fruit() {
         let mut w = world();
@@ -2220,7 +2373,7 @@ mod tests {
         w.advance_shaping(1.6, None, Some(([site.x, site.z], 1.5))).unwrap();
         assert_eq!(w.village().unwrap().progress(id), 1.0);
         assert!(w.entity_id(&fruit_label).is_some());
-        // Undo removes both the plant and its uncarried fruit.
+        // Undo removes both the plant and its unpicked fruit.
         w.restore_village(before).unwrap();
         assert!(w.entity_id(&fruit_label).is_none());
     }

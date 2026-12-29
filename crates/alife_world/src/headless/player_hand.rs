@@ -344,6 +344,7 @@ impl HeadlessWorld {
         }
         if self.entity(hold.object_id).is_some() {
             self.set_player_object_position(hold.object_id, hold.last_ground)?;
+            self.mark_picked_produce(hold.object_id);
         }
         self.player_hold = None;
         Ok(Some(hold.object_id))

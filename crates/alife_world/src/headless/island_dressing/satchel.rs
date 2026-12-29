@@ -175,7 +175,8 @@ impl HeadlessWorld {
         let mut object: WorldObject = entry.object.into();
         // A restored garden, new harvest or undo may now own the source label.
         // Preserve the original tracking identity without replacing that owner.
-        let detached = staged.labels.contains_key(&object.label);
+        let detached = staged.labels.contains_key(&object.label)
+            || (entry.food.is_some() && staged.produce_slot_taken(&object.label));
         if detached {
             object.label = format!("satchel-item-{}", id.raw());
         }
