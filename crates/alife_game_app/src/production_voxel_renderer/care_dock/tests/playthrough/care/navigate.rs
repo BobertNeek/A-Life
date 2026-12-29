@@ -55,6 +55,7 @@ pub(super) enum Step {
     NextCreature,
     PreviousCreature,
     Pack,
+    CheckCareHint,
     CheckPack,
     ClickPackHint,
     OpenBasket,
@@ -431,6 +432,28 @@ impl Walk {
                 }
                 assert_eq!(Some(selected_creature(w)), self.camera.cycled_to, "Tab did not undo Shift+Tab");
                 eprintln!("Tab and Shift+Tab cycled back to {:?} with cursor at {:?}", self.camera.cycled_to, c.at);
+                // Hover only. Verify the warning is legible at the compact size
+                // and names the same target after cycling creatures.
+                let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+                let (_, pose, _) = w
+                    .query::<(&care_dock::Action, &bevy::ui::UiGlobalTransform, &InheritedVisibility)>()
+                    .iter(w)
+                    .find(|(a, _, v)| **a == care_dock::Action::Slap && v.get())
+                    .expect("slap button");
+                c.at = pose.affine().transform_point2(Vec2::ZERO) / scale;
+                CheckCareHint
+            }
+            CheckCareHint => {
+                if self.frames < 4 {
+                    return wait;
+                }
+                let id = selected_creature(w);
+                assert_eq!(Some(id), self.camera.cycled_to);
+                assert!(c.button.is_none());
+                let label = &scene(w).entity(id).unwrap().label;
+                let prefix = format!("Slap {}", label.chars().take(10).collect::<String>());
+                assert!(revisit::visible(w, |s| s.starts_with(&prefix) && s.contains("can hurt")));
+                shot(w, "31d-care-warning");
                 self.camera.shaper_button = button(w, "Shaper    F9");
                 c.tap(KeyCode::KeyX);
                 CheckPack

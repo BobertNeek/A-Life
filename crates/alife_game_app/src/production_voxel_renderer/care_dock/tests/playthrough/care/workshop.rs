@@ -49,6 +49,8 @@ pub(super) enum Step {
     PlaceBall,
     Kiln,
     Load,
+    Unload,
+    Reload([u32; 3]),
     Fire,
     Awaken,
     Visit,
@@ -148,6 +150,14 @@ impl Walk {
         ) {
             assert!(paused(w));
             assert_eq!(tick, self.entered, "visiting and naming the newborn must leave the clock stopped");
+        }
+        if matches!(step, Load | Unload | Reload(_) | Fire) {
+            assert!(paused(w));
+            assert_eq!(tick, self.entered, "only Fire may advance the clock");
+            let egg = &dressing.eggs[&self.ball.unwrap().raw()];
+            assert_eq!(dressing.eggs.len(), 1);
+            assert_eq!(egg.hatch_at.raw(), tick + self.remaining);
+            assert!(Arc::ptr_eq(egg.form.as_ref().unwrap(), self.design.as_ref().unwrap()));
         }
         let next = match step {
             Studio | Kiln => {
@@ -633,9 +643,31 @@ impl Walk {
                     return wait;
                 }
                 c.click(c.at);
+                Unload
+            }
+            Reload(loaded_position) => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                let ball = self.ball.unwrap();
+                assert!(kiln && !studio && dressing.editing_ball.is_none());
+                assert!(scene(w).ball_at_kiln(ball));
+                assert_eq!(feet(w, ball).to_array().map(f32::to_bits), loaded_position);
+                regressions::check_ball_position(w, ball);
+                let number = format!(" #{} ", ball.raw());
+                assert!(w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(text, visible)| {
+                    visible.get() && text.0.contains(&number) && text.0.ends_with("Unloaded. Ball left in place.")
+                }));
+                c.at = button(w, "Load ball");
+                if self.frames == 3 {
+                    return wait;
+                }
+                shot(w, "16b-unloaded");
+                c.click(c.at);
                 Fire
             }
-            Fire => {
+            Unload | Fire => {
                 c.button = None;
                 if dressing.editing_ball != self.ball || self.frames < 3 {
                     return wait;
@@ -653,6 +685,14 @@ impl Walk {
                     assert!(nodes
                         .iter(w)
                         .any(|a| a.label() == Some("Fire the Kiln to awaken the creature") && !a.is_disabled()));
+                }
+                if step == Unload {
+                    c.at = button(w, "Unload");
+                    if self.frames == 3 {
+                        return wait;
+                    }
+                    c.click(c.at);
+                    return Stage::Workshop(Reload(feet(w, ball).to_array().map(f32::to_bits)));
                 }
                 // Use the left side of Fire, where the old centered Close
                 // button caught the second press of a double-click.

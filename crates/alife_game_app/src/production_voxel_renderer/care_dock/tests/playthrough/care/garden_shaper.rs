@@ -8,6 +8,9 @@ pub(super) enum Step {
     Retry,
     ClearGround,
     Plant,
+    FindReady(OrchardBed),
+    Ready(OrchardBed),
+    BackToSeed(OrchardBed),
     Survey(OrchardBed),
     Point(OrchardBed),
     Marked(OrchardBed),
@@ -27,6 +30,8 @@ pub(super) enum Step {
     ReturnPear,
     Open,
     Build,
+    ZoomOut,
+    Browse { plants: bool, page: usize, back: bool },
     Rotate,
     FireBuilding,
     ResumeBuilding,
@@ -59,7 +64,6 @@ pub(super) enum Step {
     EraseSlope(bool),
     CheckSlope(bool),
     ChooseRamp,
-    Oak,
     Soil,
     Planted(u64),
     Seedling(u64),
@@ -352,7 +356,9 @@ impl Walk {
         let hand = scene(w).player_held_object();
         let dressing = scene(w).island_dressing_state().unwrap();
         let wait = self.stage;
-        if let Survey(target) | Point(target) | Marked(target) | Visit(target) | Arrive(target) = step {
+        if let FindReady(target) | Ready(target) | BackToSeed(target) | Survey(target) | Point(target)
+        | Marked(target) | Visit(target) | Arrive(target) = step
+        {
             assert!(paused(w) && hand.is_none() && w.resource::<god_hand::HandInteraction>().held.is_none());
             assert_eq!(scene(w).tick(), planted_bed(w, self.bed.unwrap()).cycle_started);
             assert_eq!(planted_bed(w, target.tile), target);
@@ -448,14 +454,83 @@ impl Walk {
                 if self.frames < 2 {
                     return wait;
                 }
-                let i = beds.iter().position(|b| b.tile == tile).unwrap();
-                let neighbour = beds[(i + beds.len() - 1) % beds.len()];
                 assert!(paused(w) && visible_hint(w, "Pear planted. Resume to let it sprout."));
                 shot(w, "07b-seed-paused");
                 eprintln!("sown {bed:?}");
+                assert!(self.beds_before > 0);
+                click_hud(w, c, status_hud::Control::Garden);
+                FindReady(bed)
+            }
+            FindReady(seed) => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                let world = scene(w);
+                let beds = &world.ecology().orchard_beds;
+                let start = beds.iter().position(|b| b.tile == seed.tile).unwrap();
+                let (ready, tip) = (1..beds.len())
+                    .find_map(|n| {
+                        let i = (start + n) % beds.len();
+                        let verb = match world.orchard_gesture(beds[i].tile)? {
+                            OrchardGesture::Water => "water",
+                            OrchardGesture::Pick => "pick",
+                            _ => return None,
+                        };
+                        Some((beds[i], format!("Next ready · Bed {} to {verb}", i + 1)))
+                    })
+                    .expect("a starter bed is ready");
+                c.at = survey_button(w, &tip);
+                if self.frames < 7 {
+                    return wait;
+                }
+                assert!(revisit::visible(w, |s| s == tip), "missing hover tip {tip}");
+                shot(w, "07b-next-ready");
+                c.click(c.at);
+                Ready(ready)
+            }
+            Ready(bed) => {
+                c.button = None;
+                if self.frames < 3 {
+                    return wait;
+                }
+                let world = scene(w);
+                let action = match world.orchard_gesture(bed.tile) {
+                    Some(OrchardGesture::Water) => "Ready to water",
+                    Some(OrchardGesture::Pick) => "Ready to pick",
+                    other => panic!("the survey changed the bed {other:?}"),
+                };
+                let beds = &world.ecology().orchard_beds;
+                let index = beds.iter().position(|b| b.tile == bed.tile).unwrap() + 1;
+                let caption = format!("Bed {index} of {}  ·  {action}", beds.len());
+                let start = beds.iter().position(|b| Some(b.tile) == self.bed).unwrap();
+                let neighbour = beds[(start + beds.len() - 1) % beds.len()];
+                assert!(revisit::visible(w, |s| s == caption), "missing {caption}");
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().selected,
+                    Some(orchard::selected_soil(self.bed.unwrap()))
+                );
+                eprintln!("browsed {caption} without tending or travelling");
+                shot(w, "07b-ready-bed");
+                c.tap(KeyCode::Escape);
+                BackToSeed(neighbour)
+            }
+            BackToSeed(neighbour) => {
+                // Back out through the Sanctuary, then reopen from the seed.
+                if self.frames == 3 {
+                    assert!(menu::is_open(w.resource::<menu::MenuState>()));
+                    c.tap(KeyCode::Escape);
+                }
+                if self.frames < 6 {
+                    return wait;
+                }
+                assert!(!menu::captures_input_state(w.resource::<menu::MenuState>()));
+                assert_eq!(
+                    w.resource::<Fvr03ProductionVoxelSelectionResource>().selected,
+                    Some(orchard::selected_soil(self.bed.unwrap()))
+                );
                 // Visit a real starter bed first. A stale selection or a stationary
                 // camera must not pass the trip back to the newly planted seed.
-                assert!(self.beds_before > 0);
                 Survey(neighbour)
             }
             Survey(target) => {
@@ -813,8 +888,67 @@ impl Walk {
                 if self.frames < 4 {
                     return wait;
                 }
-                c.click(button(w, "Chime arch"));
-                Rotate
+                // The wheel still controls the camera on the island.
+                c.at = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size() * 0.5;
+                c.wheel = -1.;
+                ZoomOut
+            }
+            ZoomOut => {
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(navigate::camera(w).1 > WORKSHOP_FOV, "wheel missed open ground in Shaper");
+                c.wheel = 1.;
+                Browse { plants: false, page: 0, back: false }
+            }
+            Browse { plants, page, back } => {
+                // Read real card nodes and textures on every page. Return with
+                // reverse scroll before using a card to place the arch or oak.
+                const BUILD: &[(&str, &[&str])] = &[
+                    ("10a-buildings", &["Pavilion", "Shrine", "Kiln", "Studio", "Sundial", "Chime arch"]),
+                    ("10a-building-tools", &["Swing", "Bridge", "Steps", "Nest", "Lantern", "Song stone"]),
+                    ("10a-cairn", &["Cairn"]),
+                ];
+                const GROW: &[(&str, &[&str])] = &[
+                    (
+                        "12-grow-tray",
+                        &["Mixed", "Hearth oak", "Silver birch", "Autumn maple", "Highland pine", "River willow"],
+                    ),
+                    ("12-grow-fruit", &["Coastal cypress", "Lantern pear", "Peach", "Sun fig", "Sunberry", "Melon"]),
+                    (
+                        "12-grow-cover",
+                        &["Sweet root", "Woodland fern", "Wildflowers", "Salve moss", "Seed grass", "Coastal shrub"],
+                    ),
+                    ("12-grow-water", &["Marsh reeds", "Lotus"]),
+                ];
+                c.button = None;
+                if self.frames < 4 {
+                    return wait;
+                }
+                let pages = if plants { GROW } else { BUILD };
+                let (name, cards) = pages[page];
+                live_shaper::pictures(w, cards);
+                assert!((navigate::camera(w).1 - WORKSHOP_FOV).abs() < 0.0001, "card wheel changed zoom on {name}");
+                if !back {
+                    shot(w, name);
+                }
+                if back && page == 0 {
+                    c.click(button(w, if plants { "Hearth oak" } else { "Chime arch" }));
+                    if plants {
+                        Soil
+                    } else {
+                        Rotate
+                    }
+                } else {
+                    let back = back || page + 1 == pages.len();
+                    // Scroll both ways without moving the mouse, even on
+                    // sparse last pages where the first column is empty.
+                    if page == 0 {
+                        c.at = button(w, cards[0]);
+                    }
+                    c.wheel = if back { 1. } else { -1. };
+                    Browse { plants, page: if back { page - 1 } else { page + 1 }, back }
+                }
             }
             Rotate => {
                 if self.frames == 0 {
@@ -1273,20 +1407,7 @@ impl Walk {
                 }
                 eprintln!("removed paving by card and Shift without resetting the sculpted hill or water");
                 c.click(button(w, "Grow"));
-                Oak
-            }
-            Oak => {
-                c.button = None;
-                if self.frames < 3 {
-                    return wait;
-                }
-                live_shaper::pictures(
-                    w,
-                    &["Mixed", "Hearth oak", "Silver birch", "Autumn maple", "Highland pine", "River willow"],
-                );
-                shot(w, "12-grow-tray");
-                c.click(button(w, "Hearth oak"));
-                Soil
+                Browse { plants: true, page: 0, back: false }
             }
             Soil => {
                 c.button = None;

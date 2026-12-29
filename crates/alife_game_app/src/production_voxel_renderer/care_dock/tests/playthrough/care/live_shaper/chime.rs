@@ -21,6 +21,10 @@ enum Phase {
     Rolling,
     Contact(u64),
     Pause(u64),
+    Filter(&'static str),
+    FindGarden,
+    HoverBed(Entity, alife_world::orchard::OrchardBed),
+    VisitBed(alife_world::orchard::OrchardBed),
 }
 
 fn lane(w: &World, arch: WorldEntityId, radius: f32) -> VoxelTileCoord {
@@ -197,12 +201,15 @@ pub(super) fn advance(walk: &Walk, step: Step, w: &mut World, c: &mut Controls, 
         Release => {
             assert!(signs(w, "Rattle aiming pearl").is_empty());
             assert!(feet(w, pear).distance(start) < 0.08);
+            assert!(revisit::visible(w, |s| s.contains("Lantern pear roll queued. Resume time.")));
+            shot(w, "49b-pear-waiting");
             c.tap(KeyCode::Space);
             Rolling
         }
         Rolling if tick == walk.entered => return wait,
         Rolling => {
             assert!(!paused(w));
+            assert!(!revisit::visible(w, |s| s.contains("roll queued")));
             let p = feet(w, pear);
             let travel = (p - start).xz();
             let toward = (end - start).xz().normalize();
@@ -238,6 +245,74 @@ pub(super) fn advance(walk: &Walk, step: Step, w: &mut World, c: &mut Controls, 
             assert!(signs(w, "Struck chime ripple").iter().any(|p| p.distance(end.xz()) < 0.02));
             shot(w, "51-built-chime-ripple");
             authority(w);
+            click_hud(w, c, status_hud::Control::Map);
+            Filter("Creatures")
+        }
+        // Return to a bed via the map without letting the mouse press tend it too.
+        Filter(label) => {
+            c.button = None;
+            if walk.frames < 4 {
+                return wait;
+            }
+            c.click(button(w, label));
+            if label == "Creatures" {
+                Filter("Shelters")
+            } else {
+                FindGarden
+            }
+        }
+        FindGarden => {
+            c.button = None;
+            if walk.frames < 4 {
+                return wait;
+            }
+            let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+            let pin = *w
+                .resource::<bevy::ui::UiStack>()
+                .uinodes
+                .iter()
+                .rev()
+                .find(|&&e| {
+                    w.get::<bevy::a11y::AccessibilityNode>(e)
+                        .is_some_and(|a| matches!(a.label(), Some("Garden bed" | "Ripe garden bed")) && !a.is_hidden())
+                        && w.get::<InheritedVisibility>(e).is_some_and(|v| v.get())
+                })
+                .expect("visible orchard pin");
+            c.at = w.get::<bevy::ui::UiGlobalTransform>(pin).unwrap().affine().transform_point2(Vec2::ZERO) / scale;
+            let node = w.get::<Node>(pin).unwrap();
+            let (Val::Percent(x), Val::Percent(z)) = (node.left, node.top) else { panic!("map coordinates") };
+            let terrain = scene(w).terrain().unwrap().surface();
+            let center = Vec2::new(terrain.origin_x, terrain.origin_z)
+                + Vec2::new(x * (terrain.width - 1) as f32, z * (terrain.depth - 1) as f32) * terrain.spacing * 0.01;
+            let bed = scene(w)
+                .ecology()
+                .orchard_beds
+                .iter()
+                .find(|b| Vec2::new(b.tile.x as f32 + 0.5, b.tile.z as f32 + 0.5).distance(center) < 0.01)
+                .expect("map pin projects the actual bed");
+            HoverBed(pin, *bed)
+        }
+        HoverBed(pin, bed) => {
+            use bevy::picking::{hover::HoverMap, pointer::PointerId};
+            if walk.frames < 4 {
+                return wait;
+            }
+            assert!(w.resource::<HoverMap>().get(&PointerId::Mouse).is_some_and(|hits| hits.contains_key(&pin)));
+            shot(w, "52-garden-pin");
+            c.click(c.at);
+            VisitBed(bed)
+        }
+        VisitBed(bed) => {
+            c.button = None;
+            if walk.frames < 6 {
+                return wait;
+            }
+            assert!(!menu::captures_input_state(w.resource::<menu::MenuState>()));
+            let selection = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected;
+            assert_eq!(orchard::soil_tile(selection), Some(bed.tile));
+            assert!(scene(w).ecology().orchard_beds.contains(&bed), "visit tended the bed");
+            assert!(!w.resource::<Fvr04ProductionCreatureFollowResource>().enabled);
+            shot(w, "53-bed-selected");
             return Stage::Done;
         }
     };

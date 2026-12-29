@@ -3,7 +3,7 @@ use alife_world::{FoundingChemistryBreed, PlayerCareKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Visit {
-    Listener,
+    Listener(Option<WorldEntityId>),
     Pet,
     Praise,
 }
@@ -595,7 +595,8 @@ impl Walk {
                 assert_eq!(selected, Some(id), "hearing alone changed the selection");
                 shot(w, "04c-listener");
                 c.click(button(w, "Find listener"));
-                VisitResident(listener, Visit::Listener)
+                let next = confirmed.into_iter().find(|&raw| raw != listener.raw()).and_then(WorldEntityId::new);
+                VisitResident(listener, Visit::Listener(next))
             }
             PausedMiss(visit) => {
                 if self.frames < 3 {
@@ -655,8 +656,21 @@ impl Walk {
                 let at = position(w, feet(w, listener) + Vec3::Y * 0.45);
                 let size = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().size();
                 assert!(at.distance(size * 0.5) < size.y * 0.25, "resident off centre at {at:?}");
-                if visit == Visit::Listener {
-                    shot(w, "04d-visit");
+                if let Visit::Listener(next) = visit {
+                    if listener == id {
+                        shot(w, "04d-visit");
+                    } else {
+                        shot(w, "04e-other-listener");
+                    }
+                    // A count of two must give the player a way to see the
+                    // neighbour, not just refocus the creature already selected.
+                    if let Some(other) = next {
+                        let org = scene(w).entity(other).unwrap().organism_id.unwrap();
+                        let emission = self.utterance.as_ref().unwrap().utterance_id.raw();
+                        assert!(revisit::visible(w, |s| s == "Next listener"));
+                        click_hud(w, c, status_hud::Control::FindListener(other, org, emission));
+                        return Stage::Player(VisitResident(other, Visit::Listener(None)));
+                    }
                 } else {
                     let other = scene(w).entity(listener).unwrap().organism_id.unwrap();
                     assert!(scene(w).last_player_care(other).is_none());
@@ -687,7 +701,7 @@ impl Walk {
                 if self.frames < 10 {
                     return wait;
                 }
-                if visit == Visit::Listener {
+                if matches!(visit, Visit::Listener(_)) {
                     Lift
                 } else {
                     c.tap(KeyCode::Space);
