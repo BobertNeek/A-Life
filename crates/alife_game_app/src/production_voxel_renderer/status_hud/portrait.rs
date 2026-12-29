@@ -64,7 +64,28 @@ impl PortraitRigs<'_, '_> {
         host: Transform,
         stage: Framing,
     ) -> Framing {
-        let Some(head) = self.bound_head(entity, host) else { return stage };
+        let Some(head) = self.bound_head(entity, host) else {
+            // Modular cards keep separate eyes and ears. Use the rest cage at
+            // the rendered family and host scales so breathing, a stride or a
+            // hand lift cannot move the camera. Keep the usual close view for
+            // forms that already fit (including the smaller founders).
+            let Ok((skin, rig)) = self.actors.get(entity) else { return stage };
+            let BodyCore::SdfSpine { nodes, .. } = &skin.blueprint.core else { return stage };
+            let Ok(root) = self.parts.get(rig.root) else { return stage };
+            let scale = (host.scale * root.scale).abs();
+            let height = nodes
+                .iter()
+                .map(|n| {
+                    // As for a bound head, allow the widest radius above the centre.
+                    n.position[1] * scale.y + (Vec3::from(n.stretch) * scale).max_element() * n.radius
+                })
+                .fold(0.0_f32, f32::max);
+            // Aim a little above halfway to clear the upper notice and
+            // projecting ears. At Find's 0.55 rad lens, allow about 60%
+            // of the frame for the cage and keep near toes above the dock.
+            let size = 0.54 * height / 0.73;
+            return if size.is_finite() && size > stage.size { Framing { size, reach: 4. * size } } else { stage };
+        };
         // Centre between the feet and crown. At the 0.55 rad close lens leave
         // room for the projecting ears, foreground toes and the care dock.
         let size = (head.center.y - host.translation.y + head.radius) / (2. * 0.73);
@@ -120,7 +141,11 @@ fn shot(Head { center, front, radius }: Head, margin: f32) -> (Transform, f32, f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_ferracotta::ferracotta_core::{solve_creature_pose, AnimationActivity, SpineSdf};
+    use bevy::{ecs::system::RunSystemOnce, mesh::VertexAttributeValues};
+    use bevy_ferracotta::{
+        ferracotta_core::{solve_creature_pose, AnimationActivity, SpineSdf},
+        CreatureAnimationDriver, RenderTier,
+    };
 
     #[test]
     fn kilnkin_portrait_keeps_eyes_and_mouth_inside_the_lens_across_forms_and_motion() {
@@ -172,18 +197,130 @@ mod tests {
         }
     }
 
+    fn rig_app() -> App {
+        use bevy::{asset::AssetPlugin, mesh::skinning::SkinnedMeshInverseBindposes};
+        use bevy_ferracotta::{ferracotta_core::MeshConfig, FerracottaRuntimePlugin};
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin))
+            .init_asset::<Mesh>()
+            .init_asset::<SkinnedMeshInverseBindposes>()
+            .init_asset::<Shader>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Image>()
+            .add_plugins(FerracottaRuntimePlugin { mesh_config: MeshConfig::INTERACTIVE });
+        app
+    }
+
+    // Ears use rigid meshes. Feet and welded forms use skinning.
+    // Ferracotta joints already include the inverse bind.
+    fn posed_vertices(world: &World, piece: Entity) -> impl Iterator<Item = (Vec3, [u16; 4], [f32; 4])> + '_ {
+        let mesh = world.resource::<Assets<Mesh>>().get(world.get::<Mesh3d>(piece).unwrap()).unwrap();
+        let points = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+        let model = world.get::<GlobalTransform>(piece).unwrap();
+        let skin = world.get::<SkinnedMesh>(piece).map(|skin| {
+            let Some(VertexAttributeValues::Uint16x4(ids)) = mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX) else {
+                panic!()
+            };
+            let Some(VertexAttributeValues::Float32x4(weights)) = mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT) else {
+                panic!()
+            };
+            let joints: Vec<_> = skin.joints.iter().map(|&id| world.get::<GlobalTransform>(id).unwrap()).collect();
+            (ids, weights, joints)
+        });
+        points.iter().enumerate().map(move |(i, &p)| {
+            let Some((ids, weights, joints)) = &skin else {
+                return (model.transform_point(Vec3::from(p)), [0; 4], [0.; 4]);
+            };
+            let point: Vec3 = ids[i]
+                .into_iter()
+                .zip(weights[i])
+                .map(|(id, weight)| joints[id as usize].transform_point(Vec3::from(p)) * weight)
+                .sum();
+            (point, ids[i], weights[i])
+        })
+    }
+
+    #[test]
+    fn find_fits_stock_newborn_attachments_and_preserves_the_founder_close_up() {
+        use crate::production_voxel_renderer::{
+            camera_navigation, field_portrait, hearthling, island, portrait_heading, portrait_zoom,
+        };
+        use alife_world::CreatureAppearanceGenome;
+        use bevy_ferracotta::CreatureAttachmentMesh;
+
+        let mut lens = Projection::Perspective(default());
+        camera_navigation::frame_creature(&mut lens);
+        let Projection::Perspective(lens) = lens else { unreachable!() };
+        let founder = CreatureBlueprintComponent::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json"))
+            .unwrap()
+            .blueprint;
+        // Reproduce the founder and fired male's host scales (mass genes 9 and 2).
+        for (mut adult, relative, seed) in [(founder, 0.70, 87), (CreatureBlueprint::preset_kilnivore(), 1., 8)] {
+            // The fired card is unbound. Family scale comes from the adult,
+            // even while the renderer shows the baby cage and its own parts.
+            let height = SpineSdf::from_blueprint(&adult)
+                .nodes()
+                .iter()
+                .map(|n| n.position[1] + n.radius * n.stretch[1])
+                .fold(0.0_f32, f32::max);
+            if adult.variants.is_none() {
+                adult.auto_generate_variants();
+            }
+            let baby = *adult.variants.unwrap().baby;
+            let mut app = rig_app();
+            let host = Transform::from_rotation(hearthling::body_rotation(0.))
+                .with_scale(hearthling::scale(CreatureAppearanceGenome::founder_for_species(0, seed)));
+            let driver = CreatureAnimationDriver {
+                paused: true,
+                time_sec: 0.37,
+                visual_scale: relative * 1.05 / height,
+                turntable_yaw: std::f32::consts::PI,
+                ..default()
+            };
+            let entity =
+                app.world_mut().spawn((host, CreatureBlueprintComponent::new(baby), driver, RenderTier::Near)).id();
+            app.update();
+            app.update();
+            let stage = Framing::from(0.58);
+            let fit =
+                app.world_mut().run_system_once(move |rigs: PortraitRigs| rigs.follow(entity, host, stage)).unwrap();
+            if relative < 1. {
+                assert_eq!((fit.size, fit.reach), (stage.size, stage.reach));
+                continue;
+            }
+            let body = host.translation;
+            let field = island::field_view(body);
+            let heading = portrait_heading(field, body, 0., fit, |_, _| false);
+            let camera = field_portrait(field, body, heading, fit, portrait_zoom(lens.fov));
+            let world = app.world();
+            let root = world.get::<CreatureVisualRig>(entity).unwrap().root;
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            let mut parts = std::collections::BTreeSet::new();
+            for &piece in world.get::<Children>(root).unwrap() {
+                if world.get::<Mesh3d>(piece).is_none() {
+                    continue;
+                }
+                if let Some(part) = world.get::<CreatureAttachmentMesh>(piece) {
+                    parts.insert(part.attachment_id);
+                }
+                for (point, ..) in posed_vertices(world, piece) {
+                    let view = camera.rotation.inverse() * (point - camera.translation);
+                    let ndc = view.truncate() / (-view.z * (0.5 * lens.fov).tan());
+                    assert!(view.z < 0. && ndc.x.abs() < 16. / 9.);
+                    lo = lo.min(ndc.y);
+                    hi = hi.max(ndc.y);
+                }
+            }
+            assert!(parts.contains(&2) && parts.contains(&5), "missing ears or feet");
+            assert!(lo > -0.83 && hi < 0.77 && hi - lo > 1., "Find silhouette {lo}..{hi}");
+        }
+    }
+
     #[test]
     fn bound_studio_newborn_fits_follow_and_shows_its_face_in_the_status_portrait() {
         use crate::production_voxel_renderer::{field_portrait, hearthling, island};
-        use bevy::{
-            asset::AssetPlugin,
-            ecs::system::RunSystemOnce,
-            mesh::{skinning::SkinnedMeshInverseBindposes, VertexAttributeValues},
-        };
-        use bevy_ferracotta::{
-            ferracotta_core::{rig, MeshConfig},
-            CreatureAnimationDriver, FerracottaRuntimePlugin, RenderTier,
-        };
+        use bevy_ferracotta::ferracotta_core::rig;
 
         // Same whole-form bind and growth as a Studio card. In particular,
         // the baby shares the adult mesh but fits it to a different cage.
@@ -207,14 +344,7 @@ mod tests {
         assert!(facial.len() >= 3);
         let yaw = 0.8;
         let host = Transform::from_rotation(hearthling::body_rotation(yaw)).with_scale(hearthling::scale(default()));
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin))
-            .init_asset::<Mesh>()
-            .init_asset::<SkinnedMeshInverseBindposes>()
-            .init_asset::<Shader>()
-            .init_asset::<StandardMaterial>()
-            .init_asset::<Image>()
-            .add_plugins(FerracottaRuntimePlugin { mesh_config: MeshConfig::INTERACTIVE });
+        let mut app = rig_app();
         let entity = app.world_mut().spawn((host, CreatureBlueprintComponent::new(baby), RenderTier::Near)).id();
         for activity in [AnimationActivity::Idle, AnimationActivity::Moving, AnimationActivity::Signaling] {
             app.world_mut().entity_mut(entity).insert(CreatureAnimationDriver {
@@ -239,31 +369,14 @@ mod tests {
             let follow = field_portrait(field, body, yaw + 0.43, fit, 1.);
             let world = app.world();
             let mesh_entity = world.get::<CreatureVisualRig>(entity).unwrap().body_entity;
-            let skin = world.get::<SkinnedMesh>(mesh_entity).unwrap();
-            let mesh = world.resource::<Assets<Mesh>>().get(world.get::<Mesh3d>(mesh_entity).unwrap()).unwrap();
-            let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
-                panic!()
-            };
-            let Some(VertexAttributeValues::Uint16x4(ids)) = mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX) else {
-                panic!()
-            };
-            let Some(VertexAttributeValues::Float32x4(weights)) = mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT) else {
-                panic!()
-            };
-            let joints: Vec<_> = skin.joints.iter().map(|&id| world.get::<GlobalTransform>(id).unwrap()).collect();
             let mut seen = vec![false; facial.len()];
             let mut height_range = (f32::INFINITY, f32::NEG_INFINITY);
-            for ((&p, ids), weights) in points.iter().zip(ids).zip(weights) {
-                let point: Vec3 = ids
-                    .iter()
-                    .zip(weights)
-                    .map(|(&id, &weight)| joints[id as usize].transform_point(Vec3::from(p)) * weight)
-                    .sum();
+            for (point, ids, weights) in posed_vertices(world, mesh_entity) {
                 let view = follow.rotation.inverse() * (point - follow.translation);
                 let ndc = view.truncate() / (-view.z * 0.275_f32.tan());
                 assert!(view.z < 0. && ndc.x.abs() < 16. / 9.);
                 height_range = (height_range.0.min(ndc.y), height_range.1.max(ndc.y));
-                for (&id, &weight) in ids.iter().zip(weights) {
+                for (id, weight) in ids.into_iter().zip(weights) {
                     if weight <= 0.5 {
                         continue;
                     }
