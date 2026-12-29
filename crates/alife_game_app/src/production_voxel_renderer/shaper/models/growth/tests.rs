@@ -98,6 +98,48 @@ fn every_planted_tree_branches_before_leafing_out_and_finishes_at_its_original_v
 }
 
 #[test]
+fn advancing_oaks_keep_the_unchanged_cohorts_mesh_after_an_exact_age_hit() {
+    let mut w = World::new();
+    w.init_resource::<Assets<Mesh>>();
+    w.init_resource::<Assets<StandardMaterial>>();
+    let mut nursery = Nursery::default();
+    let roots = [(); 3].map(|_| w.spawn_empty().id());
+    let project = |w: &mut World, nursery: &mut Nursery, a, b| {
+        for (root, age) in roots.into_iter().zip([a, a, b]) {
+            nursery.project(w, root, "hearth_oak", age);
+        }
+        nursery.finish_frame();
+    };
+    project(&mut w, &mut nursery, 0.02, 0.04);
+    let shoots = roots.map(|root| nursery.growing[&root].shoot.unwrap());
+    let handles = |w: &World| shoots.map(|e| w.get::<Mesh3d>(e).unwrap().0.id());
+    for (hit, next, held) in [(0.04, 0.05, 0.06), (0.06, 0.07, 0.08)] {
+        let previous = handles(&w)[2];
+        project(&mut w, &mut nursery, hit, held);
+        let before = handles(&w);
+        assert_eq!([before[0], before[1]], [previous; 2]);
+        assert_ne!(before[0], before[2]);
+
+        w.clear_trackers();
+        project(&mut w, &mut nursery, next, held);
+        assert_eq!(handles(&w), before);
+        for (i, e) in shoots.into_iter().enumerate() {
+            let bounds = w.entity(e).get_ref::<Aabb>().unwrap();
+            assert_eq!(bounds.is_changed(), i < 2);
+            assert_eq!(Some(*bounds), w.resource::<Assets<Mesh>>().get(before[i]).unwrap().get_aabb());
+        }
+
+        w.clear_trackers();
+        project(&mut w, &mut nursery, next, held);
+        assert!(!w.is_resource_changed::<Assets<Mesh>>());
+        for e in shoots {
+            assert!(!w.entity(e).get_ref::<Mesh3d>().unwrap().is_changed());
+            assert!(!w.entity(e).get_ref::<Aabb>().unwrap().is_changed());
+        }
+    }
+}
+
+#[test]
 fn grouped_oaks_can_split_ages_regrow_and_be_undone_while_the_glb_stays_pristine() {
     let mut w = World::new();
     w.init_resource::<Assets<Mesh>>();
@@ -148,7 +190,13 @@ fn grouped_oaks_can_split_ages_regrow_and_be_undone_while_the_glb_stays_pristine
         assert_eq!(w.get::<Visibility>(roots[1]), Some(&Visibility::Inherited));
         assert_eq!(w.get::<Transform>(roots[0]).unwrap().scale, Vec3::ONE);
         assert_eq!(w.resource::<Stage>().nursery.species["hearth_oak"].frames.len(), if u == v { 1 } else { 2 });
-        for (rest, src, _) in &original {
+        w.clear_trackers();
+        render(&mut w, &village);
+        for (rest, src, children) in &original {
+            for &e in children {
+                assert!(!w.entity(e).get_ref::<Mesh3d>().unwrap().is_changed());
+                assert!(!w.entity(e).get_ref::<Aabb>().unwrap().is_changed());
+            }
             assert_eq!(points(rest), points(w.resource::<Assets<Mesh>>().get(src).unwrap()));
         }
     }

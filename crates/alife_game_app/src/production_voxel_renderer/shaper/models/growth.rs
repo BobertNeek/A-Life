@@ -47,6 +47,7 @@ struct Species {
 #[derive(Default)]
 struct Frame {
     age: Option<f32>,
+    first_root: Option<Entity>,
     used: bool,
     wood: Vec<(Handle<Mesh>, Aabb)>,
     shoot: Option<(Handle<Mesh>, Aabb)>,
@@ -135,7 +136,7 @@ impl Nursery {
                 }
             }
         }
-        let frame = species.frame(&mut world.resource_mut::<Assets<Mesh>>(), kind, t, &tree.parts);
+        let frame = species.frame(world, root, kind, t, &tree.parts);
         let show = !frame.wood.is_empty();
         let vis = if show { Visibility::Inherited } else { Visibility::Hidden };
         if world.get::<Visibility>(root) != Some(&vis) {
@@ -177,26 +178,45 @@ fn set_shape(world: &mut World, e: Entity, mesh: &Handle<Mesh>, bounds: Aabb) {
     if world.get::<Mesh3d>(e).is_none_or(|m| m.0 != *mesh) {
         world.entity_mut(e).insert(Mesh3d(mesh.clone()));
     }
-    world.entity_mut(e).insert(bounds);
+    // Growth can move the bounds in place under the same mesh handle.
+    if world.get::<Aabb>(e) != Some(&bounds) {
+        world.entity_mut(e).insert(bounds);
+    }
 }
 
 impl Species {
-    fn frame(&mut self, meshes: &mut Assets<Mesh>, kind: &str, age: f32, parts: &[(Entity, Handle<Mesh>)]) -> &Frame {
+    fn frame(
+        &mut self,
+        world: &mut World,
+        root: Entity,
+        kind: &str,
+        age: f32,
+        parts: &[(Entity, Handle<Mesh>)],
+    ) -> &Frame {
         let ready = !parts.is_empty() && age > 0.11;
         let t = if ready { age } else { age.min(0.21) };
         let matches = |f: &Frame| f.age == Some(t) && f.wood.is_empty() != ready;
-        let i =
-            self.frames.iter().position(matches).or_else(|| self.frames.iter().position(|f| !f.used)).unwrap_or_else(
-                || {
-                    self.frames.push(Frame::default());
-                    self.frames.len() - 1
-                },
-            );
+        // An exact hit can swap the order of two cohorts. Prefer recycling this
+        // cohort's old slot before overwriting a later tree's unchanged pose.
+        let i = self
+            .frames
+            .iter()
+            .position(matches)
+            .or_else(|| self.frames.iter().position(|f| !f.used && f.first_root == Some(root)))
+            .or_else(|| self.frames.iter().position(|f| !f.used))
+            .unwrap_or_else(|| {
+                self.frames.push(Frame::default());
+                self.frames.len() - 1
+            });
         let f = &mut self.frames[i];
+        if !f.used {
+            f.first_root = Some(root);
+        }
         f.used = true;
         if matches(f) {
             return f;
         }
+        let mut meshes = world.resource_mut::<Assets<Mesh>>();
         let leader = if ready {
             let form = self.form.as_mut().unwrap();
             let stem = form.grow(t);
