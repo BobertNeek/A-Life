@@ -319,6 +319,21 @@ fn host_notice_keeps_unsaved_edits_and_consumes_only_the_current_finish_gesture(
 }
 
 #[test]
+fn window_close_returns_a_validated_draft_without_applying_it() {
+    let mut app = host(StudioTemplate::unbranded());
+    let w = app.world_mut();
+    let root = start(w);
+    w.get_mut::<CreatureBlueprintComponent>(root).unwrap().blueprint.name = "Clay sketch".into();
+    w.resource_mut::<StudioSession>().request_exit_draft();
+    finish_session(w);
+    let Some(StudioOutcome::ExitDraft(form)) = w.resource_mut::<StudioSession>().take_result() else {
+        panic!("no draft")
+    };
+    assert_eq!(form.name, "Clay sketch");
+    form.validate().unwrap();
+}
+
+#[test]
 fn accept_cancel_and_reopen_are_isolated_from_host_assets_and_each_other() {
     let mut t = StudioTemplate::unbranded();
     t.rules.forms = false;

@@ -41,17 +41,25 @@ impl KeptForm {
         StudioDraft { forms: vec![*self.form], active: 0, browsing: 0, reopen_at: self.reopen_at, backup: self.backup }
     }
 
-    fn store(self, commands: &mut Commands, current: Option<&mut StudioDraft>, editing_draft: bool) {
+    fn store(
+        self,
+        commands: &mut Commands,
+        current: Option<&mut StudioDraft>,
+        editing_draft: bool,
+    ) -> Vec<Arc<CreatureBlueprint>> {
         if let Some(slot) = current {
             slot.keep(self, editing_draft);
+            slot.saved_forms()
         } else {
-            commands.spawn((Fvr04ProductionRuntimeSceneRoot, self.first()));
+            let draft = self.first();
+            let forms = draft.saved_forms();
+            commands.spawn((Fvr04ProductionRuntimeSceneRoot, draft));
+            forms
         }
     }
 }
 
-// The drafts belong to this island session. A fresh scene owns fresh
-// roots even when a Studio has the same piece number.
+// The shelf belongs to the island. Cursor and station selection are transient.
 #[derive(Component)]
 pub(in crate::production_voxel_renderer) struct StudioDraft {
     forms: Vec<CreatureBlueprint>,
@@ -62,6 +70,13 @@ pub(in crate::production_voxel_renderer) struct StudioDraft {
 }
 
 impl StudioDraft {
+    fn saved_forms(&self) -> Vec<Arc<CreatureBlueprint>> {
+        if self.backup {
+            return Vec::new();
+        }
+        self.forms.iter().cloned().map(Arc::new).collect()
+    }
+
     fn form(&self) -> &CreatureBlueprint {
         &self.forms[self.active]
     }
@@ -255,13 +270,6 @@ impl Kiln {
     pub(in crate::production_voxel_renderer) fn receive(&mut self, piece: u64, id: WorldEntityId) {
         self.request = Some((piece, Some(id)));
     }
-    pub(in crate::production_voxel_renderer) fn drop_ball(&mut self, w: &HeadlessWorld, id: WorldEntityId) {
-        if w.island_dressing_state().is_some_and(|s| s.eggs.contains_key(&id.raw())) {
-            if let Some(i) = nearest_station(w, id) {
-                self.request = Some((i, Some(id)));
-            }
-        }
-    }
     fn begin(&mut self, id: Option<WorldEntityId>, pause: bool, schedule: &mut ProductionGpuBrainTickScheduleResource) {
         self.editing = Some((id, pause && !schedule.is_paused()));
         if pause {
@@ -355,8 +363,27 @@ pub(super) fn install(app: &mut App) {
         );
     furnace::install(app);
 }
-fn seed(library: Res<Wardrobe>, runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>) {
+fn seed(
+    mut commands: Commands,
+    drafts: Query<&StudioDraft>,
+    library: Res<Wardrobe>,
+    runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
+) {
     let Some(mut r) = runtime else { return };
+    if drafts.is_empty() {
+        if let Some(state) = r.runtime.world().island_dressing_state().filter(|s| !s.studio_drafts.is_empty()) {
+            commands.spawn((
+                Fvr04ProductionRuntimeSceneRoot,
+                StudioDraft {
+                    forms: state.studio_drafts.iter().map(|f| f.as_ref().clone()).collect(),
+                    active: 0,
+                    browsing: 0,
+                    reopen_at: None,
+                    backup: false,
+                },
+            ));
+        }
+    }
     if r.runtime.world().island_dressing_state().is_some_and(|s| s.clay_forms.is_empty()) {
         r.runtime.seed_clay_forms(&library.0.iter().map(|family| family.adult.clone()).collect::<Vec<_>>());
     }
@@ -457,7 +484,7 @@ fn open(
     };
     let action = match id {
         Some(ball) => format!("updates ball #{}", ball.raw()),
-        None => "keeps a draft for this session".into(),
+        None => "keeps a draft with your world".into(),
     };
     let tip = format!("Checkmark or Enter {action}. Create ball makes a copy.");
     if let Err(e) = studio.edit_with_accept_tip(design, Some(tip)) {
@@ -484,6 +511,7 @@ fn finish(
     ux: Option<ResMut<Fvr05ProductionUxStateResource>>,
     mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
+    menu: Option<ResMut<crate::production_voxel_renderer::menu::MenuState>>,
 ) {
     let (Some((id, _)), Some(mut r), Some(mut schedule), Some(mut ux)) = (kiln.editing, runtime, schedule, ux) else {
         return;
@@ -502,7 +530,14 @@ fn finish(
         StudioOutcome::AcceptedTransfer(form) => StudioOutcome::AcceptedAlternate(form),
         other => other,
     };
-    if let StudioOutcome::Accepted(form) = result {
+    if let StudioOutcome::ExitDraft(form) = result {
+        // Closing the window never applies an unconfirmed edit to a physical ball.
+        keep = Some(KeptForm { form, reopen_at: Some(kiln.studio_piece), backup: false });
+        if let Some(mut menu) = menu {
+            menu.request_workspace_quit();
+        }
+        message = Some("Click the Studio to reopen your draft. Save your world to keep it.".into());
+    } else if let StudioOutcome::Accepted(form) = result {
         if let Some(ball) = reserved {
             // The station can disappear while the player edits an active island.
             // Keep the editable family if the world declines the replacement.
@@ -515,16 +550,16 @@ fn finish(
                 Err(e) => {
                     keep = Some(KeptForm { form, reopen_at: Some(kiln.studio_piece), backup: false });
                     ux.last_error = Some(e.to_string());
-                    message = Some("Ball unchanged. Click this Studio to reopen your session draft.".into());
+                    message = Some("Ball unchanged. Click this Studio to reopen your draft.".into());
                 }
             }
         } else {
             keep = Some(KeptForm { form, reopen_at: id.map(|_| kiln.studio_piece), backup: false });
             message = Some(
                 if id.is_some() {
-                    "Ball unavailable. Click this Studio to reopen your session draft."
+                    "Ball unavailable. Click this Studio to reopen your draft."
                 } else {
-                    "Draft kept for this session. Use ? > Island > Find draft. Export a card to keep it."
+                    "Draft kept. Save your world to keep it. Use ? > Island > Find draft."
                 }
                 .into(),
             );
@@ -540,7 +575,7 @@ fn finish(
                 ux.last_error = None;
             }
             Err(e) => {
-                message = Some("Could not place a ball. Click this Studio to reopen your session draft.".into());
+                message = Some("Could not place a ball. Click this Studio to reopen your draft.".into());
                 ux.last_error = Some(e.to_string());
             }
         }
@@ -548,7 +583,8 @@ fn finish(
     }
     let mut draft = drafts.single_mut().ok();
     if let Some(kept) = keep {
-        kept.store(&mut commands, draft.as_deref_mut(), id.is_none());
+        let forms = kept.store(&mut commands, draft.as_deref_mut(), id.is_none());
+        r.runtime.set_studio_drafts(forms);
     } else if let Some(mut d) = draft {
         // Closing the recovered draft or updating a ball restores normal selection.
         // Cancelling an explicit drop leaves the next plain click available.
@@ -584,7 +620,7 @@ fn finish(
 }
 
 #[test]
-fn studio_focus_loss_survives_the_input_gate_and_does_not_resume_on_exit() {
+fn studio_restores_the_previous_play_state_after_focus_returns() {
     use crate::production_voxel_renderer::{care_dock, install_focus_pause};
     use bevy::window::WindowFocused;
 
@@ -622,7 +658,7 @@ fn studio_focus_loss_survives_the_input_gate_and_does_not_resume_on_exit() {
                 assert_eq!(kiln.editing.unwrap().0, Some(WorldEntityId(7)));
                 kiln.end(&mut world.resource_mut::<ProductionGpuBrainTickScheduleResource>());
             });
-            assert_eq!(app.world().resource::<ProductionGpuBrainTickScheduleResource>().is_paused(), enabled);
+            assert!(!app.world().resource::<ProductionGpuBrainTickScheduleResource>().is_paused());
         }
     }
 }

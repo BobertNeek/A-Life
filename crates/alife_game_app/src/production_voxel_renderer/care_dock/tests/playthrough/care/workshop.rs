@@ -132,13 +132,13 @@ struct BallView {
 
 fn shows_kiln_route(w: &mut World, ball: WorldEntityId) -> bool {
     let created = format!("Clay ball #{} created.", ball.raw());
-    let found = format!("Click the Kiln. Select #{} ", ball.raw());
+    let found = format!("Bring ball #{} here.", ball.raw());
     w.query::<(&Text, &InheritedVisibility, &ComputedNode)>().iter(w).any(|(text, visible, node)| {
         visible.get()
             && node.size().min_element() > 0.
             && (text.0.starts_with(&created) || text.0.starts_with(&found))
             && !text.0.contains("? > Island")
-            && text.0.contains("Load ball")
+            && text.0.contains("Kiln")
     })
 }
 
@@ -430,7 +430,7 @@ impl Walk {
                                 format!("Checkmark or Enter updates ball #{}. Create ball makes a copy.", ball.raw())
                             }
                             None => {
-                                "Checkmark or Enter keeps a draft for this session. Create ball makes a copy.".into()
+                                "Checkmark or Enter keeps a draft with your world. Create ball makes a copy.".into()
                             }
                         };
                         (icon(49.), tip)
@@ -472,14 +472,14 @@ impl Walk {
             }
             CloseStudio(digest) => {
                 c.button = None;
-                assert!(studio && kiln && dressing.eggs.is_empty() && dressing.editing_ball.is_none());
-                if self.frames < 4 {
+                if self.frames < 4 || studio || kiln {
                     return wait;
                 }
-                assert_eq!(studio_family(w).digest(), digest, "native close changed the draft");
-                assert!(revisit::visible(w, |s| s.contains("close again to quit")), "native close left Studio silent");
+                assert!(dressing.eggs.is_empty() && dressing.editing_ball.is_none());
+                assert_eq!(dressing.studio_drafts[0].digest(), digest);
+                assert!(revisit::visible(w, |s| s.contains("Quit without saving")));
                 shot(w, "13d-studio-close");
-                c.click(c.at);
+                c.tap(KeyCode::Escape);
                 DraftKept(digest)
             }
             DraftKept(digest) => {
@@ -490,10 +490,7 @@ impl Walk {
                     return wait;
                 }
                 assert!(!studio && !kiln);
-                assert!(
-                    revisit::visible(w, |s| s.starts_with("Draft kept for this session.") && s.contains("Find draft")),
-                    "missing Studio draft confirmation"
-                );
+                assert_eq!(scene(w).island_dressing_state().unwrap().studio_drafts[0].digest(), digest);
                 shot(w, "13e-draft-kept");
                 FindDraft(digest)
             }
@@ -785,7 +782,10 @@ impl Walk {
                 assert_eq!(hand, Some(ball));
                 assert!(!dressing.satchel.contains_key(&ball.raw()));
                 assert_eq!(dressing.eggs[&ball.raw()].hatch_at.raw() - tick, self.remaining);
-                let destination = ground(w, 94., 194.);
+                let village = scene(w).village_snapshot();
+                let p = village.pieces.values().find(|p| p.kind == "egg_incubator_cradle").unwrap();
+                let offset = Quat::from_rotation_y(p.yaw) * Vec3::Z * (p.extent()[1] + 0.55);
+                let destination = ground(w, p.x + offset.x, p.z + offset.z);
                 if self.frames == 0 {
                     aim(w, destination, Vec3::new(0.3, 4., 5.));
                     return wait;
@@ -800,7 +800,7 @@ impl Walk {
                 if !w
                     .query::<(&Text, &InheritedVisibility)>()
                     .iter(w)
-                    .any(|(text, visible)| visible.get() && text.0.contains("Load ball") && text.0.contains("Kiln"))
+                    .any(|(text, visible)| visible.get() && text.0.contains("load it") && text.0.contains("Kiln"))
                 {
                     self.missed_cues.push("no next step for the retrieved ball");
                 }
@@ -812,7 +812,12 @@ impl Walk {
                 c.button = None;
                 assert!(hand.is_none());
                 let p = feet(w, self.ball.unwrap());
-                assert!(p.xz().distance(Vec2::new(94., 194.)) < 0.25);
+                assert!(!kiln, "setting a ball on the ground must not enter a workshop");
+                let village = scene(w).village_snapshot();
+                assert!(village
+                    .pieces
+                    .values()
+                    .any(|piece| piece.kind == "egg_incubator_cradle" && piece.distance(p.x, p.z) <= 0.8));
                 eprintln!("retrieved and placed clay ball at {p:.3?}");
                 Kiln
             }

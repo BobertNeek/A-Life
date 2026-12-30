@@ -1,4 +1,4 @@
-//! Dismiss the active station first. Only a fresh close on the island requests Quit.
+//! The primary window always leads to explicit quit choices.
 use super::MenuState;
 #[cfg(feature = "production-voxel-frontend")]
 use crate::production_voxel_renderer::hearthling::ferracotta::kiln::Kiln;
@@ -29,18 +29,15 @@ pub(in crate::production_voxel_renderer) fn collect_requests(
         if state.quit.is_some() {
             continue;
         }
-        // Station input gates the menu. Never leave a quit waiting behind it.
+        // Studio needs a validated draft before leaving the editor.
         #[cfg(feature = "production-voxel-frontend")]
         {
             if let Some(session) = studio.as_deref_mut().filter(|s| s.is_open()) {
-                session.keep_open_with_notice(
-                    "Export a card (Ctrl+Shift+S) to keep a copy. Use the checkmark to finish or the Studio X \
-                     to discard edits. Then close again to quit.",
-                );
+                session.request_exit_draft();
                 continue;
             }
-            if kiln.as_deref_mut().is_some_and(Kiln::request_close) {
-                continue;
+            if let Some(kiln) = kiln.as_deref_mut() {
+                kiln.request_close();
             }
         }
         state.native_close_requested = true;
@@ -51,7 +48,7 @@ pub(in crate::production_voxel_renderer) fn collect_requests(
 
 #[cfg(all(test, feature = "production-voxel-frontend"))]
 #[test]
-fn native_close_in_studio_never_defers_quit_until_return() {
+fn native_close_waits_for_a_validated_studio_draft() {
     use super::{load_tests, Screen};
     use bevy_ferracotta::{StudioSession, StudioTemplate};
 

@@ -389,6 +389,10 @@ impl HeadlessWorld {
         Ok(id)
     }
 
+    pub fn set_studio_drafts(&mut self, forms: Vec<Arc<CreatureBlueprint>>) {
+        self.dressing_mut().studio_drafts = forms;
+    }
+
     /// This short-lived reservation is deliberately absent from saved games.
     pub fn reserve_clay_ball(&mut self, ball: Option<WorldEntityId>) -> bool {
         if self.island_dressing_state().is_none() || ball.is_some_and(|id| !self.ball_at_clay_station(id)) {
@@ -461,6 +465,12 @@ mod tests {
         mom.auto_generate_variants();
         let mut dad = CreatureBlueprint::preset_kilnivore();
         dad.auto_generate_variants();
+        let drafts = vec![Arc::new(dad.clone()), Arc::new(mom.clone())];
+        w.set_studio_drafts(drafts.clone());
+        let mut reopened = restore(&w);
+        assert_eq!(reopened.dressing_mut().studio_drafts, drafts);
+        reopened.set_studio_drafts(Vec::new());
+        assert!(restore(&reopened).dressing_mut().studio_drafts.is_empty());
         w.dressing_mut().clay_forms.insert(1, Arc::new(mom.clone()));
         w.dressing_mut().clay_forms.insert(2, Arc::new(dad.clone()));
         let genome = w.organism_registry.get(OrganismId(1)).unwrap().genome().clone();

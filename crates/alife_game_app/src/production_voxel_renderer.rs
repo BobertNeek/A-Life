@@ -1418,6 +1418,9 @@ pub struct Fvr05ProductionUxStateResource {
     pub gpu_runtime_state: GpuRuntimeSaveState,
     pub last_action: String,
     pub last_error: Option<String>,
+    // Persist player intent, not a pause imposed by a temporary overlay.
+    menu_saved_pause: Option<bool>,
+    focus_suspended: bool,
     profile_recovery_pending: bool,
     pending_food_move: Option<WorldEntityId>,
     #[cfg(feature = "gpu-runtime")]
@@ -1465,6 +1468,8 @@ impl Fvr05ProductionUxStateResource {
             gpu_runtime_state: summary.gpu_runtime_state.clone(),
             last_action,
             last_error: None,
+            menu_saved_pause: None,
+            focus_suspended: false,
             profile_recovery_pending: summary.ui_settings_load_error.is_some(),
             pending_food_move: None,
             #[cfg(feature = "gpu-runtime")]
@@ -1608,7 +1613,11 @@ impl Fvr05ProductionUxStateResource {
     }
 
     fn write_profile(&mut self, cleared_save: Option<&str>) -> Result<(), GameAppShellError> {
-        self.settings.write_profile(&self.ui_settings_path, cleared_save)?;
+        let displayed = self.settings.paused;
+        self.settings.paused = self.menu_saved_pause.unwrap_or(displayed && !self.focus_suspended);
+        let result = self.settings.write_profile(&self.ui_settings_path, cleared_save);
+        self.settings.paused = displayed;
+        result?;
         self.profile_recovery_pending = false;
         Ok(())
     }
@@ -1943,6 +1952,8 @@ fn apply_production_runtime_load(world: &mut World) {
         world.resource_mut::<ProductionGpuBrainTickScheduleResource>().reset_after_load(playback, mode);
         {
             let mut ux = world.resource_mut::<Fvr05ProductionUxStateResource>();
+            ux.menu_saved_pause = menu_open.then_some(candidate_settings.paused);
+            ux.focus_suspended = false;
             ux.settings = candidate_settings;
             ux.profile_recovery_pending = settings_notice.is_some();
             if menu_open {
@@ -4831,34 +4842,49 @@ fn install_focus_pause(app: &mut App) {
 
 fn handle_pause_on_focus_loss(
     mut focus_events: MessageReader<WindowFocused>,
-    #[cfg(feature = "production-voxel-frontend")] kiln: Option<ResMut<hearthling::ferracotta::kiln::Kiln>>,
+    primary: bevy::prelude::Query<Entity, With<bevy::window::PrimaryWindow>>,
+    #[cfg(feature = "production-voxel-frontend")] mut kiln: Option<ResMut<hearthling::ferracotta::kiln::Kiln>>,
     mut ux: ResMut<Fvr05ProductionUxStateResource>,
     settings: Option<Res<settings_runtime::PlayerSettingsState>>,
-    menu: Option<ResMut<menu::MenuState>>,
+    mut menu: Option<ResMut<menu::MenuState>>,
     #[cfg(feature = "gpu-runtime")] mut schedule: Option<
         ResMut<crate::bevy_shell::ProductionGpuBrainTickScheduleResource>,
     >,
 ) {
-    let lost = focus_events.read().any(|e| !e.focused);
-    let enabled =
-        settings.as_deref().map_or(ux.settings.pause_on_focus_loss, |s| s.live_preview().gameplay.pause_on_focus_loss);
-    if !lost || !enabled {
-        return;
-    }
-    if let Some(mut m) = menu {
-        m.note_external_pause();
-    }
-    #[cfg(feature = "production-voxel-frontend")]
-    if let Some(mut kiln) = kiln {
-        kiln.note_external_pause();
-    }
-    #[cfg(feature = "gpu-runtime")]
-    if let Some(s) = schedule.as_deref_mut() {
-        s.pause();
-    }
-    if !ux.settings.paused {
-        ux.settings.paused = true;
-        ux.last_action = "Paused production simulation after focus loss".into();
+    let primary = primary.single().ok();
+    let options = settings.as_deref().map(|s| &s.live_preview().gameplay);
+    let enabled = options.map_or(ux.settings.pause_on_focus_loss, |s| s.pause_on_focus_loss);
+    let auto_resume = options.is_none_or(|s| s.resume_on_focus_gain);
+    for event in focus_events.read().filter(|e| primary.is_none_or(|id| id == e.window)) {
+        if event.focused {
+            if std::mem::take(&mut ux.focus_suspended) && !menu.as_deref().is_some_and(menu::is_open) {
+                #[cfg(feature = "gpu-runtime")]
+                if let Some(s) = schedule.as_deref_mut().filter(|s| s.is_paused()) {
+                    s.toggle_playback();
+                }
+                ux.settings.paused = false;
+                ux.last_action = "Resumed after returning to the island".into();
+            }
+        } else if enabled {
+            if !auto_resume {
+                if let Some(m) = menu.as_deref_mut() {
+                    m.note_external_pause();
+                }
+                #[cfg(feature = "production-voxel-frontend")]
+                if let Some(k) = kiln.as_deref_mut() {
+                    k.note_external_pause();
+                }
+            }
+            if !ux.settings.paused {
+                ux.focus_suspended = auto_resume;
+                ux.settings.paused = true;
+                ux.last_action = "Paused while away".into();
+            }
+            #[cfg(feature = "gpu-runtime")]
+            if let Some(s) = schedule.as_deref_mut() {
+                s.pause();
+            }
+        }
     }
 }
 

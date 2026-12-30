@@ -261,15 +261,19 @@ fn virtual_window(
     if !studio.is_open() {
         *count = 0;
     }
-    if (150..=154).contains(&state.frame) || (184..=188).contains(&state.frame) {
-        let label = if state.frame <= 154 { "Take ball" } else { "Studio" };
+    if matches!(state.frame, 150..=154 | 184..=188 | 200..=204) {
+        let label = match state.frame {
+            150..=154 => "Take ball",
+            184..=188 => "Studio",
+            _ => "Fire",
+        };
         let (_, _, target) = input
             .labels
             .iter()
             .find(|(text, node, _)| text.as_str() == label && node.size().min_element() > 0.)
             .expect("visible Kiln control");
         at = Some(target.translation / w.scale_factor());
-        button = matches!(state.frame, 154 | 188).then_some(MouseButton::Left);
+        button = matches!(state.frame, 154 | 188 | 204).then_some(MouseButton::Left);
     }
     if state.frame == 174 {
         button = Some(MouseButton::Right);
@@ -430,7 +434,8 @@ fn workshop_cursor(world: &mut World, state: &mut Playback) -> Option<Vec2> {
             slot.translation / scale
         }
         163..=175 => position(world, state.pad.unwrap()),
-        129 | 132..=139 => {
+        138..=139 => position(world, state.kiln.unwrap()),
+        129 | 132..=137 => {
             let sites = [[0.48, 0.59], [0.38, 0.68], [0.62, 0.56], [0.42, 0.74], [0.68, 0.69]];
             size * Vec2::from(*sites.get(state.drop_site).expect("no clear place for the ball"))
         }
@@ -729,22 +734,25 @@ fn advance_workshop(world: &mut World, mut state: Mut<Playback>) {
         136 => assert!(held.is_none(), "the satchel ball must be on the ground before pickup"),
         137..=139 => {
             assert_eq!(held, state.ball, "right-click and release should leave that exact ball in hand");
+            if frame == 137 {
+                let scene = world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world();
+                let village = scene.village_snapshot();
+                let kiln = village.pieces.values().find(|p| p.kind == "egg_incubator_cradle").unwrap();
+                let pos =
+                    Vec3::new(kiln.x, scene.terrain().unwrap().surface().bed_height(kiln.x, kiln.z).unwrap(), kiln.z);
+                state.kiln = Some(pos);
+                aim(world, pos, Vec3::new(1., 7., 5.));
+            }
         }
         141 => {
-            assert!(held.is_none(), "the next right-click should set the ball down");
-            let scene = world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world();
-            let village = scene.village_snapshot();
-            let kiln = village.pieces.values().find(|p| p.kind == "egg_incubator_cradle").unwrap();
-            let pos = Vec3::new(kiln.x, scene.terrain().unwrap().surface().bed_height(kiln.x, kiln.z).unwrap(), kiln.z);
-            state.kiln = Some(pos);
-            world.resource_mut::<hearthling::ferracotta::kiln::Kiln>().pending_pick =
-                Some(Ray3d::new(pos + Vec3::Y * 50., Dir3::NEG_Y));
+            assert!(held.is_none(), "right-click delivers the ball to the Kiln");
+            assert_eq!(editing, state.ball);
         }
-        144 | 204 => {
+        144 => {
             assert!(world.resource::<hearthling::ferracotta::kiln::Kiln>().active());
             world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
         }
-        145 | 205 => world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Enter),
+        145 => world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Enter),
         149 => shot(world, "kiln"),
         160 => {
             assert_eq!(held, state.ball, "Take ball should leave the loaded ball in hand");

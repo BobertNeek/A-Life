@@ -473,7 +473,7 @@ fn native_close_pauses_the_primary_window_and_asks_again_even_without_focus() {
 
 #[cfg(feature = "gpu-runtime")]
 #[test]
-fn native_close_while_holding_clears_hand_and_prompts_before_saving_even_without_focus() {
+fn native_close_clears_an_orphan_ui_hold_when_no_world_exists() {
     use bevy::window::WindowCloseRequested;
     for focused in [true, false] {
         let mut app = input_app();
@@ -668,4 +668,71 @@ fn accessible_cancel_wins_over_confirm_and_f5_exposes_without_locking() {
     frame(&mut app, &[], false);
     assert_eq!(app.world().resource::<MenuState>().screen, Screen::Closed);
     assert_eq!(app.world().resource::<MenuState>().pending, None);
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn focus_pause_respects_manual_pause_preferences_and_quit_dialog() {
+    use bevy::window::WindowFocused;
+    for manual in [true, false] {
+        for auto in [true, false] {
+            for modal in [true, false] {
+                let mut app = input_fixture();
+                let mut settings = settings_runtime::tests::test_state(std::path::Path::new("."));
+                settings.draft.gameplay.pause_on_focus_loss = true;
+                settings.draft.gameplay.resume_on_focus_gain = auto;
+                let mut schedule = ProductionGpuBrainTickScheduleResource::new(0);
+                if manual {
+                    schedule.pause();
+                }
+                app.insert_resource(schedule).insert_resource(settings).add_message::<WindowFocused>();
+                app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = manual;
+                crate::production_voxel_renderer::install_focus_pause(&mut app);
+                let window = app.world_mut().spawn(PrimaryWindow).id();
+                if modal {
+                    app.world_mut().resource_mut::<MenuState>().open(manual);
+                    apply_menu_pause(app.world_mut(), None);
+                }
+                for focused in [false, false, true] {
+                    app.world_mut().write_message(WindowFocused { window, focused });
+                    app.update();
+                    let expected = modal || manual || !auto || !focused;
+                    assert_eq!(app.world().resource::<ProductionGpuBrainTickScheduleResource>().is_paused(), expected);
+                    assert_eq!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused, expected);
+                }
+                if modal {
+                    let resume = app.world_mut().resource_mut::<MenuState>().close(false);
+                    apply_menu_pause(app.world_mut(), Some(resume));
+                    assert_eq!(
+                        app.world().resource::<ProductionGpuBrainTickScheduleResource>().is_paused(),
+                        manual || !auto
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gpu-runtime")]
+#[test]
+fn menu_writes_the_prior_playback_state_without_unpausing_the_window() {
+    for paused in [true, false] {
+        let mut app = input_fixture();
+        let w = app.world_mut();
+        w.resource_mut::<MenuState>().open(paused);
+        apply_menu_pause(w, None);
+        let mut ux = w.resource_mut::<Fvr05ProductionUxStateResource>();
+        let path = std::env::temp_dir().join(format!("qualia-menu-pause-{}-{paused}.json", std::process::id()));
+        ux.ui_settings_path = path.clone();
+        ux.settings.source_save_path = "world.json".into();
+        ux.settings.runtime_save_path = "world.json".into();
+        ux.settings.created_world_save_path = "world.json".into();
+        ux.settings.asset_manifest_path = "manifest.json".into();
+        ux.settings.validation_receipt = "menu test".into();
+        ux.write_profile(None).unwrap();
+        assert!(ux.settings.paused);
+        let profile: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(profile["paused"], paused);
+        std::fs::remove_file(path).unwrap();
+    }
 }

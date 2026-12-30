@@ -107,7 +107,7 @@ fn shortcut(world: &mut World, kind: &Kind, label: &mut String) -> Option<Weak<C
         label.push_str(reason);
         return None;
     }
-    label.push_str("\nClick the Kiln, then choose Load ball.");
+    label.push_str("\nRight-click the ball, then click the Kiln.");
     Some(form)
 }
 
@@ -266,7 +266,7 @@ pub(in crate::production_voxel_renderer) fn find_kiln(world: &mut World, rail: E
         return;
     }
     let message = match workshop::frame_station(world, workshop::Station::Kiln) {
-        Ok(()) => format!("Click the Kiln. Select #{} and choose Load ball.", ball.raw()),
+        Ok(()) => format!("Bring ball #{} here. Click the Kiln while holding it.", ball.raw()),
         Err(reason) => reason.to_owned(),
     };
     let Some(mut notice) = world.get_mut::<Notice>(rail) else { return };
@@ -490,7 +490,7 @@ mod tests {
         spawn_notice(
             w,
             Kind::StudioBall { ball: WorldEntityId(31), action: action.into(), hints: true },
-            format!("{action}\nClick the Kiln, then choose Load ball."),
+            format!("{action}\nRight-click the ball, then click the Kiln."),
             Some(Weak::new()),
         );
         let (rail, notice) = w.query::<(Entity, &Notice)>().single(w).unwrap();

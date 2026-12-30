@@ -368,7 +368,7 @@ fn take_hint(scene: &alife_world::HeadlessWorld, id: WorldEntityId) -> Option<&'
                 .pieces
                 .iter()
                 .any(|(&n, p)| p.kind == kiln && village.progress(n) >= 1.)
-                .then_some("It can’t awaken while held. Click clear ground, then choose Load ball at the Kiln.")
+                .then_some("It can’t awaken while held. Click the Kiln to load it or the Studio to edit it.")
         }
         _ => None,
     }
@@ -888,7 +888,7 @@ mod tests {
         assert_eq!(take_hint(&scene, ball), None);
         scene.take_stored_item(ball, None).unwrap();
         let hint = take_hint(&scene, ball).unwrap();
-        assert!(hint.contains("while held") && hint.contains("Load ball") && hint.contains("Kiln"));
+        assert!(hint.contains("while held") && hint.contains("load it") && hint.contains("Kiln"));
     }
 
     #[cfg(feature = "gpu-runtime")]

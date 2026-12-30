@@ -927,7 +927,6 @@ trait HandRuntimePort {
     fn world(&self) -> &alife_world::HeadlessWorld;
     fn lead_by_hand(&mut self, id: WorldEntityId, target: Vec3f) -> bool;
     fn stop_leading(&mut self);
-    fn release_player_hold(&mut self) -> Result<Option<WorldEntityId>, String>;
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -940,9 +939,6 @@ impl HandRuntimePort for crate::GpuLiveBrainRuntime {
     }
     fn stop_leading(&mut self) {
         Self::stop_leading(self);
-    }
-    fn release_player_hold(&mut self) -> Result<Option<WorldEntityId>, String> {
-        Self::release_player_hold(self).map_err(|e| e.to_string())
     }
 }
 
@@ -957,54 +953,26 @@ impl HandRuntimePort for alife_world::HeadlessWorld {
     fn stop_leading(&mut self) {
         Self::stop_leading(self);
     }
-    fn release_player_hold(&mut self) -> Result<Option<WorldEntityId>, String> {
-        Self::release_player_hold(self).map_err(|e| e.to_string())
-    }
 }
 
 #[cfg(feature = "gpu-runtime")]
-#[derive(Debug, PartialEq, Eq)]
-enum CancelForMenuOutcome {
-    Cleared { released: bool },
-    PreservedRestoredHold,
-    ReleaseFailed(String),
-}
-
-#[cfg(feature = "gpu-runtime")]
-fn cancel_for_menu_with_port(hand: &mut HandInteraction, runtime: &mut impl HandRuntimePort) -> CancelForMenuOutcome {
+fn cancel_for_menu_with_port(hand: &mut HandInteraction, runtime: &mut impl HandRuntimePort) {
     clear_transient_gestures(hand);
     hand.pending_menu_cancel = false;
     runtime.stop_leading();
     hand.leading = None;
     hand.lead_origin = None;
     if keep_reopened_chime_on_menu(hand) {
-        return CancelForMenuOutcome::Cleared { released: false };
+        return;
     }
-    if let Some(world_held) = runtime.world().player_held_object() {
-        if !runtime.world().player_holds_original_chime() {
-            if hand.is_unentered_restored_hold(world_held) {
-                return CancelForMenuOutcome::PreservedRestoredHold;
-            }
-            // Launch/load can open the initial menu before gameplay or god_hand::spawn
-            // observes the runtime; adopt the saved hold without a hidden world drop.
-            if hand.held.is_none() && adopt_restored_hold(hand, runtime.world()) {
-                return CancelForMenuOutcome::PreservedRestoredHold;
-            }
-        }
+    // A menu interrupts a drag, but is never a placement gesture.
+    let world = runtime.world();
+    if hand.held != world.player_held_object() {
+        sync_hand_hold_from_world(hand, world);
     }
-    let released = if may_release_hand(hand.held, runtime.world()) {
-        match runtime.release_player_hold() {
-            Ok(id) => id.is_some(),
-            Err(error) => {
-                recover_denied_release(hand, runtime.world());
-                return CancelForMenuOutcome::ReleaseFailed(error);
-            }
-        }
-    } else {
-        false
-    };
-    clear_hold_state(hand);
-    CancelForMenuOutcome::Cleared { released }
+    if hand.held.is_some() {
+        hand.carry = CarryGesture::Pinned;
+    }
 }
 
 /// The pointer can leave and return within one frame. Only losing window
@@ -1130,26 +1098,22 @@ fn release_interrupted_lead_with_port(
     focused_in_window: bool,
     playing: bool,
     now: f64,
-) -> (bool, Option<String>) {
+) {
     if hand.pending_menu_cancel {
-        return match cancel_for_menu_with_port(hand, runtime) {
-            CancelForMenuOutcome::Cleared { released } => (released, None),
-            CancelForMenuOutcome::PreservedRestoredHold => (false, None),
-            CancelForMenuOutcome::ReleaseFailed(err) => (false, Some(err)),
-        };
+        cancel_for_menu_with_port(hand, runtime);
+        return;
     }
     let Some(id) = hand.leading else {
         if runtime.world().led_creature().is_some() {
             runtime.stop_leading();
         }
-        return (false, None);
+        return;
     };
     if right_pressed && focused_in_window && playing && runtime.world().led_creature() == Some(id) {
-        return (false, None);
+        return;
     }
     runtime.stop_leading();
     hand.end_lead(now);
-    (false, None)
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -1465,20 +1429,7 @@ pub(super) fn input(
     #[cfg(feature = "gpu-runtime")]
     if let Some(runtime) = runtime.as_deref_mut() {
         if hand.pending_menu_cancel {
-            match cancel_for_menu_with_port(&mut hand, &mut runtime.runtime) {
-                CancelForMenuOutcome::Cleared { released: true } => {
-                    if let Some(frame) = frame.as_deref_mut() {
-                        frame.refresh_world_objects(runtime.runtime.world());
-                    }
-                }
-                CancelForMenuOutcome::ReleaseFailed(error) => {
-                    if let Some(ux) = ux.as_deref_mut() {
-                        ux.last_error = Some(error);
-                        ux.last_action = "Hand release failed; menu remains paused".into();
-                    }
-                }
-                CancelForMenuOutcome::Cleared { released: false } | CancelForMenuOutcome::PreservedRestoredHold => {}
-            }
+            cancel_for_menu_with_port(&mut hand, &mut runtime.runtime);
         }
         adopt_restored_hold(&mut hand, runtime.runtime.world());
         if suspend_interrupted_hand(&mut hand, runtime.runtime.world(), window.focused, window.cursor_position()) {
@@ -1826,12 +1777,6 @@ pub(super) fn input(
                     }
                     if let Some(released) = released {
                         let w = runtime.runtime.world();
-                        #[cfg(feature = "production-voxel-frontend")]
-                        if natural_drop {
-                            if let Some(kiln) = stations.kiln.as_mut() {
-                                kiln.drop_ball(w, released);
-                            }
-                        }
                         let landed = w
                             .entity(released)
                             .filter(|o| o.kind == WorldObjectKind::Agent && o.organism_id.is_some())
@@ -2436,18 +2381,13 @@ pub(super) fn release_interrupted_lead(world: &mut World) {
         && !world.get_resource::<ProductionConversationLineageUiState>().is_some_and(|c| c.blocks_world_shortcuts());
     let now = world.get_resource::<Time<bevy::time::Real>>().map_or(0.0, |t| t.elapsed_secs_f64());
 
-    let mut refreshed = false;
-    let mut release_error = None;
     let runtime_present = world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_some();
     if runtime_present {
         let mut handled = false;
         let _ = world.try_resource_scope(|world, mut hand: Mut<HandInteraction>| {
             handled = true;
             if let Some(mut r) = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>() {
-                let (released, err) =
-                    release_interrupted_lead_with_port(&mut hand, &mut r.runtime, pressed, focused, playing, now);
-                refreshed = released;
-                release_error = err;
+                release_interrupted_lead_with_port(&mut hand, &mut r.runtime, pressed, focused, playing, now);
             }
         });
         if !handled {
@@ -2470,19 +2410,6 @@ pub(super) fn release_interrupted_lead(world: &mut World) {
         if hand.leading.is_some() {
             hand.end_lead(now);
         }
-    }
-    if let Some(err) = release_error {
-        if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
-            ux.last_error = Some(err);
-            ux.last_action = "Hand release failed; menu remains paused".into();
-        }
-    }
-    if refreshed {
-        let _ = world.try_resource_scope(|world, mut frame: Mut<LiveBrainPresentationFrameResource>| {
-            if let Some(runtime) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
-                frame.refresh_world_objects(runtime.runtime.world());
-            }
-        });
     }
 }
 
@@ -2529,34 +2456,17 @@ pub(super) fn cancel_for_menu(world: &mut World) {
             return;
         }
 
-        let mut outcome = CancelForMenuOutcome::Cleared { released: false };
         let mut had_hand = false;
         let _ = world.try_resource_scope(|world, mut hand: Mut<HandInteraction>| {
             had_hand = true;
             if let Some(mut runtime) = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>() {
-                outcome = cancel_for_menu_with_port(&mut hand, &mut runtime.runtime);
+                cancel_for_menu_with_port(&mut hand, &mut runtime.runtime);
             }
         });
         if !had_hand {
             if let Some(mut runtime) = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>() {
                 runtime.runtime.stop_leading();
             }
-        }
-        match outcome {
-            CancelForMenuOutcome::Cleared { released: true } => {
-                let _ = world.try_resource_scope(|world, mut frame: Mut<LiveBrainPresentationFrameResource>| {
-                    if let Some(runtime) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
-                        frame.refresh_world_objects(runtime.runtime.world());
-                    }
-                });
-            }
-            CancelForMenuOutcome::ReleaseFailed(error) => {
-                if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
-                    ux.last_error = Some(error);
-                    ux.last_action = "Hand release failed; menu remains paused".into();
-                }
-            }
-            CancelForMenuOutcome::Cleared { released: false } | CancelForMenuOutcome::PreservedRestoredHold => {}
         }
     }
 }
@@ -3458,7 +3368,7 @@ mod tests {
 
     #[cfg(feature = "gpu-runtime")]
     #[test]
-    fn menu_rejection_keeps_a_reopened_resident_in_hand_until_a_clear_click() {
+    fn menu_then_blocked_click_keeps_a_reopened_resident_until_a_clear_click() {
         use alife_core::BrainScaleTier;
         use alife_world::{
             create_canonical_new_game,
@@ -3497,14 +3407,19 @@ mod tests {
         let mut w = save.restore_headless_world().unwrap();
         let mut hand = HandInteraction::default();
         sync_hand_hold_from_world(&mut hand, &w);
-        assert_eq!(cancel_for_menu_with_port(&mut hand, &mut w), CancelForMenuOutcome::PreservedRestoredHold);
+        cancel_for_menu_with_port(&mut hand, &mut w);
         let cursor = Vec2::new(405., 220.);
         advance_restored_hold(&mut hand, true, Some(cursor));
-        assert!(matches!(cancel_for_menu_with_port(&mut hand, &mut w), CancelForMenuOutcome::ReleaseFailed(_)));
+        cancel_for_menu_with_port(&mut hand, &mut w);
         assert_eq!(hand.held, Some(id));
         assert_eq!(w.player_held_object(), Some(id));
         assert_eq!(w.entity(id).unwrap().position, saved);
-        assert_eq!(hand.carry_hint(), Some("No room here. Move to clear ground to set down."));
+        assert!(!hand.awaiting_valid_drop);
+        // The menu itself was never a failed drop. Try an actual blocked click.
+        assert_eq!(
+            native_drop_decision(true, true, false, Some(false), &mut hand.awaiting_valid_drop, true),
+            NativeDropDecision::DeferAndTrack
+        );
         advance_restored_hold(&mut hand, true, Some(cursor + Vec2::X * 15.));
         assert!(hand.restored_hold.is_none());
         let at = Vec3f::new(pavilion.x, 0., pavilion.z);
@@ -3565,19 +3480,13 @@ mod tests {
             assert_eq!(hand.carry_hint(), Some("Click clear ground to set down."));
 
             // Frame-1 opening menu cancel_for_menu preserves the saved hold with zero hidden world actions.
-            assert_eq!(
-                cancel_for_menu_with_port(&mut hand, &mut restored),
-                CancelForMenuOutcome::PreservedRestoredHold
-            );
+            cancel_for_menu_with_port(&mut hand, &mut restored);
             assert_eq!(restored.player_held_object(), Some(id));
             assert_eq!(restored.canonical_signature_digest().unwrap(), expected_digest);
 
             // Even if runtime appeared after god_hand::spawn, opening menu adopts without dropping.
             let mut late_hand = HandInteraction::default();
-            assert_eq!(
-                cancel_for_menu_with_port(&mut late_hand, &mut restored),
-                CancelForMenuOutcome::PreservedRestoredHold
-            );
+            cancel_for_menu_with_port(&mut late_hand, &mut restored);
             assert_eq!(late_hand.held, Some(id));
             assert_eq!(restored.canonical_signature_digest().unwrap(), expected_digest);
 
@@ -3619,17 +3528,14 @@ mod tests {
                 }
             }
 
-            // After entering gameplay, opening the pause menu / care dock / native close releases cleanly.
+            // Opening a menu keeps the same hold even after gameplay begins.
             let mut menu_restored = save.restore_headless_world().unwrap();
             let mut menu_hand = HandInteraction::default();
             sync_hand_hold_from_world(&mut menu_hand, &menu_restored);
             advance_restored_hold(&mut menu_hand, true, Some(cursor));
-            assert_eq!(
-                cancel_for_menu_with_port(&mut menu_hand, &mut menu_restored),
-                CancelForMenuOutcome::Cleared { released: true }
-            );
-            assert_eq!(menu_hand.held, None);
-            assert_eq!(menu_restored.player_held_object(), None);
+            cancel_for_menu_with_port(&mut menu_hand, &mut menu_restored);
+            assert_eq!(menu_hand.held, Some(id));
+            assert_eq!(menu_restored.player_held_object(), Some(id));
         };
 
         // 1. Held newborn with linked birth manifest through PortableSaveFile round-trip.
@@ -3694,23 +3600,7 @@ mod tests {
 
     #[cfg(feature = "gpu-runtime")]
     #[test]
-    fn cancel_for_menu_and_interrupted_lead_respect_runtime_authority_and_preserve_carry_on_error() {
-        struct FailingReleasePort<'a>(&'a mut alife_world::HeadlessWorld);
-        impl HandRuntimePort for FailingReleasePort<'_> {
-            fn world(&self) -> &alife_world::HeadlessWorld {
-                self.0
-            }
-            fn lead_by_hand(&mut self, id: WorldEntityId, target: Vec3f) -> bool {
-                self.0.lead_by_hand(id, target)
-            }
-            fn stop_leading(&mut self) {
-                self.0.stop_leading();
-            }
-            fn release_player_hold(&mut self) -> Result<Option<WorldEntityId>, String> {
-                Err("release denied".into())
-            }
-        }
-
+    fn menu_preserves_carry_and_stops_interrupted_leads() {
         let mut world = alife_world::HeadlessScenarioBuilder::new(17)
             .agent("walker", OrganismId(1), Vec3f::ZERO)
             .food("fruit", Vec3f::new(2.0, 0.0, 0.0), 0.5)
@@ -3751,23 +3641,15 @@ mod tests {
 
         // Once the runtime returns, pending_menu_cancel completes against the authoritative world.
         let mut resumed_hand = ecs.remove_resource::<HandInteraction>().unwrap();
-        let (released, err) =
-            release_interrupted_lead_with_port(&mut resumed_hand, &mut world, false, true, false, 1.0);
-        assert!(released && err.is_none());
-        assert_eq!(world.player_held_object(), None);
-        assert_eq!(resumed_hand.held, None);
+        release_interrupted_lead_with_port(&mut resumed_hand, &mut world, false, true, false, 1.0);
+        assert_eq!(world.player_held_object(), Some(fruit));
+        assert_eq!(resumed_hand.held, Some(fruit));
         assert_eq!(resumed_hand.leading, None);
         assert!(!resumed_hand.pending_menu_cancel);
 
-        // 2. If release_player_hold fails, cancel_for_menu must preserve hand.carry and hand.held
-        // instead of corrupting Pinned/Right carry to Left.
-        world.begin_player_hold(fruit).unwrap();
-        let mut err_hand = HandInteraction::default();
-        err_hand.pin(fruit);
-        let outcome = cancel_for_menu_with_port(&mut err_hand, &mut FailingReleasePort(&mut world));
-        assert_eq!(outcome, CancelForMenuOutcome::ReleaseFailed("release denied".into()));
-        assert_eq!(err_hand.held, Some(fruit));
-        assert!(matches!(err_hand.carry, CarryGesture::Pinned));
+        resumed_hand.carry = CarryGesture::Left;
+        cancel_for_menu_with_port(&mut resumed_hand, &mut world);
+        assert!(matches!(resumed_hand.carry, CarryGesture::Pinned));
         assert_eq!(world.player_held_object(), Some(fruit));
         assert_eq!(world.release_player_hold().unwrap(), Some(fruit));
 
@@ -3776,8 +3658,7 @@ mod tests {
         assert!(world.lead_by_hand(walker, walker_pos));
         assert_eq!(world.led_creature(), Some(walker));
         let mut empty_hand = HandInteraction::default();
-        let (released, err) = release_interrupted_lead_with_port(&mut empty_hand, &mut world, false, true, false, 2.0);
-        assert!(!released && err.is_none());
+        release_interrupted_lead_with_port(&mut empty_hand, &mut world, false, true, false, 2.0);
         assert_eq!(world.led_creature(), None);
 
         // 4. Pure UI fixture without runtime or live GPU authority still clears cleanly.

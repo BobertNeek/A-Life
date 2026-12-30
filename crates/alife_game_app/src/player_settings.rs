@@ -1124,6 +1124,7 @@ impl CameraDistancePreset {
 #[serde(default)]
 pub struct GameplaySettings {
     pub pause_on_focus_loss: bool,
+    pub resume_on_focus_gain: bool,
     pub pause_in_studio: bool,
     pub default_speed: DefaultPlaybackSpeed,
     pub island_hatch_limit: u8,
@@ -1141,6 +1142,7 @@ impl Default for GameplaySettings {
     fn default() -> Self {
         Self {
             pause_on_focus_loss: true,
+            resume_on_focus_gain: true,
             pause_in_studio: false,
             default_speed: DefaultPlaybackSpeed::OneX,
             island_hatch_limit: alife_world::DEFAULT_ISLAND_HATCH_LIMIT,

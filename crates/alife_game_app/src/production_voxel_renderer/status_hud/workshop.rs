@@ -116,7 +116,7 @@ pub(super) fn next_draft(world: &mut World) {
 // building opens the chosen draft. Dropping a clay ball still edits that ball.
 pub(super) fn find_draft(world: &mut World) {
     let Some((i, _, _)) = world.query::<&StudioDraft>().single(world).ok().and_then(StudioDraft::choice) else {
-        return hint(world, "No draft in this session.");
+        return hint(world, "No draft on this island.");
     };
     let (id, view) = match locate(world, Station::Studio) {
         Ok(found) => found,

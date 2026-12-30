@@ -348,6 +348,7 @@ pub(crate) struct MenuState {
     load_origin: Screen,
     delete_origin: Screen,
     quit_failure_heading: Option<&'static str>,
+    quitting_with_draft: bool,
     pointer_confirm_armed: bool,
     nav_stick_held: bool,
     key_reader: MessageCursor<KeyboardInput>,
@@ -371,6 +372,12 @@ pub(crate) struct MenuState {
 }
 
 impl MenuState {
+    #[cfg(feature = "production-voxel-frontend")]
+    pub(super) fn request_workspace_quit(&mut self) {
+        self.quitting_with_draft = true;
+        self.native_close_requested = true;
+        self.captured = true;
+    }
     pub(super) fn note_external_pause(&mut self) {
         self.resume_on_close = false;
         self.external_pause = true;
@@ -396,6 +403,7 @@ impl MenuState {
         self.captured = true;
     }
     fn close(&mut self, play: bool) -> bool {
+        self.quitting_with_draft = false;
         #[cfg(feature = "gpu-runtime")]
         {
             self.nursery_intro = false;
@@ -1300,6 +1308,7 @@ fn spawn_ui(world: &mut World) {
                         }
                         Screen::ConfirmQuit | Screen::QuitSaving | Screen::QuitStopped | Screen::Stopped => {
                             panel.spawn((
+                                SaveHeading(screen),
                                 paper::text(title, 16.0),
                                 Node { width: Val::Percent(100.0), ..default() },
                                 TextLayout::justify(Justify::Center),
@@ -1663,6 +1672,8 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
     #[cfg(not(feature = "gpu-runtime"))]
     let paused = world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.settings.paused);
 
+    // A close request can arrive after the window has already lost focus.
+    let paused = paused && !world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.focus_suspended);
     let active_screen = world.resource::<MenuState>().screen;
     let cursor =
         (focused && (active_screen.confirmation() || active_screen == Screen::Map)).then(|| ui_cursor(world)).flatten();
@@ -1877,9 +1888,11 @@ fn handle_input_with_availability(world: &mut World, availability: LoadAvailabil
 
 fn apply_menu_pause(world: &mut World, resume: Option<bool>) {
     let modal = world.resource::<MenuState>().screen != Screen::Closed;
+    let prior_pause = !world.resource::<MenuState>().resume_on_close;
+    let away = world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.focus_suspended);
     #[cfg(feature = "gpu-runtime")]
     if let Some(mut sched) = world.get_resource_mut::<ProductionGpuBrainTickScheduleResource>() {
-        if modal || resume == Some(false) {
+        if modal || away || resume == Some(false) {
             sched.pause_for_menu();
         } else if resume == Some(true) && sched.is_paused() {
             sched.toggle_playback();
@@ -1887,7 +1900,8 @@ fn apply_menu_pause(world: &mut World, resume: Option<bool>) {
     }
     if modal || resume.is_some() {
         if let Some(mut ux) = world.get_resource_mut::<Fvr05ProductionUxStateResource>() {
-            ux.settings.paused = modal || resume == Some(false);
+            ux.menu_saved_pause = modal.then_some(prior_pause);
+            ux.settings.paused = modal || resume == Some(false) || ux.focus_suspended;
         }
     }
 }
@@ -2535,6 +2549,14 @@ pub(crate) fn ui_layout_size(world: &mut World) -> Vec2 {
 fn adapt_layout(world: &mut World, mut cached: Local<Option<(Screen, MenuLayout)>>) {
     let size = ui_layout_size(world);
     let screen = world.resource::<MenuState>().screen;
+    if screen == Screen::ConfirmQuit {
+        let heading = if world.resource::<MenuState>().quitting_with_draft {
+            "Quit Qualia?\nSave to keep your Studio draft. Your ball is unchanged."
+        } else {
+            "Quit Qualia?\nUnsaved changes will be lost."
+        };
+        set_save_heading(world, screen, heading);
+    }
     if screen == Screen::QuitFailed {
         let heading = world.resource::<MenuState>().quit_failure_heading.unwrap_or(QUIT_WARNING);
         set_save_heading(world, screen, heading);

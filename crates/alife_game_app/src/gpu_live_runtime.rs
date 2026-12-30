@@ -8682,6 +8682,14 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn set_studio_drafts(
+        &mut self,
+        forms: Vec<std::sync::Arc<bevy_ferracotta::ferracotta_core::CreatureBlueprint>>,
+    ) {
+        self.world.set_studio_drafts(forms);
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
     pub(crate) fn reserve_clay_ball(&mut self, id: Option<WorldEntityId>) -> bool {
         self.world.reserve_clay_ball(id)
     }

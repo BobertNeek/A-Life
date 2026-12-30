@@ -93,11 +93,11 @@ pub(super) struct Arrival {
 
 fn empty_hint(stored: bool, carried: bool) -> &'static str {
     if stored {
-        "Take a clay ball from the satchel and set it down first."
+        "Take a clay ball from the satchel and bring it to this Kiln."
     } else if carried {
-        "The Kiln can load a clay ball once it is set down."
+        "Bring the clay ball to this Kiln."
     } else {
-        "Choose Create ball in the Studio, then return to the Kiln."
+        "Use Create ball in Studio, then bring the ball to this Kiln."
     }
 }
 
@@ -137,7 +137,7 @@ impl Screen {
         let mut screen = Self::new(piece, loaded);
         screen.latest = kiln.latest_ball(world);
         // Only seed an empty turntable once. Never steer the arrows back to the Studio.
-        screen.selected = loaded.or(dropped).or_else(|| at_station(world, piece)).or(screen.latest);
+        screen.selected = loaded.or(dropped).or_else(|| at_station(world, piece));
         let _ = screen.refresh(world, fallback, None);
         if dropped.is_some() && loaded.is_none() {
             screen.message = "Could not load this ball";
@@ -158,15 +158,22 @@ impl Screen {
     ) -> Option<Control> {
         let state = w.island_dressing_state()?;
         if self.loaded.is_none() {
-            let options: Vec<_> =
-                state.eggs.keys().copied().map(WorldEntityId).filter(|&id| selectable(w, id)).collect();
+            let options: Vec<_> = state
+                .eggs
+                .keys()
+                .copied()
+                .map(WorldEntityId)
+                .filter(|&id| selectable(w, id) && nearest_station(w, id) == Some(self.piece))
+                .collect();
             if options.is_empty() {
                 let stored = state.satchel.values().any(|i| i.egg.is_some());
                 let carried = state.eggs.keys().any(|&raw| {
                     let id = WorldEntityId(raw);
                     w.player_held_object() == Some(id) || w.entity(id).is_some_and(|o| o.carried_by.is_some())
                 });
-                self.empty_hint = if !stored && !carried && state.eggs.values().any(|e| e.hatch_at == Tick::ZERO) {
+                self.empty_hint = if state.eggs.keys().any(|&id| selectable(w, WorldEntityId(id))) {
+                    "Bring a clay ball here or send it from Studio."
+                } else if !stored && !carried && state.eggs.values().any(|e| e.hatch_at == Tick::ZERO) {
                     "Awakening already requested."
                 } else {
                     empty_hint(stored, carried)
@@ -358,8 +365,8 @@ pub(super) fn operate(
         Some(Control::Previous)
     } else if keys.just_pressed(KeyCode::ArrowRight) {
         Some(Control::Next)
-    } else if keys.just_pressed(KeyCode::Enter) {
-        Some(if screen.loaded.is_some() { Control::Fire } else { Control::Load })
+    } else if keys.just_pressed(KeyCode::Enter) && screen.loaded.is_none() {
+        Some(Control::Load)
     } else {
         controls
             .iter()
@@ -918,7 +925,7 @@ mod tests {
         assert!(screen.caption().contains("satchel"));
         assert!(!screen.enabled(Control::Load) && !screen.enabled(Control::Fire));
         screen.empty_hint = empty_hint(false, true);
-        assert!(screen.caption().contains("set down"));
+        assert!(screen.caption().contains("this Kiln"));
         screen.choose(&[WorldEntityId(31)], 0);
         assert!(screen.enabled(Control::Load));
         assert_eq!(screen.caption(), "Clay ball #31   1 / 1");
@@ -1013,7 +1020,7 @@ mod tests {
         assert_eq!(kiln.studio_target(&w, studio, None, Some(draft)), None);
         assert!(draft.form() == copy.as_ref());
         assert_eq!(kiln.studio_target(&w, studio, Some(first), Some(draft)), Some(first));
-        assert_eq!(Screen::open(&kiln, &w, furnace, None, None, &form).selected, Some(source));
+        assert_eq!(Screen::open(&kiln, &w, furnace, None, None, &form).selected, None);
         assert!(w.island_dressing_state().unwrap().eggs == before);
         assert_eq!(w.island_dressing_state().unwrap().editing_ball, None);
 
@@ -1038,7 +1045,7 @@ mod tests {
         assert_eq!(kiln.studio_target(&w, studio, None, Some(draft)), Some(new_ball));
         assert!(draft.form() == copy.as_ref(), "lost the failed copy during an unrelated Create ball");
 
-        // Even loading the same save replaces the scene and drops its draft.
+        // A scene transition clears the local shelf before loading the next island’s drafts.
         crate::production_voxel_renderer::despawn_fvr04_runtime_scene(&mut ui);
         assert!(ui.query::<&StudioDraft>().iter(&ui).next().is_none());
         assert_eq!(kiln.studio_target(&w, studio, None, None), Some(new_ball));
@@ -1212,12 +1219,18 @@ mod tests {
         assert!(Arc::ptr_eq(eggs[&original.raw()].form.as_ref().unwrap(), &form));
         let updated = eggs[&copy.raw()].form.as_ref().unwrap();
         assert_eq!(updated.variants.as_ref().unwrap().baby.coat.primary_rgb, [20, 40, 80]);
-        assert_eq!(Screen::open(&kiln, &w, furnace, None, None, &form).selected, Some(copy));
+        assert_eq!(Screen::open(&kiln, &w, furnace, None, None, &form).selected, None);
 
         // Returning to the Studio must not pull the copy back from the Kiln.
         assert!(w.load_station_ball(copy, furnace));
         assert!(w.reserve_clay_ball(None));
         assert_eq!(kiln.studio_target(&w, studio, None, None), Some(original));
+    }
+
+    fn deliver(w: &mut HeadlessWorld, ball: WorldEntityId, kiln: u64) {
+        assert!(w.load_station_ball(ball, kiln));
+        assert!(w.reserve_clay_ball(None));
+        assert_eq!(nearest_station(w, ball), Some(kiln));
     }
 
     #[test]
@@ -1232,7 +1245,16 @@ mod tests {
         assert!(w.reserve_clay_ball(None));
 
         let open = |k: &Kiln, world: &HeadlessWorld| Screen::open(k, world, piece, None, None, &form);
+        let empty = open(&kiln, &w);
+        assert!(empty.selected.is_none() && empty.caption().contains("Bring"));
+        for control in [Control::Studio, Control::Load, Control::Take, Control::Fire] {
+            assert!(!empty.enabled(control));
+        }
+        deliver(&mut w, copy, piece);
         let mut screen = open(&kiln, &w);
+        assert_eq!(screen.selected, Some(copy));
+        deliver(&mut w, first, piece);
+        let _ = screen.refresh(&w, &form, None);
         assert_eq!(screen.caption(), format!("Pebble #{} (latest from Studio)   2 / 2", copy.raw()));
         assert!(screen.enabled(Control::Load) && !screen.enabled(Control::Fire));
         assert_eq!(w.island_dressing_state().unwrap().editing_ball, None);
@@ -1247,6 +1269,8 @@ mod tests {
         w.accept_clay_form(first, (*form).clone()).unwrap();
         assert!(kiln.studio_success(&w, first, "updated").contains(&format!("#{} updated", first.raw())));
         assert!(w.reserve_clay_ball(None));
+        assert_eq!(open(&kiln, &w).selected, Some(copy), "the edited ball is still at Studio");
+        deliver(&mut w, first, piece);
         assert_eq!(open(&kiln, &w).caption(), format!("Pebble #{} (latest from Studio)   1 / 2", first.raw()));
         // A different snapshot with the same number and name must not inherit the marker.
         let mut restored = w.clone();
@@ -1263,6 +1287,8 @@ mod tests {
         assert_eq!(loaded.caption(), format!("Pebble #{} loaded. Fire to awaken.", copy.raw()));
         assert!(loaded.enabled(Control::Fire) && !loaded.enabled(Control::Next));
         assert!(w.reserve_clay_ball(None));
+        assert!(w.load_station_ball(first, studio));
+        assert!(w.reserve_clay_ball(None));
         let reopened = open(&kiln, &w);
         assert_eq!(reopened.selected, Some(copy));
         assert!(!reopened.enabled(Control::Fire));
@@ -1275,7 +1301,9 @@ mod tests {
         let other = w.create_studio_ball(studio, form.clone()).unwrap();
         let wrong = w.create_studio_ball(studio, Arc::new((*form).clone())).unwrap();
         kiln.studio_success(&w, wrong, "created");
+        deliver(&mut w, wrong, piece);
         let mut screen = Screen::open(&kiln, &w, piece, None, None, &form);
+        deliver(&mut w, other, piece);
         assert!(screen.selected == Some(wrong) && screen.enabled(Control::Load));
         assert!(w.load_station_ball(wrong, piece));
         screen.loaded = Some(wrong);
@@ -1291,6 +1319,10 @@ mod tests {
             .insert_resource(Wardrobe(Vec::new()))
             .insert_resource(Kiln { screen: Some(screen), ..default() })
             .add_systems(Update, operate);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        app.update();
+        assert!(app.world().resource::<Kiln>().screen.as_ref().unwrap().pending.is_none(), "Enter fired a loaded ball");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
         app.world_mut().spawn((Control::Load, UiPointer::Pressed));
         app.update();
         assert!(app.world().resource::<Kiln>().screen.as_ref().unwrap().pending.is_none());
@@ -1351,7 +1383,7 @@ mod tests {
         let close = |app: &mut App| {
             app.world_mut().write_message(WindowCloseRequested { window });
             app.update();
-            assert!(!menu::quit_captures_input(app.world().resource()));
+            assert!(menu::quit_captures_input(app.world().resource()));
         };
         // The worker still owns the runtime. Even a simultaneous Enter must lose to Close.
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
@@ -1405,7 +1437,9 @@ mod tests {
         let ball = w.create_studio_ball(studio, form.clone()).unwrap();
         let _ = kiln.studio_success(&w, ball, "created");
         let open = |world: &HeadlessWorld| Screen::open(&kiln, world, piece, None, None, &form);
+        deliver(&mut w, ball, piece);
         let mut screen = open(&w);
+        deliver(&mut w, other, piece);
         assert_eq!(screen.selected, Some(ball));
         w.begin_player_hold(ball).unwrap();
         assert!(screen.refresh(&w, &form, Some(Control::Load)).is_none());
@@ -1416,9 +1450,10 @@ mod tests {
         w.take_stored_item(ball, None).unwrap();
         assert_eq!(open(&w).selected, Some(other));
         assert_eq!(w.release_player_hold().unwrap(), Some(ball));
+        deliver(&mut w, ball, piece);
         let _ = screen.refresh(&w, &form, None);
         assert_eq!(screen.selected, Some(other));
-        assert_eq!(open(&w).selected, Some(ball));
+        assert_eq!(open(&w).selected, Some(other));
 
         let mut carried = w.clone();
         let founder = OrganismId(1);
@@ -1441,6 +1476,7 @@ mod tests {
         assert!(waiting.caption().contains("latest from Studio"));
 
         let mut chosen = open(&w);
+        let _ = chosen.refresh(&w, &form, Some(Control::Next));
         assert!(matches!(chosen.refresh(&w, &form, Some(Control::Load)), Some(Control::Load)));
         assert!(w.load_station_ball(chosen.selected.unwrap(), piece));
         assert_eq!(w.island_dressing_state().unwrap().editing_ball, Some(ball));

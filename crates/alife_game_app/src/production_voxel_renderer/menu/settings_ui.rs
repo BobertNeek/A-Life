@@ -383,6 +383,8 @@ setting_rows! {
     Gameplay => [
         PauseOnFocusLoss => Control::Toggle(toggle!(gameplay.pause_on_focus_loss)), LivePreview, [Low, Low, Low],
             "Pause on Focus Loss", "Automatically pauses world time when window loses focus.";
+        ResumeOnFocusGain => Control::Toggle(toggle!(gameplay.resume_on_focus_gain)), LivePreview, [Low, Low, Low],
+            "Resume on Return", "Resume when you return to the game if leaving the window paused it. Manual pauses stay paused.";
         DefaultSpeed => choice!(gameplay.default_speed, DefaultPlaybackSpeed), LivePreview, [Low, Medium, Low],
             "Default Playback Speed", "Initial world tick speed chosen on future launches (1x Normal vs Max Speed).";
         PauseInStudio => Control::Toggle(toggle!(gameplay.pause_in_studio)), LivePreview, [Low, Low, Low],

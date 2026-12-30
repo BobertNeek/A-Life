@@ -84,6 +84,8 @@ pub struct IslandDressingState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub memorial_archives: BTreeMap<u64, IslandMemorialArchive>,
     /// Visual forms only. Empty in simulations without player artwork.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub studio_drafts: Vec<std::sync::Arc<ferracotta_core::CreatureBlueprint>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub clay_forms: BTreeMap<u64, std::sync::Arc<ferracotta_core::CreatureBlueprint>>,
 }
@@ -452,7 +454,9 @@ impl HeadlessWorld {
         }) {
             return false;
         }
-        if !self.valid_satchel(state) || state.clay_forms.values().any(|bp| bp.validate().is_err()) {
+        if !self.valid_satchel(state)
+            || state.clay_forms.values().chain(&state.studio_drafts).any(|bp| bp.validate().is_err())
+        {
             return false;
         }
         if state.memorial_archives.iter().any(|(&id, memorial)| {

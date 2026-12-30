@@ -79,7 +79,7 @@ pub(in crate::production_voxel_renderer) fn ux() -> Fvr05ProductionUxStateResour
             "last_safe_checkpoint":{"save_id":"UI-only fixture","world_tick":0,"sealed_patch_boundary":true,"checkpoint_label":"UI-only fixture"},
             "unavailable_reason":"CPU UI fixture","selected_scale_profile":"UI-only fixture","compact_action_readback_bytes_per_creature":0,"no_active_bulk_readback":true
         })).unwrap(),
-        last_action: String::new(), last_error: None, profile_recovery_pending: false, pending_food_move: None,
+        last_action: String::new(), last_error: None, profile_recovery_pending: false, menu_saved_pause: None, focus_suspended: false, pending_food_move: None,
         #[cfg(feature = "gpu-runtime")] last_manual_checkpoint_status: None,
         #[cfg(feature = "gpu-runtime")] manual_save_rejected: false,
     }

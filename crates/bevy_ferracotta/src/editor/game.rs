@@ -237,6 +237,7 @@ impl StudioTemplate {
                 running: false,
                 host_notice: None,
                 exit: None,
+                exit_draft: false,
                 result: None,
                 had_forms: false,
             })
@@ -380,6 +381,8 @@ pub enum StudioOutcome {
     Accepted(Box<CreatureBlueprint>),
     AcceptedAlternate(Box<CreatureBlueprint>),
     AcceptedTransfer(Box<CreatureBlueprint>),
+    /// The host requested a recoverable copy before showing its quit choices.
+    ExitDraft(Box<CreatureBlueprint>),
     Cancelled,
 }
 
@@ -392,6 +395,7 @@ pub struct StudioSession {
     running: bool,
     host_notice: Option<String>,
     exit: Option<bool>,
+    exit_draft: bool,
     result: Option<StudioOutcome>,
     had_forms: bool,
 }
@@ -428,6 +432,12 @@ impl StudioSession {
     pub fn keep_open_with_notice(&mut self, message: impl Into<String>) {
         if self.is_open() {
             self.host_notice = Some(message.into());
+        }
+    }
+
+    pub fn request_exit_draft(&mut self) {
+        if self.is_open() {
+            self.exit_draft = true;
         }
     }
 
@@ -564,7 +574,9 @@ fn finish(
 ) {
     let Workspace { mut state, mut bank, mut history, mut hud } = workspace;
     use tools::Decision;
-    let decision = session.exit.take().map(Decision::from).or(state.tools.finish.take());
+    let draft = std::mem::take(&mut session.exit_draft);
+    let gesture = session.exit.take().map(Decision::from).or(state.tools.finish.take());
+    let decision = if draft { Some(Decision::from(true)) } else { gesture };
     if let Some(message) = session.host_notice.take() {
         state.tools.quick_help = false;
         hud.host_notice = Some(message);
@@ -583,7 +595,9 @@ fn finish(
             state.tools.notice = Some(e.to_string());
             return;
         }
-        if decision == Decision::Alternate && session.menu.rules.alternate_accept.is_some() {
+        if draft {
+            StudioOutcome::ExitDraft(Box::new(bp))
+        } else if decision == Decision::Alternate && session.menu.rules.alternate_accept.is_some() {
             StudioOutcome::AcceptedAlternate(Box::new(bp))
         } else if decision == Decision::Transfer && session.menu.rules.transfer_accept.is_some() {
             StudioOutcome::AcceptedTransfer(Box::new(bp))
