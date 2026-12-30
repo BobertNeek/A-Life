@@ -91,12 +91,15 @@ impl RuntimeMemoryRecallCache {
     fn from_entries(
         owner: u64,
         profile: crate::SensorProfileIdentity,
-        entries: Vec<CachedCandidate>,
+        rows: impl ExactSizeIterator<Item = CachedCandidate>,
     ) -> Result<Self, ScaffoldContractError> {
-        let attention = entries
-            .iter()
-            .map(|entry| crate::memory_query::memory_attention_evidence_for_context(entry.key.target, &entry.context))
-            .collect::<Result<_, ScaffoldContractError>>()?;
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut attention = Vec::with_capacity(rows.len());
+        for entry in rows {
+            attention
+                .push(crate::memory_query::memory_attention_evidence_for_context(entry.key.target, &entry.context)?);
+            entries.push(entry);
+        }
         Ok(Self { owner, profile: Some(profile), entries, attention })
     }
     pub fn is_empty(&self) -> bool {
@@ -151,14 +154,14 @@ impl MemoryBank {
         let refresh = refresh || cache.owner != owner || cache.profile != Some(profile);
         let mut queries = Vec::with_capacity(draft.candidates().len());
         let mut contexts = Vec::with_capacity(draft.candidates().len());
-        let mut emissions = Vec::with_capacity(draft.candidates().len());
+        // A later miss needs the emissions from earlier hits in this bounded draft.
+        let mut emissions = [None; MAX_ACTION_CANDIDATES];
         let mut social_recognition = std::collections::BTreeMap::new();
         let mut evaluations = 0_u32;
         let mut searched_any = refresh;
-        for candidate in draft.candidates() {
+        for (index, candidate) in draft.candidates().iter().enumerate() {
             let query = MemoryQueryEncoderV2::encode_validated_candidate(draft, candidate)?;
             let key = RecallKey::from_candidate(&query, candidate);
-            let (target_bucket, family_bucket) = keys_for_query(&query);
             let cached =
                 (!refresh).then(|| cache.entries.iter().find(|entry| entry.key == key)).flatten().filter(|entry| {
                     let context = &entry.context;
@@ -171,6 +174,7 @@ impl MemoryBank {
                 (entry.context, entry.social_emission)
             } else {
                 searched_any = true;
+                let (target_bucket, family_bucket) = keys_for_query(&query);
                 let target = recall_target_channel_with_budget(
                     &self.candidate_store,
                     &query,
@@ -203,24 +207,20 @@ impl MemoryBank {
             retain_observed_social_recognition(draft, candidate, &query, emission, &mut social_recognition)?;
             contexts.push(context);
             queries.push(query);
-            emissions.push(emission);
+            emissions[index] = emission;
         }
         let next = searched_any
             .then(|| {
                 RuntimeMemoryRecallCache::from_entries(
                     owner,
                     profile,
-                    queries
-                        .iter()
-                        .zip(draft.candidates())
-                        .zip(&contexts)
-                        .zip(emissions)
-                        .map(|(((query, candidate), context), social_emission)| CachedCandidate {
+                    queries.iter().zip(draft.candidates()).zip(&contexts).zip(&emissions).map(
+                        |(((query, candidate), context), &social_emission)| CachedCandidate {
                             key: RecallKey::from_candidate(query, candidate),
                             context: *context,
                             social_emission,
-                        })
-                        .collect(),
+                        },
+                    ),
                 )
             })
             .transpose()?;

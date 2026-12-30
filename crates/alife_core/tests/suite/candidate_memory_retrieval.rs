@@ -179,6 +179,72 @@ fn runtime_recall_reuses_values_but_rebinds_current_decision_keys() {
     assert!(!cache.attention_evidence().is_empty());
 }
 
+#[test]
+fn runtime_recall_mixed_hits_rebuild_in_draft_order_with_social_evidence() {
+    let draft = cyan_amber_family_draft();
+    let contact = candidate_for_family(&draft.grounded_object_slots()[0], 0, CandidateActionFamily::Contact);
+    let observed = draft.clone().with_candidates(vec![contact]).unwrap();
+    let mut bank = empty_bank();
+    let patch = observation_from_draft(&bank, 1, observed, 0.8, 0.0, |outcome| {
+        outcome.physical.contact = PhysicalContactKind::Touch;
+        outcome.physical.target_entity = contact.target.entity;
+    });
+    bank.observe_sealed_patch_runtime(&patch).unwrap();
+
+    // Prime amber then cyan. The new middle action misses between two reordered hits.
+    let mut prior = vec![draft.candidates()[2], draft.candidates()[0]];
+    prior[0].candidate_index = 0;
+    prior[1].candidate_index = 1;
+    let first = draft.clone().with_candidates(prior).unwrap();
+    let cache = bank.recall_frame_runtime(&first, &Default::default(), true).unwrap().1.unwrap();
+    let before = serde_json::to_vec(&cache).unwrap();
+    let (mixed, next) = bank.recall_frame_runtime(&draft, &cache, false).unwrap();
+    let (full, fresh) = bank.recall_frame_runtime(&draft, &cache, true).unwrap();
+    assert_eq!(serde_json::to_vec(&cache).unwrap(), before);
+    assert_eq!(mixed.receipt().similarity_evaluations, 1);
+    assert_eq!(full.receipt().similarity_evaluations, 2);
+    assert_eq!(mixed.context(), full.context());
+    assert_eq!(mixed.receipt().context_digest, full.receipt().context_digest);
+    let next = next.unwrap();
+    assert_eq!(serde_json::to_vec(&next).unwrap(), serde_json::to_vec(&fresh.unwrap()).unwrap());
+    assert_eq!(next.attention_evidence(), mixed.attention_evidence_for_draft(&draft).unwrap());
+    let entries = &serde_json::to_value(&next).unwrap()["entries"];
+    assert!(entries[0]["social_emission"].is_object());
+    assert!(entries[1]["social_emission"].is_object());
+    assert!(entries[2]["social_emission"].is_null());
+    // A matching key whose source no longer exists must fall through to search.
+    let empty = empty_bank();
+    assert_eq!(
+        empty.recall_frame_runtime(&draft, &next, false).unwrap(),
+        empty.recall_frame_runtime(&draft, &Default::default(), true).unwrap()
+    );
+    let (warm, update) = bank.recall_frame_runtime(&draft, &next, false).unwrap();
+    assert!(update.is_none());
+    assert_eq!(warm.receipt().similarity_evaluations, 0);
+    let (frame, recall) = warm.finalize(draft.clone()).unwrap();
+    let (expected_frame, expected) = full.finalize(draft).unwrap();
+    assert_eq!(frame, expected_frame);
+    assert_eq!(recall.candidate_keys(), expected.candidate_keys());
+}
+
+#[test]
+fn runtime_recall_at_capacity_rejects_foreign_cache_reuse() {
+    let draft = grounded_draft(0.4);
+    let candidates = (0..alife_core::MAX_ACTION_CANDIDATES)
+        .map(|i| candidate(&draft.grounded_object_slots()[i % 2], i as u16))
+        .collect();
+    let draft = draft.with_candidates(candidates).unwrap();
+    let bank = empty_bank();
+    let (expected, cache) = bank.recall_frame_runtime(&draft, &Default::default(), true).unwrap();
+    let cache = cache.unwrap();
+    assert_eq!(cache.attention_evidence().len(), alife_core::MAX_ACTION_CANDIDATES);
+    assert_eq!(bank.recall_frame_runtime(&draft, &cache, false).unwrap(), (expected.clone(), None));
+    let mut foreign = serde_json::to_value(&cache).unwrap();
+    foreign["owner"] = serde_json::json!(ORGANISM.raw() + 1);
+    let foreign = serde_json::from_value(foreign).unwrap();
+    assert_eq!(bank.recall_frame_runtime(&draft, &foreign, false).unwrap(), (expected, Some(cache)));
+}
+
 fn grounded_sidecar(config: MemoryBankConfig) -> MemorySidecarState {
     MemorySidecarState::new_profiled(
         ORGANISM,
