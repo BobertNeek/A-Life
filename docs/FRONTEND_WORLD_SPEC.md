@@ -18,7 +18,7 @@ Do **not** treat earlier prototype art or UI decisions in the repo as sacred. Fo
 
 ### REPLACE / THROW OUT (Do NOT Preserve These Prototype Mistakes)
 1. **Replace `island-v1.bin` with a brand-new handcrafted `island-v2.bin`:** The existing `island-v1.bin` is a flat, featureless olive pancake split by a straight ruler-cut canyon with repetitive spiky `abs(sin)` sawtooth mountain fins. Replace it with an organic, richly contoured, handcrafted paradise island (Section 3).
-2. **Replace the dogmatic "zero-text cryptic dark-teal HUD":** The existing top-left dark-teal rectangle with 7 unlabeled monochrome icons (`apple / bolt / eye / neutral-face / moon / thumb / heart` + random bars) forces players to guess hieroglyphics and blocks the viewport. Replace with a **warm, compact, legible parchment/wood UI** using crisp icons **paired with clear 1–2 word labels & hover tooltips** (still zero walls of tutorial prose!).
+2. **Keep the HUD compact and legible.** Follow the [Lantern Garden presentation guidance](LANTERN_GARDEN.md#presentation). Use distinct icons on warm parchment and wood. Keep on-screen text extremely minimal.
 3. **Replace bizarre plastic/abstract props with grounded, natural, timeless designs:**
    - **Throw out** `ceramic-waystone.glb` (looks like melted white fried eggs on grass) → replace with natural **mossy river stepping stones & carved stone trail cairns**.
    - **Throw out** `orbital-rattle.glb` (plastic neon-blue sci-fi ring around a pumpkin) → replace with joyful tactile toys (**Stitched Ball, Wooden Bell-Wheel, Woven Doll, Toy Drum, Rope Swing, Floating Leaf-Boat**).
@@ -29,7 +29,8 @@ Do **not** treat earlier prototype art or UI decisions in the repo as sacred. Fo
 4. **Replace the bare flat olive ground look:** Never ship sparse stick-bushes on a blurry green floor. Every region must have layered wind-swaying grass, wildflowers, ferns, ground litter, dappled tree shadows, smooth terrain texture blending, and warm golden sunlight + atmospheric depth.
 
 ### Strictly Forbidden Gameplay & UX Anti-Patterns
-- **NO** text walls, multi-paragraph tutorial popups, quest logs, "objective trackers", XP bars, level-up popups, skill trees, currency/gold shops, crafting spreadsheets, or mobile-game timers.
+- Avoid repeated descriptions, walls of text and long tutorial popups.
+- **NO** quest logs, "objective trackers", XP bars, level-up popups, crafting spreadsheets, or mobile-game timers.
 - **NO** permanent corner minimap box cluttering gameplay (use the toggleable **Illustrated Island Map `M`**).
 - **NO** dishonest UI: queued care is never displayed as confirmed creature agreement; blocked placements never silently teleport to another tile; unknown stats display honestly as `—`.
 - **NO** magic instant full-heal / instant feed / visibility-to-eating shortcuts that bypass physical objects or world reach.
@@ -38,13 +39,17 @@ Do **not** treat earlier prototype art or UI decisions in the repo as sacred. Fo
 - **NO** hostile animals or lethal hazards spawning inside the Sanctuary Nursery.
 - **NO** decorative fake food/toys on the ground that aren't real `alife_world` objects.
 
+### Open ideas for the player
+
+A player skill tree and a player shop are ideas to explore. Neither is a planned feature. Creature skills still come from inherited instincts and experience.
+
 ---
 
 ## 1. Complete Game Loop
 
 ### 1.1 Title Screen, Saves & New Sanctuary Setup
 - **Live Title Backdrop:** On launch, the camera orbits gently over the sunlit Sanctuary Valley (live rendered island with swaying trees, sparkling river, and drifting clouds).
-- **Clean Menu Rail (warm parchment/timber theme, clear single-word buttons):**
+- **Clean Menu Rail (warm parchment/timber theme, short button labels):**
   - **Continue** — Immediately loads the most recent save (hidden if none exist).
   - **Worlds** — Visual Save-Slot Shelf (up to 6 worlds). Each card shows: latest Photo Camera snapshot (or valley preview), World Day, living Hearthling count, cameo portraits of residents, and Load / Duplicate / Delete buttons. Failed loads show a clear warning and **never** corrupt or overwrite live state.
   - **New World** — Simple, visual sanctuary setup:
@@ -417,7 +422,7 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
 ### 9.1 Warm, Clean, Human-Readable UI (End the Cryptic Icon Guessing!)
 - **Visual Style:** Warm cream-parchment cards, soft dark-walnut ink, rounded timber borders, sunlit sage/amber accents—cohesive with a cozy natural biosphere.
 - **Viewport Clarity:** Keep **>88% of the screen pure unobstructed world** during normal play!
-- **Clear Micro-Labels & Hover Tooltips:** Every button and meter uses a crisp icon **plus a clear 1–2 word tooltip on hover** (and crisp 1-word labels inside panels/menus/map legend). Zero paragraphs of tutorial prose, zero cryptic hieroglyphics!
+- **Labels and feedback.** Use a short label where an icon alone would leave players guessing. Offer extra detail on hover or keyboard focus. If a placement fails, a brief reason like “Too steep” can help. Avoid repeating the same message as the pointer moves.
 
 ### 9.2 HUD Layout
 - **Bottom Center — Slim Care & Tool Bar (Collapsible):**
@@ -426,7 +431,7 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
   - Clicking `Feed` lets you pick from Nursery Basket staples (`Pear`, `Root`, `Seed`) or grab directly from trees/beds in the world!
 - **Bottom Left — Compact Selected Creature Card (ONLY visible when a creature is selected):**
   - Live portrait medallion + **Name** (click or `F2` to edit) + **Life Stage** (`Baby` / `Child` / `Adult` / `Elder`) & **Age**.
-  - **5 clean, colorblind-safe labeled mini-bars** (icon + clear bar + 1-word tooltip): **Hunger, Energy, Warmth, Health, Mood**. Unmeasured values honestly display `—`.
+  - **5 colorblind-safe meters** with distinct icons and brief labels as needed for **Hunger, Energy, Warmth, Health, Mood**. Unmeasured values display `—`.
   - Quick icons: `Follow (F)`, `Talk (Enter)`, `Family Tree (Y)`, `Prev/Next Creature (Tab)`.
 - **Top Right — Minimal Sanctuary Strip:**
   - Time & Weather pill (`Day 3`, Sun/Moon dial, Weather icon, Pause `Space`, `1x`, `2x`, `4x`)
@@ -479,7 +484,7 @@ Build in order. Every phase must pass `scripts/check.ps1`, `scripts/check_core_b
 - [ ] Implement all **12 deterministic wildlife species** (`Dew-Beetle`, `Meadow-Hopper`, `Tide-Crab`, `Butterflies/Moths`, `Pond-Frog`, `Dragonfly`, `Songbirds/Gulls`, `Fireflies`, `Moss-Tortoise`, `River-Otter`, `Meadow Bunny`, and outer-biome-only telegraphed `Bristle-Boar` & `Wild Wasp Hive`) with zone caps and save/load continuity.
 
 ### Phase 4 — Warm Human-Readable UI, Direct Hand, Illustrated Map & Lifecycle Polish
-- [ ] Replace the cryptic dark-teal wordless HUD with the **warm parchment/wood UI** (slim bottom Care/Tool bar with hover tooltips, compact collapsible Selected Creature Card with 5 clear labeled meters, subtle Top-Left Urgent Pill, Top-Right Time/Weather/Instruments strip, and upgraded World Slot Shelf & New World setup).
+- [ ] Check the **warm parchment/wood UI** for legibility with minimal text. Review the slim Care/Tool bar, collapsible Selected Creature Card with five meters, urgency indicator, time and weather strip, World Slot Shelf and New World setup.
 - [ ] Polish **Direct Tactile Hand** (click-hold-carry/roll loose objects, pick ripe fruit straight from trees/beds, gentle creature scooping, stroke-to-pet, clear green/red ground placement ring, spatial speech audible radius ring).
 - [ ] Build the **Illustrated Island Map (`M`)** with all 14 zones, live creature/clay ball/garden/shelter pins, filters, and click-to-glide navigation.
 - [ ] Polish Hearthling bodily-state animations & life-stage visuals (hunger/sleep/shiver/pant/wet-shake/mud-paws/limp, clay ball transformation, Baby→Elder proportions & silvering, Memorial Blossom Stones, and in-world **Breed Promotion** via Kinship Family Tree `Y`).

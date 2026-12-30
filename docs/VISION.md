@@ -1,6 +1,6 @@
 # Vision
 
-See [the Lantern Garden direction](LANTERN_GARDEN.md) for the ordinary game's wordless visual language, Hand care loop, and limits.
+See [the Lantern Garden direction](LANTERN_GARDEN.md) for how the game uses visual cues, keeps text minimal and supports care through the Hand.
 
 ## Destination
 

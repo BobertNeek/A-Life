@@ -15,7 +15,7 @@ Start at root [AGENTS.md](../AGENTS.md) and [README.md](../README.md). Read only
 | [DEVELOPMENT.md](DEVELOPMENT.md) | Windows commands, controls, check suites, headless tracing, GPU benchmarks |
 | [REFERENCE.md](REFERENCE.md) | Grounded sensing/Eat/Play/steering rules, `BrainScaleTier`, inheritance, SLM, archive rules |
 | [EVIDENCE.md](EVIDENCE.md) | Evidence standards, honest failure states, and historical campaign links |
-| [LANTERN_GARDEN.md](LANTERN_GARDEN.md) | Wordless player UX, Hand care loop, kinship album, orchard, field camera, nursery art |
+| [LANTERN_GARDEN.md](LANTERN_GARDEN.md) | Minimal on-screen text, Hand care loop, kinship album, orchard, field camera, nursery art |
 | [FRONTEND_WORLD_SPEC.md](FRONTEND_WORLD_SPEC.md) | Exhaustive frontend, island map (14 locations), flora, foods, wildlife, objects, and game-loop spec |
 | [AGENTS.md](AGENTS.md) | Documentation maintenance rules |
 

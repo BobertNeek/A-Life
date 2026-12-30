@@ -137,7 +137,7 @@ Read only what your task needs:
 | [Reference](docs/REFERENCE.md) | World/physics rules, brain classes, inheritance, SLM rules, and evidence terms |
 | [Evidence](docs/EVIDENCE.md) | Evidence standards and historical campaign links |
 | [Docs index](docs/README.md) | Full map of core guides, training workflows, and historical archives |
-| [Lantern Garden](docs/LANTERN_GARDEN.md) | Wordless player UX, Hand care loop, kinship album, orchard, and nursery art |
+| [Lantern Garden](docs/LANTERN_GARDEN.md) | Minimal on-screen text, Hand care loop, kinship album, orchard, and nursery art |
 | [Training guides](docs/training/README.md) | Offline GPU/CPU training workflows, single-current checkpoint, rehearsal |
 | [N2048 survival benchmark](docs/benchmarks/n2048-survival.md) | Score instinct, transfer and autonomous Island reproduction for deployment |
 | [Lifelong habitats](docs/benchmarks/qualia-lifelong-habitats.md) | Disclosed cross-save habitat evaluation and aging-policy comparisons |

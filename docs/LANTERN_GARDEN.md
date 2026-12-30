@@ -1,10 +1,11 @@
 # Qualia: the Lantern Garden
 
-Wordless player UX and nursery presentation direction for the ordinary game: the Hand intimacy of *Black & White* meets the tactile nursery of *Creatures 3 / Docking Station* in a cozy soft-sci-fi world.
+The Lantern Garden pairs the Hand interactions of *Black & White* with the tactile nursery of *Creatures 3 / Docking Station* in a cozy soft-sci-fi world.
 
-## Hard rules
+## Presentation
 
-- **Visual-only teaching:** Communicate with silhouettes, motion, light, and pictograms. Visible text belongs only to actual creature speech bubbles and single-word main-menu buttons. Screen-reader labels remain intact; developer overlays and textual lineage tools require `--developer-overlay`.
+- **Keep on-screen text extremely minimal.** Let silhouettes, motion, light and icons show what’s happening. Use a short label when a control is unclear or a brief reason when an action fails. Avoid repeated descriptions and popups that narrate what the player can already see. Keep extra detail available on request.
+- **Speech and accessibility.** Keep creature speech bubbles and full screen-reader labels. Developer overlays and textual lineage tools require `--developer-overlay`.
 - **Preserve the Hearthling & simulation truth:** Keep the approved mammalian Hearthling mesh/rig intact. Presentation reads `HeadlessWorld` snapshots only and never alters brains, biochemistry, weights, training, or action legality. Queued care is never presented as a creature response; unknown evidence stays `Unknown`.
 
 ## Player loops & instruments
