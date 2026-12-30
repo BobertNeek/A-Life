@@ -90,7 +90,7 @@ fn shot(world: &mut World, name: &str) {
 
 // Use the propagated skin and the actual ball in the frame before release.
 // A creature with its own terracotta surface must not satisfy the hand check.
-fn record_carry(world: &mut World, id: WorldEntityId) {
+fn record_carry(world: &mut World, id: WorldEntityId, design: &bevy_ferracotta::ferracotta_core::CreatureBlueprint) {
     use bevy::mesh::skinning::SkinnedMesh;
     use live_food_projection::LiveCareObject;
     let (root, pose, rig, visibility) = world
@@ -128,6 +128,7 @@ fn record_carry(world: &mut World, id: WorldEntityId) {
     let center = ball_pose.translation();
     // The nominal grip radius does not include the ripples in the wet clay.
     let mesh = world.resource::<Assets<Mesh>>().get(&mesh.0).expect("held clay mesh");
+    hearthling::ferracotta::birth::check_held_clay(design, mesh);
     let Some(bevy::mesh::VertexAttributeValues::Float32x3(vertices)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
         panic!("missing clay positions");
     };
@@ -699,7 +700,7 @@ fn advance_workshop(world: &mut World, mut state: Mut<Playback>) {
             if state.grip_frames < 10 || now < state.show_grip_at {
                 state.frame = 133;
             } else {
-                record_carry(world, held.expect("ball in the Shaper's hand"));
+                record_carry(world, held.expect("ball in the Shaper's hand"), state.design.as_deref().unwrap());
                 shot(world, "carry-ball");
             }
         }

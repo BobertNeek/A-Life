@@ -33,7 +33,9 @@ pub(super) fn install(app: &mut App) {
     });
     app.insert_resource(Clay { ball, surface: default(), wet })
         .add_systems(Startup, fire_surface)
-        .add_systems(PostUpdate, update_balls)
+        // The desktop worker takes the world between Update and PostUpdate.
+        // Paint new care objects after projection while their forms are still available.
+        .add_systems(Update, update_balls.in_set(ProductionVoxelPresentationSet::ProceduralAnimation))
         .add_systems(PostUpdate, restore_pose.before(FerracottaPresentation))
         .add_systems(
             PostUpdate,
@@ -98,6 +100,24 @@ fn lump(dir: Vec3) -> Vec3 {
     let v = dir * CLAY_RADIUS;
     let ripple = (v.y * 71. + v.x * 6. + (v.z * 17.).sin()).sin();
     v * (1. + 0.005 * ripple)
+}
+
+#[cfg(test)]
+pub(in crate::production_voxel_renderer) fn check_held_clay(family: &CreatureBlueprint, mesh: &Mesh) {
+    let baby = family.variants.as_ref().map_or(family, |v| v.baby.as_ref());
+    let (expected, _, _) = painted_clay(baby, 1.).expect("paintable Studio ball");
+    fn positions(m: &Mesh) -> &[[f32; 3]] {
+        m.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap()
+    }
+    fn colors(m: &Mesh) -> &[[f32; 4]] {
+        let Some(VertexAttributeValues::Float32x4(v)) = m.attribute(Mesh::ATTRIBUTE_COLOR) else {
+            panic!("missing clay pigment");
+        };
+        v
+    }
+    assert!(positions(mesh) == positions(&expected), "held ball still has the wrong surface");
+    assert!(colors(mesh) == colors(&expected), "held ball does not show the saved pigment");
+    eprintln!("Verified Studio clay surface and pigment at {} vertices", mesh.count_vertices());
 }
 
 #[derive(Component)]
