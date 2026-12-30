@@ -1168,8 +1168,8 @@ settings_enum! {
 settings_enum! {
     pub enum SubtitlesMode {
         Off => "Off",
-        SpeechOnly => "Speech Only",
-        #[default] FullWithTranslation => "Full + Translation",
+        #[default] SpeechOnly => "Speech Only",
+        FullWithTranslation => "Full + Translation",
     }
 }
 
@@ -1268,11 +1268,11 @@ impl Default for InterfaceSettings {
             show_care_dock: true,
             show_corner_buttons: true,
             show_focus_lantern: true,
-            subtitles_mode: SubtitlesMode::FullWithTranslation,
+            subtitles_mode: SubtitlesMode::default(),
             speech_frequency: SpeechFrequencySetting::Normal,
             subtitle_text_size: SubtitleSize::Medium,
             subtitle_bg_opacity_percent: 60,
-            subtitle_speaker_names: true,
+            subtitle_speaker_names: false,
             subtitle_text_color: SubtitleColor::Porcelain,
             performance_overlay: PerformanceOverlayMode::Off,
             overlay_position: OverlayCorner::TopRight,
@@ -1726,6 +1726,24 @@ mod tests {
         settings.save_atomic(&path).unwrap();
         let loaded: PlayerSettings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(loaded.audio.master_volume, 23);
+    }
+
+    #[test]
+    fn subtitles_start_with_speech_only_and_preserve_explicit_choices_until_reset() {
+        let profile = ProductionFrontendProfileId::Balanced1080p;
+        let mut settings = PlayerSettings::with_hardware(None, None, None, profile);
+        assert_eq!(settings.interface.subtitles_mode, SubtitlesMode::SpeechOnly);
+        assert!(!settings.interface.subtitle_speaker_names);
+
+        settings.interface.subtitles_mode = SubtitlesMode::FullWithTranslation;
+        settings.interface.subtitle_speaker_names = true;
+        let mut loaded: PlayerSettings = serde_json::from_str(&settings.to_json_string_pretty().unwrap()).unwrap();
+        assert_eq!(loaded.interface.subtitles_mode, SubtitlesMode::FullWithTranslation);
+        assert!(loaded.interface.subtitle_speaker_names);
+
+        loaded.reset_tab(SettingsTab::Interface, GraphicsPreset::High, profile);
+        assert_eq!(loaded.interface.subtitles_mode, SubtitlesMode::SpeechOnly);
+        assert!(!loaded.interface.subtitle_speaker_names);
     }
 
     #[test]

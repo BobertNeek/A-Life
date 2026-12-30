@@ -684,10 +684,10 @@ mod tests {
     }
 
     #[test]
-    fn next_ready_steps_forward_across_fourteen_beds_without_tending_or_travelling() {
+    fn next_ready_wraps_across_a_large_garden_without_tending_or_travelling() {
         let mut garden = HeadlessWorld::new(18);
         let bed = |i| VoxelTileCoord::new(4 + 5 * i, 3);
-        garden.tend_orchard(bed(12)).unwrap();
+        garden.tend_orchard(bed(20)).unwrap();
         for _ in 0..360 {
             garden.try_advance_tick().unwrap();
         }
@@ -698,8 +698,8 @@ mod tests {
             garden.try_advance_tick().unwrap();
         }
         assert_eq!(garden.tend_orchard(bed(3)).unwrap(), OrchardReceipt::Watered);
-        for i in 0..14 {
-            if !matches!(i, 3 | 6 | 12) {
+        for i in 0..24 {
+            if !matches!(i, 3 | 6 | 20) {
                 garden.tend_orchard(bed(i)).unwrap();
             }
         }
@@ -708,7 +708,7 @@ mod tests {
         survey.read(&garden, Some(bed(2)), Action::Garden);
         assert_eq!(survey.index, 2);
         assert_eq!(survey.next_ready, Some((6, OrchardGesture::Water)));
-        for target in [6, 12, 6] {
+        for target in [6, 20, 6] {
             survey.read(&garden, survey.selected().map(|r| r.0), Action::NextReadyBed);
             assert_eq!(survey.index, target);
             assert!(survey.available(Action::NextReadyBed));
@@ -717,7 +717,7 @@ mod tests {
         }
         survey.read(&garden, Some(bed(6)), Action::NextBed);
         assert_eq!(survey.index, 7);
-        assert_eq!(survey.next_ready, Some((12, OrchardGesture::Pick)));
+        assert_eq!(survey.next_ready, Some((20, OrchardGesture::Pick)));
         assert_eq!(garden.canonical_signature_digest().unwrap(), before);
     }
 

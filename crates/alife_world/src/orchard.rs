@@ -3,7 +3,6 @@ use crate::VoxelTileCoord;
 use alife_core::{ScaffoldContractError, Tick, WorldEntityId};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_ORCHARD_BEDS: usize = 16;
 const BUD: u64 = 80;
 const BLOOM: u64 = 205;
 const RIPE: u64 = 440;
@@ -79,8 +78,7 @@ pub(crate) fn validate_beds(beds: &[OrchardBed]) -> Result<(), ScaffoldContractE
     {
         return Err(ScaffoldContractError::InvalidId);
     }
-    if beds.len() > MAX_ORCHARD_BEDS
-        || beds.windows(2).any(|p| p[0].tile >= p[1].tile)
+    if beds.windows(2).any(|p| p[0].tile >= p[1].tile)
         || beds.iter().any(|b| !valid_coordinate(b.tile) || b.last_fruit.is_some_and(|id| id.raw() == 0))
     {
         return Err(ScaffoldContractError::InvalidId);

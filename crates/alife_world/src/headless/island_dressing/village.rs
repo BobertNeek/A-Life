@@ -1722,6 +1722,28 @@ mod tests {
     }
 
     #[test]
+    fn orchard_can_expand_past_sixteen_beds_and_keeps_new_plots_after_reload() {
+        use crate::orchard::{OrchardGesture, OrchardReceipt};
+        let mut w = world();
+        let before = w.ecology.orchard_beds.len();
+        let mut sites =
+            (60..140).step_by(5).flat_map(|x| (160..210).step_by(5).map(move |z| VoxelTileCoord::new(x, z)));
+        let mut last = None;
+        for _ in 0..17 {
+            let tile = sites.find(|&t| w.orchard_gesture(t) == Some(OrchardGesture::Sow)).unwrap();
+            assert_eq!(w.tend_orchard(tile), Ok(OrchardReceipt::Sown));
+            last = Some(tile);
+        }
+        assert_eq!(w.ecology.orchard_beds.len(), before + 17);
+        let mut restored = reload(&w);
+        assert_eq!(restored.ecology.orchard_beds, w.ecology.orchard_beds);
+        let last = last.unwrap();
+        let at = bed_center(last);
+        assert_eq!(restored.shape_island(grow_at("hearth_oak", at, false)), Err("Needs open, suitable ground"));
+        assert_eq!(restored.tend_orchard(last), Ok(OrchardReceipt::Watching));
+    }
+
+    #[test]
     fn orchard_grow_skips_occupied_samples_and_keeps_clear_ground() {
         use crate::orchard::OrchardReceipt;
         let mut w = HeadlessWorld::new(26);

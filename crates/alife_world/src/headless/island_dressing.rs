@@ -361,19 +361,17 @@ impl HeadlessWorld {
                 self.grow_dressed_food(index as u16)?;
             } else if row.kind == "garden_bed_wood" {
                 let tile = VoxelTileCoord::new(at.x.floor() as i32, at.z.floor() as i32);
-                if self.ecology.orchard_beds.len() < crate::orchard::MAX_ORCHARD_BEDS {
-                    if let Err(slot) = self.ecology.orchard_beds.binary_search_by_key(&tile, |bed| bed.tile) {
-                        self.ecology.orchard_beds.insert(
-                            slot,
-                            crate::orchard::OrchardBed {
-                                tile,
-                                cycle_started: self.tick,
-                                watered: false,
-                                last_fruit: None,
-                                offered: false,
-                            },
-                        );
-                    }
+                if let Err(slot) = self.ecology.orchard_beds.binary_search_by_key(&tile, |bed| bed.tile) {
+                    self.ecology.orchard_beds.insert(
+                        slot,
+                        crate::orchard::OrchardBed {
+                            tile,
+                            cycle_started: self.tick,
+                            watered: false,
+                            last_fruit: None,
+                            offered: false,
+                        },
+                    );
                 }
             } else if let Some((kind, radius, hazard_pain)) = match row.kind.as_str() {
                 "bramble_thicket" => Some((WorldObjectKind::Obstacle, 1.35, 0.)),

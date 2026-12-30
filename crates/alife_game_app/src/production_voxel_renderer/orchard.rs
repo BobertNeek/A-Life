@@ -360,7 +360,6 @@ pub(super) fn selected_soil(tile: VoxelTileCoord) -> StableVoxelObjectRef {
 #[derive(Clone, Copy)]
 pub(super) enum Plan {
     Choose,
-    Full,
     Return(VoxelTileCoord),
     Soil(VoxelTileCoord, OrchardGesture),
     Offer(WorldEntityId),
@@ -376,7 +375,6 @@ pub(super) fn plan(world: &alife_world::HeadlessWorld, selected: Option<StableVo
         // Leave the camera there and let the player correct the aim.
         return match world.orchard_gesture(tile) {
             Some(gesture) => Plan::Soil(tile, gesture),
-            None if world.ecology().orchard_beds.len() >= alife_world::orchard::MAX_ORCHARD_BEDS => Plan::Full,
             None => Plan::Choose,
         };
     }
@@ -460,7 +458,6 @@ pub(super) fn sync_tool(world: &mut World, selected: Option<StableVoxelObjectRef
                     Plan::Offer(_) => (4, "Offer the nearest picked pear"),
                     Plan::Return(_) => (5, "Return to your pear garden"),
                     Plan::Choose => (0, "Choose open soil for a lantern pear"),
-                    Plan::Full => (0, "Garden full. Tend an existing bed."),
                 }
             })
         } else if world.contains_resource::<crate::bevy_shell::LastCommittedIslandClimate>() {
@@ -580,10 +577,6 @@ pub(super) fn drive_with_shortcut(
             return;
         }
         let (was_armed, p) = (dock.garden_armed, plan(runtime.world(), selection.selected));
-        if !was_armed && matches!(p, Plan::Full) {
-            dock.garden_note("Garden full. Open Garden in the menu to visit a bed.");
-            return;
-        }
         let soil = if let Plan::Soil(t, _) = p { Some(t) } else { None };
         if let (true, false, Plan::Offer(recipient)) = (tool, dock.garden_armed, p) {
             let Some(tile) = care_dock::harvest_tile(runtime.world(), recipient) else {

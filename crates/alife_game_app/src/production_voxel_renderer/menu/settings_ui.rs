@@ -982,10 +982,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                             border,
                         ))
                         .with_children(|p| {
-                            p.spawn((
-                                SettingsSubPreviewText,
-                                txt_bundle("Pip: \"chirp-warm\" — \"Looking for berries.\"", 11.5, ink::PORCELAIN),
-                            ));
+                            p.spawn((SettingsSubPreviewText, txt_bundle("", 11.5, ink::PORCELAIN)));
                         });
                         insp.spawn((
                             SettingsInspectorHardware,
@@ -3506,6 +3503,25 @@ mod tests {
         let safe_inset = size.y * 0.075;
         assert!((size.y - top - height - safe_inset - 12.0).abs() < 0.01);
         assert!((top - (size.y - bottom) - 8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn subtitle_preview_starts_with_speech_and_tracks_optional_names_and_translation() {
+        let dir = TempDir::new("subtitle-preview");
+        let mut app = settings_test_app(&dir.0);
+        let w = app.world_mut();
+        w.resource_mut::<SettingsUiState>().select_tab(SettingsTab::Interface);
+        let mut preview = w.query_filtered::<&Text, With<SettingsSubPreviewText>>();
+        w.run_system_cached(adapt_layout).unwrap();
+        assert_eq!(preview.single(w).unwrap().0, "\"chirp-warm\"");
+
+        w.resource_mut::<PlayerSettingsState>().draft.interface.subtitle_speaker_names = true;
+        w.run_system_cached(adapt_layout).unwrap();
+        assert_eq!(preview.single(w).unwrap().0, "Pip: \"chirp-warm\"");
+
+        w.resource_mut::<PlayerSettingsState>().draft.interface.subtitles_mode = SubtitlesMode::FullWithTranslation;
+        w.run_system_cached(adapt_layout).unwrap();
+        assert_eq!(preview.single(w).unwrap().0, "Pip: \"chirp-warm\" — \"Looking for berries.\"");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::*;
 use crate::orchard::{
     valid_coordinate, OrchardBed, OrchardCourt, OrchardCourtCare, OrchardCourtFoot, OrchardGesture, OrchardReceipt,
-    MAX_ORCHARD_BEDS, ORCHARD_COURT_REVIEW,
+    ORCHARD_COURT_REVIEW,
 };
 use crate::VoxelTileCoord;
 
@@ -302,7 +302,7 @@ impl HeadlessWorld {
             }
             // A new frame needs room. Existing beds keep their ordinary tending
             // and harvest rules even if a previous design overlaps them.
-            Err(_) if beds.len() < MAX_ORCHARD_BEDS && court.is_none_or(|c| !c.reserves(tile)) => {
+            Err(_) if court.is_none_or(|c| !c.reserves(tile)) => {
                 self.orchard_frame_fits(tile, None).then_some(OrchardGesture::Sow)
             }
             _ => None,
