@@ -27,7 +27,7 @@ mod journal_capacity_tests;
 mod live_policy;
 #[cfg(all(test, not(feature = "foundation-training")))]
 mod locomotion_trace;
-#[cfg(all(test, feature = "gpu-tests", windows))]
+#[cfg(all(test, feature = "gpu-tests", any(windows, target_os = "linux")))]
 mod manual_publication_tests;
 mod neural_receptor_cache;
 #[cfg(test)]
@@ -76,7 +76,7 @@ use neural_receptor_cache::ResidentNeuralReceptors;
 
 use exact_population_checkpoint::{
     ExactCheckpointOrigin, ExactCheckpointRequestDispositionV1, ExactPopulationCheckpointCoordinatorV1,
-    ExactPopulationCheckpointStageV1, ManualCheckpointRequestV1,
+    ExactPopulationCheckpointIdentityV1, ExactPopulationCheckpointStageV1, ManualCheckpointRequestV1,
 };
 
 use std::{
@@ -1875,6 +1875,7 @@ struct ExactPopulationCheckpointJournalCommitV1 {
 
 enum ExactPopulationCheckpointWorkerEventV1 {
     ManifestPrepared(ExactPopulationCheckpointWorkerPreparedV1),
+    AssetStageFull(Box<ManualAssetStageFailure>),
     LockBlockedBeforeCommit { transaction_id: u64, durability: GpuLiveCheckpointDurability },
     ExactPublished(ExactPopulationCheckpointWorkerSuccessV1),
     Final(ExactPopulationCheckpointWorkerFinalV1),
@@ -2039,6 +2040,24 @@ struct ExactPopulationCheckpointWorkerFinalV1 {
 enum ExactCheckpointJoinReport {
     Finished(ExactPopulationCheckpointWorkerFinalV1),
     LockBlockedBeforeCommit(GpuLiveCheckpointDurability),
+    AssetStageFull(Box<ManualAssetStageFailure>),
+}
+
+struct ManualEncodingOwner {
+    identity: ExactPopulationCheckpointIdentityV1,
+    population_set_digest: [u64; 4],
+    destination: PathBuf,
+    manifest: GpuDurableSaveManifest,
+    journal_count: usize,
+    restored_journal: Option<[u64; 4]>,
+}
+
+struct ManualAssetStageFailure {
+    identity: ExactPopulationCheckpointIdentityV1,
+    capture_generation: u64,
+    population_set_digest: [u64; 4],
+    source: std::io::Error,
+    durability: GpuLiveCheckpointDurability,
 }
 
 // Capture consumes these records in anticipation of a new durable generation.
@@ -2046,6 +2065,8 @@ enum ExactCheckpointJoinReport {
 // live runtime. Never replace the world, GPU state or later player edits.
 struct ManualCheckpointPrecommit {
     transaction_id: u64,
+    handles: Vec<GpuBrainHandle>,
+    encoding: Option<ManualEncodingOwner>,
     base: GpuLoadedSaveManifest,
     paused_permit: Option<Box<DurableCompletedCheckpointPermitV1>>,
     authorities: BTreeMap<u64, SleepJournalNeuralAuthority>,
@@ -2088,25 +2109,19 @@ impl ExactCognitiveHostSnapshotV1 {
 }
 
 fn assemble_checkpointed_save_from_immutable_capture(
-    mut host: ExactPopulationHostSnapshotV1,
+    host: ExactPopulationHostSnapshotV1,
     store: &GpuCheckpointAssetStore,
     capture: &GpuExactPopulationCaptureV1,
     context: &GpuExactCheckpointTransactionContextV1,
-) -> Result<(PortableSaveFile, u64), GameAppShellError> {
+    manual_encoding: bool,
+) -> Result<alife_runtime::ExactPopulationEncoding, GameAppShellError> {
     if capture.checkpoint_tick() != host.checkpoint_tick || capture.rows().len() != host.brains.len() {
         return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
     }
-    if host.replacement.creatures.len() != host.brains.len() {
-        return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
-    }
-    let mut manifest_entries = Vec::new();
-    // Submission and preparation use the same sorted handle list. Check each
-    // identity before binding the captured payload to the durable record.
-    for ((brain, row), creature) in host.brains.into_iter().zip(capture.rows()).zip(&mut host.replacement.creatures) {
+    let mut encoder =
+        alife_runtime::ExactPopulationEncoder::new(store, host.replacement, capture, context, manual_encoding)?;
+    for (brain, row) in host.brains.into_iter().zip(capture.rows()) {
         let organism_id = brain.handle.organism_id();
-        if row.identity().organism_id != organism_id || creature.organism_id != organism_id {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
-        }
         let exact_cognitive_state = brain.exact_cognitive_state.with_captured_v11(&row.identity().v11)?;
         let capacity = BrainCapacityClass::production_for_id(brain.phenotype.brain_class_id())?;
         let replay = decode_exact_population_sleep_replay(row, host.checkpoint_tick, &capacity)?;
@@ -2123,13 +2138,11 @@ fn assemble_checkpointed_save_from_immutable_capture(
             attempts: recovery.attempts,
             last_error_code: recovery.last_error_code,
         });
-        let mut write = store.capture_brain_from_exact_population_capture(
+        encoder = encoder.encode_brain(
             brain.handle,
             &brain.phenotype,
             &brain.compiler_inputs,
             brain.sleep,
-            host.checkpoint_tick,
-            None,
             &replay_patches,
             GpuBrainSidecarCapture {
                 sensor_profile: brain.memory.profile(),
@@ -2141,19 +2154,10 @@ fn assemble_checkpointed_save_from_immutable_capture(
                 legacy_nano512_compatibility_receipt: brain.legacy_nano512_compatibility_receipt.as_ref(),
                 retained_learning,
             },
-            row,
-            context,
+            &exact_cognitive_state,
         )?;
-        write.attach_exact_cognitive_state(store, &exact_cognitive_state)?;
-        manifest_entries.extend(write.manifest_entries);
-        creature.gpu_brain = Some(write.save_state);
     }
-    alife_runtime::retain_current_gpu_checkpoint_manifest_entries(&mut host.replacement);
-    merge_gpu_checkpoint_manifest_entries(&mut host.replacement.assets, manifest_entries)?;
-    // The worker validates the assembled save against this same asset root in
-    // prospective_durable_reference before sending ManifestPrepared. No disk
-    // state is trusted across the commit command. CAS validates it again.
-    Ok((host.replacement, capture.rows().len() as u64))
+    Ok(encoder.finish()?)
 }
 
 #[cfg(windows)]
@@ -2178,8 +2182,8 @@ fn configure_persistence_worker_priority() {
 fn configure_persistence_worker_priority() {}
 
 fn spawn_exact_population_checkpoint_worker(
-    transaction_id: u64,
-    expected_base_digest: String,
+    identity: ExactPopulationCheckpointIdentityV1,
+    manual_encoding: bool,
     host: ExactPopulationHostSnapshotV1,
     capture: GpuExactPopulationCaptureV1,
     context: GpuExactCheckpointTransactionContextV1,
@@ -2195,18 +2199,21 @@ fn spawn_exact_population_checkpoint_worker(
             // Disconnect releases normal work, including after a test panic.
             let _ = gate.recv();
         }
+        let transaction_id = identity.transaction_id;
+        let expected_base_digest = &identity.expected_base_digest;
         let checkpoint_tick = host.checkpoint_tick;
         let capture_transaction_generation = capture.capture_transaction_generation();
         let population_set_digest = capture.population_set_digest();
         let prepared = (|| {
-            if durability.published.digest.as_str() != expected_base_digest {
+            if durability.published.digest.as_str() != expected_base_digest.as_str()
+                || checkpoint_tick != identity.checkpoint_tick
+                || transaction_id != capture_transaction_generation
+            {
                 return Err(GameAppShellError::InvalidProductionFrontend {
                     message: "exact checkpoint worker base digest changed before assembly".to_string(),
                 });
             }
-            let store = durability.store.clone();
-            let (replacement, exact_neural_captures) =
-                assemble_checkpointed_save_from_immutable_capture(host, &store, &capture, &context)?;
+            let exact_neural_captures = capture.rows().len() as u64;
             let captured_journal_authorities = capture
                 .rows()
                 .iter()
@@ -2220,6 +2227,19 @@ fn spawn_exact_population_checkpoint_worker(
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>, ScaffoldContractError>>()?;
+            if captured_journal_authorities.len() != capture.rows().len() {
+                return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
+            }
+            let replacement = match assemble_checkpointed_save_from_immutable_capture(
+                host,
+                &durability.store,
+                &capture,
+                &context,
+                manual_encoding,
+            )? {
+                alife_runtime::ExactPopulationEncoding::Encoded(save) => *save,
+                alife_runtime::ExactPopulationEncoding::NewAssetStageFull(error) => return Ok(Err(error)),
+            };
             let prospective_durable_reference = durability.prospective_durable_reference(&replacement)?;
             let prepared = ExactPopulationCheckpointWorkerPreparedV1 {
                 transaction_id,
@@ -2231,10 +2251,24 @@ fn spawn_exact_population_checkpoint_worker(
                 exact_neural_captures,
                 captured_journal_authorities,
             };
-            Ok((replacement, prepared))
+            Ok(Ok((replacement, prepared)))
         })();
         let (replacement, prepared) = match prepared {
-            Ok(prepared) => prepared,
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(source)) => {
+                // No ManifestPrepared event, command receipt or publication
+                // is possible on this branch. Ownership returns after join.
+                let _ = event_sender.send(ExactPopulationCheckpointWorkerEventV1::AssetStageFull(Box::new(
+                    ManualAssetStageFailure {
+                        identity,
+                        capture_generation: capture_transaction_generation,
+                        population_set_digest,
+                        source,
+                        durability,
+                    },
+                )));
+                return;
+            }
             Err(error) => {
                 let _ = event_sender.send(ExactPopulationCheckpointWorkerEventV1::Final(
                     ExactPopulationCheckpointWorkerFinalV1 { durability, result: Err(error), manual_completion: None },

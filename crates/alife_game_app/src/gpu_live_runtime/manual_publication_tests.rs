@@ -1,10 +1,9 @@
-//! Windows regression for the real GPU publication worker. Use a disposable
-//! canonical game and the same exclusive share mode as FileShare.None.
+//! Real GPU publication worker regressions using a disposable canonical game.
+//! Only Windows can deny opening the lock file with FileShare.None.
 use super::*;
 use crate::{create_canonical_new_game_runtime_with_founder, CanonicalNewGameLaunchRequest, NewGameFounderSelection};
 use std::{
     fs::{self, File, OpenOptions},
-    os::windows::fs::OpenOptionsExt,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -25,23 +24,31 @@ impl Session {
         fs::create_dir(&launch.asset_root).unwrap();
         let assets = AssetManifest::empty();
         fs::write(&launch.asset_manifest_path, serde_json::to_vec(&assets).unwrap()).unwrap();
-        let runtime = create_canonical_new_game_runtime_with_founder(
-            CanonicalNewGameLaunchRequest {
-                world_seed: seed,
-                population,
-                disable_age_death: false,
-                save_path: launch.save_path.clone(),
-                asset_root: launch.asset_root.clone(),
-                config: crate::new_game_lifecycle::gpu_new_game_config(seed),
-                assets,
-            },
-            NewGameFounderSelection::CertifiedStandard2048,
-        )
+        let request = CanonicalNewGameLaunchRequest {
+            world_seed: seed,
+            population,
+            disable_age_death: false,
+            save_path: launch.save_path.clone(),
+            asset_root: launch.asset_root.clone(),
+            config: crate::new_game_lifecycle::gpu_new_game_config(seed),
+            assets,
+        };
+        // Only an explicit offline fault-injection run uses software Vulkan.
+        // Production and the hidden native-close playthrough require hardware.
+        let software = cfg!(target_os = "linux")
+            && std::env::var_os("QUALIA_TEST_MANUAL_SAVE_SOFTWARE_VULKAN").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+        let runtime = if software {
+            crate::new_game_lifecycle::create_canonical_new_game_software_runtime_test(request)
+        } else {
+            create_canonical_new_game_runtime_with_founder(request, NewGameFounderSelection::CertifiedStandard2048)
+        }
         .unwrap()
         .runtime;
+        assert_eq!(runtime.backend.is_software_runtime_test(), software);
         assert_eq!(runtime.handles.len(), usize::from(population));
         assert_eq!(runtime.brain_class, BrainScaleTier::Standard2048);
-        println!("R86 GPU adapter: {}", runtime.authority_telemetry().adapter);
+        println!("R86 checkpoint adapter (software={software}): {}", runtime.authority_telemetry().adapter);
         (Self { root, launch }, runtime)
     }
 
@@ -50,14 +57,23 @@ impl Session {
     }
 
     fn lock(&self) -> File {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(self.root.join(".gpu-checkpoint-publish.lock"))
-            .unwrap()
+        let path = self.root.join(".gpu-checkpoint-publish.lock");
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0);
+        }
+        let file = options.open(&path).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            // The disk-full recovery pin uses try_lock on an independent open.
+            file.try_lock().unwrap();
+            let contender = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            assert!(matches!(contender.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        }
+        file
     }
 
     fn load(&self, live: &GpuLiveBrainRuntime, expected: &GpuLoadedSaveManifest) -> GpuLiveBrainRuntime {
@@ -85,6 +101,7 @@ impl Session {
         saved
     }
 
+    #[cfg(windows)]
     fn blocked_save(
         &self,
         runtime: &mut GpuLiveBrainRuntime,
@@ -133,6 +150,7 @@ fn drain(runtime: &mut GpuLiveBrainRuntime) {
     runtime.session_authority().ensure_neural_actions_available().unwrap();
 }
 
+#[cfg(windows)]
 #[test]
 fn manual_lock_failure_keeps_later_edits_and_allows_load_and_a_fresh_exact_retry() {
     let (session, mut runtime) = Session::new(31_170, 4);
@@ -173,6 +191,7 @@ fn manual_lock_failure_keeps_later_edits_and_allows_load_and_a_fresh_exact_retry
     assert_eq!(reopened.tick().unwrap().len(), 4);
 }
 
+#[cfg(windows)]
 #[test]
 fn manual_refusal_preserves_parked_sleep_and_the_restored_nonempty_journal() {
     let (session, mut runtime) = Session::new(31_106, 1);
@@ -247,6 +266,7 @@ fn manual_refusal_preserves_parked_sleep_and_the_restored_nonempty_journal() {
     check_stale_completed_writer(&session, unchanged, &retired);
 }
 
+#[cfg(windows)]
 fn check_stale_completed_writer(
     session: &Session,
     mut unchanged: GpuLiveBrainRuntime,
@@ -272,6 +292,7 @@ fn check_stale_completed_writer(
     assert_eq!(manifest.load_sleep_transaction_journal(&advanced).unwrap(), peer_tail);
 }
 
+#[cfg(windows)]
 fn check_legacy_rename_retry(
     session: &Session,
     live: &GpuLiveBrainRuntime,
@@ -299,6 +320,7 @@ fn check_legacy_rename_retry(
     assert!(manifest.load_sleep_transaction_journal(&saved).unwrap().entries.is_empty());
 }
 
+#[cfg(windows)]
 fn check_legacy_retirement(session: &Session, base: &GpuLoadedSaveManifest, journal: &GpuSleepTransactionJournalV2) {
     let path = session.root.join("legacy.json");
     let sidecar = session.root.join(".legacy.json.sleep-journal-v2.json");
@@ -343,6 +365,7 @@ fn check_legacy_retirement(session: &Session, base: &GpuLoadedSaveManifest, jour
     assert!(legacy.load_sleep_transaction_journal(&promoted).unwrap().entries.is_empty());
 }
 
+#[cfg(windows)]
 #[test]
 fn automatic_obligation_or_changed_head_still_fail_stops_under_lock_contention() {
     enum Obstacle {
@@ -388,4 +411,363 @@ fn automatic_obligation_or_changed_head_still_fail_stops_under_lock_contention()
         assert!(runtime.request_manual_checkpoint(session.launch.save_path.clone()).is_err());
         assert_eq!(fs::read(&session.launch.save_path).unwrap(), before);
     }
+}
+
+// ERROR_DISK_FULL on Windows, ENOSPC on Linux. The non-full control uses
+// code 5 on both systems (ERROR_ACCESS_DENIED and EIO respectively).
+const DISK_FULL: i32 = if cfg!(windows) { 112 } else { 28 };
+
+fn fail_asset(runtime: &mut GpuLiveBrainRuntime, on_sync: bool, code: i32) {
+    runtime.checkpoint_durability.as_mut().unwrap().store.fail_next_private_asset_stage_for_test(on_sync, code);
+}
+
+#[cfg(feature = "production-voxel-frontend")]
+impl GpuLiveBrainRuntime {
+    pub(crate) fn fail_next_private_write_for_quit_test(&mut self) -> GpuCheckpointAssetStore {
+        fail_asset(self, false, DISK_FULL);
+        self.checkpoint_durability.as_ref().unwrap().store.clone()
+    }
+}
+
+#[test]
+#[ignore = "requires the isolated silent Vulkan harness"]
+fn disk_full_keeps_later_edits_and_learning_until_a_fresh_player_save() {
+    let (session, mut runtime) = Session::new(31_172, 2);
+    runtime.tick().unwrap();
+    let base = session.save(&mut runtime);
+    runtime.tick().unwrap();
+    let id = OrganismId(1);
+    let entity = runtime.world.organism_registry().get(id).unwrap().world_entity_id();
+    let memory = runtime.memory_compaction_checkpoint(id);
+    let fast = runtime.active_fast_weights_for_test(id).unwrap();
+    let lifetime = runtime.active_lifetime_weights_for_test(id).unwrap();
+    let checkpoint = runtime.session_authority().latest_durable_checkpoint().cloned();
+    let captures = runtime.exact_population_capture_metrics_for_test().completed_captures;
+    let completed = runtime.performance_metrics().exact_checkpoint_transactions_completed;
+    let bytes = fs::read(&session.launch.save_path).unwrap();
+    let (manifest, _) = session.head();
+    let journal = manifest.load_sleep_transaction_journal(&base).unwrap();
+    for (i, name) in ["Ash", "Birch"].into_iter().enumerate() {
+        fail_asset(&mut runtime, i == 1, DISK_FULL);
+        runtime.request_manual_checkpoint(session.launch.save_path.clone()).unwrap();
+        runtime.rename_player_creature(entity, name).unwrap();
+        let live = runtime.world.canonical_signature_digest().unwrap();
+        drain(&mut runtime);
+        assert!(
+            matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Failed { destination, message }
+            if destination == &session.launch.save_path && message.contains("Free space"))
+        );
+        assert_eq!(runtime.world.canonical_signature_digest().unwrap(), live);
+        assert_eq!(runtime.session_authority().latest_durable_checkpoint(), checkpoint.as_ref());
+        assert_eq!(runtime.exact_population_capture_metrics_for_test().completed_captures, captures + i as u64 + 1);
+        assert_eq!(runtime.performance_metrics().exact_checkpoint_transactions_completed, completed);
+        assert_eq!(fs::read(&session.launch.save_path).unwrap(), bytes);
+        assert_eq!(manifest.load().unwrap(), base);
+        assert_eq!(manifest.load_sleep_transaction_journal(&base).unwrap(), journal);
+        assert!(!runtime.exact_checkpoint_coordinator.manual_pending());
+        assert!(runtime.manual_checkpoint_precommit.is_none());
+    }
+    let prior = session.load(&runtime, &base);
+    assert_eq!(prior.world.tick(), base.save.world.tick);
+    drop(prior);
+    let saved = session.save(&mut runtime);
+    assert_eq!(runtime.exact_population_capture_metrics_for_test().completed_captures, captures + 3);
+    let mut reopened = session.load(&runtime, &saved);
+    assert_eq!(reopened.world.entity(entity).unwrap().label, "Birch");
+    assert_eq!(reopened.active_fast_weights_for_test(id).unwrap(), fast);
+    assert_eq!(reopened.active_lifetime_weights_for_test(id).unwrap(), lifetime);
+    assert_eq!(reopened.memory_compaction_checkpoint(id), memory);
+    assert_eq!(reopened.tick().unwrap().len(), 2);
+}
+
+fn wait_for_stage_refusal(runtime: &mut GpuLiveBrainRuntime) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !matches!(
+        runtime.exact_checkpoint_work,
+        ExactPopulationCheckpointRuntimeWorkV1::Finalizing { report: ExactCheckpointJoinReport::AssetStageFull(_), .. }
+    ) {
+        assert!(Instant::now() < deadline && !runtime.persistence_terminal_for_shutdown());
+        runtime.poll_persistence_for_shutdown().unwrap();
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+}
+
+enum LateFault {
+    LossAfterRefusal,
+    LossAfterRetryMap,
+    MissingResident,
+}
+
+fn check_late_checkpoint_fault(fault: LateFault) {
+    use ExactPopulationCheckpointRuntimeWorkV1 as Work;
+
+    let (session, mut runtime) = Session::new(31_176, 1);
+    runtime.tick().unwrap();
+    let base = session.save(&mut runtime);
+    runtime.tick().unwrap();
+    let tick = runtime.world.tick();
+    let destination = session.launch.save_path.clone();
+    let bytes = fs::read(&destination).unwrap();
+    let (manifest, _) = session.head();
+    let journal = manifest.load_sleep_transaction_journal(&base).unwrap();
+    let authority = runtime.session_authority().latest_durable_checkpoint().cloned();
+    let completed = runtime.performance_metrics().exact_checkpoint_transactions_completed;
+    fail_asset(&mut runtime, false, DISK_FULL);
+    runtime.request_manual_checkpoint(destination.clone()).unwrap();
+    wait_for_stage_refusal(&mut runtime);
+
+    if matches!(fault, LateFault::LossAfterRetryMap) {
+        drain(&mut runtime);
+        assert!(matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Failed { message, .. }
+            if message.contains("Free space")));
+        let captures = runtime.exact_population_capture_metrics_for_test().completed_captures;
+        runtime.request_manual_checkpoint(destination.clone()).unwrap();
+        // Stop at the first poll that transfers mapped rows to the encoder.
+        // Only the next owner poll can receive ManifestPrepared and authorize it.
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !matches!(runtime.exact_checkpoint_work, Work::Worker { .. }) {
+            assert!(Instant::now() < deadline && matches!(runtime.exact_checkpoint_work, Work::Capture { .. }));
+            runtime.poll_persistence_for_shutdown().unwrap();
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        assert_eq!(runtime.exact_population_capture_metrics_for_test().completed_captures, captures + 1);
+    }
+
+    let expected = match fault {
+        LateFault::MissingResident => {
+            let handle = runtime.handles[&1];
+            runtime.backend.remove_brain(handle).unwrap();
+            assert!(runtime.residents.contains_key(&1));
+            assert_eq!(runtime.handles[&1], handle);
+            ScaffoldContractError::BrainOwnershipMismatch
+        }
+        LateFault::LossAfterRefusal | LateFault::LossAfterRetryMap => {
+            runtime.backend.signal_device_loss_for_test();
+            assert_eq!(runtime.backend.backend().state(), &alife_gpu_backend::GpuBackendState::Ready);
+            ScaffoldContractError::NeuralBackendUnavailable
+        }
+    };
+    runtime.session_authority().ensure_neural_actions_available().unwrap();
+    let error = runtime.finish_checkpoint_publication(Duration::from_secs(90)).unwrap_err();
+    assert!(matches!(&error, GameAppShellError::Core(cause) if cause == &expected), "{error:?}");
+    assert!(runtime.persistence_failed_for_shutdown());
+    assert!(runtime.session_authority().ensure_neural_actions_available().is_err());
+    assert!(matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Failed { message, .. }
+        if !message.contains("Free space")));
+    assert!(runtime.request_manual_checkpoint(destination.clone()).is_err());
+
+    if matches!(fault, LateFault::LossAfterRetryMap) {
+        assert!(matches!(&runtime.exact_checkpoint_work, Work::FailedJoining { failed, .. }
+            if failed.abort_delivery() == ExactPopulationCheckpointAbortDeliveryV1::Enqueued));
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while runtime.poll_persistence_for_shutdown().is_ok() {
+            assert!(Instant::now() < deadline);
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+    assert!(matches!(runtime.exact_checkpoint_work, Work::Failed));
+    assert_eq!(runtime.world.tick(), tick);
+    assert_eq!(runtime.performance_metrics().exact_checkpoint_transactions_completed, completed);
+    assert_eq!(runtime.session_authority().latest_durable_checkpoint(), authority.as_ref());
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+    assert_eq!(manifest.load().unwrap(), base);
+    assert_eq!(manifest.load_sleep_transaction_journal(&base).unwrap(), journal);
+}
+
+#[test]
+#[ignore = "requires the isolated silent Vulkan harness"]
+fn disk_full_rejects_device_loss_after_stage_refusal() {
+    check_late_checkpoint_fault(LateFault::LossAfterRefusal);
+}
+
+#[test]
+#[ignore = "requires the isolated silent Vulkan harness"]
+fn disk_full_retry_rejects_device_loss_after_mapping_before_commit() {
+    check_late_checkpoint_fault(LateFault::LossAfterRetryMap);
+}
+
+#[test]
+#[ignore = "requires the isolated silent Vulkan harness"]
+fn disk_full_rejects_missing_backend_resident_after_stage_refusal() {
+    check_late_checkpoint_fault(LateFault::MissingResident);
+}
+
+#[test]
+#[ignore = "requires the isolated silent Vulkan harness"]
+fn disk_full_preserves_a_second_same_tick_manual_request() {
+    let (session, mut runtime) = Session::new(31_173, 1);
+    runtime.tick().unwrap();
+    let tick = runtime.world.tick();
+    let entity = runtime.world.organism_registry().get(OrganismId(1)).unwrap().world_entity_id();
+    let captures = runtime.exact_population_capture_metrics_for_test().completed_captures;
+    let destination = session.launch.save_path.clone();
+    fail_asset(&mut runtime, false, DISK_FULL);
+    runtime.request_manual_checkpoint(destination.clone()).unwrap();
+    wait_for_stage_refusal(&mut runtime);
+    runtime.rename_player_creature(entity, "Willow").unwrap();
+    assert_eq!(
+        runtime.request_manual_checkpoint(destination.clone()).unwrap(),
+        GpuManualCheckpointRequestDisposition::Coalesced
+    );
+    drain(&mut runtime);
+    assert_eq!(runtime.exact_population_capture_metrics_for_test().completed_captures, captures + 2);
+    assert_eq!(
+        runtime.manual_checkpoint_status(),
+        &GpuManualCheckpointStatus::Complete { destination, checkpoint_tick: tick }
+    );
+    assert_eq!(session.head().1.save.restore_headless_world().unwrap().entity(entity).unwrap().label, "Willow");
+}
+
+#[test]
+#[ignore = "requires the isolated silent Vulkan harness"]
+fn manual_encoding_rejects_stale_world_and_wrong_lifetime_kind_with_or_without_full_disk() {
+    use alife_world::persistence::CreatureLifetimeStateSaveRef;
+    for stale in [true, false] {
+        for inject in [false, true] {
+            let (session, mut runtime) = Session::new(31_175, 2);
+            runtime.tick().unwrap();
+            let base = session.save(&mut runtime);
+            runtime.tick().unwrap();
+            let before = fs::read(&session.launch.save_path).unwrap();
+            if inject {
+                fail_asset(&mut runtime, false, DISK_FULL);
+            }
+            let observer = runtime.checkpoint_durability.as_ref().unwrap().store.clone();
+            runtime.request_manual_checkpoint(session.launch.save_path.clone()).unwrap();
+            let ExactPopulationCheckpointRuntimeWorkV1::Capture { host, .. } = &mut runtime.exact_checkpoint_work
+            else {
+                panic!()
+            };
+            if stale {
+                // Same population, valid prior world, but the wrong authority tick.
+                assert!(base.save.world.tick.raw() < host.checkpoint_tick.raw());
+                host.replacement = base.save.clone();
+                host.replacement.validate_with_asset_root(observer.root()).unwrap();
+            } else {
+                let creature = &mut host.replacement.creatures[0];
+                let asset_id = base.save.creatures[0].gpu_brain.as_ref().unwrap().immutable_phenotype.asset_id.clone();
+                creature.lifetime_state_asset = Some(CreatureLifetimeStateSaveRef { schema_version: 1, asset_id });
+                host.replacement.validate_in_memory_contract().unwrap();
+            }
+            let error = runtime.finish_checkpoint_publication(Duration::from_secs(90)).unwrap_err();
+            if stale {
+                assert!(
+                    matches!(
+                        error,
+                        GameAppShellError::GpuRuntime(alife_runtime::GpuRuntimeError::Core(
+                            ScaffoldContractError::ConsolidationGenerationMismatch
+                        ))
+                    ),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        error,
+                        GameAppShellError::GpuRuntime(alife_runtime::GpuRuntimeError::Persistence(
+                            alife_world::persistence::PersistenceError::InvalidConfig {
+                                field: "creature.lifetime_state_asset",
+                                ..
+                            }
+                        ))
+                    ),
+                    "{error:?}"
+                );
+            }
+            assert!(matches!(runtime.exact_checkpoint_work, ExactPopulationCheckpointRuntimeWorkV1::Failed));
+            // Staleness must stop before any stage. The kind mismatch must
+            // still win after writing fails on a genuinely new asset.
+            assert_eq!(observer.private_asset_stage_fault_pending_for_test(), inject && stale);
+            assert!(runtime.persistence_failed_for_shutdown());
+            assert!(runtime.session_authority().ensure_neural_actions_available().is_err());
+            assert!(matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Failed { .. }));
+            assert_eq!(fs::read(&session.launch.save_path).unwrap(), before);
+            assert_eq!(session.head().1, base);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the isolated silent Vulkan harness"]
+fn disk_full_cannot_hide_an_invalid_capture_or_lost_ownership() {
+    enum Fault {
+        Io,
+        LaterRow,
+        Mandatory,
+        Writer,
+        Head,
+        Identity,
+        Backend,
+    }
+    for fault in
+        [Fault::Io, Fault::LaterRow, Fault::Mandatory, Fault::Writer, Fault::Head, Fault::Identity, Fault::Backend]
+    {
+        let (session, mut runtime) = Session::new(31_174, 2);
+        runtime.tick().unwrap();
+        fail_asset(&mut runtime, false, if matches!(fault, Fault::Io) { 5 } else { DISK_FULL });
+        runtime.request_manual_checkpoint(session.launch.save_path.clone()).unwrap();
+        if !matches!(fault, Fault::Io | Fault::LaterRow) {
+            wait_for_stage_refusal(&mut runtime);
+        }
+        let _lock = matches!(fault, Fault::Writer).then(|| session.lock());
+        match fault {
+            Fault::Io | Fault::Writer => {}
+            Fault::LaterRow => {
+                let ExactPopulationCheckpointRuntimeWorkV1::Capture { host, .. } = &mut runtime.exact_checkpoint_work
+                else {
+                    panic!()
+                };
+                host.brains[1].exact_cognitive_state.checkpoint_tick = Tick::new(99999);
+            }
+            Fault::Mandatory => runtime.request_exact_population_checkpoint().unwrap(),
+            Fault::Head => {
+                let (manifest, base) = session.head();
+                let mut other = base.save.clone();
+                other.save_id = "peer".into();
+                manifest.compare_and_swap(&base.digest, &other).unwrap();
+            }
+            Fault::Identity => {
+                let ExactPopulationCheckpointRuntimeWorkV1::Finalizing {
+                    report: ExactCheckpointJoinReport::AssetStageFull(failure),
+                    ..
+                } = &mut runtime.exact_checkpoint_work
+                else {
+                    panic!()
+                };
+                failure.population_set_digest[0] ^= 1;
+            }
+            Fault::Backend => runtime.backend.fail_stop(GpuSessionFailStopCause::DeviceLost),
+        }
+        let before = fs::read(&session.launch.save_path).unwrap();
+        assert!(runtime.finish_checkpoint_publication(Duration::from_secs(90)).is_err());
+        assert!(runtime.persistence_failed_for_shutdown());
+        assert!(runtime.session_authority().ensure_neural_actions_available().is_err());
+        assert!(matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Failed { .. }));
+        assert!(runtime.request_manual_checkpoint(session.launch.save_path.clone()).is_err());
+        assert_eq!(fs::read(&session.launch.save_path).unwrap(), before);
+    }
+}
+
+#[test]
+#[ignore = "requires the isolated silent Vulkan harness"]
+fn disk_full_returns_the_captured_recovery_sleep_edge_once() {
+    let (session, mut runtime) = Session::new(31_106, 1);
+    let id = OrganismId(1);
+    for _ in 0..8 {
+        runtime.tick().unwrap();
+    }
+    runtime.request_recovery_sleep(id).unwrap();
+    let edge = runtime.pending_recovery_sleep_edges[&id.raw()];
+    let prior = session.head().1;
+    fail_asset(&mut runtime, true, DISK_FULL);
+    runtime.request_manual_checkpoint(session.launch.save_path.clone()).unwrap();
+    assert!(!runtime.pending_recovery_sleep_edges.contains_key(&id.raw()));
+    drain(&mut runtime);
+    assert!(matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Failed { .. }));
+    assert_eq!(session.head().1, prior);
+    let recovered = runtime.pending_recovery_sleep_edges[&id.raw()];
+    assert_eq!((recovered.source, recovered.target), (edge.source, edge.target));
+    let saved = session.save(&mut runtime);
+    assert_eq!(saved.save.creatures[0].gpu_brain.as_ref().unwrap().sleep, edge.target);
+    assert!(!runtime.pending_recovery_sleep_edges.contains_key(&id.raw()));
 }

@@ -2,6 +2,12 @@
 
 use super::*;
 
+impl GpuManualCheckpointStatus {
+    pub(crate) fn disk_full_message(source: &std::io::Error) -> String {
+        format!("Disk full. The previous save is unchanged. Free space and retry saving. ({source})")
+    }
+}
+
 fn capture_failure_error(f: alife_gpu_backend::GpuExactPopulationCaptureFailureV1) -> GameAppShellError {
     GameAppShellError::NeuralBackendUnavailable {
         message: format!(
@@ -84,8 +90,11 @@ impl GpuLiveBrainRuntime {
     }
 
     fn can_recover_unpublished_manual(&self, transaction_id: u64) -> bool {
+        self.exact_checkpoint_coordinator.manual_publication_only() && self.owns_unpublished_manual(transaction_id)
+    }
+
+    fn owns_unpublished_manual(&self, transaction_id: u64) -> bool {
         self.manual_checkpoint_precommit.as_ref().is_some_and(|saved| saved.transaction_id == transaction_id)
-            && self.exact_checkpoint_coordinator.manual_publication_only()
             && self.checkpoint_durability.is_none()
             && self.pending_exact_sleep_journal_entries.is_empty()
             && self.pending_sleep_journal_entries.is_empty()
@@ -96,14 +105,55 @@ impl GpuLiveBrainRuntime {
             && self.backend.ensure_neural_actions_available().is_ok()
     }
 
+    fn owns_failed_encoding(&self, failure: &ManualAssetStageFailure) -> bool {
+        let Some(saved) = &self.manual_checkpoint_precommit else { return false };
+        let Some(owner) = &saved.encoding else { return false };
+        let Some(request) = self.exact_checkpoint_coordinator.encoding_request() else { return false };
+        let d = &failure.durability;
+        let id = &failure.identity;
+        self.owns_unpublished_manual(id.transaction_id)
+            && self.exact_checkpoint_coordinator.active_identity() == Some(id)
+            && owner.identity == *id
+            && failure.capture_generation == id.transaction_id
+            && failure.population_set_digest == owner.population_set_digest
+            && failure.source.kind() == std::io::ErrorKind::StorageFull
+            && failure.source.raw_os_error().is_some()
+            && owner.destination == request.destination
+            && matches!(&self.manual_checkpoint_status, GpuManualCheckpointStatus::Queued { destination, checkpoint_tick }
+                if *destination == request.destination && *checkpoint_tick == request.checkpoint_tick)
+            && owner.manifest == d.durable_manifest
+            && d.store.root() == d.durable_manifest.asset_root()
+            && owner.journal_count == d.sleep_journal_entry_count
+            && owner.restored_journal == d.pending_restore.rolled_back_journal
+            && !d.pending_restore.requires_exact_checkpoint
+            && d.legacy_journal_source.is_none()
+            && id.expected_base_digest == saved.base.digest.as_str()
+            && saved.base.digest == d.published.digest
+            && d.published.same_exact_save(&saved.base)
+            && d.durable_reference().is_ok_and(|base| {
+                base.checkpoint_tick <= id.checkpoint_tick
+                    && self.backend.authority().latest_durable_checkpoint() == Some(&base)
+            })
+            && self.handles.values().copied().eq(saved.handles.iter().copied())
+            && self.residents.keys().eq(self.handles.keys())
+            && self.world.organism_registry().iter().count() == saved.handles.len()
+            && saved.handles.iter().all(|handle| {
+                let oid = handle.organism_id();
+                self.handles.get(&oid.raw()) == Some(handle)
+                    && self.world.organism_registry().get(oid).is_some_and(|r| r.lifecycle().is_alive())
+                    && !self.archive_retirement_receipts.contains_key(&oid.raw())
+            })
+    }
+
     fn recover_unpublished_manual(
         &mut self,
         transaction_id: u64,
         durability: GpuLiveCheckpointDurability,
+        stage_failure: Option<(ExactPopulationCheckpointIdentityV1, std::io::Error)>,
     ) -> Result<(), GameAppShellError> {
         // Recheck after joining. A tick can add an automatic obligation between
         // receiving the report and the worker actually exiting.
-        if !self.can_recover_unpublished_manual(transaction_id) {
+        if stage_failure.is_none() && !self.can_recover_unpublished_manual(transaction_id) {
             return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
         }
         let saved = self.manual_checkpoint_precommit.take().ok_or(ScaffoldContractError::MissingPhaseData)?;
@@ -129,22 +179,38 @@ impl GpuLiveBrainRuntime {
                 return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
             }
         }
-        self.exact_checkpoint_coordinator.cancel_unpublished_manual(
-            transaction_id,
-            saved.base.digest.as_str(),
-            destination,
-            *checkpoint_tick,
-        )?;
-        self.manual_checkpoint_status = GpuManualCheckpointStatus::Failed {
-            destination: destination.clone(),
-            message: "The save lock is busy. The previous save is unchanged. Retry when the lock is released.".into(),
+        // Check current ownership after join and any disk pin. A lock refusal
+        // can follow a legitimate retirement since the capture.
+        self.backend.validate_exact_population_residents(self.handles.values().copied())?;
+        self.backend.ensure_live_device_ready()?;
+        let (newer, message) = if let Some((identity, source)) = stage_failure {
+            let newer =
+                self.exact_checkpoint_coordinator.refuse_manual_encoding(&identity, destination, *checkpoint_tick)?;
+            (newer, GpuManualCheckpointStatus::disk_full_message(&source))
+        } else {
+            self.exact_checkpoint_coordinator.cancel_unpublished_manual(
+                transaction_id,
+                saved.base.digest.as_str(),
+                destination,
+                *checkpoint_tick,
+            )?;
+            (false, "The save lock is busy. The previous save is unchanged. Retry when the lock is released.".into())
         };
+        if !newer {
+            self.manual_checkpoint_status =
+                GpuManualCheckpointStatus::Failed { destination: destination.clone(), message };
+        }
         self.sleep_journal_neural_authorities = saved.authorities;
         self.pending_recovery_sleep_edges.extend(saved.captured_edges);
         self.paused_completed_sleep_permit = saved.paused_permit;
         self.exact_checkpoint_transaction_started_at = None;
         self.checkpoint_durability = Some(durability);
         self.activate_owned_checkpoint_reclamation();
+        if newer {
+            // This is a separate, already queued player request. Capture
+            // the current world afresh, never resubmit the rejected bytes.
+            self.start_population_checkpoint(ExactCheckpointOrigin::Manual)?;
+        }
         Ok(())
     }
 
@@ -203,9 +269,26 @@ impl GpuLiveBrainRuntime {
                             }
                             let cap_gen = capture.capture_transaction_generation();
                             let pop_digest = capture.population_set_digest();
+                            let manual = self.manual_checkpoint_precommit.is_some();
+                            if let (Some(saved), Some(request)) = (
+                                &mut self.manual_checkpoint_precommit,
+                                self.exact_checkpoint_coordinator.encoding_request(),
+                            ) {
+                                if !host.brains.iter().map(|b| b.handle).eq(saved.handles.iter().copied()) {
+                                    return Err(ScaffoldContractError::BrainOwnershipMismatch.into());
+                                }
+                                saved.encoding = Some(ManualEncodingOwner {
+                                    identity: active.clone(),
+                                    destination: request.destination.clone(),
+                                    population_set_digest: pop_digest,
+                                    manifest: durability.durable_manifest.clone(),
+                                    journal_count: durability.sleep_journal_entry_count,
+                                    restored_journal: durability.pending_restore.rolled_back_journal,
+                                });
+                            }
                             let worker = spawn_exact_population_checkpoint_worker(
-                                transaction_id,
-                                expected_base_digest.clone(),
+                                active.clone(),
+                                manual,
                                 *host,
                                 capture,
                                 context,
@@ -274,6 +357,29 @@ impl GpuLiveBrainRuntime {
                     self.retain_checkpoint_report(transaction_id, worker, report, None);
                     Ok(())
                 }
+                Ok(Some(Ev::AssetStageFull(failure))) => {
+                    if failure.identity.transaction_id != transaction_id
+                        || failure.identity.checkpoint_tick != checkpoint_tick
+                        || failure.identity.expected_base_digest != expected_base_digest
+                        || failure.capture_generation != capture_transaction_generation
+                        || failure.population_set_digest != population_set_digest
+                        || !self.owns_failed_encoding(&failure)
+                    {
+                        self.retain_failed_exact_checkpoint_worker(
+                            transaction_id,
+                            worker,
+                            ScaffoldContractError::ConsolidationGenerationMismatch.into(),
+                        );
+                    } else {
+                        self.exact_checkpoint_work = W::Finalizing {
+                            transaction_id,
+                            report: ExactCheckpointJoinReport::AssetStageFull(failure),
+                            join_handle: worker.into_join_handle(),
+                            journal_commit: None,
+                        };
+                    }
+                    Ok(())
+                }
                 Ok(Some(Ev::ExactPublished(_) | Ev::LockBlockedBeforeCommit { .. })) => {
                     self.retain_failed_exact_checkpoint_worker(
                         transaction_id,
@@ -304,7 +410,13 @@ impl GpuLiveBrainRuntime {
                     let permit = match self
                         .backend
                         .prevalidate_durable_checkpoint(prepared.prospective_durable_reference.clone())
-                    {
+                        .and_then(|permit| {
+                            // The snapshot is sealed. Live residents may have changed
+                            // during encoding, but device loss must block CommitExact.
+                            self.backend.ensure_neural_actions_available()?;
+                            self.backend.ensure_live_device_ready()?;
+                            Ok(permit)
+                        }) {
                         Ok(p) => p,
                         Err(e) => {
                             let surfaced = GameAppShellError::from(e);
@@ -342,7 +454,7 @@ impl GpuLiveBrainRuntime {
                     );
                     Ok(())
                 }
-                Ok(Some(Ev::ManifestPrepared(_))) => {
+                Ok(Some(Ev::ManifestPrepared(_) | Ev::AssetStageFull(_))) => {
                     self.retain_failed_exact_checkpoint_worker(
                         prepared.transaction_id,
                         worker,
@@ -452,7 +564,12 @@ impl GpuLiveBrainRuntime {
                     );
                     Ok(())
                 }
-                Ok(Some(Ev::ManifestPrepared(_) | Ev::ExactPublished(_) | Ev::LockBlockedBeforeCommit { .. })) => {
+                Ok(Some(
+                    Ev::ManifestPrepared(_)
+                    | Ev::ExactPublished(_)
+                    | Ev::LockBlockedBeforeCommit { .. }
+                    | Ev::AssetStageFull(_),
+                )) => {
                     self.retain_failed_exact_checkpoint_worker(
                         transaction_id,
                         worker,
@@ -486,7 +603,22 @@ impl GpuLiveBrainRuntime {
                 let report = match report {
                     ExactCheckpointJoinReport::Finished(report) => report,
                     ExactCheckpointJoinReport::LockBlockedBeforeCommit(durability) => {
-                        return self.recover_unpublished_manual(transaction_id, durability);
+                        return self.recover_unpublished_manual(transaction_id, durability, None);
+                    }
+                    ExactCheckpointJoinReport::AssetStageFull(failure) => {
+                        if transaction_id != failure.identity.transaction_id
+                            || journal_commit.is_some()
+                            || !self.owns_failed_encoding(&failure)
+                        {
+                            return Err(ScaffoldContractError::ConsolidationGenerationMismatch.into());
+                        }
+                        let ManualAssetStageFailure { identity, source, durability, .. } = *failure;
+                        let _pin = durability.durable_manifest.pin_unpublished_manual_base(
+                            &durability.published,
+                            durability.sleep_journal_entry_count,
+                            durability.pending_restore.rolled_back_journal,
+                        )?;
+                        return self.recover_unpublished_manual(transaction_id, durability, Some((identity, source)));
                     }
                 };
                 self.checkpoint_durability = Some(report.durability);

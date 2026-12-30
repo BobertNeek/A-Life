@@ -131,6 +131,44 @@ impl ExactPopulationCheckpointCoordinatorV1 {
             && self.pending_manual.is_some()
     }
 
+    // Only the request that started this capture may be refused. A later
+    // click, even at the same tick and destination, owns the next generation.
+    pub(super) fn encoding_request(&self) -> Option<&ManualCheckpointRequestV1> {
+        let active = self.active.as_ref()?;
+        let request = self.pending_manual.as_ref()?;
+        (self.stage == ExactPopulationCheckpointStageV1::Encoding
+            && self.origin == ExactCheckpointOrigin::Manual
+            && match self.follow_up {
+                None => request.earliest_transaction == active.transaction_id && request.covered_by(active),
+                Some(ExactCheckpointOrigin::Manual) => {
+                    request.earliest_transaction == self.next_transaction_id
+                        && request.checkpoint_tick >= active.checkpoint_tick
+                }
+                Some(ExactCheckpointOrigin::Automatic) => false,
+            })
+        .then_some(request)
+    }
+
+    pub(super) fn refuse_manual_encoding(
+        &mut self,
+        identity: &ExactPopulationCheckpointIdentityV1,
+        destination: &std::path::Path,
+        tick: Tick,
+    ) -> Result<bool, ScaffoldContractError> {
+        if self.active.as_ref() != Some(identity)
+            || !self.encoding_request().is_some_and(|r| r.destination == destination && r.checkpoint_tick == tick)
+        {
+            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
+        }
+        let newer = self.follow_up.take().is_some();
+        if !newer {
+            self.pending_manual = None;
+        }
+        self.active = None;
+        self.stage = ExactPopulationCheckpointStageV1::Idle;
+        Ok(newer)
+    }
+
     fn start_transaction(
         &mut self,
         checkpoint_tick: Tick,
@@ -489,6 +527,46 @@ mod tests {
             c.transition(stage).unwrap();
         }
         transaction_id
+    }
+
+    #[test]
+    fn encoding_refusal_preserves_only_a_newer_explicit_request() {
+        let tick = Tick::new(29);
+        let path = std::path::Path::new("island.json");
+        let mut c = ExactPopulationCheckpointCoordinatorV1::default();
+        let tx = c.start_manual_capture(tick, "base".into()).unwrap();
+        let request =
+            ManualCheckpointRequestV1 { earliest_transaction: tx, checkpoint_tick: tick, destination: path.into() };
+        assert_eq!(c.request_manual(request.clone()), D::ManualQueued);
+        for stage in [S::MappingPending, S::CpuBytesReady, S::Encoding] {
+            c.transition(stage).unwrap();
+        }
+        let active = c.active_identity().unwrap().clone();
+        let mut wrong = active.clone();
+        wrong.transaction_id += 1;
+        assert!(c.refuse_manual_encoding(&wrong, path, tick).is_err());
+        assert!(c.refuse_manual_encoding(&active, &path.with_extension("other"), tick).is_err());
+        let mut required = c.clone();
+        required.request_exact(tick, "base".into()).unwrap();
+        assert!(required.refuse_manual_encoding(&active, path, tick).is_err());
+        let mut prepared = c.clone();
+        prepared.transition(S::ManifestPrepared).unwrap();
+        assert!(prepared.refuse_manual_encoding(&active, path, tick).is_err());
+        let mut single = c.clone();
+        assert!(!single.refuse_manual_encoding(&active, path, tick).unwrap());
+        assert!(!single.manual_pending() && !single.is_active() && !single.checkpoint_needed_after_current());
+        assert_eq!(single.next_transaction_id(), tx + 1);
+        assert_eq!(
+            c.request_manual(ManualCheckpointRequestV1 { earliest_transaction: tx + 1, ..request }),
+            D::ManualCoalesced
+        );
+        assert!(c.refuse_manual_encoding(&active, path, tick).unwrap());
+        assert!(c.manual_pending() && !c.is_active() && !c.checkpoint_needed_after_current());
+        assert_eq!(c.start_manual_capture(tick, "base".into()).unwrap(), tx + 1);
+        for stage in [S::MappingPending, S::CpuBytesReady, S::Encoding] {
+            c.transition(stage).unwrap();
+        }
+        assert_eq!(c.encoding_request().unwrap().earliest_transaction, tx + 1);
     }
 
     #[test]

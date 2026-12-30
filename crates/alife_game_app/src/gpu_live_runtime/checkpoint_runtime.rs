@@ -641,7 +641,16 @@ impl GpuLiveBrainRuntime {
     ) -> Result<(), GameAppShellError> {
         let start = Instant::now();
         loop {
-            if self.persistence_failed_for_shutdown() || start.elapsed() >= timeout {
+            // Failure stops new work immediately, but a capture or worker can
+            // still own the original error. Drain only that retained failure
+            // so callers get the cause and the lease is released before return.
+            use ExactPopulationCheckpointRuntimeWorkV1 as Work;
+            let draining_error = match &self.exact_checkpoint_work {
+                Work::CaptureFailed { .. } | Work::FailedJoining { .. } => true,
+                Work::Finalizing { report: ExactCheckpointJoinReport::Finished(report), .. } => report.result.is_err(),
+                _ => false,
+            };
+            if (self.persistence_failed_for_shutdown() && !draining_error) || start.elapsed() >= timeout {
                 return Err(invalid_frontend(&format!(
                     "Could not finish checkpoint publication: {}",
                     self.persistence_shutdown_diagnostics()
@@ -782,6 +791,8 @@ impl GpuLiveBrainRuntime {
             self.manual_checkpoint_precommit =
                 (origin == ExactCheckpointOrigin::Manual).then_some(ManualCheckpointPrecommit {
                     transaction_id,
+                    handles,
+                    encoding: None,
                     base,
                     paused_permit,
                     authorities,
