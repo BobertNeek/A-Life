@@ -10,6 +10,7 @@ use bevy::{
 use foliage::scatter;
 use std::any::TypeId;
 
+const EAVES_Y: f32 = 2.65;
 const BEAM: usize = 8 * 4 + 2 * 8;
 
 #[derive(Component)]
@@ -29,7 +30,7 @@ fn crosses_eaves(pose: &Transform, camera: &Transform, lens: &Projection, point:
     } else {
         -*camera.forward()
     };
-    let roof_y = pose.translation.y + 2.65 * pose.scale.y;
+    let roof_y = pose.translation.y + EAVES_Y * pose.scale.y;
     ray.y > 0.08 && point.y < roof_y && obscures(pose, point + ray * ((roof_y - point.y) / ray.y), margin)
 }
 
@@ -38,7 +39,7 @@ fn cut_rafters(
     camera: &Transform,
     lens: &Projection,
     focus: Vec3,
-    ground: Option<Vec3>,
+    targets: impl IntoIterator<Item = Vec3>,
     close: f32,
     shown: bool,
 ) -> bool {
@@ -48,7 +49,7 @@ fn cut_rafters(
     let crosses = |point| crosses_eaves(pose, camera, lens, point, margin);
     close < 10. + margin * 3.
         && camera.translation.y > pose.translation.y + 2.9 * pose.scale.y
-        && (crosses(focus) || ground.is_some_and(crosses))
+        && (crosses(focus) || targets.into_iter().any(crosses))
 }
 
 /// Test the floor and the sloping roof so both high and grazing camera angles work.
@@ -56,7 +57,8 @@ pub(super) fn cutaway(
     cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     hand: Option<Res<god_hand::HandInteraction>>,
-    roots: Query<&Transform>,
+    (follow, entities): (Option<Res<Fvr04ProductionCreatureFollowResource>>, Option<Res<BevyEntityMap>>),
+    roots: Query<(&Transform, Option<&ProductionCreatureAssemblyRoot>)>,
     mut roofs: Query<(&Thatch, &mut Visibility)>,
     mut frames: Query<(&Rafters, &mut VisibilityClass)>,
 ) {
@@ -70,21 +72,40 @@ pub(super) fn cutaway(
         _ => super::super::view_height(lens),
     };
     let ground = hand.as_ref().and_then(|h| h.ground);
+    // During the Follow glide the resident can be in view before the centre
+    // ray reaches the building. Match sync_fvr04_camera_follow's live field aim.
+    let followed = follow.as_deref().filter(|f| f.enabled).and_then(|f| {
+        let id = f.target_stable_id?;
+        let (pose, root) = roots.get(entities.as_ref()?.bevy_entity(id)?).ok()?;
+        if root?.stable_id != id {
+            return None;
+        }
+        let point = pose.translation + Vec3::Y * 0.70;
+        let view = camera.rotation.inverse() * (point - camera.translation);
+        let clip = lens.get_clip_from_view() * view.extend(1.);
+        (clip.x.abs() <= clip.w && clip.y.abs() <= clip.w && clip.z >= 0. && clip.z <= clip.w).then_some(point)
+    });
     for (roof, mut visibility) in &mut roofs {
-        let Ok(pose) = roots.get(roof.0) else { continue };
+        let Ok((pose, _)) = roots.get(roof.0) else { continue };
         let was_hidden = *visibility == Visibility::Hidden;
         let margin = if was_hidden { 0.5 } else { 0. };
         let inside = |point| obscures(pose, point, margin) || crosses_eaves(pose, camera, lens, point, margin);
-        let see_in = close < 20. + margin * 3. && inside(focus) || close < 42. && ground.is_some_and(inside);
+        let see_in = close < 20. + margin * 3.
+            && (inside(focus)
+                || followed.is_some_and(|p| {
+                    camera.translation.y > pose.translation.y + EAVES_Y * pose.scale.y
+                        && crosses_eaves(pose, camera, lens, p, margin)
+                }))
+            || close < 42. && ground.is_some_and(inside);
         visibility.set_if_neq(if see_in { Visibility::Hidden } else { Visibility::Inherited });
     }
     // Bevy queues Mesh3d for cameras by visibility class. Lights collect shadow
     // casters separately by inherited visibility, which stays intact here.
     let mesh = TypeId::of::<Mesh3d>();
     for (frame, mut classes) in &mut frames {
-        let Ok(pose) = roots.get(frame.0) else { continue };
+        let Ok((pose, _)) = roots.get(frame.0) else { continue };
         let shown = classes.contains(&mesh);
-        let cut = cut_rafters(pose, camera, lens, focus, ground, close, shown);
+        let cut = cut_rafters(pose, camera, lens, focus, ground.into_iter().chain(followed), close, shown);
         if cut && shown {
             classes.retain(|id| *id != mesh);
         } else if !cut && !shown {
@@ -215,6 +236,93 @@ pub(super) fn finish_reeds(roof: EntityWorldMut) {
 mod tests {
     use super::*;
     use bevy::mesh::PrimitiveTopology;
+
+    #[test]
+    fn follow_glide_cuts_the_pavilion_before_the_camera_centres() {
+        let terrain = alife_world::WorldTerrain::new(
+            alife_world::TerrainData {
+                width: 2,
+                depth: 2,
+                origin_x: -16.,
+                origin_z: -16.,
+                spacing: 32.,
+                heights: vec![0.; 4],
+                obstacles: vec![],
+                water_level: None,
+            },
+            default(),
+        )
+        .unwrap();
+        let body = Vec3::new(-1.5, 0.1, -1.5);
+        let mode = Fvr03ProductionVoxelCameraMode::OrthographicIsometric;
+        // 100 ms into the 400 ms Follow glide from six metres left, same bearing.
+        let start = production_follow_camera_transform(mode, 30., body - Vec3::X * 6.);
+        let end = production_follow_camera_transform(mode, 30., body);
+        let eye = Transform { translation: start.translation.lerp(end.translation, 0.15625), ..end };
+        let lens = |height| {
+            let mut lens = Projection::Orthographic(OrthographicProjection {
+                scaling_mode: ScalingMode::FixedVertical { viewport_height: height },
+                ..OrthographicProjection::default_3d()
+            });
+            lens.update(1920., 1080.);
+            lens
+        };
+        // The centre ray misses. The resident's ray runs through wall plate 24
+        // (z = 2.68..3.0, y = 2.955..3.225) and the thatch above it.
+        let aim = body + Vec3::Y * 0.70;
+        let plate = aim + *eye.forward() * ((3.09 - aim.y) / eye.forward().y);
+        assert!((2.68..3.).contains(&plate.z) && plate.x.abs() < 3.67);
+
+        let mut app = App::new();
+        app.add_systems(Update, cutaway)
+            .insert_resource(creature_grounding::SelectedTerrain(terrain))
+            .init_resource::<god_hand::HandInteraction>();
+        let world = app.world_mut();
+        let camera = world.spawn((Fvr03ProductionVoxelCamera { mode }, eye, lens(9.8))).id();
+        let id = WorldEntityId(1);
+        let resident = world
+            .spawn((
+                ProductionCreatureAssemblyRoot { stable_id: id, organism_id: OrganismId(1), display_only: true },
+                Transform::from_translation(body),
+            ))
+            .id();
+        let mut map = BevyEntityMap::default();
+        map.bind(resident, id).unwrap();
+        world.insert_resource(map);
+        world.insert_resource(Fvr04ProductionCreatureFollowResource { enabled: false, target_stable_id: Some(id) });
+        let pavilion = world.spawn(Transform::IDENTITY).id();
+        let roof = world.spawn((Thatch(pavilion), Visibility::Inherited)).id();
+        let mut classes = VisibilityClass::default();
+        classes.push(TypeId::of::<Mesh3d>());
+        let frame = world.spawn((Rafters(pavilion), classes)).id();
+        let other = world
+            .spawn(
+                Transform::from_xyz(6., 0., 0.).with_rotation(Quat::from_rotation_y(1.2)).with_scale(Vec3::splat(0.8)),
+            )
+            .id();
+        let neighbour = world.spawn((Thatch(other), Visibility::Inherited)).id();
+        let check = |app: &mut App, hidden| {
+            app.update();
+            let world = app.world();
+            let thatch = world.get::<Visibility>(roof) == Some(&Visibility::Hidden);
+            let timber = !world.get::<VisibilityClass>(frame).unwrap().contains(&TypeId::of::<Mesh3d>());
+            assert_eq!((thatch, timber), (hidden, hidden));
+            assert_eq!(world.get::<Visibility>(neighbour), Some(&Visibility::Inherited));
+        };
+        check(&mut app, false);
+        app.world_mut().resource_mut::<Fvr04ProductionCreatureFollowResource>().enabled = true;
+        check(&mut app, true);
+        app.world_mut().resource_mut::<god_hand::HandInteraction>().ground = Some(Vec3::X * 12.);
+        check(&mut app, true);
+        app.world_mut().entity_mut(camera).insert(lens(30.));
+        check(&mut app, false);
+        app.world_mut().entity_mut(camera).insert(lens(9.8));
+        app.world_mut().get_mut::<Transform>(camera).unwrap().translation.x -= 10.;
+        check(&mut app, false);
+        app.world_mut().entity_mut(camera).insert(eye);
+        app.world_mut().entity_mut(resident).despawn();
+        check(&mut app, false);
+    }
 
     #[test]
     fn pavilion_split_keeps_every_post_collar_and_bench_triangle() {

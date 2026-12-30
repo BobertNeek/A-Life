@@ -1,5 +1,7 @@
 use super::*;
 use alife_world::{FoundingChemistryBreed, PlayerCareKind};
+use bevy::time::Virtual;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Visit {
@@ -45,6 +47,10 @@ pub(super) enum Step {
     Carry,
     Position,
     SetDown,
+    Pavilion,
+    FollowPavilion(Duration),
+    CheckPavilion,
+    RestoreLead,
     StartLead,
     Lead([u32; 3]),
     TurnAfterLead([u32; 3]),
@@ -153,6 +159,57 @@ fn clear_leg(w: &World, from: Vec3, to: Vec3) -> bool {
         world.island_water_at(p.x, p.z).is_none()
             && hazards.iter().all(|o| p.xz().distance(feet(w, o.id).xz()) > o.radius + 0.45)
     })
+}
+
+// Use the main camera's mesh list. The portrait has its own view, and
+// rafters can still be visible to shadow cameras after the cut.
+fn check_pavilion(w: &mut World, id: WorldEntityId, cut: bool) {
+    use bevy::camera::visibility::VisibleEntities;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings};
+
+    assert!(w.resource::<god_hand::HandInteraction>().ground.is_none());
+    let resident = w.resource::<BevyEntityMap>().bevy_entity(id).unwrap();
+    let target = w.get::<GlobalTransform>(resident).unwrap().translation() + Vec3::Y * 0.45;
+    w.run_system_once(
+        move |mut rays: MeshRayCast,
+              cameras: Query<(&Camera, &GlobalTransform, &VisibleEntities), With<Fvr03ProductionVoxelCamera>>,
+              parents: Query<&ChildOf>,
+              names: Query<&Name>,
+              scenery: Query<(), With<PortraitObstacle>>| {
+            let (camera, pose, visible) = cameras.single().unwrap();
+            let meshes = visible.get(std::any::TypeId::of::<Mesh3d>());
+            assert!(
+                meshes.iter().any(|&e| parents.iter_ancestors(e).any(|a| a == resident)),
+                "missing {id:?} in field view"
+            );
+            let at = camera.world_to_viewport(pose, target).unwrap();
+            let view = camera.logical_viewport_rect().unwrap();
+            let uv = (at - view.min) / view.size();
+            assert!((0.74..0.87).contains(&uv.x) && (0.4..0.8).contains(&uv.y), "expected edge view at {uv:?}");
+            let rafters =
+                meshes.iter().any(|&e| names.get(e).is_ok_and(|n| n.as_str() == "Pavilion rafters and wall plates"));
+            assert_eq!(rafters, !cut, "pavilion timber at {uv:?}");
+            let ray = camera.viewport_to_world(pose, at).unwrap();
+            let filter = |e| scenery.contains(e) && meshes.contains(&e);
+            let settings = MeshRayCastSettings::default().with_filter(&filter);
+            let blocker = rays
+                .cast_ray(ray, &settings)
+                .first()
+                .filter(|(_, hit)| hit.distance < ray.origin.distance(target))
+                .map(|(e, _)| *e);
+            if cut {
+                assert!(blocker.is_none(), "resident obscured at {uv:?} by {blocker:?}");
+            } else {
+                let e = blocker.expect("expected the roof across the resident before Follow");
+                assert!(std::iter::once(e)
+                    .chain(parents.iter_ancestors(e))
+                    .any(|a| names.get(a).is_ok_and(|n| n.as_str().starts_with("Thatched_roof_"))));
+            }
+            eprintln!("pavilion {id:?} at {uv:?}, rafters={rafters}, blocker={blocker:?}");
+        },
+    )
+    .unwrap();
 }
 
 fn lead_marker(w: &mut World) -> Option<Vec2> {
@@ -788,6 +845,69 @@ impl Walk {
                 c.button = None;
                 assert!(hand.is_none() && p.distance(self.route.points[0]) < 0.15, "landed at {p:?}");
                 assert!(!w.resource::<Fvr04ProductionCreatureFollowResource>().enabled);
+                if self.frames < 3 {
+                    return wait;
+                }
+                // Stage only the starting field, six metres left of the actual drop.
+                let extent = production_camera_extent(w.resource::<Fvr03ProductionVoxelSceneResource>().profile_id);
+                let (mut pose, mut lens, mut view) = w
+                    .query::<(&mut Transform, &mut Projection, &mut Fvr03ProductionVoxelCamera)>()
+                    .single_mut(w)
+                    .unwrap();
+                view.mode = Fvr03ProductionVoxelCameraMode::OrthographicIsometric;
+                *lens = Projection::Orthographic(OrthographicProjection::default_3d());
+                camera_navigation::arrival_view(
+                    &mut pose,
+                    &mut lens,
+                    view.mode,
+                    extent,
+                    camera_navigation::FIELD_HEIGHT / extent,
+                    p - Vec3::X * 6.,
+                );
+                c.at = apple_button(w);
+                Pavilion
+            }
+            Pavilion => {
+                assert!(paused(w) && tick == self.entered);
+                if self.frames < 3 {
+                    return wait;
+                }
+                assert!(!w.resource::<Fvr04ProductionCreatureFollowResource>().enabled);
+                check_pavilion(w, id, false);
+                shot(w, "04d-pavilion-before");
+                click_hud(w, c, status_hud::Control::Follow);
+                // Bound just the click frame, even on slow renderers. Time has
+                // already advanced when Update receives the click.
+                let mut clock = w.resource_mut::<Time<Virtual>>();
+                let limit = clock.max_delta();
+                clock.set_max_delta(limit.min(Duration::from_millis(80)));
+                FollowPavilion(limit)
+            }
+            FollowPavilion(limit) => {
+                w.resource_mut::<Time<Virtual>>().set_max_delta(limit);
+                c.button = None;
+                assert!(paused(w) && tick == self.entered);
+                let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
+                assert!(follow.enabled && follow.target_stable_id == Some(id));
+                assert!(w.resource::<god_hand::HandInteraction>().ground.is_none());
+                shot(w, "04d-pavilion-follow");
+                CheckPavilion
+            }
+            CheckPavilion => {
+                // PostUpdate has propagated the photographed frame. Check it
+                // before the next Follow update can centre the camera.
+                assert!(paused(w) && tick == self.entered);
+                check_pavilion(w, id, true);
+                click_hud(w, c, status_hud::Control::Follow);
+                RestoreLead
+            }
+            RestoreLead => {
+                c.button = None;
+                assert!(paused(w) && tick == self.entered);
+                assert!(!w.resource::<Fvr04ProductionCreatureFollowResource>().enabled);
+                if self.frames == 0 {
+                    self.route.frame(w);
+                }
                 if self.frames < 3 {
                     return wait;
                 }
