@@ -1660,30 +1660,15 @@ mod held_recovery {
             }
             return;
         }
-        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
-        let session = scratch.path().to_path_buf();
-        std::fs::create_dir_all(session.join("config")).unwrap();
-        std::fs::write(session.join("config/player_settings.json"), r#"{"gameplay":{"pause_on_focus_loss":false}}"#)
-            .unwrap();
+        let scratch = private_session();
+        let session = scratch.path();
         for phase in ["save", "reload", "native-close-reopen"] {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "paused_quicksave_held_newborn_recovers_in_fresh_gpu_process_without_opening_drop",
-                    "--ignored",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(HELD_SESSION, &session)
-                .env("LOCALAPPDATA", session.join("local"))
-                .env("APPDATA", session.join("roaming"))
-                .env("ALIFE_SLM_PRIOR", "off")
-                .env("ALIFE_NO_AUDIO", "1")
-                .env_remove("ALIFE_GRAPHICS_CAPTURE_DIR")
-                .env_remove("ALIFE_RENDER_BENCHMARK_PATH")
-                .env_remove("ALIFE_ACTION_TRACE_PATH")
-                .status()
-                .unwrap();
-            assert!(status.success(), "held newborn {phase} process failed at {}", session.display());
+            run_child(
+                session,
+                HELD_SESSION,
+                "paused_quicksave_held_newborn_recovers_in_fresh_gpu_process_without_opening_drop",
+                phase,
+            );
             assert!(session.join("held-receipt.json").is_file(), "missing held receipt after {phase}");
             if phase == "reload" {
                 assert!(session.join("reload-passed").is_file(), "reload process exited without completion marker");
@@ -1699,6 +1684,361 @@ mod held_recovery {
                 );
             }
         }
+    }
+
+    fn private_session() -> alife_storage::TemporaryDirectory {
+        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+        let session = scratch.path();
+        std::fs::create_dir_all(session.join("config")).unwrap();
+        std::fs::write(session.join("config/player_settings.json"), r#"{"gameplay":{"pause_on_focus_loss":false}}"#)
+            .unwrap();
+        scratch
+    }
+
+    fn run_child(session: &Path, variable: &str, selector: &str, phase: &str) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([selector, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(variable, session)
+            .env("LOCALAPPDATA", session.join("local"))
+            .env("APPDATA", session.join("roaming"))
+            .env("ALIFE_SLM_PRIOR", "off")
+            .env("ALIFE_NO_AUDIO", "1")
+            .env_remove("ALIFE_GRAPHICS_CAPTURE_DIR")
+            .env_remove("ALIFE_RENDER_BENCHMARK_PATH")
+            .env_remove("ALIFE_ACTION_TRACE_PATH")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{selector} {phase} process failed at {}", session.display());
+    }
+
+    #[cfg(all(feature = "gpu-tests", any(windows, target_os = "linux")))]
+    #[test]
+    #[ignore = "Requires Vulkan and a desktop or Xvfb. Runs two hidden, silent game processes."]
+    fn native_close_disk_full_stay_retry_and_continue() {
+        use crate::production_voxel_renderer::menu::{Action, MenuButton, MenuPanel};
+        use crate::{
+            GpuDurableSaveManifest,
+            GpuManualCheckpointStatus::{Complete, Failed},
+        };
+        use bevy::{
+            a11y::{AccessibilityNode, ActionRequest},
+            prelude::{ChildOf, ComputedNode, InheritedVisibility, Text},
+            window::ClosingWindow,
+        };
+        use std::fs;
+
+        const SESSION: &str = "ALIFE_QUIT_SPACE_TEST_SESSION";
+        const SELECTOR: &str = "native_close_disk_full_stay_retry_and_continue";
+        const RECEIPT: &str = "retry.json";
+        const NAME: &str = "Willow";
+
+        let Some(session) = std::env::var_os(SESSION) else {
+            let scratch = private_session();
+            run_child(scratch.path(), SESSION, SELECTOR, "refuse and retry");
+            assert!(scratch.path().join(RECEIPT).is_file());
+            run_child(scratch.path(), SESSION, SELECTOR, "Continue");
+            assert!(scratch.path().join("continued").is_file());
+            return;
+        };
+
+        fn click(w: &mut World, action: Action) {
+            let screen = w.resource::<MenuState>().screen;
+            let target = w
+                .query::<(Entity, &MenuButton)>()
+                .iter(w)
+                .find_map(|(e, b)| (b.screen == screen && b.action == action).then_some(e))
+                .unwrap();
+            w.write_message(ActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: accesskit::NodeId(target.to_bits()),
+                data: None,
+            }));
+        }
+
+        fn assert_prompt(w: &mut World) {
+            let (panel, _, node) = w
+                .query::<(Entity, &MenuPanel, &AccessibilityNode)>()
+                .iter(w)
+                .find(|(_, p, _)| p.0 == Screen::QuitFailed)
+                .unwrap();
+            let label = node.label().unwrap().to_owned();
+            assert!(!node.is_hidden() && label.starts_with("Free disk space") && label.contains("Quitting"), "{label}");
+            assert!(
+                w.query::<(&ChildOf, &Text, &InheritedVisibility, &ComputedNode)>().iter(w).any(
+                    |(parent, text, visible, layout)| parent.parent() == panel
+                        && text.0 == label
+                        && visible.get()
+                        && layout.size().min_element() > 0.0
+                ),
+                "missing visible quit warning: {label}"
+            );
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct Point {
+            tick: Tick,
+            signature: HeadlessWorldSignatureDigest,
+            organism: OrganismId,
+            entity: WorldEntityId,
+        }
+        fn point(world: &HeadlessWorld) -> Point {
+            let founder = world.organism_registry().iter().next().unwrap();
+            Point {
+                tick: world.tick(),
+                signature: world.canonical_signature_digest().unwrap(),
+                organism: founder.organism_id(),
+                entity: founder.world_entity_id(),
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Stage {
+            Start,
+            Warm,
+            Save,
+            Saving,
+            Advance,
+            Arm,
+            Refusal,
+            Stay,
+            Play,
+            Retry,
+            Closing,
+            Continue,
+            Confirm,
+            Loaded,
+        }
+        use Stage::*;
+
+        let session = PathBuf::from(session);
+        let receipt = session.join(RECEIPT);
+        let reload = receipt.is_file();
+        let (mut app, summary, save_path) = open_hidden_app(&session, reload);
+        let w = app.world_mut();
+        let window = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
+        let mut expected = point(runtime(w).world());
+        let (mut stage, admitted) = if reload {
+            assert!(summary.real_save_loaded && !summary.mock_data_source);
+            let (saved, digest): (Point, String) = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+            assert_eq!(expected, saved);
+            let admitted = w.resource::<Shelf>().admitted_resume_digest(HELD_SEED, saved.tick);
+            assert_eq!(admitted.as_str(), digest);
+            (Continue, Some(admitted))
+        } else {
+            w.insert_resource(MenuState::default());
+            (Start, None)
+        };
+        let mut prior = None;
+        let mut fault = None;
+        let started = Instant::now();
+        let drive = move |w: &mut World| {
+            assert_gpu_authority(w);
+            let rt = runtime(w);
+            assert_eq!(rt.hardware_receipt().backend_api, "vulkan");
+            let tick = rt.world().tick();
+            let menu = w.resource::<MenuState>();
+            assert!(
+                started.elapsed() < TIMEOUT,
+                "stuck in {stage:?} at {tick:?}, screen={:?}, save={:?}",
+                menu.screen,
+                rt.manual_checkpoint_status()
+            );
+            assert_ne!(menu.screen, Screen::QuitStopped);
+            assert!(w.get::<PrimaryWindow>(window).is_some() && w.get::<ClosingWindow>(window).is_none());
+            stage = match stage {
+                Start => {
+                    assert!(paused(w));
+                    w.resource_mut::<Controls>().tap(KeyCode::Space);
+                    Warm
+                }
+                Warm | Advance | Play => {
+                    if captures_input_state(menu)
+                        || paused(w)
+                        || tick <= expected.tick
+                        || tick.raw() < 4
+                        || w.contains_resource::<island::Opening>()
+                    {
+                        return;
+                    }
+                    w.resource_mut::<Controls>().tap(KeyCode::Space);
+                    match stage {
+                        Warm => Save,
+                        Advance => Arm,
+                        _ => Retry,
+                    }
+                }
+                Save => {
+                    if !paused(w) {
+                        return;
+                    }
+                    expected = point(rt.world());
+                    w.resource_mut::<Controls>().tap(KeyCode::KeyS);
+                    Saving
+                }
+                Saving | Closing => {
+                    assert!(paused(w) && tick == expected.tick);
+                    if matches!(stage, Closing) {
+                        assert!(matches!(&menu.quit, Some(QuitRequest::Checkpoint { destination, tick })
+                            if same_path(destination, &save_path) && *tick == expected.tick));
+                    }
+                    let status = rt.manual_checkpoint_status();
+                    assert!(!matches!(status, Failed { .. }), "{status:?}");
+                    let Complete { destination, checkpoint_tick } = status else { return };
+                    if !rt.persistence_idle_for_shutdown() {
+                        return;
+                    }
+                    assert!(same_path(destination, &save_path));
+                    assert_eq!(*checkpoint_tick, expected.tick);
+                    let (_, saved) = GpuDurableSaveManifest::open_loaded(&save_path, &summary.asset_root).unwrap();
+                    assert_eq!(saved.save.world.tick, expected.tick);
+                    if matches!(stage, Closing) {
+                        assert_eq!(rt.world().entity(expected.entity).unwrap().label, NAME);
+                        fs::write(&receipt, serde_json::to_vec(&(expected, saved.digest.as_str())).unwrap()).unwrap();
+                        eprintln!("QUIT_SPACE_SAVED tick={} edited=true", tick.raw());
+                        w.resource::<Finished>().0.store(true, Ordering::Relaxed);
+                        return; // Only poll_quit may exit this process.
+                    }
+                    prior = Some((expected, saved.digest.clone(), fs::read(&save_path).unwrap()));
+                    w.resource_mut::<Controls>().tap(KeyCode::Space);
+                    Advance
+                }
+                Arm => {
+                    if !paused(w) || !rt.persistence_idle_for_shutdown() {
+                        return;
+                    }
+                    expected = point(rt.world());
+                    let store = w
+                        .non_send_mut::<ProductionGpuBrainRuntimeResource>()
+                        .runtime
+                        .fail_next_private_write_for_quit_test();
+                    assert!(store.private_asset_stage_fault_pending_for_test());
+                    fault = Some(store);
+                    w.resource_mut::<Controls>().request_native_close = true;
+                    Refusal
+                }
+                Refusal => {
+                    assert!(paused(w) && tick == expected.tick);
+                    if menu.screen == Screen::QuitSaving || menu.release_gate {
+                        return;
+                    }
+                    assert_eq!(menu.screen, Screen::QuitFailed);
+                    assert_eq!(menu.rows()[menu.selected], (Action::Back, "Stay in game"));
+                    assert!(menu.quit.is_none() && rt.persistence_idle_for_shutdown());
+                    assert!(!fault.take().unwrap().private_asset_stage_fault_pending_for_test());
+                    assert!(matches!(rt.manual_checkpoint_status(), Failed { destination, message }
+                        if same_path(destination, &save_path) && message.contains("Disk full")));
+                    assert_eq!(point(rt.world()), expected);
+                    // Reopen the disk generation on a separate GPU owner while the newer island stays live.
+                    let (base, digest, bytes) = prior.take().unwrap();
+                    assert!(base.tick < tick);
+                    assert_eq!((base.organism, base.entity), (expected.organism, expected.entity));
+                    assert!(fs::read(&save_path).unwrap() == bytes, "refusal replaced the last good save");
+                    let mut launch = crate::AppShellLaunchConfig::from_p34_fixture_root(&session)
+                        .with_brain_policy(alife_core::PolicyBackend::NeuralClosedLoopGpu);
+                    launch.asset_manifest_path = summary.asset_manifest_path.clone();
+                    launch.asset_root = summary.asset_root.clone();
+                    launch.save_path = save_path.clone();
+                    let config = &rt.published_save_for_path(&save_path).unwrap().config;
+                    let old = crate::GpuLiveBrainRuntime::from_validated_launch_config_at(
+                        rt.new_staging_like_live().unwrap(),
+                        &launch,
+                        config,
+                        Some(&digest),
+                    )
+                    .unwrap();
+                    assert_eq!(point(old.world()), base);
+                    drop(old);
+                    assert_prompt(w);
+                    eprintln!(
+                        "QUIT_SPACE_REFUSED prior={} pending={} prompt=visible prior_reopened=true",
+                        base.tick.raw(),
+                        tick.raw()
+                    );
+                    click(w, Action::Back);
+                    Stay
+                }
+                Stay => {
+                    assert_eq!(menu.screen, Screen::Main);
+                    if menu.release_gate {
+                        return;
+                    }
+                    assert_eq!(point(rt.world()), expected);
+                    click(w, Action::Play);
+                    Play
+                }
+                Retry => {
+                    if !paused(w) || !rt.persistence_idle_for_shutdown() {
+                        return;
+                    }
+                    assert!(tick > expected.tick);
+                    assert_ne!(rt.world().entity(expected.entity).unwrap().label, NAME);
+                    w.non_send_mut::<ProductionGpuBrainRuntimeResource>()
+                        .runtime
+                        .rename_player_creature(expected.entity, NAME)
+                        .unwrap();
+                    let edited = point(runtime(w).world());
+                    assert_eq!((edited.organism, edited.entity), (expected.organism, expected.entity));
+                    expected = edited;
+                    w.resource_mut::<Controls>().request_native_close = true;
+                    Closing
+                }
+                Continue => {
+                    assert_eq!(menu.screen, Screen::Main);
+                    if menu.release_gate
+                        || !rt.persistence_idle_for_shutdown()
+                        || !w.resource::<Shelf>().available(Action::Continue)
+                        || w.contains_resource::<island::Opening>()
+                    {
+                        return;
+                    }
+                    click(w, Action::Continue);
+                    Confirm
+                }
+                Confirm => {
+                    if menu.screen == Screen::Main || menu.release_gate {
+                        return;
+                    }
+                    assert_eq!(menu.screen, Screen::ConfirmLoad);
+                    let selected = menu.slot_to_load.as_ref().unwrap();
+                    assert!(same_path(&selected.path, &save_path));
+                    assert_eq!(Some(&selected.digest), admitted.as_ref());
+                    click(w, Action::ConfirmLoad);
+                    Loaded
+                }
+                Loaded => {
+                    if menu.screen != Screen::Main {
+                        return;
+                    }
+                    let ux = w.resource::<Fvr05ProductionUxStateResource>();
+                    assert!(
+                        ux.last_error.is_none()
+                            && ux.last_action.starts_with("Loaded authoritative production runtime"),
+                        "{:?}",
+                        ux.last_error
+                    );
+                    assert_eq!(point(rt.world()), expected);
+                    assert_eq!(rt.world().entity(expected.entity).unwrap().label, NAME);
+                    fs::write(session.join("continued"), b"passed").unwrap();
+                    eprintln!("QUIT_SPACE_CONTINUED tick={} edited=true", tick.raw());
+                    w.resource::<Finished>().0.store(true, Ordering::Relaxed);
+                    w.write_message(AppExit::Success);
+                    return;
+                }
+            };
+        };
+        let done = Finished::default();
+        app.insert_resource(done.clone())
+            .insert_resource(Controls { focused: true, at: OFF_VIEWPORT, ..default() })
+            .add_systems(First, send_input.before(PickingSystems::Input))
+            .add_systems(PreUpdate, send_held_native_close.before(native_close::collect_requests))
+            .add_systems(
+                Update,
+                drive.after(ProductionVoxelPresentationSet::Input).before(ProductionVoxelPresentationSet::LiveGpuTick),
+            )
+            .add_systems(Last, clear_virtual_focus);
+        assert!(app.run().is_success());
+        assert!(done.0.load(Ordering::Relaxed), "premature exit (reload={reload})");
     }
 
     #[test]
