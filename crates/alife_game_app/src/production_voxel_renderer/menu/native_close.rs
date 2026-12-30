@@ -79,9 +79,10 @@ fn native_close_in_studio_never_defers_quit_until_return() {
     app.add_systems(Update, super::handle_input);
     app.update();
     assert_eq!(app.world().resource::<MenuState>().screen, Screen::Closed);
-    // A fresh request reaches the normal recovery path in this runtime-free fixture.
+    // A fresh request asks before attempting any write, even without a runtime.
     app.world_mut().write_message(WindowCloseRequested { window });
     app.update();
-    assert_eq!(app.world().resource::<MenuState>().screen, Screen::QuitStopped);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::ConfirmQuit);
+    assert!(app.world().resource::<MenuState>().pending.is_none());
     assert!(app.should_exit().is_none());
 }

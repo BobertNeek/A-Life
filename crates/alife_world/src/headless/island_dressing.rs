@@ -246,7 +246,8 @@ impl HeadlessWorld {
         use IslandCareKind::*;
         let (body_kind, radius) = match kind {
             Ball | BellWheel => (WorldObjectKind::Ball, 0.25),
-            Doll | LeafBoat | Egg | Memorial => (WorldObjectKind::Token, 0.27),
+            Egg => (WorldObjectKind::Token, crate::island_dressing::CLAY_BALL_RADIUS),
+            Doll | LeafBoat | Memorial => (WorldObjectKind::Token, 0.27),
             Nest => (WorldObjectKind::Token, 0.63),
             Lantern => (WorldObjectKind::Token, 0.32),
             Drum | WindChimes | Swing | SingingStone => (WorldObjectKind::ActivityToy, 0.55),

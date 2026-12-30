@@ -396,7 +396,7 @@ setting_rows! {
         DefaultCameraDistance => choice!(gameplay.default_camera_distance, CameraDistancePreset), LivePreview, [Low, Low, Low],
             "Camera Zoom Distance", "Initial and Reset View zoom framing distance (Close, Medium, Far).";
         AutoFollowSelection => Control::Toggle(toggle!(gameplay.auto_follow_selection)), LivePreview, [Low, Low, Low],
-            "Auto-Follow Selection", "Locks camera tracking onto newly clicked or selected creatures.";
+            "Auto-Follow Selection", "Follow the starting or urgent creature. A click inspects in place. Tab always follows.";
         SmoothPortraitCamera => Control::Toggle(toggle!(gameplay.smooth_portrait_camera)), LivePreview, [Low, Low, Low],
             "Smooth Portrait Camera", "Tilts gently into close creature framing and keepsake focus glides.";
         ContextualHints => Control::Toggle(toggle!(gameplay.contextual_hints)), LivePreview, [Low, Low, Low],
@@ -456,7 +456,7 @@ setting_rows! {
         UrgentNeedCaptions => Control::Toggle(toggle!(accessibility.urgent_need_captions)), LivePreview, [Low, Low, Low],
             "Off-Screen Urgent Captions", "Shows a clear visual alert pill whenever any creature has an urgent unaddressed need.";
         HoldToGrabTiming => choice!(accessibility.hold_to_grab_timing, HoldTimingMode), LivePreview, [Low, Low, Low],
-            "Hold-to-Grab Timing", "Reduces mouse hold duration required to pick up creatures or food (Standard, Short, Instant).";
+            "Harvest Hold Time", "How long to hold a ripe plant before picking. Right-click loose items instantly.";
         AccessMonoAudio => Control::Toggle(toggle!(audio.mono_audio)), LivePreview, [Low, Low, Low],
             "Mono Audio (Synced)", "Mixes stereo audio down to mono output (mirrored with Audio tab).";
     ],

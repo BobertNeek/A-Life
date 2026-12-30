@@ -23,8 +23,9 @@ Microsoft. The ZIP does not include it. Startup may take a while as shaders
 compile. The game runs without Rust, Git, Python, Blender or a separate
 Ferracotta install.
 
-Choose **Play** to enter the island. Click a creature, then click its portrait
-to get closer. Hold the left button and rub side to side to pet it. Hold the
+Choose **Play** to enter the island. Click a creature to select it without moving the camera.
+Click its portrait to get closer. **Tab** and **Shift+Tab** move the camera
+to the next or previous creature. Hold the left button and rub side to side to pet it. Hold the
 right button to lead it. Release the button or move the pointer outside
 the window to let go. Click **Pause** or press **Space** to stop the clock. Pick a speed and click **Resume** to play.
 Open **?** for the field guide and your current keys.
@@ -35,7 +36,7 @@ The open hand pets. **Slap** (**B** by default) can hurt even a sleeping creatur
 - Open the apple to offer food. The creature decides whether to eat. Use
   **? → Care → Find last gift** to check where an offering went.
 - Select a creature and click the striped ball to place a toy.
-  With Shaper closed, right-drag loose fruit or a ball. Aim the dots at a
+  With Shaper closed, Shift + right-drag loose fruit or a ball. Aim the dots at a
   finished chime arch and release. Resume time to see it roll. Ripples
   show a hit.
 - Open the speech bubble and type or pick words. Click the first button
@@ -54,12 +55,14 @@ The open hand pets. **Slap** (**B** by default) can hurt even a sleeping creatur
   to set it beside the bed. Clear a landing spot if the bed is crowded.
 - After picking a pear, click **Find creature** if it appears or select a
   nearby creature. Click the pear beside the satchel to offer it. If it stays
-  on the ground, use **Find pear** to look again. To save it for later, hold
-  the left button on the fruit and drag it to the satchel or press **X**.
+  on the ground, use **Find pear** to look again. Right-click loose fruit or another object
+  to pick it up. It stays in hand when you release. Click clear ground to
+  place it, or click the satchel or press **X** to store it.
   Open the satchel and click the pear to take it out.
 - In **Shaper** (**F9** by default), scroll over the cards to browse or over
   the island to zoom. Pick a card and click to build. Hold the mouse button to
-  finish faster. To help again later, select **Move**, then hold **Shift**
+  finish faster. A single build returns control to the hand when playing.
+  Select **Repeat** to keep building. To help again later, select **Move**, then hold **Shift**
   and the left button on the unfinished building. Middle-drag to pan,
   right-drag to orbit or right-click to cancel. Even when paused, trees
   grow and buildings take shape with Shaper open. Close it to freeze
@@ -70,7 +73,7 @@ The open hand pets. **Slap** (**B** by default) can hurt even a sleeping creatur
 - In **Grow**, select **Hearth oak** and click clear ground. Watch it branch
   and leaf out. Hold the young stem or the base in Grow to speed it up.
   Point at the base of the grown oak to find a fresh
-  acorn, then press **Esc** and drag it from the marker to the satchel.
+  acorn, then press **Esc**, right-click the acorn and click the satchel.
   Set it down nearby and click **Find acorn** to watch it.
 - **Paths**, **Grow** and **Sculpt** show the full brush width. Press `[` or `]`
   to resize it. **Paths** remembers the width you used there.
@@ -87,8 +90,10 @@ The open hand pets. **Slap** (**B** by default) can hurt even a sleeping creatur
   the Studio to open the draft you chose. Export the design as a card
   with **Ctrl+Shift+S** before leaving the island to keep it.
   After making a copy, reopen the Studio to keep
-  editing it while it’s there in this session. Drop another ball on the
-  Studio to switch. Choose **Find Kiln** by the number or in **? → Island**,
+  editing it while it’s there in this session. Right-click a clay ball, then click the
+  Studio or its gold ring to edit that creature. **Kiln** applies the edits
+  and loads the ball for firing. From the Kiln choose **Studio** to edit
+  the same ball or **Take ball** to leave with it in your hand. Choose **Find Kiln** by the number or in **? → Island**,
   then click the Kiln. Match the number before choosing **Load ball** and
   **Fire**. Before firing, **Unload** leaves that ball in place so you can
   choose another. **Skip** ends the close-up. The newborn stays on the island.
@@ -100,8 +105,9 @@ takes you back to the current island. **Load** reloads that island from disk.
 from after opening a numbered world, choose **Worlds**, then **Load** on
 **Launcher Island**. Scroll with the wheel to see more worlds.
 Check the island and day before confirming. Cancel
-the warning to keep unsaved changes. Save before quitting and wait for
-the game to finish.
+the warning to keep unsaved changes. Closing the window or choosing **Quit** gives you
+**Cancel**, **Save and quit** and **Quit without saving**. The last option
+leaves the previous save alone. Timed autosave starts off.
 
 ## Choose a world
 

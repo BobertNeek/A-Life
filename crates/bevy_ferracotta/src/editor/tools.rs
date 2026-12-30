@@ -5,6 +5,7 @@ use crate::CreatureExpression;
 pub(super) enum Decision {
     Accept,
     Alternate,
+    Transfer,
     Cancel,
 }
 
@@ -62,6 +63,7 @@ pub(super) enum Command {
     Sprint,
     Finish(bool),
     FinishAlternate,
+    FinishTransfer,
     QuickHelp,
     Frame,
     Light,
@@ -281,6 +283,7 @@ pub(super) fn apply(
         TogglePair => t.pair = !t.pair,
         Finish(accept) => t.finish = Some(Decision::from(accept)),
         FinishAlternate => t.finish = Some(Decision::Alternate),
+        FinishTransfer => t.finish = Some(Decision::Transfer),
         QuickHelp => t.quick_help = !t.quick_help,
         Frame => t.frame = true,
         Light => t.light = (t.light + 1) % 4,

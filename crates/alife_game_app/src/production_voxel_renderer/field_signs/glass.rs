@@ -155,8 +155,8 @@ pub(in crate::production_voxel_renderer) fn food_caption(
         return Some(text);
     }
 
-    // The orchard offer button is single-use. The ordinary left hold still
-    // works while paused, including releasing over the bag on dressed islands.
+    // The orchard offer button is single-use. Picking up with a right-click
+    // still works while paused, including storing in the satchel.
     if paused && world.organism_registry().iter().any(|r| r.lifecycle().is_alive()) {
         text.push_str(" · Resume to watch");
     }
@@ -166,9 +166,9 @@ pub(in crate::production_voxel_renderer) fn food_caption(
         && world.autonomous_critter(gift).is_none()
         && item.organism_id.is_none();
     text.push_str(if bag {
-        "\nHold and drag to move it or store it in the satchel."
+        "\nRight-click to pick up. Click ground to place or the satchel to store."
     } else {
-        "\nHold and drag it to clear ground."
+        "\nRight-click to pick up. Click clear ground to place."
     });
     Some(text)
 }

@@ -94,14 +94,7 @@ fn observe(scene: &alife_world::HeadlessWorld, aim: Aim, last: Option<Sample>) -
         if tick == s.tick {
             return s.blocked;
         }
-        // Probe only the next stride, never a distant obstacle along the route.
-        let step = delta.normalize() * 0.05;
-        let ahead = Vec3f::new(feet.x + step.x, feet.y, feet.z + step.y);
-        if scene.terrain().is_some() {
-            scene.grounded_unladen_endpoint(feet, ahead).is_none()
-        } else {
-            !scene.route_segment_is_clear(feet, ahead)
-        }
+        scene.lead_step_blocked(Vec3f::new(aim.goal.x, feet.y, aim.goal.y))
     });
     Some(Sample { id, organism, key: body.tracking_key, tick, feet, yaw, aim, blocked })
 }
@@ -245,7 +238,8 @@ mod tests {
             last = now;
         }
         let now = observe(&scene, aim, Some(last)).unwrap();
-        assert!(now.blocked && now.feet.x > 0.74);
+        // At double speed the last clear step can stop up to a stride short of contact.
+        assert!(now.blocked && (0.55..1.0).contains(&now.feet.x), "stopped at {:?}", now.feet);
         assert_eq!(now.feet, last.feet);
         assert!(observe(&scene, aim, Some(now)).unwrap().blocked);
 

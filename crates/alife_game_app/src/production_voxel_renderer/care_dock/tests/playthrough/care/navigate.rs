@@ -627,7 +627,7 @@ impl Walk {
                     .expect("compact Find food did not reach the placed root");
                 assert!(
                     text.0.contains("Resume to watch")
-                        && text.0.contains("Hold and drag")
+                        && text.0.contains("Right-click to pick up")
                         && text.0.contains("satchel")
                 );
                 let middle = pose.affine().transform_point2(Vec2::ZERO) / scale;

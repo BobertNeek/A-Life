@@ -33,6 +33,8 @@ pub struct StudioRules {
     pub initial_form: Option<CreatureFormId>,
     /// Optional second way to accept the edits, with a host-provided label and tooltip.
     pub alternate_accept: Option<(String, String)>,
+    /// Accept the current forms and pass them on to another host screen.
+    pub transfer_accept: Option<(String, String)>,
 }
 
 impl Default for StudioRules {
@@ -52,6 +54,7 @@ impl Default for StudioRules {
             initial_view_degrees: None,
             initial_form: None,
             alternate_accept: None,
+            transfer_accept: None,
         }
     }
 }
@@ -339,6 +342,7 @@ impl Menu {
                 C::File(tools::FileAction::Open | tools::FileAction::Card) => self.cards,
                 C::PromptAutoGen | C::CancelAutoGen => self.rules.forms && self.rules.build,
                 C::FinishAlternate => self.rules.alternate_accept.is_some(),
+                C::FinishTransfer => self.rules.transfer_accept.is_some(),
                 C::Finish(_) | C::Frame | C::Zoom(_) | C::QuickHelp => true,
                 C::Light => self.rules.lighting,
                 C::Rig(_)
@@ -375,6 +379,7 @@ impl Menu {
 pub enum StudioOutcome {
     Accepted(Box<CreatureBlueprint>),
     AcceptedAlternate(Box<CreatureBlueprint>),
+    AcceptedTransfer(Box<CreatureBlueprint>),
     Cancelled,
 }
 
@@ -580,6 +585,8 @@ fn finish(
         }
         if decision == Decision::Alternate && session.menu.rules.alternate_accept.is_some() {
             StudioOutcome::AcceptedAlternate(Box::new(bp))
+        } else if decision == Decision::Transfer && session.menu.rules.transfer_accept.is_some() {
+            StudioOutcome::AcceptedTransfer(Box::new(bp))
         } else {
             StudioOutcome::Accepted(Box::new(bp))
         }

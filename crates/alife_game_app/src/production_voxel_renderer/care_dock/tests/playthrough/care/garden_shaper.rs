@@ -837,7 +837,7 @@ impl Walk {
                     Some(orchard::selected_soil(self.bed.unwrap()))
                 );
                 let landed = feet(w, fruit).to_array().map(f32::to_bits);
-                assert!(visible_hint(w, "Find a nearby creature or drag the pear"));
+                assert!(visible_hint(w, "Find a nearby creature or right-click the pear"));
                 shot(w, "09b-picked");
                 c.click(button(w, "Find creature"));
                 VisitNeighbour { landed, body, from }

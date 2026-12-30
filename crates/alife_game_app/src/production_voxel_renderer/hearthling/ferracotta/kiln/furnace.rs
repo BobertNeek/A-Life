@@ -21,6 +21,8 @@ pub(super) enum Control {
     Next,
     Load,
     Unload,
+    Take,
+    Studio,
     Fire,
     Close,
 }
@@ -35,6 +37,8 @@ impl Control {
             Self::Next => "Next clay ball",
             Self::Load => "Load selected clay ball",
             Self::Unload => "Unload the clay ball and leave it in place (Backspace)",
+            Self::Take => "Leave the Kiln carrying this clay ball",
+            Self::Studio => "Edit this clay ball in Studio",
             Self::Fire => "Fire the Kiln to awaken the creature",
             Self::Close => "Close the Kiln",
         }
@@ -182,7 +186,7 @@ impl Screen {
                 // Don't load the replacement under a player's click, or leave an
                 // old error covering the identity of the only remaining choice.
                 self.message = "";
-                if action == Some(Control::Load) {
+                if matches!(action, Some(Control::Load | Control::Take | Control::Studio)) {
                     action = None;
                 }
             }
@@ -237,6 +241,7 @@ impl Screen {
         match button {
             Control::Load => self.selected.is_some() && self.loaded.is_none(),
             Control::Previous | Control::Next => self.count > 1 && self.loaded.is_none(),
+            Control::Take | Control::Studio => self.selected.is_some(),
             Control::Unload | Control::Fire => self.loaded.is_some(),
             Control::Close => true,
         }
@@ -329,6 +334,7 @@ pub(super) fn operate(
     controls: Query<(Entity, &Control, Ref<UiPointer>)>,
     mut requests: MessageReader<ActionRequest>,
     selection: Option<Res<Fvr03ProductionVoxelSelectionResource>>,
+    mut hand: Option<ResMut<god_hand::HandInteraction>>,
     runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
     schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
     mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
@@ -406,6 +412,41 @@ pub(super) fn operate(
             } else {
                 screen.message = "This ball is unavailable";
             }
+        }
+        Some(Control::Take) => {
+            let Some(id) = screen.selected else { return };
+            let Some(hand) = hand.as_deref_mut() else { return };
+            let reserved = screen.loaded == Some(id);
+            if reserved {
+                r.runtime.reserve_clay_ball(None);
+            }
+            if r.runtime.begin_player_hold(id).is_ok() {
+                hand.pin(id);
+                if let Some(frame) = frame.as_deref_mut() {
+                    frame.refresh_world_objects(r.runtime.world());
+                }
+                kiln.screen = None;
+            } else {
+                if reserved {
+                    r.runtime.reserve_clay_ball(Some(id));
+                }
+                screen.message = "Can't pick up this ball right now.";
+            }
+        }
+        Some(Control::Studio) => {
+            let Some(id) = screen.selected else { return };
+            let Some(piece) = partner(&v, screen.piece, "studio") else {
+                screen.message = "Finish building a Studio first.";
+                return;
+            };
+            // Move before dismissing this view so a blocked doorway keeps
+            // the original selection and reservation intact.
+            if !load_ball(&mut r.runtime, frame.as_deref_mut(), id, piece) {
+                screen.message = "Clear space outside the Studio.";
+                return;
+            }
+            kiln.screen = None;
+            kiln.request = Some((piece, Some(id)));
         }
         Some(Control::Unload) => {
             // Loading moved the physical ball. Only release our validated reservation.
@@ -601,11 +642,13 @@ fn setup(world: &mut World) -> View {
 }
 
 const GAP: f32 = 7.;
-const BUTTONS: [(Control, &str, f32); 6] = [
+const BUTTONS: [(Control, &str, f32); 8] = [
     (Control::Previous, "‹", 42.),
     (Control::Load, "Load ball", 90.),
     (Control::Next, "›", 42.),
-    (Control::Unload, "Unload", 76.),
+    (Control::Unload, "Unload", 72.),
+    (Control::Take, "Take ball", 84.),
+    (Control::Studio, "Studio", 66.),
     (Control::Fire, "Fire", 56.),
     (Control::Close, "Close", 63.),
 ];
@@ -907,6 +950,38 @@ mod tests {
         design.name = "Pebble".into();
         design.auto_generate_variants();
         (w, piece("studio"), piece(KILN), Arc::new(design))
+    }
+
+    #[test]
+    fn carrying_to_the_door_or_roof_and_switching_stations_keeps_one_editable_ball() {
+        let (mut w, studio, kiln, design) = workshop();
+        let ball = w.create_studio_ball(studio, design.clone()).unwrap();
+        let v = w.village_snapshot();
+        let building = &v.pieces[&studio];
+        let pad = studio_pad(building);
+        let pos = Vec3::new(pad.x, w.terrain().unwrap().surface().bed_height(pad.x, pad.y).unwrap(), pad.y);
+        w.begin_player_hold(ball).unwrap();
+        for p in [pos, Vec3::new(building.x, pos.y, building.z)] {
+            let ray = Ray3d::new(p + 10. * Vec3::Y, Dir3::NEG_Y);
+            assert_eq!(clay_destination(&w, ray, Some(p)), Some((studio, true)));
+        }
+        assert!(w.dock_held_clay(ball, studio));
+        let mut revised = (*design).clone();
+        revised.name = "Ochre".into();
+        w.accept_clay_form(ball, revised.clone()).unwrap();
+        assert!(w.reserve_clay_ball(None));
+        assert_eq!(partner(&v, studio, KILN), Some(kiln));
+        assert!(w.load_station_ball(ball, kiln));
+        assert_eq!(partner(&v, kiln, "studio"), Some(studio));
+        assert!(w.load_station_ball(ball, studio));
+        assert!(w.load_station_ball(ball, kiln));
+        assert!(w.reserve_clay_ball(None));
+        w.begin_player_hold(ball).unwrap();
+        assert_eq!(w.player_held_object(), Some(ball));
+        let eggs = &w.island_dressing_state().unwrap().eggs;
+        assert_eq!(eggs.len(), 1);
+        assert_eq!(eggs[&ball.raw()].form.as_deref(), Some(&revised));
+        assert_ne!(eggs[&ball.raw()].hatch_at, Tick::ZERO);
     }
 
     #[test]

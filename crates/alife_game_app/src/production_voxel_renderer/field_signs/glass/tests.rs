@@ -206,7 +206,7 @@ fn cold_reload_remembers_food_toy_and_harvest_offer_without_retargeting_older_pe
     let tip = food_caption(&world, pear, true).unwrap();
     assert_eq!(
         tip,
-        "Lantern pear · Fresh · 1 bite left · Resume to watch\nHold and drag to move it or store it in the satchel."
+        "Lantern pear · Fresh · 1 bite left · Resume to watch\nRight-click to pick up. Click ground to place or the satchel to store."
     );
     let mut held = world.clone();
     held.begin_player_hold(pear).unwrap();

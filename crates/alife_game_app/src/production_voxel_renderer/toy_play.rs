@@ -25,7 +25,7 @@ pub(super) fn claim_roll(
     target: StableVoxelObjectRef,
     press: RightPress,
 ) {
-    if !press.lift
+    if press.lift
         && target.kind == StableVoxelRefKind::Resource
         && target.stable_id.is_some_and(|id| world.can_roll_toy(id))
         && hand.held.is_none()
@@ -297,7 +297,7 @@ mod live {
             let held = mouse.pressed(MouseButton::Right);
             let released = !held && mouse.just_released(MouseButton::Right);
             let anchor = if mouse.just_pressed(MouseButton::Right) {
-                let press = hand.right_press.filter(|p| !p.lift && p.origin.is_finite())?;
+                let press = hand.right_press.filter(|p| p.lift && p.origin.is_finite())?;
                 Some((pointed?, press.origin))
             } else if held || released {
                 previous
@@ -543,7 +543,9 @@ mod live {
                     batch.push(motion(END, DOWN));
                 }
                 let cursor = if matches!(case, "quick" | "slow") { DOWN } else { END };
-                let press = right_button_press(&batch.iter().collect::<Vec<_>>(), WINDOW, cursor, &default()).unwrap();
+                let mut keys = ButtonInput::default();
+                keys.press(KeyCode::ShiftLeft);
+                let press = right_button_press(&batch.iter().collect::<Vec<_>>(), WINDOW, cursor, &keys).unwrap();
                 let (_, target) = pick(press.origin);
                 assert_eq!(target.stable_id, Some(ball));
                 let mut hand = god_hand::HandInteraction::default();
@@ -654,7 +656,7 @@ mod live {
                     "left" => buttons.press(MouseButton::Left),
                     _ => {}
                 }
-                let press = RightPress { origin: DOWN, at: END, lift: case == "lift" };
+                let press = RightPress { origin: DOWN, at: END, lift: case != "lift" };
                 claim_roll(&mut hand, &world, target, press);
                 assert_eq!(hand.right_press.is_some(), matches!(case, "miss" | "left"));
                 let mut state = Gesture::default();

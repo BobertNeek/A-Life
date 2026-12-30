@@ -590,6 +590,18 @@ fn hud_drag(app: &mut App, start: Vec2, end: Vec2, release: bool) {
 }
 
 #[test]
+fn single_build_returns_control_without_replaying_the_placement_click() {
+    let mut tray = Tray { open: true, return_to_hand: true, down: true, firing: Some(6), ..default() };
+    tray.finish_placement();
+    assert!(!tray.active() && tray.block && !tray.down && tray.firing.is_none());
+    tray.block = false;
+    assert!(!tray.captured());
+    tray.act(Action::Toggle);
+    tray.finish_placement();
+    assert!(tray.active(), "the next build must start with a clean gesture");
+}
+
+#[test]
 fn shaper_hud_fast_build_tap_places_once_without_clicking_pause() {
     let mut scene = island_world();
     let (mut app, button, pause) = shaper_hud(status_hud::Control::Pause);

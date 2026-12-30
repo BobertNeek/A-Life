@@ -338,7 +338,7 @@ impl Walk {
                     self.missed_cues.push("no placement confirmation after short Studio click");
                 }
                 shot(w, "36-live-foundation");
-                c.tap(KeyCode::F9);
+                assert!(!w.resource::<shaper::Tray>().active(), "one building should return the hand");
                 LeaveSite
             }
             LeaveSite => {
@@ -693,18 +693,21 @@ impl Walk {
                 shot(w, "45-picked-pear");
                 let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
                 let icon = w.query_filtered::<&bevy::ui::UiGlobalTransform, With<satchel::Bag>>().single(w).unwrap();
+                c.button = None;
                 c.at = icon.affine().transform_point2(Vec2::ZERO) / scale;
                 BagPear(fruit)
             }
             BagPear(fruit) => {
-                // Drag to the satchel with the same uninterrupted button press.
+                // Releasing over the satchel keeps the pear. A separate click stores it.
                 if self.frames < 2 {
                     assert_eq!(scene(w).player_held_object(), Some(fruit));
                     return wait;
                 }
                 if self.frames == 2 {
-                    assert!(w.resource::<State>().captured, "satchel missed the dragged pear");
-                    assert_eq!(c.button, Some(MouseButton::Left));
+                    assert!(w.resource::<State>().captured, "satchel missed the held pear");
+                    assert_eq!(scene(w).player_held_object(), Some(fruit));
+                    c.click(c.at);
+                    return wait;
                 }
                 c.button = None;
                 if self.frames < 6 {

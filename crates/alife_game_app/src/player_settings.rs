@@ -1068,9 +1068,9 @@ settings_enum! {
 
 settings_enum! {
     pub enum AutoSaveFrequency {
-        Off => "Off",
+        #[default] Off => "Off",
         Every5Min => "Every 5 Min",
-        #[default] Every10Min => "Every 10 Min",
+        Every10Min => "Every 10 Min",
         Every15Min => "Every 15 Min",
     }
 }
@@ -1141,10 +1141,10 @@ impl Default for GameplaySettings {
     fn default() -> Self {
         Self {
             pause_on_focus_loss: true,
-            pause_in_studio: true,
+            pause_in_studio: false,
             default_speed: DefaultPlaybackSpeed::OneX,
             island_hatch_limit: alife_world::DEFAULT_ISLAND_HATCH_LIMIT,
-            auto_save: AutoSaveFrequency::Every10Min,
+            auto_save: AutoSaveFrequency::Off,
             default_camera_mode: CameraViewMode::Isometric,
             default_camera_distance: CameraDistancePreset::Medium,
             auto_follow_selection: true,

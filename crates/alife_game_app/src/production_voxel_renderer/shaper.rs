@@ -208,6 +208,7 @@ pub(super) struct Tray {
     snap: bool,
     erase: bool,
     repeat: bool,
+    return_to_hand: bool,
     picked: Option<u64>,
     firing: Option<u64>,
     pointer: Option<Vec3>,
@@ -264,6 +265,7 @@ impl Default for Tray {
             snap: true,
             erase: false,
             repeat: false,
+            return_to_hand: false,
             picked: None,
             firing: None,
             pointer: None,
@@ -404,7 +406,15 @@ impl Tray {
             None
         }
     }
+    fn finish_placement(&mut self) {
+        if self.open && self.return_to_hand {
+            self.act(Action::Toggle);
+            // Consume just this edge. A placed Studio must not also open its editor.
+            self.block = true;
+        }
+    }
     fn reset(&mut self) {
+        self.return_to_hand = false;
         self.down = false;
         self.tend_only = false;
         self.stroke = false;
@@ -1300,6 +1310,10 @@ fn input(
             t.clear_gestures();
             return;
         }
+        if !left && t.return_to_hand && !pressed {
+            t.finish_placement();
+            return;
+        }
         if !left {
             t.down = false;
             if !finishing && t.queued.is_none() && t.release.is_none() {
@@ -1778,6 +1792,7 @@ fn path_noop(reason: &str) -> bool {
 fn edit(
     mut commands: Commands,
     mut t: ResMut<Tray>,
+    schedule: Option<Res<ProductionGpuBrainTickScheduleResource>>,
     runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
     mut frame: Option<ResMut<LiveBrainPresentationFrameResource>>,
 ) {
@@ -1834,6 +1849,12 @@ fn edit(
                     t.tool = Tool::Move;
                 } else if place && !t.repeat {
                     t.tool = Tool::Move;
+                    // A single build should give the player their hand back.
+                    // Keep an intentionally paused Shaper open so construction can progress.
+                    t.return_to_hand = t.open && !schedule.as_ref().is_some_and(|s| s.is_paused());
+                    if !t.down {
+                        t.finish_placement();
+                    }
                 }
                 if let Some((p, _)) = building {
                     t.placement_hit = None;

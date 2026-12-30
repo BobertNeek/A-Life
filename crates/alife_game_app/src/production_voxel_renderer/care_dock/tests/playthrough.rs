@@ -168,6 +168,7 @@ struct Playback {
     grip_frames: u32,
     design: Option<Arc<bevy_ferracotta::ferracotta_core::CreatureBlueprint>>,
     kiln: Option<Vec3>,
+    pad: Option<Vec3>,
     shots: usize,
 }
 
@@ -252,16 +253,33 @@ fn virtual_window(
     w.focused = true;
     let mut at = state.cursor;
     let mut button = match state.frame {
-        37..=58 | 65 | 85..=91 => Some(MouseButton::Right),
+        37..=58 | 65 | 85..=91 | 136 | 139 => Some(MouseButton::Right),
         // Keep set-down held through the frame 76 check, before mouse-up.
         75..=76 | 131 | 134 => Some(MouseButton::Left),
         _ => None,
     };
+    if !studio.is_open() {
+        *count = 0;
+    }
+    if (150..=154).contains(&state.frame) || (184..=188).contains(&state.frame) {
+        let label = if state.frame <= 154 { "Take ball" } else { "Studio" };
+        let (_, _, target) = input
+            .labels
+            .iter()
+            .find(|(text, node, _)| text.as_str() == label && node.size().min_element() > 0.)
+            .expect("visible Kiln control");
+        at = Some(target.translation / w.scale_factor());
+        button = matches!(state.frame, 154 | 188).then_some(MouseButton::Left);
+    }
+    if state.frame == 174 {
+        button = Some(MouseButton::Right);
+    }
     if studio.is_open() {
+        let transfer = state.frame >= 174;
         at = last.0;
         *count += 1;
         if let Some(card) = input.card.as_deref() {
-            if *count == 8 {
+            if *count == 8 && !transfer {
                 input.drops.write(FileDragAndDrop::DroppedFile { window, path_buf: card.path.clone() });
             }
             if *count == 45 {
@@ -278,12 +296,14 @@ fn virtual_window(
             let (_, _, button) = input
                 .labels
                 .iter()
-                .find(|(text, node, _)| text.as_str() == "Create ball" && node.size().min_element() > 0.)
-                .expect("visible Create ball button");
+                .find(|(text, node, _)| {
+                    text.as_str() == (if transfer { "Kiln" } else { "Create ball" }) && node.size().min_element() > 0.
+                })
+                .expect("visible Studio action");
             at = Some(button.translation / w.scale_factor());
         }
         button = (*count == 55).then_some(MouseButton::Left);
-        assert!(*count < 100, "Studio did not respond to Create ball");
+        assert!(*count < 100, "Studio did not respond to its toolbar");
     }
     // Both Studio and the satchel can disappear on press. Finish the click
     // at its origin before moving back into the world.
@@ -409,7 +429,8 @@ fn workshop_cursor(world: &mut World, state: &mut Playback) -> Option<Vec2> {
                 .expect("visible stored clay ball in satchel");
             slot.translation / scale
         }
-        129 | 132..=135 => {
+        163..=175 => position(world, state.pad.unwrap()),
+        129 | 132..=139 => {
             let sites = [[0.48, 0.59], [0.38, 0.68], [0.62, 0.56], [0.42, 0.74], [0.68, 0.69]];
             size * Vec2::from(*sites.get(state.drop_site).expect("no clear place for the ball"))
         }
@@ -419,10 +440,10 @@ fn workshop_cursor(world: &mut World, state: &mut Playback) -> Option<Vec2> {
 }
 
 fn advance_workshop(world: &mut World, mut state: Mut<Playback>) {
-    if state.frame == 109 && world.resource::<bevy_ferracotta::StudioSession>().is_open() {
+    if matches!(state.frame, 109 | 179 | 193) && world.resource::<bevy_ferracotta::StudioSession>().is_open() {
         return;
     }
-    if state.frame == 169 && world.resource::<hearthling::ferracotta::kiln::Kiln>().active() {
+    if state.frame == 209 && world.resource::<hearthling::ferracotta::kiln::Kiln>().active() {
         let times = [(0.24, "lit"), (1.42, "pull"), (2.91, "form"), (4.19, "turn"), (5.99, "ears"), (7.12, "eyes")];
         if let (Some(&(at, name)), Some(t)) =
             (times.get(state.shots), hearthling::ferracotta::birth::review_clock(world))
@@ -452,6 +473,7 @@ fn advance_workshop(world: &mut World, mut state: Mut<Playback>) {
     let held = scene.player_held_object();
     let feet = scene.entity(id).map(|o| Vec2::new(o.position.x, o.position.z));
     let eggs = scene.island_dressing_state().unwrap().eggs.len();
+    let editing = scene.island_dressing_state().unwrap().editing_ball;
     let stored = scene.island_dressing_state().unwrap().satchel.len();
     let Some(cursor) = state.cursor.take() else { return };
     let frame = state.frame;
@@ -704,8 +726,12 @@ fn advance_workshop(world: &mut World, mut state: Mut<Playback>) {
                 shot(world, "carry-ball");
             }
         }
-        138 => {
-            assert!(held.is_none());
+        136 => assert!(held.is_none(), "the satchel ball must be on the ground before pickup"),
+        137..=139 => {
+            assert_eq!(held, state.ball, "right-click and release should leave that exact ball in hand");
+        }
+        141 => {
+            assert!(held.is_none(), "the next right-click should set the ball down");
             let scene = world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world();
             let village = scene.village_snapshot();
             let kiln = village.pieces.values().find(|p| p.kind == "egg_incubator_cradle").unwrap();
@@ -714,16 +740,39 @@ fn advance_workshop(world: &mut World, mut state: Mut<Playback>) {
             world.resource_mut::<hearthling::ferracotta::kiln::Kiln>().pending_pick =
                 Some(Ray3d::new(pos + Vec3::Y * 50., Dir3::NEG_Y));
         }
-        144 | 164 => {
+        144 | 204 => {
             assert!(world.resource::<hearthling::ferracotta::kiln::Kiln>().active());
             world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
         }
-        145 | 165 => world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Enter),
-        161 => shot(world, "kiln"),
-        168 => {
+        145 | 205 => world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Enter),
+        149 => shot(world, "kiln"),
+        160 => {
+            assert_eq!(held, state.ball, "Take ball should leave the loaded ball in hand");
+            let scene = world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world();
+            let village = scene.village_snapshot();
+            let studio = village.pieces.values().find(|p| p.kind == "studio").unwrap();
+            let pad = hearthling::ferracotta::kiln::studio_pad(studio);
+            let target = Vec3::new(pad.x, scene.terrain().unwrap().surface().bed_height(pad.x, pad.y).unwrap(), pad.y);
+            state.pad = Some(target);
+            aim(world, target, Vec3::new(1., 7., 5.));
+        }
+        171 => {
+            assert_eq!(held, state.ball, "releasing the button must keep the clay ball");
+            shot(world, "studio-pad");
+        }
+        178 | 192 => {
+            assert!(world.resource::<bevy_ferracotta::StudioSession>().is_open(), "Studio should show the ball");
+            assert_eq!(editing, state.ball);
+        }
+        183 | 201 => {
+            assert!(world.resource::<hearthling::ferracotta::kiln::Kiln>().active());
+            assert_eq!(editing, state.ball);
+            assert_eq!(eggs, state.previous_balls + 1, "switching stations duplicated or fired a ball");
+        }
+        208 => {
             assert!(world.resource::<hearthling::ferracotta::kiln::Kiln>().active());
         }
-        169 => {
+        209 => {
             assert_eq!(state.shots, 6, "the kiln closed before the live awakening finished");
             assert!(hearthling::ferracotta::birth::review_clock(world).is_none());
             let layer = bevy::camera::visibility::RenderLayers::layer(27);
@@ -736,8 +785,8 @@ fn advance_workshop(world: &mut World, mut state: Mut<Playback>) {
             );
             aim(world, state.kiln.unwrap() + Vec3::Y * 0.35, Vec3::new(1.4, 1.6, 3.2));
         }
-        182 => shot(world, "awake"),
-        205 => {
+        222 => shot(world, "awake"),
+        245 => {
             assert_eq!(eggs, state.previous_balls);
             let (child, skin) = world
                 .query_filtered::<(&Fvr04ProductionCreatureVisualMarker, &CreatureBlueprintComponent), With<CreatureVisualRig>>()

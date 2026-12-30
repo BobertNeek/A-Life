@@ -215,6 +215,25 @@ fn secondary_action_returns_the_edited_initial_form_only() {
 }
 
 #[test]
+fn transfer_accept_packs_the_edited_baby_without_replacing_the_adult() {
+    let mut t = StudioTemplate::default();
+    t.rules.initial_form = Some(CreatureFormId::Baby);
+    t.rules.transfer_accept = Some(("Continue".into(), "Apply and continue".into()));
+    let mut app = host(t);
+    let w = app.world_mut();
+    let e = start(w);
+    let adult = w.resource::<StudioFormBank>().female.coat;
+    w.get_mut::<CreatureBlueprintComponent>(e).unwrap().blueprint.coat.primary_rgb = [20, 40, 80];
+    w.resource_mut::<StudioState>().tools.finish = Some(tools::Decision::Transfer);
+    w.run_system_once(finish).unwrap();
+    let Some(StudioOutcome::AcceptedTransfer(bp)) = w.resource_mut::<StudioSession>().take_result() else {
+        panic!("expected a transfer")
+    };
+    assert_eq!(bp.coat, adult);
+    assert_eq!(bp.variants.unwrap().baby.coat.primary_rgb, [20, 40, 80]);
+}
+
+#[test]
 fn host_catalog_and_recipe_are_the_only_new_choices() {
     let registry = CreaturePartRegistry::starter();
     let recipe = PartBlueprint::from_descriptor(registry.catalog.get("mouth-beak").unwrap()).unwrap();

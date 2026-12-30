@@ -8687,6 +8687,11 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(feature = "production-voxel-frontend")]
+    pub(crate) fn dock_held_clay(&mut self, id: WorldEntityId, piece: u64) -> bool {
+        self.world.dock_held_clay(id, piece)
+    }
+
+    #[cfg(feature = "production-voxel-frontend")]
     pub(crate) fn load_station_ball(&mut self, id: WorldEntityId, piece_id: u64) -> bool {
         self.world.load_station_ball(id, piece_id)
     }

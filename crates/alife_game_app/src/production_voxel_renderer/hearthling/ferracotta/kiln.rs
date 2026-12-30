@@ -113,6 +113,15 @@ pub(in crate::production_voxel_renderer) fn station(piece: &Piece) -> bool {
 fn available(w: &HeadlessWorld, id: WorldEntityId) -> bool {
     w.player_held_object() != Some(id) && w.entity(id).is_some_and(|o| o.carried_by.is_none() && !o.consumed)
 }
+fn partner(v: &alife_world::Village, from: u64, kind: &str) -> Option<u64> {
+    let origin = v.pieces.get(&from)?;
+    v.pieces
+        .iter()
+        .filter(|(id, p)| p.kind == kind && v.progress(**id) >= 1.)
+        .min_by(|(_, a), (_, b)| a.distance(origin.x, origin.z).total_cmp(&b.distance(origin.x, origin.z)))
+        .map(|(&id, _)| id)
+}
+
 fn nearest_station(w: &HeadlessWorld, id: WorldEntityId) -> Option<u64> {
     let pos = w.entity(id)?.position;
     let v = w.village_snapshot();
@@ -160,6 +169,10 @@ pub(in crate::production_voxel_renderer) fn station_entry(w: &HeadlessWorld, ray
     if w.player_held_object().is_some() {
         return None;
     }
+    station_under_ray(w, ray)
+}
+
+fn station_under_ray(w: &HeadlessWorld, ray: Ray3d) -> Option<(u64, f32)> {
     let terrain = w.terrain()?;
     let v = w.village_snapshot();
     v.pieces
@@ -167,6 +180,34 @@ pub(in crate::production_voxel_renderer) fn station_entry(w: &HeadlessWorld, ray
         .filter(|(_, p)| station(p))
         .filter_map(|(&i, p)| Some((i, station_hit(p, terrain.surface().bed_height(p.x, p.z)?, ray, v.progress(i))?)))
         .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+pub(in crate::production_voxel_renderer) const DROP_RADIUS: f32 = 0.72;
+
+pub(in crate::production_voxel_renderer) fn studio_pad(p: &Piece) -> Vec2 {
+    let (s, c) = p.yaw.sin_cos();
+    Vec2::new(p.x, p.z) + Vec2::new(s, c) * (p.extent()[1] + 0.9)
+}
+
+pub(in crate::production_voxel_renderer) fn clay_destination(
+    w: &HeadlessWorld,
+    ray: Ray3d,
+    ground: Option<Vec3>,
+) -> Option<(u64, bool)> {
+    let v = w.island_dressing_state()?.village.as_ref()?;
+    if let Some((id, t)) = station_under_ray(w, ray) {
+        if t > 0. && ground.is_none_or(|p| p.distance(ray.origin) > t) {
+            return Some((id, v.pieces[&id].kind == "studio"));
+        }
+    }
+    let at = ground?.xz();
+    v.pieces
+        .iter()
+        .filter(|(i, p)| p.kind == "studio" && v.progress(**i) >= 1.)
+        .map(|(&id, p)| (id, studio_pad(p).distance(at)))
+        .filter(|(_, d)| *d <= DROP_RADIUS)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| (id, true))
 }
 
 // Compare the first surface, not the center. A resident or a grabbable
@@ -210,6 +251,9 @@ impl Kiln {
         }
         self.request = Some((i, None));
         true
+    }
+    pub(in crate::production_voxel_renderer) fn receive(&mut self, piece: u64, id: WorldEntityId) {
+        self.request = Some((piece, Some(id)));
     }
     pub(in crate::production_voxel_renderer) fn drop_ball(&mut self, w: &HeadlessWorld, id: WorldEntityId) {
         if w.island_dressing_state().is_some_and(|s| s.eggs.contains_key(&id.raw())) {
@@ -287,6 +331,10 @@ pub(super) fn install(app: &mut App) {
     template.rules.initial_form = Some(Form::Baby);
     template.rules.alternate_accept =
         Some(("Create ball".into(), "Make a new clay ball at this Studio. Keep the original unchanged.".into()));
+    template.rules.transfer_accept = Some((
+        "Kiln".into(),
+        "Apply to this ball and open the Kiln. A draft becomes a new ball. Fire separately to awaken.".into(),
+    ));
     template.install_with_cards(app).expect("embedded Ferracotta Studio");
     app.init_resource::<Kiln>()
         .configure_sets(
@@ -385,8 +433,11 @@ fn open(
         shaper::notice::show(&mut commands, "Clay ball unavailable");
         return;
     }
+    // Direct hand-offs already placed and reserved this exact ball in this
+    // update. Don't perform another move or choose a different seat.
+    let seated = dropped.is_some() && dropped == s.editing_ball;
     if p.kind == KILN {
-        let loaded = dropped.filter(|&b| load_ball(&mut r.runtime, frame.as_deref_mut(), b, piece));
+        let loaded = dropped.filter(|&b| seated || load_ball(&mut r.runtime, frame.as_deref_mut(), b, piece));
         kiln.screen =
             Some(furnace::Screen::open(&kiln, r.runtime.world(), piece, dropped, loaded, &library.0[0].adult));
         return;
@@ -396,7 +447,7 @@ fn open(
     let design = if let Some(id) = id {
         let Some(egg) = s.eggs.get(&id.raw()) else { return };
         let bp = egg.form.as_ref().unwrap_or(&library.0[0].adult).as_ref().clone();
-        if !load_ball(&mut r.runtime, frame.as_deref_mut(), id, piece) {
+        if !seated && !load_ball(&mut r.runtime, frame.as_deref_mut(), id, piece) {
             shaper::notice::show(&mut commands, "Could not load this ball at the Studio");
             return;
         }
@@ -418,7 +469,7 @@ fn open(
         return;
     }
     kiln.studio_piece = piece;
-    kiln.begin(id, settings.is_none_or(|s| s.applied.gameplay.pause_in_studio), &mut schedule);
+    kiln.begin(id, settings.is_some_and(|s| s.applied.gameplay.pause_in_studio), &mut schedule);
     ux.settings.paused = schedule.is_paused();
 }
 
@@ -443,6 +494,14 @@ fn finish(
     let mut message = None;
     let mut accepted = None;
     let mut keep = None;
+    // The third button commits an existing ball, or materializes a draft
+    // once. Never turn an unavailable existing ball into a different one.
+    let transfer = matches!(result, StudioOutcome::AcceptedTransfer(_));
+    let result = match result {
+        StudioOutcome::AcceptedTransfer(form) if id.is_some() => StudioOutcome::Accepted(form),
+        StudioOutcome::AcceptedTransfer(form) => StudioOutcome::AcceptedAlternate(form),
+        other => other,
+    };
     if let StudioOutcome::Accepted(form) = result {
         if let Some(ball) = reserved {
             // The station can disappear while the player edits an active island.
@@ -505,8 +564,16 @@ fn finish(
             frame.refresh_world_objects(r.runtime.world());
         }
         if let Some(ball) = accepted {
-            status_hud::show_studio_ball(&mut commands, r.runtime.world(), kiln.studio_piece, ball);
-            shaper::notice::studio_ball(&mut commands, ball, &message, settings.as_deref());
+            let destination =
+                transfer.then(|| partner(&r.runtime.world().village_snapshot(), kiln.studio_piece, KILN)).flatten();
+            if let Some(piece) = destination {
+                kiln.request = Some((piece, Some(ball)));
+            } else {
+                status_hud::show_studio_ball(&mut commands, r.runtime.world(), kiln.studio_piece, ball);
+                let notice =
+                    if transfer { format!("{message} Finish building a Kiln first.") } else { message.clone() };
+                shaper::notice::studio_ball(&mut commands, ball, &notice, settings.as_deref());
+            }
         } else {
             shaper::notice::show(&mut commands, message.clone());
         }

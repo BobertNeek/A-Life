@@ -70,6 +70,18 @@ fn click(app: &mut App, action: Action) {
     settle(app);
 }
 
+fn save_and_quit(app: &mut App) {
+    if app.world().resource::<MenuState>().screen == Screen::QuitFailed {
+        click(app, Action::Quit);
+        return;
+    }
+    click(app, Action::Quit);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::ConfirmQuit);
+    assert!(app.world().resource::<MenuState>().pending.is_none());
+    settle(app);
+    click(app, Action::Quit);
+}
+
 fn queue_click(app: &mut App, action: Action) {
     let world = app.world_mut();
     let screen = world.resource::<MenuState>().screen;
@@ -596,7 +608,7 @@ fn keep_window_open_shows_verified_alternatives_without_a_live_owner() {
     app.add_systems(Update, handle_input);
     let mut app = menu_with_shelf(app, root, &current);
     assert_eq!(load_availability(app.world()), LoadAvailability::Unavailable);
-    click(&mut app, Action::Quit);
+    save_and_quit(&mut app);
     assert_eq!(app.world().resource::<MenuState>().screen, Screen::QuitStopped);
     app.update();
     click(&mut app, Action::Back);
@@ -724,7 +736,7 @@ fn cold_quit_and_resume_after_cancel_and_back_do_not_promote_the_launcher_world(
     let stamp = fs::metadata(&current).unwrap().modified().unwrap();
     let untouched = |mut app: App| {
         assert_eq!(load_availability(app.world()), LoadAvailability::Ready);
-        click(&mut app, Action::Quit);
+        save_and_quit(&mut app);
         assert_eq!(app.should_exit(), Some(AppExit::Success));
         assert!(app.world().resource::<MenuState>().quit.is_none());
         drop(app);
@@ -804,7 +816,7 @@ fn cold_quit_waits_for_restored_sleep_and_preserves_the_journal_unless_edited() 
         app
     };
     let quit = |mut app: App| {
-        click(&mut app, Action::Quit);
+        save_and_quit(&mut app);
         wait_for_menu(&mut app, |app| app.should_exit().is_some());
         assert_eq!(app.should_exit(), Some(AppExit::Success));
         let runtime = &app.world().non_send::<ProductionGpuBrainRuntimeResource>().runtime;
@@ -872,7 +884,7 @@ fn cold_quit_rechecks_a_locked_launcher_after_back_and_leaves_another_writer_alo
         assert_recovery_menu(&mut app, "Current Island");
         if locked_on_quit {
             click(&mut app, Action::Back);
-            click(&mut app, Action::Quit);
+            save_and_quit(&mut app);
             wait_for_menu(&mut app, |app| app.world().resource::<MenuState>().screen == Screen::QuitFailed);
             assert_eq!(load_availability(app.world()), LoadAvailability::Ready);
             drop(guard);
@@ -889,7 +901,7 @@ fn cold_quit_rechecks_a_locked_launcher_after_back_and_leaves_another_writer_alo
         }
         let pointer = fs::read(&current).unwrap();
         let stamp = fs::metadata(&current).unwrap().modified().unwrap();
-        click(&mut app, Action::Quit);
+        save_and_quit(&mut app);
         wait_for_menu(&mut app, |app| app.should_exit().is_some());
         assert_eq!(app.should_exit(), Some(AppExit::Success));
         let runtime = &app.world().non_send::<ProductionGpuBrainRuntimeResource>().runtime;
@@ -913,7 +925,7 @@ fn damaged_active_save_on_back_and_quit_keeps_the_live_copy_and_shows_recovery()
     click(&mut app, Action::Continue);
     assert_recovery_menu(&mut app, "Current Island");
     click(&mut app, Action::Back);
-    click(&mut app, Action::Quit);
+    save_and_quit(&mut app);
     wait_for_menu(&mut app, |app| app.world().resource::<MenuState>().screen == Screen::QuitStopped);
     assert_eq!(load_availability(app.world()), LoadAvailability::Unavailable);
     app.update();
@@ -945,7 +957,7 @@ fn confirmed_switch_to_a_same_tick_world_still_saves_that_world_on_quit() {
     assert_eq!(ux.last_error, None);
     assert_eq!(Path::new(&ux.settings.runtime_save_path), other);
     let stamp = fs::metadata(&other).unwrap().modified().unwrap();
-    click(&mut app, Action::Quit);
+    save_and_quit(&mut app);
     wait_for_menu(&mut app, |app| app.should_exit().is_some());
     assert_eq!(app.should_exit(), Some(AppExit::Success));
     let Some(QuitRequest::Checkpoint { destination, tick }) = &app.world().resource::<MenuState>().quit else {
@@ -982,7 +994,10 @@ fn rejected_close_retains_retry_after_an_older_save_finishes_at_the_same_tick() 
         (id, rt.world().tick(), lock)
     });
     app.world_mut().resource_mut::<MenuState>().native_close_requested = true;
-    app.update();
+    settle(&mut app);
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::ConfirmQuit);
+    settle(&mut app);
+    click(&mut app, Action::Quit);
     assert_eq!(app.world().resource::<MenuState>().screen, Screen::QuitFailed);
     let error = app.world().resource::<Fvr05ProductionUxStateResource>().last_error.clone().unwrap();
     assert!(error.contains("Another session is saving this profile"));

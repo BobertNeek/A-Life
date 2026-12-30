@@ -35,6 +35,29 @@ pub(in crate::production_voxel_renderer) struct StationPointer<'w, 's> {
 
 #[cfg(feature = "production-voxel-frontend")]
 impl StationPointer<'_, '_> {
+    pub(super) fn destination(
+        &self,
+        window: &Window,
+        world: &alife_world::HeadlessWorld,
+        ground: Option<Vec3>,
+    ) -> Option<(u64, bool)> {
+        if !window.focused
+            || self.review.is_some()
+            || self.kiln.as_ref()?.active()
+            || self.conversation.as_ref().is_some_and(|s| s.blocks_world_shortcuts())
+            || self.controls.iter().any(|i| *i != UiPointer::None)
+        {
+            return None;
+        }
+        let (camera, pose) = self.view.single().ok()?;
+        let cursor = window.cursor_position()?;
+        if !camera.is_active || !camera_navigation::game_viewport(window, Some(camera)).contains(cursor) {
+            return None;
+        }
+        let ray = camera.viewport_to_world(pose, cursor).ok()?;
+        hearthling::ferracotta::kiln::clay_destination(world, ray, ground)
+    }
+
     pub(super) fn hover(
         &self,
         window: &Window,

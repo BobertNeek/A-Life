@@ -135,19 +135,19 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
     };
     match page {
         Page::Hand => format!(
-            "Click a creature to see its needs. Click its name to rename it. {} to find it. {}\n\n\
+            "Click a creature to inspect it in place. Click its name to rename it. {} to find it. {}\n\n\
              Drag empty ground to pan. Right-drag to orbit. Scroll to zoom.{}\n\n\
              A creature can rest with its eyes open. Wait for the Asleep badge to clear before you pet or praise it.\n\n\
              Hold the left button and rub side to side for a second to pet. Hold the right button to lead. Release to let go.\n\n\
-             Shift + right-click lifts a creature. Click open ground to set it down. Hold left to carry loose items.",
+             Shift + right-click lifts a creature. Click open ground to set it down. Right-click an item to pick it up. Click again to place.",
             match key(FindCreature) {
                 "Unbound" => "Click its portrait".to_owned(),
                 k => format!("Click its portrait or press {k}"),
             },
             match key(NextCreature) {
                 "Unbound" => "Click the arrow beside the portrait for the next creature.".to_owned(),
-                "Tab" => "Tab selects the next creature. Shift+Tab goes back.".to_owned(),
-                k => format!("{k} selects the next creature."),
+                "Tab" => "Tab focuses the next creature. Shift+Tab goes back.".to_owned(),
+                k => format!("{k} focuses the next creature."),
             },
             match key(CameraReset) {
                 "Unbound" => String::new(),
@@ -155,9 +155,9 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
             }),
         Page::Care => format!(
             "Select a creature or the ground. Open the apple and pick a food.{}\n\n\
-             Select soil. Use the button beside the satchel to plant, water and pick. Select a nearby creature and click the pear to offer it. Or hold the ripe pear on the plant and drag it to the satchel.\n\n\
+             Select soil. Use the button beside the satchel to plant, water and pick. Select a nearby creature and click the pear to offer it. Or hold the ripe pear on the plant and click the satchel.\n\n\
              Click the sprout on the top bar{} to open Garden. Click a pin on the left to zoom in. Choose a bed or use Next Ready to find one to water or pick. Click Visit Bed.\n\n\
-             Select a creature and click the striped ball to give it a toy. Right-drag a loose toy ball or fruit. Aim the dots at a chime arch and release. Ripples show a hit.\n\n\
+             Select a creature and click the striped ball to give it a toy. Shift + right-drag a loose toy ball or fruit. Aim the dots at a chime arch and release. Ripples show a hit.\n\n\
              Type or pick words in the speech bubble. Use the first button or Tab to choose who you address. Click Say or press Enter. Find listener shows who heard you. Next listener visits the others.\n\n\
              {} pauses or resumes life on the island.",
             match key(Fieldglass) {
@@ -170,10 +170,10 @@ fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
             },
             shortcut(PlayPause, "The pause button")),
         Page::Island => format!(
-            "Choose Create ball in Studio. Set it down if held. Use Find Kiln and click the Kiln. Match the number. Choose Load ball, then Fire to awaken or Unload to switch.\n\n\
-             Drag items to the satchel. {} to open it. Stored balls wait for you.\n\n\
+            "Right-click a clay ball. Click the gold ring by a Studio to edit it. Choose Kiln to bring it there. Take ball returns it to your hand. Fire awakens it.\n\n\
+             Click the satchel to store an item. {} to open it. Stored balls wait for you.\n\n\
              {} to open Shaper. Scroll over cards to browse or over land to zoom. While paused, trees and buildings grow only with Shaper open. R rotates. Click to place or hold to build faster. To help later, select Move and hold Shift + left mouse on the building.\n\n\
-             In Grow, plant a Hearth oak for acorns. Hold the young stem to speed up growth. Point at its base to find an acorn. Press Esc, then drag an acorn near a creature or to the satchel.\n\n\
+             In Grow, plant a Hearth oak for acorns. Hold the young stem to speed up growth. Point at its base to find an acorn. Press Esc, then right-click an acorn to carry it.\n\n\
              Drag to lay paths. Shift erases paving. In Sculpt, click both ends of a ramp. On page two, Scoop clay, then hold Shift to pour it. Middle-drag pans. Right-drag orbits. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
             match key(Inventory) {
                 "Unbound" => "Click the satchel".to_owned(),
@@ -636,10 +636,10 @@ mod tests {
         let island = contents(Page::Island, remap);
         assert!(island.contains("Hearth oak for acorns") && island.contains("Point at its base"));
         assert!(island.contains("Hold the young stem") && island.contains("Right-drag orbits. Right-click cancels."));
-        assert!(island.contains("Find Kiln") && island.contains("Match the number"));
-        assert!(island.contains("Unload to switch"));
+        assert!(island.contains("gold ring") && island.contains("Choose Kiln"));
+        assert!(island.contains("Take ball"));
         assert!(island.contains("only with Shaper open") && island.contains("Scoop clay, then hold Shift"));
-        assert!(island.contains("hold Shift + left mouse") && island.contains("Press Esc, then drag an acorn"));
+        assert!(island.contains("hold Shift + left mouse") && island.contains("Press Esc, then right-click an acorn"));
         let mouse = contents(Page::Hand, remap);
         assert!(mouse.contains("arrow beside the portrait"));
         assert!(mouse.contains("eyes open") && mouse.contains("Asleep badge") && mouse.contains("pet or praise"));
@@ -651,15 +651,15 @@ mod tests {
             BindableKey::KeyD,
         );
         let changed = guide_text(Page::Hand, Some(&settings));
-        assert!(changed.contains("selects the next creature") && !changed.contains("Tab"));
+        assert!(changed.contains("focuses the next creature") && !changed.contains("Tab"));
         assert!(contents(Page::Island, remap).contains("press Q to open Shaper"));
         assert!(contents(Page::Keys, remap).contains("Q Shaper"));
         let hand = contents(Page::Hand, remap);
         assert!(hand.contains("portrait") && hand.contains("rename"));
         let care = contents(Page::Care, remap);
         assert!(care.contains("beside the satchel") && care.contains("click the pear to offer it"));
-        assert!(care.contains("hold the ripe pear") && care.contains("drag it to the satchel"));
-        assert!(care.contains("Right-drag a loose toy ball") && care.contains("chime arch and release"));
+        assert!(care.contains("hold the ripe pear") && care.contains("click the satchel"));
+        assert!(care.contains("Shift + right-drag a loose toy ball") && care.contains("chime arch and release"));
         assert!(care.contains("Click Say or press Enter") && care.contains("first button or Tab"));
         assert!(
             care.contains("sprout on the top bar to open Garden")

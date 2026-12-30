@@ -174,7 +174,7 @@ impl Walk {
                     let loose = carrier.is_none() && food.stage == alife_world::FoodStage::Fresh;
                     assert!(visible(w, |s| s.contains("1 bite left")));
                     if loose {
-                        assert!(visible(w, |s| s.contains("Hold and drag") && s.contains("satchel")));
+                        assert!(visible(w, |s| s.contains("Right-click to pick up") && s.contains("satchel")));
                     }
                     assert!(!visible(w, |s| s.starts_with("Food eaten.") || s.contains("bite of your food")));
                 }

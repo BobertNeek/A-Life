@@ -11,7 +11,7 @@ pub(super) struct PlayerLead {
 
 impl HeadlessWorld {
     /// Begins or updates a world-owned hand-lead constraint toward `target`.
-    /// Movement occurs only on world ticks at normal walking speed; this never teleports.
+    /// Movement occurs only on world ticks at twice the current maximum speed; this never teleports.
     pub fn lead_by_hand(&mut self, id: WorldEntityId, target: Vec3f) -> bool {
         if id.validate().is_err() || target.validate().is_err() {
             return false;
@@ -64,11 +64,11 @@ impl HeadlessWorld {
             && self.organism_registry.get(organism_id).is_none_or(|record| record.lifecycle().is_alive())
     }
 
-    fn normal_walk_step(&self, organism_id: OrganismId) -> f32 {
+    fn led_step(&self, organism_id: OrganismId) -> f32 {
         let carrying = self.objects.values().any(|object| !object.consumed && object.carried_by == Some(organism_id));
         let Some(record) = self.organism_registry.get(organism_id) else {
-            let speed = voluntary_speed(alife_core::DevelopmentStage::Adult, carrying, 0.0, false);
-            return MOVE_STEP * (speed / WALK_SPEED_UNITS_PER_SECOND);
+            let speed = voluntary_speed(alife_core::DevelopmentStage::Adult, carrying, 1.0, true);
+            return 2.0 * MOVE_STEP * (speed / WALK_SPEED_UNITS_PER_SECOND);
         };
         let biology = record.biochemistry();
         let phenotype = record.phenotype();
@@ -89,8 +89,45 @@ impl HeadlessWorld {
             );
         let stage = crate::presentation::life_stage(phenotype, record.birth_tick(), self.tick())
             .unwrap_or(alife_core::DevelopmentStage::Adult);
-        let speed = voluntary_speed(stage, carrying, 0.0, false);
-        (MOVE_STEP * gain * locomotor_capacity * (speed / WALK_SPEED_UNITS_PER_SECOND)).clamp(0.0, MOVE_STEP)
+        let speed = voluntary_speed(stage, carrying, 1.0, true);
+        2.0 * (MOVE_STEP * gain * locomotor_capacity * (speed / WALK_SPEED_UNITS_PER_SECOND)).clamp(0.0, MOVE_STEP)
+    }
+
+    /// Test the same stride, turn, terrain and carried payload as a live hand lead.
+    pub fn lead_step_blocked(&self, target: Vec3f) -> bool {
+        let Some(body) = self.led_creature().and_then(|id| self.entity(id)) else { return false };
+        let Some(organism_id) = body.organism_id else { return false };
+        let start = body.position;
+        let Some((_, yaw, step, max_step)) = self.lead_motion(organism_id, start, body.body_yaw, target) else {
+            return false;
+        };
+        step > 1e-6
+            && self
+                .resolve_led_destination(organism_id, start, step_toward_planar(start, target, step), max_step, yaw)
+                .is_none()
+    }
+
+    fn lead_motion(
+        &self,
+        organism_id: OrganismId,
+        start: Vec3f,
+        initial_yaw: f32,
+        target: Vec3f,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let max_step = self.led_step(organism_id);
+        let dx = target.x - start.x;
+        let dz = target.z - start.z;
+        let planar = dx.hypot(dz);
+        if !planar.is_finite() || planar <= LEAD_ARRIVAL_EPSILON || max_step <= 0.0 {
+            return None;
+        }
+        let desired_yaw = dz.atan2(dx);
+        let error = signed_turn(initial_yaw, desired_yaw);
+        let turn = error.clamp(-BODY_TURN_STEP, BODY_TURN_STEP);
+        let yaw = if turn == 0.0 { initial_yaw } else { signed_turn(0.0, initial_yaw + turn) };
+        let taper = ((90.0 - error.to_degrees().abs()) / 60.0).clamp(0.0, 1.0);
+        let step = max_step * taper;
+        Some((turn, yaw, step, max_step))
     }
 
     fn resolve_led_destination(
@@ -132,20 +169,10 @@ impl HeadlessWorld {
             self.player_lead = None;
             return;
         };
-        let max_step = self.normal_walk_step(organism_id);
-        let dx = lead.target.x - start.x;
-        let dz = lead.target.z - start.z;
-        let planar = dx.hypot(dz);
-        if !planar.is_finite() || planar <= LEAD_ARRIVAL_EPSILON || max_step <= 0.0 {
+        let Some((turn, yaw, step, max_step)) = self.lead_motion(organism_id, start, initial_yaw, lead.target) else {
             let _ = self.commit_current_interval_velocity(organism_id, Vec3f::ZERO);
             return;
-        }
-        let desired_yaw = dz.atan2(dx);
-        let error = signed_turn(initial_yaw, desired_yaw);
-        let turn = error.clamp(-BODY_TURN_STEP, BODY_TURN_STEP);
-        let yaw = if turn == 0.0 { initial_yaw } else { signed_turn(0.0, initial_yaw + turn) };
-        let taper = ((90.0 - error.to_degrees().abs()) / 60.0).clamp(0.0, 1.0);
-        let step = max_step * taper;
+        };
         let carried_positions = self.carried_interval_positions(organism_id, None);
         if step > 1e-6 {
             // Follow the player's line, easing into the walk while the body
@@ -325,7 +352,7 @@ mod tests {
         let after = world.entity(entity_id).unwrap();
         assert!(after.position.x > start.x, "led creature should advance toward +X target");
         assert!(after.grounded_physical.velocity.x > 0.0);
-        assert!(after.position.x - start.x <= MOVE_STEP + 1e-6);
+        assert!(after.position.x - start.x <= 2.0 * MOVE_STEP + 1e-6);
 
         // Updating target redirects future ticks smoothly without teleporting.
         let before_redirect = after.position;
@@ -339,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn leading_respects_normal_walk_speed_time_facing_and_grounding() {
+    fn leading_doubles_maximum_speed_and_respects_facing_and_grounding() {
         let mut world = HeadlessScenarioBuilder::new(4102).agent("walker", OrganismId(1), Vec3f::ZERO).build().unwrap();
         // Walkable uphill ramp: y rises from 1.0 at x=0 to 5.0 at x=10 (slope 0.4 <= 0.85).
         let ramp = flat_terrain(vec![1.0, 5.0, 1.0, 5.0], vec![], None);
@@ -348,14 +375,15 @@ mod tests {
         // Start facing completely opposite (-X) from the +X lead target.
         world.objects.get_mut(&id.raw()).unwrap().body_yaw = std::f32::consts::PI;
         let start = world.entity(id).unwrap().position;
-        let expected_step = MOVE_STEP
-            * (voluntary_speed(alife_core::DevelopmentStage::Adult, false, 0.0, false) / WALK_SPEED_UNITS_PER_SECOND);
+        let expected_step = 2.0
+            * MOVE_STEP
+            * (voluntary_speed(alife_core::DevelopmentStage::Adult, false, 1.0, true) / WALK_SPEED_UNITS_PER_SECOND);
         let target = Vec3f::new(start.x + 1.0, 99.0, start.z);
 
         assert!(world.lead_by_hand(id, target));
         assert_eq!(world.entity(id).unwrap().position, start);
 
-        let mut moved_ticks = 0u32;
+        let mut fastest = 0.0_f32;
         let mut prev_pos = start;
         let mut prev_yaw = std::f32::consts::PI;
         for _ in 0..40 {
@@ -363,20 +391,18 @@ mod tests {
             let obj = world.entity(id).unwrap();
             let step = (obj.position.x - prev_pos.x).hypot(obj.position.z - prev_pos.z);
             let turn = signed_turn(prev_yaw, obj.body_yaw).abs();
-            // Never exceeds normal walking step or turn rate per tick.
-            assert!(step <= expected_step + 1e-5, "step {step} exceeded normal walk step {expected_step}");
+            // Never exceeds assisted step or turn rate per tick.
+            assert!(step <= expected_step + 1e-5, "step {step} exceeded assisted step {expected_step}");
             assert!(turn <= BODY_TURN_STEP + 1e-5, "turn {turn} exceeded BODY_TURN_STEP");
             // Always strictly grounded on terrain heightfield.
             let ground_y = world.terrain().unwrap().surface().height(obj.position.x, obj.position.z).unwrap();
             assert!((obj.position.y - ground_y).abs() < 1e-5);
-            if step > 1e-5 {
-                moved_ticks += 1;
-            }
+            fastest = fastest.max(step);
             prev_pos = obj.position;
             prev_yaw = obj.body_yaw;
         }
         let end = world.entity(id).unwrap();
-        assert!(moved_ticks >= 20, "1.0m at 0.04m/tick should take ~25 ticks, not teleport");
+        assert!((fastest - 0.20).abs() < 1e-5, "adult lead speed was {fastest} m/tick");
         assert!((end.position.x - target.x).abs() < 1e-4);
         assert!((end.position.z - target.z).abs() < 1e-4);
         assert!(end.position.y > start.y + 0.35, "creature should climb the grounded ramp");

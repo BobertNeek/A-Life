@@ -4615,7 +4615,15 @@ fn handle_fvr03_mouse_selection(
         hand.right_claimed |= creature.is_some();
         hand.right_press = creature.filter(|p| p.lift || mouse.pressed(MouseButton::Right));
         if let (Some(press), Some((_, target, _)), Some(live)) = (right, sample, runtime.as_ref()) {
-            toy_play::claim_roll(&mut hand, live.runtime.world(), target, press);
+            if !press.lift
+                && target.kind == StableVoxelRefKind::Resource
+                && target.stable_id.is_some_and(|id| live.runtime.world().can_begin_player_hold(id))
+            {
+                hand.right_claimed = true;
+                hand.right_press = Some(press);
+            } else {
+                toy_play::claim_roll(&mut hand, live.runtime.world(), target, press);
+            }
         }
         // Pick the subject once, but aim a fast drag at its endpoint.
         if let Some(p) = hand.right_press.filter(|p| p.at != p.origin) {
@@ -5415,9 +5423,9 @@ fn handle_fvr04_camera_follow_input(
         }
         follow.enabled = if follow_toggle {
             follow.target_stable_id != Some(id) || !follow.enabled
-        } else if recover {
+        } else if recover || previous || next {
             true
-        } else if previous || next || urgent {
+        } else if urgent {
             auto_follow || follow.enabled
         } else {
             follow.enabled

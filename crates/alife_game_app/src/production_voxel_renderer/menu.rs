@@ -35,6 +35,7 @@ enum Screen {
     Garden,
     Map,
     ConfirmLoad,
+    ConfirmQuit,
     QuitSaving,
     QuitFailed,
     QuitStopped,
@@ -94,16 +95,19 @@ impl Screen {
         matches!(self, Self::QuitStopped | Self::Stopped | Self::Recovery)
     }
     fn owns_quit_input(self) -> bool {
-        matches!(self, Self::QuitSaving | Self::QuitFailed) || self.stopped()
+        matches!(self, Self::ConfirmQuit | Self::QuitSaving | Self::QuitFailed) || self.stopped()
     }
     fn confirmation(self) -> bool {
-        matches!(self, Self::ConfirmLoad | Self::QuitFailed | Self::QuitStopped | Self::ConfirmDelete)
+        matches!(
+            self,
+            Self::ConfirmLoad | Self::ConfirmQuit | Self::QuitFailed | Self::QuitStopped | Self::ConfirmDelete
+        )
     }
     fn cancels(self, action: Action) -> bool {
         matches!(
             (self, action),
             (Self::ConfirmLoad, Action::CancelLoad)
-                | (Self::QuitFailed | Self::QuitStopped | Self::ConfirmDelete, Action::Back)
+                | (Self::ConfirmQuit | Self::QuitFailed | Self::QuitStopped | Self::ConfirmDelete, Action::Back)
         )
     }
     fn illustrated(self) -> bool {
@@ -122,7 +126,7 @@ const MAIN: [(Action, &str); 11] = [
     (Action::Settings, "Settings"),
     (Action::Photos, "Photos"),
     (Action::Garden, "Garden"),
-    (Action::Quit, "Quit"),
+    (Action::Quit, "Quit…"),
 ];
 #[derive(Component)]
 enum GardenLabel {
@@ -163,8 +167,10 @@ const MAP: [(Action, &str); 5] = [
     (Action::Back, "Close"),
 ];
 const CONFIRM_LOAD: [(Action, &str); 2] = [(Action::CancelLoad, "Cancel"), (Action::ConfirmLoad, "Load")];
+const CONFIRM_QUIT: [(Action, &str); 3] =
+    [(Action::Back, "Cancel"), (Action::Quit, "Save and quit"), (Action::DiscardAndQuit, "Quit without saving")];
 const QUIT_SAVING: [(Action, &str); 1] = [(Action::Back, "Stay in game")];
-const QUIT_PROGRESS: &str = "Finishing your world’s checkpoint.\nThe game will close when it’s ready.";
+const QUIT_PROGRESS: &str = "Saving your island…\nQualia will close when the save is complete.";
 const QUIT_FAILED: [(Action, &str); 3] = [
     (Action::Back, "Stay in game"),
     (Action::Quit, "Retry save and quit"),
@@ -481,6 +487,7 @@ impl MenuState {
             Screen::Speed => &SPEED,
             Screen::Worlds | Screen::NewWorld | Screen::ConfirmDelete => &self.sanctuary_rows,
             Screen::ConfirmLoad => &CONFIRM_LOAD,
+            Screen::ConfirmQuit => &CONFIRM_QUIT,
             Screen::QuitSaving => &QUIT_SAVING,
             Screen::QuitFailed => &QUIT_FAILED,
             Screen::QuitStopped => &QUIT_STOPPED,
@@ -668,7 +675,7 @@ impl MenuState {
         #[cfg(feature = "gpu-runtime")]
         if self.native_close_requested && !self.busy() {
             // The OS can ask to close while focus is elsewhere or a modal owns the keyboard.
-            // Follow the menu's pause, hand release, save and failure path in all those cases.
+            // Closing is only a request. Only an explicit Save and quit queues a write.
             self.native_close_requested = false;
             if self.screen.stopped() {
                 self.show_quit_screen(Screen::QuitStopped);
@@ -682,7 +689,7 @@ impl MenuState {
             self.release_gate = true;
             self.captured = true;
             self.conversation_capture = false;
-            self.pending = Some(Action::Quit);
+            self.show_quit_screen(Screen::ConfirmQuit);
             outcome.opening = true;
             return outcome;
         }
@@ -815,6 +822,10 @@ impl MenuState {
         }
         if self.screen.owns_quit_input() {
             match (self.screen, action) {
+                (Screen::ConfirmQuit, Some(Action::Back)) => {
+                    outcome.resume = Some(self.close(false));
+                    self.conversation_capture = conversation_open;
+                }
                 (Screen::QuitSaving | Screen::QuitFailed, Some(Action::Back)) => {
                     // Cancel only the exit. An authorized write can still be in flight.
                     #[cfg(feature = "gpu-runtime")]
@@ -829,7 +840,7 @@ impl MenuState {
                         self.release_gate = true;
                     }
                 }
-                (Screen::QuitFailed, Some(Action::Quit)) => self.pending = Some(Action::Quit),
+                (Screen::ConfirmQuit | Screen::QuitFailed, Some(Action::Quit)) => self.pending = Some(Action::Quit),
                 (Screen::QuitStopped, Some(Action::Back)) => self.show_quit_screen(Screen::Stopped),
                 (Screen::Stopped, Some(Action::Quit)) => self.show_quit_screen(Screen::QuitStopped),
                 (Screen::Stopped, Some(Action::Worlds)) => {
@@ -842,7 +853,7 @@ impl MenuState {
                     });
                 }
                 (Screen::Recovery, Some(Action::Back)) => self.show_quit_screen(Screen::Stopped),
-                (Screen::QuitFailed | Screen::QuitStopped, Some(Action::DiscardAndQuit)) => {
+                (Screen::ConfirmQuit | Screen::QuitFailed | Screen::QuitStopped, Some(Action::DiscardAndQuit)) => {
                     outcome.discard_and_quit = true;
                 }
                 _ => {}
@@ -850,6 +861,7 @@ impl MenuState {
             return outcome;
         }
         match action {
+            Some(Action::Quit) => self.show_quit_screen(Screen::ConfirmQuit),
             Some(Action::DiscardAndQuit) => {}
             Some(Action::Open) => {
                 self.open(paused);
@@ -1223,6 +1235,7 @@ fn spawn_ui(world: &mut World) {
         (Screen::Garden, "Map of your planted garden", GARDEN.as_slice()),
         (Screen::Map, "Island map", MAP.as_slice()),
         (Screen::ConfirmLoad, LOAD_WARNING, CONFIRM_LOAD.as_slice()),
+        (Screen::ConfirmQuit, "Quit Qualia?\nUnsaved changes will be lost.", CONFIRM_QUIT.as_slice()),
         (Screen::QuitSaving, QUIT_PROGRESS, QUIT_SAVING.as_slice()),
         (Screen::QuitFailed, QUIT_WARNING, QUIT_FAILED.as_slice()),
         (Screen::QuitStopped, STOPPED_WARNING, QUIT_STOPPED.as_slice()),
@@ -1285,7 +1298,7 @@ fn spawn_ui(world: &mut World) {
                                 TextLayout::justify(Justify::Center),
                             ));
                         }
-                        Screen::QuitSaving | Screen::QuitStopped | Screen::Stopped => {
+                        Screen::ConfirmQuit | Screen::QuitSaving | Screen::QuitStopped | Screen::Stopped => {
                             panel.spawn((
                                 paper::text(title, 16.0),
                                 Node { width: Val::Percent(100.0), ..default() },
@@ -1510,7 +1523,7 @@ pub(crate) fn handle_input(world: &mut World) {
     if matches!(world.resource::<MenuState>().pending, Some(Action::Save | Action::Quit)) {
         let mut menu = world.resource_mut::<MenuState>();
         let cold_quit = menu.pending == Some(Action::Quit)
-            && matches!(menu.screen, Screen::Main | Screen::QuitFailed)
+            && matches!(menu.screen, Screen::Main | Screen::ConfirmQuit | Screen::QuitFailed)
             && !menu.busy();
         if cold_quit && availability == LoadAvailability::Busy && menu.opening_world.is_some() {
             // Paused persistence already drives this writer. A manual request
@@ -2533,6 +2546,7 @@ fn adapt_layout(world: &mut World, mut cached: Local<Option<(Screen, MenuLayout)
             | Screen::Speed
             | Screen::Settings
             | Screen::ConfirmLoad
+            | Screen::ConfirmQuit
             | Screen::QuitSaving
             | Screen::QuitFailed
             | Screen::QuitStopped
@@ -2686,6 +2700,37 @@ mod tests {
 
     #[cfg(feature = "gpu-runtime")]
     #[test]
+    fn closing_waits_for_an_explicit_choice_and_discard_never_queues_save() {
+        for native in [false, true] {
+            for choice in [Action::Back, Action::DiscardAndQuit, Action::Quit] {
+                let mut s = MenuState::default();
+                if native {
+                    s.native_close_requested = true;
+                } else {
+                    s.open(false);
+                    s.accessible_action = Some(Action::Quit);
+                }
+                let step = |s: &mut MenuState| {
+                    s.input(&default(), false, false, true, None, false, &[], false, false, LoadAvailability::Ready)
+                };
+                assert!(!step(&mut s).discard_and_quit);
+                assert_eq!(s.screen, Screen::ConfirmQuit);
+                assert!(s.pending.is_none() && s.quit.is_none());
+                assert_eq!(s.rows()[s.selected].0, Action::Back);
+                step(&mut s);
+                s.accessible_action = Some(choice);
+                let outcome = step(&mut s);
+                assert_eq!(outcome.discard_and_quit, choice == Action::DiscardAndQuit);
+                assert_eq!(s.pending, (choice == Action::Quit).then_some(Action::Quit));
+                if choice == Action::Back {
+                    assert_eq!(outcome.resume, Some(true));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
     fn quit_requires_exact_destination_current_tick_and_idle_without_failure() {
         let p = PathBuf::from("checkpoint.json");
         let t = alife_core::Tick(7);
@@ -2709,9 +2754,9 @@ mod tests {
             assert_eq!(*vis, Visibility::Hidden);
             spawned_roots += 1;
         }
-        assert_eq!(spawned_roots, 12);
+        assert_eq!(spawned_roots, 13);
 
-        for active in [Screen::Main, Screen::ConfirmLoad, Screen::Speed, Screen::Closed] {
+        for active in [Screen::Main, Screen::ConfirmLoad, Screen::ConfirmQuit, Screen::Speed, Screen::Closed] {
             app.world_mut().resource_mut::<MenuState>().screen = active;
             app.update();
             let world = app.world_mut();

@@ -16,7 +16,7 @@ const DOCK_BORDER: f32 = 1.5;
 const HINT_LINE_HEIGHT: f32 = 18.;
 const MAX_HINT_CHARS: usize = 57;
 const HINT_CHAR_WIDTH: f32 = 8.5;
-const INTRO: &str = "Drag food, tools, toys or clay balls onto the satchel.";
+const INTRO: &str = "Right-click an item, then click the satchel to store it.";
 const EMPTY: &str = "Stored clay balls wait here without awakening.";
 
 #[derive(Default)]
@@ -351,7 +351,7 @@ fn take_hint(scene: &alife_world::HeadlessWorld, id: WorldEntityId) -> Option<&'
         WorldObjectKind::Ball
             if scene.island_care(id).is_none() && alife_world::is_player_plaything_label(&object.label) =>
         {
-            Some("Click clear ground to set it down. Right-drag the ball, then release to roll.")
+            Some("Click clear ground to set it down. Shift + right-drag the ball, then release to roll.")
         }
         WorldObjectKind::Food
             if scene.ecology().orchard_beds.iter().any(|bed| bed.last_fruit == Some(id) && !bed.offered)
@@ -388,7 +388,7 @@ fn take_failure(scene: &alife_world::HeadlessWorld, id: WorldEntityId, error: Ga
         GameAppShellError::Core(InvalidActionDecision)
             if scene.object_count() >= scene.ecology().config.max_world_objects =>
         {
-            "Island full. Drag loose items to the satchel."
+            "Island full. Store loose items in the satchel."
         }
         GameAppShellError::Core(InvalidBounds) => "Find some clear ground and try again.",
         GameAppShellError::Core(InvalidId)
@@ -828,7 +828,8 @@ mod tests {
             scene.take_stored_item(id, None).unwrap();
             assert_eq!(
                 take_hint(&scene, id),
-                offered.then_some("Click clear ground to set it down. Right-drag the ball, then release to roll.")
+                offered
+                    .then_some("Click clear ground to set it down. Shift + right-drag the ball, then release to roll.")
             );
             scene.store_held_item(id).unwrap();
         }
@@ -913,7 +914,7 @@ mod tests {
         for gift in gifts {
             let error = scene.take_stored_item(id, Some(at)).unwrap_err();
             let hint = take_failure(&scene, id, error.into());
-            assert_eq!(hint, "Island full. Drag loose items to the satchel.");
+            assert_eq!(hint, "Island full. Store loose items in the satchel.");
             assert!(hint.chars().count() <= MAX_HINT_CHARS);
             assert_eq!(scene.island_dressing_state().unwrap().satchel[&id.raw()], stored);
             assert!(scene.entity(id).is_none() && scene.player_held_object().is_none());

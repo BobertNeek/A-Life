@@ -4,6 +4,9 @@ use alife_core::Vec3f;
 use serde::Deserialize;
 use std::sync::OnceLock;
 
+/// Shared by the body, station clearance, hand grip and the awakening mesh.
+pub const CLAY_BALL_RADIUS: f32 = 0.18;
+
 #[derive(Debug, Deserialize)]
 pub struct IslandPlacement {
     pub id: String,

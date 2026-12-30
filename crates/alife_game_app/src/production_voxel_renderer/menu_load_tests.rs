@@ -202,6 +202,11 @@ mod quit_with_composer {
         frame(&mut app, &[KeyCode::Enter, KeyCode::Escape], false);
         check_draft(app.world_mut(), true);
         let mut state = app.world_mut().resource_mut::<MenuState>();
+        assert_eq!(state.screen, Screen::ConfirmQuit);
+        assert!(state.pending.is_none());
+        release(&mut state);
+        state.accessible_action = Some(Action::Quit);
+        key_frame(&mut state, &[]);
         assert_eq!(state.pending.take(), Some(Action::Quit));
         state.wait_for_quit("checkpoint.json".into(), alife_core::Tick(7));
         (app, window, entry)
@@ -335,6 +340,10 @@ mod quit_with_composer {
         let mut disconnected = input_app();
         disconnected.world_mut().resource_mut::<MenuState>().native_close_requested = true;
         handle_input(disconnected.world_mut());
+        assert_eq!(disconnected.world().resource::<MenuState>().screen, Screen::ConfirmQuit);
+        handle_input(disconnected.world_mut());
+        disconnected.world_mut().resource_mut::<MenuState>().pending = Some(Action::Quit);
+        handle_input(disconnected.world_mut());
         let state = disconnected.world().resource::<MenuState>();
         assert_eq!(state.rows(), &QUIT_STOPPED);
         assert!(state.pending.is_none());
@@ -423,7 +432,7 @@ fn native_close_allows_staying_while_a_save_is_pending_without_queuing_more_work
 
 #[cfg(feature = "gpu-runtime")]
 #[test]
-fn native_close_pauses_the_primary_window_and_retries_safely_even_without_focus() {
+fn native_close_pauses_the_primary_window_and_asks_again_even_without_focus() {
     use bevy::window::{ClosingWindow, WindowCloseRequested};
     let mut app = input_app();
     app.add_plugins(crate::bevy_shell::production_window_plugin(Window { focused: false, ..default() }))
@@ -442,7 +451,8 @@ fn native_close_pauses_the_primary_window_and_retries_safely_even_without_focus(
     assert!(app.world().get_entity(auxiliary).is_err());
     assert!(app.world().get::<ClosingWindow>(window).is_none());
     assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused);
-    assert_eq!(app.world_mut().resource_mut::<MenuState>().pending.take(), Some(Action::Quit));
+    assert_eq!(app.world().resource::<MenuState>().screen, Screen::ConfirmQuit);
+    assert!(app.world().resource::<MenuState>().pending.is_none());
     app.world_mut().resource_mut::<MenuState>().quit_failed(
         &mut ux(),
         QuitPersistence::Active,
@@ -456,14 +466,14 @@ fn native_close_pauses_the_primary_window_and_retries_safely_even_without_focus(
     assert!(app.should_exit().is_none());
     app.world_mut().write_message(WindowCloseRequested { window });
     frame(&mut app, &[], false);
-    assert_eq!(app.world().resource::<MenuState>().pending, Some(Action::Quit));
+    assert!(app.world().resource::<MenuState>().pending.is_none());
     assert!(app.world().get::<Window>(window).is_some());
     assert!(app.should_exit().is_none());
 }
 
 #[cfg(feature = "gpu-runtime")]
 #[test]
-fn native_close_while_holding_clears_hand_and_queues_paused_quit_even_without_focus() {
+fn native_close_while_holding_clears_hand_and_prompts_before_saving_even_without_focus() {
     use bevy::window::WindowCloseRequested;
     for focused in [true, false] {
         let mut app = input_app();
@@ -484,8 +494,8 @@ fn native_close_while_holding_clears_hand_and_queues_paused_quit_even_without_fo
         assert_eq!(app.world().resource::<ReaderRuns>().0, 0);
         assert!(app.world().resource::<Fvr05ProductionUxStateResource>().settings.paused);
         let state = app.world().resource::<MenuState>();
-        assert_eq!(state.screen, Screen::Main);
-        assert_eq!(state.pending, Some(Action::Quit));
+        assert_eq!(state.screen, Screen::ConfirmQuit);
+        assert!(state.pending.is_none());
         assert!(app.should_exit().is_none());
     }
 }
@@ -502,14 +512,15 @@ fn native_close_waits_for_load_and_never_confirms_a_destructive_prompt() {
     assert_ne!(state.pending, Some(Action::Quit));
     state.finish_load();
     assert!(key_frame(&mut state, &[]).opening);
-    assert_eq!(state.pending.take(), Some(Action::Quit));
+    assert_eq!(state.screen, Screen::ConfirmQuit);
+    assert!(state.pending.is_none());
     assert!(!state.native_close_requested);
     state.quit_failed(&mut ux(), QuitPersistence::Idle, "storage unavailable".into());
     state.selected = 2;
     state.native_close_requested = true;
     let outcome = key_frame(&mut state, &[KeyCode::Enter]);
     assert!(!outcome.discard_and_quit);
-    assert_eq!(state.pending, Some(Action::Quit));
+    assert!(state.pending.is_none());
 }
 
 #[test]

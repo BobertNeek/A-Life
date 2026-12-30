@@ -2,8 +2,8 @@
 use super::*;
 use alife_world::HeadlessWorld;
 
-const DRAG: &str = "Pear picked. Drag it near a creature or put it in the satchel.";
-const FIND: &str = "Pear picked. Find a nearby creature or drag the pear.";
+const DRAG: &str = "Pear picked. Click near a creature or click the satchel to store it.";
+const FIND: &str = "Pear picked. Find a nearby creature or right-click the pear.";
 const OFFER: &str = "Click the pear beside the satchel to offer it to this creature.";
 
 #[derive(Clone, Copy)]

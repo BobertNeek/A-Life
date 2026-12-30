@@ -118,13 +118,31 @@ pub(super) fn layout(
             l.add(
                 if game.cards { 300. } else { 160. },
                 15.,
-                154.,
+                if game.rules.transfer_accept.is_some() { 106. } else { 154. },
                 58.,
                 Shape::Tile,
-                Art::Choice { icon: "spark", label: label.clone() },
+                if game.rules.transfer_accept.is_some() {
+                    Art::Label(label.clone())
+                } else {
+                    Art::Choice { icon: "spark", label: label.clone() }
+                },
                 tool(Cmd::FinishAlternate),
                 tip,
                 true,
+            );
+        }
+        if let Some((label, tip)) = &game.rules.transfer_accept {
+            let start = if game.cards { 300. } else { 160. };
+            l.add(
+                start + if game.rules.alternate_accept.is_some() { 110. } else { 0. },
+                15.,
+                64.,
+                58.,
+                Shape::Tile,
+                Art::Label(label.clone()),
+                tool(Cmd::FinishTransfer),
+                tip,
+                false,
             );
         }
         let finish_tip = if let Some(tip) = t.accept_tip.as_deref() {

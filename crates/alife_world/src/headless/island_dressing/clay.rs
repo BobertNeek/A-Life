@@ -13,7 +13,7 @@ fn blend(a: &CreatureBlueprint, b: &CreatureBlueprint, seed: u64) -> CreatureBlu
 }
 
 const STUDIO_BALL_REACH: f32 = 0.45;
-const CLAY_BALL_RADIUS: f32 = 0.27;
+use crate::island_dressing::CLAY_BALL_RADIUS;
 
 fn mix_studio_seed(mut seed: u64) -> u64 {
     seed = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -207,6 +207,25 @@ impl HeadlessWorld {
         }
         // A crowded station must never stack balls or move one into the adjacent building.
         None
+    }
+
+    /// Hand the exact carried ball directly to a station. Keep the grip and
+    /// last valid ground if no seat exists, even when aiming through a roof.
+    pub fn dock_held_clay(&mut self, id: WorldEntityId, piece: u64) -> bool {
+        if self.player_held_object() != Some(id)
+            || !self
+                .island_dressing_state()
+                .and_then(|s| s.eggs.get(&id.raw()))
+                .is_some_and(|e| e.hatch_at != Tick::ZERO)
+        {
+            return false;
+        }
+        let held = self.player_hold.take();
+        if self.load_station_ball(id, piece) {
+            return true;
+        }
+        self.player_hold = held;
+        false
     }
 
     /// Validate a completed Studio or Kiln piece, safely move an eligible unheld
@@ -653,8 +672,14 @@ mod tests {
         assert_eq!(w.island_dressing_state().unwrap().editing_ball, None);
         w.objects.get_mut(&ball.raw()).unwrap().carried_by = None;
 
-        // Load onto completed Studio: moves, reserves, edits form, rejects firing.
-        assert!(w.load_station_ball(ball, studio_id));
+        // A missed hand-off keeps the same ball. A roof click hands it over directly.
+        assert_eq!(w.entity(ball).unwrap().radius, 0.18);
+        w.begin_player_hold(ball).unwrap();
+        assert!(!w.dock_held_clay(ball2, studio_id));
+        assert!(!w.dock_held_clay(ball, forming_studio_id));
+        assert_eq!(w.player_held_object(), Some(ball));
+        assert!(w.dock_held_clay(ball, studio_id));
+        assert_eq!(w.player_held_object(), None);
         assert_eq!(w.island_dressing_state().unwrap().editing_ball, Some(ball));
         assert_eq!(w.entity(ball).unwrap().grounded_physical.velocity, Vec3f::ZERO);
         assert!(w.ball_at_studio(ball));
@@ -747,7 +772,7 @@ mod tests {
         assert!(!w.ball_at_kiln(ball_b));
         let pos_a = w.entity(ball_a).unwrap().position;
         let pos_b = w.entity(ball_b).unwrap().position;
-        assert!((pos_a.x - pos_b.x).hypot(pos_a.z - pos_b.z) >= 0.54);
+        assert!((pos_a.x - pos_b.x).hypot(pos_a.z - pos_b.z) >= 2. * CLAY_BALL_RADIUS);
         assert!(w.reserve_clay_ball(None));
 
         // Load both balls onto the flush Kiln: both are fireable, neither overlaps nor drifts into the Studio.
@@ -762,7 +787,7 @@ mod tests {
         assert!(!w.ball_at_studio(ball_b));
         let kpos_a = w.entity(ball_a).unwrap().position;
         let kpos_b = w.entity(ball_b).unwrap().position;
-        assert!((kpos_a.x - kpos_b.x).hypot(kpos_a.z - kpos_b.z) >= 0.54);
+        assert!((kpos_a.x - kpos_b.x).hypot(kpos_a.z - kpos_b.z) >= 2. * CLAY_BALL_RADIUS);
         assert!(w.fire_clay_ball(ball_b).unwrap());
     }
 
@@ -912,7 +937,7 @@ mod tests {
             assert_ne!(ball, ball2, "{label}");
             let pos1 = w.entity(ball).unwrap().position;
             let pos2 = w.entity(ball2).unwrap().position;
-            assert!((pos1.x - pos2.x).hypot(pos1.z - pos2.z) >= 0.54, "{label}");
+            assert!((pos1.x - pos2.x).hypot(pos1.z - pos2.z) >= 2. * CLAY_BALL_RADIUS, "{label}");
             assert_eq!(w.island_dressing_state().unwrap().eggs[&ball.raw()].form.as_ref(), Some(&bp), "{label}");
             assert_eq!(w.island_dressing_state().unwrap().eggs[&ball2.raw()].form.as_ref(), Some(&bp2), "{label}");
             assert_ne!(

@@ -18,16 +18,8 @@ type Finish = std::collections::BTreeMap<u32, u8>;
 #[derive(Resource, Clone, Default)]
 struct ClosingPath(Arc<std::sync::OnceLock<Finish>>);
 
-fn observe_close(
-    menu: Res<MenuState>,
-    tick: Res<ClosingTick>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    mut exit: MessageWriter<AppExit>,
-) {
+fn observe_close(menu: Res<MenuState>, tick: Res<ClosingTick>, mut exit: MessageWriter<AppExit>) {
     if let Some(QuitRequest::Checkpoint { tick: requested, .. }) = &menu.quit {
-        if tick.0.load(Ordering::Relaxed) == 0 {
-            assert!(mouse.just_released(MouseButton::Left), "close missed the end of the drag");
-        }
         tick.0.store(requested.raw(), Ordering::Relaxed);
     } else if matches!(menu.screen, Screen::QuitFailed | Screen::QuitStopped) {
         exit.write(AppExit::error());
@@ -77,13 +69,24 @@ fn exercise(session: &Path, reload: bool) {
         let restored = world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world().village_snapshot();
         assert_eq!(restored.terrain.finish, expected_path);
         eprintln!("Restored all four Standard2048 founders at native close tick {expected}.");
-        return;
+    } else {
+        assert_eq!(tick, 0);
     }
-    assert_eq!(tick, 0);
     let mut win = world.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(world).unwrap();
     win.visible = false;
     win.focused = false;
     win.mode = bevy::window::WindowMode::Windowed;
+    if reload {
+        // Advance the restored world, then decline to save. The last explicit
+        // checkpoint must remain byte-identical after the window has closed.
+        let saved = std::fs::read(&path).unwrap();
+        let discarded = held_recovery::install_discard(&mut app, tick);
+        assert!(app.run().is_success());
+        assert!(discarded.load(Ordering::Relaxed));
+        assert!(std::fs::read(&path).unwrap() == saved, "discard replaced the explicit save");
+        eprintln!("Quit without saving preserved the original checkpoint.");
+        return;
+    }
     let closing = ClosingTick::default();
     let path_at_press = ClosingPath::default();
     held_recovery::install_shaper_close(&mut app);
@@ -198,6 +201,7 @@ mod held_recovery {
         button: Option<MouseButton>,
         keys: Vec<KeyCode>,
         request_native_close: bool,
+        discard: Option<Arc<AtomicBool>>,
     }
 
     impl Controls {
@@ -473,7 +477,30 @@ mod held_recovery {
         mut controls: ResMut<Controls>,
         primary: Single<Entity, With<PrimaryWindow>>,
         mut messages: MessageWriter<WindowCloseRequested>,
+        menu: bevy::prelude::Res<MenuState>,
+        buttons: Query<(Entity, &super::super::MenuButton)>,
+        mut requests: MessageWriter<bevy::a11y::ActionRequest>,
     ) {
+        // Only the second, restored session chooses to discard.
+        if menu.screen == Screen::ConfirmQuit && !menu.release_gate {
+            assert!(menu.pending.is_none() && menu.quit.is_none());
+            let choice = if let Some(done) = &controls.discard {
+                done.store(true, Ordering::Relaxed);
+                super::super::Action::DiscardAndQuit
+            } else {
+                super::super::Action::Quit
+            };
+            let (target, _) = buttons
+                .iter()
+                .find(|(_, btn)| btn.screen == Screen::ConfirmQuit && btn.action == choice)
+                .expect("explicit quit choice");
+            requests.write(bevy::a11y::ActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: accesskit::NodeId(target.to_bits()),
+                data: None,
+            }));
+        }
         if controls.request_native_close {
             controls.request_native_close = false;
             messages.write(WindowCloseRequested { window: *primary });
@@ -486,6 +513,28 @@ mod held_recovery {
         assert!(!w.visible);
         w.focused = false;
         w.set_cursor_position(None);
+    }
+
+    pub(super) fn install_discard(app: &mut App, tick: u64) -> Arc<AtomicBool> {
+        let done = Arc::new(AtomicBool::new(false));
+        app.insert_resource(MenuState::default())
+            .insert_resource(Controls { focused: true, discard: Some(done.clone()), ..default() })
+            .add_systems(First, send_input.before(PickingSystems::Input))
+            .add_systems(PreUpdate, send_held_native_close.before(native_close::collect_requests))
+            .add_systems(
+                Update,
+                (move |w: &mut World, mut sent: Local<bool>| {
+                    assert!(w.resource::<MenuState>().quit.is_none(), "discard queued a save");
+                    if !*sent && runtime(w).world().tick().raw() >= tick + 4 {
+                        w.resource_mut::<Controls>().request_native_close = true;
+                        *sent = true;
+                    }
+                })
+                .after(ProductionVoxelPresentationSet::Input)
+                .before(ProductionVoxelPresentationSet::LiveGpuTick),
+            )
+            .add_systems(Last, clear_virtual_focus);
+        done
     }
 
     // Share the hidden-window input and camera helpers with the held-newborn test.
@@ -1921,7 +1970,7 @@ mod held_recovery {
                 }
                 Refusal => {
                     assert!(paused(w) && tick == expected.tick);
-                    if menu.screen == Screen::QuitSaving || menu.release_gate {
+                    if matches!(menu.screen, Screen::ConfirmQuit | Screen::QuitSaving) || menu.release_gate {
                         return;
                     }
                     assert_eq!(menu.screen, Screen::QuitFailed);

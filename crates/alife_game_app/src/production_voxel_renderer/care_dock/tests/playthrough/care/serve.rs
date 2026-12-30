@@ -242,7 +242,7 @@ impl Walk {
                 assert!(
                     w.query::<(&Text, &InheritedVisibility)>().iter(w).any(|(text, visible)| visible.get()
                         && text.0.starts_with("Lantern pear · Fresh · 1 bite left · Resume to watch")
-                        && text.0.contains("Hold and drag")
+                        && text.0.contains("Right-click to pick up")
                         && text.0.contains("satchel")),
                     "Fieldglass did not report the remaining pear"
                 );

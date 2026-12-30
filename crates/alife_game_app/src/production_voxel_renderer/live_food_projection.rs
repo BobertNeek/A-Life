@@ -9,9 +9,9 @@ mod botany;
 #[derive(Component)]
 pub(super) struct LiveCareObject(pub(super) WorldEntityId);
 #[cfg(feature = "production-voxel-frontend")]
-pub(super) const CLAY_OFFSET: f32 = -0.03;
+pub(super) const CLAY_OFFSET: f32 = CLAY_RADIUS - 0.30;
 #[cfg(feature = "production-voxel-frontend")]
-pub(super) const CLAY_RADIUS: f32 = 0.27;
+pub(super) const CLAY_RADIUS: f32 = alife_world::island_dressing::CLAY_BALL_RADIUS;
 #[derive(Component)]
 pub(super) struct CareArt {
     asset: &'static str,

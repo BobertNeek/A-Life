@@ -12,6 +12,7 @@ pub(super) struct Stage {
     roots: BTreeMap<u64, (Entity, String)>,
     ghost: Option<(Entity, String)>,
     ring: Option<Entity>,
+    pads: BTreeMap<u64, Option<Entity>>,
     load: Option<Entity>,
     pub(super) village: Option<Arc<Village>>,
     colors: Vec<Handle<StandardMaterial>>,
@@ -238,6 +239,9 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
         .map(|t| t.0.surface().clone())
     else {
         if let Some(mut stage) = world.remove_resource::<Stage>() {
+            for pad in stage.pads.values_mut() {
+                clear_marker(world, pad);
+            }
             clear_marker(world, &mut stage.ring);
             clear_marker(world, &mut stage.load);
         }
@@ -356,6 +360,39 @@ fn project_with(world: &mut World, asset: impl Fn(&mut World, &Piece) -> Option<
         }
     }
     stage.nursery.finish_frame();
+    // A temporary pottery-wheel target at each finished Studio. Use the same
+    // rotated door and terrain as the pointer, even between worker frames.
+    use hearthling::ferracotta::kiln;
+    let carrying =
+        world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() && h.carrying_clay);
+    let studios = stage.village.as_deref().filter(|_| carrying);
+    stage.pads.retain(|id, slot| {
+        let keep =
+            studios.is_some_and(|v| v.pieces.get(id).is_some_and(|p| p.kind == "studio" && v.progress(*id) >= 1.));
+        if !keep {
+            clear_marker(world, slot);
+        }
+        keep
+    });
+    if let Some(v) = studios {
+        for (&id, p) in &v.pieces {
+            if p.kind != "studio" || v.progress(id) < 1. {
+                continue;
+            }
+            let center = kiln::studio_pad(p);
+            let at = Vec3::new(center.x, s.bed_height(center.x, center.y).unwrap_or_default(), center.y);
+            let radius = kiln::DROP_RADIUS;
+            let geometry = Geometry::Ring { surface: Surface(Arc::downgrade(&s)), at, radius, ramp: None, piece: None };
+            show_marker(
+                world,
+                stage.pads.entry(id).or_default(),
+                geometry,
+                &stage.colors[6],
+                Transform::default(),
+                || outline(&s, at, None, radius, None),
+            );
+        }
+    }
     let t = world.resource::<Tray>();
     let visible = t.open
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
