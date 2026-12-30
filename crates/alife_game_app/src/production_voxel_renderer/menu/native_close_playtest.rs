@@ -37,6 +37,9 @@ fn exercise(session: &Path, reload: bool) {
     let path = launch.canonical_new_game_save_path().unwrap();
     let assets = session.join("assets");
     if reload {
+        // The close dialog persists a paused UI. Use fresh presentation settings
+        // so this run can advance beyond the saved tick before choosing Discard.
+        launch.ui_settings_path = Some(session.join("reopened-ui.json"));
         launch.world_source = crate::ProductionWorldSource::LoadExisting;
         launch.app_launch.save_path = path.clone();
     } else {
