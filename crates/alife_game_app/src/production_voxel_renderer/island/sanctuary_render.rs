@@ -108,7 +108,7 @@ fn outside_shadow_range(p: Vec3, focus: Vec2) -> bool {
     p.xz().distance_squared(focus) > 3025.
 }
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub(super) struct Dressing {
     active: BTreeMap<usize, (Entity, usize)>,
     models: BTreeMap<String, [Handle<WorldAsset>; 3]>,
@@ -116,7 +116,7 @@ pub(super) struct Dressing {
     focus: Vec2,
     pending: Vec<DressingRequest>,
     settled_rain: Option<bool>,
-    village: Option<std::sync::Arc<alife_world::Village>>,
+    pub(super) village: Option<std::sync::Arc<alife_world::Village>>,
     buildings: BTreeMap<Building, Vec3f>,
 }
 impl Dressing {
@@ -162,23 +162,17 @@ pub(super) fn start(world: &mut World, terrain: &alife_world::WorldTerrain) {
         }
     }
     #[cfg(feature = "gpu-runtime")]
-    let dressed = world
+    let dressing = world
         .get_non_send::<ProductionGpuBrainRuntimeResource>()
-        .is_some_and(|r| r.runtime.world().island_dressing_state().is_some());
+        .and_then(|r| r.runtime.world().island_dressing_state())
+        // Seed only the village. The first building sync still has to move lights and rain.
+        .map(|state| Dressing { village: state.village.clone(), ..default() });
     #[cfg(not(feature = "gpu-runtime"))]
-    let dressed = false;
-    if dressed {
+    let dressing: Option<Dressing> = None;
+    let dressed = dressing.is_some();
+    if let Some(dressing) = dressing {
+        world.insert_resource(dressing);
         foliage::distant_canopy(world);
-        world.insert_resource(Dressing {
-            active: BTreeMap::new(),
-            models: BTreeMap::new(),
-            next_update: 0.,
-            focus: Vec2::ZERO,
-            pending: Vec::new(),
-            settled_rain: None,
-            village: None,
-            buildings: default(),
-        });
     } else {
         world.remove_resource::<Dressing>();
     }
@@ -983,4 +977,44 @@ fn opening_streaming_attaches_ready_scenes_and_restores_budget_after_streaming()
     let d = world.resource::<Dressing>();
     assert_eq!(d.active.len(), total_ready + 2 * SCENES_PER_FRAME);
     assert_eq!(d.pending.len(), 4);
+}
+
+#[test]
+fn first_canopy_build_uses_restored_clearings_before_dressing_is_ready() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<foliage::FoliageMaterial>();
+    let world = app.world_mut();
+    foliage::start(world, Handle::default(), Vec4::ONE);
+    let before = world.resource::<Assets<Mesh>>().len();
+    let rows = island_dressing();
+    let pine = rows.iter().position(|r| r.kind == "highland_pine").unwrap();
+    let mut village = alife_world::Village::default();
+    village.cleared.extend((0..rows.len()).filter(|&i| i != pine));
+    world.insert_resource(Dressing {
+        active: BTreeMap::new(),
+        models: BTreeMap::new(),
+        next_update: 0.,
+        focus: Vec2::ZERO,
+        pending: Vec::new(),
+        settled_rain: None,
+        village: Some(std::sync::Arc::new(village)),
+        buildings: default(),
+    });
+
+    foliage::distant_canopy(world);
+    assert!(!world.resource::<Dressing>().initial_scenes_attached());
+    let meshes = world.resource::<Assets<Mesh>>();
+    assert_eq!(meshes.len(), before + 1, "only the surviving pine needs a batch");
+    let [x, _, z] = rows[pine].position;
+    let mut forest = world.query::<(&Name, &Mesh3d)>();
+    let (_, handle) =
+        forest.iter(world).find(|(name, _)| name.as_str() == "Distant island forest highland-pine").unwrap();
+    let mesh = world.resource::<Assets<Mesh>>().get(&handle.0).unwrap();
+    let Some(bevy::mesh::VertexAttributeValues::Float32x2(roots)) = mesh.attribute(Mesh::ATTRIBUTE_UV_1) else {
+        panic!("missing canopy roots");
+    };
+    assert!(!roots.is_empty() && roots.iter().all(|root| *root == [x, z]));
 }

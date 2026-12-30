@@ -115,7 +115,8 @@ impl MeadowCover {
 #[derive(Component)]
 struct Forest;
 pub(super) fn distant_canopy(world: &mut World) {
-    refresh_forest(world, None);
+    let village = world.get_resource::<sanctuary_render::Dressing>().and_then(|d| d.village.clone());
+    refresh_forest(world, village.as_deref());
 }
 pub(super) fn refresh_forest(world: &mut World, village: Option<&alife_world::Village>) {
     if !world.contains_resource::<WindMaterials>() {
