@@ -1,6 +1,6 @@
 # Brain Scaling, World Epochs & Developmental Plasticity Plan
 
-> **Document role:** Strategic order-of-operations and architectural intent for multi-tier brain scaling (`Standard2048 → Large4096 → Cognitive32768 / Student131k → Ascended1M / Ascended5M`), live-world evolutionary epochs, inter-layer hooks, and developmental synaptogenesis/pruning. The exact `N2048` chemical-to-behavior API and `n288..n303` relay bank live in [NEUROCHEMICAL_CONTRACT.md](NEUROCHEMICAL_CONTRACT.md); current implementation state lives in [STATUS.md](STATUS.md); measured outcomes live in [EVIDENCE.md](EVIDENCE.md); organism-level design intent lives in the [controlling architecture](architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md).
+> **Document role:** Strategic order-of-operations and architectural intent for multi-tier brain scaling (`Standard2048 → Large4096 → Cognitive32768 / Student131k → Ascended1M / Ascended5M`), live-world evolutionary epochs, inter-layer hooks, and developmental synaptogenesis/pruning. The `N2048` chemical input map and `n288..n303` relay bank live in [NEUROCHEMICAL_CONTRACT.md](NEUROCHEMICAL_CONTRACT.md); current implementation state lives in [STATUS.md](STATUS.md); measured outcomes live in [EVIDENCE.md](EVIDENCE.md); organism-level design intent lives in the [controlling architecture](architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md).
 
 ## 1. Layered Brain Model ("Geological Strata")
 

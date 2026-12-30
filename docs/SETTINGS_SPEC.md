@@ -145,11 +145,11 @@ Controls HUD visibility, opacity, UI scale, speech subtitles, and the live perfo
 | **Care Dock** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `care_dock::DockRoot` visibility |
 | **Menu & Shutter Buttons** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | Corner menu button & field camera shutter button visibility |
 | **Creature Focus Lantern** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | `Fvr04ProductionCreatureWorldLabel` visibility |
-| **Subtitles** | Dropdown | `Off`, `Speech Only`, `Full + Translation` | `Full + Translation` | Live Preview | Low / Low / Low | Subtitle Banner & `ProductionConversationLineageUiState` |
+| **Subtitles** | Dropdown | `Off`, `Speech Only`, `Full + Translation` | `Speech Only` | Live Preview | Low / Low / Low | Subtitle Banner & `ProductionConversationLineageUiState` |
 | **Speech Frequency** | Dropdown | `Off`, `Sparse`, `Normal`, `Frequent` | `Normal` | Live Preview | Low / Low / Low | `NarrationDisplayFrequency` sync |
 | **Subtitle Text Size** | Dropdown | `Small`, `Medium`, `Large`, `Extra Large` | `Medium` | Live Preview | Low / Low / Low | Subtitle Banner font size |
 | **Subtitle Background Opacity** | Slider | `0%` to `100%` | `60%` | Live Preview | Low / Low / Low | Subtitle Banner background alpha |
-| **Subtitle Speaker Names** | Toggle | `Off`, `On` | `On` | Live Preview | Low / Low / Low | Prefixes speaker name colored with `ink::Crest` |
+| **Subtitle Speaker Names** | Toggle | `Off`, `On` | `Off` | Live Preview | Low / Low / Low | Prefixes speaker name colored with `ink::Crest` |
 | **Subtitle Text Color** | Dropdown | `Porcelain`, `White`, `Yellow`, `Cyan`, `Green` | `Porcelain` | Live Preview | Low / Low / Low | Subtitle Banner text color |
 | **Performance Overlay** | Dropdown | `Off`, `FPS Only`, `Detailed` | `Off` | Live Preview | Low / Low / Low | Real-time FPS, frame time ms, CPU %, RAM MB, GPU, tick overlay |
 | **Overlay Position** | Dropdown | `Top-Left`, `Top-Right`, `Bottom-Left`, `Bottom-Right` | `Top-Right` | Live Preview | Low / Low / Low | Performance Overlay anchor corner respecting safe area |

@@ -193,6 +193,8 @@ When used, they still obey applicable identity, integrity, and authority boundar
 
 ### Build on inherited instincts
 
+**Genetics creates tendencies. Chemistry creates urgency. Experience shapes preferences. The creature makes decisions. The world determines consequences.**
+
 **AOA-GOAL-008.** Train Standard2048 founders to survive and reproduce independently. Train strong instincts as reusable skills. Chemistry determines how urgent a need feels. Experience teaches the animal where, when and how to use those skills to meet the need. Protect useful reflexes while investigating specific harmful responses against matched controls.
 
 Design the world and the player's tools around those skills. A hungry animal might follow the scent of ripe fruit to an orchard. Returning before the fruit ripens could show that it remembers where to forage. A hearth can relieve cold and make a hot animal less comfortable. The same place can be useful at one time and worth avoiding at another.

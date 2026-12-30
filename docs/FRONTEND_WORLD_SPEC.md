@@ -26,7 +26,7 @@ Do **not** treat earlier prototype art or UI decisions in the repo as sacred. Fo
    - **Throw out** dull muddy `emberstone.glb` → replace with unmistakably hot **Glowing Magma-Seam Hearth/Volcanic Stones** (real pulsing orange-red embers + rising heat shimmer + faint smoke wisps).
    - **Throw out** weird vertical `orchard-fruit.glb` → replace with unmistakable, appetizing natural foods (apples, pears, berries, carrots/roots, melons, acorns, mushrooms, critters).
    - **Drop over-engineered gimmicks** like `OrchardCourt` (`aisle`/`landing`/`rims`), `Fieldglass (Z)` empty-husk telescope mode, and `wick_pot` boilerplate unless refactored into simple, intuitive natural interactions.
-4. **Replace the bare flat olive ground look:** Never ship sparse stick-bushes on a blurry green floor. Every region must have layered wind-swaying grass, wildflowers, ferns, ground litter, dappled tree shadows, smooth terrain texture blending, and warm golden sunlight + atmospheric depth.
+4. **Give each region its own character.** Let terrain, exposure, weather and the time of day guide ground cover and light. A windswept ridge can be as distinctive as a sheltered meadow.
 
 ### Strictly Forbidden Gameplay & UX Anti-Patterns
 - Avoid repeated descriptions, walls of text and long tutorial popups.
@@ -51,7 +51,7 @@ A player skill tree and a player shop are ideas to explore. Neither is a planned
 - **Live Title Backdrop:** On launch, the camera orbits gently over the sunlit Sanctuary Valley (live rendered island with swaying trees, sparkling river, and drifting clouds).
 - **Clean Menu Rail (warm parchment/timber theme, short button labels):**
   - **Continue** — Immediately loads the most recent save (hidden if none exist).
-  - **Worlds** — Visual Save-Slot Shelf (up to 6 worlds). Each card shows: latest Photo Camera snapshot (or valley preview), World Day, living Hearthling count, cameo portraits of residents, and Load / Duplicate / Delete buttons. Failed loads show a clear warning and **never** corrupt or overwrite live state.
+  - **Worlds** — Visual Save-Slot Shelf. Each card shows: latest Photo Camera snapshot (or valley preview), World Day, living Hearthling count, cameo portraits of residents, and Load / Duplicate / Delete buttons. Failed loads show a clear warning and **never** corrupt or overwrite live state.
   - **New World** — Simple, visual sanctuary setup:
     - World Seed (randomize icon or custom seed)
     - Starting Hearthlings (`1–6`, default `3`)
@@ -132,7 +132,7 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 
 ## 3. Redesigned Handcrafted Island Map (`island-v2.bin`) & All 14 Locations
 
-**Replace `island-v1.bin` completely.** Sculpt a brand-new, organically eroded **`900 m × 900 m`** island (`X ∈ [-450, +450]`, `Z ∈ [-450, +450]`, `water_level = 0.0`, max elevation `~145 m`) so every single square meter feels dense, intentional, cozy, and playable—with **zero knife-cut trenches**, **zero spiky `abs(sin)` fins**, **zero empty green pancakes**, and **100% natural, navigable slopes** linking every biome!
+The proposed `island-v2.bin` is a `900 m × 900 m` island (`X ∈ [-450, +450]`, `Z ∈ [-450, +450]`, `water_level = 0.0`, max elevation `~145 m`). Use natural slopes and readable routes between biomes. Vary the density of vegetation with the terrain.
 
 ### 3.1 ASCII Master Map (`island-v2.bin`, North = `-Z`, South = `+Z`, West = `-X`, East = `+X`)
 
@@ -284,9 +284,9 @@ One full island day = **16 real-time minutes at `1×` speed** (`19,200` ticks at
 
 ## 4. Landscape Materials, Visual Richness & Ground Detail Standards
 
-### 4.1 Visual Richness Bar (Never Ship an Empty Green Plane!)
+### 4.1 Ground detail
 - **Lighting & Sky:** Warm golden directional sun following the real diurnal arc, soft turquoise-to-warm-cream horizon sky gradient, gentle atmospheric distance haze (makes the island feel vast and painterly), soft contact shadows under every creature/object/stone, warm glowing point lights on hearths/lanterns/emberstones at dusk & night.
-- **Ground Density:** At creature eye height (`~0.9 m`), the player should NEVER see bare flat texture polygons. Every meadow/woodland/nursery area blends rich ground pigment + micro-normal detail + instanced wind-swaying grass tufts, clover, wildflowers, ferns, pebbles, fallen leaves, and root flares.
+- **Ground cover.** Check the view at creature height. For example, a woodland floor might show leaf litter and exposed roots, while a shoreline might show sand and bare rock.
 - **Single-Pass Terrain Performance:** Keep the efficient single-pass terrain material strategy (heightfield-aligned 3-LOD chunk meshes + catchment-based macro pigment + tiled close micro-detail normal/roughness) so `50 @ 20 FPS` holds easily on RTX 3050.
 
 ### 4.2 Complete Ground Surface Catalog (16 Materials)
@@ -406,11 +406,11 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
 8. **Singing Stepping-Stone Circle** *(Causal Puzzle Prop — Sunlit Meadow & Orchard)* — 5 recessed mossy stone plates that chime musical notes when stepped on OR weighted with a carried ball/stone!
 
 ### Care, Shelter, Gardening & World Tools
-9. **Woven Nest Bed** *(Placeable Soft Bed, up to 10)* — Thick cozy woven-reed and moss cushion; visibly compresses when a Hearthling curls inside; boosts sleep restfulness and warmth.
-10. **Hearth & Camp Lantern** *(Placeable Warmth Beacon, up to 10)* — Warm forged-iron & amber-glass lantern on a low timber post; lights automatically at dusk and creates a `6 m` warm dry microclimate.
+9. **Woven Nest Bed** *(Placeable Soft Bed)* — Thick cozy woven-reed and moss cushion; visibly compresses when a Hearthling curls inside; boosts sleep restfulness and warmth.
+10. **Hearth & Camp Lantern** *(Placeable Warmth Beacon)* — Warm forged-iron & amber-glass lantern on a low timber post; lights automatically at dusk and creates a `6 m` warm dry microclimate.
 11. **Carved Stone Dew-Bowl** *(Decorative Stone Basin)* — A shallow, mossy stone basin decorates the sanctuary.
 12. **Studio** and **Kiln** are independently movable. Edit a clay ball in the Studio and load it into the Kiln to fire it.
-13. **Garden Bed & Hand Watering Can / Seed Pouch** *(Up to 16 beds island-wide)* — Plant **Lantern Pears**, **Sweet-Roots**, or **Honey-Melons** on valid soil (`U`), water once to accelerate growth, and physically pick ripe produce straight into the world or Hand.
+13. **Garden Bed & Hand Watering Can / Seed Pouch** — Plant **Lantern Pears**, **Sweet-Roots**, or **Honey-Melons** on valid soil (`U`), water once to accelerate growth, and physically pick ripe produce straight into the world or Hand.
 14. **Glowing Volcanic Emberstone** *(Thermal Hazard — Outer Biomes)* — Dark volcanic basalt cracked with pulsing orange-red embers, rising heat shimmer, and faint smoke. Small loose ones can be lifted by the Hand to clear walkways (brief sizzling-finger recoil!).
 15. **Trail Cairn / Wooden Signpost** *(Player Navigation Markers)* — Placeable mossy stacked-stone cairns so players can mark favorite groves, crossings, or outposts.
 16. **Lineage Shrine & Memorial Blossom Stones** — Mossy carved Nursery arch opening the **Kinship Family Tree (`Y`)** & **Breed Promotion** ritual; individual quiet flowering stones marking where elders passed.
@@ -465,9 +465,9 @@ Every item below looks **natural, warm, and tactile** (zero plastic sci-fi rings
 
 ---
 
-## 10. Phased Implementation & Visual Quality Checklist for Astra
+## 10. Implementation and visual review
 
-Build in order. Every phase must pass `scripts/check.ps1`, `scripts/check_core_boundaries.ps1`, save/load round-trip tests, **and** a live rendered visual inspection (no bare green planes, no cryptic UI, no floating props).
+Choose checks that exercise the change. For example, inspect a layout in the game or reopen a newly saved world after changing persistence. The phases below group related ideas.
 
 ### Phase 1 — Sculpt `island-v2.bin` & Complete 14-Zone Natural World
 - [ ] Replace `island-v1.bin` with handcrafted organic `900 m × 900 m` `island-v2.bin` (crescent south bay, central Emerald Lake, winding Silver-Run River, natural foothills, eroded Eagle Crest peak—ZERO knife-cut trenches or `abs(sin)` fins) and bake matching single-pass 3-LOD terrain + geology maps.
