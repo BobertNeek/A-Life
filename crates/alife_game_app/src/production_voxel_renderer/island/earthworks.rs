@@ -184,15 +184,22 @@ fn trim(mesh: &Mesh, tf: &GlobalTransform, s: &TerrainSurface, water: bool) -> O
     let Attr::Float32x3(pts) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else { return None };
     let indices: Vec<_> = mesh.indices().map(|i| i.iter().collect()).unwrap_or_else(|| (0..pts.len()).collect());
     let mut keep = vec![];
-    for tri in indices.as_chunks::<3>().0 {
-        let p = tf.transform_point((Vec3::from(pts[tri[0]]) + Vec3::from(pts[tri[1]]) + Vec3::from(pts[tri[2]])) / 3.);
-        let k = grid::at(p.x, p.z);
-        if if water {
-            !s.flood().depth.contains_key(&k)
-        } else {
-            !s.relief().finish.contains_key(&k) && !s.relief().heights.contains_key(&k)
-        } {
-            keep.extend(tri.iter().map(|&i| i as u32));
+    // The surface-detail export stores each blade or pebble as a contiguous
+    // run of connected triangles. Never leave the tip when its base is cut.
+    // Water is a continuous sheet and still clips one triangle at a time.
+    let triangles = indices.as_chunks::<3>().0;
+    for piece in triangles.chunk_by(|a, b| !water && a.iter().any(|i| b.contains(i))) {
+        let touched = piece.iter().any(|&[a, b, c]| {
+            let p = tf.transform_point((Vec3::from(pts[a]) + Vec3::from(pts[b]) + Vec3::from(pts[c])) / 3.);
+            let k = grid::at(p.x, p.z);
+            if water {
+                s.flood().depth.contains_key(&k)
+            } else {
+                s.relief().finish.contains_key(&k) || s.relief().heights.contains_key(&k)
+            }
+        });
+        if !touched {
+            keep.extend(piece.as_flattened().iter().map(|&i| i as u32));
         }
     }
     (keep.len() != indices.len()).then(|| mesh.clone().with_inserted_indices(Indices::U32(keep)))
@@ -310,6 +317,80 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
 mod tests {
     use super::*;
     use alife_world::{create_canonical_new_game, shaping::Brush, CanonicalNewGameConfig, Shape};
+
+    #[test]
+    fn lowering_a_flagstone_path_removes_the_whole_blade_and_undo_restores_it() {
+        let config = CanonicalNewGameConfig::phase3(20261209, 4).unwrap();
+        let f = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let mut w = create_canonical_new_game(&config, &f).unwrap().world;
+        w.enable_island_v2_for_new_game().unwrap();
+        let k = grid::cell(48, 181);
+        let [x, z] = grid::point(k);
+        let start = grid::point(k - 5);
+        let end = grid::point(k + 5);
+        w.shape_island(Shape::Path { tool: Brush::Stone, start, end, radius: 1.4 }).unwrap();
+        let before = w.terrain().unwrap().surface().bed_height(x, z).unwrap();
+
+        // Groundcover_5_6_meadow, vertices 234..=242 and a separate triangle
+        // outside the cut. Only the first two face centres fall in the brush.
+        let cover = Mesh::new(PrimitiveTopology::TriangleList, default())
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![
+                    [33.9149, 12.3068, 128.9684],
+                    [33.8994, 12.3099, 128.9778],
+                    [33.9407, 12.4176, 129.0013],
+                    [33.9139, 12.4236, 129.0164],
+                    [33.9657, 12.4779, 129.0563],
+                    [33.9423, 12.4831, 129.0686],
+                    [33.9831, 12.4768, 129.1088],
+                    [33.9696, 12.4797, 129.1156],
+                    [33.9929, 12.4547, 129.1519],
+                    [33.5509, 12.1906, 130.6056],
+                    [33.5487, 12.1910, 130.5999],
+                    [33.5236, 12.2591, 130.6098],
+                ],
+            )
+            .with_inserted_indices(Indices::U32(vec![
+                0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4, 4, 5, 7, 4, 7, 6, 6, 7, 8, 9, 10, 11,
+            ]));
+        let check = |w: &alife_world::HeadlessWorld, lowered: bool| {
+            let terrain = w.terrain().unwrap();
+            let s = terrain.surface();
+            let bed = s.bed_height(x, z).unwrap();
+            assert!((bed - if lowered { before - 0.45 } else { before }).abs() < 1e-5);
+            assert_eq!(s.relief().finish.get(&k), Some(&2));
+            let at = |[x, z]: [f32; 2]| alife_core::Vec3f::new(x, s.height(x, z).unwrap(), z);
+            assert!(terrain.resolve_move(at(start), at(end)).is_some());
+            let [_, Some(path), _, _] = paving::meshes(s) else { panic!("missing flagstone") };
+            let Some(Attr::Float32x3(pts)) = path.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
+            assert!(pts.iter().any(|&[u, y, v]| u == x && v == z && (y - bed - 0.026).abs() < 1e-5));
+            let trimmed = trim(&cover, &GlobalTransform::IDENTITY, s, false);
+            if lowered {
+                assert_eq!(trimmed.unwrap().indices().unwrap().iter().collect::<Vec<_>>(), [9, 10, 11]);
+            } else {
+                assert!(trimmed.is_none());
+            }
+        };
+        check(&w, false);
+        let undo = w
+            .shape_island(Shape::Paint {
+                tool: Brush::Lower,
+                center: [x, z],
+                radius: 1.9,
+                strength: 0.45,
+                softness: 0.65,
+                target: before,
+            })
+            .unwrap();
+        let redo = w.village_snapshot();
+        check(&w, true);
+        w.restore_village(undo).unwrap();
+        check(&w, false);
+        w.restore_village(redo).unwrap();
+        check(&w, true);
+    }
+
     #[test]
     fn edited_chunk_tracks_world_heights_and_painted_surfaces() {
         let config = CanonicalNewGameConfig::phase3(20261209, 4).unwrap();
