@@ -306,6 +306,28 @@ impl GpuClosedLoopBackend {
         self.exact_population_capture_metrics
     }
 
+    /// Check the complete ordered population against both the backend index
+    /// and occupied slots, including their generations. No GPU work is issued.
+    pub fn validate_exact_population_residents(
+        &self,
+        handles: impl ExactSizeIterator<Item = GpuBrainHandle>,
+    ) -> Result<(), ScaffoldContractError> {
+        if handles.len() != self.organisms.len() {
+            return Err(ScaffoldContractError::BrainOwnershipMismatch);
+        }
+        for (handle, resident) in handles.zip(self.organisms.values()) {
+            if handle != *resident {
+                return Err(ScaffoldContractError::BrainOwnershipMismatch);
+            }
+            self.validate_handle_backend(handle)?;
+            self.class_buckets
+                .get(&handle.class_id().raw())
+                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
+                .resident(handle)?;
+        }
+        Ok(())
+    }
+
     pub fn submit_exact_population_capture(
         &mut self,
         checkpoint_tick: Tick,
@@ -325,19 +347,7 @@ impl GpuClosedLoopBackend {
 
         // Complete preflight precedes encoder creation. A stale or foreign row
         // therefore cannot submit a partial population capture.
-        for handle in handles {
-            self.validate_handle_backend(*handle)?;
-            self.class_buckets
-                .get(&handle.class_id().raw())
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?
-                .resident(*handle)?;
-        }
-        let resident_handles = self.organisms.values().copied().collect::<Vec<_>>();
-        if resident_handles.len() != handles.len()
-            || resident_handles.iter().zip(handles).any(|(resident, requested)| resident != requested)
-        {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch);
-        }
+        self.validate_exact_population_residents(handles.iter().copied())?;
         let population_set_digest = population_set_digest(handles);
 
         // The exact resident set can be empty after the final death. Preserve

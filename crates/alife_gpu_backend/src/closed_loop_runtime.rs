@@ -3048,13 +3048,9 @@ impl GpuClosedLoopBackend {
         })
     }
 
-    /// Creates a fresh restore target on this backend's exact GPU context.
-    ///
-    /// The adapter, device, queue, hardware receipt, immutable kernel set, and
-    /// device-loss signal remain tied to this backend. Resident brains,
-    /// admission, generations, counters, and replay state are new and cannot
-    /// accept handles issued by the live backend.
-    pub fn new_staging_like_live(&self) -> Result<Self, ScaffoldContractError> {
+    /// Check the live device without polling it or mutating backend state.
+    /// The loss callback can fire while a CPU checkpoint worker owns the save.
+    pub fn ensure_live_device_ready(&self) -> Result<(), ScaffoldContractError> {
         self.require_production()?;
         #[cfg(feature = "gpu-tests")]
         if self.offline_software_training_test {
@@ -3063,6 +3059,17 @@ impl GpuClosedLoopBackend {
         if !matches!(self.state, GpuBackendState::Ready) || self.device_lost.load(Ordering::Acquire) {
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }
+        Ok(())
+    }
+
+    /// Creates a fresh restore target on this backend's exact GPU context.
+    ///
+    /// The adapter, device, queue, hardware receipt, immutable kernel set, and
+    /// device-loss signal remain tied to this backend. Resident brains,
+    /// admission, generations, counters, and replay state are new and cannot
+    /// accept handles issued by the live backend.
+    pub fn new_staging_like_live(&self) -> Result<Self, ScaffoldContractError> {
+        self.ensure_live_device_ready()?;
         let required = RequiredGpuDevice {
             hardware: self.hardware.clone(),
             adapter: self.adapter.clone(),
@@ -5601,6 +5608,12 @@ impl GpuClosedLoopBackend {
                 bucket.pipelines.force_pending_identity_mismatch_for_test(handle.slot, handle.generation);
             }
         }
+    }
+
+    /// Mirror the device callback without a dispatch or a session state transition.
+    #[cfg(feature = "gpu-tests")]
+    pub fn signal_device_loss_for_test(&self) {
+        self.device_lost.store(true, Ordering::Release);
     }
 
     #[cfg(feature = "gpu-tests")]
