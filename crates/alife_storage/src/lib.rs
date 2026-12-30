@@ -433,11 +433,26 @@ pub mod write_receipts {
     }
 }
 
+/// Separate registration and positioning from a single write, so callers
+/// can tell a setup failure from an error while writing the payload.
+/// Dropping the operation without calling it releases the writer.
+pub fn prepare_write_all<'a>(
+    path: &'a Path,
+    file: &'a mut File,
+) -> io::Result<impl FnOnce(&[u8]) -> io::Result<()> + 'a> {
+    let handle = &*file;
+    let mut writer = writer_inner(path, handle)?;
+    Ok(move |bytes: &[u8]| {
+        writer.write_all(bytes)?;
+        drop(writer);
+        #[cfg(feature = "write-receipts")]
+        write_receipts::record(path, handle, bytes);
+        Ok(())
+    })
+}
+
 pub fn write_all(path: impl AsRef<Path>, file: &mut File, bytes: &[u8]) -> io::Result<()> {
-    writer_inner(path.as_ref(), &mut *file)?.write_all(bytes)?;
-    #[cfg(feature = "write-receipts")]
-    write_receipts::record(path.as_ref(), file, bytes);
-    Ok(())
+    prepare_write_all(path.as_ref(), file)?(bytes)
 }
 
 fn create_for_len(path: &Path, expected_len: u64) -> io::Result<BudgetWriter<File>> {
@@ -659,11 +674,8 @@ fn move_file_ex_durable(source: &Path, destination: &Path, replace_existing: boo
     }
     let src = encode_wide_path(source)?;
     let dst = encode_wide_path(destination)?;
-    let flags = if replace_existing {
-        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-    } else {
-        MOVEFILE_WRITE_THROUGH
-    };
+    let flags =
+        if replace_existing { MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH } else { MOVEFILE_WRITE_THROUGH };
     // SAFETY: owned NUL-terminated UTF-16 buffers stay live for the duration of MoveFileExW.
     if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } == 0 {
         Err(io::Error::last_os_error())
@@ -692,11 +704,8 @@ fn atomic_parent(destination: &Path) -> io::Result<&Path> {
 fn create_atomic_stage(parent: &Path, destination: &Path) -> io::Result<(PathBuf, File)> {
     static NEXT_ATOMIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let raw_name = destination.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let leaf: String = raw_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .take(48)
-        .collect();
+    let leaf: String =
+        raw_name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).take(48).collect();
     let leaf = if leaf.is_empty() { "file" } else { leaf.as_str() };
     let pid = std::process::id();
     loop {
@@ -744,10 +753,7 @@ pub fn write_atomic(destination: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> i
             loop {
                 match replace_with(&staged, destination, || move_file_ex_durable(&staged, destination, true)) {
                     Ok(()) => break Ok(()),
-                    Err(e)
-                        if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
-                            && attempt < RETRY_DELAYS_MS.len() =>
-                    {
+                    Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && attempt < RETRY_DELAYS_MS.len() => {
                         std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAYS_MS[attempt]));
                         attempt += 1;
                     }

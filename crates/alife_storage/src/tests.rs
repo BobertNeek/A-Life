@@ -17,9 +17,36 @@ fn write_receipts_are_scoped_to_one_tree_and_subscription_lifetime() {
     let write = |path: PathBuf| write_all(&path, &mut File::create_new(&path).unwrap(), b"receipt").unwrap();
     write(temp.path().join("outside"));
     write(root.join("owned"));
+    let stage = root.join("stage");
+    let mut file = File::create_new(&stage).unwrap();
+    drop(prepare_write_all(&stage, &mut file).unwrap());
+    prepare_write_all(&stage, &mut file).unwrap()(b"asset").unwrap();
+    let mut read_only = File::open(&stage).unwrap();
+    assert!(prepare_write_all(&stage, &mut read_only).unwrap()(b"failure").is_err());
     drop(guard);
     write(root.join("after"));
-    assert_eq!(*seen.lock().unwrap(), [(PathBuf::from("owned"), 7, b"receipt".to_vec())]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(PathBuf::from("owned"), 7, b"receipt".to_vec()), (PathBuf::from("stage"), 5, b"asset".to_vec())]
+    );
+}
+
+#[test]
+fn prepared_write_distinguishes_writer_conflict_from_quota_exhaustion() {
+    let temp = TemporaryDirectory::new().unwrap();
+    let budget = OutputBudget::register(temp.path(), 4).unwrap();
+    let path = temp.path().join("asset");
+    let mut first = File::create_new(&path).unwrap();
+    let mut other = first.try_clone().unwrap();
+    let operation = prepare_write_all(&path, &mut first).unwrap();
+    assert!(prepare_write_all(&path, &mut other).is_err());
+    let error = operation(b"large").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(error.raw_os_error(), None);
+    assert_eq!(budget.usage().unwrap().used, 0);
+    prepare_write_all(&path, &mut other).unwrap()(b"next").unwrap();
+    assert_eq!(budget.usage().unwrap().used, 4);
+    assert_eq!(fs::read(path).unwrap(), b"next");
 }
 
 #[test]
@@ -224,6 +251,7 @@ fn replace_with_poisons_budget_if_destination_is_missing_after_move() {
     let b = OutputBudget::register(f.path(), 16).unwrap();
     let (src, dst) = (f.path().join("staged"), f.path().join("dest"));
     write(&src, b"1234").unwrap();
+    assert_eq!(b.usage().unwrap().used, 4);
     let err = replace_with(&src, &dst, || fs::remove_file(&src)).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
     assert_eq!(write(f.path().join("after"), b"x").unwrap_err().kind(), io::ErrorKind::InvalidData);
