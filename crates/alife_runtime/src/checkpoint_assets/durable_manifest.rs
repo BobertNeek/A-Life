@@ -140,7 +140,6 @@ fn acquire_publication_lock(path: &Path) -> Result<PublicationLock, GameAppShell
     Ok(PublicationLock::Held((file, local)))
 }
 
-#[cfg(windows)]
 fn try_acquire_publication_lock(path: &Path) -> Option<PublicationGuard> {
     check_manifest_destination(path).ok()?;
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -2063,6 +2062,33 @@ impl GpuDurableSaveManifest {
         self.compare_and_swap_under_lock(&guard, expected, replacement, encoded, next_lease, mode, false).map(Some)
     }
 
+    /// Pin the prior authority across admission of a joined encoding refusal.
+    /// A competing publisher, even one holding an unchanged head, prevents
+    /// recovery. Never infer journal identity from the save digest alone.
+    pub fn pin_unpublished_manual_base(
+        &self,
+        expected: &GpuLoadedSaveManifest,
+        count: usize,
+        restored: Option<[u64; 4]>,
+    ) -> Result<PublicationGuard, GameAppShellError> {
+        let guard = try_acquire_publication_lock(&self.save_path)
+            .ok_or_else(|| invalid("cannot exclude concurrent checkpoint publication"))?;
+        verify_publish_target_matches_owned_store(&self.save_path, &self.asset_root)?;
+        let current = self.load_unleased_under_publish_lock(&guard)?;
+        expected.digest.verify_current(&current.digest)?;
+        bail_if!(
+            current.authority != expected.authority
+                || !current.same_exact_save(expected)
+                || self.published_journal_len(&current)? != count,
+            ScaffoldContractError::ConsolidationGenerationMismatch
+        );
+        self.verify_checkpoint_journal(
+            &current,
+            restored.map_or(CheckpointCas::Live, |digest| CheckpointCas::RetireRestored { count, digest }),
+        )?;
+        Ok(guard)
+    }
+
     fn verify_checkpoint_journal(
         &self,
         current: &GpuLoadedSaveManifest,
@@ -2482,6 +2508,28 @@ mod tests {
         let (durable, base) =
             GpuDurableSaveManifest::publish_snapshot_loaded(&path, &root, &current_authority_save(name)).unwrap();
         (root, durable, base)
+    }
+
+    #[test]
+    fn refused_encoding_rejects_journal_only_advancement_and_unreadable_tails() {
+        let (root, durable, base) = publication_fixture("refused-encoding");
+        drop(durable.pin_unpublished_manual_base(&base, 0, None).unwrap());
+        let journal = GpuSleepTransactionJournalV2::empty(&base).unwrap();
+        let newer = durable.publish_sleep_transaction_journal_profiled(&base, &journal, false).unwrap().published;
+        assert_eq!(base.digest.as_str(), newer.digest.as_str());
+        assert_ne!(base.digest, newer.digest);
+        assert!(durable.pin_unpublished_manual_base(&base, 0, None).is_err());
+        assert!(durable.pin_unpublished_manual_base(&newer, 1, Some(journal.journal_digest)).is_err());
+        drop(durable.pin_unpublished_manual_base(&newer, 0, None).unwrap());
+        let path = root.join(&newer.authority.generation().unwrap().journal.file_name);
+        fs::write(path, b"corrupt").unwrap();
+        assert!(durable.pin_unpublished_manual_base(&newer, 0, None).is_err());
+        let legacy = root.join("legacy.json");
+        fs::write(&legacy, serde_json::to_vec(&base.save).unwrap()).unwrap();
+        let (direct, selected) = GpuDurableSaveManifest::open_loaded(&legacy, &root).unwrap();
+        fs::write(root.join(".legacy.json.sleep-journal-v2.json"), b"unknown").unwrap();
+        assert!(direct.pin_unpublished_manual_base(&selected, 0, None).is_err());
+        alife_storage::remove_dir_all(root).unwrap();
     }
 
     #[test]

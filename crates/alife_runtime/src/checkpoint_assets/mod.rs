@@ -11,7 +11,8 @@ mod replay_codec;
 mod state_codec;
 
 pub use content_store::{
-    merge_gpu_checkpoint_manifest_entries, retain_current_gpu_checkpoint_manifest_entries, GpuCheckpointAssetStore,
+    merge_gpu_checkpoint_manifest_entries, retain_current_gpu_checkpoint_manifest_entries, ExactPopulationEncoder,
+    GpuCheckpointAssetStore,
 };
 pub use durable_manifest::{
     GpuDurableSaveManifest, GpuExactSave, GpuLoadedSaveManifest, GpuSaveManifestCasOutcome, GpuSaveManifestDigest,

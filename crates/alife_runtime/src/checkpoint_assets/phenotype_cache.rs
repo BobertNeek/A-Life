@@ -95,6 +95,10 @@ impl Prepared<'_> {
                     phenotype: store.write_serialized_json("phenotype", &phenotype_bytes)?,
                     inputs: store.write_serialized_json("compiler-inputs", &inputs_bytes)?,
                 };
+                // Never put provisional asset references in the shared cache.
+                if store.stage_refused() {
+                    return Ok(assets);
+                }
                 if let Source::Shared(phenotype, inputs) = source {
                     let item = Cached {
                         phenotype: Arc::downgrade(phenotype),

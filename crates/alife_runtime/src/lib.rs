@@ -11,15 +11,23 @@ pub use checkpoint_assets::{
     backend_provenance_from_receipt_and_budget, current_backend_provenance, initialize_owned_world_asset_root,
     is_owned_store_directory, materialize_owned_copy_assets, merge_gpu_checkpoint_manifest_entries,
     owned_world_asset_root, resolve_save_asset_root, retain_current_gpu_checkpoint_manifest_entries,
-    GpuBrainCheckpointWrite, GpuBrainSidecarCapture, GpuCheckpointAssetStore, GpuCheckpointRestore,
-    GpuDurableFounderWrite, GpuDurableSaveManifest, GpuExactCheckpointTransactionContextV1, GpuExactSave,
-    GpuLoadedSaveManifest, GpuSaveManifestCasOutcome, GpuSaveManifestDigest, GpuSleepJournalPublicationReceipt,
-    GpuSleepJournalPublicationTiming, GpuSleepTransactionJournalEntryV2, GpuSleepTransactionJournalV2,
-    GpuVerifiedManifestProof, MaterializedOwnedCopy, PreparedExactBrainRestore, RestoredGpuBrainCheckpoint,
-    RestoredRetainedLearning, RetainedLearningCapture, GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
+    ExactPopulationEncoder, GpuBrainCheckpointWrite, GpuBrainSidecarCapture, GpuCheckpointAssetStore,
+    GpuCheckpointRestore, GpuDurableFounderWrite, GpuDurableSaveManifest, GpuExactCheckpointTransactionContextV1,
+    GpuExactSave, GpuLoadedSaveManifest, GpuSaveManifestCasOutcome, GpuSaveManifestDigest,
+    GpuSleepJournalPublicationReceipt, GpuSleepJournalPublicationTiming, GpuSleepTransactionJournalEntryV2,
+    GpuSleepTransactionJournalV2, GpuVerifiedManifestProof, MaterializedOwnedCopy, PreparedExactBrainRestore,
+    RestoredGpuBrainCheckpoint, RestoredRetainedLearning, RetainedLearningCapture,
+    GPU_SLEEP_TRANSACTION_JOURNAL_MAX_ENTRIES,
 };
 pub use session::*;
 pub use sleep_scheduler::*;
+
+/// Only an entirely encoded and validated population can report a refusal.
+/// No replacement or publication permit escapes on that branch.
+pub enum ExactPopulationEncoding {
+    Encoded(Box<alife_world::persistence::PortableSaveFile>),
+    NewAssetStageFull(std::io::Error),
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum GpuRuntimeError {
