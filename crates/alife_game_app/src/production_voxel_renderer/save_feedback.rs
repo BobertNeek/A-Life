@@ -148,13 +148,20 @@ const FREE_DISK_SPACE: &str = "Free disk space";
 pub(super) fn out_of_space(message: &str) -> bool {
     let inner = message.strip_prefix("GPU runtime error: ").unwrap_or(message);
     let inner = inner.strip_prefix("persistence/config error: ").unwrap_or(inner);
-    let Some(detail) = inner.strip_prefix("io error: ") else { return false };
+    let detail = inner.strip_prefix("io error: ");
     // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED.
     #[cfg(windows)]
     let codes = [39, 112, 1295];
     #[cfg(not(windows))]
     let codes = [28]; // ENOSPC on Linux
-    codes.into_iter().any(|code| detail == std::io::Error::from_raw_os_error(code).to_string())
+    codes.into_iter().any(|code| {
+        let source = std::io::Error::from_raw_os_error(code);
+        #[cfg(feature = "gpu-runtime")]
+        if message == crate::GpuManualCheckpointStatus::disk_full_message(&source) {
+            return true;
+        }
+        detail.is_some_and(|text| text == source.to_string())
+    })
 }
 
 pub(super) fn file_busy(message: &str) -> bool {
@@ -410,6 +417,38 @@ mod tests {
                 assert_eq!(label("Save failed", &other), "Save failed — retry Save");
             }
         }
+    }
+
+    #[cfg(feature = "gpu-runtime")]
+    #[test]
+    fn refused_manual_stage_keeps_the_player_informed_until_retry_completes() {
+        use crate::GpuManualCheckpointStatus as Status;
+        let destination = PathBuf::from("island.json");
+        let checkpoint_tick = alife_core::Tick::new(14);
+        let mut ux = care_dock::tests::ux();
+        let mut feedback = SaveFeedbackState::default();
+        let source = std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        let message = format!("Disk full. The previous save is unchanged. Free space and retry saving. ({source})");
+        let status = Status::Failed { destination: destination.clone(), message: message.clone() };
+        let transition = ux.poll_gpu_runtime_save_status(&status);
+        assert_eq!(feedback.apply_transition(transition, &ux.last_action, ux.last_error.as_deref()), None);
+        assert_eq!(feedback.label(), "Free disk space");
+        assert!(feedback.accessible.contains(&message));
+        assert!(!out_of_space(&format!("{message}.bak")));
+        assert!(!out_of_space(&message.replace(&source.to_string(), "mistake (os error 112)")));
+
+        let queued = Status::Queued { destination: destination.clone(), checkpoint_tick };
+        let transition = ux.poll_gpu_runtime_save_status(&queued);
+        assert_eq!(feedback.apply_transition(transition, &ux.last_action, ux.last_error.as_deref()), None);
+        assert_eq!(feedback.kind, SaveBannerKind::Pending);
+        assert!(!feedback.accessible.contains("Disk full"));
+        let complete = Status::Complete { destination, checkpoint_tick };
+        let transition = ux.poll_gpu_runtime_save_status(&complete);
+        assert_eq!(
+            feedback.apply_transition(transition, &ux.last_action, ux.last_error.as_deref()),
+            Some(AudioCue::SaveChime)
+        );
+        assert_eq!(feedback.label(), "World saved");
     }
 
     #[cfg(feature = "gpu-runtime")]

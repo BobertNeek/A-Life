@@ -66,8 +66,11 @@ fn quit_failure_explains_the_next_step_inside_the_dialog_and_keeps_the_loss_warn
     app.add_systems(Update, adapt_layout);
     let code = if cfg!(windows) { 112 } else { 28 };
     let full = format!("GPU runtime error: io error: {}", std::io::Error::from_raw_os_error(code));
+    let source = std::io::Error::from_raw_os_error(code);
+    let refused = format!("Disk full. The previous save is unchanged. Free space and retry saving. ({source})");
     for (why, prompt) in [
         (full.as_str(), "Free disk space"),
+        (refused.as_str(), "Free disk space"),
         (
             "invalid production voxel frontend launch: Another session is saving this profile. Retry Save.",
             "Save file busy",
@@ -89,6 +92,7 @@ fn quit_failure_explains_the_next_step_inside_the_dialog_and_keeps_the_loss_warn
         assert!(accessible.starts_with(prompt) && accessible.contains("Quitting"), "{accessible}");
         assert!(world.query::<(&ChildOf, &Text)>().iter(world).any(|(p, t)| p.parent() == panel && t.0 == accessible));
         assert_eq!(world.resource::<MenuState>().rows(), &QUIT_FAILED);
+        assert!(app.should_exit().is_none());
     }
     app.world_mut().resource_scope(|world, mut state: Mut<MenuState>| {
         state.quit_failed(&mut world.resource_mut(), QuitPersistence::Stopped, full);
