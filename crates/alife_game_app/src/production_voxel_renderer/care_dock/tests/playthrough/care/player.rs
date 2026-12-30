@@ -168,7 +168,8 @@ fn check_pavilion(w: &mut World, id: WorldEntityId, cut: bool) {
     use bevy::ecs::system::RunSystemOnce;
     use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings};
 
-    assert!(w.resource::<god_hand::HandInteraction>().ground.is_none());
+    assert!(w.resource::<State>().captured, "pavilion shot must hover the HUD");
+    assert!(hovered_ground(w.get_resource::<State>(), w.resource::<god_hand::HandInteraction>()).is_none());
     let resident = w.resource::<BevyEntityMap>().bevy_entity(id).unwrap();
     let target = w.get::<GlobalTransform>(resident).unwrap().translation() + Vec3::Y * 0.45;
     w.run_system_once(
@@ -889,7 +890,7 @@ impl Walk {
                 assert!(paused(w) && tick == self.entered);
                 let follow = w.resource::<Fvr04ProductionCreatureFollowResource>();
                 assert!(follow.enabled && follow.target_stable_id == Some(id));
-                assert!(w.resource::<god_hand::HandInteraction>().ground.is_none());
+                assert!(w.resource::<State>().captured, "Follow click escaped the HUD");
                 shot(w, "04d-pavilion-follow");
                 CheckPavilion
             }

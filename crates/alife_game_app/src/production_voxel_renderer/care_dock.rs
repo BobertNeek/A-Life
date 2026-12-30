@@ -911,6 +911,13 @@ pub(super) fn captures_input(state: Option<Res<State>>) -> bool {
 pub(super) fn world_input_allowed(state: Option<Res<State>>) -> bool {
     !state.is_some_and(|s| s.captured)
 }
+
+// Dock capture skips world picking. The satchel still needs the last terrain
+// hit, but it no longer describes what the pointer is hovering over.
+pub(super) fn hovered_ground(state: Option<&State>, hand: &god_hand::HandInteraction) -> Option<Vec3> {
+    hand.ground.filter(|_| !state.is_some_and(|s| s.captured))
+}
+
 pub(super) fn camera_keys_allowed(state: Option<Res<State>>) -> bool {
     state.is_none_or(|s| s.camera_keys_allowed())
 }

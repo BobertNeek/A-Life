@@ -265,6 +265,10 @@ fn care_target_and_dispatcher_enforce_live_world_authority_and_rejections() {
 fn collect_input_captures_hover_press_wheel_and_prevents_repeat_drag_dispatch() {
     let mut app = input_app();
     app.update();
+    let floor = Some(Vec3::new(93., 10., 183.));
+    app.world_mut().resource_mut::<god_hand::HandInteraction>().ground = floor;
+    let hover = |w: &World| hovered_ground(w.get_resource::<State>(), w.resource::<god_hand::HandInteraction>());
+    assert_eq!(hover(app.world()), floor);
     let entity = action_entity(app.world_mut(), Action::Pet);
     app.world_mut().entity_mut(entity).insert(UiPointer::Hovered);
     app.world_mut().resource_mut::<Messages<MouseWheel>>().write(MouseWheel {
@@ -278,6 +282,8 @@ fn collect_input_captures_hover_press_wheel_and_prevents_repeat_drag_dispatch() 
     app.update();
     assert!(app.world().resource::<State>().captured && app.world().resource::<Messages<MouseWheel>>().is_empty());
     assert_eq!(app.world().resource::<WorldReaderRuns>().0, before);
+    assert_eq!(hover(app.world()), None);
+    assert_eq!(app.world().resource::<god_hand::HandInteraction>().ground, floor);
 
     app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
     app.world_mut().entity_mut(entity).insert(UiPointer::Pressed);

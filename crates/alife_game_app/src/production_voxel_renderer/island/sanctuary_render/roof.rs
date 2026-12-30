@@ -56,7 +56,7 @@ fn cut_rafters(
 pub(super) fn cutaway(
     cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
-    hand: Option<Res<god_hand::HandInteraction>>,
+    (hand, dock): (Option<Res<god_hand::HandInteraction>>, Option<Res<care_dock::State>>),
     (follow, entities): (Option<Res<Fvr04ProductionCreatureFollowResource>>, Option<Res<BevyEntityMap>>),
     roots: Query<(&Transform, Option<&ProductionCreatureAssemblyRoot>)>,
     mut roofs: Query<(&Thatch, &mut Visibility)>,
@@ -71,7 +71,7 @@ pub(super) fn cutaway(
         Projection::Perspective(p) => camera.translation.distance(focus) * (0.5 * p.fov).tan() * 2.,
         _ => super::super::view_height(lens),
     };
-    let ground = hand.as_ref().and_then(|h| h.ground);
+    let ground = hand.as_deref().and_then(|h| care_dock::hovered_ground(dock.as_deref(), h));
     // During the Follow glide the resident can be in view before the centre
     // ray reaches the building. Match sync_fvr04_camera_follow's live field aim.
     let followed = follow.as_deref().filter(|f| f.enabled).and_then(|f| {
