@@ -635,6 +635,10 @@ impl Walk {
                 assert!(half.cmpgt(Vec2::ZERO).all() && (middle - half).cmpge(Vec2::ZERO).all());
                 assert!((middle + half).cmple(size).all(), "Find food clipped at {size:?}");
                 assert_eq!(Some(selected_creature(w)), self.camera.cycled_to);
+                assert!(
+                    middle.x - half.x >= 280.,
+                    "food advice overlaps the selected creature card: {middle:?} {half:?}"
+                );
                 shot(w, "33b-found-root-compact");
                 click_hud(w, c, status_hud::Control::BioLens);
                 InspectBio
@@ -653,6 +657,12 @@ impl Walk {
                 }
                 assert_eq!(size, Vec2::new(640., 360.));
                 assert_eq!(Some(selected_creature(w)), self.camera.cycled_to);
+                assert!(!revisit::visible(w, |s| s.starts_with("Sweet root · Fresh")));
+                let shaper = w.resource::<shaper::Tray>().shortcut_for_test(size);
+                assert!(
+                    shaper.min.x >= 556. && shaper.max.x <= size.x && shaper.width() >= 36.,
+                    "Shaper covers a Bio reading: {shaper:?}"
+                );
                 inspect_bio(w, "33c-bio-compact");
                 click_hud(w, c, status_hud::Control::BioLens);
                 CloseBio

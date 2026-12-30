@@ -14,7 +14,9 @@ mod hearing;
 mod lead;
 
 #[derive(Component)]
-struct Banner;
+struct Banner {
+    interaction: bool,
+}
 #[derive(Component)]
 pub(super) struct Caption;
 
@@ -342,6 +344,7 @@ pub(super) struct Feedback {
     when_paused: Option<std::sync::Arc<str>>,
     bites: bites::Watch,
     seconds: f32,
+    covered: bool,
     intro: Intro,
     #[cfg(feature = "gpu-runtime")]
     asleep: Option<awake::Miss>,
@@ -471,7 +474,7 @@ pub(super) fn spawn(world: &mut World) {
     lead::spawn(world);
     let banner = world
         .spawn((
-            Banner,
+            Banner { interaction: false },
             Node {
                 position_type: PositionType::Absolute,
                 display: Display::None,
@@ -539,6 +542,73 @@ fn sync_find_button(world: &mut World, find: Option<(Control, &'static str)>) {
         ))
         .id();
     world.spawn((skin::text(label, 15.), ChildOf(button)));
+}
+
+// A timed message can wait for the player to finish reading Bio. Instructions
+// for a held button cannot. Temporarily make space for the latter without
+// toggling the player's Bio preference or losing the selected creature.
+pub(in crate::production_voxel_renderer) fn fit_notice(
+    world: &mut World,
+    size: Vec2,
+    card: Option<Rect>,
+    bio: &mut Option<Rect>,
+) -> Option<Rect> {
+    let Ok((banner, info, mut node, mut vis)) =
+        world.query::<(Entity, &Banner, &mut Node, &mut Visibility)>().single_mut(world)
+    else {
+        return None;
+    };
+    let (Val::Px(edge), Val::Px(top)) = (node.left, node.top) else { return None };
+    let active = node.display != Display::None;
+    let area = Rect::new(edge, top, size.x - edge, top + 120.);
+    let overlaps = |r: &Rect| !r.intersect(area).is_empty();
+    let mut left = card.filter(overlaps).map_or(edge, |r| r.max.x + 8.);
+    let mut covered = false;
+    if let Some(drawer) = bio.filter(overlaps) {
+        let beside = left.max(drawer.max.x + 8.);
+        if active && area.max.x - beside < 240. {
+            if info.interaction {
+                *bio = None;
+            } else {
+                covered = true;
+            }
+        } else {
+            left = beside;
+        }
+    }
+    // Even a narrow window with the drawer closed needs usable Find buttons.
+    let column = left > edge && area.max.x - left < 460.;
+    let direction = if column { FlexDirection::Column } else { FlexDirection::Row };
+    let offset = px(left - edge);
+    if node.padding.left != offset || node.flex_direction != direction {
+        node.padding.left = offset;
+        node.flex_direction = direction;
+        node.row_gap = px(if column { 4. } else { 0. });
+        node.align_items = AlignItems::Center;
+    }
+    vis.set_if_neq(if covered { Visibility::Hidden } else { Visibility::Inherited });
+    if let Some(mut dock) = world.get_resource_mut::<State>() {
+        if dock.notice.covered != covered {
+            dock.notice.covered = covered;
+        }
+    }
+    if !active {
+        return None;
+    }
+    // Caption and any Find button share the same visibility and click gate.
+    let children = world.get::<Children>(banner)?;
+    let labels = [children.first().copied(), children.get(1).copied()];
+    for child in labels.into_iter().flatten() {
+        let Some(mut label) = world.get_mut::<AccessibilityNode>(child) else { continue };
+        if label.is_hidden() != covered {
+            if covered {
+                label.set_hidden()
+            } else {
+                label.clear_hidden()
+            }
+        }
+    }
+    (!covered).then_some(Rect::new(left, top, area.max.x, area.max.y))
 }
 
 pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
@@ -613,6 +683,7 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     let shown;
     let mut message = "";
     let mut food_move = None;
+    let mut interaction = false;
     let resume_lead;
     let inset = live.map_or(0., |l| (100 - l.display.safe_area_percent.clamp(85, 100)) as f32 * 0.005);
     if hidden {
@@ -686,6 +757,7 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
         let mut dock = world.resource_mut::<State>();
         let feedback = &mut dock.notice;
         if let Some(tip) = active.or(food_move.as_deref()) {
+            interaction = true;
             feedback.intro = Intro::Done;
             feedback.confirming = None;
             #[cfg(feature = "gpu-runtime")]
@@ -706,7 +778,9 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
                 feedback.seconds = 14.;
             }
             if feedback.seconds > 0. {
-                feedback.seconds -= dt;
+                if !feedback.covered {
+                    feedback.seconds -= dt;
+                }
                 shown = feedback.when_paused.as_ref().filter(|_| paused).unwrap_or(&feedback.text).clone();
                 message = &shown;
                 #[cfg(feature = "gpu-runtime")]
@@ -760,7 +834,10 @@ pub(super) fn sync(world: &mut World, size: Vec2, hidden: bool) {
     #[cfg(feature = "gpu-runtime")]
     let message = roll.as_deref().unwrap_or(message);
     let display = if message.is_empty() { Display::None } else { Display::Flex };
-    for mut node in world.query_filtered::<&mut Node, With<Banner>>().iter_mut(world) {
+    for (mut banner, mut node) in world.query::<(&mut Banner, &mut Node)>().iter_mut(world) {
+        if banner.interaction != interaction {
+            banner.interaction = interaction;
+        }
         set_display_if_changed(&mut node, display);
         let edge = px(12. + inset * size.x);
         let top = px(68. + inset * size.y);

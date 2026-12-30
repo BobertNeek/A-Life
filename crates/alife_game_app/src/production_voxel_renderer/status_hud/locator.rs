@@ -91,8 +91,14 @@ fn projected(world: &mut World, id: WorldEntityId, size: Vec2) -> Option<Vec2> {
     anchor(feet, head, size)
 }
 
-pub(super) fn sync(world: &mut World, target: Option<(WorldEntityId, &str)>, size: Vec2) {
-    let place = target.and_then(|(id, name)| projected(world, id, size).map(|p| (p, name)));
+pub(super) fn sync(world: &mut World, target: Option<(WorldEntityId, &str)>, size: Vec2, panels: [Option<Rect>; 3]) {
+    let place = target.and_then(|(id, name)| {
+        let p = projected(world, id, size)?;
+        let tag = Rect::from_corners(p, p + Vec2::new(200., 33.));
+        // Hiding preserves the connection to this creature. Sliding a tag
+        // around a panel could point to its neighbour.
+        panels.into_iter().flatten().all(|r| r.intersect(tag).is_empty()).then_some((p, name))
+    });
     for (mut t, mut vis) in world.query_filtered::<(&mut UiTransform, &mut Visibility), With<Marker>>().iter_mut(world)
     {
         if let Some((p, _)) = place {

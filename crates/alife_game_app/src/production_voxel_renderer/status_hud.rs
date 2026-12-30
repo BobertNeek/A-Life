@@ -31,7 +31,7 @@ const CARD_WIDTH: f32 = 262.0;
 const CARD_HEIGHT: f32 = 166.0;
 const BIO_WIDTH: f32 = 268.0;
 const BIO_HEIGHT: f32 = 198.0;
-const BIO_HINT: &str = "0–1 · Hover for IDs";
+const BIO_HINT: &str = "0–1  Hover: ID";
 
 #[derive(Clone, Copy, Debug, Component, PartialEq, Eq)]
 pub(super) enum Quantity {
@@ -210,6 +210,8 @@ struct BioLensDrawer;
 #[derive(Component)]
 struct BioLensHeader;
 #[derive(Component)]
+struct BioLensMaturity;
+#[derive(Component)]
 struct BioLensPlasticity;
 #[derive(Component)]
 struct BioLensDetail;
@@ -224,39 +226,39 @@ struct BioLensValue(BioChannel);
 enum BioChannel {
     Pain,
     Fear,
-    Temp,
+    Repro,
     Hunger,
     Fatigue,
-    Repro,
-    Lonely,
     Curiosity,
+    Lonely,
     Boredom,
     Atp,
-    Ext1Retired,
     Adrenaline,
     Cortisol,
     Dopamine,
     Oxytocin,
     Serotonin,
+    Temp,
 }
 
-const BIO_CHANNELS: [BioChannel; 16] = [
+// n266 is reserved for checkpoint compatibility. It has no live reading.
+// Keep longer labels on the left and give temperature stress the last row.
+const BIO_CHANNELS: [BioChannel; 15] = [
     BioChannel::Pain,
     BioChannel::Fear,
-    BioChannel::Temp,
+    BioChannel::Repro,
     BioChannel::Hunger,
     BioChannel::Fatigue,
-    BioChannel::Repro,
-    BioChannel::Lonely,
     BioChannel::Curiosity,
+    BioChannel::Lonely,
     BioChannel::Boredom,
     BioChannel::Atp,
-    BioChannel::Ext1Retired,
     BioChannel::Adrenaline,
     BioChannel::Cortisol,
     BioChannel::Dopamine,
     BioChannel::Oxytocin,
     BioChannel::Serotonin,
+    BioChannel::Temp,
 ];
 
 impl BioChannel {
@@ -273,7 +275,6 @@ impl BioChannel {
             Self::Curiosity => ("Curiosity", "n262", "Drive"),
             Self::Boredom => ("Boredom", "n265", "Drive"),
             Self::Atp => ("Brain fuel (ATP)", "n263", "Fuel"),
-            Self::Ext1Retired => ("Retired slot", "n266", "Reserved"),
             Self::Adrenaline => ("Adrenaline", "n267", "Hormone"),
             Self::Cortisol => ("Cortisol", "n268", "Hormone"),
             Self::Dopamine => ("Dopamine", "n269", "Hormone"),
@@ -283,10 +284,10 @@ impl BioChannel {
     }
 
     fn reading(self, value: Option<f32>) -> String {
-        match (self, value) {
-            (Self::Ext1Retired, _) => self.label().1.to_owned(),
-            (_, Some(v)) => format!("{v:.2}"),
-            (_, None) => "N/A".to_owned(),
+        match value {
+            Some(0.0) => "0.00".to_owned(), // Signed zero is also a valid normalized reading.
+            Some(v) => format!("{v:.2}"),
+            None => "N/A".to_owned(),
         }
     }
 
@@ -303,7 +304,6 @@ impl BioChannel {
             Self::Curiosity => d.curiosity,
             Self::Boredom => d.extension[0],
             Self::Atp => d.brain_atp,
-            Self::Ext1Retired => return None,
             Self::Adrenaline => h.adrenaline,
             Self::Cortisol => h.cortisol,
             Self::Dopamine => h.dopamine,
@@ -313,7 +313,6 @@ impl BioChannel {
     }
     fn band_color(self, v: f32) -> Color {
         match self {
-            Self::Ext1Retired => skin::SEAM,
             Self::Atp => {
                 if v < 0.15 {
                     skin::CORAL
@@ -347,13 +346,28 @@ impl BioChannel {
     }
 }
 
-fn bio_lens_plasticity_summary(row: &WorldOrganismPresentationRow) -> String {
-    let dev = row.biochemistry.development;
-    let mat = dev.maturation.clamp(0.0, 1.0) * 100.0;
-    if dev.critical_period_active {
-        format!("Critical Period (+{:.2} bias · mat {mat:.0}%)", dev.critical_period_plasticity_bias)
-    } else {
-        format!("Adult Stabilized (mat {mat:.0}%)")
+struct BioLensSnapshot {
+    header: String,
+    maturity: String,
+    period: String,
+    description: String,
+    values: [Option<f32>; BIO_CHANNELS.len()],
+}
+
+impl BioLensSnapshot {
+    fn new(row: &WorldOrganismPresentationRow) -> Self {
+        let tier = super::ui_kit::tier_badge(row.genome.foundation.brain_class_id);
+        let header = format!("Bio-Lens {tier}");
+        let dev = row.biochemistry.development;
+        let maturity = format!("Development {:.0}%", dev.maturation.clamp(0.0, 1.0) * 100.0);
+        // A closed (or not yet open) learning window says nothing about the creature's life stage.
+        let (period, bias) = if dev.critical_period_active {
+            (format!("Critical period {:+.2}", dev.critical_period_plasticity_bias), " plasticity bias")
+        } else {
+            ("No critical period".to_owned(), "")
+        };
+        let description = format!("{header}. {maturity}. {period}{bias}.");
+        Self { header, maturity, period, description, values: BIO_CHANNELS.map(|ch| ch.value(row)) }
     }
 }
 
@@ -913,7 +927,7 @@ pub(super) fn spawn(world: &mut World) {
         world.entity_mut(btn).insert(BorderColor::all(skin::SEAM));
     }
 
-    // Bio-Lens 16-Channel Drawer
+    // Bio-Lens
     let bio_drawer = root(
         world,
         BioLensDrawer,
@@ -932,26 +946,27 @@ pub(super) fn spawn(world: &mut World) {
         "Bio-Lens · Drives, brain fuel and hormones",
     );
     world.entity_mut(bio_drawer).insert(Visibility::Hidden);
-    let heading = world
-        .spawn((
-            Node {
-                height: px(18),
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                ..default()
-            },
-            ChildOf(bio_drawer),
-        ))
-        .id();
+    let mut line = |height: i32| {
+        world
+            .spawn((
+                Node {
+                    height: px(height),
+                    padding: UiRect::horizontal(px(1)),
+                    column_gap: px(4),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    ..default()
+                },
+                ChildOf(bio_drawer),
+            ))
+            .id()
+    };
+    let heading = line(18);
+    let detail = line(16);
     world.spawn((BioLensHeader, skin::text("", 13.0), TextLayout::no_wrap(), ChildOf(heading)));
-    world.spawn((BioLensDetail, skin::text(BIO_HINT, 11.0), TextLayout::no_wrap(), ChildOf(heading)));
-    world.spawn((
-        BioLensPlasticity,
-        skin::text("—", 11.0),
-        TextLayout::no_wrap(),
-        Node { height: px(16), ..default() },
-        ChildOf(bio_drawer),
-    ));
+    world.spawn((BioLensMaturity, skin::text("", 11.0), TextLayout::no_wrap(), ChildOf(heading)));
+    world.spawn((BioLensPlasticity, skin::text("", 11.0), TextLayout::no_wrap(), ChildOf(detail)));
+    world.spawn((BioLensDetail, skin::text(BIO_HINT, 11.0), TextLayout::no_wrap(), ChildOf(detail)));
     for pair in BIO_CHANNELS.chunks(2) {
         let row = world
             .spawn((
@@ -959,8 +974,9 @@ pub(super) fn spawn(world: &mut World) {
                 ChildOf(bio_drawer),
             ))
             .id();
-        // Leave the long stress label room beside a full-scale reading.
-        for (&ch, width) in pair.iter().zip([140, 110]) {
+        // At 11 px, allow up to 7 px per character for a 16/10-character
+        // label, a four-character reading, a gap and two insets.
+        for (&ch, width) in pair.iter().zip([146, 104]) {
             let (name, id, kind) = ch.label();
             let cell = world
                 .spawn((
@@ -969,8 +985,9 @@ pub(super) fn spawn(world: &mut World) {
                     FocusPolicy::Block,
                     skin::label(Role::Group, format!("{name} · {id} · {kind}")),
                     Node {
-                        width: px(width),
-                        padding: UiRect::bottom(px(4)),
+                        width: if pair.len() == 1 { percent(100) } else { px(width) },
+                        column_gap: px(4),
+                        padding: UiRect { left: px(1), right: px(1), bottom: px(4), ..default() },
                         justify_content: JustifyContent::SpaceBetween,
                         align_items: AlignItems::Center,
                         ..default()
@@ -979,13 +996,11 @@ pub(super) fn spawn(world: &mut World) {
                     ChildOf(row),
                 ))
                 .id();
-            let size = if ch == BioChannel::Temp { 10.0 } else { 11.0 };
-            world.spawn((skin::text(name, size), TextLayout::no_wrap(), ChildOf(cell)));
+            world.spawn((skin::text(name, 11.0), TextLayout::no_wrap(), ChildOf(cell)));
             let track = world
                 .spawn((
                     Node {
                         position_type: PositionType::Absolute,
-                        display: if ch == BioChannel::Ext1Retired { Display::None } else { Display::Flex },
                         left: px(0),
                         bottom: px(1),
                         width: percent(100),
@@ -1518,16 +1533,7 @@ pub(super) fn sync(world: &mut World) {
     let name = row.and_then(|r| selected_name(canonical, r.world_entity_id, r.organism_id, Some(r)));
     let values = QUANTITIES.map(|q| row.and_then(|r| q.value(r)));
     let bio_lens_open = world.resource::<HudInput>().bio_lens_open;
-    let bio_snapshot = row.filter(|_| bio_lens_open).map(|r| {
-        (
-            format!(
-                "Bio-Lens {}",
-                crate::production_voxel_renderer::ui_kit::tier_badge(r.genome.foundation.brain_class_id)
-            ),
-            bio_lens_plasticity_summary(r),
-            BIO_CHANNELS.map(|c| c.value(r)),
-        )
-    });
+    let bio_snapshot = row.filter(|_| bio_lens_open).map(BioLensSnapshot::new);
     let (stage, age) = row.map_or(("—", "—".to_string()), |r| stage_and_age(r, tick));
     let asleep = row.is_some_and(|r| r.body.sleeping);
     let settings = world.get_resource::<settings_runtime::PlayerSettingsState>().map(|s| s.live_preview());
@@ -1597,6 +1603,19 @@ pub(super) fn sync(world: &mut World) {
     #[cfg(feature = "production-voxel-frontend")]
     let drafts = if guide_open && guide_page == guide::Page::Island { workshop::draft_count(world) } else { 0 };
 
+    // Use the panels that made it into this frame, including the compact
+    // drawer and the card stacked above a picker. A hidden panel reserves nothing.
+    let show_card = card_visible
+        && world
+            .get_resource::<settings_runtime::PlayerSettingsState>()
+            .is_none_or(|s| s.live_preview().interface.show_creature_panel);
+    let card = show_card
+        .then(|| Rect::new(inset.x + 12., size.y - card_bottom - CARD_HEIGHT, card_right, size.y - card_bottom));
+    let mut bio = bio_visible
+        .then(|| Rect::new(bio_left, size.y - bio_bottom - bio_height, bio_left + BIO_WIDTH, size.y - bio_bottom));
+    let notice = care_dock::fit_notice(world, size, card, &mut bio);
+    let bio_visible = bio.is_some();
+
     // Bio-Lens Drawer
     let mut closing = false;
     for (mut node, mut vis, mut acc, mut pointer) in world
@@ -1608,6 +1627,11 @@ pub(super) fn sync(world: &mut World) {
             pointer.set_if_neq(UiPointer::None);
         }
         set_display_if_changed(&mut node, if bio_visible { Display::Flex } else { Display::None });
+        if let Some(bio) = bio_snapshot.as_ref().filter(|_| bio_visible) {
+            if acc.description() != Some(bio.description.as_str()) {
+                acc.set_description(bio.description.as_str());
+            }
+        }
         let b = Val::Px(bio_bottom);
         let left = px(bio_left);
         if bio_visible && node.height != px(bio_height) {
@@ -1637,31 +1661,44 @@ pub(super) fn sync(world: &mut World) {
             let hovered = inherited.get() && *pointer != UiPointer::None;
             if hovered {
                 let (_, id, kind) = cell.0.label();
-                let missing = cell.0 != BioChannel::Ext1Retired
-                    && bio_snapshot.as_ref().is_some_and(|(_, _, values)| values[cell.0 as usize].is_none());
+                let missing = bio_snapshot.as_ref().is_some_and(|bio| bio.values[cell.0 as usize].is_none());
                 detail = Some(format!("{id} · {}", if missing { "No data" } else { kind }));
             }
             bg.set_if_neq(BackgroundColor(if hovered { skin::HOVER } else { Color::NONE }));
         }
         set_text::<BioLensDetail>(world, detail.as_deref().unwrap_or(BIO_HINT));
     }
-    if let Some((header, plasticity, bio_values)) = bio_snapshot.filter(|_| bio_visible) {
-        set_text::<BioLensHeader>(world, &header);
-        set_text::<BioLensPlasticity>(world, &plasticity);
+    if let Some(bio) = bio_snapshot.filter(|_| bio_visible) {
+        set_text::<BioLensHeader>(world, &bio.header);
+        set_text::<BioLensMaturity>(world, &bio.maturity);
+        set_text::<BioLensPlasticity>(world, &bio.period);
         for (fill, mut node, mut color) in
             world.query::<(&BioLensFill, &mut Node, &mut BackgroundColor)>().iter_mut(world)
         {
-            let v = bio_values[fill.0 as usize];
+            let v = bio.values[fill.0 as usize];
             set_width_pct_if_changed(&mut node, v.unwrap_or(0.0) * 100.0);
             color.set_if_neq(BackgroundColor(v.map_or(skin::SEAM, |x| fill.0.band_color(x))));
         }
+        // skin::text is decorative. Expose readings through their named groups too.
+        let readings = BIO_CHANNELS.map(|ch| ch.reading(bio.values[ch as usize]));
         for (label, mut text) in world.query::<(&BioLensValue, &mut Text)>().iter_mut(world) {
-            let next = label.0.reading(bio_values[label.0 as usize]);
-            set_text_if_changed(&mut text, &next);
+            set_text_if_changed(&mut text, &readings[label.0 as usize]);
+        }
+        for (cell, mut acc) in world.query::<(&BioLensCell, &mut AccessibilityNode)>().iter_mut(world) {
+            let reading = readings[cell.0 as usize].as_str();
+            if acc.description() != Some(reading) {
+                acc.set_description(reading);
+            }
         }
     }
     sync_portrait(world, selected.filter(|_| card_visible));
-    locator::sync(world, selected.zip(name.as_deref()).filter(|_| card_visible && !guide_open), size);
+    #[cfg(feature = "production-voxel-frontend")]
+    if let Some(mut t) = world.get_resource_mut::<shaper::Tray>() {
+        if t.readings != [card, bio] {
+            t.readings = [card, bio];
+        }
+    }
+    locator::sync(world, selected.zip(name.as_deref()).filter(|_| show_card && !guide_open), size, [card, bio, notice]);
 
     // Day, Phase & Weather (change-guarded!)
     let climate = island::atmosphere::world_climate(world);
@@ -1881,6 +1918,9 @@ pub(super) fn sync(world: &mut World) {
             }
             #[cfg(feature = "gpu-runtime")]
             Control::FindGift => guide_open && guide_page == guide::Page::Care,
+            // The care notice owns these buttons, including accessibility while covered.
+            #[cfg(feature = "gpu-runtime")]
+            Control::FindOffer(_) | Control::FindListener(..) | Control::FindRecipient(..) | Control::FindAwake(..) => !acc.is_hidden(),
             #[cfg(feature = "production-voxel-frontend")]
             Control::FindStation(_) => guide_open && guide_page == guide::Page::Island,
             #[cfg(feature = "production-voxel-frontend")]

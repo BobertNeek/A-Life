@@ -191,6 +191,7 @@ impl BlockedPlacement {
 pub(super) struct Tray {
     open: bool,
     toggle_key: &'static str,
+    pub(super) readings: [Option<Rect>; 2],
     block: bool,
     wheel_idle: bool,
     right: Option<RightDrag>,
@@ -246,6 +247,7 @@ impl Default for Tray {
         Self {
             open: false,
             toggle_key: "F9",
+            readings: [None; 2],
             block: false,
             wheel_idle: false,
             right: None,

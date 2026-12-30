@@ -331,6 +331,11 @@ const WIDTH_TIP: &str = "Brush width   [  ]";
 
 #[cfg(test)]
 impl Tray {
+    pub(in crate::production_voxel_renderer) fn shortcut_for_test(&self, size: Vec2) -> Rect {
+        assert!(!self.open);
+        layout(self, size).into_iter().find(|tile| tile.action == Some(Action::Toggle)).unwrap().rect
+    }
+
     pub(in crate::production_voxel_renderer) fn open_for_card_test(
         world: &mut World,
         size: Vec2,
@@ -371,8 +376,36 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             "Unbound" => ("Shaper".to_owned(), 0.),
             key => (format!("Shaper    {key}"), 8. * key.len().saturating_sub(2) as f32),
         };
+        // This same rectangle handles painting, the wheel and the physical
+        // press. A shortcut over a reading must not steal the player's click.
+        let mut rect = Rect::new(size.x - 146. - extra, size.y - 141., size.x - 20., size.y - 105.);
+        let mut label = label;
+        for panel in t.readings.into_iter().flatten() {
+            if rect.intersect(panel).is_empty() {
+                continue;
+            }
+            rect.min.x = panel.max.x + 8.;
+            if rect.width() < 36. {
+                // Extremely narrow screens can fit the button above stacked
+                // readings, or expose it again once the drawer is closed.
+                let y = t.readings.into_iter().flatten().map(|r| r.min.y).fold(rect.min.y, f32::min) - 8.;
+                if y < 104. {
+                    return Vec::new();
+                }
+                rect = Rect::new(size.x - 146. - extra, y - 36., size.x - 20., y);
+                break;
+            }
+            label = if rect.width() >= 94. {
+                "Shaper".to_owned()
+            } else if t.toggle_key != "Unbound" && rect.width() >= 44. + t.toggle_key.len() as f32 * 8. {
+                t.toggle_key.to_owned()
+            } else {
+                rect.min.x = rect.max.x - 36.;
+                String::new()
+            };
+        }
         return vec![Tile {
-            rect: Rect::new(size.x - 146. - extra, size.y - 141., size.x - 20., size.y - 105.),
+            rect,
             action: Some(Action::Toggle),
             style: Round,
             label,

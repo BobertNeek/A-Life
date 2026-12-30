@@ -14,6 +14,7 @@ use bevy::prelude::*;
 use bevy::ui::{BorderColor, FocusPolicy, UiRect};
 
 mod notice;
+pub(super) use notice::fit_notice;
 mod satchel;
 #[cfg(feature = "gpu-runtime")]
 pub(super) use satchel::{food_detail, food_name};

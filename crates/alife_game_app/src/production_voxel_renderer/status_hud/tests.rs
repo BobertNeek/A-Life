@@ -375,21 +375,23 @@ fn bio_lens_labels_follow_contract_inputs_and_raw_readings() {
     ];
     for (i, (name, kind)) in expected.into_iter().enumerate() {
         let id = format!("n{}", 256 + i);
-        let ch = BIO_CHANNELS.into_iter().find(|ch| ch.label().1 == id).unwrap();
+        let channel = BIO_CHANNELS.into_iter().find(|ch| ch.label().1 == id);
+        if id == "n266" {
+            assert!(channel.is_none(), "reserved for checkpoints, not a live meter");
+            continue;
+        }
+        let ch = channel.unwrap();
+        assert_eq!(BIO_CHANNELS[ch as usize], ch);
         assert_eq!(ch.label(), (name, id.as_str(), kind));
         let value = ch.value(&row);
-        if i == 10 {
-            assert_eq!(value, None);
-            assert_eq!(ch.reading(value), "n266");
-        } else {
-            assert_eq!(value, Some((i + 1) as f32 / 100.0));
-            assert_eq!(ch.reading(value), format!("0.{:02}", i + 1));
-        }
+        assert_eq!(value, Some((i + 1) as f32 / 100.0));
+        assert_eq!(ch.reading(value), format!("0.{:02}", i + 1));
     }
     for v in [f32::NAN, -0.1, 1.1] {
         row.biochemistry.homeostasis.drives.temperature_stress = v;
         assert_eq!(BioChannel::Temp.reading(BioChannel::Temp.value(&row)), "N/A");
     }
+    assert_eq!(BioChannel::Temp.reading(Some(-0.0)), "0.00");
     assert_eq!(BioChannel::Temp.reading(Some(0.0)), "0.00");
     assert_eq!(BioChannel::Temp.reading(Some(1.0)), "1.00");
 }
@@ -422,17 +424,6 @@ fn bio_lens_compact_rows_clear_the_card_strip_and_dock() {
         [(Vec2::new(640., 360.), 198., 19.), (Vec2::new(640., 335.), 182., 17.), (Vec2::new(360., 640.), 198., 19.)]
     {
         let mut app = bio_lens_app(size);
-        let w = app.world_mut();
-        // UiSurface has no font atlas. Reserve the widest label and a 1.00 reading.
-        for (text, mut node, value) in w.query::<(&Text, &mut Node, Has<BioLensValue>)>().iter_mut(w) {
-            if value {
-                node.min_width = px(27);
-            } else if text.0 == "Temperature stress" {
-                node.min_width = px(108);
-            } else if text.0 == "Mating drive" {
-                node.min_width = px(80);
-            }
-        }
         app.update();
         let w = app.world_mut();
         let bounds = |(n, t): (&ComputedNode, &UiGlobalTransform)| {
@@ -450,12 +441,136 @@ fn bio_lens_compact_rows_clear_the_card_strip_and_dock() {
         for (cell, node, pose) in w.query::<(&BioLensCell, &ComputedNode, &UiGlobalTransform)>().iter(w) {
             let rect = bounds((node, pose));
             assert!(rect.min.cmpge(drawer.min).all() && rect.max.cmple(drawer.max).all());
-            assert!(rect.width() >= if cell.0 == BioChannel::Temp { 138. } else { 110. });
+            let width = if cell.0 == BioChannel::Temp {
+                256.
+            } else if (cell.0 as usize).is_multiple_of(2) {
+                146.
+            } else {
+                104.
+            };
+            assert_eq!(rect.width(), width);
             assert_eq!(rect.height(), row_height);
             assert!(cells.iter().all(|other| rect.intersect(*other).is_empty()));
             cells.push(rect);
         }
-        assert_eq!(cells.len(), 16);
+        assert_eq!(cells.len(), 15);
+    }
+}
+
+#[test]
+fn bio_lens_development_is_independent_of_critical_periods() {
+    let mut app = bio_lens_app(Vec2::new(640., 360.));
+    let w = app.world_mut();
+    for (maturity, active, progress, period) in [
+        (0., false, "Development 0%", "No critical period"),
+        (0.82, false, "Development 82%", "No critical period"),
+        (0.82, true, "Development 82%", "Critical period +0.25"),
+        (1., false, "Development 100%", "No critical period"),
+    ] {
+        let live = with_needs(|_, bio| {
+            bio.development.maturation = maturity;
+            bio.development.critical_period_active = active;
+            bio.development.critical_period_plasticity_bias = if active { 0.25 } else { 0. };
+        });
+        w.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&live).unwrap());
+        sync(w);
+        assert_eq!(w.query_filtered::<&Text, With<BioLensPlasticity>>().single(w).unwrap().0, period);
+        assert!(w.query::<&Text>().iter(w).any(|t| t.0 == progress));
+        let drawer = w.query_filtered::<&AccessibilityNode, With<BioLensDrawer>>().single(w).unwrap();
+        let spoken = drawer.description().unwrap();
+        assert!(spoken.contains(progress) && spoken.contains(period));
+    }
+}
+
+#[test]
+fn bio_lens_real_labels_and_readings_fit_as_width_changes() {
+    use bevy::app::PropagateSet;
+    use bevy::asset::AssetId;
+    use bevy::text::{self, FontAtlasSet, LayoutCx, ScaleCx, TextLayoutInfo};
+    use bevy::ui::{ui_layout_system, widget, ComputedUiRenderTargetInfo, UiGlobalTransform, UiScale};
+
+    fn bounds(w: &World, e: Entity) -> Rect {
+        let center = w.get::<UiGlobalTransform>(e).unwrap().affine().transform_point2(Vec2::ZERO);
+        Rect::from_center_size(center, w.get::<ComputedNode>(e).unwrap().size())
+    }
+
+    let mut app = bio_lens_app(Vec2::new(1920., 1080.));
+    let mut fonts = Assets::<Font>::default();
+    fonts.insert(AssetId::default(), Font::from_bytes(text::DEFAULT_FONT_DATA.to_vec())).unwrap();
+    app.insert_resource(fonts)
+        .init_resource::<LayoutCx>()
+        .init_resource::<ScaleCx>()
+        .init_resource::<FontAtlasSet>()
+        .add_systems(
+            PostUpdate,
+            (
+                text::load_font_assets_into_font_collection,
+                text::detect_text_needs_rerender,
+                widget::measure_text_system,
+            )
+                .chain()
+                .after(PropagateSet::<ComputedUiRenderTargetInfo>::default())
+                .before(ui_layout_system),
+        )
+        .add_systems(PostUpdate, widget::text_system.after(ui_layout_system));
+
+    // Same open drawer at effective 640x360, wide, fractional scale and back. Exercise
+    // the longest real header, active window, missing reading, and full-scale values.
+    let live = with_needs(|_, bio| {
+        bio.development.maturation = 1.;
+        bio.development.critical_period_active = true;
+        bio.development.critical_period_plasticity_bias = 1.;
+    });
+    app.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&live).unwrap());
+    for (scale, tier, reading) in
+        [(3., "N2048", Some(0.73)), (1., "Unknown", Some(1.)), (1.5, "N512", None), (3., "Unknown", Some(1.))]
+    {
+        let w = app.world_mut();
+        w.resource_mut::<UiScale>().0 = scale;
+        sync(w);
+        set_text::<BioLensHeader>(w, &format!("Bio-Lens {tier}"));
+        for (value, mut text) in w.query::<(&BioLensValue, &mut Text)>().iter_mut(w) {
+            text.0 = value.0.reading(reading);
+        }
+        app.update();
+        let w = app.world_mut();
+        let drawer = w.query_filtered::<Entity, With<BioLensDrawer>>().single(w).unwrap();
+        assert_eq!(bounds(w, drawer).size(), Vec2::new(268., 198.) * scale);
+        let frame = bounds(w, drawer);
+        let mut pairs = 0;
+        for (parent, children, owner, cell) in w.query::<(Entity, &Children, &ChildOf, Has<BioLensCell>)>().iter(w) {
+            if !cell && owner.parent() != drawer {
+                continue;
+            }
+            let mut labels = children.into_iter().copied().filter(|&e| w.get::<Text>(e).is_some());
+            let Some(left) = labels.next() else { continue };
+            let right = labels.next().expect("Bio label without a reading");
+            assert!(labels.next().is_none());
+            let area = bounds(w, parent);
+            assert!(frame.contains(area.min) && frame.contains(area.max));
+            let name = &w.get::<Text>(left).unwrap().0;
+            if let Some(channel) = w.get::<BioLensCell>(parent) {
+                assert_eq!(name, channel.0.label().0);
+                assert_eq!(w.get::<Text>(right).unwrap().0, channel.0.reading(reading));
+            }
+            let ink = |entity| {
+                let origin = bounds(w, entity).min;
+                let layout = w.get::<TextLayoutInfo>(entity).unwrap();
+                assert_eq!(layout.scale_factor, scale);
+                assert!(!layout.glyphs.is_empty(), "{name}");
+                layout.glyphs.iter().fold(Rect::EMPTY, |rect, g| {
+                    rect.union(Rect::from_center_size(origin + g.position, g.atlas_info.rect.size()))
+                })
+            };
+            let (a, b) = (ink(left), ink(right));
+            assert!(
+                area.contains(a.min) && area.contains(a.max) && area.contains(b.min) && area.contains(b.max),
+                "{name} at {scale}x: {a:?} or {b:?} outside {area:?}"
+            );
+            assert!(a.max.x + 3. * scale <= b.min.x, "{name} at {scale}x: {a:?} touches {b:?}");
+            pairs += 1;
+        }
+        assert_eq!(pairs, 17); // Two header lines and fifteen live readings.
     }
 }
 
@@ -469,6 +584,7 @@ fn bio_lens_hover_blocks_world_input_and_clears_on_stale_selection() {
     let cell = w.query::<(Entity, &BioLensCell)>().iter(w).find(|(_, c)| c.0 == BioChannel::Hunger).unwrap().0;
     let value = w.query::<(Entity, &BioLensValue)>().iter(w).find(|(_, c)| c.0 == BioChannel::Hunger).unwrap().0;
     assert_eq!(w.get::<Text>(value).unwrap().0, "0.31");
+    assert_eq!(w.get::<AccessibilityNode>(cell).unwrap().description(), Some("0.31"));
     w.entity_mut(cell).insert((InheritedVisibility::VISIBLE, UiPointer::Hovered));
     sync(w);
     collect_input(w);
@@ -492,6 +608,7 @@ fn bio_lens_hover_blocks_world_input_and_clears_on_stale_selection() {
     w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected.as_mut().unwrap().stable_id = Some(other);
     sync(w);
     assert_eq!(w.get::<Text>(value).unwrap().0, "0.64");
+    assert_eq!(w.get::<AccessibilityNode>(cell).unwrap().description(), Some("0.64"));
     w.remove_resource::<LiveBrainPresentationFrameResource>();
     sync(w);
     assert_eq!(w.get::<Visibility>(drawer), Some(&Visibility::Hidden));
@@ -535,7 +652,7 @@ fn gameplay_hud_layout_footprint_and_bio_lens_drawer_work() {
             < 0.12 * size.element_product()
     );
     assert_eq!(w.get::<Visibility>(drawer), Some(&Visibility::Inherited));
-    assert_eq!(w.query::<&BioLensFill>().iter(w).count(), 16);
+    assert_eq!(w.query::<&BioLensFill>().iter(w).count(), 15);
 }
 
 #[test]
@@ -599,6 +716,64 @@ fn feed_and_satchel_controls_do_not_share_the_footprint_of_the_creature_card() {
             for panel in [card, bio] {
                 assert!(panel.intersect(popup).is_empty(), "{size:?} {label}: {panel:?} overlaps {popup:?}");
             }
+        }
+    }
+}
+
+#[test]
+fn compact_food_advice_clears_the_card_and_waits_behind_bio() {
+    use bevy::ui::UiGlobalTransform;
+    let size = Vec2::new(640., 360.);
+    let mut app = bio_lens_app(size);
+    // A fresh island offers the portrait hint with a creature selected.
+    for open in [false, true, false] {
+        let w = app.world_mut();
+        w.resource_mut::<HudInput>().bio_lens_open = open;
+        care_dock::sync(w);
+        sync(w);
+        app.update();
+        let w = app.world_mut();
+        let (_, node, pose, parent) = w
+            .query::<(&Text, &ComputedNode, &UiGlobalTransform, &ChildOf)>()
+            .iter(w)
+            .find(|(text, ..)| text.0.starts_with("Click the portrait"))
+            .expect("care hint");
+        let hint = Rect::from_center_size(pose.affine().transform_point2(Vec2::ZERO), node.size());
+        assert_eq!(w.get::<Visibility>(parent.parent()) == Some(&Visibility::Hidden), open, "notice behind Bio");
+        let card = w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<Card>>().single(w).unwrap();
+        let card = Rect::from_center_size(card.1.affine().transform_point2(Vec2::ZERO), card.0.size());
+        assert!(card.width() > 200.);
+        if !open {
+            assert!(hint.min.x >= card.max.x + 6. && hint.max.x <= size.x - 12., "care {hint:?} intersects {card:?}");
+        }
+    }
+}
+
+#[cfg(feature = "production-voxel-frontend")]
+#[test]
+fn closed_shaper_shortcut_stays_clear_of_compact_bio() {
+    use bevy::ui::UiGlobalTransform;
+    for size in [Vec2::new(640., 360.), Vec2::new(640., 335.), Vec2::new(360., 640.), Vec2::new(1280., 720.)] {
+        let mut app = bio_lens_app(size);
+        app.init_resource::<shaper::Tray>();
+        sync(app.world_mut());
+        app.update();
+        let w = app.world_mut();
+        let rect = w.resource::<shaper::Tray>().shortcut_for_test(size);
+        assert!(rect.width() >= 34. && rect.height() >= 34. && rect.max.cmple(size).all());
+        if size.x >= 1000. {
+            assert_eq!(rect, Rect::new(size.x - 146., size.y - 141., size.x - 20., size.y - 105.));
+        }
+        let bio = w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<BioLensDrawer>>().single(w).unwrap();
+        let bio = Rect::from_center_size(bio.1.affine().transform_point2(Vec2::ZERO), bio.0.size());
+        assert!(!bio.is_empty() && bio.intersect(rect).is_empty(), "{size:?}: {rect:?} over {bio:?}");
+        let card = w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<Card>>().single(w).unwrap();
+        let card = Rect::from_center_size(card.1.affine().transform_point2(Vec2::ZERO), card.0.size());
+        assert!(card.intersect(rect).is_empty(), "{size:?}: {rect:?} over {card:?}");
+        w.resource_mut::<HudInput>().bio_lens_open = false;
+        sync(w);
+        if size.x >= 640. {
+            assert_eq!(w.resource::<shaper::Tray>().shortcut_for_test(size).width(), 126.);
         }
     }
 }
@@ -1056,4 +1231,112 @@ fn warmth_advice_only_names_a_finished_hearth_and_never_leads_a_sleeper() {
     assert!(advice(&village, true).contains("Wait until awake"));
     village.pieces.clear();
     assert!(!advice(&village, false).contains("hearth"));
+}
+
+#[cfg(feature = "gpu-runtime")]
+mod compact_care {
+    use super::*;
+    use care_dock::{Action, Evidence, State};
+
+    fn frame(app: &mut App) -> &mut World {
+        let w = app.world_mut();
+        care_dock::sync(w);
+        sync(w);
+        app.update();
+        app.world_mut()
+    }
+
+    fn check_drawer(w: &mut World, shown: bool) {
+        let (node, vis, label) =
+            w.query_filtered::<(&Node, &Visibility, &AccessibilityNode), With<BioLensDrawer>>().single(w).unwrap();
+        assert_eq!(node.display != Display::None, shown);
+        assert_eq!(*vis != Visibility::Hidden, shown);
+        assert_eq!(!label.is_hidden(), shown);
+    }
+
+    fn check_caption(w: &mut World, matches: impl Fn(&str) -> bool, hidden: bool) -> Entity {
+        let (text, label, parent) = w
+            .query::<(&Text, &AccessibilityNode, &ChildOf)>()
+            .iter(w)
+            .find(|(text, ..)| matches(&text.0))
+            .expect("care caption");
+        assert_eq!(label.label(), Some(text.0.as_str()));
+        assert_eq!(label.is_hidden(), hidden);
+        let banner = parent.parent();
+        let visible = w.get::<Node>(banner).unwrap().display != Display::None
+            && *w.get::<Visibility>(banner).unwrap() != Visibility::Hidden;
+        assert_eq!(visible, !hidden);
+        banner
+    }
+
+    fn offer_food(w: &mut World) -> WorldEntityId {
+        let frame = &w.resource::<LiveBrainPresentationFrameResource>().current;
+        let food = frame.objects().find(|o| o.kind == WorldObjectKind::Food && !o.consumed).unwrap().id;
+        w.resource_mut::<State>().record(Action::Food, Evidence::Placed(food));
+        food
+    }
+
+    fn check_offer(w: &mut World, food: WorldEntityId, hidden: bool) {
+        let banner = check_caption(w, |s| s.starts_with("Food placed"), hidden);
+        let (_, label, parent) = w
+            .query::<(&Control, &AccessibilityNode, &ChildOf)>()
+            .iter(w)
+            .find(|(control, ..)| **control == Control::FindOffer(food))
+            .expect("Find for the placed food");
+        assert_eq!(parent.parent(), banner);
+        assert_eq!(label.label(), Some("Find food"));
+        assert_eq!(label.is_hidden(), hidden);
+    }
+
+    #[test]
+    fn bio_defers_the_find_offer_and_its_reading_time() {
+        let mut app = bio_lens_app(Vec2::new(640., 360.));
+        let food = offer_food(app.world_mut());
+        app.init_resource::<Time<Real>>();
+        let tick = |app: &mut App| {
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_millis(250));
+            frame(app);
+        };
+        // Five seconds behind Bio outlast the whole 4.5 s notice. Only visible time should count.
+        for (open, frames) in [(true, 20), (false, 16)] {
+            app.world_mut().resource_mut::<HudInput>().bio_lens_open = open;
+            for _ in 0..frames {
+                tick(&mut app);
+                let w = app.world_mut();
+                check_drawer(w, open);
+                check_offer(w, food, open);
+            }
+        }
+        for _ in 0..4 {
+            tick(&mut app);
+        }
+        let w = app.world_mut();
+        assert!(!w.query::<&Control>().iter(w).any(|c| *c == Control::FindOffer(food)));
+    }
+
+    #[test]
+    fn paused_leading_temporarily_replaces_bio_with_release_advice() {
+        let mut app = bio_lens_app(Vec2::new(640., 360.));
+        let w = frame(&mut app);
+        check_drawer(w, true);
+        let id = w.resource::<Fvr03ProductionVoxelSelectionResource>().selected.unwrap().stable_id.unwrap();
+        w.resource_mut::<Fvr05ProductionUxStateResource>().settings.paused = true;
+        w.init_resource::<god_hand::HandInteraction>();
+        w.resource_mut::<god_hand::HandInteraction>().leading = Some(id);
+        let w = frame(&mut app);
+        check_drawer(w, false);
+        check_caption(w, |s| s.contains("Paused") && s.contains("Space") && s.contains("let go"), false);
+        w.resource_mut::<god_hand::HandInteraction>().leading = None;
+        check_drawer(frame(&mut app), true);
+    }
+
+    #[test]
+    fn narrow_card_alone_leaves_room_for_find() {
+        let mut app = bio_lens_app(Vec2::new(512., 360.));
+        let food = offer_food(app.world_mut());
+        let w = frame(&mut app);
+        assert_ne!(*w.query_filtered::<&Visibility, With<Card>>().single(w).unwrap(), Visibility::Hidden);
+        check_drawer(w, false);
+        check_offer(w, food, false);
+    }
 }
