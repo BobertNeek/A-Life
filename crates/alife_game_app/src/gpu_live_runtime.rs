@@ -1703,6 +1703,10 @@ struct ExactCognitiveHostSnapshotV1 {
     private_training_sampling: Option<Vec<u8>>,
 }
 
+// On Win64 the final report makes this 912 bytes against 704 for capture.
+// There is one owner per runtime. Keep the report inline through worker join
+// so completing a save needs no extra allocation on the game thread.
+#[cfg_attr(all(windows, target_pointer_width = "64"), expect(clippy::large_enum_variant))]
 #[derive(Default)]
 enum ExactPopulationCheckpointRuntimeWorkV1 {
     #[default]
