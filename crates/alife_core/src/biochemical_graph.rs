@@ -147,7 +147,7 @@ pub enum BiochemicalSourceLocus {
     Investigation,
     /// Persistent loss of viability, distinct from the one-shot damage event.
     HealthDeficit,
-    /// Appended, opt-in V1 body-event source. Legacy enum ordinals stay fixed.
+    /// Appended, opt-in V1 body-event source.
     AwakeRestRecoveryV1,
     /// Appended social input; never interpreted as tissue damage.
     SocialDisapprovalV1,

@@ -8,9 +8,8 @@ pub(super) const CATEGORY: &str = "My Parts";
 pub(super) const PAGE_SIZE: usize = 12;
 pub(super) const ALL: &str = "All parts";
 
-// Retained in PartCatalog and the mesher for backward compatibility with existing
-// cards (such as Pip.png) and tests, but hidden from the Studio tray as a visual
-// duplicate of `mouth-kit` (Kit smile).
+// The catalog and mesher include `mouth-whisker`. The Studio tray shows
+// `mouth-kit` (Kit smile) once for both visually identical parts.
 const HIDDEN_CATALOG_IDS: &[&str] = &["mouth-whisker"];
 
 fn catalog_matches(d: &PartDescriptor, cat: &str) -> bool {

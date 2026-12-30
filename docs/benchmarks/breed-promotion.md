@@ -42,7 +42,7 @@ Ordinary review allows the scheduler's `FatigueThreshold`, `SeizureHyperactivity
 
 An `epoch-continuation` records the declared prior receipt digest and the current segment's start, executable, revision when available, and hardware. It receives a private comparison. The checker never follows the continuation path in a receipt. A publication and its last trigger cannot prove the entire run was free of interventions or establish continuity across previous executions. All results retain `uninterrupted_history_verified: false`.
 
-The selector requires a living adult or elder, a compatible exact GPU checkpoint, a completed consolidation, a nonzero active lifetime bank and no unfinished eligibility or experience transaction. It rejects requested recovery cycles. It verifies a new game, closes it, cold-restores the newborn and checks a sealed GPU tick. A changed source or an occupied destination aborts publication. Keep the entire resulting breed directory together. An explicit game launch can use `--new-game --founder "breed:$breed"` with a fresh destination. No installation into a player profile is needed for evaluation.
+The selector requires a living adult or elder, an exact GPU checkpoint for that individual, a completed consolidation, a nonzero active lifetime bank and no unfinished eligibility or experience transaction. It rejects requested recovery cycles. It verifies a new game, closes it, cold-restores the newborn and checks a sealed GPU tick. A changed source or an occupied destination aborts publication. Keep the entire resulting breed directory together. An explicit game launch can use `--new-game --founder "breed:$breed"` with a fresh destination. No installation into a player profile is needed for evaluation.
 
 ### Read the sleep evidence
 

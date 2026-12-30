@@ -91,7 +91,7 @@ impl<'de> Deserialize<'de> for PlasticityReceptorProfile {
     }
 }
 
-/// Compatibility name for the bounded outcome lane frame.
+/// Alias for the bounded outcome lane frame.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct NeuromodulatorSample {
     prediction_residual: f32,

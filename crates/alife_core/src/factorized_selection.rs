@@ -163,7 +163,7 @@ fn arbitrate_gpu_selected_command_into_factorized_bundle_with_flags(
         channel_commands.retain(|command| command.channel != MotorChannel::Vocal);
     }
     // The speech receipt belongs to the selected Vocal channel, including
-    // when a different channel owns the compatibility/global winner.
+    // when a different channel owns the global winner.
     if let Some(payload) = speech_payload {
         let vocal = channel_commands
             .iter_mut()

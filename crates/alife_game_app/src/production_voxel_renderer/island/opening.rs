@@ -788,7 +788,7 @@ fn loading_assets(
     None
 }
 
-// The demo and older worlds have no v2 water or sanctuary. They still need
+// Scenes without v2 water or a sanctuary still need
 // the render thread to confirm opaque draws and a quiet pipeline queue.
 fn initial_draw_check(
     island: Option<&IslandAssets>,

@@ -194,7 +194,7 @@ def grade_rooms(rows):
 
 
 def grade_island(report, digest, seed, ticks):
-    """Reject incompatible evidence. Extinction is a measured failure, not a missing run."""
+    """Reject evidence from a different setup. Extinction is a measured failure, not a missing run."""
     expected = dict(schema="alife.generational_survivor_graduation.v1", checkpoint_sha256=digest,
                     seed=seed, habitat="island", founders_requested=4, adult_founders=False,
                     natural_supplies=True, mutations_disabled=True, ticks_requested=ticks,

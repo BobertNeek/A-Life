@@ -4,7 +4,7 @@ This is a research interface, not a demonstrated maze-solving improvement or a d
 
 ## Identity and preservation
 
-`fork_with_maze_program_for_research2346` creates an immutable CP18/capability3 to CP19 copy with an explicit maze-program capability and initially absent blocked history. It preserves body, world, memory, recurrent state, fast/lifetime weights, eligibility, sampling state, and founder optimizer state. Older readers reject CP19. Legacy absent capability has unchanged serialized representation and execution.
+`fork_with_maze_program_for_research2346` creates an immutable CP18/capability3 to CP19 copy with an explicit maze-program capability and initially absent blocked history. It preserves body, world, memory, recurrent state, fast/lifetime weights, eligibility, sampling state, and founder optimizer state.
 
 `calibrated_maze_program_copy2346` and `rebase_maze_program_policy2346` support a named, graph-validated module: fourteen recurrent coordinates and Approach/Inspect ActionCandidate readout coordinates. New weights must be finite and bounded by 16. Every other policy bit and Adam moment/age is preserved; the host policy digest changes explicitly. This is experimenter weight programming, not acquired learning or genetic inheritance. It is broader than a readout-only calibration.
 
@@ -22,6 +22,6 @@ A bounded neural prototype can transfer a blocked pulse through persistent recur
 
 Focused native public-API tests pass 4/4: immutable attach/cold preservation; exact bounded calibration and rejection; graph/encoder binding; ordinary-sampled STEP collision followed by sleep/cold/once-awake sensing and exact numeric cognitive debit. Synthetic public STEP and sleep operations in these tests are mechanics witnesses, not autonomous maze outcomes.
 
-The separate caller passes 7/7, including all prospective native policy transforms, cold restore and observer parity. A retained CP18 control replays 256 intervals with exact ordered logits, sampled actions, full checkpoints at128/256, unchanged founder/Adam and unchanged source host. This is bounded compatibility evidence, not a full1024 or all-mode claim. An actual native CP19 copy is rejected by the old reader before any step.
+The separate caller passes 7/7, including all prospective native policy transforms, cold restore and observer parity. A retained CP18 control replays 256 intervals with exact ordered logits, sampled actions, full checkpoints at128/256, unchanged founder/Adam and unchanged source host. These checks covered 256 intervals and the modes listed here.
 
 Full training test compilation was killed with signal9/OOM; that suite did not execute. GPU dependencies compile for linkage, but live GPU gameplay and the full game build were not qualified. Earlier bridge-label and synthetic-fixture failures were retained and corrected before any program deployment. Source qualification is independent of subsequent actual maze competition.

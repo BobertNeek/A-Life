@@ -1,4 +1,4 @@
-//! Explicit compatibility for the immutable pre-v2 Nano512 foundation.
+//! Projection of the fixed Nano512 foundation.
 
 use std::sync::OnceLock;
 

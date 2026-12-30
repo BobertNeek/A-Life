@@ -143,9 +143,9 @@ Keep your own designs outside the package folder.
 
 ## Back up and recover
 
-Always close Qualia completely before copying or restoring files. Back up the
-entire played folder together (including hidden dot-prefixed files and folders),
-and extract each new build into a different folder. Keep these paths together:
+Development saves are disposable. Start a new Island when the save format changes.
+For a same-build backup, close Qualia and copy the entire played folder,
+including hidden files and folders. Keep these paths together:
 
 - `target/artifacts/fvr05` holds launcher Islands (`phase3-new-game-<seed>.json`),
   their hidden save/journal files (`.phase3-new-game-<seed>.json.*`), hidden
@@ -153,13 +153,9 @@ and extract each new build into a different folder. Keep these paths together:
   folders (`.phase3-new-game-<seed>.lineage`), in-game `world-slots/world-N`
   folders (`sanctuary.json` with its matching hidden `.sanctuary.json.*`,
   `.sanctuary.assets` and `.sanctuary.lineage`), and interface settings.
-- Older worlds created before per-world `.assets` stores also reference
-  `crates/alife_world/tests/fixtures/production_voxel/gpu-brain`. A world JSON
-  alone is incomplete.
 - `config/player_settings.json` stores display, audio and gameplay preferences.
-  An explicit `-UiSettings` moves the world, settings and new per-world
-  `.assets` directories next to the chosen interface file; legacy shared GPU
-  assets stay in the package.
+  An explicit `-UiSettings` moves the world, settings and per-world
+  `.assets` directories next to the chosen interface file.
 - The shared lineage library can also use `%LOCALAPPDATA%\A-Life\lineage-library`.
 
 To restore a backup, close Qualia first and restore the entire played folder

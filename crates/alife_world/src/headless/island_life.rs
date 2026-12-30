@@ -648,8 +648,7 @@ mod tests {
         assert!(!walk.biology_after.body.sleeping);
         assert_eq!(world.island_vitals(founder).unwrap().recovery_until, Tick::new(0));
 
-        // Legacy snapshot compatibility: loading an older IslandVitals with pending recovery_until
-        // succeeds and still never manufactures sleep_recovery while walking.
+        // A pending recovery_until in IslandVitals cannot produce sleep_recovery while walking.
         let mut legacy_state = world.save_state();
         legacy_state.island_life.as_mut().unwrap().bodies.get_mut(&founder.raw()).unwrap().recovery_until =
             Tick::new(world.tick().raw() + 200);

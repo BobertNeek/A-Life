@@ -640,7 +640,7 @@ impl NeuralThrottleDecision {
     /// installation. This is not a new dispatch: original pressure, source
     /// frame, sequence, work counters, timing and ATP debit remain unchanged.
     /// Historical copies of the old receipts are not modified. Only the active
-    /// route/receipt identity is derived for the graph-compatible successor.
+    /// route/receipt identity is derived for the successor with the same graph.
     pub fn rebind_weight_only_policy_authority(
         &self,
         work: &BrainWorkReceipt,

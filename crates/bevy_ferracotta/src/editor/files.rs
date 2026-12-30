@@ -61,7 +61,7 @@ pub(super) fn ext(path: &Path) -> String {
     path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase()
 }
 
-/// Load a local JSON document, creature card, or trusted Blender-compatible model.
+/// Load a local JSON document, creature card, or trusted model that Blender can import.
 pub fn read(path: &Path) -> Result<CreatureBlueprint, String> {
     match ext(path).as_str() {
         "json" => {

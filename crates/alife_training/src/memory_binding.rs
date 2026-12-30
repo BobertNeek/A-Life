@@ -1,6 +1,6 @@
 //! CPU research-only, frozen additional readout inside the existing memory cap.
 //! The versioned construction coefficient has no Adam/eligibility coordinates.
-//! Legacy foundation weights, decoder lanes and plasticity retain their meanings.
+//! This experiment changes memory binding only.
 use alife_core::*;
 use serde::{Deserialize, Serialize};
 

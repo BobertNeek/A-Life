@@ -21,7 +21,7 @@ train_n2048_group50 SOURCE OUTPUT --seed 123 --seed-history history.json --decis
 ```
 
 `train_n2048_group50 --validate-source SOURCE` performs read-only native source
-admission, including both optimizers and phenotype compatibility. It opens no GPU,
+admission, including both optimizers and phenotype identity. It opens no GPU,
 allocates no seed, writes no source file, and makes no historical freshness claim.
 Use it on the accepted package before training and on a completed group output
 after export. Preserve the accepted original and all its directory structure.

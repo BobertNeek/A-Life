@@ -150,10 +150,8 @@ unsupported links copy verified bytes. New or merged packs use exclusive files,
 and the manifest is published last. Incomplete output remains preserved and
 invalid; ordinary serial retries cannot overwrite it. Cooperative publication
 keeps its existing flat, exact-file resumable publisher and can import packed
-serial sources. Legacy flat ancestry remains
-readable and `Lineage::write_to` can export flat receipts. Native GPU and cooperative CPU writers continue writing flat ancestry. New packed CPU bundles require this updated
-reader; older binaries fail closed and cannot consume them directly. No existing
-bundle is migrated or removed.
+serial sources. `Lineage::write_to` exports flat receipts. Native GPU and
+cooperative CPU writers use flat ancestry.
 
 The same eight-episode fixture now measures:
 
@@ -249,21 +247,19 @@ New profitable files are named `collector-checkpoint.json.zst`. The container
 starts with standard Zstd skippable-frame magic `0x184D2A50`, its little-endian
 u32 payload length, `ALIFE-CPU-PRIVATE1\n`, a little-endian u64 original JSON
 length, and its 32-byte SHA256, followed by exactly one checksummed Zstd frame.
-There is no dictionary, global store or dependency on an older checkpoint.
+Each compressed checkpoint is self-contained.
 Readers reject bad metadata, missing/truncated data, SHA/checksum mismatch,
 trailing frames and decompression claims beyond their limits. Compressed JSON is
-capped at1 GiB; larger lives retain legacy JSON, preserving prior raw-file
-behavior. Existing caller limits also apply to the decompressed bytes, including
-assessment's64 MiB bound; decoder window allocation is bounded by the declared
+capped at 1 GiB. Larger snapshots use uncompressed JSON. Caller limits also
+apply to the decompressed bytes, including the 64 MiB assessment limit.
+Decoder window allocation is bounded by the declared
 JSON size. Small or incompressible snapshots retain JSON when compression would
-save less than4 KiB.
+save less than 4 KiB.
 
-`read_cpu_private_checkpoint` accepts the new representation and legacy
-`collector-checkpoint.json`; two published representations are an error. Care
+`read_cpu_private_checkpoint` rejects two published representations. Care
 and collector seals pin the actual encoded filename/length/SHA, and collection
 sealing still compares the decoded canonical bytes with the live host checkpoint.
-**Old binaries cannot read the new compressed private files.** Use the updated
-reader for care validation/recovery. Standard Zstd decoding can produce the exact
+Standard Zstd decoding can produce the exact
 JSON for inspection in a fresh destination, but rewriting a sealed bundle's
 inventory does not preserve its existing attestation.
 
@@ -575,7 +571,7 @@ founder corrections; current-main throughput is not inferred from them.
 These bounded fixture measurements do not establish a production speedup or
 accepted-policy behavior. The original CI results are recorded on PR #110.
 
-The recorded checks included evidence/packed compatibility and explicit
+The recorded checks included comparisons of evidence and packed data and explicit
 offline-mode boundaries. These results apply to the report's source revision.
 
 ## Accepted policy qualification: Blocked

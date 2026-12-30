@@ -3,9 +3,7 @@
 The CPU example-support `LocalEvidence` has explicit
 `save_compressed_checkpoint(name, bytes, limit)` and
 `retain_error_checkpoint_compressed(limit)` APIs. Nothing enables them by default.
-Existing `begin`, `save`, `remember_valid`, JSON error retention and all native
-checkpoint/runtime/biology/learning schemas remain unchanged. Existing files are
-never converted, removed or overwritten. No experiment is changed by this API.
+These calls leave source files intact.
 
 The `.cp.zst` file is an evidence envelope, not plain zstd or a model checkpoint.
 Its fixed V1 header contains magic, little-endian original and payload lengths,
@@ -44,7 +42,7 @@ Dependencies are the already-used CPU `zstd` and `sha2`; no software install,
 new crate dependency, private genetic fixture or World run is needed. Unit tests
 are self-contained. This support module is compiled by the existing CPU examples;
 focused tests can be selected with `compressed_checkpoint::tests` in a CPU example
-that includes `support/terminal_evidence2135.rs`. Legacy tests also remain intact.
+that includes `support/terminal_evidence2135.rs`.
 
 The reader accepts an explicitly named pending file for diagnosis/recovery after
 full integrity verification. That does not turn the pending name into a committed

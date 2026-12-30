@@ -25,7 +25,7 @@ ferracotta --starter blank --attach sample-pip-ear --export ears.png
 
 The 21 [sample creature parts](https://github.com/BobertNeek/Ferracotta/tree/main/examples/creatures/Parts) and the Tidepool sail appear with `"source":"sample"`. Use `sample-` followed by the file stem in a command or a `.fedit` program. For example, `ferracotta --starter riptide --attach sample-caldera-wing --at 2,0.25,1,0.15,0 --export flying-horse.png` adds a pair of wings. These parts are built into Studio.
 
-In 0.2.0, `--list-parts` includes 111 catalog entries and 22 samples before any personal additions. Studio shows 132 of them in the tray. The CLI keeps `mouth-whisker` for older cards such as Pip. In the tray, use Kit smile (`mouth-kit`) for the same look.
+In 0.2.0, `--list-parts` includes 111 catalog entries and 22 samples before any personal additions. Studio shows 132 of them in the tray. The CLI part `mouth-whisker` and tray part Kit smile (`mouth-kit`) share a look.
 
 For a machine-readable run, check the exit status first, then parse standard output as one JSON document. A failed command exits nonzero and writes an error to standard error. Graphics and build diagnostics may also appear there. Use the console binary on Windows so the shell waits for that exit status.
 
@@ -67,7 +67,7 @@ An edit program is UTF-8 JSON, up to 2 MiB and 512 operations. Use `--apply -` t
 
 ## Edit a skeleton and its mesh
 
-Use **Build → Rig** in Studio. The same operations are available in both CLIs through `--apply`. Check `--schema` for `rig` before using an older binary. Keep an editable PNG card or family JSON. GLB is for playback and further work in 3D tools. Reimporting a model through the ordinary mesh importer does not restore all the native controls.
+Use **Build → Rig** in Studio. The same operations are available in both CLIs through `--apply`. The `--schema` output lists `rig` operations. Keep an editable PNG card or family JSON. GLB is for playback and further work in 3D tools. Reimporting a model through the ordinary mesh importer does not restore all the native controls.
 
 **Bind whole form** turns the visible pieces of the current age into one fitted mesh. It captures the colours, emissive details, joint hierarchy, skin weights, Walk and Greet. The pieces then share a surface finish and lose their individual part controls. **Bind body only** leaves modular attachments editable. Use whole form for welded regions. **Ball**, **Box**, **Rod** and **Ring** start fresh with a root joint. Ring is hollow around Y. Scale Y to make a short rim or a long cuff. Studio asks before converting or replacing a form.
 
@@ -149,7 +149,7 @@ Use `{"shell":7}` for the shell containing vertex 7, or `"all"` for the whole me
 
 Apply to all ages (or `"regenerate":true` on an adult edit program) rebuilds the other ages from the adult. Save a copy first if you have edited them individually. Binding preserves procedural growth for procedural bodies. Family files share identical data inside one document, so load the entire family before extracting a stage.
 
-**Breeding.** A single rigged parent supplies the rig. Two compatible parents blend pivots, bends, vertex positions, pigments and weights. Joints match by name, parent chain and rest axes, even when siblings are stored in a different order. The rest cage, growth mode, vertex count and triangle order must also agree for full blending.
+**Breeding.** A single rigged parent supplies the rig. Two parents with matching rigs blend pivots, bends, vertex positions, pigments and weights. Joints match by name, parent chain and rest axes, even when siblings are stored in a different order. The rest cage, growth mode, vertex count and triangle order must also agree for full blending.
 
 An extra finger or a simpler mesh can change that match. The child keeps one parent's complete mesh, skeleton and weights. Matching branches with the same pivots can still share bends. Pigment blends at unambiguous, coincident points led by the same joint. Unrelated rigs stay intact. Materials and clips follow the chosen donor. Studio reports the kind of match. Qualia applies the rules to each life stage without changing the simulation genome. Save each parent's editable card to retain work the child did not inherit.
 

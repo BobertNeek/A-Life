@@ -1133,25 +1133,21 @@ pub struct WorldSaveState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_player_care: BTreeMap<u64, BodyEventDelta>,
     /// Last applied player-care receipt per organism. History, not a pending
-    /// obligation: older saves predate it and load with an empty map.
+    /// obligation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_player_care: BTreeMap<u64, crate::PlayerCareReceipt>,
     /// Last familiarity record per organism. History, not a pending
-    /// obligation: older saves predate it and load with an empty map,
-    /// which reads as unknown, never as hostile or trusting.
+    /// obligation. A missing record means unknown, never hostile or trusting.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_familiarity: BTreeMap<u64, crate::PlayerFamiliarity>,
-    /// Learned peer-to-peer kin/rival scent familiarity. Empty in older saves
-    /// and in worlds without `kin_scent` loci.
+    /// Learned peer-to-peer kin/rival scent familiarity. Empty in worlds without `kin_scent` loci.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_scent_familiarity: Vec<crate::PeerScentFamiliarityRecord>,
-    /// Older saves predate post-ingestion sensory continuity and have no sample.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ingestion_observations: BTreeMap<u64, crate::IngestionObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_hold: Option<crate::headless::player_hand::PlayerHold>,
     /// Exact last physical gift placed, harvested, or offered by the player.
-    /// Older saves predate it and load as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_player_gift: Option<WorldEntityId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2136,7 +2132,7 @@ impl WorldSaveState {
             }
         }
         // Consume each agent exactly once. Missing biology cannot silently
-        // promote a creature to an external teacher, even on older saves.
+        // promote a creature to an external teacher.
         for (&id, record) in &registered {
             if agents.remove(&id) != Some(record.world_entity_id()) {
                 return Err(invalid());

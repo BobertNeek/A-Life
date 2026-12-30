@@ -195,7 +195,7 @@ impl Drop for MaterializedOwnedCopy {
 /// the source world resides in an owned store. Writes atomically, walks every
 /// directory component without following reparse points, holds an `AssetLease`
 /// on existing targets, and refuses to create a new `.assets` directory beside
-/// an already-existing legacy save.
+/// a save that uses a shared asset directory.
 pub fn materialize_owned_copy_assets(
     target_save_path: &Path,
     source_asset_root: &Path,
@@ -2468,7 +2468,7 @@ mod tests {
         assert!(owned_world_asset_root(&scratch.path().join("island.JSON")).is_err());
         assert!(owned_world_asset_root(&scratch.path().join(".hidden.json")).is_err());
 
-        // M5: an empty stray `.island.assets` directory must NOT divert a legacy save.
+        // M5: an empty stray `.island.assets` directory must not divert a save that uses shared assets.
         let fallback = scratch.path().join("legacy-shared");
         fs::create_dir_all(&fallback).unwrap();
         let stray = scratch.path().join(".island.assets");

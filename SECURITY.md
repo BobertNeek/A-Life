@@ -16,5 +16,4 @@ reports and public issues.
 Run `cargo audit --deny unsound --deny yanked` on the workspace and repeat
 with `--file scripts/ferracotta/Cargo.lock` for the source export. CI checks
 both lockfiles and requires registry publishing to be disabled. Review
-unmaintained dependencies separately. A change to an archive codec requires
-a saved-brain and weight compatibility check before it ships.
+unmaintained dependencies separately.

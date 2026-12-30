@@ -26,11 +26,10 @@ restore a previous terminal GPU individual.
 
 `scripts/run_cpu_care_serial.py` accepts `--replay-execution cadence-csr` when
 creating a new plan. The selected mode is pinned in that plan and checked against
-native output receipts, including on resume. Old plans imply Reference; their
-source, helper and executable pins must not be edited to switch them. A retained
+native output receipts, including on resume. Changing the pinned source,
+helper or executable changes the experiment. A retained
 lineage needs its owner's normal source/history reconciliation and a new admitted
-plan before selecting a newly built binary. This change does not attest any
-particular retained lineage's compatibility.
+plan before selecting a newly built binary. The change itself says nothing about a particular lineage.
 
 The simpler CPU foundation fixture is also runnable:
 

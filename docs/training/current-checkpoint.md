@@ -2,9 +2,8 @@
 
 Cassidy's October 26 decision supersedes earlier recommendations to keep two
 rollback checkpoints, milestones, receipt packs or the full training history.
-Native serial care should retain one accepted checkpoint. Old launchers remain
-legacy readers/reconciliation tools; their history retention is not the policy
-for new runs. Use `scripts/run_current_care.py` for the new native serial lane.
+Native serial care should retain one accepted checkpoint. Use
+`scripts/run_current_care.py` for native serial runs.
 
 `current.alife-checkpoint` contains the complete validated compiler/foundation,
 actor coefficients, stage mask, first/second Adam moments and per-coordinate
@@ -64,9 +63,7 @@ and host scheduler tests mock the GPU child.
 The versioned binary header records JSON payload length and SHA-256; asset bytes
 inside the payload use lossless base64, without reducing floating-point precision.
 Readers check the complete handoff, native compiler coordinates, private asset
-closure and existing save/journal/world contracts. Older binaries do not read this
-new format. Original `SOURCE NEW_OUTPUT` portable export and directory-based
-native resume retain their existing behavior; conversion is explicit and read-only.
+closure and the saved world and journal. Explicit export leaves the source intact.
 
 ## Publication and interrupted runs
 

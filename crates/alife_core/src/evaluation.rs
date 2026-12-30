@@ -62,7 +62,7 @@ pub enum PassiveMetricKind {
     HazardAvoidance = 4,
     /// Mean brain ATP availability across survival ticks.
     ///
-    /// The legacy wire name remains `EnergyStability` for compatibility.
+    /// Serializes as `EnergyStability`.
     #[serde(rename = "EnergyStability")]
     MeanBrainAtp = 5,
     Movement = 6,
@@ -209,7 +209,7 @@ pub struct PassiveLifeStatistics {
     hazard_avoidance: BoundedMean,
     /// Mean brain ATP availability across survival ticks.
     ///
-    /// The legacy wire name remains `energy_stability` for compatibility.
+    /// Serializes as `energy_stability`.
     #[serde(rename = "energy_stability")]
     mean_brain_atp: BoundedMean,
     movement: BoundedMean,

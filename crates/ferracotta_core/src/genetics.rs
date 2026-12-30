@@ -120,7 +120,7 @@ pub fn crossover_and_mutate(
         true
     });
     // Re-validate LimbJoint and PartSurface parents after MAX_SOURCE_VERTICES pruning and normalize
-    // anchors if SdfSpine x RiggedBase crossover mixed incompatible core types.
+    // anchors if SdfSpine x RiggedBase crossover mixed different core types.
     let valid_limbs: std::collections::BTreeSet<u32> =
         attachments.iter().filter(|a| a.limb_chain.is_some()).map(|a| a.id).collect();
     let valid_part_hosts: std::collections::BTreeSet<u32> =

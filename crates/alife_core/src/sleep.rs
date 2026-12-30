@@ -1,5 +1,5 @@
 //! Sleep scheduling, durable GPU consolidation, and bounded memory, predictor,
-//! and topology replay. Legacy report types remain readable for checkpoints.
+//! and topology replay.
 
 use std::collections::BTreeSet;
 

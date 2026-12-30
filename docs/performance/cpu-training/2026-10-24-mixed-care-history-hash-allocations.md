@@ -79,8 +79,8 @@ and tests for complete, fail-closed validation.
 
 Manifest and segment formats, every recovery dependency, checkpoint authority,
 actor/value Adam state, seed reservation/exclusions, and recovery idempotence
-are unchanged. No checkpoint or historical object is removed. Exact digest
-compatibility and mutation rejection at the beginning, middle and end of the
+are unchanged. No checkpoint or historical object is removed. Digest equality
+and mutation rejection at the beginning, middle and end of the
 archive are exercised alongside the existing migration, corruption, pending
 resolution, exclusion, failed-publication and recovery tests. The local host
 suite ran 118 tests successfully with one platform-specific skip; the mixed-care

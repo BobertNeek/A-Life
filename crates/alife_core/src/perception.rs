@@ -216,7 +216,7 @@ impl SensorProfile {
     pub const fn uses_gaze_motion(self) -> bool {
         matches!(self, Self::GroundedTerrainMotionV3)
     }
-    /// Matching input widths and port layout do not imply compatible weights.
+    /// Matching input widths and port layout do not establish that the weights match.
     pub const fn uses_terrain_vision_v1_layout(self) -> bool {
         matches!(self, Self::GroundedTerrainVisionV1 | Self::GroundedTerrainMotionV3)
     }

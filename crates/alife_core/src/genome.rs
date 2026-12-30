@@ -157,11 +157,11 @@ pub struct CognitiveArchitectureGenomeParameters {
     structural_learning_rate: f32,
 }
 
-/// Legacy constructors and serialized genomes retain their exact v1 behavior.
+/// Schema for the V1 architecture.
 pub const COGNITIVE_ARCHITECTURE_SCHEMA_VERSION: u16 = 1;
 pub const COGNITIVE_ARCHITECTURE_ORIENTATION_SCHEMA_VERSION: u16 = 2;
 pub const COGNITIVE_ARCHITECTURE_GROUNDED_ORIENTATION_SCHEMA_VERSION: u16 = 3;
-/// Explicit inherited memory-bound extension. Old readers reject schema four.
+/// Explicit inherited memory-bound extension.
 pub const COGNITIVE_ARCHITECTURE_MEMORY_BOUND_SCHEMA_VERSION: u16 = 4;
 /// Fresh inherited access to calibrated self-grip sensing; never a save migration.
 pub const COGNITIVE_ARCHITECTURE_GRIP_SCHEMA_VERSION: u16 = 5;
@@ -944,7 +944,7 @@ impl NeuralAllocationV1 {
     }
 
     pub(crate) fn write_canonical(&self, digest: &mut crate::CanonicalDigestBuilder) {
-        // The identity setting is also the legacy wire representation.
+        // The identity setting needs no extra field.
         if !self.is_default() {
             digest.write_utf8("alife.neural-allocation.v1");
             for count in [self.sensory, self.association, self.working_context, self.recurrent_edges] {

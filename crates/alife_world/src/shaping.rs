@@ -215,7 +215,7 @@ pub(crate) fn segment_samples(a: [f32; 2], b: [f32; 2], radius: f32) -> Vec<(u32
 }
 
 impl Relief {
-    #[expect(clippy::too_many_arguments, reason = "Keep the public unmasked sculpt API compatible")]
+    #[expect(clippy::too_many_arguments, reason = "Assemble the brush and samples from separate inputs")]
     pub fn sculpt(
         &mut self,
         s: &TerrainSurface,

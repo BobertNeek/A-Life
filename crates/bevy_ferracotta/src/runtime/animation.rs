@@ -135,7 +135,7 @@ pub(super) fn animate_creatures(
             continue;
         }
         // A bake may be pending. Keep posing the previous mesh only while
-        // its topology is compatible, otherwise hold the last whole pose.
+        // its topology matches. Otherwise hold the last whole pose.
         if bp.dirty {
             continue;
         }

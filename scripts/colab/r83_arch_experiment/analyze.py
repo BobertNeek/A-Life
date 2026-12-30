@@ -1097,7 +1097,7 @@ def load_trials_with_diagnostics(
 
 
 def load_trials(directories: list[Path]) -> list[dict[str, Any]]:
-    """Backward-compatible convenience wrapper that raises if unreadable/partial files exist unexpectedly.
+    """Raise if unreadable or partial files exist unexpectedly.
     Prefer load_trials_with_diagnostics() for full accounting."""
     valid_rows, _ = load_trials_with_diagnostics(directories)
     return valid_rows

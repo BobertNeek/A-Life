@@ -241,7 +241,7 @@ enum BioChannel {
     Temp,
 }
 
-// n266 is reserved for checkpoint compatibility. It has no live reading.
+// n266 is inactive and has no live reading.
 // Keep longer labels on the left and give temperature stress the last row.
 const BIO_CHANNELS: [BioChannel; 15] = [
     BioChannel::Pain,

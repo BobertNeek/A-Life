@@ -105,11 +105,10 @@ cognition can indirectly alter future energy/behavior. External viewing should
 not. Authenticated storage/validation/serialization still has host overhead;
 the lazy split does not claim those costs vanish or establish game FPS parity.
 
-## Legacy, retention and trust boundaries
+## Retention and trust boundaries
 
-Absent execution evidence means unknown. Old records are not upgraded from
-contact-like floats, representative labels or shared physiology. Optional
-absence leaves legacy serialization and canonical digest streams unchanged.
+Absent execution evidence means unknown. Contact-like floats, representative labels
+and shared physiology cannot establish that an action occurred.
 New facts are checked against the actual sealed bundle and included in patch
 and portable-memory authentication. The private checked cache exposes no mutable
 bytes or facts; exports preserve original bytes exactly, including valid

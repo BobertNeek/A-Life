@@ -566,7 +566,7 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
-    /// A direct save can use different whitespace or older defaults. Its first
+    /// A direct save can use different whitespace or omitted defaults. Its first
     /// journal CAS stores the canonical encoding. Only that specific transfer
     /// may change the backend's exact reference without a new neural capture.
     pub(super) fn admit_legacy_journal_promotion(&mut self) -> Result<(), GameAppShellError> {

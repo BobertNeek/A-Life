@@ -763,7 +763,7 @@ pub struct GpuLoadedSaveManifest {
 }
 
 /// Decoded checkpoint and its canonical serialized identity. The raw artifact
-/// digest can differ on older saves that used different whitespace or defaults.
+/// digest can differ because of whitespace or omitted defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuExactSave {
     pub save: PortableSaveFile,
@@ -947,8 +947,8 @@ impl Eq for GpuDurableSaveManifest {}
 pub(super) fn parse_authority_pointer(
     bytes: &[u8],
 ) -> Result<Option<GpuCheckpointAuthorityPointerV1>, GameAppShellError> {
-    // Skip all compatibility payloads while reading the pointer. A missing
-    // field denotes a legacy save, but an explicit null must still fail.
+    // Read only the pointer. An absent field denotes a direct save.
+    // An explicit null is invalid.
     #[derive(Deserialize)]
     struct Header {
         #[serde(default, deserialize_with = "present")]

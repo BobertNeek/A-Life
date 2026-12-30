@@ -12,7 +12,7 @@
   release count to zero whenever no positive typed event exists. Otherwise-valid
   mutant rows compile/load/inherit unchanged; positive V1 event admission still
   requires the original exact fatigue circuit. Core mechanism, all 17 world/
-  Rest fixtures, ordinary byte compatibility and all 9 canonical-new-game tests
+  Rest fixtures, byte comparisons for the control and all 9 canonical-new-game tests
   pass. All 78 existing core regressions, formatting and strict core/world
   all-target Clippy also pass. No ordinary or composite entry is enabled.
 
@@ -70,7 +70,7 @@ only; this candidate contains no weight edits or training.
   separate contact-reflex experiment is not admitted by this entry.
 - The separate event enters the same once-only body/graph update, rather than
   changing a drive projection directly. No `BodyEventDelta`, motor receipt,
-  world-save or legacy serialized layout gains a field. Ordinary entry points
+  world-save or serialized layout gains a field. Ordinary entry points
   supply no candidate event. No reward, food, ATP, energy or memory work is
   fabricated. SleepPressure keeps its existing retention/waking dynamics, and
   body sleeping/SleepState remain false/zero for awake rest. Only actual legacy

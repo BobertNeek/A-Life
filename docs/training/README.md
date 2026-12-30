@@ -8,7 +8,7 @@ Use the [N2048 survival benchmark](../benchmarks/n2048-survival.md) to evaluate 
 
 | Guide | Purpose |
 | --- | --- |
-| [current-checkpoint.md](current-checkpoint.md) | **Canonical native serial workflow** (`scripts/run_current_care.py`, self-contained `current.alife-checkpoint` replacing legacy history retention) |
+| [current-checkpoint.md](current-checkpoint.md) | **Canonical native serial workflow** (`scripts/run_current_care.py`, self-contained `current.alife-checkpoint` for each run) |
 | [cpu-care-rounds.md](cpu-care-rounds.md) | Cooperative CPU care rounds (`train_cpu_care_round`), matched serial comparisons (`compare_cpu_care_rounds.py`), and feeding/relocation diagnostic schemas |
 | [continuous-world.md](continuous-world.md) | Continuous-world training host and care assistance boundaries |
 | [resident-serial.md](resident-serial.md) | Resident serial training lane atop continuous-world |

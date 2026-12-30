@@ -9,7 +9,7 @@ It is an experimenter-selected capability, not evidence of learned improvement.
 immutable copy of a CP17/coverage2 host as CP18/coverage3. Attachment changes only
 those two identity fields. Initial active intent is absent; acquired attention,
 world, physiology, age policy, recurrent/private state, learning history, RNG,
-founder weights and Adam state remain unchanged. Old readers reject CP18.
+founder weights and Adam state remain unchanged.
 
 Only an actual successful targeted canonical Approach (primitive101) can renew
 intent. The existing executed-action feedback resolves the authentic observed
@@ -40,6 +40,5 @@ single existing native cognitive debit and credit path. Sleep is not forced.
 Qualification must distinguish fixed-row selector opportunity changes from actual
 neural choices and biological outcomes. Retained-row probes do not establish meals,
 learning, reduced harm or a successful trajectory. This capability is CPU-only;
-full-game/GPU execution is not qualified by these CPU tests. Old adapters retain
-exact native checkpoint, replay and accounting semantics without automatic
-migration. No default or selected-brain change is implied.
+full-game/GPU execution is not qualified by these CPU tests. No automatic
+migration or change to the default or selected brain is implied.

@@ -13,7 +13,7 @@ recurrent memory and ordinary lifetime plasticity are retained. Restored-life
 mode rejects food/need preconditioning; it does not reset hunger, move food or
 prepare a lesson again. New policies use an explicit compiler overlay over
 unchanged biological inputs. Mutable neural state and the runtime sampling
-stream must survive policy installation. Legacy missing sampling provenance must
+stream must survive policy installation. Missing sampling provenance must
 be reported explicitly; a declared new stream is not reconstructed history.
 
 Each rollout uses one frozen policy version. PPO updates on scratch after that
@@ -75,7 +75,7 @@ baseline, rather than bypass the quota.
 
 Use a verified exact-source native build containing the finite-row bridge,
 causal metrics, bound cleanup and completed shared active-write quota repair.
-The launcher rejects old binaries lacking the contract flag
+The launcher rejects binaries missing either contract flag,
 `temporary_budget_enforced_during_writes=true` or
 `recoverable_predispatch_initialization=true`. Inspect the build receipt and
 binary/inspector SHA-256 before supplying their explicit hashes. A caller's hash
@@ -93,7 +93,7 @@ package; they do not certify every dependency's optimization, effective custom
 compiler flags, source revision or hardware qualification. Cargo `PROFILE` is
 the debug/release inheritance bucket, not the name of a custom profile. Runtime environment
 variables cannot change the embedded values. This diagnostic does not change
-launcher defaults or establish the profile of older binaries lacking the flag.
+launcher defaults.
 
 The default also requires `same_individual_ppo`, `restore_current_private_world`,
 `full_sampling_state_checkpoint` and `in_world_cutoff`, plus sufficient advertised

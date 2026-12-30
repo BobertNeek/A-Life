@@ -374,7 +374,7 @@ impl CheckpointBrain<'_> {
     }
 }
 
-/// Preserve both homologs when the donor is available. Older checkpoints may
+/// Preserve both homologs when the donor is available. The source may
 /// only supply expressed compiler inputs and a separate V11 wiring asset.
 pub fn create_canonical_new_game_with_n2048_germline(
     config: &CanonicalNewGameConfig,

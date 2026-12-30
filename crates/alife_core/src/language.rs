@@ -319,8 +319,7 @@ pub struct UtteranceGroundingReceiptV2 {
     pub exposure_tick: crate::Tick,
     pub outcome_tick: crate::Tick,
     pub frame_digest: PerceptionFrameDigest,
-    /// Physical appearance measured at grounding. This optional field keeps
-    /// older receipts readable and permits analogy without a world-object ID.
+    /// Physical appearance measured at grounding allows analogy without a world-object ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_material: Option<[u8; 3]>,
 }

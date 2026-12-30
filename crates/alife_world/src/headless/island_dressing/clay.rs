@@ -329,7 +329,7 @@ impl HeadlessWorld {
 
     /// Create a fresh independent clay ball with a validated Ferracotta blueprint
     /// on safe dry ground at a completed Studio. Uses a new founder genome
-    /// compatible with the island's current brain family and leaves existing
+    /// from the island's current brain family and leaves existing
     /// residents, clay balls and reservations untouched.
     pub fn create_studio_ball(
         &mut self,

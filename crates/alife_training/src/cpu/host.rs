@@ -83,7 +83,7 @@ impl ResidentAuthority {
 }
 
 /// The same research identity selects the schema on save and cold admission.
-/// Validate mode compatibility separately so malformed combinations still fail.
+/// Validate mode combinations separately so malformed combinations still fail.
 fn research_schema(
     joint: Option<u16>,
     coverage: Option<u16>,

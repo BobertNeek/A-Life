@@ -109,8 +109,8 @@ pub fn r86_source() -> Result<ResearchSource> {
 }
 
 impl ResearchSource {
-    /// Refuse fields discarded by a permissive legacy decoder, including
-    /// unknown nested vNext switches. Accept omitted legacy defaults.
+    /// Refuse silently discarded fields, including
+    /// unknown nested vNext switches.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let source: Self = serde_json::from_slice(bytes)?;
         check_fields(&serde_json::from_slice(bytes)?, &serde_json::to_value(&source)?)?;

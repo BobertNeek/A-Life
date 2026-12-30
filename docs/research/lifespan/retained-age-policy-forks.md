@@ -22,9 +22,7 @@ aging continues in the copy. Health and energy death remain active; disabling
 age death does not heal or provide resources.
 
 The existing tick-zero New Game setter and all defaults remain unchanged.
-There is no schema migration: the flag already belongs to the saved world
-format and is already supported by the existing New Game option. Legacy false
-checkpoints retain their old execution and death semantics. A research fork
+The New Game option already stores the flag in the saved world. A research fork
 must be labeled separately from its finite-age source and any completed death
 outcome. Keep both branches, account for prior elapsed time and costs, and do
 not report the fork as an uninterrupted continuation of a dead endpoint.

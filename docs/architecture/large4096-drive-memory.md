@@ -29,11 +29,11 @@ The GPU orients each expected change toward relief and multiplies by the existin
 
 Reproductive evidence is zero unless both ends of the measured transition and the current creature are post-puberty. Retired drive L10 has no stored component or decoder lane.
 
-## Compatibility and evidence
+## Decoder layout and evidence
 
 Only the opted-in class-4 phenotype has 64 decoder input lanes. Its hash differs from the unextended growth template. The lower memory rows, canonical synapse coordinates, persistent address map and weight order are unchanged. Upper duplicates of channels 0–9 read the new lanes. Their inherited weights and alpha start at zero. Channels 10 and 11 retain their original mapping. The combined memory contribution uses the existing candidate gain limit. The same projected values feed selected-row eligibility. Extra width by itself never enables a cognitive projection.
 
-Ordinary banks stay at schema 2. A bank containing drive evidence uses schema 4 and requires explicit research restore. Its per-record, active and staged bank digests cover the canonical drive bits. The V3 joint record format and V4 drive format are mutually exclusive. Existing ordinary saves keep their original fields and bytes.
+Ordinary banks stay at schema 2. A bank containing drive evidence uses schema 4 and requires explicit research restore. Its per-record, active and staged bank digests cover the canonical drive bits. The V3 joint record format and V4 drive format are mutually exclusive.
 
 Run the focused hardware checks with a required hardware adapter and a single test thread.
 
@@ -62,6 +62,6 @@ The single-target control logit was 0.33379883. Applying a weight of 0.5 to hung
 | Hunger × 1.0 | 0.52903235 | 0.45676968 | Remembered |
 | Pain × 1.0 | 0.04094851 | 0.45676968 | Unfamiliar |
 
-The training sampler received the same two hunger × 1.0 logits. Two compatible observations used the existing source weights 0.5079886 and 0.49201143. A puberty-crossing event measured +0.34375 in L8 and stored zero. A juvenile recalling an adult memory also received zero in L8.
+The training sampler received the same two hunger × 1.0 logits. Two observations were combined with the source weights 0.5079886 and 0.49201143. A puberty-crossing event measured +0.34375 in L8 and stored zero. A juvenile recalling an adult memory also received zero in L8.
 
 The N512, N1024 and N2048 memory probes and the unextended N4096 probe matched the reference shader. A founder constructed from the R86 donor, 32,768 trained weights and 512 inherited branches matched its reference selection and all 31 logit bit patterns. With an empty bank, ordinary and extended canonical N4096 agreed on the selection and all 12 logits.

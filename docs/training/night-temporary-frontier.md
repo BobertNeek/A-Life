@@ -15,8 +15,8 @@ train_n2048_care --resume-cycle PREVIOUS_DIRECTORY NEW_EPISODE 64 --seed N --les
 
 The query must report `kind=native-final-private-life-capture-v1`; the owner must
 also pin the executable hash and source/build receipt. Caller-supplied source
-metadata alone is not executable provenance. Older binaries do not support this
-option. The option uses the existing exact runtime capture, durable snapshot
+metadata alone is not executable provenance. This option uses exact runtime
+capture, durable snapshot
 publication and runtime boundary rebind after collection and before offline PPO.
 It does not import the predecessor individual's private state into the new cohort.
 Founder weights and both full optimizer heads follow ordinary continuation.

@@ -1,4 +1,4 @@
-//! Frozen N2048 foundation and language ABI compatibility.
+//! N2048 foundation and language ABI checks.
 
 use std::collections::BTreeSet;
 
@@ -392,7 +392,7 @@ fn builtin_n512_and_n2048_grounded_terrain_vision_compile_restore_and_preserve_f
         Err(ScaffoldContractError::SensorProfileMismatch)
     );
 
-    // Nano512 founder projection + exact compatibility receipt + JSON restore round-trip.
+    // Check Nano512 founder projection, its receipt and a JSON round trip.
     let n512_cap = BrainCapacityClass::n512();
     let n512_manifest = n512_terrain.manifest();
     let n512_identity = FoundationGeneticIdentity::new(
@@ -418,7 +418,7 @@ fn builtin_n512_and_n2048_grounded_terrain_vision_compile_restore_and_preserve_f
         serde_json::from_slice(&serde_json::to_vec(&n512_inputs).unwrap()).unwrap();
     assert_eq!(PhenotypeCompiler::compile_validated(&n512_inputs_restored, &n512_cap).unwrap(), *n512_phenotype);
 
-    // Exact fixed legacy compatibility admission also round-trips on GroundedTerrainVisionV1.
+    // The fixed foundation also round-trips on GroundedTerrainVisionV1.
     let (legacy_phen, legacy_inputs, legacy_receipt) =
         PhenotypeCompiler::compile_fixed_legacy_nano512_compatibility_asset(
             SensorProfile::GroundedTerrainVisionV1,

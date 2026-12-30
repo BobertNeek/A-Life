@@ -203,7 +203,7 @@ Every omitted control from the generic PC settings template is excluded delibera
    Stored as pretty-printed JSON (`alife.player_settings.v1`, `schema_version: 1`) at `<launch_root>/config/player_settings.json` (or `<ui_settings_parent>/config/player_settings.json` when `--ui-settings` is supplied), completely separate from world save files. Writes use atomic temp-file replacement.
 2. **Safe-Mode & Hardware Change Recovery:**
    - Missing or unreadable config recovers cleanly to hardware auto-detected defaults without crashing.
-   - Corrupt JSON or incompatible schema/version falls back to defaults and surfaces a clear recovery notice banner in Settings.
+   - Invalid JSON or an unrecognized settings format falls back to defaults and surfaces a clear recovery notice banner in Settings.
    - Detected GPU adapter change triggers a fresh graphics preset auto-detection pass.
    - Missing saved monitor or out-of-range resolution resets safely to the detected primary monitor's native dimensions in `Borderless Windowed` mode.
 3. **Dirty State & Unsaved Changes Guard:**

@@ -64,7 +64,7 @@ Windows uses Vulkan by default. Pass `-GraphicsBackend dx12` to render through D
 
 For a DirectX 12 neural run, set `$env:ALIFE_GPU_BACKEND = "dx12"` in the launching PowerShell session. The neural shaders require DXC. The game looks for `dxcompiler.dll` beside the executable and in the installed Windows 10 or 11 SDK, then uses the Windows DLL search path. The legacy FXC compiler is disabled for neural dispatch because it can cause device loss. Remove the override with `Remove-Item Env:ALIFE_GPU_BACKEND` to restore automatic selection.
 
-Keep the neural backend consistent when reopening a checkpoint. Vulkan and DirectX 12 have distinct compatibility digests. Changing only the renderer leaves the neural backend selection intact.
+Keep the neural backend consistent when reopening a checkpoint. Vulkan and DirectX 12 produce different checkpoint identifiers. Changing only the renderer leaves the neural backend selection intact.
 
 ## Controls & UI
 
@@ -105,7 +105,7 @@ cargo check --locked --workspace --all-features --all-targets
 cargo test --locked --workspace --all-features --all-targets
 ```
 
-These checks cover current and legacy save admission, assets, textures, and multigeneration survival.
+These checks cover save validation, assets, textures, and multigeneration survival.
 
 ```powershell
 cargo test --locked -p alife_tools --test save_load_configs_assets
@@ -156,8 +156,7 @@ VK_ICD_FILENAMES=/no-vulkan-icd.json cargo test --locked -p alife_training --fea
 ```
 
 Canonical private CPU checkpoints use schema 2 and retain observer tracked-object
-records and next-ID cursors. Schema 1 remains inspectable and cannot resume an
-exact private life. GPU saves keep their existing formats.
+records and next-ID cursors.
 
 ## GPU measurements
 
@@ -169,7 +168,7 @@ cargo run -p alife_tools --bin benchmark_tiers -- --backend gpu-closed-loop --ta
 
 Supports `--write-canonical-targets PATH` and `--validate PATH`. Record source, hardware, config, and observed timings; never treat CPU fixtures or preflight as GPU evidence.
 
-## Dependency security & texture compatibility
+## Dependency security and texture decoding
 
 `alife_game_app` enables `bevy/zstd_c` (workspace `zstd 0.13.5`) rather than `zstd_rust` (avoiding `ruzstd ^0.8.0` / [RUSTSEC-2026-0344](https://rustsec.org/advisories/RUSTSEC-2026-0344.html)) while keeping KTX2 and tonemapping LUT support enabled (tested by `bevy_texture_decode`). Lockfile pins also resolve `anyhow 1.0.103` ([0190](https://rustsec.org/advisories/RUSTSEC-2026-0190.html)), `event-listener 5.4.2` ([0221](https://rustsec.org/advisories/RUSTSEC-2026-0221.html)), `memmap2 0.9.11` ([0186](https://rustsec.org/advisories/RUSTSEC-2026-0186.html)), and `quick-xml 0.41.0` ([0194](https://rustsec.org/advisories/RUSTSEC-2026-0194.html), [0195](https://rustsec.org/advisories/RUSTSEC-2026-0195.html) — Linux build-time `wayland-scanner` only). Reassess the dependency graph on future upgrades.
 

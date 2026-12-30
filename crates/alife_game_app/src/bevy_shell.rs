@@ -2279,7 +2279,7 @@ mod production_schedule_regression_tests {
         assert_eq!(migrated.unwrap().1.save, legacy_current);
         assert!(target_b.is_file());
 
-        // Case C: healthy foreign legacy save is ignored rather than treated as an error.
+        // Case C ignores a valid save from a different world.
         let case_c = scratch.path().join("case_c");
         std::fs::create_dir_all(&case_c).unwrap();
         let legacy_c = case_c.join("MinSpecComfort1080p_runtime_save.json");
@@ -2397,8 +2397,7 @@ mod production_schedule_regression_tests {
         copy_scene_assets(&fixture_root, &source_owned, &source);
         crate::GpuDurableSaveManifest::publish_snapshot(&source_save, &source_owned, &source).unwrap();
 
-        // Simulate a pre-existing legacy MinSpec runtime cache in `runtime_dir` with NO
-        // `.assets` store of its own (e.g., created by an older build).
+        // Simulate a MinSpec runtime cache without its own `.assets` store.
         let profile = crate::ProductionFrontendProfileId::MinSpecComfort1080p;
         let runtime_save = runtime_dir.join("MinSpecComfort1080p_scoped_runtime_save.json");
         crate::GpuDurableSaveManifest::publish_snapshot(&runtime_save, fixture_root, &source).unwrap();

@@ -10,7 +10,7 @@ Install Rust through rustup and Git for Windows. The workspace selects Rust 1.10
 # Start with two Hearthkin and two Bramblekin, as in the New Game menu
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel_frontend.ps1 -NewGame
 
-# Fresh game with 1 creature (fresh seed, existing saves preserved)
+# Fresh game with 1 creature and a fresh seed
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_production_voxel_frontend.ps1 -NewGame -Population 1
 
 # Check the existing save, assets, and GPU without opening a window

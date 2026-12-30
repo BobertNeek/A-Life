@@ -2,7 +2,7 @@
 
 This is an opt-in innate observed-map algorithm with acquired map state, not an inherited learned maze skill or a full-map oracle. CP20 stores a bounded graph from actual observed identities and actual movement. Passive caregiver transport is not recorded as traversed movement. Goal nomination follows actual policy choices; candidate biases enter the ordinary native sampler rather than forcing actions.
 
-Modes 1 (ExploreBacktrack), 2 (GoalRoute), and 3 (validated ExploreBacktrack) are explicit persisted identities. Default absence and legacy CP19 behavior are unchanged. Mode 3 copies an alive mode-1 acquired graph and retains its existing body, neural/private history, policy, optimizer and sampling state. It removes one genuinely redundant full-map validation by passing a private owned validated token; external checkpoint and malformed-input validation remain. The semantic saving is the removed validation scan minus two token operations, not a measured runtime-speed claim. Modes 1 and 2 retain their old accounting.
+Modes 1 (ExploreBacktrack), 2 (GoalRoute), and 3 (validated ExploreBacktrack) are explicit persisted identities. Mode 3 copies an alive mode-1 acquired graph and retains its existing body, neural/private history, policy, optimizer and sampling state. It removes one genuinely redundant full-map validation by passing a private owned validated token; external checkpoint and malformed-input validation remain. The semantic saving is the removed validation scan minus two token operations, not a measured runtime-speed claim. Modes 1 and 2 retain their old accounting.
 
 ## Evidence and limits
 

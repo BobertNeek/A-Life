@@ -74,7 +74,7 @@ fn prepare_mode(
     Ok((game, transition))
 }
 
-/// Full native source admission and canonical compatibility check.
+/// Check native source admission and canonical identity.
 pub fn check_new_individual_training_life(source_path: &Path, seed: u64, organism_id: u64) -> Result<Value> {
     let source = read_current_training_checkpoint(source_path)?;
     let bytes = fs::read(source_path)?;

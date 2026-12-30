@@ -43,7 +43,7 @@ impl N4096ResearchLayoutV1 {
         Ok(layout)
     }
     /// Canonical packed N2048 ID to the same (lobe, ordinal) in the lower
-    /// half. Used to check untrusted receipts and translate legacy defaults.
+    /// half. Used to check untrusted receipts and map default values.
     pub fn neuron_anchors() -> Vec<u32> {
         let mut anchors = vec![u32::MAX; N2048FoundationLayoutV1::NEURON_COUNT as usize];
         for region in N2048FoundationLayoutV1::lobe_layout().iter_regions() {

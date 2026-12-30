@@ -128,7 +128,7 @@ impl GpuBackendProvenanceSave {
         Ok(())
     }
 
-    /// Compatibility required for an ordinary restore. Human display name,
+    /// Identity checked during ordinary restore. Human display name,
     /// adapter identity, and currently available capabilities are provenance,
     /// not portable phenotype identity.
     pub fn portable_compatibility_digest(&self) -> Result<[u64; 4], PersistenceError> {

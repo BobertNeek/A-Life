@@ -64,7 +64,6 @@ pub struct ExactCognitiveCheckpointState {
     pub structural_edit_receipts: Vec<StructuralEditBatch>,
     pub last_sleep_report: Option<SleepConsolidationReport>,
     /// The next live tick reuses these values until the creature's next refresh.
-    /// Older saves start with cold recall, as they did before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_cognition: Option<alife_core::RuntimeCognitionCheckpoint>,
     /// Bounded provider-private resume state. Never inherited into a founder.
@@ -885,8 +884,7 @@ pub struct GpuBrainSaveState {
     pub sensor_profile: SensorProfileIdentity,
     pub immutable_phenotype: GpuBrainAssetRef,
     pub phenotype_compiler_inputs: GpuBrainAssetRef,
-    /// Required by schema v6. Schema v5 is accepted only through the strict
-    /// canonical-topology compatibility check in the restore boundary.
+    /// Schema v6 requires the live topology for restore.
     #[serde(default)]
     pub live_structural_topology: Option<GpuBrainAssetRef>,
     pub legacy_nano512_compatibility_receipt: Option<LegacyNano512CompatibilityReceipt>,

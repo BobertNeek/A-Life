@@ -24,7 +24,7 @@ Divide each result by `4 / WORLD_TICKS_PER_SECOND` and clamp each lane to `[-1, 
 | Memory queries | Lane 86 identifies V3. Existing profile lanes and the Look lane remain fixed. |
 | Raw body, physical receipts, external teacher and portable world | World pose and per-tick displacement remain available for physical calculations. |
 
-Earlier grounded profiles retain the world-axis divisor of 4.0. No built-in weight asset or legacy terrain transfer supplies V3. A saved profile, compiler inputs, foundation, replay and private brain must agree at the motion boundary. Matching array sizes alone cannot establish compatibility.
+Earlier grounded profiles retain the world-axis divisor of 4.0. No built-in weight asset or legacy terrain transfer supplies V3. A saved profile, compiler inputs, foundation, replay and private brain must agree at the motion boundary. Equal array sizes alone do not verify the motion frame.
 
 ## Train and resume
 
@@ -41,7 +41,7 @@ Verify the trained replay rows, actor and critic steps, changed actor weights, c
 
 ## Calibrate and compare
 
-The focused checks cover the recorded sensor IDs and binary ordinals, legacy frame digests, resolved motion through sleep and carrying, packed GPU inputs and CPU checkpoint continuation.
+The focused checks cover the recorded sensor IDs and binary ordinals, frame digests, resolved motion through sleep and carrying, packed GPU inputs and CPU checkpoint continuation.
 
 ```powershell
 cargo test --locked -j 2 -p alife_core --test integration -- perception_digest_golden memory_query

@@ -65,8 +65,8 @@ lang: en-CA
   - [41. Interpreting evidence](#41-interpreting-evidence)
   - [42. Capability examples](#42-capability-examples)
   - [43. Test and evidence strategy](#43-test-and-evidence-strategy)
-- [**Part XIII - Migration, supersession, and deferred research**](#part-xiii-migration-supersession-and-deferred-research)
-  - [44. Migration from existing implementations](#44-migration-from-existing-implementations)
+- [**Part XIII - Design changes and deferred research**](#part-xiii-design-changes-and-deferred-research)
+  - [44. Changing the design](#44-changing-the-design)
   - [45. Deferred and research capabilities](#45-deferred-and-research-capabilities)
 - [**Appendix A - Information and ownership reference**](#appendix-a-information-and-ownership-reference)
   - [A.1 Organism genotype package](#a1-organism-genotype-package)
@@ -117,7 +117,7 @@ These systems communicate through explicit interfaces. None may silently duplica
 
 The founder species begins with nine conserved developmental brain homologues, minimum functional floors, proportional allocation of remaining neurons, and a deliberately pretrained germline neural foundation. Region function is induced by inputs, outputs, dynamics, chemistry, plasticity, development, and experience - not by handwritten lobe algorithms. Evolution may create bounded derived regions by duplication, subdivision, reserve recruitment, specialization, fusion, and pruning.
 
-Individual learning, cultural inheritance, and ordinary genetic inheritance remain separate. Explicit personal episodic, semantic, and social records are not inherited. Players may promote a capable individual or cohort into an immutable breed foundation that retains compatible learned abilities while starting descendants with fresh personal records. Limited incidental personal associations in retained weights are acceptable under section 32; perfect removal is not a release gate. Communities may also distribute culture as separate curricula taught through grounded interaction.
+Individual learning, cultural inheritance, and ordinary genetic inheritance remain separate. Explicit personal episodic, semantic, and social records are not inherited. Players may promote a capable individual or cohort into an immutable breed foundation that retains learned abilities the offspring can use while starting descendants with fresh personal records. Limited incidental personal associations in retained weights are acceptable under section 32; perfect removal is not a release gate. Communities may also distribute culture as separate curricula taught through grounded interaction.
 
 A mature creature's cognitive core can be scaled upward without destroying its learned abilities and can later be transplanted into another game, software environment, or embodied robot through explicit sensory, motor, and viability adapters.
 
@@ -221,7 +221,7 @@ Judge learning by what the animal later does unaided. Separate initial attractio
 
 **AOA-INV-009.** The ordinary game, training/evaluation hosts, school system, and research scenarios must use the same semantic causal organism step. Reduced evaluators may exist only when explicitly labelled and may not certify full-organism capabilities.
 
-**AOA-INV-010.** Failure must be explicit. Missing assets, incompatible schemas, invalid causal transactions, and partial multi-system commits may not silently fall back to plausible defaults.
+**AOA-INV-010.** Failure must be explicit. Missing assets, invalid schemas, invalid causal transactions, and partial multi-system commits may not silently fall back to plausible defaults.
 
 **AOA-INV-011.** Brain, body, biochemistry, world, memory, persistence, lifecycle, and presentation must describe the same individual organism and causal sequence.
 
@@ -349,7 +349,7 @@ The complete heritable genotype consists of a compact recombining genome plus ex
 
 **AOA-GEN-004.** Biochemical parameters are not duplicated as independently authoritative brain constants. Neural receptor genes may refer to biochemical species or receptor classes without transferring ownership of chemistry into the brain genome.
 
-**AOA-GEN-005.** Ordinary reproduction supports diploid or otherwise explicitly modelled recombination, mutation, dominance/codominance where used, lineage provenance, and compatibility checks.
+**AOA-GEN-005.** Ordinary reproduction supports diploid or otherwise explicitly modelled recombination, mutation, dominance/codominance where used, lineage provenance, and checks that the resulting genome can produce a viable organism.
 
 **AOA-GEN-006.** Structural genetic variation may alter region allocation, create or suppress derived-region alleles, change biochemical graph topology, and change developmental timing within viability bounds.
 
@@ -391,13 +391,13 @@ The compact genome cannot efficiently carry every pretrained neural parameter in
 
 *Figure 3. The physical split between compact recombining genome, large germline neural priors, separate culture, and nonheritable adult state.*
 
-**AOA-PRIOR-001.** A germline prior manifest names exact regional blocks, bridge blocks, schemas, compatibility families, source provenance, sanitization receipts, and inherited-information cost.
+**AOA-PRIOR-001.** A germline prior manifest names exact regional blocks, bridge blocks, schemas, interface identifiers, source provenance, sanitization receipts, and inherited-information cost.
 
 **AOA-PRIOR-002.** Germline prior blocks are immutable and content-addressed. A new breed revision creates new blocks or a new manifest; it never mutates an existing published block in place.
 
-**AOA-PRIOR-003.** A germline prior is a sanitized newborn-compatible template, not a saved adult checkpoint with a memory table removed.
+**AOA-PRIOR-003.** A germline prior is a sanitized template for a newborn, not a saved adult checkpoint with a memory table removed.
 
-**AOA-PRIOR-004.** Prior blocks are region-addressable and may be recombined or selected independently when compatibility and bridge requirements are satisfied.
+**AOA-PRIOR-004.** Prior blocks are region-addressable and may be recombined or selected independently when the block interfaces and bridges match.
 
 **AOA-PRIOR-005.** Bridge blocks or deterministic developmental bridge rules describe cross-region priors without requiring one monolithic whole-brain asset.
 
@@ -405,7 +405,7 @@ The compact genome cannot efficiently carry every pretrained neural parameter in
 
 **AOA-PRIOR-007.** Generic reusable representations and skills may be inherited after sanitization: object persistence, containment, affordance structure, generic navigation, manipulation priors, social prediction, and language-grounding priors.
 
-**AOA-PRIOR-008.** Missing or incompatible germline assets cause explicit construction failure or an explicitly requested migration path. Silent substitution is prohibited.
+**AOA-PRIOR-008.** Construction fails explicitly when germline assets are missing or do not match the genome.
 
 # Part IV - Sparse evolvable biochemistry
 
@@ -427,7 +427,7 @@ It does not answer: **what should the creature attend to, believe, remember, or 
 
 **AOA-BIO-003.** The biochemical phenotype contains a bounded sparse active set of chemical species with per-species baseline, decay, range, type, and compartment information.
 
-**AOA-BIO-004 (default).** The address space may support up to 256 species for compatibility and experimentation, while each phenotype instantiates a smaller active subset such as 32-64 species unless its budget permits more.
+**AOA-BIO-004 (default).** The address space may support up to 256 species for experimentation, while each phenotype instantiates a smaller active subset such as 32-64 species unless its budget permits more.
 
 **AOA-BIO-005.** The biochemical phenotype supports sparse reactions with bounded reactants, products, stoichiometry, rates, compartments, and optional rate-control loci.
 
@@ -591,7 +591,7 @@ Founder sizes use minimum functional floors plus proportional allocation of the 
 N_r = N_r,min + α_r · (N - Σ_k N_k,min);    Σ_r α_r = 1
 ```
 
-**AOA-REG-001.** The current founder homologues provide developmental and compatibility anchors. Changes to their identities or interfaces should preserve useful founder behavior and account for persisted-state compatibility; their count and mature allocation are not permanent limits.
+**AOA-REG-001.** Founder regions guide development. Their number and size can change. When changing their identities or interfaces, check the resulting founder behavior.
 
 **AOA-REG-002.** Founder region labels never authorize special handwritten cognitive code.
 
@@ -603,7 +603,7 @@ N_r = N_r,min + α_r · (N - Σ_k N_k,min);    Σ_r α_r = 1
 
 **AOA-REG-006.** Evolution and development may create derived regions by reserve recruitment, subdivision, duplication and divergence, assembly specialization, bounded fusion, and pruning.
 
-**AOA-REG-007.** Every derived region records parent homology, creation mechanism, interface ports, prior dependencies, receptor/plasticity profile, capacity requirements, and compatibility family.
+**AOA-REG-007.** Every derived region records parent homology, creation mechanism, interface ports, prior dependencies, receptor/plasticity profile, capacity requirements, and interface family.
 
 **AOA-REG-008.** Derived-region count and capacity are bounded by brain class, developmental viability, inherited-information cost, and runtime work budgets.
 
@@ -803,13 +803,13 @@ but the exact formula is replaceable. The intended behavior is sparse candidate 
 
 **AOA-STR-006.** A structural counter, proposal object, or pruning-only path does not satisfy synaptogenesis. Accepted growth must change live sparse computation.
 
-**AOA-STR-007.** Structural changes are persisted, versioned by graph epoch, included in work accounting, and compatible with brain growth and rollback.
+**AOA-STR-007.** Structural changes are persisted, versioned by graph epoch, included in work accounting, and tracked during brain growth and rollback.
 
 ## 22. Action, planning, and motor intentions
 
 The cognitive brain outputs simultaneous bounded intentions across factorized channels. It does not choose one mutually exclusive whole-body symbolic action and does not directly control every actuator.
 
-Reference channels include locomotion, orientation/gaze, manipulation, grip, posture, vocalization, and social signalling. Species and embodiments may expose different compatible channels.
+Reference channels include locomotion, orientation/gaze, manipulation, grip, posture, vocalization, and social signalling. Species and embodiments may expose different channels their bodies can use.
 
 **AOA-MOTOR-001.** The brain can issue simultaneous bounded commands on multiple motor channels.
 
@@ -921,7 +921,7 @@ For that reference approach in a locally linear regime, the recurrent Jacobians 
 
 **AOA-GROW-007.** Enlargement preserves individual continuity and established useful skills before new capacity changes behavior substantially. Exact internal trajectories are not required when focused behavioral and state-integrity checks are sufficient.
 
-**AOA-GROW-008.** When growth changes persisted brain structure, retain enough prior state and mapping information to restore or roll back safely. Reuse existing checkpoint and provenance formats; separate receipt types for every growth operation are not required.
+**AOA-GROW-008.** When growth changes persisted brain structure, retain enough prior state and mapping information to restore or roll back safely. Use the current checkpoint and provenance data. Separate receipt types for every growth operation are not required.
 
 **AOA-GROW-009.** Somatic augmentation does not alter offspring until explicit genetic assimilation creates a new germline prior or developmental allele.
 
@@ -1011,17 +1011,17 @@ Culture is a separate versioned artifact that must be learned. It is neither gen
 
 ## 31. Reproduction and ordinary inheritance
 
-Ordinary reproduction constructs a new organism. It recombines compact genetic instructions and compatible prior references; it does not clone an adult brain.
+Ordinary reproduction constructs a new organism. It recombines compact genetic instructions and references to priors with matching interfaces; it does not clone an adult brain.
 
 **AOA-REP-001.** Reproduction uses canonical parent genotypes, physiological readiness, world interaction, and lifecycle authority to create a new child genotype and organism.
 
 **AOA-REP-002.** A child receives a newly developed brain with new neuron identities and no parent personal memory.
 
-**AOA-REP-003.** Compatible regional prior blocks and bridge blocks may be selected, blended, or recombined through explicit bounded recipes.
+**AOA-REP-003.** Regional prior blocks and bridge blocks with matching interfaces may be selected, blended, or recombined through explicit bounded recipes.
 
 **AOA-REP-004.** Ordinary births do not publish a new permanent large neural asset for every child. Child-specific compiled priors may be cached by content hash but remain derivable from genotype and dependencies.
 
-**AOA-REP-005.** Incompatible body, biochemical, neural, derived-region, or prior dependencies are detected before admission and either resolved through an explicit migration/crossing mechanism or rejected.
+**AOA-REP-005.** Before admitting offspring, check that body, chemistry, neural regions and priors work together. Reject a cross with unresolved dependencies.
 
 **AOA-REP-006.** Parental investment, gestation/incubation, teaching opportunity, and social environment may influence development without becoming hardcoded inherited knowledge.
 
@@ -1037,9 +1037,9 @@ Rare, low-bandwidth lineage adaptation converts repeated useful patterns into co
 
 ### 32.2 Breeder-directed assimilation
 
-Players may select one capable creature, name a breed, and publish its compatible genome and learned neural foundation as a new immutable breed revision. Cohort comparison and redistillation remain optional advanced methods. Promotion is an explicit, occasional operation, not extra work on every simulation tick or ordinary birth. The source creature remains unchanged.
+Players may select one capable creature, name a breed, and publish its genome and matching learned neural foundation as a new immutable breed revision. Cohort comparison and redistillation remain optional advanced methods. Promotion is an explicit, occasional operation, not extra work on every simulation tick or ordinary birth. The source creature remains unchanged.
 
-The first playable version retains compatible skill-bearing weights, general concepts, language competence, and useful learning dispositions where existing representations allow. It starts a new individual with fresh identity, body, chemistry, and transient neural state. Explicit episodes, personal semantic facts, individual/place references, relationships, eligibility traces, and pending learning transactions are cleared. General knowledge need not be erased merely because it is stored in a semantic memory system. When general and personal entries cannot be separated cheaply, clear that explicit store and retain abilities through weights; do not require a new memory classifier or distillation pipeline.
+The first playable version retains skill-bearing weights the new breed can use, general concepts, language competence, and useful learning dispositions where existing representations allow. It starts a new individual with fresh identity, body, chemistry, and transient neural state. Explicit episodes, personal semantic facts, individual/place references, relationships, eligibility traces, and pending learning transactions are cleared. General knowledge need not be erased merely because it is stored in a semantic memory system. When general and personal entries cannot be separated cheaply, clear that explicit store and retain abilities through weights; do not require a new memory classifier or distillation pipeline.
 
 Playable care, teaching, capable founders, and retained skills take priority over absolute biological fidelity. The care loop comes first; breed promotion follows as a small reuse of foundation and archive paths. Future embodied intelligence and investigation of subjective experience remain research aims, not claims of demonstrated qualia or release gates.
 
@@ -1047,11 +1047,11 @@ Playable care, teaching, capable founders, and retained skills take priority ove
 
 **AOA-ASSIM-002.** Natural assimilation is rare, lineage-level, information-budgeted, and does not publish a large new prior at every birth.
 
-**AOA-ASSIM-003.** Breeder assimilation accepts one selected individual or a cohort and publishes compatible acquired abilities as a named breed foundation. Cohort comparison is optional.
+**AOA-ASSIM-003.** Breeder assimilation accepts one selected individual or a cohort and publishes acquired abilities the offspring can use as a named breed foundation. Cohort comparison is optional.
 
 **AOA-ASSIM-004.** Single-individual breed promotion is an ordinary player operation and requires no expert override. It preserves the source creature and records the source, retained foundation, and reset policy.
 
-**AOA-ASSIM-005.** The first playable promotion path checks compatible foundation loading, fresh explicit personal records, and retention of a useful skill in a fresh situation. Cohort consensus, compression bottlenecks, developmental redistillation, and exhaustive leakage probes are optional advanced methods, not prerequisites.
+**AOA-ASSIM-005.** The first playable promotion path checks that the new breed loads its foundation, fresh explicit personal records, and retention of a useful skill in a fresh situation. Cohort consensus, compression bottlenecks, developmental redistillation, and exhaustive leakage probes are optional advanced methods, not prerequisites.
 
 **AOA-ASSIM-006.** Promotion excludes explicit autobiographical episodes, personal semantic facts, individual and place references, relationships, current chemistry, current activation, pending eligibility, and adult body-specific calibration. Limited incidental personal associations in retained neural weights are acceptable; zero leakage is not required.
 
@@ -1091,7 +1091,7 @@ The portable cognitive core contains acquired cognition that should survive a ch
 
 **AOA-PORT-001.** A mature cognitive core can be exported with neural graph, acquired weights, concepts, unresolved gaps, episodic and semantic memory, predictor, attention state, learned personality-like tendencies, and language grounding.
 
-**AOA-PORT-002.** Portable exports include exact dependency, graph-epoch, schema, germline-prior, semantic-prior ABI, and adapter compatibility manifests.
+**AOA-PORT-002.** Portable exports include exact dependency, graph-epoch, schema, germline-prior, semantic-prior ABI, and adapter interface manifests.
 
 **AOA-PORT-003.** Full-organism transplantation may carry body and biochemistry; cognitive-core transplantation carries cognition plus an explicit receptor/viability interface but not the old transient chemistry by default.
 
@@ -1113,7 +1113,7 @@ The architecture must produce a compelling simulation game rather than hiding it
 
 **AOA-GAME-002.** Players can teach directly, construct schools and curricula, arrange environments, introduce cultures, and observe competence after teaching ends.
 
-**AOA-GAME-003.** Players can select cohorts, breed lineages, cross compatible breeds, stabilize traits, perform breeder assimilation, and compare descendants.
+**AOA-GAME-003.** Players can select cohorts, breed lineages, cross breeds that can produce viable offspring, stabilize traits, perform breeder assimilation, and compare descendants.
 
 **AOA-GAME-004.** Communities can exchange breeds, cultural packages, curricula, and exact individual exports as distinct artifact types.
 
@@ -1131,7 +1131,7 @@ The architecture must produce a compelling simulation game rather than hiding it
 
 ### 36.1 Breed package
 
-A breed package contains compact genome, germline-prior manifest, regional/bridge blocks or exact dependencies, body/chemistry compatibility, provenance, schemas, and inherited-information/work costs.
+A breed package contains compact genome, germline-prior manifest, regional/bridge blocks or exact dependencies, body and chemistry requirements, provenance, schemas, and inherited-information/work costs.
 
 ### 36.2 Cultural package
 
@@ -1147,9 +1147,9 @@ An individual export contains exact current cognitive state, personal memories, 
 
 **AOA-ART-003.** Artifacts are content-addressed, schema-versioned, dependency-complete or exactly resolvable, provenance-tracked, and reproducibly loadable.
 
-**AOA-ART-004.** Licensing, authorship, source cohort, training cost, model dependencies, and compatibility are recorded for shared artifacts.
+**AOA-ART-004.** Licensing, authorship, source cohort, training cost, model dependencies, and runtime requirements are recorded for shared artifacts.
 
-**AOA-ART-005.** Missing dependencies and incompatible prior/adapter families fail explicitly rather than loading a superficially similar default.
+**AOA-ART-005.** Missing dependencies and mismatched prior or adapter interfaces fail explicitly rather than loading a superficially similar default.
 
 # Part XI - Compute, persistence, observability, and failure handling
 
@@ -1185,9 +1185,7 @@ Persistence is part of organism identity. Saves and exports must retain the exac
 
 **AOA-PERSIST-001.** Exact saves contain world/ecology, body/organs, biochemistry, genotype and prior dependencies, developmental state, neural graph epoch, acquired weights/structure, memory, concepts, prediction, sleep, culture, adapters, and identity metadata.
 
-**AOA-PERSIST-002.** Missing exact cognitive, biochemical, genetic, memory, or dependency state causes an explicit restore error or an explicit migration path, never silent default substitution.
-
-**AOA-PERSIST-003.** Schema migrations identify their input/output versions and deterministically preserve or explicitly report transformed or discarded state. Existing migration results and recovery mechanisms can provide this information.
+**AOA-PERSIST-002.** Missing exact cognitive, biochemical, genetic, memory, or dependency state causes an explicit restore error.
 
 **AOA-PERSIST-004.** Save/load preserves later control behaviour and internal causal state within declared deterministic or numerical tolerance.
 
@@ -1213,13 +1211,13 @@ The architecture must be inspectable at several levels without letting diagnosti
 
 ## 40. Failure, recovery, and transaction safety
 
-**AOA-FAIL-001.** Invalid IDs, stale causal sequences, incompatible graph epochs, malformed assets, nonfinite state, and impossible ownership relations fail explicitly.
+**AOA-FAIL-001.** Invalid IDs, stale causal sequences, mismatched graph epochs, malformed assets, nonfinite state, and impossible ownership relations fail explicitly.
 
 **AOA-FAIL-002.** A failed multi-system action, sleep, reproduction, assimilation, migration, or restore transaction does not partially commit authoritative state.
 
 **AOA-FAIL-003.** Safe fallback states may protect the simulation from corruption or catastrophic body control, but they are observable and cannot masquerade as successful cognition.
 
-**AOA-FAIL-004.** Rollback checkpoints exist for brain augmentation, schema migration, breed publication, and other high-risk irreversible operations.
+**AOA-FAIL-004.** Rollback checkpoints exist for brain augmentation, breed publication, and other high-risk irreversible operations.
 
 **AOA-FAIL-005.** Repeated diagnostic expansion is not a substitute for source-level tracing and repair. Observability remains bounded and purpose-driven.
 
@@ -1271,7 +1269,7 @@ Use these examples to evaluate the particular ability being claimed. They are no
 
 **AOA-EVAL-012.** Genetic contribution: descendants inherit compact learning or skill priors without inheriting source adults' personal memories.
 
-**AOA-EVAL-013.** Crossbreed viability: compatible regional priors and derived-region alleles recombine without destroying founder interfaces or causing silent dependency loss.
+**AOA-EVAL-013.** Crossbreed viability: regional priors with matching interfaces and derived-region alleles recombine without destroying founder interfaces or causing silent dependency loss.
 
 **AOA-EVAL-014.** Memory leakage resistance: germline priors fail probes for source identities, private facts, exact locations, and autobiographical episodes while retaining generalized skill.
 
@@ -1305,23 +1303,17 @@ before spending on a broader run.
 
 **AOA-GRADE-010.** Expensive validation waits until known source-level defects in the measured path are repaired, unless the purpose is explicitly to measure the defective baseline.
 
-# Part XIII - Migration, supersession, and deferred research
+# Part XIII - Design changes and deferred research
 
-## 44. Migration from existing implementations
+## 44. Changing the design
 
 The design includes long-term aspirations. Preserve working behavior and acquired state while fixing concrete ownership or causal-path problems; an aspirational mechanism alone does not justify a rewrite.
 
 **AOA-MIG-001.** Describe the behavior actually implemented and identify relevant limitations. Deferred research is separate from a working gameplay change.
 
-**AOA-MIG-002.** Migration supports compatibility layers that reproduce current founder species behaviour while new genetics, biochemistry, neural receptors, priors, and adapters are introduced.
-
-**AOA-MIG-003.** Compatibility layers are versioned and temporary. They may not become hidden permanent authorities that bypass the new subsystem boundaries.
-
 **AOA-MIG-004.** The current fixed drive/hormone controller may serve as a reference breed phenotype during biochemical migration, but it is not the permanent biochemical architecture.
 
 **AOA-MIG-005.** Current Rust types, Bevy entities, WGSL layouts, N512/N2048 assumptions, IDs, constants, and test fixtures do not define permanent architecture.
-
-**AOA-MIG-006.** For a migration, explain the state affected, how useful behavior and learned state survive, and how to recover from failure. Reuse existing tests and recovery mechanisms.
 
 **AOA-MIG-007.** Earlier designs remain in Git history for context. Consult them when they explain a concrete implementation or retained-state dependency.
 
@@ -1368,7 +1360,7 @@ Contains:
 
 - compact recombining genome;
 - germline prior manifest hash;
-- body/chemistry/neural compatibility family;
+- body, chemistry and neural interface family;
 - mutation and crossover policy;
 - inherited-information budget;
 - developmental compiler version;
@@ -1501,9 +1493,9 @@ and persistence semantics; this appendix adds no separate acceptance process.
 
 **Embodiment adapter:** Sensor/motor calibration and body-schema system between portable cognition and a specific body or platform.
 
-**Founder homologue:** One of the nine conserved developmental neural regions used as compatibility anchors.
+**Founder homologue:** One of the nine conserved developmental neural regions that guide development.
 
-**Germline neural prior:** Immutable content-addressed sanitized newborn-compatible neural template referenced by the genome.
+**Germline neural prior:** Immutable content-addressed sanitized neural template for newborns referenced by the genome.
 
 **Graph epoch:** A committed version of the neural sparse topology and its physical layout.
 

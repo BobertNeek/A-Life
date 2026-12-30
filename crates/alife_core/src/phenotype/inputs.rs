@@ -15,7 +15,7 @@ const INPUTS_DOMAIN: &[u8] = b"alife.phenotype.compiler-inputs.v6";
 /// An explicit non-default application of immutable foundation weights.
 ///
 /// `None` preserves the existing compiler behavior: exact weights for the
-/// legacy Nano512 admission and genome-derived weights for native layouts.
+/// fixed Nano512 foundation and genome-derived weights for native layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FoundationWeightApplication {
     Nano512FounderOverlayV1 { seed: u64 },

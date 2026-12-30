@@ -302,7 +302,7 @@ fn ground_follows_weighted_vertices_outside_the_rest_contacts() {
             {"op":"key","name":"Tuck","time":1}
         ]),
     );
-    // Model a legacy card whose sparse contact guesses missed a moving foot.
+    // Model a card whose sparse contact guesses missed a moving foot.
     std::sync::Arc::make_mut(bp.design.source.as_mut().unwrap()).contacts = vec![7];
     let source = bp.design.source.as_ref().unwrap();
     let rig = bp.design.rig.as_ref().unwrap();

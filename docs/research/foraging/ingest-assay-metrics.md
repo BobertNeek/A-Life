@@ -8,7 +8,7 @@ meal can make this legacy field disagree with successful consumption.
 The additive `ingest_execution` object reports `successes`, `failures`,
 `unknown`, and `consumed_receipts`. Each selected Ingest is matched to exactly
 one Manipulation channel receipt from the sealed outcome. Typed evidence must
-validate and match its selected primitive and commanded target. Missing legacy,
+validate and match its selected primitive and commanded target. Missing,
 mismatched, invalid or ambiguous evidence counts as unknown, never as failure.
 The evidence's execution success is independent of shared bundle success.
 `consumed_receipts` is a subset with validated `Consumed` physical contact;

@@ -475,7 +475,7 @@ fn sealed_drives_reach_the_gpu_selector_and_eligibility_only_when_enabled() {
         event.outcome().homeostatic_delta.drives.to_array()
     };
     let adult = chemistry(&body, 1600, true);
-    // Contradictory outcomes stay in the bank, but only the current compatible
+    // Contradictory outcomes stay in the bank, but only the matching
     // source contributes to either the ordinary estimate or the drive vector.
     let mut conflicting = memory.clone();
     let mut contrary = chemistry(&body, 1500, true);
@@ -496,7 +496,7 @@ fn sealed_drives_reach_the_gpu_selector_and_eligibility_only_when_enabled() {
     };
     assert_eq!(frame.context().research_drive_deltas().unwrap()[0], only[..N]);
 
-    // Vary drives outside the target latent to obtain two compatible,
+    // Vary drives outside the target latent to obtain two matching,
     // unmerged observations with different retrieval weights.
     let mut second = chemistry(&body, 1500, true);
     dose(&mut second, &body, [0.5, 0.0, 0.5, 0.5, 1.0, 0.5, 0.5, 0.0, 1.0, 0.0]);

@@ -57,11 +57,9 @@ ordinary sensory-based category transfer separately.
 ## Versions, cache and cost
 
 Enriched records and portable bank assets use schema 3. Explicit recall receipts
-also use schema 3. Legacy records without events retain their exact older wire
-and digest behavior; missing provenance is unknown. Old bank/asset admission
-rejects schema 3 rather than silently dropping the event. Prepared and finalized
+also use schema 3. Missing provenance is unknown. Prepared and finalized
 recall are nonserialized runtime types. No enabled collected-row import path is
-introduced; later live integration needs an explicit compatible admission path.
+introduced.
 A standalone editable diagnostic JSON receipt is not authenticated merely by
 being deserializable.
 
@@ -88,7 +86,7 @@ fixtures, actual subsequent queries, and a saved-context post-consumption probe.
 That last probe does not claim consumed food remains visible. Neither a changed
 MemoryContext nor a fast-weight response alone proves improved learned behavior.
 
-Ordinary `MemorySidecarState::restore_portable` rejects schema-3 enriched banks. Explicit research restoration uses `restore_portable_with_joint_membership`; its caller owns work admission/accounting. The legacy founder-clone operation rejects enriched banks rather than rebinding authenticated event identity or discarding membership. Existing schema-2 restoration remains unchanged.
+Ordinary `MemorySidecarState::restore_portable` rejects schema-3 enriched banks. Explicit research restoration uses `restore_portable_with_joint_membership`; its caller owns work admission/accounting. The legacy founder-clone operation rejects enriched banks rather than rebinding authenticated event identity or discarding membership.
 
 ## Numerically usable confidence
 

@@ -3,14 +3,13 @@
 The anchored N2048 V2 graph can be freshly compiled with an explicit
 `GroundedObjectSlotsV1`, `GroundedTerrainVisionV1`, or
 `GroundedTerrainObjectPortsV2` profile. This does not change the default profile,
-anchored topology, reference sensor anchors or existing SlotsV1 saves. The
+anchored topology or reference sensor anchors. The
 signed-motor V3 recipe remains SlotsV1-only. Privileged-affordance input is not
 admitted by this anchored constructor.
 
 The profile is already part of the graph descriptor and foundation manifest
 identity. Rebuilding a profile-bound asset is required; relabeling a saved asset
-or acquired state is not a migration. An older reader rejects the newly supported
-anchored/profile combinations. Full genetic pairs must be exported together.
+or acquired state does not rebuild it. Full genetic pairs must be exported together.
 
 To transfer fixed genetic coefficients, first compile the target profile's fresh
 anchored graph. Verify every ordered synapse coordinate, route, decoder identity,
@@ -36,7 +35,7 @@ not make the entire feature vector observer-relative. Smell/touch remain separat
 physical signals, so visual occlusion is not universal absence of information.
 
 Terrain profiles already expose the seven body/head primitives and reserve only
-three object candidates within the32-candidate budget. Legacy SlotsV1 with older
+three object candidates within the 32-candidate budget. SlotsV1 with older
 architecture does not have that same repertoire. Profile comparisons should use
 matched architecture/head configurations, such as V3/head3 across all three
 profiles, and still retain the distinct encoder/input semantics above.

@@ -18,7 +18,7 @@ const PARENT_COMPILER_INPUTS: [u64; 4] =
     [14503636050429498377, 16782976114342650278, 15437838106123747822, 12386633400297544944];
 
 /// Host wire version, not the independent terminal recipe version.
-/// Default-off stays byte-compatible; enabled heads must not be discarded by old readers.
+/// When enabled, the serialized head is part of the state.
 pub(crate) fn terminal_host_checkpoint_schema2135(has_head: bool) -> u16 {
     if has_head {
         3

@@ -271,7 +271,7 @@ impl HeadlessWorld {
         }
 
         // Packing frees world capacity but reserves the label for unpacking.
-        // Count identities separately because older worlds can repeat a slot.
+        // Count identities separately because a slot can occur more than once.
         let mut occupied = live.map(|id| id.is_some());
         let mut count = live.iter().flatten().count();
         if let Some(dressing) = self.island_dressing_state() {

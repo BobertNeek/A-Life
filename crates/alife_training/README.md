@@ -53,9 +53,7 @@ reconstruct a world from a declared seed, admit GPU/mixed-backend evidence, or
 hot-swap genetics into retained private lifetime state. Dead records must seal
 biology at their death tick. SHA-256 seals detect changed evidence; caller-owned
 assignment metadata supplies provenance, not cryptographic attestation. Existing
-continuation CLIs still use their serial collection path. Older care diagnostic
-rows remain readable with an absent sampling counter; cooperative admission
-rejects that absence instead of fabricating sampling evidence.
+continuation CLIs still use their serial collection path. Cooperative admission rejects care diagnostics that lack a sampling counter.
 
 ## Collect-only extraction
 

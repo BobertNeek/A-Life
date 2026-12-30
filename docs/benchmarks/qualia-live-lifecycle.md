@@ -38,8 +38,7 @@ Each phase starts a separate process and must emit a success marker.
    current save and publish a later checkpoint.
 
 The archive keeps the genetic record and life statistics under the ordinary
-capture policy. Viewing a memorial does not grant clone eligibility. A legacy
-stone resolves only when the run has one unambiguous matching life.
+capture policy. Viewing a memorial does not grant clone eligibility.
 
 This is automated lifecycle evidence. Natural lifespan, rendered appearance,
 sound and human input acceptance require separate checks.

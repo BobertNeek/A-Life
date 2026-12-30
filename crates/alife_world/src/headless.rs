@@ -809,11 +809,11 @@ pub struct HeadlessWorld {
     last_familiarity: BTreeMap<u64, PlayerFamiliarity>,
     /// Learned familiarity toward specific peers (`(observer, peer)`), used
     /// with inherited `KinScentLoci` so shared upbringing overcomes rival-clan
-    /// wariness without blocking mating or altering legacy worlds.
+    /// wariness without blocking mating.
     peer_scent_familiarity: BTreeMap<(u64, u64), PeerScentFamiliarity>,
     player_hold: Option<player_hand::PlayerHold>,
     /// Exact last physical gift placed, harvested, or offered by the player.
-    /// History only (never drives organism decisions); older saves load as `None`.
+    /// History only. This does not drive organism decisions.
     last_player_gift: Option<WorldEntityId>,
     player_lead: Option<leading::PlayerLead>,
     toy_rolls: BTreeMap<u64, [f32; 2]>,
@@ -1923,7 +1923,7 @@ impl HeadlessWorld {
     }
 
     /// Exact entity ID of the last physical gift placed, harvested, or offered
-    /// by the player, if recorded. Older saves without this record load as `None`.
+    /// by the player, if recorded.
     pub fn last_player_gift(&self) -> Option<WorldEntityId> {
         self.last_player_gift
     }
@@ -1939,7 +1939,7 @@ impl HeadlessWorld {
 
     /// Effective kin-scent affinity in `[0.0, 1.0]` combining inherited `KinScentLoci`
     /// similarity with learned peer familiarity. Returns `None` when either organism
-    /// lacks `kin_scent` loci (preserving bit-exact behavior on legacy saves/benchmarks).
+    /// lacks `kin_scent` loci.
     pub fn effective_peer_scent_affinity(&self, observer: OrganismId, peer: OrganismId, now: Tick) -> Option<f32> {
         if observer == peer {
             return None;

@@ -20,7 +20,7 @@ pub const MAX_MUTATION_DELTA: f32 = 0.25;
 pub const KIN_SCENT_CHANNELS: usize = 4;
 
 /// Heritable diploid kin-scent signature used for emergent family/clan recognition.
-/// Legacy genomes and benchmarks omit this field (`None`) and experience zero change.
+/// The signature is optional.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct KinScentLoci {
     pub maternal: [f32; KIN_SCENT_CHANNELS],
@@ -300,7 +300,7 @@ pub struct GeneticLineageProvenance {
 }
 
 impl GeneticLineageProvenance {
-    /// Recorded substitutions only. Legacy histories cannot recover omitted scent changes.
+    /// Only recorded substitutions are available.
     pub fn kin_scent_mutations(&self) -> impl Iterator<Item = &MutationRecord> {
         self.mutations.iter().filter(|record| record.is_kin_scent())
     }
@@ -535,10 +535,10 @@ impl BrainConstructionChromosome {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrainChromosome {
-    /// Optional in old saves; these are construction parameters, never lifetime state.
+    /// Construction parameters are inherited separately from lifetime state.
     #[serde(default, skip_serializing_if = "BrainConstructionChromosome::is_default")]
     pub construction: BrainConstructionChromosome,
-    /// Inherited unchanged so the trained brain retains compatible coordinates.
+    /// Inherited unchanged so the trained brain uses the same coordinates.
     pub brain_class: DiscreteLocus<BrainClassId>,
     /// Standard2048 minimum 0.20 preserves the trained sensory outputs.
     pub sensory_lobe_ratio: ContinuousLocus,
@@ -1479,7 +1479,7 @@ impl CreatureGenome {
 
     /// Rebind a newly conceived or deliberately edited genome to its exact
     /// N2048 V1 weight coordinates. Never use to reinterpret a living brain.
-    /// An incompatible layout, address map, codebook or weight is an error.
+    /// A mismatch in the layout, address map, codebook or weights is an error.
     pub fn bind_newborn_foundation(mut self) -> Result<Self, ScaffoldContractError> {
         self.validate_contract()?;
         if let Some(asset) = self
@@ -3001,7 +3001,7 @@ fn construction_gamete(
         },
     )?;
     // The selected motor layout and crossed fast-weight bounds can repair
-    // an incompatible draw. Journal only the actual stored substitutions.
+    // a draw outside those bounds. Journal only the actual stored substitutions.
     context.mutations.retain_mut(|record| {
         if let MutationRecord::Continuous {
             chromosome: ChromosomeKind::Brain,

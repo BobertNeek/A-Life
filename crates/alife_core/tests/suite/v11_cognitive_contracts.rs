@@ -229,7 +229,7 @@ fn legacy_pre_action(tick: Tick) -> alife_core::PreActionSnapshot {
 fn passive_utterances_count_executed_vocal_channels_once_even_when_another_action_wins() {
     use alife_core::{ExecutedChannelEvidenceV1, PassiveLifeStatistics};
 
-    // The fixture's compatibility action is either locomotion (300) or
+    // The fixture's single action is either locomotion (300) or
     // vocalization (400). Neither its identity nor the joint result tells us
     // whether the vocal channel actually succeeded.
     for (primary, vocal_success, joint_success, expected) in [

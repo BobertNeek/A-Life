@@ -16,12 +16,10 @@ claimed as memories of the new individual. New-life PPO row/update counters star
 at zero independently of inherited optimizer ages.
 
 The ordinary Current schema remains version 1, with an optional, versioned
-`new_life_origin` field, omitted from older checkpoints. It records the exact source
+`new_life_origin` field. It records the exact source
 file SHA-256, terminal observation and original baseline/request hashes, previous
 attempt provenance, imported-head hashes, new-body identity and conservative seed
 history. The normal same-individual path remains responsible for later updates.
-Old executables cannot read a checkpoint carrying this new field; keep all writers
-on the qualified source commit. Existing checkpoints keep their original encoding.
 
 The output is create-new and isolated from the source:
 
@@ -32,7 +30,7 @@ The output is create-new and isolated from the source:
 
 Never replace the terminal source or original baseline with this child. Retain the
 whole output and existing source/baseline archives. A failed creation leaves its
-partial output for inspection; it cannot be retried into that output. Incompatible
+partial output for inspection; it cannot be retried into that output. Mismatched
 canonical body/genome/compiler identity, missing assets, changed source bytes,
 reused IDs/seeds and incomplete/tampered source checkpoints are rejected. The
 original command rejects acquired structural topology outside global optimizer
@@ -46,7 +44,7 @@ live topology in its original order, all acquired sparse edges, dendritic branch
 structural candidates/connections and their ages, learned predictor, and both full
 lifetime and fast weight banks (including inactive banks and generations). The
 native fixed-slot compiler must reproduce the entire source topology exactly.
-Changed coordinates, incompatible compiler identity, missing assets and pending
+Changed coordinates, a compiler identity mismatch, missing assets and pending
 outcome/lifetime operations are rejected. No acquired edge is dropped or assigned
 an invented global Adam coordinate. The global actor/value and both complete Adam
 states remain identical to the source.
@@ -126,7 +124,7 @@ $export = '.\target\release\export_native_training_handoff.exe'
 & $export --inspect-current "$newOutput\store\current.alife-checkpoint"
 ```
 
-Preflight performs full native source admission and exact canonical compatibility
+Preflight performs full native source admission and canonical identity
 checks without a device, output creation or seed consumption. Creation explicitly
 requires the native hardware GPU and checks the source again before publication.
 Verify the imported policy and actor/value ages match the selected source exactly,

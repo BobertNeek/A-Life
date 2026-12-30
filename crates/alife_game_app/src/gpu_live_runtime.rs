@@ -5225,7 +5225,7 @@ impl GpuLiveBrainRuntime {
     ) -> Result<Self, GameAppShellError> {
         Self::verify_load_generation(&loaded_save, expected)?;
         // open_loaded has already validated this exact generation under the
-        // canonical asset root, including the direct-save compatibility path.
+        // canonical asset root, including direct file loading.
         let save = &loaded_save.save;
         if launch.brain_policy != alife_core::PolicyBackend::NeuralClosedLoopGpu
             || config.brain_policy.policy != alife_core::PolicyBackend::NeuralClosedLoopGpu
@@ -6149,7 +6149,7 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
-    /// Read-only bank compatibility identity; this does not initialize a GPU or provider.
+    /// Read the bank identity without initializing a GPU or provider.
     #[cfg(feature = "foundation-training")]
     pub fn semantic_prior_context_contract() -> String {
         semantic_prior::context_contract()

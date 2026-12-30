@@ -33,8 +33,7 @@ pub const VNEXT_MAX_MICROSTEPS: u8 = 8;
 
 /// Opt-in vNext neural substrate configuration.
 ///
-/// Defaults to all features disabled so existing R44..R57 checkpoints load and
-/// execute bit-identically with zero schema migration.
+/// All features are disabled by default.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VNextNeuralConfig {

@@ -319,8 +319,7 @@ fn current_world_objects_reject_tampered_or_partial_tracking_identity() {
     let mut tampered = current.clone();
     tampered["world"]["objects"][0]["tracking_key"][0] = serde_json::json!(0);
     assert!(PortableSaveFile::from_json_str(&tampered.to_string()).is_err());
-    // Current saves require all gaze and opacity fields; legacy defaults must
-    // not conceal missing current-schema state.
+    // Current saves require all gaze and opacity fields.
     for field in ["body_yaw", "head_yaw", "optical_opacity"] {
         let mut partial_gaze = current.clone();
         partial_gaze["world"]["objects"][0].as_object_mut().unwrap().remove(field);

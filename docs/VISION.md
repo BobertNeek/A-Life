@@ -17,7 +17,7 @@ A-Life is a persistent artificial-life game and research platform where embodied
 
 - **One authoritative world:** `alife_world` owns perception, unscored legal candidates, action validation, outcomes, and sealed experience. Rendering, UI, teachers, and semantic providers only project or translate that truth.
 - **One organism across compute backends:** Gameplay cognition is GPU-authoritative WGSL; memory/topology sidecars, world physics, and persistence run on CPU without becoming a second policy. Opt-in offline CPU training (`alife_training/cpu-backend`) executes identical compiled neural/learning semantics and is reported separately.
-- **Biological inheritance:** Offspring inherit foundation identity, compatible structure, endocrine traits, and sparse genetic deltas—never lifetime weights, episodic memories, learned vocabulary, or world-local bindings.
+- **Biological inheritance:** Offspring inherit foundation identity, body and brain structure, endocrine traits, and sparse genetic deltas—never lifetime weights, episodic memories, learned vocabulary, or world-local bindings.
 - **Grounded language:** Symbols acquire meaning through perception, demonstration, action, and sealed consequences. Translators render raw creature tokens for humans; they never invent creature thought.
 - **Assistance never becomes authority:** Teachers interact through the visible/audible world. The local SLM provides weak offline developmental priors or surface translation only; it cannot act, target, inject reward, mutate weights, or bypass perception.
 - **Evidence matches the claim:** `Implemented`, `Integrated`, `Player-visible`, and `Proven` are distinct. Describe what was measured and leave gaps explicit.

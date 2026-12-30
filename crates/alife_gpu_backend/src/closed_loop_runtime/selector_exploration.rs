@@ -63,7 +63,7 @@ pub struct GpuSelectorAdaptiveExplorationDiagnostic {
     pub curiosity: f32,
     pub urgency: f32,
     pub candidate_gap_matches: Vec<f32>,
-    /// Support uploaded to the global selector, absent on older receipts.
+    /// Support uploaded to the global selector.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blockage_support: Vec<f32>,
     pub candidate_identities: Vec<GpuSelectorExplorationCandidateIdentity>,

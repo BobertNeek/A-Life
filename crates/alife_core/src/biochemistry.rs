@@ -299,7 +299,7 @@ impl BodyState {
 
     /// Debit the current body-energy projection from local organ reserves in
     /// proportion to each organ's reserve. This preserves local heterogeneity
-    /// while reducing the compatibility mean by the applied debit.
+    /// while reducing the mean energy reserve by the applied debit.
     pub fn debit_energy_pro_rata(&mut self, requested_debit: f32) -> Result<f32, ScaffoldContractError> {
         validate_finite(requested_debit)?;
         if requested_debit < 0.0 {
@@ -406,7 +406,7 @@ pub struct ThermalBalanceCandidate {
     pub passive_organ_repair: f32,
 }
 
-/// Ephemeral V1 research body event, deliberately outside the legacy wire ABI.
+/// Ephemeral V1 research body event, deliberately outside the serialized body state.
 /// It carries no energy, food, reward or sleep dose. The inherited emitter owns
 /// its biochemical effect; ordinary biology entry points always supply NONE.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -548,7 +548,7 @@ impl PassiveBodyUpkeepPolicy {
         body.health <= 0.0 || body.energy <= 0.0
     }
 
-    /// Compatibility for callers that previously queried a hard maximum.
+    /// Returns the reference lifespan. Organ failure determines the actual lifespan.
     pub fn maximum_lifespan_ticks(phenotype: &CreaturePhenotype) -> u64 {
         Self::reference_lifespan_ticks(phenotype)
     }

@@ -322,7 +322,7 @@ All 39 checkpoints, taken every 6,000 ticks including the start, passed
 the native verifier. Independent checks covered 117 report digests, 1,171
 per-life observations across checkpoints, and the transport hashes of all
 1,477 files in the three portable endpoints. The endpoints also passed
-936 asset checks and 216 lineage manifest checks. The older v1 save format
+936 asset checks and 216 lineage manifest checks. The saved data alone
 cannot independently prove the starting protocol. Treat the run records
 and any [founder comparison](../benchmarks/breed-promotion.md) made from
 them as private research. No founder was installed.
@@ -407,8 +407,7 @@ snapshot with the production loader in a separate process before accepting it.
 
 The save now includes the creature's cached recall, attention evidence, concept
 summary and refresh times. A creature also retains which audible messages it
-has heard and when it last replied. An older save without these fields starts
-with empty caches. Saving again preserves the new state. These values belong
+has heard and when it last replied. These values belong
 to the individual and never enter an offspring's germline.
 
 ### Restart results on the RTX 3050

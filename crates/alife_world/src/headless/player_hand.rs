@@ -305,7 +305,7 @@ impl HeadlessWorld {
         if !chime && !initial_pickup && ground != hold.last_ground {
             let object = self.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
             let blocked = if object.kind == WorldObjectKind::Agent {
-                // Air carrying is endpoint-only. An old save/editor overlap may
+                // Air carrying is endpoint-only. An existing overlap may
                 // be rescued without deepening it or creating another overlap.
                 // Do not use the escape-aware motion query for static placement.
                 let body_radius = self.locomotion_body_radius();

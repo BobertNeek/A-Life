@@ -2849,7 +2849,7 @@ mod tests {
         let journal_artifact =
             scratch.path().join(header["gpu_checkpoint_authority"]["journal"]["file_name"].as_str().unwrap());
 
-        // Bit-flip the backing save artifact while keeping the public compatibility
+        // Bit-flip the backing save artifact while keeping the public
         // JSON readable: read_verified_save must reject instead of falling back.
         let orig_save_bytes = fs::read(&save_artifact).unwrap();
         let mut bad_save_bytes = orig_save_bytes.clone();

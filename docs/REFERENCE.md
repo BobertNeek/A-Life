@@ -47,7 +47,7 @@
 ## Foundation, inheritance & identity
 
 - **Genetic policy:** `W_genetic = immutable curated foundation + compiled genome deltas`, with `Fixed`, `Slow`, and `Fast` lifetime plasticity bands.
-- **Inherited by ordinary offspring:** Foundation identity, compatible ABI/codebook family, structural genes, sparse genetic deltas, endocrine/morphology traits, and lineage provenance.
+- **Inherited by ordinary offspring:** Foundation identity, ABI and codebook family, structural genes, sparse genetic deltas, endocrine/morphology traits, and lineage provenance.
 - **Never inherited across the germline:** Lifetime weights, episodic/semantic memory, learned vocabulary/dialect, eligibility, activations, working memory, injuries, age, conversations, teacher/SLM state, or raw GPU/world handles. (`DurableLearnedFounder` is an explicit provenanced clone mode, distinct from ordinary mating.)
 - **Persistent neural identity:** Neurons, projections, synapses, and decoders use persistent logical addresses; packed GPU offsets are runtime-local. Growth migration maps by logical identity with dormant expansion.
 

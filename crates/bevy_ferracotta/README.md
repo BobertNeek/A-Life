@@ -3,8 +3,6 @@
 Drop Spore-style 3D creatures — and optionally a full in-game character creator — into an existing **Bevy 0.20.1** game. The default runtime plugin bakes smooth-min SDF bodies, renders PBR coats and multi-layer volumetric fur shells, and drives GPU-skinned procedural IK animation. Your game keeps ownership of movement, collisions, saves, and input.
 
 Add the runtime to your Bevy 0.20.1 project. Include `--features editor` for the in-game creator.
-See the [migration guide](https://github.com/BobertNeek/Ferracotta/blob/main/docs/migrating-to-0.2.md)
-before updating an existing host.
 
 ```sh
 cargo add bevy_ferracotta@0.2.0

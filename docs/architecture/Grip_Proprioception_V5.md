@@ -3,8 +3,7 @@
 `CognitiveArchitectureGenomeParameters::with_grip_proprioception_v5()` creates a
 new inherited identity. It preserves the inherited motor layout and explicit
 memory-candidate bound. It does not migrate existing genomes, acquired state or
-checkpoints. Old architecture versions omit the field and preserve their codec,
-digest and sensing behavior. Older readers reject architecture5.
+checkpoints.
 
 For an explicitly enabled `GroundedObjectSlotsV1` creature, existing tactile
 lane2 (flat sensory index34) reports global occupancy of its own grip. The world

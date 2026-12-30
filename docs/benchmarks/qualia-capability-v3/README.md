@@ -33,7 +33,7 @@ The **Master** view keeps the 100-point denominator through every activation. Ex
 | Active, converted from 51.5 to 100 | 19.822 | 21.764 | 24.555 |
 | Master with all tiers qualified, out of 100 | 10.458 | 11.958 | 16.771 |
 
-The disclosed R44 receipt is the measured input for the 9.833-point v1 anchor. All new-case values are projections for an unchanged R44. The current package qualifies neither the projected scores nor a native R45 run. A 15.5-point qualification screen may begin with compatible exact Currents and pinned binaries. Publish the Active score after all 51.5 points have qualified paired evidence.
+The disclosed R44 receipt is the measured input for the 9.833-point v1 anchor. All new-case values are projections for an unchanged R44. The current package qualifies neither the projected scores nor a native R45 run. A 15.5-point qualification screen may begin with exact Currents that pass admission and pinned binaries. Publish the Active score after all 51.5 points have qualified paired evidence.
 
 ## Validate locally
 

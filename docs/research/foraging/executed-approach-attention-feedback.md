@@ -6,7 +6,6 @@ and coverage version 2. Attachment changes only those two identity fields; it
 preserves the original host, current focus, private state, world, existing age
 policy, sampling state, genes, calibrated founder and optimizer. No previous
 intent is seeded at attachment. Modes 14/15 and GroundedObjectSlotsV1 are required.
-Older readers reject the new identity. Existing identities keep their exact path.
 
 After a native successful, targeted locomotion Approach (primitive 101), the
 collector resolves that selected candidate's observed stable object identity.
@@ -33,4 +32,5 @@ is omitted entirely on old identities. No runtime speed claim is made.
 This is a manual research intervention, not acquired skill or a promoted brain.
 Retained-row diagnostics showed both useful food-focus nominations and increased
 hazard/competing-object focus. Live benefit is unproven. CPU qualification does
-not establish GPU or full-game compatibility, recovery, meals or general safety.
+not establish how the policy behaves on the GPU or in the game, whether it
+recovers or feeds, or whether it is safe.

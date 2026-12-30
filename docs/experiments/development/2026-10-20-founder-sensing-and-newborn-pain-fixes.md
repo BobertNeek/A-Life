@@ -88,7 +88,7 @@ These are CPU source/arithmetic and physical-world tests, not GPU acceptance.
   threshold. Quiet newborns remain pain-free. Stored organisms are not
   reinitialized.
 
-## Compatibility and limits
+## Scope and limits
 
 The grounding layout is `[bearing sine, bearing cosine, distance, ...]`:
 distance is lane 2, not lane 1. N2048 has 16 candidate motors per family and
@@ -144,7 +144,7 @@ The concrete Other-family opportunities in the current world enumerator are
 targetless Vocalize and no-posture Hold, plus object Play after this correction.
 Vocalize has intrinsic lane 22 and basis lane 23; Hold has lane 21 and basis lane
 23. Both have zero bearing. Play retains the observed object's nonzero bearing
-and all physical descriptors. Gesture and Write are also ABI-compatible with
+and all physical descriptors. Gesture and Write also use the ABI for
 Other but are not generated as object opportunities here. A future additional
 object operation sharing Other would need its own distinguishable encoding.
 The separate N2048 speech-payload head has a distinct decoder-head tag and is
@@ -182,7 +182,7 @@ The exact checkpoint-continuity command independently passes 220 tests
 across 27 binaries, including all 84 backend library tests.
 
 Focused checks pass seven founder/integration tests, four signed/exact/private
-foundation tests, nine Nano projection compatibility tests, ten decoder lifetime
+foundation tests, nine Nano projection tests, ten decoder lifetime
 rate-policy tests, and all 50 phenotype compiler tests. Earlier focused checks
 also pass 20 candidate tests, the vocabulary/replay test, the social-memory
 ordering regression, and 28 training unit tests. The canonical builtin identities

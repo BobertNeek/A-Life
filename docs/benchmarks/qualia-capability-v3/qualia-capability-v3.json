@@ -363,7 +363,7 @@
             }
           ],
           "paired_controls": {
-            "positive": "Use GET ROOT, GET BALL and APPROACH FOOD in unseen compatible prop instances and locations with a different ordinary source position.",
+            "positive": "Use GET ROOT, GET BALL and APPROACH FOOD with unfamiliar examples of each prop in new locations with a different ordinary source position.",
             "foil": "Use same verb with swapped familiar noun and equally eligible decoy. No new token binding is required at this rung.",
             "silence": "No emit; fail for the complete target-directed command signature in the matched window."
           },
@@ -2760,7 +2760,7 @@
             }
           ],
           "paired_controls": {
-            "positive": "Compare same-start life histories that recruit, duplicate or subdivide flexible reserve into compatible regions. Permit sparse modular associative organization and compact evolved local rules. Compare any indirect encoding and surrogate-trained proposal on a held-out native life under the same work and inherited-info budgets.",
+            "positive": "Compare same-start life histories that recruit, duplicate or subdivide flexible reserve into regions whose interfaces match. Permit sparse modular associative organization and compact evolved local rules. Compare any indirect encoding and surrogate-trained proposal on a held-out native life under the same work and inherited-info budgets.",
             "foil": "Matched no-growth and fixed local rule arms. Compare against same-size scattered edits and shuffled imports with the same parameter budget; compare native-only training to any surrogate-trained design at equal exposure and report offline work.",
             "silence": "No teacher, emit or external assistance during assessment. Fail on proposal counters without a native accepted change or a host-controlled learning update."
           },
@@ -3057,7 +3057,7 @@
         },
         {
           "id": "dev-cross",
-          "title": "Recombine compatible regional or derived alleles",
+          "title": "Recombine regional or derived alleles with matching interfaces",
           "level": "L4",
           "tier": "C_long_horizon_future_brain",
           "weight": 0.75,
@@ -3086,7 +3086,7 @@
             {
               "id": "dev-cross-a3",
               "credit": 0.25,
-              "criterion": "exercise both inherited compatible contributions in ordinary life"
+              "criterion": "exercise both inherited contributions together in ordinary life"
             },
             {
               "id": "dev-cross-a4",
@@ -3095,8 +3095,8 @@
             }
           ],
           "paired_controls": {
-            "positive": "Cross eligible parents with different compatible regional priors or derived-region alleles. Use ordinary lifecycle and newborn GPU admission.",
-            "foil": "Same-parent-family cross and an explicitly incompatible dependency negative control; balance parental roles and ecology.",
+            "positive": "Cross eligible parents whose distinct regional priors or derived-region alleles can combine. Use ordinary lifecycle and newborn GPU admission.",
+            "foil": "Same-parent-family cross and a negative control with a deliberately mismatched dependency; balance parental roles and ecology.",
             "silence": "No emit or teaching in the first competent-phenotype probe. Fail for missing dependencies hidden by fallback."
           },
           "architecture": [

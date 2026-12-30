@@ -2,7 +2,7 @@
 
 This source-only example exposes a reproducible **operator policy-calibration** workflow: native context export, one fixed Torch semantic proposal set, native calibration/cold qualification, and an at-most-four-process tournament driver. It is not acquired learning, inherited ability, a replication of a one-shot experiment, or a gameplay/default change.
 
-No weights, genomes, foundation assets, checkpoints, Adam state, activations, Jacobians, proposals or private traces are shipped. All such inputs and generated outputs stay local. Do not commit generated outputs. The examples deliberately reject incompatible parents instead of silently converting acquired state.
+No weights, genomes, foundation assets, checkpoints, Adam state, activations, Jacobians, proposals or private traces are shipped. All such inputs and generated outputs stay local. Do not commit generated outputs. The examples deliberately reject parents with mismatched inputs instead of silently converting acquired state.
 
 ## Scope and inputs
 
@@ -15,7 +15,7 @@ cargo build -p alife_training --features cpu-backend --example corner_proposals 
 cargo test -p alife_training --features cpu-backend --example corner_tournament
 ```
 
-The three data-dependent tests are ignored by default. To run them, provide your own exact-compatible inputs and a create-only request:
+The three data-dependent tests are ignored by default. To run them, provide your own inputs matching the recorded setup and a create-only request:
 
 ```sh
 ALIFE_CORNER_TEST_REQUEST=/path/to/request.json ALIFE_CORNER_PROPOSALS=/path/to/proposals.json \

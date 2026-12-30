@@ -225,8 +225,7 @@ impl Default for CreatureAppearanceGenome {
 
 impl CreatureAppearanceGenome {
     pub fn sex(self) -> AppearanceSex {
-        // Old saves have no sex marker. Use their immutable cosmetic genes,
-        // preserving the original bytes when a legacy creature is saved again.
+        // When the marker is absent, use the immutable cosmetic genes.
         self.birth_sex.unwrap_or_else(|| {
             AppearanceSex::at_conception(u64::from(u32::from_le_bytes([
                 self.ear_muzzle_trait,

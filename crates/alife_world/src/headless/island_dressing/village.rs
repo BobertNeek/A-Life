@@ -1806,7 +1806,7 @@ mod tests {
         let at = [111.85, 83.5];
         w.shape_island(grow_at("silver_birch", at, false)).unwrap();
         w.advance_shaping(2., None, Some((at, 1.))).unwrap();
-        // Combine the two previously legal edits as they appeared in old saves.
+        // Combine the two edits to reproduce the overlap.
         w.ecology.orchard_beds = old.ecology.orchard_beds;
         let mut w = reload(&w);
         w.tick = Tick::new(440);

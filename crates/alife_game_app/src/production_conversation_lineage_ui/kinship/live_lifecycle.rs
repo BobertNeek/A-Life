@@ -710,7 +710,7 @@ fn reopen(root: &Path) {
     fs::write(&broken, b"truncated").unwrap();
     reject_without_mutation(&mut app, &broken);
 
-    // The public JSON stays playable as a compatibility document. Corrupt
+    // Keep the public JSON readable. Corrupt
     // only an immutable sibling of a disposable copy of the authority pointer.
     let damaged = root.join("damaged");
     let copy = damaged.join("copy.json");
