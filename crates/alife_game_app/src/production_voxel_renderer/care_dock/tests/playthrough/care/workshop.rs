@@ -95,6 +95,25 @@ fn station(w: &World, kind: &str) -> Vec3 {
     ground(w, p.x, p.z)
 }
 
+// Settings also has an OK button. Match the visible text to the
+// naming control, then aim at that button's centre.
+fn confirm_name_button(w: &mut World) -> Vec2 {
+    let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
+    let (_, parent, _) = w
+        .query::<(&Text, &ChildOf, &InheritedVisibility)>()
+        .iter(w)
+        .find(|(text, parent, visible)| {
+            visible.get()
+                && text.0 == "OK"
+                && w.get::<AccessibilityNode>(parent.parent())
+                    .and_then(|a| a.label())
+                    .is_some_and(|label| label.contains("Confirm name"))
+        })
+        .expect("missing visible OK button in the name editor");
+    let pose = w.get::<bevy::ui::UiGlobalTransform>(parent.parent()).unwrap();
+    pose.affine().transform_point2(Vec2::ZERO) / scale
+}
+
 fn control(w: &mut World, label: &str) -> Vec2 {
     let scale = w.query_filtered::<&Window, With<PrimaryWindow>>().single(w).unwrap().scale_factor();
     let node = w
@@ -958,7 +977,7 @@ impl Walk {
                 }
                 assert_eq!(speech_entry_text(w.resource()), "|");
                 assert!(care_caption(w).is_empty());
-                c.at = control(w, "Confirm individual name");
+                c.at = confirm_name_button(w);
                 c.tap(KeyCode::Enter);
                 CancelName
             }
@@ -999,7 +1018,7 @@ impl Walk {
                 assert_eq!(speech_entry_text(w.resource()), "Cindr|");
                 c.tap(KeyCode::Backspace);
                 c.keys.extend([(KeyCode::KeyE, Some('e')), (KeyCode::KeyR, Some('r'))]);
-                c.at = control(w, "Confirm individual name");
+                c.at = confirm_name_button(w);
                 ConfirmName
             }
             ConfirmName => {
