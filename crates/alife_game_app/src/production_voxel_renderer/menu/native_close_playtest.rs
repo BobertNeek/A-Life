@@ -1783,7 +1783,9 @@ mod held_recovery {
             entity: WorldEntityId,
         }
         fn point(world: &HeadlessWorld) -> Point {
-            let founder = world.organism_registry().iter().next().unwrap();
+            // Each reopened registry has its own hash order. Compare the same
+            // resident across the live world, the prior save and fresh Continue.
+            let founder = world.organism_registry().iter().min_by_key(|r| r.organism_id().raw()).unwrap();
             Point {
                 tick: world.tick(),
                 signature: world.canonical_signature_digest().unwrap(),
