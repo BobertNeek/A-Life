@@ -14,17 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::{fs, path::Path};
 
-mod saved_adult;
-#[cfg(feature = "hot-weight-workbench")]
-pub use saved_adult::diagnose_recovery_sleep;
-pub use saved_adult::{inspect_breeding_save, promote_saved_adult};
-#[cfg(feature = "gpu-tests")]
-mod fixture;
-#[cfg(feature = "hot-weight-workbench")]
-pub(crate) mod matched;
-#[cfg(feature = "gpu-tests")]
-pub use fixture::create_breeding_fixture;
-
 const RESET_POLICY: &str = "qualia.breed.fresh-life.v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

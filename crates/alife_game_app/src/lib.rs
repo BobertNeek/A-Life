@@ -3,11 +3,6 @@
 
 #![recursion_limit = "256"]
 
-#[cfg(feature = "cpu-training")]
-mod foundation_cpu_care;
-#[cfg(feature = "cpu-training")]
-pub use foundation_cpu_care::*;
-
 mod prelude {
     pub(crate) use std::path::{Path, PathBuf};
 
@@ -78,12 +73,6 @@ mod founder_import;
 mod founder_promotion;
 #[cfg(feature = "gpu-runtime")]
 pub use founder_import::*;
-#[cfg(feature = "gpu-tests")]
-pub use founder_promotion::create_breeding_fixture;
-#[cfg(feature = "hot-weight-workbench")]
-pub use founder_promotion::diagnose_recovery_sleep;
-#[cfg(feature = "gpu-runtime")]
-pub use founder_promotion::{inspect_breeding_save, promote_saved_adult};
 
 mod runtime_prereq_diagnostics;
 pub use runtime_prereq_diagnostics::*;
@@ -99,39 +88,7 @@ pub use player_settings::*;
 
 pub(crate) mod speech_presentation;
 
-#[cfg(feature = "foundation-training")]
-mod foundation_acquisition_rehearsal;
-#[cfg(feature = "foundation-training")]
-pub use foundation_acquisition_rehearsal::FoundationAcquisitionRehearsalReceipt;
-#[cfg(feature = "foundation-training")]
-mod foundation_archived_success_replay;
-#[cfg(feature = "foundation-training")]
-pub use foundation_archived_success_replay::{
-    inspect_archived_successes, inspect_foundation_checkpoint, ArchivedSuccessEntry, ArchivedSuccessInspection,
-    ArchivedSuccessManifest, ArchivedSuccessReplayReceipt, FoundationCheckpointFileDigest,
-    FoundationCheckpointInspection,
-};
-#[cfg(feature = "foundation-training")]
-mod foundation_critic_correction;
-#[cfg(feature = "foundation-training")]
-mod foundation_grab_food;
-#[cfg(feature = "foundation-training")]
-mod foundation_training;
-#[cfg(feature = "foundation-training")]
-mod foundation_training_cycle;
-#[cfg(feature = "foundation-training")]
-pub use foundation_grab_food::{FoundationCurriculumRewardRow, FoundationGrabAcquisition, FoundationGrabFoodSetup};
-#[cfg(feature = "foundation-training")]
-mod foundation_training_output;
-#[cfg(feature = "foundation-training")]
-mod foundation_training_warmup;
 mod new_game_lifecycle;
-#[cfg(feature = "foundation-training")]
-pub use foundation_training::*;
-#[cfg(feature = "foundation-training")]
-pub use foundation_training_cycle::*;
-#[cfg(feature = "foundation-training")]
-pub use foundation_training_warmup::*;
 pub use new_game_lifecycle::*;
 
 mod curated_founder_reset;
@@ -198,14 +155,6 @@ mod gpu_live_runtime;
 #[cfg(feature = "gpu-runtime")]
 pub use gpu_live_runtime::*;
 
-#[cfg(feature = "world-epoch")]
-pub mod world_epoch;
-
-#[cfg(feature = "gpu-runtime")]
-mod gpu_evidence;
-#[cfg(feature = "gpu-runtime")]
-pub use gpu_evidence::*;
-
 #[cfg(feature = "bevy-app")]
 mod bevy_entity_map;
 #[cfg(feature = "bevy-app")]
@@ -217,16 +166,9 @@ pub mod bevy_shell;
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "foundation-training")]
-mod critic_qualification;
-#[cfg(feature = "foundation-training")]
-pub use critic_qualification::{evaluate_critic_capture, run_critic_gradient_regression, run_critic_qualification};
-#[cfg(feature = "foundation-training")]
-pub mod generational_survivor;
-#[cfg(feature = "foundation-training")]
-pub mod simulator_rehearsal;
-
 #[cfg(feature = "hot-weight-workbench")]
-pub mod arch_mutation_experiment;
+pub mod r86_checkpoint;
+#[cfg(feature = "hot-weight-workbench")]
+pub mod generational_survivor;
 #[cfg(feature = "hot-weight-workbench")]
 pub mod hot_weight_workbench;

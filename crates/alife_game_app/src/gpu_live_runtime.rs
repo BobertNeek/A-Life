@@ -7,36 +7,24 @@ use alife_runtime::canonical_preparation::*;
 
 mod appearance;
 mod approximate_cognition;
-#[cfg(all(test, feature = "gpu-tests"))]
-mod care_lesson;
 mod checkpoint_poll;
 mod checkpoint_runtime;
 mod cpu_preparation;
 mod durability_hold;
-#[cfg(all(test, feature = "gpu-tests", feature = "world-epoch"))]
-mod environment_learning;
 mod exact_population_checkpoint;
-#[cfg(feature = "foundation-training")]
-mod foundation_worlds;
-#[cfg(feature = "foundation-training")]
+#[cfg(feature = "hot-weight-workbench")]
 mod germline_v11;
 #[cfg(feature = "bevy-app")]
 pub(crate) mod headless_trace;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod journal_capacity_tests;
 mod live_policy;
-#[cfg(all(test, not(feature = "foundation-training")))]
-mod locomotion_trace;
 #[cfg(all(test, feature = "gpu-tests", any(windows, target_os = "linux")))]
 mod manual_publication_tests;
 mod neural_receptor_cache;
 #[cfg(test)]
 mod newborn_admission_tests;
 mod performance_accounting;
-#[cfg(all(test, feature = "gpu-tests"))]
-mod prenatal_learning;
-#[cfg(feature = "hot-weight-workbench")]
-mod qualia_growth;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod rest_onset_tests;
 mod restore_reconciliation;
@@ -47,24 +35,12 @@ mod sleep_atomicity_tests;
 mod sleeping_body_contact_tests;
 mod staged_tick;
 
-// Retired actors are intentionally absent from the live presentation. Keep their
-// committed final actions for the experiment, for just the tick that retired them.
-#[cfg(feature = "world-epoch")]
-pub(crate) struct EpochFinalTick {
-    pub(crate) summary: LiveBrainTickSummary,
-    pub(crate) patch: Option<ExperiencePatch>,
-    pub(crate) sleep: SleepState,
-    pub(crate) heard_tokens: u64,
-    pub(crate) utterances: u64,
-}
 #[cfg(feature = "hot-weight-workbench")]
 pub(crate) mod workbench;
 use cpu_preparation::{
     preparation_worker_count, prepare_cpu_rows, CapturedCpuPreparation, CapturedLivePreparation, CpuPreparationJob,
     CpuPreparationOutcome,
 };
-#[cfg(feature = "foundation-training")]
-pub use foundation_worlds::*;
 pub use semantic_prior::SemanticPriorMetrics;
 
 use appearance::CreatureAppearanceCache;
@@ -2503,7 +2479,7 @@ struct GpuLiveRuntimeConstructionOptions {
     force_dormant_prior: bool,
     preserve_disabled_prior_resume: bool,
     audited_cognition: bool,
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     training_sampling: Option<alife_gpu_backend::GpuTrainingSamplingConfig>,
     homeostatic_parameters: HomeostaticParameters,
     schedule_sleep: bool,
@@ -2519,7 +2495,7 @@ impl GpuLiveRuntimeConstructionOptions {
             force_dormant_prior: false,
             preserve_disabled_prior_resume: false,
             audited_cognition: false,
-            #[cfg(feature = "foundation-training")]
+            #[cfg(feature = "hot-weight-workbench")]
             training_sampling: None,
             homeostatic_parameters: HomeostaticParameters::reference(),
             schedule_sleep: true,
@@ -4038,7 +4014,7 @@ impl CuratedFounderResetRuntimePort for GpuLiveBrainRuntime {
 
 /// Measured manipulation evidence bound to one sealed patch. App-only and
 /// transient: it changes neither the core patch ABI nor neural inputs.
-#[cfg(feature = "foundation-training")]
+#[cfg(feature = "hot-weight-workbench")]
 #[derive(Debug, Clone)]
 pub struct FoundationActivityEvidence {
     pub organism_id: OrganismId,
@@ -4048,7 +4024,7 @@ pub struct FoundationActivityEvidence {
     pub receipt: alife_world::HeadlessMotorChannelReceipt,
 }
 
-#[cfg(feature = "foundation-training")]
+#[cfg(feature = "hot-weight-workbench")]
 impl FoundationActivityEvidence {
     fn from_summary(summary: &LiveBrainTickSummary, patch: &ExperiencePatch) -> Option<Self> {
         let evidence = Self {
@@ -4095,7 +4071,7 @@ impl FoundationActivityEvidence {
 }
 
 /// One captured foundation step, including its matching physical activity receipt.
-#[cfg(feature = "foundation-training")]
+#[cfg(feature = "hot-weight-workbench")]
 #[derive(Debug, Clone)]
 pub struct FoundationTrainingStep {
     pub outcome_credit: alife_core::OutcomeCreditPacket,
@@ -4111,7 +4087,7 @@ pub struct FoundationTrainingStep {
     pub patch: ExperiencePatch,
 }
 
-#[cfg(feature = "foundation-training")]
+#[cfg(feature = "hot-weight-workbench")]
 type FoundationTrainingDemonstrator = Box<
     dyn FnMut(&PerceptionFrame, u32) -> Result<alife_gpu_backend::GpuTrainingDemonstratorAction, ScaffoldContractError>
         + Send,
@@ -4119,7 +4095,7 @@ type FoundationTrainingDemonstrator = Box<
 
 /// Optional per-run training state. Saved sampler bytes stay on the runtime
 /// so ordinary gameplay can round-trip a training checkpoint without sampling.
-#[cfg(feature = "foundation-training")]
+#[cfg(feature = "hot-weight-workbench")]
 #[derive(Default)]
 struct LiveTraining {
     sampling: Option<alife_gpu_backend::GpuTrainingSamplingConfig>,
@@ -4135,7 +4111,7 @@ pub struct GpuLiveBrainRuntime {
     #[cfg(feature = "hot-reload")]
     next_shader_poll: Option<Instant>,
     semantic_prior: Option<semantic_prior::RuntimeSemanticPrior>,
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     training: LiveTraining,
     // Retained in ordinary gameplay saves without enabling the training sampler.
     training_sampling_resume: BTreeMap<u64, Vec<u8>>,
@@ -4190,8 +4166,6 @@ pub struct GpuLiveBrainRuntime {
     retain_sealed_patch_history: bool,
     last_learning_receipts: Vec<GpuLearningReceipt>,
     last_gpu_authority_receipts: Vec<GpuAuthorityReceiptV1>,
-    #[cfg(feature = "world-epoch")]
-    pub(crate) epoch_final_ticks: Vec<EpochFinalTick>,
     last_activity_work_receipts: Vec<BrainWorkReceipt>,
     last_throttle_decisions: Vec<alife_core::NeuralThrottleDecision>,
     last_cognitive_work_receipts: Vec<CognitiveWorkReceipt>,
@@ -5142,11 +5116,11 @@ impl Drop for GpuLiveBrainRuntime {
 
 impl GpuLiveBrainRuntime {
     fn uses_audited_cognition(&self) -> bool {
-        #[cfg(feature = "foundation-training")]
+        #[cfg(feature = "hot-weight-workbench")]
         {
             self.audited_cognition || self.training.sampling.is_some()
         }
-        #[cfg(not(feature = "foundation-training"))]
+        #[cfg(not(feature = "hot-weight-workbench"))]
         {
             self.audited_cognition
         }
@@ -6090,7 +6064,7 @@ impl GpuLiveBrainRuntime {
     }
 
     /// Explicit training host over the same world, admission and archival path.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     #[allow(clippy::too_many_arguments)]
     pub fn new_profiled_foundation_training(
         backend: GpuClosedLoopBackend,
@@ -6119,14 +6093,14 @@ impl GpuLiveBrainRuntime {
     }
 
     /// Only complete successful staged world ticks are exposed. Drain between ticks.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn take_foundation_training_steps(&mut self) -> Vec<FoundationTrainingStep> {
         std::mem::take(&mut self.training.steps)
     }
 
     /// At most two captured manipulation receipts per live organism, retained
     /// for current-action praise and the preceding action's speech label.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn foundation_activity_evidence(&self, patch: &ExperiencePatch) -> Option<&FoundationActivityEvidence> {
         self.training
             .recent_activity
@@ -6136,7 +6110,7 @@ impl GpuLiveBrainRuntime {
     }
 
     /// Explicit lessons attempt hints rather than the training dropout ablation.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn require_foundation_rich_information(&mut self) -> Result<(), GameAppShellError> {
         if !self.sensor_profile.uses_terrain_vision_v1_layout() {
             return Err(GameAppShellError::InvalidProductionFrontend {
@@ -6150,14 +6124,14 @@ impl GpuLiveBrainRuntime {
     }
 
     /// Read the bank identity without initializing a GPU or provider.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn semantic_prior_context_contract() -> String {
         semantic_prior::context_contract()
     }
 
     /// Setup-only priming for max-speed collection. No world tick, neural
     /// dispatch or learned state advances while the provider prepares a hint.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn prime_foundation_semantic_prior(&mut self) -> Result<(), GameAppShellError> {
         let Some(prior) = self.semantic_prior.as_mut() else {
             return Ok(());
@@ -6182,45 +6156,45 @@ impl GpuLiveBrainRuntime {
         self.semantic_prior.as_ref().map(|prior| &prior.metrics)
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn capture_foundation_recall_sources(&mut self, enabled: bool) {
         self.training.capture_recall_sources = enabled;
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn set_saved_life_structural_edits(&mut self, enabled: bool) {
         self.sleep_structural_edits_enabled = enabled;
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn set_saved_life_reserve_structural_edits(&mut self, enabled: bool) {
         self.reserve_structural_edits = enabled;
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn set_saved_life_candidate_forecasts(&mut self, enabled: bool) {
         self.candidate_forecasts_enabled = enabled;
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn set_saved_life_candidate_lookahead(&mut self, enabled: bool) {
         self.candidate_lookahead_enabled = enabled;
     }
 
     /// Read final world-owned biology without consuming the retirement evidence.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn foundation_terminal_biology(&self, organism_id: OrganismId) -> Option<BiochemistryState> {
         self.training.terminal_biology.get(&organism_id.raw()).copied()
     }
 
     /// Final world-owned biology captured by the existing retirement transaction.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn take_foundation_terminal_biology(&mut self, organism_id: OrganismId) -> Option<BiochemistryState> {
         self.training.terminal_biology.remove(&organism_id.raw())
     }
 
     /// An offline teacher sees ordinary perceptions only. Production sessions reject it.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn set_foundation_demonstrator<F>(&mut self, teacher: F) -> Result<(), ScaffoldContractError>
     where
         F: FnMut(
@@ -6237,7 +6211,7 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn clear_foundation_demonstrator(&mut self) {
         self.training.demonstrator = None;
     }
@@ -6373,7 +6347,7 @@ impl GpuLiveBrainRuntime {
             None => (None, None, ArchiveLearnedCapturePolicy::GeneticOnly),
         };
         let consumer = GpuSessionConsumerKind::Gameplay;
-        #[cfg(feature = "foundation-training")]
+        #[cfg(feature = "hot-weight-workbench")]
         let consumer = if options.training_sampling.is_some() { GpuSessionConsumerKind::Training } else { consumer };
         #[cfg(feature = "hot-weight-workbench")]
         let dormant = options.force_dormant_prior;
@@ -6399,7 +6373,7 @@ impl GpuLiveBrainRuntime {
             #[cfg(feature = "hot-reload")]
             next_shader_poll: (consumer == GpuSessionConsumerKind::Gameplay).then(Instant::now),
             semantic_prior,
-            #[cfg(feature = "foundation-training")]
+            #[cfg(feature = "hot-weight-workbench")]
             training: LiveTraining { sampling: options.training_sampling, ..Default::default() },
             training_sampling_resume: BTreeMap::new(),
             sleep_structural_edits_enabled: true,
@@ -6450,8 +6424,6 @@ impl GpuLiveBrainRuntime {
             retain_sealed_patch_history: options.retain_sealed_patch_history,
             last_learning_receipts: Vec::new(),
             last_gpu_authority_receipts: Vec::new(),
-            #[cfg(feature = "world-epoch")]
-            epoch_final_ticks: Vec::new(),
             last_activity_work_receipts: Vec::new(),
             last_throttle_decisions: Vec::new(),
             last_cognitive_work_receipts: Vec::new(),
@@ -6537,7 +6509,7 @@ impl GpuLiveBrainRuntime {
 
     /// Restores a sealed simulator branch for new on-policy training attempts.
     /// All cognitive/biological state follows the ordinary exact restore path.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     #[allow(clippy::too_many_arguments)]
     pub fn restore_foundation_rehearsal(
         backend: GpuClosedLoopBackend,
@@ -6569,7 +6541,7 @@ impl GpuLiveBrainRuntime {
     }
 
     /// Frozen-head observation preserves disabled provider history without delivering it.
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     #[allow(clippy::too_many_arguments)]
     pub fn restore_foundation_observation(
         backend: GpuClosedLoopBackend,
@@ -7447,7 +7419,7 @@ impl GpuLiveBrainRuntime {
 
     /// Controlled laboratory cross for measuring inheritance and GPU admission.
     /// Player-directed breeding uses begin_managed_pregnancy.
-    #[cfg(any(feature = "foundation-training", feature = "gpu-tests"))]
+    #[cfg(any(feature = "hot-weight-workbench", feature = "gpu-tests"))]
     pub fn execute_managed_breed(&mut self, receipt: HabitatBreedingReceipt) -> Result<OrganismId, GameAppShellError> {
         let max_live_id = self
             .world
@@ -7475,7 +7447,7 @@ impl GpuLiveBrainRuntime {
         Ok(child_organism_id)
     }
 
-    #[cfg(any(feature = "foundation-training", feature = "gpu-tests"))]
+    #[cfg(any(feature = "hot-weight-workbench", feature = "gpu-tests"))]
     pub fn apply_managed_breed_receipt(
         &mut self,
         receipt: HabitatBreedingReceipt,
@@ -7949,7 +7921,7 @@ impl GpuLiveBrainRuntime {
         self.retained_learning.remove(&raw);
         self.pending_recovery_sleep_edges.remove(&raw);
         let (final_record, _) = self.world.retire_dead_organism(organism_id)?;
-        #[cfg(feature = "foundation-training")]
+        #[cfg(feature = "hot-weight-workbench")]
         self.training.terminal_biology.insert(raw, *final_record.biochemistry());
         // Archive completion supersedes unpublished live sleep transitions.
         // Workers already publishing an older checkpoint retain their inputs.
@@ -8398,14 +8370,12 @@ impl GpuLiveBrainRuntime {
             runtime.tick_with_sleep_progress_staged(&mut progress)
         });
         if result.is_err() {
-            #[cfg(feature = "foundation-training")]
+            #[cfg(feature = "hot-weight-workbench")]
             {
                 self.training.steps.clear();
                 self.training.recent_activity.clear();
                 self.training.terminal_biology.clear();
             }
-            #[cfg(feature = "world-epoch")]
-            self.epoch_final_ticks.clear();
             staged_sleep.restore(self);
         } else {
             self.staged_sealed_patches_rollback = StagedSealedPatchesRollback::Inactive;
@@ -8640,7 +8610,7 @@ impl GpuLiveBrainRuntime {
     }
 
     // Both the desktop host and offline training host borrow this view.
-    #[cfg_attr(not(any(feature = "bevy-app", feature = "foundation-training")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "bevy-app", feature = "hot-weight-workbench")), allow(dead_code))]
     pub(crate) const fn world(&self) -> &HeadlessWorld {
         &self.world
     }
@@ -9422,7 +9392,7 @@ impl GpuLiveBrainRuntime {
         telemetry
     }
 
-    #[cfg(all(test, feature = "foundation-training"))]
+    #[cfg(all(test, feature = "hot-weight-workbench"))]
     pub(crate) fn validate_foundation_birth_for_test(
         world: &HeadlessWorld,
         sensor_profile: SensorProfile,
@@ -10619,7 +10589,7 @@ impl GpuLiveBrainRuntime {
         self.backend.completed_dispatch_count()
     }
 
-    #[cfg(any(feature = "gpu-tests", feature = "world-epoch"))]
+    #[cfg(any(feature = "gpu-tests"))]
     pub(crate) fn evidence_sleep_state(&self, organism_id: OrganismId) -> Result<SleepState, ScaffoldContractError> {
         self.residents
             .get(&organism_id.raw())
@@ -10982,8 +10952,8 @@ impl GpuLiveBrainRuntime {
     }
 
     #[cfg(any(
-        all(test, any(feature = "gpu-tests", feature = "production-voxel-frontend", feature = "world-epoch")),
-        feature = "foundation-training"
+        all(test, any(feature = "gpu-tests", feature = "production-voxel-frontend")),
+        feature = "hot-weight-workbench"
     ))]
     pub(crate) fn world_mut(&mut self) -> &mut HeadlessWorld {
         &mut self.world
@@ -12808,7 +12778,7 @@ mod tests {
         assert_eq!(final_record.lifecycle().death_tick(), Some(death_tick));
 
         let receipt = runtime.retire_organism(organism_id, "test-death").unwrap();
-        #[cfg(feature = "foundation-training")]
+        #[cfg(feature = "hot-weight-workbench")]
         {
             assert_eq!(runtime.take_foundation_terminal_biology(organism_id), Some(*final_record.biochemistry()));
             assert!(runtime.take_foundation_terminal_biology(organism_id).is_none());

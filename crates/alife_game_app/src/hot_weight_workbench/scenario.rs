@@ -1,17 +1,49 @@
 use super::*;
-mod teaching_feedback;
 mod thermal_shelter;
-use crate::foundation_training::food_outcome::{
+use super::food_outcome::{
     ownership, FoodAcquisitionKind, FoodOutcomeObservation, FoodOwnershipSnapshot, FoundationFoodOutcome,
 };
-use crate::foundation_training_cycle::{continuous_world, retained_navigation_tasks as navigation};
+use super::navigation;
 use crate::gpu_live_runtime::workbench::DecisionEvidenceRow;
 use alife_core::{LanguageTokenId, MotorChannel, Tick, UtteranceSourceKind, Vec3f, WorldEntityId};
 use alife_world::{HeadlessWorld, WorldEditorSpawnSpec, WorldObjectKind};
 pub use navigation::TaskSpec as NavigationTaskSpec;
 use serde_json::{json, Value};
-use teaching_feedback::{FeedbackRule, TeachingFeedback};
 use thermal_shelter::{ThermalShelter, ThermalShelterSpec};
+
+fn observe_world_props(
+    world: &HeadlessWorld,
+    owner: OrganismId,
+    decision: bool,
+    slots: &[(String, WorldEntityId)],
+) -> std::result::Result<Value, Box<dyn std::error::Error>> {
+    let dist = |a: Vec3f, b: Vec3f| (a.x - b.x).hypot(a.z - b.z).hypot(a.y - b.y);
+    let tick = world.tick();
+    let rec = world.organism_registry().get(owner);
+    let alive = rec.is_some_and(|r| r.lifecycle().is_alive());
+    let body = rec.and_then(|r| world.entity(r.world_entity_id()));
+    let bio = rec.map(|r| r.biochemistry());
+    let contacts = if alive { Some(world.sensory_report(owner, tick)?.contact_entities) } else { None };
+    let obs: Vec<_> = slots
+        .iter()
+        .map(|(slot, id)| {
+            let obj = world.entity(*id);
+            json!({"slot":slot,"id":id,"present":obj.is_some(),"can_acquire_with_grab":world.can_acquire_with_grab(owner,*id),
+                "consumed":obj.map(|o|o.consumed),"carrier":obj.and_then(|o|o.carried_by),"position":obj.map(|o|o.position),
+                "radial_clearance_m":body.zip(obj).map(|(b,o)|dist(b.position,o.position)-o.radius)})
+        })
+        .collect();
+    Ok(
+        json!({"tick":tick,"alive":alive,"pose":body.map(|o|(o.position,o.body_yaw)),"head_yaw_relative_to_body":body.map(|o|o.head_yaw),
+        "health":bio.map(|b|b.body.health),"injury":bio.map(|b|b.body.injury),"pain":bio.map(|b|b.homeostasis.drives.pain),
+        "energy":bio.map(|b|b.body.energy),"hunger":bio.map(|b|b.homeostasis.drives.hunger),
+        "fatigue":bio.map(|b|b.homeostasis.drives.fatigue),"sleeping":bio.map(|b|b.body.sleeping),
+        "temperature_stress":bio.map(|b|b.homeostasis.drives.temperature_stress),
+        "curiosity":bio.map(|b|b.homeostasis.drives.curiosity),"loneliness":bio.map(|b|b.homeostasis.drives.loneliness),
+        "boredom":bio.map(|b|b.homeostasis.drives.extension[0]),
+        "actual_contacts":contacts,"decision_paid_or_observed_in_rows":decision,"objects":obs}),
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,15 +59,6 @@ pub struct RoomScenarioSpec {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ScenarioSetup {
     SavedLifeBaseline,
-    FlatPhysical {
-        fixture: super::FlatFixture,
-    },
-    PublishedOpening {
-        case: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        initial_chemicals: Option<alife_core::ChemicalOverrides>,
-    },
-    CueFreeFood,
     NavigationTask {
         task: NavigationTaskSpec,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,8 +95,6 @@ pub enum ScenarioSetup {
         chemical_clamp: Option<alife_core::ChemicalOverrides>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         chemical_events: Vec<ScheduledChemicalEvent>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        teaching_feedback: Option<FeedbackRule>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thermal_shelter: Option<ThermalShelterSpec>,
     },
@@ -208,7 +229,7 @@ impl TerrainRoomSpec {
             .transpose()?;
         let grounded =
             trace_route(world, start, &self.route_witness, cargo, "terrain witness crosses impassable geometry")?;
-        let obs = req(super::flat_fixture::observe(world, room.actor, false, props))?;
+        let obs = req(observe_world_props(world, room.actor, false, props))?;
         let mut opening = json!({"kind":"retained_terrain_room_v1","binding":world.terrain_binding(),"route_witness":grounded,"opening_body_observation":obs});
         if let Some(radius) = cargo {
             opening["carried_prop_radius"] = json!(radius);
@@ -487,7 +508,6 @@ struct Utterance {
 
 #[derive(Default)]
 struct RoomConfig {
-    flat: Option<super::flat_fixture::Opened>,
     observed_props: Vec<(String, WorldEntityId)>,
     record_visibility: bool,
     record_pressure_gates: bool,
@@ -511,7 +531,6 @@ pub(super) struct RoomCut {
     navigation: Option<navigation::TaskState>,
     events: Vec<(usize, RoomEvent, WorldEntityId)>,
     chemical_clamp: Option<alife_core::ChemicalOverrides>,
-    teaching_feedback: Option<TeachingFeedback>,
 }
 
 struct RoomBuilder {
@@ -521,7 +540,6 @@ struct RoomBuilder {
     navigation: Option<navigation::TaskState>,
     events: Vec<(usize, RoomEvent, WorldEntityId)>,
     chemical_clamp: Option<alife_core::ChemicalOverrides>,
-    teaching_feedback: Option<TeachingFeedback>,
 }
 
 impl RoomBuilder {
@@ -548,7 +566,6 @@ impl RoomBuilder {
             initial_chemicals,
             chemical_clamp,
             chemical_events,
-            teaching_feedback,
             thermal_shelter,
         } = setup
         else {
@@ -657,12 +674,6 @@ impl RoomBuilder {
             self.apply_chemicals(chem)?;
         }
         self.chemical_clamp = *chemical_clamp;
-        if let Some(rule) = teaching_feedback {
-            let clamped = chemical_clamp.as_ref().and_then(|c| c.pain).is_some()
-                || chemical_events.iter().any(|e| e.update_clamp && e.set_chemicals.pain.is_some());
-            ensure(!clamped, "teaching feedback requires unconstrained pain")?;
-            self.teaching_feedback = Some(TeachingFeedback::new(rule, &self.cfg.resolver, &self.cfg.scheduled)?);
-        }
         if let Some(s) = thermal_shelter {
             self.cfg.thermal_shelter = Some(ThermalShelter::resolve(s, &self.cfg.resolver)?);
             self.cfg.record_homeostasis = true;
@@ -723,35 +734,9 @@ impl RoomCut {
                 navigation: None,
                 events: Vec::new(),
                 chemical_clamp: None,
-                teaching_feedback: None,
             };
             match &spec.setup {
                 ScenarioSetup::SavedLifeBaseline => {}
-                ScenarioSetup::FlatPhysical { fixture } => {
-                    let f = req(super::flat_fixture::configure(&mut b.room.world, b.room.actor, fixture))?;
-                    b.opening = Some(f.setup.clone());
-                    b.cfg.flat = Some(f);
-                    b.cfg.resolver = RoomTargetResolver::from_world(&b.room.world);
-                    (b.cfg.teacher_free, b.cfg.silence) = (true, true);
-                }
-                ScenarioSetup::PublishedOpening { case, initial_chemicals } => {
-                    let scene = req(super::published_rooms::configure(&mut b.room.world, b.room.actor, case))?;
-                    b.cfg.resolver = RoomTargetResolver::from_world(&b.room.world);
-                    b.cfg.teacher_free = true;
-                    if let Some(chem) = initial_chemicals {
-                        b.apply_chemicals(chem)?;
-                        for role in ["food", "toy", "obstacle", "hazard"] {
-                            if let Some(id) = scene[role]["id"].as_u64() {
-                                b.cfg.observed_props.push((role.to_owned(), WorldEntityId(id)));
-                            }
-                        }
-                    }
-                    b.opening = Some(scene);
-                }
-                ScenarioSetup::CueFreeFood => {
-                    let food = req(continuous_world::workbench_cue_free_food(&mut b.room.world, b.room.actor))?;
-                    b.cfg.resolver.insert("cue_free_food".into(), food);
-                }
                 ScenarioSetup::NavigationTask { task, initial_chemicals } => {
                     let st = req(navigation::configure(&mut b.room.world, b.room.actor, *task))?;
                     if let Some(chem) = initial_chemicals {
@@ -786,7 +771,6 @@ impl RoomCut {
                 navigation: b.navigation,
                 events: b.events,
                 chemical_clamp: b.chemical_clamp,
-                teaching_feedback: b.teaching_feedback,
             };
             if pre_step_ticks == 0 {
                 cut.run().validate_teaching(true)?;
@@ -806,7 +790,6 @@ impl RoomCut {
             navigation: self.navigation.clone(),
             events: self.events.clone(),
             chemical_clamp: self.chemical_clamp,
-            teaching_feedback: self.teaching_feedback.clone(),
             cut_tick: self.room.world.tick().raw(),
             seen_speech: self.room.world.audible_utterances().iter().map(|u| u.utterance_id.raw()).collect(),
             pose_before: None,
@@ -1026,7 +1009,6 @@ pub(super) struct RoomRun {
     pub gpu: Arc<GpuTypedCutSnapshot>,
     pub replay_rows: Vec<RoomReplayStep>,
     cfg: Arc<RoomConfig>,
-    teaching_feedback: Option<TeachingFeedback>,
     navigation: Option<navigation::TaskState>,
     events: Vec<(usize, RoomEvent, WorldEntityId)>,
     chemical_clamp: Option<alife_core::ChemicalOverrides>,
@@ -1108,7 +1090,7 @@ impl RoomRun {
         }
         if self.cfg.record_homeostasis || self.cfg.record_visibility || !self.cfg.observed_props.is_empty() {
             let world = &self.room.world;
-            let mut obs = req(super::flat_fixture::observe(world, self.room.actor, false, &self.cfg.observed_props))?;
+            let mut obs = req(observe_world_props(world, self.room.actor, false, &self.cfg.observed_props))?;
             if self.cfg.record_visibility {
                 let rep = req(world.sensory_report(self.room.actor, world.tick()))?;
                 obs["visible"] = json!(rep.visible_entities.iter().map(|v| v.id).collect::<Vec<_>>());
@@ -1138,21 +1120,14 @@ impl RoomRun {
     }
 
     pub fn after_tick(&mut self, evidence: DecisionEvidenceRow) -> Result<()> {
-        let teaching_pain = self.apply_teaching_feedback(&evidence)?;
+        let teaching_pain = 0.0_f32;
         let shelter_relief = self.cfg.thermal_shelter.map_or(Ok(0.0), |s| s.apply(&mut self.room))?;
         let candidates: Vec<_> = evidence.candidates.iter().map(|c| (c.action_id.raw(), c.target.entity)).collect();
-        if let Some(flat) = &self.cfg.flat {
-            let mut row = req(flat.observe(&self.room.world, self.room.actor, true))?;
-            if self.acc.records.is_empty() {
-                row["opening_candidate_order"] = json!(candidates);
-            }
-            self.acc.interval_observations.push(row);
-        }
         let channels = evidence.patch.outcome().joint.as_ref().map_or(&[][..], |j| j.channel_outcomes.as_slice());
         let heard_tokens = &evidence.patch.pre_action().sensory().language_context.heard_tokens;
         if let Some(before) = self.acc.observed_pre.take() {
             let world = &self.room.world;
-            let mut after = req(super::flat_fixture::observe(world, self.room.actor, true, &self.cfg.observed_props))?;
+            let mut after = req(observe_world_props(world, self.room.actor, true, &self.cfg.observed_props))?;
             if self.cfg.record_pressure_gates {
                 after["pressure_gates"] = json!(world.pressure_gates().collect::<Vec<_>>());
                 after["object_nutrition"] = json!(self

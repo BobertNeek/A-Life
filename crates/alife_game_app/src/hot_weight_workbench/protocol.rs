@@ -13,16 +13,8 @@ const OPS: &[&str] = &[
     "list_synapses",
     "capture_cut",
     "clear_cuts",
-    "patch_weights",
-    "reset_weights",
     "evaluate",
     "evaluate_population",
-    "export_recipe",
-    "export_checkpoint",
-    "ppo_init",
-    "ppo_collect",
-    "ppo_update",
-    "ppo_rollback",
     "shutdown",
 ];
 
@@ -39,18 +31,6 @@ struct Request<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResetArgs {
-    expected_revision: DecimalU64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecipeArgs {
-    output_path: Option<PathBuf>,
-}
 
 fn capabilities() -> serde_json::Value {
     json!({
@@ -137,16 +117,8 @@ fn dispatch(wb: &mut HotWeightWorkbench, w: &mut impl Write, req: &Request<'_>) 
         "list_synapses" => reply!(wb.list_synapses(parse(a)?)?),
         "capture_cut" => reply!(wb.capture_cut(parse(a)?)?),
         "clear_cuts" => reply!(empty => wb.clear_cuts()?),
-        "patch_weights" => reply!(wb.patch_weights(parse(a)?)?),
-        "reset_weights" => reply!(wb.reset_weights(parse::<ResetArgs>(a)?.expected_revision)?),
         "evaluate" => reply!(wb.evaluate(parse(a)?)?),
         "evaluate_population" => reply!(wb.evaluate_population(parse(a)?)?),
-        "export_recipe" => reply!(wb.export_recipe(parse::<RecipeArgs>(a)?.output_path)?),
-        "export_checkpoint" => reply!(wb.export_checkpoint(parse(a)?)?),
-        "ppo_init" => reply!(wb.ppo_init(parse(a)?)?),
-        "ppo_collect" => reply!(wb.ppo_collect(parse(a)?)?),
-        "ppo_update" => reply!(wb.ppo_update(parse(a)?)?),
-        "ppo_rollback" => reply!(empty => wb.ppo_rollback()?),
         "shutdown" => {
             parse::<Empty>(a)?;
             crate::gpu_live_runtime::workbench::dump_workbench_profile();

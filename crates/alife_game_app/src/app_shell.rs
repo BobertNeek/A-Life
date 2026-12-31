@@ -10,7 +10,7 @@ pub enum GameAppShellError {
     #[cfg(feature = "gpu-runtime")]
     #[error("GPU runtime error: {0}")]
     GpuRuntime(#[from] alife_runtime::GpuRuntimeError),
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     #[error("germline v11 {stage} failed for {organism:?} ({neurons} neurons, {branches} branches, capacity {capacity}, {edges} sparse edges): {source}")]
     GermlineTopology {
         organism: alife_core::OrganismId,

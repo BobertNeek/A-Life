@@ -2,12 +2,12 @@
 //! biological genes, memory, recurrent/lifetime banks or exploration counter.
 use super::*;
 
-#[cfg(any(test, feature = "foundation-training"))]
+#[cfg(any(test, feature = "hot-weight-workbench"))]
 fn sleep_allows_policy_install(state: ConsolidationState) -> bool {
     matches!(state, ConsolidationState::None | ConsolidationState::Committed { .. })
 }
 
-#[cfg(feature = "foundation-training")]
+#[cfg(feature = "hot-weight-workbench")]
 pub(super) fn decode_sampling(bytes: &[u8]) -> Result<alife_gpu_backend::GpuTrainingSamplingConfig, GameAppShellError> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -65,7 +65,7 @@ impl GpuLiveBrainRuntime {
         &self,
         organism_id: OrganismId,
     ) -> Result<Option<Vec<u8>>, GameAppShellError> {
-        #[cfg(feature = "foundation-training")]
+        #[cfg(feature = "hot-weight-workbench")]
         if let Some(s) = self.training.sampling {
             s.validate()?;
             return Ok(Some(serde_json::to_vec(&s)?));
@@ -82,7 +82,7 @@ impl GpuLiveBrainRuntime {
         if bytes.len() > 4096 || self.training_sampling_resume.get(&organism_id.raw()).is_some_and(|p| p != bytes) {
             return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
         }
-        #[cfg(feature = "foundation-training")]
+        #[cfg(feature = "hot-weight-workbench")]
         if self.training.sampling.is_some() {
             if self.training_sampling_resume.values().any(|p| p != bytes) {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
@@ -93,17 +93,17 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn foundation_training_sampling_state(&self) -> Option<alife_gpu_backend::GpuTrainingSamplingConfig> {
         self.training.sampling
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn foundation_training_sampling_was_restored(&self, organism_id: OrganismId) -> bool {
         self.training_sampling_resume.contains_key(&organism_id.raw())
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn live_foundation_compiler_inputs(
         &self,
         organism_id: OrganismId,
@@ -114,7 +114,7 @@ impl GpuLiveBrainRuntime {
             .ok_or(ScaffoldContractError::BrainOwnershipMismatch)
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn quiesce_live_foundation_checkpoint(&mut self, deadline_unix_seconds: u64) -> Result<(), GameAppShellError> {
         self.flush_sleep_journal_publication_blocking()?;
         loop {
@@ -137,7 +137,7 @@ impl GpuLiveBrainRuntime {
         }
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn quiesce_live_foundation_policy_boundary(
         &mut self,
         organism_id: OrganismId,
@@ -147,7 +147,7 @@ impl GpuLiveBrainRuntime {
         Ok(self.ensure_live_foundation_policy_boundary(organism_id)?)
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn foundation_training_policy_install_blocked_by_sleep(
         &self,
         organism_id: OrganismId,
@@ -156,7 +156,7 @@ impl GpuLiveBrainRuntime {
         Ok(!sleep_allows_policy_install(r.sleep_scheduler.state().consolidation))
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn ensure_live_foundation_policy_boundary(&self, organism_id: OrganismId) -> Result<(), ScaffoldContractError> {
         self.backend.ensure_neural_actions_available()?;
         let alive = self.world.organism_registry().get(organism_id).is_some_and(|r| r.lifecycle().is_alive());
@@ -179,7 +179,7 @@ impl GpuLiveBrainRuntime {
         Ok(())
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn install_live_foundation_policy(
         &mut self,
         organism_id: OrganismId,

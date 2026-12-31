@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/ferracotta_core", "crates/bevy_ferracotta", "crates/ferracotta"]
+members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_archive", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/ferracotta_core", "crates/bevy_ferracotta", "crates/ferracotta"]
 resolver = "2"
 
 [workspace.package]

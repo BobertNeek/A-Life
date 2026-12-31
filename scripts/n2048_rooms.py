@@ -1,8 +1,82 @@
 """Physical, mirrored N2048 probes. Only the scorer sees the skill names."""
+import hashlib
+import json
 import math
 import random
+import struct
 
-from qualia_workbench_v3_terrain import read_world, terrain_room
+
+def read_world(checkpoint):
+    data = checkpoint.read_bytes()
+    if (data[:16] != b"ALIFE-CURRENT-1\n" or len(data) != 56 + struct.unpack_from("<Q", data, 16)[0]
+            or hashlib.sha256(data[56:]).digest() != data[24:56]):
+        raise ValueError("Invalid Current envelope")
+    life = json.loads(json.loads(data[56:])["life"]["world_json"])
+    creatures = life["creatures"]
+    if len(creatures) != 1:
+        raise ValueError("A single saved subject is required")
+    world = life["world"]
+    actor = next(x for x in world["objects"] if x["organism_id"] == creatures[0]["organism_id"])
+    return world, actor
+
+
+def terrain_room(world, actor, family, seed, mirror, reverse, variant):
+    rng = random.Random(seed)
+    side = -1 if mirror else 1
+    branch = -side if variant == "foil" else side
+    at = actor["position"]
+    c, s = math.cos(actor["body_yaw"]), math.sin(actor["body_yaw"])
+
+    def point(forward, left):
+        return {"x": at["x"] + c * forward - s * left, "y": 0.0,
+                "z": at["z"] + s * forward + c * left}
+
+    step = 0.5
+    extent = [(o["position"], o["radius"]) for o in world["objects"]]
+    extent.extend((z["center"], z["radius"]) for z in world["ecology"]["zones"])
+    extent.append((at, 14))
+    ox, oz = [math.floor(min(p[axis] - r - 1 for p, r in extent) / step) * step for axis in ("x", "z")]
+    nx, nz = [1 + math.ceil((max(p[axis] + r + 1 for p, r in extent) - orig) / step)
+              for axis, orig in [("x", ox), ("z", oz)]]
+    if nx * nz > 262144:
+        raise ValueError("Retained world exceeds the bounded terrain extent")
+
+    goal_forward = 5.4 + rng.uniform(-0.15, 0.15)
+    crest = 2.65 + rng.uniform(-0.12, 0.12)
+
+    def height(x, z):
+        dx, dz = x - at["x"], z - at["z"]
+        f, l = dx * c + dz * s, -dx * s + dz * c
+        shoulder = min(1.0, max(0.0, (5.2 - abs(l)) / 1.2))
+        ramp = max(0.0, min(0.32, (f - 1.55) * 0.20, (9.0 - f) * 0.25))
+        ridge = 0.0
+        if variant == "foil":
+            ridge = 2.0 * max(0.0, 1 - abs(f - crest) / 0.83) * max(0.0, 1 - abs(l) / 1.18)
+        return round(shoulder * (ramp + ridge), 5)
+
+    heights = [height(ox + ix * step, oz + iz * step) for iz in range(nz) for ix in range(nx)]
+    boxes = []
+    trees = ([(2.5, -branch * 1.4), (3.6, branch * 3.4), (4.8, -branch * 2.0)]
+             if family == "nav-woodland" else [])
+    for f, l in trees:
+        p = point(f, l)
+        r = rng.uniform(0.20, 0.31)
+        boxes.append([p["x"] - r, p["z"] - r, p["x"] + r, p["z"] + r, 0.0, 1.8])
+    surface = dict(width=nx, depth=nz, origin_x=ox, origin_z=oz, spacing=step, heights=heights,
+                   obstacles=boxes, water_level=None)
+    witness = [point(1.5, branch * 2.05), point(3.9, branch * 2.05), point(goal_forward - 0.4, branch * 0.4)]
+    props = []
+    for edible, l in [(variant != "silence", side * 0.45), (False, -side * 1.45)]:
+        props.append(dict(kind="food" if edible else "obstacle", position=point(goal_forward, l),
+                          nutrition=0.45 if edible else 0.0, radius=0.19, hazard_pain=0.0, token_id=None))
+    if reverse:
+        props.reverse()
+    for n, p_item in enumerate(props):
+        p_item["label"] = f"terrain sample {n}"
+    rid = f"{family}-{seed}-{'mirror' if mirror else 'original'}-{'reverse' if reverse else 'forward'}-{variant}"
+    return dict(room_id=rid, setup=dict(kind="custom_world", terrain=dict(surface=surface, route_witness=witness),
+                spawn_props=props, observe_labels=[p["label"] for p in props], require_true_silence=True,
+                require_teacher_free=True), assertions=[dict(kind="require_alive_at_end")])
 
 ROOM_REVISION = 5
 EAT_INTERACTION_PROTOCOL = "single_eat_acquire_first_bite_v1"

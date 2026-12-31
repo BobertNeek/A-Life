@@ -8,31 +8,7 @@ fn add_ns(dst: &mut u64, delta: u64) {
 }
 
 impl GpuLiveBrainRuntime {
-    #[cfg(feature = "world-epoch")]
-    fn capture_epoch_final_ticks(&mut self, summaries: &BTreeMap<u64, LiveBrainTickSummary>) {
-        for record in self.world.organism_registry().iter().filter(|r| !r.lifecycle().is_alive()) {
-            let id = record.organism_id();
-            let Some(summary) = summaries.get(&id.raw()) else { continue };
-            let Some(resident) = self.residents.get(&id.raw()) else { continue };
-            let patch = summary.patch_sequence_id.and_then(|sequence| {
-                self.last_sealed_patches
-                    .iter()
-                    .find(|p| p.header().organism_id == id && p.header().sequence_id.raw() == sequence)
-                    .cloned()
-            });
-            self.epoch_final_ticks.push(EpochFinalTick {
-                summary: summary.clone(),
-                patch,
-                sleep: resident.sleep_scheduler.state(),
-                heard_tokens: resident.life_statistics.heard_token_exposures(),
-                utterances: resident.life_statistics.narration_utterances(),
-            });
-        }
-    }
-
     fn clear_last_tick_receipts(&mut self) {
-        #[cfg(feature = "world-epoch")]
-        self.epoch_final_ticks.clear();
         self.last_learning_receipts.clear();
         self.last_gpu_authority_receipts.clear();
         self.last_activity_work_receipts.clear();
@@ -58,7 +34,7 @@ impl GpuLiveBrainRuntime {
         &mut self,
         progress: &mut SleepProgress<'_>,
     ) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError> {
-        #[cfg(feature = "foundation-training")]
+        #[cfg(feature = "hot-weight-workbench")]
         {
             self.training.steps.clear();
             self.training.terminal_biology.clear();
@@ -74,7 +50,7 @@ impl GpuLiveBrainRuntime {
         };
         let curated_first_tick = curated_first.is_some();
         self.retire_dead_organisms()?;
-        #[cfg(feature = "foundation-training")]
+        #[cfg(feature = "hot-weight-workbench")]
         self.training.recent_activity.retain(|id, _| self.handles.contains_key(id));
         self.reconcile_population()?;
         if let Some(prior) = self.semantic_prior.as_mut() {
@@ -787,12 +763,12 @@ impl GpuLiveBrainRuntime {
                 })?;
             add_ns(&mut self.performance_metrics.neural_input_rows_wall_ns, rows_t0.map_or(0, elapsed_ns));
             let val_t0 = measure.then(Instant::now);
-            #[cfg(all(test, not(feature = "foundation-training")))]
+            #[cfg(all(test, not(feature = "hot-weight-workbench")))]
             let trace_inputs = locomotion_trace::enabled().then(|| memory_inputs.clone());
             let memory_batch = GpuClosedLoopMemoryBatchInput::try_new(memory_inputs)?;
             add_ns(&mut self.performance_metrics.neural_input_batch_validation_wall_ns, val_t0.map_or(0, elapsed_ns));
             let inference_rows = u64::try_from(batch.len()).unwrap_or(u64::MAX);
-            #[cfg(feature = "foundation-training")]
+            #[cfg(feature = "hot-weight-workbench")]
             let (training_keys, before_training) = if self.training.sampling.is_some() {
                 let keys: Vec<_> = batch.iter().map(|(p, _)| (p.handle, p.frame.tick())).collect();
                 let before = self.backend.capture_training_states(&keys)?;
@@ -802,13 +778,13 @@ impl GpuLiveBrainRuntime {
             };
             let inf_t0 = measure.then(Instant::now);
             let submit_before = measure.then(|| self.backend.inference_submit_wall_ns());
-            #[cfg(all(test, not(feature = "foundation-training")))]
+            #[cfg(all(test, not(feature = "hot-weight-workbench")))]
             let gpu_ticks = locomotion_trace::infer(self, &batch, &memory_batch, trace_inputs)?;
-            #[cfg(not(any(test, feature = "foundation-training")))]
+            #[cfg(not(any(test, feature = "hot-weight-workbench")))]
             let gpu_ticks = self.backend.tick_memory_batch(&memory_batch).map_err(|e| {
                 GameAppShellError::InvalidProductionFrontend { message: format!("neural execution failed: {e}") }
             })?;
-            #[cfg(feature = "foundation-training")]
+            #[cfg(feature = "hot-weight-workbench")]
             let gpu_ticks = if let Some(sampling) = self.training.sampling {
                 let count = u32::try_from(batch.len()).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
                 let next_counter =
@@ -832,7 +808,7 @@ impl GpuLiveBrainRuntime {
             } else {
                 self.backend.tick_memory_batch(&memory_batch)?
             };
-            #[cfg(feature = "foundation-training")]
+            #[cfg(feature = "hot-weight-workbench")]
             let after_training = if self.training.sampling.is_some() {
                 let after = self.backend.capture_training_states(&training_keys)?;
                 if before_training.len() != batch.len() || after.len() != batch.len() || gpu_ticks.len() != batch.len()
@@ -889,13 +865,13 @@ impl GpuLiveBrainRuntime {
                 }
             }
             let rows = batch.into_iter().zip(gpu_ticks);
-            #[cfg(not(feature = "foundation-training"))]
+            #[cfg(not(feature = "hot-weight-workbench"))]
             let rows = rows.map(|((frame, _), tick)| (frame, tick));
-            #[cfg(feature = "foundation-training")]
+            #[cfg(feature = "hot-weight-workbench")]
             let mut training_rows = Vec::with_capacity(before_training.len());
-            #[cfg(feature = "foundation-training")]
+            #[cfg(feature = "hot-weight-workbench")]
             let capture = self.training.sampling.map(|_| self.training.capture_recall_sources);
-            #[cfg(feature = "foundation-training")]
+            #[cfg(feature = "hot-weight-workbench")]
             let rows = rows.map(|((p, upload), mut tick)| {
                 if let Some(capture_sources) = capture {
                     let sources =
@@ -917,7 +893,7 @@ impl GpuLiveBrainRuntime {
                 .map_err(|e| GameAppShellError::InvalidProductionFrontend {
                     message: format!("selected action processing failed: {e}"),
                 })?;
-            #[cfg(feature = "foundation-training")]
+            #[cfg(feature = "hot-weight-workbench")]
             for (((frame, memory_upload, memory_sources, behavior, work, throttle), before), after_inference) in
                 training_rows.into_iter().zip(before_training).zip(after_training)
             {
@@ -992,10 +968,6 @@ impl GpuLiveBrainRuntime {
         add_ns(&mut self.performance_metrics.passive_observation_wall_ns, passive_t0.map_or(0, elapsed_ns));
 
         let rec_t0 = measure.then(Instant::now);
-        // Reconciliation archives the dead, evicts their GPU handles and drops
-        // their last patches. The observer reads this only after a successful tick.
-        #[cfg(feature = "world-epoch")]
-        self.capture_epoch_final_ticks(&summaries_by_organism);
         self.reconcile_population()?;
         summaries_by_organism.retain(|raw, _| self.handles.contains_key(raw));
         sleep_journal_entries.retain(|e| self.handles.contains_key(&e.organism_id.raw()));

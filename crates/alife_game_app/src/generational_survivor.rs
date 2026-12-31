@@ -11,9 +11,6 @@
 //! preserves real neural and learning semantics and labels all outputs explicitly
 //! as CPU results.
 
-#[cfg(feature = "hot-weight-workbench")]
-pub mod breed_island;
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -28,7 +25,7 @@ use alife_core::{
     PhenotypeCompilerInputs, SensorProfile, SleepPhase,
 };
 use alife_gpu_backend::{GpuClosedLoopBackend, GpuLiveTopologyCheckpointV1, GpuRuntimeProfile};
-use alife_training::CurrentTrainingCheckpointV1;
+use crate::r86_checkpoint::{sha256_hex, R86Checkpoint};
 use alife_world::{
     create_canonical_new_game_with_n2048_germline, persistence::PortableSaveFile, ActionPhase, CanonicalNewGame,
     CanonicalNewGameConfig, EatFailureReason, FoodStage, FoodVariety, GripTransferKind, HeadlessActionIds,
@@ -395,8 +392,6 @@ pub(crate) struct LoadedCheckpointGermline {
     pub(crate) germline_v11: Option<InheritedNeuralWiring>,
     pub(crate) germline_source: &'static str,
     pub(crate) donor: Option<alife_core::CreatureGenome>,
-    #[cfg(feature = "cpu-training")]
-    pub(crate) actor_config: alife_training::AdamWConfig,
 }
 
 struct OrganismTelemetry {
@@ -1220,8 +1215,8 @@ pub fn evaluate_graduation_criteria(
 
 pub(crate) fn load_checkpoint_germline(path: &Path) -> Result<LoadedCheckpointGermline, Box<dyn std::error::Error>> {
     let bytes = fs::read(path)?;
-    let sha256 = alife_training::native_receipt::sha256(&bytes);
-    let checkpoint = CurrentTrainingCheckpointV1::decode(&bytes)?;
+    let sha256 = sha256_hex(&bytes);
+    let checkpoint = R86Checkpoint::decode(&bytes)?;
     let policy_version = checkpoint.handoff.policy_version;
     let foundation = checkpoint
         .handoff
@@ -1229,8 +1224,6 @@ pub(crate) fn load_checkpoint_germline(path: &Path) -> Result<LoadedCheckpointGe
         .n2048_candidate_asset()
         .ok_or("checkpoint handoff does not contain an N2048 foundation candidate asset")?;
     let sensor_profile = foundation.manifest().sensor_profile();
-    #[cfg(feature = "cpu-training")]
-    let actor_config = checkpoint.handoff.actor.config;
 
     let mut donor = None;
     let mut germline_source = "checkpoint_live_structural_topology";
@@ -1294,8 +1287,6 @@ pub(crate) fn load_checkpoint_germline(path: &Path) -> Result<LoadedCheckpointGe
         compiler_inputs: checkpoint.handoff.compiler_inputs,
         sensor_profile,
         germline_v11,
-        #[cfg(feature = "cpu-training")]
-        actor_config,
     })
 }
 
@@ -1481,537 +1472,6 @@ fn run_gpu_cohort(
     Ok(report)
 }
 
-#[cfg(feature = "cpu-training")]
-fn run_cpu_cohort(
-    config: &GenerationalSurvivorConfig,
-    loaded: &LoadedCheckpointGermline,
-    mut game: CanonicalNewGame,
-) -> Result<GenerationalSurvivorReport, Box<dyn std::error::Error>> {
-    use alife_core::{
-        cognitive_work::CognitiveWorkCounters, factorized_motor_bundle_for_candidates_with_speech_flags,
-        predictive::GroundedSuccessorPredictor, sleep::SleepController, speech_prompt_flags_for_frame, BrainPhenotype,
-        BrainTickStatus, Confidence, DecisionSnapshot, ExperiencePatch, ExperienceSequenceId, HysteresisState,
-        JointActionSelectionV1, JointMotorCondition, LanguageGroundingLedger, MeasuredPhysiologyTransition,
-        MemoryBankConfig, MemorySidecarState, NeuralActionSelection, NeuralReceptorEffects, NeuralReceptorFrame,
-        NeuralReceptorPhenotype, NormalizedScalar, OrganismId, PhenotypeCompiler, PostActionOutcome, PreActionSnapshot,
-        PredictionTargetReceipt, ScaffoldContractError, SensorProfileIdentity, SensoryAbiVersion, SignedValence,
-        SleepPhase, Tick, TopologicalMapConfig, TopologySidecar,
-    };
-    use alife_runtime::canonical_preparation::{
-        apply_prediction_evidence, attention_selection_policy_for, bound_alias_evidence,
-        foundation_construction_development, grounded_semantic_state_from_frame, grounded_successor_state,
-        predictor_for_phenotype, prepare_canonical_frame, sleep_consolidation_config_for, CanonicalPreparationInput,
-    };
-    use alife_training::{
-        cpu::{
-            apply_vnext_semantic_role_summary_cpu, decode_cpu_speech, encode_cpu_frame, omit_silent_ancillary_vocal,
-            sample_cpu_joint_action, CpuDecisionBinding, CpuFoundationTrainer, CpuHardwareReceipt, CpuOrganismState,
-            CpuReplayEvent, CpuSleepCycle,
-        },
-        StageTrainableMask, TrainingInitialState, VNextReplayContext,
-    };
-
-    struct CpuResident {
-        phenotype: BrainPhenotype,
-        receptors_phenotype: NeuralReceptorPhenotype,
-        trainer: CpuFoundationTrainer,
-        neural: CpuOrganismState,
-        vnext: VNextReplayContext,
-        memory: MemorySidecarState,
-        topology: TopologySidecar,
-        sleep: SleepController,
-        replay: Vec<CpuReplayEvent>,
-        structural: alife_gpu_backend::GpuV11CausalState,
-        hysteresis: HysteresisState,
-        next_sequence: u64,
-        predictor: GroundedSuccessorPredictor,
-        language_grounding: LanguageGroundingLedger,
-    }
-
-    let admit_cpu_resident = |record: &alife_world::WorldOrganismRecord,
-                              world_tick: Tick|
-     -> Result<CpuResident, Box<dyn std::error::Error>> {
-        let organism_id = record.organism_id();
-        let genome = record.genome();
-        let asset = genome
-            .n2048_foundation_candidate
-            .as_ref()
-            .or_else(|| loaded.compiler_inputs.n2048_candidate_asset())
-            .ok_or("missing inherited N2048 candidate")?
-            .clone();
-        if asset.manifest().sensor_profile() != loaded.sensor_profile {
-            return Err("inherited CPU candidate and checkpoint use different sensor profiles".into());
-        }
-        let capacity = alife_core::BrainCapacityClass::n2048();
-        let development = record.phenotype().development_state_at(record.age_at(world_tick)?)?;
-        let construction =
-            foundation_construction_development(&record.phenotype().brain_genome, &capacity, &development)?;
-        let (phenotype, _) = if asset.is_n2048_experimental_graph() {
-            PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
-                record.phenotype().brain_genome.clone(),
-                construction,
-                asset.clone(),
-            )?
-        } else {
-            PhenotypeCompiler::compile_n2048_foundation_candidate(
-                record.phenotype().brain_genome.clone(),
-                construction,
-                asset.clone(),
-            )?
-        };
-        let receptors_phenotype = NeuralReceptorPhenotype::compile(&phenotype)?;
-        let mask = StageTrainableMask::recurrent_only(&phenotype)?;
-        let trainer = CpuFoundationTrainer::new(phenotype.clone(), asset, mask, loaded.actor_config)
-            .map_err(|error| format!("CPU founder weights for {organism_id:?}: {error}"))?;
-        let n = phenotype.neuron_count() as usize;
-        let structural = alife_gpu_backend::GpuV11CausalState::for_phenotype(&phenotype)?;
-        let dendrites = structural.dendritic_branches().clone();
-        let vnext = VNextReplayContext::from_causal_state(&structural);
-        let neural = CpuOrganismState::new(
-            &phenotype,
-            organism_id,
-            TrainingInitialState {
-                activations: vec![0.0; n],
-                activity_ema: vec![0.0; n],
-                metabolic_load: vec![0.0; n],
-                dendrites,
-            },
-        )?;
-        let profile_id = SensorProfileIdentity {
-            profile_id: phenotype.sensor_profile().into(),
-            profile_schema_version: 1,
-            sensory_abi_version: SensoryAbiVersion::CURRENT.raw(),
-        };
-        let memory =
-            MemorySidecarState::new_profiled(organism_id, profile_id, MemoryBankConfig::for_newborn(&phenotype)?)?;
-        let topology = TopologySidecar::new_profiled(organism_id, profile_id, TopologicalMapConfig::default())?;
-        let sleep = SleepController::new(sleep_consolidation_config_for(&phenotype)?)?;
-        let predictor = predictor_for_phenotype(&phenotype)?;
-        let policy = attention_selection_policy_for(&phenotype);
-        Ok(CpuResident {
-            structural,
-            phenotype,
-            receptors_phenotype,
-            trainer,
-            neural,
-            vnext,
-            memory,
-            topology,
-            sleep,
-            replay: Vec::new(),
-            hysteresis: HysteresisState {
-                previous_identity: None,
-                retained_ticks: 0,
-                switch_margin: policy.hysteresis_margin,
-            },
-            next_sequence: 1,
-            predictor,
-            language_grounding: LanguageGroundingLedger::default(),
-        })
-    };
-
-    let started = Instant::now();
-    let hardware = serde_json::to_value(CpuHardwareReceipt {
-        backend: "cpu-explicit-opt-in",
-        architecture: std::env::consts::ARCH,
-        logical_parallelism: std::thread::available_parallelism().map_or(1, usize::from),
-    })?;
-
-    let mut residents: BTreeMap<u64, CpuResident> = BTreeMap::new();
-    let initial_tick = game.world.tick();
-    for record in game.world.organism_registry().iter().filter(|r| r.lifecycle().is_alive()) {
-        residents.insert(
-            record.organism_id().raw(),
-            admit_cpu_resident(record, initial_tick).map_err(|error| format!("CPU founder admission: {error}"))?,
-        );
-    }
-
-    let mut tracker = CohortTracker::new(&game.world);
-    let mut ticks_executed = 0u64;
-    let sampling_seed = (config.seed as u32) | 1;
-    let mut sampling_counter = 0u32;
-
-    for _ in 0..config.ticks {
-        tracker.provision_island(&mut game.world, config.natural_supplies)?;
-        let alive_ids: Vec<OrganismId> = game
-            .world
-            .organism_registry()
-            .iter()
-            .filter(|r| r.lifecycle().is_alive())
-            .map(|r| r.organism_id())
-            .collect();
-        let alive_set: BTreeSet<u64> = alive_ids.iter().map(|id| id.raw()).collect();
-        residents.retain(|raw, _| alive_set.contains(raw));
-        let admit_tick = game.world.tick();
-        for &id in &alive_ids {
-            if let std::collections::btree_map::Entry::Vacant(slot) = residents.entry(id.raw()) {
-                let record =
-                    game.world.organism_registry().get(id).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-                slot.insert(
-                    admit_cpu_resident(record, admit_tick)
-                        .map_err(|error| format!("CPU offspring admission: {error}"))?,
-                );
-            }
-        }
-
-        let tick_before = game.world.tick();
-        let tick_after = Tick::new(tick_before.raw() + 1);
-        let mut summaries = Vec::with_capacity(alive_ids.len());
-        let mut body_events = BTreeMap::new();
-
-        for &organism_id in &alive_ids {
-            let mut record = game
-                .world
-                .organism_registry()
-                .get(organism_id)
-                .cloned()
-                .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-            let entity_id = record.world_entity_id();
-            let resident =
-                residents.get_mut(&organism_id.raw()).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-            let bio = *record.biochemistry();
-            let previous_phase = resident.sleep.state().phase;
-            CpuSleepCycle {
-                controller: &mut resident.sleep,
-                neural: &mut resident.neural,
-                memory: &mut resident.memory,
-                predictor: &mut resident.predictor,
-                topology: &mut resident.topology,
-                replay: &mut resident.replay,
-                v11: &mut resident.structural,
-            }
-            .advance(&resident.trainer, &mut record, tick_before, previous_phase)?;
-            let current_phase = resident.sleep.state().phase;
-            if previous_phase != SleepPhase::Awake {
-                body_events.insert(
-                    organism_id.raw(),
-                    alife_core::BodyEventDelta { sleep_recovery: 1.0, ..alife_core::BodyEventDelta::zero() },
-                );
-            }
-            if previous_phase != SleepPhase::Awake || current_phase != SleepPhase::Awake {
-                game.world.replace_organism_record_exact(record)?;
-                summaries.push(LiveBrainTickSummary {
-                    schema: crate::G03_LIVE_BRAIN_LOOP_SCHEMA,
-                    schema_version: crate::G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
-                    organism_id,
-                    tick_before,
-                    tick_after,
-                    world_tick_before: tick_before,
-                    world_tick_after: tick_after,
-                    status: BrainTickStatus::SafeIdle,
-                    selected_action_kind: Some(ActionKind::Rest),
-                    selected_action_id: Some(ActionKind::Rest.canonical_id()),
-                    target_entity: None,
-                    patch_sealed: false,
-                    patch_sequence_id: None,
-                    patch_success: None,
-                    physical_contact: None,
-                    action_failure: None,
-                    motor_execution: None,
-                    sealed_patch_count: 0,
-                    packed_record_count: 0,
-                    memory_updates: 0,
-                    topology_updates: 0,
-                    learning_updates: 0,
-                    invalid_or_rejected_action_count: 0,
-                    last_diagnostic: None,
-                    causal_stages: Vec::new(),
-                });
-                continue;
-            }
-
-            let (draft, candidate_binding) = game.world.perception_frame_draft_with_bindings(
-                organism_id,
-                tick_before,
-                resident.phenotype.sensor_profile(),
-                bio.homeostasis,
-            )?;
-            let receptor_frame: NeuralReceptorFrame = bio.neural_receptor_frame(record.phenotype())?;
-            let effects = NeuralReceptorEffects::from_frame(&receptor_frame, &resident.receptors_phenotype)?;
-            let seq_id = ExperienceSequenceId(resident.next_sequence);
-            resident.next_sequence += 1;
-            let preparation = prepare_canonical_frame(
-                &CanonicalPreparationInput {
-                    lookahead_enabled: false,
-                    alias_evidence: bound_alias_evidence(&draft, &resident.language_grounding),
-                    draft,
-                    candidate_binding,
-                    sequence_id: seq_id,
-                    homeostasis: bio.homeostasis,
-                    hysteresis: resident.hysteresis,
-                    policy: attention_selection_policy_for(&resident.phenotype),
-                    context_limits: alife_runtime::canonical_preparation::ActiveContextLimits::for_brain(
-                        &resident.phenotype,
-                    ),
-                    neural_receptors: receptor_frame.clone(),
-                    receptor_effects: effects,
-                },
-                &resident.memory,
-                &resident.topology,
-                &resident.predictor,
-                false,
-            );
-            if let Some(h) = preparation.hysteresis {
-                resident.hysteresis = h;
-            }
-            let prepared = preparation.result?;
-            let frame = prepared.frame;
-            let finalized_recall = prepared.memory_recall;
-
-            let enabled_routes = vec![true; resident.phenotype.projections().len()];
-            let mut replay_tick = encode_cpu_frame(
-                &resident.phenotype,
-                &frame,
-                &finalized_recall,
-                &effects,
-                enabled_routes,
-                alife_training::cpu::cpu_structural_synapses(&resident.phenotype, &resident.structural).collect(),
-            )?;
-            if let Some(steps) = resident.vnext.config.requested_ponder_microsteps(&frame) {
-                replay_tick.microstep_count = replay_tick.microstep_count.max(u32::from(steps));
-            }
-            apply_vnext_semantic_role_summary_cpu(
-                &mut replay_tick.encoded_inputs,
-                &frame,
-                &effects,
-                &resident.vnext.config,
-            );
-            let output = resident.neural.advance_with_vnext(
-                &resident.trainer,
-                replay_tick,
-                &effects,
-                Some(&mut resident.vnext),
-            )?;
-            sampling_counter = sampling_counter.wrapping_add(1);
-            let mut action = sample_cpu_joint_action(
-                &resident.phenotype,
-                &frame,
-                &output.candidate_logits,
-                sampling_seed,
-                sampling_counter,
-                0.05,
-            )?;
-            let candidate = &frame.candidates()[usize::from(action.representative)];
-            let confidence = Confidence::new((candidate.sensor_confidence.raw() * 65535.0).round() / 65535.0)?;
-            let selected_command = candidate.to_command(organism_id, confidence)?;
-            let offsets = resident.neural.effective_offsets(&resident.phenotype)?;
-            let speech_payload = if action.motor_candidates[3].is_some() {
-                decode_cpu_speech(&resident.trainer, &resident.neural.neural_state().activations, &offsets)?
-            } else {
-                None
-            };
-            omit_silent_ancillary_vocal(&mut action, speech_payload.as_ref())?;
-            let slots: [u16; 6] = action.motor_candidates.map(|c| c.map_or(0, |i| i + 1));
-            let channels = resident.phenotype.candidate_decoder().factorized_motor_channels(&resident.phenotype)?;
-            let speech_flags = speech_prompt_flags_for_frame(organism_id, &frame);
-            let bundle = factorized_motor_bundle_for_candidates_with_speech_flags(
-                organism_id,
-                seq_id,
-                tick_before,
-                &frame,
-                slots,
-                &channels,
-                &selected_command,
-                action.representative,
-                speech_payload.as_ref(),
-                speech_flags,
-            )?;
-            let joint_selection = JointActionSelectionV1::new(slots, &bundle)?;
-            let age_before = record.age_at(tick_before)?;
-            let dev_before = record.phenotype().development_state_at(age_before)?;
-            let pre = PreActionSnapshot::from_cpu_neural_frame(
-                seq_id,
-                resident.phenotype.brain_class_id(),
-                resident.phenotype.phenotype_hash(),
-                record.phenotype().brain_genome.id,
-                record.phenotype().brain_genome.schema_version,
-                dev_before.clone(),
-                frame.clone(),
-            )?;
-            let decision = DecisionSnapshot::from_cpu_neural_selection(
-                seq_id,
-                resident.phenotype.phenotype_hash(),
-                output.dispatch_generation,
-                output.active_activation_side,
-                &frame,
-                NeuralActionSelection {
-                    candidate_index: action.representative,
-                    logit: output.candidate_logits[usize::from(action.representative)],
-                    confidence,
-                    active_tiles: 1,
-                    active_synapses: resident.phenotype.synapses().len() as u32,
-                },
-                selected_command,
-            )?
-            .with_finalized_memory_recall(&frame, &finalized_recall, action.representative)?;
-
-            let binding = CpuDecisionBinding {
-                sequence_id: seq_id,
-                frame_digest: frame.frame_digest(),
-                action_id: selected_command.action_id,
-                candidate_feature_digest: candidate.feature_digest()?,
-                dispatch_generation: output.dispatch_generation,
-                active_activation_side: output.active_activation_side,
-                joint_selection,
-            };
-            resident.neural.stage_selection(&resident.phenotype, &action, binding, speech_payload.is_some())?;
-
-            let pre_context =
-                finalized_recall.cognitive_context().cloned().ok_or(ScaffoldContractError::MissingPhaseData)?;
-            let source_state = grounded_semantic_state_from_frame(&frame, &resident.predictor)?;
-            let motor_condition = JointMotorCondition::from_bundle(&bundle)?;
-            let mut forecast = resident.predictor.predict(&source_state, &motor_condition)?;
-            forecast.source_digest = frame.frame_digest().0;
-
-            let motor_receipt = game
-                .world
-                .apply_registered_motor_bundle(&bundle, entity_id)
-                .map_err(|err| format!("CPU motor bundle failed: {err:?}"))?;
-            let successor = grounded_successor_state(
-                &game.world,
-                entity_id,
-                &motor_receipt.biology_after,
-                resident.phenotype.sensor_profile(),
-                &resident.predictor,
-            )?;
-            let target_receipt = PredictionTargetReceipt::for_successor(
-                organism_id,
-                seq_id,
-                candidate.action_id,
-                tick_before,
-                frame.frame_digest().0,
-                source_state,
-                motor_condition,
-                successor,
-            )?;
-            let prediction = resident.predictor.observe_frozen(&target_receipt, &forecast)?;
-            let mut post_context = pre_context.clone();
-            let pred_err = apply_prediction_evidence(
-                &mut post_context,
-                &target_receipt,
-                &prediction.error,
-                prediction.prediction.category_coverage,
-            )?;
-            let physiology =
-                MeasuredPhysiologyTransition::new(motor_receipt.biology_before, motor_receipt.biology_after)?;
-            let work = CognitiveWorkCounters::new(
-                u64::from(resident.phenotype.neuron_count()),
-                resident.phenotype.synapses().len() as u64,
-                0,
-                pre_context.attention.budget_receipt.work_units,
-                0,
-                pre_context.concept.active_concepts.len() as u64,
-                pre_context.gap.active_gaps.len() as u64,
-                prediction.error.len() as u64,
-                0,
-                0,
-                1,
-                0,
-            )?
-            .into_receipt()?;
-            let succeeded = alife_core::experience::representative_joint_succeeded(
-                &decision.selected_action,
-                &motor_receipt.joint,
-                motor_receipt.succeeded,
-            );
-            let mut outcome = PostActionOutcome::new(
-                organism_id,
-                seq_id,
-                motor_receipt.outcome_tick,
-                succeeded,
-                motor_receipt.joint.execution,
-                physiology.homeostatic_delta,
-                SignedValence::ZERO,
-                NormalizedScalar::new(if succeeded { 0.0 } else { 1.0 })?,
-                NormalizedScalar::new(physiology.aversive_harm())?,
-                physiology.energy_delta,
-                NormalizedScalar::new(pred_err)?,
-            )?
-            .with_measured_physiology(physiology)?;
-            outcome.contradiction_observed = !succeeded;
-            outcome = outcome.with_v12_joint(motor_receipt.joint.clone(), work)?;
-            let patch = ExperiencePatch::new_v12_with_decision(
-                pre,
-                decision,
-                bundle.clone(),
-                outcome,
-                target_receipt,
-                work,
-                pre_context,
-            )?;
-            resident
-                .neural
-                .apply_credit(
-                    &resident.trainer,
-                    &patch,
-                    &receptor_frame,
-                    &dev_before,
-                    record.phenotype().brain_genome.plasticity_parameters(),
-                )
-                .map_err(|error| format!("CPU outcome at tick {tick_before:?}: {error}"))?;
-            let credit = alife_core::OutcomeCreditPacket::from_sealed_patch(&patch)?
-                .with_biochemical_receptors(&receptor_frame)?;
-            CpuReplayEvent::record(
-                &mut resident.replay,
-                &resident.phenotype,
-                &resident.neural.checkpoint()?,
-                &patch,
-                &credit,
-            )?;
-            let _ = resident.language_grounding.observe_sealed(&patch);
-            let _ = resident.memory.observe_sealed_patch(&patch);
-            let _ = resident.topology.observe_sealed_patch(&patch);
-
-            summaries.push(LiveBrainTickSummary {
-                schema: crate::G03_LIVE_BRAIN_LOOP_SCHEMA,
-                schema_version: crate::G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
-                organism_id,
-                tick_before,
-                tick_after,
-                world_tick_before: tick_before,
-                world_tick_after: tick_after,
-                status: BrainTickStatus::Normal,
-                selected_action_kind: Some(selected_command.kind),
-                selected_action_id: Some(selected_command.action_id),
-                target_entity: selected_command.target_entity,
-                patch_sealed: true,
-                patch_sequence_id: Some(seq_id.0),
-                patch_success: Some(motor_receipt.succeeded),
-                physical_contact: Some(motor_receipt.joint.execution.contact),
-                action_failure: None,
-                motor_execution: Some(crate::LiveMotorExecutionTrace {
-                    requested_channels: bundle.channels.clone(),
-                    channel_receipts: motor_receipt.channel_receipts.clone(),
-                }),
-                sealed_patch_count: 1,
-                packed_record_count: 0,
-                memory_updates: 1,
-                topology_updates: 1,
-                learning_updates: 1,
-                invalid_or_rejected_action_count: u32::from(!motor_receipt.succeeded),
-                last_diagnostic: None,
-                causal_stages: Vec::new(),
-            });
-        }
-
-        if let Err(error) = game.world.try_advance_tick_with_body_events(&body_events) {
-            tracker.runtime_errors.push(format!("CPU world advance failed at tick {ticks_executed}: {error}"));
-            break;
-        }
-        ticks_executed += 1;
-        tracker.observe_tick(&game.world, &summaries);
-        if tracker.is_extinct() {
-            break;
-        }
-    }
-
-    if let Err(error) = game.world.validate_organism_bindings() {
-        tracker.runtime_errors.push(format!("final organism binding validation failed: {error}"));
-    }
-
-    Ok(tracker.finalize(config, loaded, &game.world, hardware, ticks_executed, started.elapsed().as_secs_f64()))
-}
-
 /// Runs the Multi-Creature Generational Survivor Loop graduation benchmark against
 /// a real saved `N2048` `.alife-checkpoint`.
 pub fn run_generational_survivor_eval(
@@ -2027,24 +1487,11 @@ pub fn run_generational_survivor_eval(
     match config.backend {
         ExecutionBackendMode::GpuAuthoritative => run_gpu_cohort(config, &loaded, game),
         ExecutionBackendMode::CpuOptIn => {
-            #[cfg(feature = "cpu-training")]
-            {
-                run_cpu_cohort(config, &loaded, game)
-            }
-            #[cfg(not(feature = "cpu-training"))]
-            {
-                let _ = game;
-                Err("opt-in --cpu mode requires building alife_game_app with --features cpu-training".into())
-            }
+            let _ = game;
+            Err("CPU backend is not supported; use GPU authoritative evaluation".into())
         }
     }
 }
-
-#[cfg(test)]
-mod expression;
-
-#[cfg(all(test, feature = "hot-weight-workbench", feature = "world-epoch"))]
-mod public_approach;
 
 #[cfg(test)]
 mod tests {
@@ -2113,8 +1560,6 @@ mod tests {
             germline_v11: Some(certified.inherited_wiring.clone()),
             germline_source: "test_fixture",
             donor: Some(certified.donor_genome.clone()),
-            #[cfg(feature = "cpu-training")]
-            actor_config: Default::default(),
         };
         let mut config = GenerationalSurvivorConfig::new(PathBuf::new());
         config.seed = cfg.world_seed;

@@ -208,24 +208,6 @@ impl RuntimeSemanticPrior {
         }
     }
 
-    #[cfg(feature = "cpu-training")]
-    pub(crate) fn deterministic_for_training(seed: u64) -> Self {
-        let cc = context_contract();
-        let pid = provider_identity("deterministic", alife_semantic::DETERMINISTIC_PRIOR_ID, &cc);
-        Self::empty(
-            SemanticPriorMetrics {
-                backend: "deterministic".into(),
-                context_contract: cc,
-                model: alife_semantic::DETERMINISTIC_PRIOR_ID.into(),
-                provider_identity: pid,
-                model_sha256: "unverified-model".into(),
-                ..Default::default()
-            },
-            Some(DeterministicPriorProvider),
-            Some(seed),
-        )
-    }
-
     #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn disabled_dormant() -> Self {
         Self::empty(
@@ -358,13 +340,13 @@ impl RuntimeSemanticPrior {
         Ok(Some(out))
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn require_rich_information(&mut self) {
         self.dropout_seed = None;
         self.metrics.rich_information_required = true;
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn ready(&self, id: u64) -> bool {
         self.lives.get(&id).is_some_and(|life| {
             life.controller.developmental_gain() > 0.0
@@ -375,7 +357,7 @@ impl RuntimeSemanticPrior {
         })
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn record_priming_status(&mut self, id: u64, tick: u64, exit_reason: &str) {
         let Some(life) = self.lives.get(&id) else { return };
         let output = self.cache.get(&life.last_context);
@@ -489,7 +471,7 @@ impl RuntimeSemanticPrior {
         self.prepare_inner(draft, sequence, true)
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn prime(
         &mut self,
         draft: PerceptionFrameDraft,
@@ -498,7 +480,7 @@ impl RuntimeSemanticPrior {
         self.prepare_inner(draft, sequence, false).map(|_| ())
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn prime_with_receipt(
         &mut self,
         draft: PerceptionFrameDraft,
@@ -512,7 +494,7 @@ impl RuntimeSemanticPrior {
         Ok(())
     }
 
-    #[cfg(feature = "foundation-training")]
+    #[cfg(feature = "hot-weight-workbench")]
     pub fn pending(&self, id: u64) -> bool {
         self.lives.get(&id).is_some_and(|l| l.pending.is_some())
     }
@@ -1121,7 +1103,7 @@ fn record_provider_failure(metrics: &mut SemanticPriorMetrics, organism: u64, ti
     );
 }
 
-#[cfg(all(test, feature = "foundation-training"))]
+#[cfg(all(test, feature = "hot-weight-workbench"))]
 mod tests {
     use super::*;
     use alife_core::{HomeostaticSnapshot, OrganismId, PerceptionContextBlock, SensorProfile, Tick, Vec3f};

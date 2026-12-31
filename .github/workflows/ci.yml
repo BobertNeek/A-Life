@@ -190,50 +190,6 @@ jobs:
       - name: Strict production frontend library and test Clippy
         run: cargo clippy --locked -p alife_game_app --features production-voxel-frontend --lib --tests -- -D warnings
 
-  training-continuity:
-    name: Training checkpoint continuity
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Install workspace Rust toolchain
-        run: rustup toolchain install --no-self-update
-      - name: Check training CLI
-        run: cargo check --locked -p alife_game_app --features foundation-training --bin train_n2048_care
-      - name: Strict foundation-training Clippy
-        run: cargo clippy --locked -p alife_game_app --features foundation-training --all-targets -- -D warnings
-      - name: Adaptive game exploration shader and host CPU contracts
-        run: cargo test --locked -p alife_gpu_backend --all-targets --features training-rollout
-      - name: Foundation founder refresh and continuation CPU tests
-        run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::founder_refresh_tests::'
-      - name: Group-50 native admission and replay CPU contracts
-        run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::group::'
-      - name: Compile opt-in residual critic hardware fixture
-        run: cargo check --locked -p alife_training --features gpu-tests --lib --tests
-      - name: Compile opt-in training hardware fixtures
-        run: cargo check --locked -p alife_game_app --features foundation-training,gpu-tests --all-targets
-      - name: Exact cached replay compiler private-state and RAM admission contracts
-        run: |
-          cargo test --locked -p alife_training --features receipt-lineage --lib backend_handoff::tests -- --test-threads=1
-          cargo test --locked -p alife_training --features receipt-lineage --lib trainer::tests -- --test-threads=1
-
-  training-output-preservation:
-    name: Training output preservation
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Install workspace Rust toolchain
-        run: rustup toolchain install --no-self-update
-      - name: Check training CLI
-        run: cargo check --locked -p alife_game_app --features foundation-training --bin train_n2048_care
-
   rust:
     name: Rust workspace validation
     runs-on: ubuntu-latest

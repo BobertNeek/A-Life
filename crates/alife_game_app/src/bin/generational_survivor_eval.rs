@@ -35,8 +35,6 @@ Options:
   --habitat <island|gardens>
                            World habitat mode (default: island)
   --out <JSON_PATH>        Optional path to write the JSON report (isolated from checkpoint dir)
-  --cpu                    Opt-in explicit CPU backend (requires --features cpu-training;
-                           results are explicitly labeled cpu_opt_in)
 
 Graduation Threshold Overrides (all optional):
   --min-gen2-born <N>      Minimum Gen 2 births required (default: 2)
@@ -125,9 +123,6 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
             "--out" => {
                 out_path = Some(PathBuf::from(next_value(&mut iter, "--out")?));
             }
-            "--cpu" => {
-                backend = ExecutionBackendMode::CpuOptIn;
-            }
             "--min-gen2-born" => {
                 let raw = parse_str(next_value(&mut iter, "--min-gen2-born")?, "--min-gen2-born")?;
                 thresholds.min_gen2_born = raw.parse()?;
@@ -188,7 +183,7 @@ fn main() -> Result<(), Error> {
     let resolved_out = if let Some(out) = &cli.out_path {
         let canonical_ckpt = cli.config.checkpoint_path.canonicalize()?;
         let protected = canonical_ckpt.parent().map(std::path::Path::to_path_buf).into_iter().collect::<Vec<_>>();
-        Some(alife_training::resolve_isolated_training_output(out, protected.iter().map(PathBuf::as_path))?)
+        Some(alife_game_app::r86_checkpoint::resolve_isolated_output(out, protected.iter().map(PathBuf::as_path))?)
     } else {
         None
     };

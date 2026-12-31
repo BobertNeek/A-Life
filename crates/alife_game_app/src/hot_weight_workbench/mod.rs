@@ -1,23 +1,18 @@
 //! Opt-in, saved-life calibration and independent GPU evaluation rooms.
-pub mod breed_panel;
-pub(crate) mod flat_fixture;
-mod patch;
+mod food_outcome;
+mod navigation;
 mod protocol;
-mod published_rooms;
-pub use flat_fixture::FlatFixture;
 pub(crate) mod scenario;
-mod vnext_ppo;
 
-use crate::foundation_training_cycle::current::{life, read_current_training_checkpoint};
 use crate::gpu_live_runtime::{
     workbench::{tick_rooms_with_replay, validate_workbench_save_envelope, WorkbenchRoom},
     GpuLiveBrainRuntime,
 };
+use crate::r86_checkpoint::R86Checkpoint;
 use alife_core::{
-    validate_n2048_weight_edits, weights_bits_equal, BrainCapacityClass, BrainPhenotype, CandidateActionFamilyDto,
-    DecoderHeadDto, DendriticBranchSet, FoundationWeightAsset, LobeKindDto, N2048LivePolicyTransition,
-    PhenotypeCompiler, PhenotypeCompilerInputs, ProjectionTypeDto, SignPolicyDto, SynapseAddressInfo, SynapseKindDto,
-    SynapseWeightEdit, VNextNeuralConfig, WeightEditGuardrails, WeightEditScope,
+    weights_bits_equal, BrainCapacityClass, BrainPhenotype, CandidateActionFamilyDto, DecoderHeadDto,
+    DendriticBranchSet, LobeKindDto, N2048LivePolicyTransition, PhenotypeCompiler, PhenotypeCompilerInputs,
+    ProjectionTypeDto, SignPolicyDto, SynapseAddressInfo, SynapseKindDto, VNextNeuralConfig,
 };
 use alife_gpu_backend::{
     GpuBrainHandle, GpuClosedLoopBackend, GpuHardwareReceipt, GpuRuntimeProfile, GpuSameSlotHotSnapshot,
@@ -26,11 +21,6 @@ use alife_gpu_backend::{
 };
 use alife_runtime::{GpuCheckpointAssetStore, GpuDurableSaveManifest};
 use alife_storage::TemporaryDirectory;
-use alife_training::CurrentTrainingCheckpointV1;
-pub use patch::{
-    ExportCheckpointArgs, ExportCheckpointResult, ExportRecipeResult, HotWeightRecipeV1, PatchWeightsArgs,
-    PatchWeightsResult,
-};
 pub use protocol::{run_daemon, run_daemon_with_io};
 pub use scenario::{
     MarginMask, MovePropSpec, NavigationTaskSpec, RoomEvaluationOutcome, RoomScenarioSpec, ScenarioAssertion,
@@ -38,12 +28,8 @@ pub use scenario::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc};
-pub use vnext_ppo::{
-    PpoCollectArgs, PpoCollectResult, PpoInitArgs, PpoInitResult, PpoRollbackResult, PpoUpdateArgs, PpoUpdateResult,
-};
 
 const MAX_ROOMS: usize = 64;
 const MAX_DECISIONS: usize = 1024;
@@ -177,9 +163,6 @@ struct Policy {
     branches: DendriticBranchSet,
     vnext_config: VNextNeuralConfig,
     vnext_sparse_edges: Vec<GpuV11SparseEdge>,
-    edits: Vec<SynapseWeightEdit>,
-    scope: WeightEditScope,
-    guardrails: WeightEditGuardrails,
 }
 
 impl Policy {
@@ -187,10 +170,6 @@ impl Policy {
         self.branches != o.branches
             || self.vnext_config != o.vnext_config
             || self.vnext_sparse_edges != o.vnext_sparse_edges
-    }
-
-    fn weights_vec(&self) -> Vec<f32> {
-        self.phenotype.synapses().iter().map(|s| s.genetic_weight()).collect()
     }
 
     fn resolve_vnext(
@@ -232,10 +211,6 @@ struct PinnedCut {
 }
 
 struct Session {
-    source: CurrentTrainingCheckpointV1,
-    source_path: PathBuf,
-    source_bytes: Vec<u8>,
-    source_sha256: String,
     base_room: WorkbenchRoom,
     base_cut: Arc<GpuTypedCutSnapshot>,
     base: Arc<Policy>,
@@ -251,7 +226,6 @@ struct Session {
     pressure: WorkbenchPressureControl,
     max_cache_bytes: u64,
     cuts: BTreeMap<String, Cut>,
-    ppo: Option<vnext_ppo::PpoSessionState>,
 }
 
 pub struct HotWeightWorkbench {
@@ -582,10 +556,8 @@ impl HotWeightWorkbench {
             "invalid wave size or VRAM snapshot cache limit",
         )?;
         let source_path = args.checkpoint_path.canonicalize()?;
-        let source = src(read_current_training_checkpoint(&source_path))?;
-        let source_bytes = fs::read(&source_path)?;
-        let source_sha256 = src(source.admitted_source_sha256(&source_bytes))?;
-        src(source.require_workbench_calibratable())?;
+        let (source, source_sha256) = src(R86Checkpoint::read(&source_path))?;
+        ensure_src(source.terminal_disposition.is_none(), "workbench requires a living checkpoint")?;
         let sampling = src(source.saved_training_sampling())?
             .filter(|s| s.counter < u32::MAX)
             .ok_or_else(|| Error::source("saved sampler is missing or exhausted"))?;
@@ -598,10 +570,7 @@ impl HotWeightWorkbench {
         )?;
         let addresses = src(phenotype.synapse_address_table())?;
         let temp = TemporaryDirectory::new()?;
-        src(life::materialize(
-            source.life.as_ref().ok_or_else(|| Error::source("private life missing"))?,
-            temp.path(),
-        ))?;
+        src(source.life.as_ref().ok_or_else(|| Error::source("private life missing"))?.materialize(temp.path()))?;
         let (save_path, assets) = (temp.path().join("world.json"), temp.path().join("world-assets"));
         let (durable, loaded) = src(GpuDurableSaveManifest::open_loaded(&save_path, &assets))?;
         src(validate_workbench_save_envelope(&loaded.save, source.seed))?;
@@ -652,16 +621,13 @@ impl HotWeightWorkbench {
                 branches: v11.dendritic_branches.clone(),
                 vnext_config: v11.vnext_config,
                 vnext_sparse_edges: v11.vnext_sparse_edges.clone(),
-                edits: Vec::new(),
-                scope: WeightEditScope::RecurrentAndDecoder,
-                guardrails: Default::default(),
             });
             let mut backend =
                 lost(GpuClosedLoopBackend::new_workbench_from_preselected_adapter(next_adapter, profile))?;
             check_same_adapter(&backend, adapter_digest)?;
             backend.set_workbench_admitted_wave_slots(admitted_slots)?;
             let res = LoadCheckpointResult {
-                source_sha256: source_sha256.clone(),
+                source_sha256,
                 base_phenotype_hash: hex_words(base.phenotype.phenotype_hash().0),
                 revision: DecimalU64(0),
                 policy_version: DecimalU64(source.handoff.policy_version),
@@ -675,10 +641,6 @@ impl HotWeightWorkbench {
                 hardware: backend.hardware_receipt().into(),
             };
             let sess = Session {
-                source,
-                source_path,
-                source_bytes,
-                source_sha256,
                 base_room,
                 base_cut: Arc::new(base_cut),
                 base: Arc::clone(&base),
@@ -694,7 +656,6 @@ impl HotWeightWorkbench {
                 pressure,
                 max_cache_bytes: max_cache,
                 cuts: BTreeMap::new(),
-                ppo: None,
             };
             Ok((sess, res))
         })()

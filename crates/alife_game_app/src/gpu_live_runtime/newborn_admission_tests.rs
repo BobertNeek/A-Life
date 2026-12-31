@@ -236,7 +236,7 @@ fn newborn_is_archived_linked_and_admitted_before_tick_returns() {
     std::fs::remove_dir_all(archive_root).unwrap();
 }
 
-#[cfg(all(feature = "gpu-tests", feature = "foundation-training"))]
+#[cfg(all(feature = "gpu-tests", feature = "hot-weight-workbench"))]
 #[test]
 fn newborn_germline_rejection_identifies_stage_and_inherited_capacity() {
     use alife_core::{DendriticBranch, DendriticBranchSet, DendriticInputRef};
