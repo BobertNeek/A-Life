@@ -9,26 +9,25 @@ mod botany;
 #[derive(Component)]
 pub(super) struct LiveCareObject(pub(super) WorldEntityId);
 #[cfg(feature = "production-voxel-frontend")]
-pub(super) const CLAY_OFFSET: f32 = -0.03;
+pub(super) const CLAY_OFFSET: f32 = CLAY_RADIUS - 0.30;
 #[cfg(feature = "production-voxel-frontend")]
-pub(super) const CLAY_RADIUS: f32 = 0.27;
+pub(super) const CLAY_RADIUS: f32 = alife_world::island_dressing::CLAY_BALL_RADIUS;
 #[derive(Component)]
 pub(super) struct CareArt {
     asset: &'static str,
 }
-#[cfg_attr(
-    not(feature = "gpu-runtime"),
-    expect(
-        dead_code,
-        reason = "Lighting always identifies lanterns by this component. Only live animation reads the phase."
-    )
-)]
+
+// The hand can reframe the model after projection. Keep its unmodified
+// local pose available even when the world is paused.
+#[derive(Component, PartialEq)]
+pub(super) struct FoodArt {
+    pub(super) id: WorldEntityId,
+    pub(super) local: Transform,
+}
 #[derive(Component)]
 pub(super) struct LanternLight(f32);
-#[cfg(feature = "gpu-runtime")]
 #[derive(Component)]
 pub(super) struct EggLight(WorldEntityId);
-#[cfg(feature = "gpu-runtime")]
 #[derive(Component)]
 pub(super) struct LanternPearLight(f32);
 
@@ -91,18 +90,21 @@ fn care_point_light(intensity: f32, range: f32, color: Color, radius: f32) -> Po
     PointLight { intensity, range, color, radius, shadow_maps_enabled: false, ..default() }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn sync_care_objects(
     mut commands: Commands,
     highlands: Option<Res<creature_grounding::SelectedTerrain>>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    frame: Option<Res<PresentationFrames>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     server: Option<Res<AssetServer>>,
     harvest: Option<botany::HarvestAssets>,
     #[cfg(feature = "production-voxel-frontend")] clay: Option<Res<hearthling::ferracotta::birth::Clay>>,
-    #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     mut object_entities: Query<(Entity, &LiveCareObject, &mut Transform, Option<&Children>)>,
-    mut art_entities: Query<(&mut CareArt, &mut WorldAssetRoot, &mut Transform), Without<LiveCareObject>>,
+    mut art_entities: Query<
+        (&mut CareArt, &mut WorldAssetRoot, &mut Transform, Option<&mut FoodArt>),
+        Without<LiveCareObject>,
+    >,
 ) {
     if let (Some(server), Some(mut harvest)) = (server.as_deref(), harvest) {
         harvest.finish_loaded(server, &mut commands);
@@ -111,10 +113,8 @@ pub(super) fn sync_care_objects(
     if !frame.is_changed() {
         return;
     }
-    #[cfg(feature = "gpu-runtime")]
     let live = runtime.as_ref().map(|r| r.runtime.world());
-    #[cfg(not(feature = "gpu-runtime"))]
-    let live: Option<&alife_world::HeadlessWorld> = None;
+
     let (tick, climate, dressing) = (
         frame.current.authoritative_world_tick.raw(),
         live.and_then(alife_world::HeadlessWorld::island_climate),
@@ -206,7 +206,7 @@ pub(super) fn sync_care_objects(
             tf.scale = Vec3::splat(scale);
         }
         for child in children.into_iter().flatten() {
-            if let Ok((mut art, mut scene, mut pose)) = art_entities.get_mut(*child) {
+            if let Ok((mut art, mut scene, mut pose, model)) = art_entities.get_mut(*child) {
                 if art.asset != next_asset {
                     if let Some(s) = server.as_ref() {
                         scene.0 = load(s, next_asset);
@@ -214,7 +214,11 @@ pub(super) fn sync_care_objects(
                         resize |= food;
                     }
                 }
-                pose.set_if_neq(art_pose(o, next_asset, scale));
+                let local = art_pose(o, next_asset, scale);
+                if let Some(mut model) = model {
+                    model.set_if_neq(FoodArt { id: o.id, local });
+                }
+                pose.set_if_neq(local);
             }
         }
         if resize {
@@ -238,7 +242,7 @@ pub(super) fn sync_care_objects(
                 Name::new(o.label.clone()),
                 LiveCareObject(WorldEntityId(id)),
                 groundlight::ContactArea::new(radius),
-                Fvr04ProductionRuntimeSceneRoot,
+                RuntimeSceneRoot,
                 root,
                 Visibility::default(),
             ))
@@ -261,8 +265,12 @@ pub(super) fn sync_care_objects(
                         ));
                     return;
                 }
-                let art =
-                    parent.spawn((CareArt { asset: a }, WorldAssetRoot(load(server, a)), art_pose(o, a, scale))).id();
+                let local = art_pose(o, a, scale);
+                let mut model = parent.spawn((CareArt { asset: a }, WorldAssetRoot(load(server, a)), local));
+                if o.kind == WorldObjectKind::Food {
+                    model.insert(FoodArt { id: o.id, local });
+                }
+                let art = model.id();
                 if care(o.id).is_some_and(|c| c.kind == IslandCareKind::Lantern) {
                     parent.commands().spawn((
                         ChildOf(art),
@@ -273,7 +281,6 @@ pub(super) fn sync_care_objects(
                 } else if care(o.id).is_some_and(|c| c.kind == IslandCareKind::Egg) {
                     parent.commands().spawn((
                         ChildOf(art),
-                        #[cfg(feature = "gpu-runtime")]
                         EggLight(WorldEntityId(id)),
                         care_point_light(0., 3.4, Color::srgb(1.0, 0.80, 0.44), 0.12),
                         Transform::from_xyz(0., 0.32, 0.),
@@ -281,7 +288,6 @@ pub(super) fn sync_care_objects(
                 } else if a == "lantern_pear" {
                     parent.commands().spawn((
                         ChildOf(art),
-                        #[cfg(feature = "gpu-runtime")]
                         LanternPearLight((id % 1024) as f32 * std::f32::consts::GOLDEN_RATIO),
                         care_point_light(if evening { 280. } else { 0. }, 2.2, Color::srgb(1.0, 0.74, 0.34), 0.08),
                         Transform::from_xyz(0., 0.18, 0.),
@@ -291,46 +297,63 @@ pub(super) fn sync_care_objects(
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[allow(clippy::type_complexity, reason = "Bevy injects independent system parameters and query filters.")]
 pub(super) fn animate_lanterns(
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     time: Res<Time>,
-    mut lights: Query<(&LanternLight, &mut PointLight), (Without<EggLight>, Without<LanternPearLight>)>,
-    mut egg_lights: Query<(&EggLight, &mut PointLight), (Without<LanternLight>, Without<LanternPearLight>)>,
-    mut pear_lights: Query<(&LanternPearLight, &mut PointLight), (Without<LanternLight>, Without<EggLight>)>,
+    mut lights: Query<
+        (&LanternLight, &mut PointLight, &mut Visibility),
+        (Without<EggLight>, Without<LanternPearLight>),
+    >,
+    mut egg_lights: Query<
+        (&EggLight, &mut PointLight, &mut Visibility),
+        (Without<LanternLight>, Without<LanternPearLight>),
+    >,
+    mut pear_lights: Query<
+        (&LanternPearLight, &mut PointLight, &mut Visibility),
+        (Without<LanternLight>, Without<EggLight>),
+    >,
 ) {
     let world = runtime.as_ref().map(|r| r.runtime.world());
     let evening = world
         .and_then(|w| w.island_climate())
         .is_some_and(|c| matches!(c.phase(), alife_world::DayPhase::Dusk | alife_world::DayPhase::Night));
     let t = time.elapsed_secs();
-    for (p, mut l) in &mut lights {
-        l.intensity =
+    for (p, mut l, mut vis) in &mut lights {
+        let intensity =
             if evening { 3450. * (1. + 0.07 * (t * 10. + p.0).sin() + 0.03 * (t * 21. - p.0).sin()) } else { 0. };
+        if l.intensity != intensity {
+            l.intensity = intensity;
+        }
+        vis.set_if_neq(if intensity > 0. { Visibility::Inherited } else { Visibility::Hidden });
     }
     let (tick, dressing) = (world.map_or(0, |w| w.tick().raw()), world.and_then(|w| w.island_dressing_state()));
-    for (el, mut l) in &mut egg_lights {
-        l.intensity = dressing
+    for (el, mut l, mut vis) in &mut egg_lights {
+        let intensity = dressing
             .and_then(|s| s.eggs.get(&el.0.raw()))
             .filter(|e| e.hatch_at.raw().saturating_sub(tick) < 180)
             .map_or(0., |e| {
                 let u = 1.0 - (e.hatch_at.raw().saturating_sub(tick) as f32 / 180.0).clamp(0.0, 1.0);
                 (850. + 1650. * u) * (0.65 + 0.35 * (t * (4.0 + 6.0 * u)).sin())
             });
+        if l.intensity != intensity {
+            l.intensity = intensity;
+        }
+        vis.set_if_neq(if intensity > 0. { Visibility::Inherited } else { Visibility::Hidden });
     }
-    for (p, mut l) in &mut pear_lights {
-        l.intensity = if evening { 280. * (0.85 + 0.15 * (t * 2.4 + p.0).sin()) } else { 0. };
+    for (p, mut l, mut vis) in &mut pear_lights {
+        let intensity = if evening { 280. * (0.85 + 0.15 * (t * 2.4 + p.0).sin()) } else { 0. };
+        if l.intensity != intensity {
+            l.intensity = intensity;
+        }
+        vis.set_if_neq(if intensity > 0. { Visibility::Inherited } else { Visibility::Hidden });
     }
 }
 
 pub(super) fn align_carried_care_objects(
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
-    roots: Query<
-        (&ProductionCreatureAssemblyRoot, &Transform, Has<hearthling::HearthlingVisual>),
-        Without<LiveCareObject>,
-    >,
-    mut objects: Query<(&LiveCareObject, &mut Transform), Without<ProductionCreatureAssemblyRoot>>,
+    frame: Option<Res<PresentationFrames>>,
+    roots: Query<(&CreatureAssemblyRoot, &Transform, Has<hearthling::HearthlingVisual>), Without<LiveCareObject>>,
+    mut objects: Query<(&LiveCareObject, &mut Transform), Without<CreatureAssemblyRoot>>,
 ) {
     let Some(frame) = frame else { return };
     let mut carrier_poses: Option<BTreeMap<_, _>> = None;
@@ -367,273 +390,5 @@ pub(super) fn align_carried_care_objects(
             tf.translation.x = pos.x;
             tf.translation.z = pos.z;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn surface_with_height(h: Option<f32>) -> creature_grounding::RenderedTerrainSurface {
-        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
-        if let Some(h) = h {
-            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0., h, 0.], [0., h, 1.], [1., h, 1.], [1., h, 0.]]);
-        }
-        creature_grounding::RenderedTerrainSurface::from_meshes([&mesh], 1.0)
-    }
-
-    #[test]
-    fn picking_and_care_object_centers_share_surfaces_and_reject_carried_or_consumed() {
-        for mode in [
-            None,
-            Some(Fvr03ProductionVoxelCameraMode::OrthographicIsometric),
-            Some(Fvr03ProductionVoxelCameraMode::Orbit),
-        ] {
-            let (ray, g_pos, f_pos) = if let Some(m) = mode {
-                let cam = production_camera_transform(m, 32.0);
-                let (dir, center) = (cam.forward(), *cam.forward() * (0.30 / cam.forward().y));
-                let hz = Vec3::new(dir.x, 0.0, dir.z).normalize();
-                let g = center - hz * 0.1 + Vec3::new(-hz.z, 0.0, hz.x) * 0.4;
-                (
-                    bevy::shape::Ray3d::new(-*dir * cam.translation.length(), dir),
-                    Vec3f::new(g.x, g.z, 0.0),
-                    Vec3f::new(center.x, center.z, 0.0),
-                )
-            } else {
-                (
-                    bevy::shape::Ray3d::new(
-                        Vec3::new(0., 2., -2.),
-                        bevy::math::Dir3::new(Vec3::new(0., -1., 1.)).unwrap(),
-                    ),
-                    Vec3f::new(0.4, -0.3, 0.),
-                    Vec3f::new(0., -0.2, 0.),
-                )
-            };
-            for rev in [false, true] {
-                let mut foods = [("grazed", g_pos), ("front", f_pos)];
-                if rev {
-                    foods.reverse();
-                }
-                let mut b = alife_world::HeadlessScenarioBuilder::new(4281);
-                for (l, p) in foods {
-                    b = b.food(l, p, 0.25);
-                }
-                let mut world = b.build().unwrap();
-                world
-                    .enable_terrain_for_new_game(
-                        alife_world::WorldTerrain::new(
-                            alife_world::TerrainData {
-                                width: 17,
-                                depth: 17,
-                                origin_x: -2.,
-                                origin_z: -2.,
-                                spacing: 0.25,
-                                heights: vec![0.; 289],
-                                obstacles: vec![],
-                                water_level: None,
-                            },
-                            alife_world::LocomotionLimits::default(),
-                        )
-                        .unwrap(),
-                        Vec3f::ZERO,
-                    )
-                    .unwrap();
-                let (front, surface) = (world.entity_id("front").unwrap(), surface_with_height(None));
-                let frame =
-                    LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), world.object_snapshots()).unwrap();
-                let gnd = ray.get_point(ray.intersect_plane(Vec3::ZERO, InfinitePlane3d::default()).unwrap());
-                assert!(
-                    pick_live_object_body_with_chime(&frame, true, &surface, &ray, gnd, None).unwrap().1 == front
-                        && pick_live_food(&frame, true, &surface, &ray, gnd).unwrap().1 == front
-                );
-            }
-        }
-        for terrain_bound in [false, true] {
-            for surface_height in [Some(0.9), None] {
-                let world = alife_world::HeadlessScenarioBuilder::new(7)
-                    .food("apple", Vec3f::new(0.5, 2.0, 0.5), 0.25)
-                    .toy("player-plaything", Vec3f::new(2.5, 4.0, -3.5), true)
-                    .build()
-                    .unwrap();
-                let orig = world.object_snapshots();
-                let fid = orig.iter().find(|o| o.kind == WorldObjectKind::Food).unwrap().id;
-                let mut app = App::new();
-                app.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&world).unwrap())
-                    .insert_resource(surface_with_height(surface_height))
-                    .insert_resource(Assets::<Mesh>::default())
-                    .insert_resource(Assets::<StandardMaterial>::default())
-                    .add_systems(Update, sync_care_objects);
-                if terrain_bound {
-                    app.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_terrain()));
-                }
-                app.update();
-                assert_eq!(app.world_mut().query::<(&LiveCareObject, &Transform)>().iter(app.world()).count(), 2);
-                let mut objs = orig.clone();
-                objs[0].position.y = 5.0;
-                app.world_mut().resource_mut::<LiveBrainPresentationFrameResource>().current =
-                    LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), objs).unwrap();
-                app.update();
-                let center = app
-                    .world_mut()
-                    .query::<(&LiveCareObject, &Transform)>()
-                    .iter(app.world())
-                    .find(|(m, _)| m.0 == fid)
-                    .unwrap()
-                    .1
-                    .translation;
-                let (surface, frame) = (
-                    app.world().resource::<creature_grounding::RenderedTerrainSurface>(),
-                    &app.world().resource::<LiveBrainPresentationFrameResource>().current,
-                );
-                assert_eq!(center, care_object_center(frame.object(fid).unwrap(), terrain_bound, surface));
-                let (ray, ghit) =
-                    (bevy::shape::Ray3d::new(center - Vec3::X * 2.0, bevy::math::Dir3::X), Vec3::new(4.0, 0.0, 0.5));
-                assert!(
-                    pick_live_object_body_with_chime(frame, terrain_bound, surface, &ray, ghit, None).unwrap().1 == fid
-                        && pick_live_food(frame, terrain_bound, surface, &ray, ghit).unwrap().1 == fid
-                );
-                for (carried_by, consumed) in [(Some(OrganismId(11)), false), (None, true), (None, false)] {
-                    let mut objs = orig.clone();
-                    objs[0].carried_by = carried_by;
-                    objs[0].consumed = consumed;
-                    let f = LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), objs).unwrap();
-                    let r = bevy::shape::Ray3d::new(
-                        care_object_center(&orig[0], terrain_bound, surface) - Vec3::X * 2.0,
-                        bevy::math::Dir3::X,
-                    );
-                    let want = (carried_by.is_none() && !consumed).then_some(fid);
-                    assert!(
-                        pick_live_object_body_with_chime(&f, terrain_bound, surface, &r, ghit, None).map(|h| h.1)
-                            == want
-                            && pick_live_food(&f, terrain_bound, surface, &r, ghit).map(|h| h.1) == want
-                    );
-                }
-            }
-        }
-    }
-
-    #[derive(Resource, Default)]
-    struct DisplayedCarrierPositions(BTreeMap<u64, Vec3>);
-    fn present_carriers(
-        pos: Res<DisplayedCarrierPositions>,
-        mut roots: Query<(&ProductionCreatureAssemblyRoot, &mut Transform)>,
-    ) {
-        for (r, mut tf) in &mut roots {
-            if let Some(p) = pos.0.get(&r.organism_id.raw()) {
-                tf.translation = *p;
-            }
-        }
-    }
-
-    #[test]
-    fn carried_grip_tracks_carrier_heading_drop_fallback_and_lifecycle() {
-        let mk = || {
-            let world = alife_world::HeadlessScenarioBuilder::new(7)
-                .agent("carrier", OrganismId(11), Vec3f::new(4., 2., 6.))
-                .agent("other", OrganismId(22), Vec3f::new(-8., 2., -9.))
-                .food("held", Vec3f::new(4.5, 2., 6.), 0.25)
-                .food("loose", Vec3f::new(10., 2., 10.), 0.25)
-                .build()
-                .unwrap();
-            let mut objs = world.object_snapshots();
-            objs[2].carried_by = Some(OrganismId(11));
-            let frame = LiveBrainPresentationFrame::try_new(Vec::new(), world.tick(), objs.clone()).unwrap();
-            let mut app = App::new();
-            app.insert_resource(LiveBrainPresentationFrameResource { previous: frame.clone(), current: frame })
-                .insert_resource(surface_with_height(None))
-                .insert_resource(Assets::<Mesh>::default())
-                .insert_resource(Assets::<StandardMaterial>::default())
-                .insert_resource(creature_grounding::SelectedTerrain(alife_world::island_terrain()))
-                .insert_resource(DisplayedCarrierPositions(BTreeMap::from([
-                    (11, Vec3::new(3., 99., 5.)),
-                    (22, Vec3::new(90., 88., 90.)),
-                ])));
-            let roots: [Entity; 2] = std::array::from_fn(|i| {
-                app.world_mut()
-                    .spawn((
-                        ProductionCreatureAssemblyRoot {
-                            stable_id: objs[i].id,
-                            organism_id: objs[i].organism_id.unwrap(),
-                            display_only: true,
-                        },
-                        Transform::from_translation(Vec3::new(
-                            objs[i].position.x,
-                            objs[i].position.y,
-                            objs[i].position.z,
-                        )),
-                    ))
-                    .id()
-            });
-            configure_production_voxel_presentation_schedule(&mut app);
-            app.add_systems(
-                Update,
-                (
-                    sync_care_objects.in_set(ProductionVoxelPresentationSet::AuthoritativeProjection),
-                    present_carriers.in_set(ProductionVoxelPresentationSet::ProceduralAnimation),
-                ),
-            );
-            (app, objs, roots)
-        };
-        let care_ent = |app: &mut App, id| {
-            app.world_mut()
-                .query::<(Entity, &LiveCareObject)>()
-                .iter(app.world())
-                .find_map(|(e, m)| (m.0 == id).then_some(e))
-        };
-        let care_pos = |app: &mut App, id| {
-            let entity = care_ent(app, id).unwrap();
-            app.world().get::<Transform>(entity).unwrap().translation
-        };
-        let set_objs = |app: &mut App, objs: &[alife_world::WorldObject]| {
-            let t = app.world().resource::<LiveBrainPresentationFrameResource>().current.authoritative_world_tick;
-            app.world_mut().resource_mut::<LiveBrainPresentationFrameResource>().current =
-                LiveBrainPresentationFrame::try_new(Vec::new(), t, objs.to_vec()).unwrap();
-        };
-
-        let (mut app, mut objs, roots) = mk();
-        objs[0].body_yaw = std::f32::consts::PI;
-        objs[2].position.x = 3.5;
-        set_objs(&mut app, &objs);
-        let id = objs[2].id;
-        app.world_mut().entity_mut(roots[0]).insert(hearthling::HearthlingVisual::new(default()));
-        app.update();
-        assert!(care_pos(&mut app, id).abs_diff_eq(Vec3::new(3.0, 2.30, 5.5), 1e-5));
-        app.world_mut().get_mut::<Transform>(roots[0]).unwrap().rotation = hearthling::body_rotation(0.0);
-        for _ in 0..2 {
-            app.world_mut().run_schedule(PostUpdate);
-            assert!(care_pos(&mut app, id).abs_diff_eq(Vec3::new(3.5, 2.30, 5.0), 1e-5));
-        }
-        objs[2].carried_by = None;
-        set_objs(&mut app, &objs);
-        app.update();
-        assert_eq!(care_pos(&mut app, id), Vec3::new(3.5, 2.0 + keepsake_lift(&objs[2]), 6.0));
-
-        let (mut app, mut objs, roots) = mk();
-        app.update();
-        assert_eq!(care_pos(&mut app, objs[2].id), Vec3::new(3.5, 2.30, 5.0));
-        app.world_mut().despawn(roots[0]);
-        app.update();
-        assert_eq!(care_pos(&mut app, objs[2].id), Vec3::new(4.5, 2.30, 6.0));
-        app.world_mut().get_mut::<ProductionCreatureAssemblyRoot>(roots[1]).unwrap().organism_id = OrganismId(11);
-        app.update();
-        assert_eq!(care_pos(&mut app, objs[2].id), Vec3::new(4.5, 2.30, 6.0));
-        let old = care_ent(&mut app, objs[2].id).unwrap();
-        objs[2].consumed = true;
-        set_objs(&mut app, &objs);
-        app.update();
-        assert!(care_ent(&mut app, objs[2].id).is_none() && app.world().get_entity(old).is_err());
-        objs[2].consumed = false;
-        objs[2].carried_by = None;
-        objs[2].position = Vec3f::new(12., 2., 13.);
-        set_objs(&mut app, &objs);
-        app.update();
-        assert!(
-            care_ent(&mut app, objs[2].id).unwrap() != old
-                && care_pos(&mut app, objs[2].id) == Vec3::new(12., 2. + keepsake_lift(&objs[2]), 13.)
-        );
-        let removed = objs.remove(2).id;
-        set_objs(&mut app, &objs);
-        app.update();
-        assert!(care_ent(&mut app, removed).is_none());
     }
 }

@@ -1,11 +1,11 @@
 //! Renderer-independent persistent voxel world state.
-//!
-//! Stores stable IDs, chunk coordinates, material summaries, dirty regions,
-//! and profile budgets independently of renderer handles.
 
 use std::collections::BTreeSet;
 
-use alife_core::{ScaffoldContractError, Vec3f, WorldEntityId};
+use alife_core::{
+    ContractError::{InvalidId, ScalarOutOfRange},
+    ContractResult, Vec3f, WorldEntityId,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
         ProceduralWorldConfig, ProceduralWorldContentKind, DEFAULT_MAX_ACTIVE_CONTENT_CANDIDATES,
         DEFAULT_VIRTUAL_HALF_EXTENT_CHUNKS,
     },
-    WorldObjectKind, WorldObjectSaveState, WorldSaveState,
+    WorldObject, WorldObjectKind, WorldSaveState,
 };
 
 pub const FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA: &str = "alife.fvr02.persistent_voxel_world.v1";
@@ -36,19 +36,7 @@ impl VoxelChunkCoord {
     }
     pub fn for_tile(chunk_tile_size: u16, tile: VoxelTileCoord) -> Self {
         let size = i32::from(chunk_tile_size);
-        Self { x: floor_div(tile.x, size), z: floor_div(tile.z, size) }
-    }
-}
-
-impl From<ProceduralChunkCoord> for VoxelChunkCoord {
-    fn from(value: ProceduralChunkCoord) -> Self {
-        Self::new(value.x, value.z)
-    }
-}
-
-impl From<VoxelChunkCoord> for ProceduralChunkCoord {
-    fn from(value: VoxelChunkCoord) -> Self {
-        Self::new(value.x, value.z)
+        Self { x: tile.x.div_euclid(size), z: tile.z.div_euclid(size) }
     }
 }
 
@@ -64,17 +52,22 @@ impl VoxelTileCoord {
     }
 }
 
-impl From<ProceduralTileCoord> for VoxelTileCoord {
-    fn from(value: ProceduralTileCoord) -> Self {
-        Self::new(value.x, value.z)
-    }
+macro_rules! xz_bijection {
+    ($a:ident, $b:ident) => {
+        impl From<$a> for $b {
+            fn from(v: $a) -> Self {
+                Self::new(v.x, v.z)
+            }
+        }
+        impl From<$b> for $a {
+            fn from(v: $b) -> Self {
+                Self::new(v.x, v.z)
+            }
+        }
+    };
 }
-
-impl From<VoxelTileCoord> for ProceduralTileCoord {
-    fn from(value: VoxelTileCoord) -> Self {
-        Self::new(value.x, value.z)
-    }
-}
+xz_bijection!(ProceduralChunkCoord, VoxelChunkCoord);
+xz_bijection!(ProceduralTileCoord, VoxelTileCoord);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum VoxelBiomeId {
@@ -88,8 +81,8 @@ pub enum VoxelBiomeId {
 }
 
 impl From<ProceduralBiomeKind> for VoxelBiomeId {
-    fn from(value: ProceduralBiomeKind) -> Self {
-        match value {
+    fn from(v: ProceduralBiomeKind) -> Self {
+        match v {
             ProceduralBiomeKind::SafeGrass => Self::SafeGrass,
             ProceduralBiomeKind::SoilPath => Self::SoilPath,
             ProceduralBiomeKind::ResourceGrove => Self::ResourceGrove,
@@ -114,25 +107,9 @@ pub enum VoxelTerrainMaterialId {
     HazardCrystal,
 }
 
-impl VoxelTerrainMaterialId {
-    pub const fn material_id(self) -> &'static str {
-        match self {
-            Self::SafeGrass => "safe-grass",
-            Self::NeutralSoil => "neutral-soil",
-            Self::ResourceGrove => "resource-grove",
-            Self::HazardPressure => "hazard-pressure",
-            Self::StoneRough => "stone-rough",
-            Self::Water => "water",
-            Self::Sand => "sand",
-            Self::CultivatedResource => "cultivated-resource",
-            Self::HazardCrystal => "hazard-crystal",
-        }
-    }
-}
-
 impl From<ProceduralTerrainMaterial> for VoxelTerrainMaterialId {
-    fn from(value: ProceduralTerrainMaterial) -> Self {
-        match value {
+    fn from(v: ProceduralTerrainMaterial) -> Self {
+        match v {
             ProceduralTerrainMaterial::SafeGrass => Self::SafeGrass,
             ProceduralTerrainMaterial::NeutralSoil => Self::NeutralSoil,
             ProceduralTerrainMaterial::ResourceGrove => Self::ResourceGrove,
@@ -155,72 +132,25 @@ pub enum PersistentVoxelProfileId {
 
 impl PersistentVoxelProfileId {
     pub const fn budget(self) -> PersistentVoxelProfileBudget {
-        match self {
-            Self::MinimumSettings30x30 => PersistentVoxelProfileBudget {
-                profile_id: self,
-                default_population: 30,
-                target_fps: 30,
-                chunk_tile_size: 16,
-                activation_radius_chunks: 2,
-                active_chunk_cap: 128,
-                max_content_candidates: 512,
-                virtual_half_extent_chunks: DEFAULT_VIRTUAL_HALF_EXTENT_CHUNKS,
-                hot_brain_slots: 4,
-                warm_brain_slots: 12,
-                cold_brain_slots: 14,
-            },
-            Self::MinSpecComfort1080p => PersistentVoxelProfileBudget {
-                profile_id: self,
-                default_population: 30,
-                target_fps: 60,
-                chunk_tile_size: 16,
-                activation_radius_chunks: 4,
-                active_chunk_cap: 256,
-                max_content_candidates: 768,
-                virtual_half_extent_chunks: DEFAULT_VIRTUAL_HALF_EXTENT_CHUNKS,
-                hot_brain_slots: 8,
-                warm_brain_slots: 16,
-                cold_brain_slots: 6,
-            },
-            Self::Balanced1080p => PersistentVoxelProfileBudget {
-                profile_id: self,
-                default_population: 50,
-                target_fps: 60,
-                chunk_tile_size: 16,
-                activation_radius_chunks: 5,
-                active_chunk_cap: 384,
-                max_content_candidates: 1024,
-                virtual_half_extent_chunks: DEFAULT_VIRTUAL_HALF_EXTENT_CHUNKS,
-                hot_brain_slots: 12,
-                warm_brain_slots: 24,
-                cold_brain_slots: 14,
-            },
-            Self::HighSpecScaleUp => PersistentVoxelProfileBudget {
-                profile_id: self,
-                default_population: 100,
-                target_fps: 60,
-                chunk_tile_size: 16,
-                activation_radius_chunks: 8,
-                active_chunk_cap: 768,
-                max_content_candidates: 2048,
-                virtual_half_extent_chunks: DEFAULT_VIRTUAL_HALF_EXTENT_CHUNKS * 2,
-                hot_brain_slots: 24,
-                warm_brain_slots: 64,
-                cold_brain_slots: 412,
-            },
-            Self::ResearchScale => PersistentVoxelProfileBudget {
-                profile_id: self,
-                default_population: 250,
-                target_fps: 30,
-                chunk_tile_size: 16,
-                activation_radius_chunks: 10,
-                active_chunk_cap: 1024,
-                max_content_candidates: 4096,
-                virtual_half_extent_chunks: DEFAULT_VIRTUAL_HALF_EXTENT_CHUNKS * 4,
-                hot_brain_slots: 32,
-                warm_brain_slots: 128,
-                cold_brain_slots: 340,
-            },
+        let (pop, fps, radius, cap, cand, extent_mul, hot, warm, cold) = match self {
+            Self::MinimumSettings30x30 => (30, 30, 2, 128, 512, 1, 4, 12, 14),
+            Self::MinSpecComfort1080p => (30, 60, 4, 256, 768, 1, 8, 16, 6),
+            Self::Balanced1080p => (50, 60, 5, 384, 1024, 1, 12, 24, 14),
+            Self::HighSpecScaleUp => (100, 60, 8, 768, 2048, 2, 24, 64, 412),
+            Self::ResearchScale => (250, 30, 10, 1024, 4096, 4, 32, 128, 340),
+        };
+        PersistentVoxelProfileBudget {
+            profile_id: self,
+            default_population: pop,
+            target_fps: fps,
+            chunk_tile_size: 16,
+            activation_radius_chunks: radius,
+            active_chunk_cap: cap,
+            max_content_candidates: cand,
+            virtual_half_extent_chunks: DEFAULT_VIRTUAL_HALF_EXTENT_CHUNKS * extent_mul,
+            hot_brain_slots: hot,
+            warm_brain_slots: warm,
+            cold_brain_slots: cold,
         }
     }
 }
@@ -285,17 +215,13 @@ pub struct VoxelTileEdit {
 }
 
 impl VoxelTileEdit {
-    fn validate(&self) -> Result<(), ScaffoldContractError> {
-        if self.reason.is_empty() || self.reason.len() > 96 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    fn validate(&self) -> ContractResult<()> {
+        bail_if!(self.reason.is_empty() || self.reason.len() > 96, InvalidId);
         if let Some(id) = self.author_stable_id {
             id.validate()?;
         }
         for value in [self.resource_bias_override, self.hazard_pressure_override].into_iter().flatten() {
-            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-                return Err(ScaffoldContractError::ScalarOutOfRange);
-            }
+            validate_unit(value)?;
         }
         Ok(())
     }
@@ -368,35 +294,27 @@ pub struct PersistentVoxelWorldSaveState {
 }
 
 impl PersistentVoxelWorldSaveState {
-    pub fn validate(&self) -> Result<(), ScaffoldContractError> {
+    pub fn validate(&self) -> ContractResult<()> {
         let canonical_budget = self.profile_id.budget();
-        let canonical_generator = generator_descriptor(self.world_seed, canonical_budget);
-        if self.schema != FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA
-            || self.schema_version != FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA_VERSION
-            || self.world_seed == 0
-            || self.generator.seed != self.world_seed
-            || self.generator.ruleset_id != FVR02_GENERATOR_RULESET_ID
-            || self.generator.ruleset_version != FVR02_GENERATOR_RULESET_VERSION
-            || self.profile_budget != canonical_budget
-            || self.generator != canonical_generator
-            || self.materialized_chunk_count != self.materialized_chunks.len()
-            || self.materialized_chunk_count > usize::from(self.profile_budget.active_chunk_cap)
-            || self.selected_backend_mode.is_empty()
-            || self.visual_profile_reference.is_empty()
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        self.generator.output_digest.validate_format().map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
+        bail_if!(
+            self.schema != FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA
+                || self.schema_version != FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA_VERSION
+                || self.world_seed == 0
+                || self.profile_budget != canonical_budget
+                || self.generator != generator_descriptor(self.world_seed, canonical_budget)
+                || self.materialized_chunk_count != self.materialized_chunks.len()
+                || self.materialized_chunk_count > usize::from(self.profile_budget.active_chunk_cap)
+                || self.selected_backend_mode.is_empty()
+                || self.visual_profile_reference.is_empty(),
+            ScalarOutOfRange
+        );
+        self.generator.output_digest.validate_format().map_err(|_| ScalarOutOfRange)?;
         let mut chunks = BTreeSet::new();
         for chunk in &self.materialized_chunks {
-            if !chunks.insert(chunk.coord) || chunk.coord != chunk.key.coord {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            bail_if!(!chunks.insert(chunk.coord) || chunk.coord != chunk.key.coord, InvalidId);
             validate_unit(chunk.average_resource_bias)?;
             validate_unit(chunk.average_hazard_pressure)?;
-            if chunk.tile_count == 0 || chunk.material_counts.is_empty() {
-                return Err(ScaffoldContractError::ScalarOutOfRange);
-            }
+            bail_if!(chunk.tile_count == 0 || chunk.material_counts.is_empty(), ScalarOutOfRange);
         }
         for edit in &self.saved_edits {
             edit.validate()?;
@@ -404,16 +322,13 @@ impl PersistentVoxelWorldSaveState {
         for anchor in &self.creature_anchors {
             anchor.stable_id.validate()?;
         }
-        for reference in self.world_resource_refs.iter().chain(self.world_hazard_refs.iter()) {
-            reference.stable_id.validate()?;
+        for r in self.world_resource_refs.iter().chain(&self.world_hazard_refs) {
+            r.stable_id.validate()?;
         }
         Ok(())
     }
-    pub fn visible_chunk_signatures(&self) -> Vec<String> {
-        self.materialized_chunks.iter().map(|chunk| chunk.signature.0.clone()).collect()
-    }
     fn sorted_materialized_chunks(&mut self) {
-        self.materialized_chunks.sort_by_key(|chunk| chunk.coord);
+        self.materialized_chunks.sort_by_key(|c| c.coord);
         self.materialized_chunk_count = self.materialized_chunks.len();
     }
 }
@@ -424,20 +339,18 @@ pub struct PersistentVoxelWorldBackend {
 }
 
 impl PersistentVoxelWorldBackend {
-    pub fn new(world_seed: u64, profile_id: PersistentVoxelProfileId) -> Result<Self, ScaffoldContractError> {
-        if world_seed == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    pub fn new(world_seed: u64, profile_id: PersistentVoxelProfileId) -> ContractResult<Self> {
+        bail_if!(world_seed == 0, InvalidId);
         let profile_budget = profile_id.budget();
         let state = PersistentVoxelWorldSaveState {
-            schema: FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA.to_string(),
+            schema: FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA.into(),
             schema_version: FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA_VERSION,
             world_seed,
             generator: generator_descriptor(world_seed, profile_budget),
             profile_id,
             profile_budget,
-            selected_backend_mode: "persistent-world-cpu-oracle".to_string(),
-            visual_profile_reference: profile_label(profile_id).to_string(),
+            selected_backend_mode: "persistent-world-cpu-oracle".into(),
+            visual_profile_reference: format!("{profile_id:?}"),
             minimum_settings_budget_overrides: Vec::new(),
             scale_up_budget_overrides: Vec::new(),
             asset_manifest_refs: Vec::new(),
@@ -452,202 +365,239 @@ impl PersistentVoxelWorldBackend {
         state.validate()?;
         Ok(Self { state })
     }
-    pub fn from_save_state(state: PersistentVoxelWorldSaveState) -> Result<Self, ScaffoldContractError> {
+    pub fn from_save_state(state: PersistentVoxelWorldSaveState) -> ContractResult<Self> {
         state.validate()?;
         Ok(Self { state })
     }
-    pub fn from_world_save(
-        world: &WorldSaveState,
-        profile_id: PersistentVoxelProfileId,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn from_world_save(world: &WorldSaveState, profile_id: PersistentVoxelProfileId) -> ContractResult<Self> {
         let mut backend = Self::new(world.seed, profile_id)?;
-        backend.state.creature_anchors = world
-            .objects
-            .iter()
-            .filter(|object| object.kind == WorldObjectKind::Agent)
-            .map(|object| backend.creature_anchor_for_object(object))
-            .collect::<Result<Vec<_>, _>>()?;
-        backend.state.world_resource_refs = world
-            .objects
-            .iter()
-            .filter(|object| object.kind == WorldObjectKind::Food)
-            .map(|object| backend.object_ref(object))
-            .collect::<Result<Vec<_>, _>>()?;
-        backend.state.world_hazard_refs = world
-            .objects
-            .iter()
-            .filter(|object| object.kind == WorldObjectKind::Hazard)
-            .map(|object| backend.object_ref(object))
-            .collect::<Result<Vec<_>, _>>()?;
-        let anchors = backend
+        let size = backend.state.profile_budget.chunk_tile_size;
+        let obj_ref = |o: &WorldObject| -> ContractResult<WorldObjectVoxelRef> {
+            let tile = tile_for_position(o.position);
+            Ok(WorldObjectVoxelRef {
+                stable_id: o.id.validate()?,
+                kind: o.kind,
+                tile,
+                chunk: VoxelChunkCoord::for_tile(size, tile),
+            })
+        };
+        for o in &world.objects {
+            match o.kind {
+                WorldObjectKind::Agent => {
+                    let tile = tile_for_position(o.position);
+                    backend.state.creature_anchors.push(CreatureVoxelAnchorRef {
+                        stable_id: o.id.validate()?,
+                        tile,
+                        chunk: VoxelChunkCoord::for_tile(size, tile),
+                    });
+                }
+                WorldObjectKind::Food => backend.state.world_resource_refs.push(obj_ref(o)?),
+                WorldObjectKind::Hazard => backend.state.world_hazard_refs.push(obj_ref(o)?),
+                _ => {}
+            }
+        }
+        let anchors: Vec<_> = backend
             .state
             .creature_anchors
             .iter()
-            .map(|anchor| {
-                CreatureWorldAnchor::new(anchor.stable_id, Vec3f::new(anchor.tile.x as f32, 0.0, anchor.tile.z as f32))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for coord in backend.active_chunk_coords(&anchors)? {
+            .map(|a| CreatureWorldAnchor::new(a.stable_id, Vec3f::new(a.tile.x as f32, 0.0, a.tile.z as f32)))
+            .collect::<Result<_, _>>()?;
+        let activation = activate_procedural_chunks_around_creatures(backend.view().procedural_config(), &anchors)?;
+        let mut coords: Vec<_> = activation.active_chunks.into_iter().map(|c| VoxelChunkCoord::from(c.coord)).collect();
+        coords.sort();
+        coords.dedup();
+        for coord in coords {
             backend.upsert_materialized_chunk(coord, 0)?;
         }
         backend.state.validate()?;
         Ok(backend)
     }
-    pub fn to_save_state(&self) -> Result<PersistentVoxelWorldSaveState, ScaffoldContractError> {
+    pub fn to_save_state(&self) -> ContractResult<PersistentVoxelWorldSaveState> {
         let mut state = self.state.clone();
         state.sorted_materialized_chunks();
         state.validate()?;
         Ok(state)
     }
-    pub fn virtual_chunk_count(&self) -> u64 {
-        let width = i64::from(self.state.profile_budget.virtual_half_extent_chunks) * 2 + 1;
-        (width * width) as u64
+    pub fn view_from_save(
+        save: &crate::PortableSaveFile,
+    ) -> Result<PersistentVoxelWorldView<'_>, crate::PersistenceError> {
+        Ok(PersistentVoxelWorldView { state: save.require_voxel_backend()? })
     }
-    pub fn apply_tile_edit(&mut self, edit: VoxelTileEdit) -> Result<(), ScaffoldContractError> {
+    fn view(&self) -> PersistentVoxelWorldView<'_> {
+        PersistentVoxelWorldView { state: &self.state }
+    }
+    pub fn virtual_chunk_count(&self) -> u64 {
+        self.view().virtual_chunk_count()
+    }
+    pub fn apply_tile_edit(&mut self, edit: VoxelTileEdit) -> ContractResult<()> {
         self.state.validate()?;
         edit.validate()?;
         let chunk = VoxelChunkCoord::for_tile(self.state.profile_budget.chunk_tile_size, edit.tile);
-        procedural_chunk_summary(self.procedural_config(), chunk.into())?;
-        let next_generation = self
-            .state
-            .dirty_regions
-            .iter()
-            .map(|region| region.generation)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or(ScaffoldContractError::InvalidId)?;
+        procedural_chunk_summary(self.view().procedural_config(), chunk.into())?;
+        let next_gen =
+            self.state.dirty_regions.iter().map(|r| r.generation).max().unwrap_or(0).checked_add(1).ok_or(InvalidId)?;
         let original = self.state.clone();
         let result = (|| {
             self.state.saved_edits.push(edit.clone());
-            self.state.saved_edits.sort_by_key(|edit| (edit.tile.x, edit.tile.z));
+            self.state.saved_edits.sort_by_key(|e| (e.tile.x, e.tile.z));
             self.state.dirty_regions.push(DirtyVoxelRegion {
                 chunk,
                 min_tile: edit.tile,
                 max_tile: edit.tile,
-                generation: next_generation,
+                generation: next_gen,
             });
-            self.upsert_materialized_chunk(chunk, next_generation)?;
+            self.upsert_materialized_chunk(chunk, next_gen)?;
             self.state.validate()
         })();
-        if let Err(error) = result {
+        if result.is_err() {
             self.state = original;
-            return Err(error);
         }
-        Ok(())
+        result
     }
-    pub fn chunk_signature(&self, coord: VoxelChunkCoord) -> Result<VoxelChunkSignature, ScaffoldContractError> {
-        Ok(self.chunk_metadata(coord, self.dirty_generation(coord))?.signature)
+    pub fn chunk_signature(&self, coord: VoxelChunkCoord) -> ContractResult<VoxelChunkSignature> {
+        let view = self.view();
+        Ok(view.chunk_metadata(coord, view.dirty_generation(coord))?.signature)
     }
     pub fn snapshot_for_anchors(
         &self,
         anchors: &[CreatureWorldAnchor],
-    ) -> Result<PersistentVoxelWorldSnapshot, ScaffoldContractError> {
+    ) -> ContractResult<PersistentVoxelWorldSnapshot> {
         self.snapshot_for_view(anchors, None)
     }
-
-    /// A player can look at the landscape after its last resident is gone.
-    /// An observing tile activates only terrain, never an artificial creature or its content.
     pub fn snapshot_for_view(
         &self,
         anchors: &[CreatureWorldAnchor],
         empty_focus: Option<VoxelTileCoord>,
-    ) -> Result<PersistentVoxelWorldSnapshot, ScaffoldContractError> {
-        let procedural_config = self.procedural_config();
-        let activation = activate_procedural_chunks_around_creatures(procedural_config, anchors)?;
+    ) -> ContractResult<PersistentVoxelWorldSnapshot> {
+        self.view().snapshot_for_view(anchors, empty_focus)
+    }
+    fn upsert_materialized_chunk(&mut self, coord: VoxelChunkCoord, dirty_generation: u64) -> ContractResult<()> {
+        let metadata = self.view().chunk_metadata(coord, dirty_generation)?;
+        if let Some(existing) = self.state.materialized_chunks.iter_mut().find(|c| c.coord == coord) {
+            *existing = metadata;
+        } else {
+            self.state.materialized_chunks.push(metadata);
+        }
+        self.state.sorted_materialized_chunks();
+        self.state.materialized_chunks.truncate(usize::from(self.state.profile_budget.active_chunk_cap));
+        self.state.materialized_chunk_count = self.state.materialized_chunks.len();
+        Ok(())
+    }
+}
+
+pub struct PersistentVoxelWorldView<'a> {
+    state: &'a PersistentVoxelWorldSaveState,
+}
+
+impl<'a> PersistentVoxelWorldView<'a> {
+    pub fn state(&self) -> &'a PersistentVoxelWorldSaveState {
+        self.state
+    }
+    fn virtual_chunk_count(&self) -> u64 {
+        let width = i64::from(self.state.profile_budget.virtual_half_extent_chunks) * 2 + 1;
+        (width * width) as u64
+    }
+    fn procedural_config(&self) -> ProceduralWorldConfig {
+        self.state.profile_budget.procedural_config(self.state.world_seed)
+    }
+    fn dirty_generation(&self, coord: VoxelChunkCoord) -> u64 {
+        self.state.dirty_regions.iter().filter(|r| r.chunk == coord).map(|r| r.generation).max().unwrap_or(0)
+    }
+    pub fn snapshot_for_view(
+        &self,
+        anchors: &[CreatureWorldAnchor],
+        empty_focus: Option<VoxelTileCoord>,
+    ) -> ContractResult<PersistentVoxelWorldSnapshot> {
+        let cfg = self.procedural_config();
+        let activation = activate_procedural_chunks_around_creatures(cfg, anchors)?;
         let mut active_coords: Vec<_> =
             activation.active_chunks.iter().map(|c| VoxelChunkCoord::from(c.coord)).collect();
         if let Some(focus) = empty_focus.filter(|_| anchors.is_empty()) {
             active_coords.extend(
-                crate::procedural_chunks::chunks_in_view(procedural_config, focus.into())?
-                    .take(procedural_config.max_active_chunks)
+                crate::procedural_chunks::chunks_in_view(cfg, focus.into())?
+                    .take(cfg.max_active_chunks)
                     .map(VoxelChunkCoord::from),
             );
         }
         active_coords.sort_unstable();
-        let visible_chunks = active_coords
+        let visible_chunks: Vec<_> = active_coords
             .into_iter()
-            .map(|coord| self.chunk_metadata(coord, self.dirty_generation(coord)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let content = generate_procedural_world_content(procedural_config, &activation)?;
-        let creatures = anchors
+            .map(|c| self.chunk_metadata(c, self.dirty_generation(c)))
+            .collect::<Result<_, _>>()?;
+        let content = generate_procedural_world_content(cfg, &activation)?;
+        let creatures: Vec<_> = anchors
             .iter()
-            .map(|anchor| {
-                let tile = VoxelTileCoord::from(anchor.tile_coord());
-                Ok(CreatureVoxelAnchorRef {
-                    stable_id: anchor.stable_id,
+            .map(|a| {
+                let tile = VoxelTileCoord::from(a.tile_coord());
+                CreatureVoxelAnchorRef {
+                    stable_id: a.stable_id,
                     tile,
                     chunk: VoxelChunkCoord::for_tile(self.state.profile_budget.chunk_tile_size, tile),
-                })
+                }
             })
-            .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
-        let mut resources_and_hazards = content
+            .collect();
+        let mut resources_and_hazards: Vec<_> = content
             .candidates
             .iter()
-            .filter_map(|candidate| {
-                let kind = match candidate.kind {
+            .filter_map(|c| {
+                let kind = match c.kind {
                     ProceduralWorldContentKind::Food => VoxelResourceHazardKind::Resource,
                     ProceduralWorldContentKind::Hazard => VoxelResourceHazardKind::Hazard,
                     _ => return None,
                 };
                 Some(VoxelResourceHazardRef {
-                    stable_id: candidate.stable_id,
+                    stable_id: c.stable_id,
                     kind,
-                    tile: VoxelTileCoord::from(candidate.tile),
-                    chunk: VoxelChunkCoord::from(candidate.chunk),
-                    resource_bias: candidate.nutrition,
-                    hazard_pressure: candidate.hazard_pain,
+                    tile: c.tile.into(),
+                    chunk: c.chunk.into(),
+                    resource_bias: c.nutrition,
+                    hazard_pressure: c.hazard_pain,
                 })
             })
-            .collect::<Vec<_>>();
-        resources_and_hazards.sort_by_key(|entry| entry.stable_id.raw());
+            .collect();
+        resources_and_hazards.sort_by_key(|e| e.stable_id.raw());
         let mut field_overlays = Vec::new();
-        for chunk in &visible_chunks {
-            if chunk.average_resource_bias > 0.0 {
+        for c in &visible_chunks {
+            if c.average_resource_bias > 0.0 {
                 field_overlays.push(VoxelFieldOverlay {
                     kind: VoxelFieldOverlayKind::Resource,
-                    chunk: chunk.coord,
-                    strength: chunk.average_resource_bias,
+                    chunk: c.coord,
+                    strength: c.average_resource_bias,
                 });
             }
-            if chunk.average_hazard_pressure > 0.0 {
+            if c.average_hazard_pressure > 0.0 {
                 field_overlays.push(VoxelFieldOverlay {
                     kind: VoxelFieldOverlayKind::Hazard,
-                    chunk: chunk.coord,
-                    strength: chunk.average_hazard_pressure,
+                    chunk: c.coord,
+                    strength: c.average_hazard_pressure,
                 });
             }
         }
-        let mut selection_refs = Vec::new();
-        for chunk in &visible_chunks {
-            selection_refs.push(StableVoxelObjectRef {
-                kind: StableVoxelRefKind::Chunk,
-                stable_id: None,
-                chunk: chunk.coord,
-                tile: None,
-            });
-        }
-        for creature in &creatures {
-            selection_refs.push(StableVoxelObjectRef {
-                kind: StableVoxelRefKind::Creature,
-                stable_id: Some(creature.stable_id),
-                chunk: creature.chunk,
-                tile: Some(creature.tile),
-            });
-        }
-        for entry in &resources_and_hazards {
-            selection_refs.push(StableVoxelObjectRef {
-                kind: if entry.is_resource() { StableVoxelRefKind::Resource } else { StableVoxelRefKind::Hazard },
-                stable_id: Some(entry.stable_id),
-                chunk: entry.chunk,
-                tile: Some(entry.tile),
-            });
-        }
-        let chunk_signature_digest = digest_strings(
-            visible_chunks.iter().map(|chunk| chunk.signature.0.as_str()).collect::<Vec<_>>().as_slice(),
-        );
+        let mut selection_refs =
+            Vec::with_capacity(visible_chunks.len() + creatures.len() + resources_and_hazards.len());
+        selection_refs.extend(visible_chunks.iter().map(|c| StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Chunk,
+            stable_id: None,
+            chunk: c.coord,
+            tile: None,
+        }));
+        selection_refs.extend(creatures.iter().map(|c| StableVoxelObjectRef {
+            kind: StableVoxelRefKind::Creature,
+            stable_id: Some(c.stable_id),
+            chunk: c.chunk,
+            tile: Some(c.tile),
+        }));
+        selection_refs.extend(resources_and_hazards.iter().map(|e| StableVoxelObjectRef {
+            kind: if e.is_resource() { StableVoxelRefKind::Resource } else { StableVoxelRefKind::Hazard },
+            stable_id: Some(e.stable_id),
+            chunk: e.chunk,
+            tile: Some(e.tile),
+        }));
+        let mut sigs: Vec<_> = visible_chunks.iter().map(|c| c.signature.0.as_str()).collect();
+        sigs.sort_unstable();
+        let chunk_signature_digest = PortableAssetDigest::for_bytes(sigs.join("|").as_bytes());
         let snapshot = PersistentVoxelWorldSnapshot {
-            schema: FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA.to_string(),
+            schema: FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA.into(),
             schema_version: FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA_VERSION,
             world_seed: self.state.world_seed,
             profile_id: self.state.profile_id,
@@ -664,71 +614,31 @@ impl PersistentVoxelWorldBackend {
         snapshot.validate()?;
         Ok(snapshot)
     }
-    fn procedural_config(&self) -> ProceduralWorldConfig {
-        self.state.profile_budget.procedural_config(self.state.world_seed)
-    }
-    fn active_chunk_coords(
-        &self,
-        anchors: &[CreatureWorldAnchor],
-    ) -> Result<Vec<VoxelChunkCoord>, ScaffoldContractError> {
-        let activation = activate_procedural_chunks_around_creatures(self.procedural_config(), anchors)?;
-        let mut coords =
-            activation.active_chunks.into_iter().map(|chunk| VoxelChunkCoord::from(chunk.coord)).collect::<Vec<_>>();
-        coords.sort();
-        coords.dedup();
-        Ok(coords)
-    }
-    fn upsert_materialized_chunk(
-        &mut self,
-        coord: VoxelChunkCoord,
-        dirty_generation: u64,
-    ) -> Result<(), ScaffoldContractError> {
-        let metadata = self.chunk_metadata(coord, dirty_generation)?;
-        if let Some(existing) = self.state.materialized_chunks.iter_mut().find(|chunk| chunk.coord == coord) {
-            *existing = metadata;
-        } else {
-            self.state.materialized_chunks.push(metadata);
-        }
-        self.state.sorted_materialized_chunks();
-        while self.state.materialized_chunks.len() > usize::from(self.state.profile_budget.active_chunk_cap) {
-            self.state.materialized_chunks.pop();
-        }
-        self.state.materialized_chunk_count = self.state.materialized_chunks.len();
-        Ok(())
-    }
     fn chunk_metadata(
         &self,
         coord: VoxelChunkCoord,
         dirty_generation: u64,
-    ) -> Result<MaterializedVoxelChunkMetadata, ScaffoldContractError> {
-        let procedural_config = self.procedural_config();
-        let summary = procedural_chunk_summary(procedural_config, coord.into())?;
-        let edits = self
+    ) -> ContractResult<MaterializedVoxelChunkMetadata> {
+        let summary = procedural_chunk_summary(self.procedural_config(), coord.into())?;
+        let edits: Vec<_> = self
             .state
             .saved_edits
             .iter()
-            .filter(|edit| VoxelChunkCoord::for_tile(self.state.profile_budget.chunk_tile_size, edit.tile) == coord)
-            .collect::<Vec<_>>();
-        let mut counts = summary
+            .filter(|e| VoxelChunkCoord::for_tile(self.state.profile_budget.chunk_tile_size, e.tile) == coord)
+            .collect();
+        let mut counts: Vec<_> = summary
             .material_counts
             .iter()
-            .map(|entry| VoxelMaterialCount {
-                material: VoxelTerrainMaterialId::from(entry.material),
-                count: entry.count,
-            })
-            .collect::<Vec<_>>();
-        for edit in &edits {
-            counts.push(VoxelMaterialCount { material: edit.material, count: 1 });
-        }
-        counts.sort_by_key(|entry| entry.material);
-        let dominant_material = edits
-            .last()
-            .map(|edit| edit.material)
-            .unwrap_or_else(|| VoxelTerrainMaterialId::from(summary.dominant_material));
+            .map(|e| VoxelMaterialCount { material: e.material.into(), count: e.count })
+            .chain(edits.iter().map(|e| VoxelMaterialCount { material: e.material, count: 1 }))
+            .collect();
+        counts.sort_by_key(|e| e.material);
+        let last = edits.last();
+        let dominant_material = last.map_or_else(|| summary.dominant_material.into(), |e| e.material);
         let average_resource_bias =
-            edits.last().and_then(|edit| edit.resource_bias_override).unwrap_or(summary.average_resource_bias);
+            last.and_then(|e| e.resource_bias_override).unwrap_or(summary.average_resource_bias);
         let average_hazard_pressure =
-            edits.last().and_then(|edit| edit.hazard_pressure_override).unwrap_or(summary.average_hazard_pressure);
+            last.and_then(|e| e.hazard_pressure_override).unwrap_or(summary.average_hazard_pressure);
         let key = VoxelChunkKey { coord, chunk_seed: chunk_seed(self.state.world_seed, coord) };
         let signature = VoxelChunkSignature(chunk_signature_text(
             self.state.world_seed,
@@ -737,7 +647,7 @@ impl PersistentVoxelWorldBackend {
             dominant_material,
             average_resource_bias,
             average_hazard_pressure,
-            edits.as_slice(),
+            &edits,
         ));
         Ok(MaterializedVoxelChunkMetadata {
             key,
@@ -751,35 +661,6 @@ impl PersistentVoxelWorldBackend {
             saved_edit_count: edits.len(),
             dirty_generation,
             resident_profile: self.state.profile_id,
-        })
-    }
-    fn dirty_generation(&self, coord: VoxelChunkCoord) -> u64 {
-        self.state
-            .dirty_regions
-            .iter()
-            .filter(|region| region.chunk == coord)
-            .map(|region| region.generation)
-            .max()
-            .unwrap_or(0)
-    }
-    fn creature_anchor_for_object(
-        &self,
-        object: &WorldObjectSaveState,
-    ) -> Result<CreatureVoxelAnchorRef, ScaffoldContractError> {
-        let tile = tile_for_position(object.position);
-        Ok(CreatureVoxelAnchorRef {
-            stable_id: object.id.validate()?,
-            tile,
-            chunk: VoxelChunkCoord::for_tile(self.state.profile_budget.chunk_tile_size, tile),
-        })
-    }
-    fn object_ref(&self, object: &WorldObjectSaveState) -> Result<WorldObjectVoxelRef, ScaffoldContractError> {
-        let tile = tile_for_position(object.position);
-        Ok(WorldObjectVoxelRef {
-            stable_id: object.id.validate()?,
-            kind: object.kind,
-            tile,
-            chunk: VoxelChunkCoord::for_tile(self.state.profile_budget.chunk_tile_size, tile),
         })
     }
 }
@@ -802,25 +683,20 @@ pub struct PersistentVoxelWorldSnapshot {
 }
 
 impl PersistentVoxelWorldSnapshot {
-    pub fn validate(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema != FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA
-            || self.schema_version != FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA_VERSION
-            || self.world_seed == 0
-            || self.visible_chunks.len() > usize::from(self.profile_budget.active_chunk_cap)
-            || self.virtual_chunk_count <= u64::from(self.profile_budget.active_chunk_cap)
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        for reference in &self.selection_refs {
-            if !reference.is_stable() {
-                return Err(ScaffoldContractError::InvalidId);
-            }
-        }
-        Ok(())
+    pub fn validate(&self) -> ContractResult<()> {
+        bail_if!(
+            self.schema != FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA
+                || self.schema_version != FVR02_PERSISTENT_VOXEL_WORLD_SCHEMA_VERSION
+                || self.world_seed == 0
+                || self.visible_chunks.len() > usize::from(self.profile_budget.active_chunk_cap)
+                || self.virtual_chunk_count <= u64::from(self.profile_budget.active_chunk_cap),
+            ScalarOutOfRange
+        );
+        alife_core::reject_if(self.selection_refs.iter().any(|r| !r.is_stable()), InvalidId)
     }
     pub fn lookup_tile(&self, tile: VoxelTileCoord) -> Option<StableVoxelObjectRef> {
         let chunk = VoxelChunkCoord::for_tile(self.profile_budget.chunk_tile_size, tile);
-        self.visible_chunks.iter().any(|visible| visible.coord == chunk).then_some(StableVoxelObjectRef {
+        self.visible_chunks.iter().any(|v| v.coord == chunk).then_some(StableVoxelObjectRef {
             kind: StableVoxelRefKind::Tile,
             stable_id: None,
             chunk,
@@ -908,111 +784,75 @@ impl StableVoxelObjectRef {
 pub fn migrated_voxel_backend_for_world(
     world: &WorldSaveState,
     profile_id: PersistentVoxelProfileId,
-) -> Result<PersistentVoxelWorldSaveState, ScaffoldContractError> {
+) -> ContractResult<PersistentVoxelWorldSaveState> {
     PersistentVoxelWorldBackend::from_world_save(world, profile_id)?.to_save_state()
 }
 
 fn generator_descriptor(world_seed: u64, budget: PersistentVoxelProfileBudget) -> VoxelGeneratorDescriptor {
-    let digest_payload = format!(
-        "{}:{}:{}:{}:{}:{}",
-        world_seed,
-        FVR02_GENERATOR_RULESET_ID,
-        FVR02_GENERATOR_RULESET_VERSION,
-        budget.chunk_tile_size,
-        budget.activation_radius_chunks,
-        budget.active_chunk_cap
+    let payload = format!(
+        "{world_seed}:{FVR02_GENERATOR_RULESET_ID}:{FVR02_GENERATOR_RULESET_VERSION}:{}:{}:{}",
+        budget.chunk_tile_size, budget.activation_radius_chunks, budget.active_chunk_cap
     );
     VoxelGeneratorDescriptor {
         seed: world_seed,
-        ruleset_id: FVR02_GENERATOR_RULESET_ID.to_string(),
+        ruleset_id: FVR02_GENERATOR_RULESET_ID.into(),
         ruleset_version: FVR02_GENERATOR_RULESET_VERSION,
-        output_digest: PortableAssetDigest::for_bytes(digest_payload.as_bytes()),
+        output_digest: PortableAssetDigest::for_bytes(payload.as_bytes()),
     }
 }
 
 fn chunk_seed(world_seed: u64, coord: VoxelChunkCoord) -> u64 {
-    let mut value = world_seed
+    let mut v = world_seed
         ^ ((coord.x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
         ^ ((coord.z as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    value ^= value >> 30;
-    value = value.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    value ^= value >> 27;
-    value = value.wrapping_mul(0x94D0_49BB_1331_11EB);
-    value ^ (value >> 31)
+    v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    v ^ (v >> 31)
 }
 
 fn chunk_signature_text(
     world_seed: u64,
     coord: VoxelChunkCoord,
     key: &VoxelChunkKey,
-    dominant_material: VoxelTerrainMaterialId,
+    dominant: VoxelTerrainMaterialId,
     resource_bias: f32,
     hazard_pressure: f32,
     edits: &[&VoxelTileEdit],
 ) -> String {
-    let mut edit_text = edits
+    let mut edit_text: Vec<_> = edits
         .iter()
-        .map(|edit| {
+        .map(|e| {
             format!(
                 "{}:{}:{:?}:{:?}:{}:{:?}:{:?}",
-                edit.tile.x,
-                edit.tile.z,
-                edit.material,
-                edit.biome,
-                edit.elevation_delta,
-                edit.resource_bias_override,
-                edit.hazard_pressure_override
+                e.tile.x,
+                e.tile.z,
+                e.material,
+                e.biome,
+                e.elevation_delta,
+                e.resource_bias_override,
+                e.hazard_pressure_override
             )
         })
-        .collect::<Vec<_>>();
+        .collect();
     edit_text.sort();
     let payload = format!(
-        "{}:{}:{}:{}:{:?}:{:.3}:{:.3}:{}",
-        world_seed,
+        "{world_seed}:{}:{}:{}:{dominant:?}:{resource_bias:.3}:{hazard_pressure:.3}:{}",
         coord.x,
         coord.z,
         key.chunk_seed,
-        dominant_material,
-        resource_bias,
-        hazard_pressure,
         edit_text.join("|")
     );
     PortableAssetDigest::for_bytes(payload.as_bytes()).0
-}
-
-fn digest_strings(values: &[&str]) -> PortableAssetDigest {
-    let mut joined = values.to_vec();
-    joined.sort_unstable();
-    PortableAssetDigest::for_bytes(joined.join("|").as_bytes())
 }
 
 fn tile_for_position(position: Vec3f) -> VoxelTileCoord {
     VoxelTileCoord::new(position.x.round() as i32, position.z.round() as i32)
 }
 
-fn validate_unit(value: f32) -> Result<(), ScaffoldContractError> {
+fn validate_unit(value: f32) -> ContractResult<()> {
     if value.is_finite() && (0.0..=1.0).contains(&value) {
         Ok(())
     } else {
-        Err(ScaffoldContractError::ScalarOutOfRange)
+        Err(ScalarOutOfRange)
     }
-}
-
-fn profile_label(profile_id: PersistentVoxelProfileId) -> &'static str {
-    match profile_id {
-        PersistentVoxelProfileId::MinimumSettings30x30 => "MinimumSettings30x30",
-        PersistentVoxelProfileId::MinSpecComfort1080p => "MinSpecComfort1080p",
-        PersistentVoxelProfileId::Balanced1080p => "Balanced1080p",
-        PersistentVoxelProfileId::HighSpecScaleUp => "HighSpecScaleUp",
-        PersistentVoxelProfileId::ResearchScale => "ResearchScale",
-    }
-}
-
-fn floor_div(value: i32, divisor: i32) -> i32 {
-    let mut quotient = value / divisor;
-    let remainder = value % divisor;
-    if remainder != 0 && ((remainder > 0) != (divisor > 0)) {
-        quotient -= 1;
-    }
-    quotient
 }

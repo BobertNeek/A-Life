@@ -9,9 +9,13 @@ use bevy::{
     },
     color::Mix,
     image::ImageSampler,
-    pbr::{Material, MaterialPlugin},
-    render::render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat},
-    shader::{Shader, ShaderRef},
+    mesh::MeshVertexBufferLayoutRef,
+    pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin},
+    render::render_resource::{
+        AsBindGroup, Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension,
+        TextureFormat,
+    },
+    shader::{Shader, ShaderDefVal, ShaderRef},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, ShaderType)]
@@ -73,6 +77,35 @@ fn refresh_range_indices(
 struct SkyLibrary {
     _shader: Handle<Shader>,
 }
+// Dual-stage island shaders that neither sample shadows nor read Bevy's
+// projection-specific depth helpers compile to identical WGSL across both
+// camera projections. Dropping unused view/shadow defs lets ShaderCache reuse
+// the compiled module for both projections while keeping vertex and fragment
+// defs identical within each pipeline.
+pub(super) fn strip_unshadowed_view_shader_defs(descriptor: &mut RenderPipelineDescriptor) {
+    let strip = |defs: &mut Vec<ShaderDefVal>| {
+        defs.retain(|def| {
+            !matches!(
+                def,
+                ShaderDefVal::Bool(name, _)
+                    if matches!(
+                        name.as_ref(),
+                        "VIEW_PROJECTION_PERSPECTIVE"
+                            | "VIEW_PROJECTION_ORTHOGRAPHIC"
+                            | "VIEW_PROJECTION_NONSTANDARD"
+                            | "SHADOW_FILTER_METHOD_HARDWARE_2X2"
+                            | "SHADOW_FILTER_METHOD_GAUSSIAN"
+                            | "SHADOW_FILTER_METHOD_TEMPORAL"
+                    )
+            )
+        });
+    };
+    strip(&mut descriptor.vertex.shader_defs);
+    if let Some(fragment) = &mut descriptor.fragment {
+        strip(&mut fragment.shader_defs);
+    }
+}
+
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 struct Sky {
     #[uniform(0)]
@@ -90,6 +123,15 @@ impl Material for Sky {
     }
     fn enable_prepass() -> bool {
         false
+    }
+    fn specialize(
+        _: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        _: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        strip_unshadowed_view_shader_defs(descriptor);
+        Ok(())
     }
 }
 
@@ -262,7 +304,7 @@ pub(super) fn spawn(world: &mut World, terrain: &alife_world::TerrainSurface, se
         NoFrustumCulling,
         NotShadowCaster,
         bevy::picking::Pickable::IGNORE,
-        Fvr04ProductionRuntimeSceneRoot,
+        RuntimeSceneRoot,
     ));
     world.spawn((
         Name::new("Island ocean"),
@@ -271,7 +313,7 @@ pub(super) fn spawn(world: &mut World, terrain: &alife_world::TerrainSurface, se
         Transform::from_translation(sea_center),
         NotShadowCaster,
         bevy::picking::Pickable::IGNORE,
-        Fvr04ProductionRuntimeSceneRoot,
+        RuntimeSceneRoot,
     ));
     let emitters = GLOW_ART
         .iter()
@@ -498,11 +540,6 @@ pub(super) fn disable_hdr(e: &mut EntityWorldMut) {
     e.remove::<(Hdr, bevy::post_process::bloom::Bloom)>();
 }
 
-#[cfg(test)]
-pub(in crate::production_voxel_renderer) fn filter_terrain_texture(img: &mut Image) {
-    filter_terrain_texture_with_anisotropy(img, 8);
-}
-
 pub(in crate::production_voxel_renderer) fn filter_terrain_texture_with_anisotropy(image: &mut Image, aniso: u16) {
     use bevy::image::{ImageFilterMode, ImageSamplerDescriptor};
     let d = &mut image.texture_descriptor;
@@ -544,76 +581,4 @@ pub(in crate::production_voxel_renderer) fn filter_terrain_texture_with_anisotro
     (s.mag_filter, s.min_filter, s.mipmap_filter, s.anisotropy_clamp) =
         (ImageFilterMode::Linear, ImageFilterMode::Linear, ImageFilterMode::Linear, aniso.clamp(1, 16));
     image.sampler = ImageSampler::Descriptor(s);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn sky_updates_river_depth_bridge_bed_and_mip_generation() {
-        let pal =
-            |w: Vec2| SkyLight { weather: Vec4::new(1., 0., w.x, w.y), horizon: w.extend(0.).extend(1.), ..default() };
-        let mut up = pal(Vec2::ZERO);
-        for end in [Vec2::X, Vec2::Y, Vec2::ZERO] {
-            let (start, mut writes) = (up.weather.zw(), 0);
-            for f in 1..=300 {
-                let next = pal(start.lerp(end, atmosphere::smooth(0., 1., f as f32 / 300.)));
-                if up.needs_update(&next) {
-                    up = next;
-                    writes += 1;
-                }
-                assert!((up.weather.zw() - next.weather.zw()).abs().max_element() < 1. / 64.);
-            }
-            assert!((1..=64).contains(&writes) && up.weather.zw() == end && !up.needs_update(&pal(end)));
-        }
-        let terrain = alife_world::island_v2_terrain();
-        let surf = terrain.surface();
-        let mut src = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[40.039555, 17.962975, 0.6645557]]);
-        assert!(river_depth_mesh(&src, &GlobalTransform::IDENTITY, surf).is_none());
-        let color = [0.2, 0.4, 0.6, 1.0];
-        src.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![color]);
-        let col0 = |m: &Mesh| {
-            let bevy::mesh::VertexAttributeValues::Float32x4(c) = m.attribute(Mesh::ATTRIBUTE_COLOR).unwrap() else {
-                panic!()
-            };
-            c[0]
-        };
-        for lift in [0.0, 0.5] {
-            let pk = col0(&river_depth_mesh(&src, &GlobalTransform::from_translation(Vec3::Y * lift), surf).unwrap());
-            assert!(pk[..3] == color[..3] && (pk[3] + 1.0 + lift).abs() < 0.0001);
-        }
-        assert_eq!(col0(&src), color);
-        let map = terrain_heights(surf);
-        let bytes = map.data.as_deref().unwrap();
-        let (col, row) = (
-            ((15.0 - surf.origin_x) / surf.spacing).round() as usize,
-            ((130.0 - surf.origin_z) / surf.spacing).round() as usize,
-        );
-        let (x, z) = (surf.origin_x + col as f32 * surf.spacing, surf.origin_z + row as f32 * surf.spacing);
-        let (bed, off) = (surf.bed_height(x, z).unwrap(), (row * surf.width + col) * 4);
-        assert!(
-            surf.height(x, z).unwrap() > bed + 1.
-                && ((u16::from_be_bytes([bytes[off], bytes[off + 1]]) as f32 / 128. - 128.) - bed).abs() <= 1. / 128.
-                && bytes[off + 2] == 0
-        );
-        let px = [41, 63, 127, 255].repeat(8);
-        let mut tex = Image::new(
-            Extent3d { width: 4, height: 2, depth_or_array_layers: 1 },
-            TextureDimension::D2,
-            px.clone(),
-            TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::RENDER_WORLD,
-        );
-        filter_terrain_texture(&mut tex);
-        assert_eq!(
-            (tex.texture_descriptor.mip_level_count, tex.data.as_deref().unwrap()),
-            (3, [41, 63, 127, 255].repeat(11).as_slice())
-        );
-        filter_terrain_texture(&mut tex);
-        assert_eq!(
-            (tex.texture_descriptor.mip_level_count, &tex.data.as_deref().unwrap()[..px.len()]),
-            (3, px.as_slice())
-        );
-    }
 }

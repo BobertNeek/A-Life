@@ -70,17 +70,19 @@ impl Panel<'_> {
     }
     fn text(&mut self, rect: [f32; 4], s: impl Into<String>, size: f32, color: Rgb) {
         let px = size * self.layout.scale;
-        let control = self.add(rect, None, None, 0.);
-        control.content = Content::Text(s.into(), px, false);
-        control.color = color;
+        let c = self.add(rect, None, None, 0.);
+        c.content = Content::Text(s.into(), px, false);
+        c.color = color;
     }
     fn button(&mut self, r: [f32; 4], action: Action, active: bool) -> &mut Control {
         let style = self.style;
         let hover = self.hover == Some(action);
-        let mut fill = if active { style.accent } else { style.button };
-        if hover {
-            fill = if active { style.highlight } else { style.hover };
-        }
+        let fill = match (active, hover) {
+            (true, true) => style.highlight,
+            (true, false) => style.accent,
+            (false, true) => style.hover,
+            (false, false) => style.button,
+        };
         let c = self.add(r, Some(fill), Some(if hover || active { style.accent } else { style.border }), 9.);
         c.action = Some(action);
         c.color = if active { style.ink } else { style.text };
@@ -131,9 +133,10 @@ impl Panel<'_> {
 
 fn caption(t: &str, count: usize) -> String {
     if t.chars().count() <= count {
-        return t.into();
+        t.into()
+    } else {
+        format!("{}…", t.chars().take(count.saturating_sub(1)).collect::<String>())
     }
-    format!("{}…", t.chars().take(count.saturating_sub(1)).collect::<String>())
 }
 
 fn hint(s: &Session, hover: Option<Action>) -> String {

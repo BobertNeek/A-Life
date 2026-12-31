@@ -1,0 +1,344 @@
+//! Explicit player-facing save status outside debug mode.
+//! Audio confirmation is gated on confirmed disk completion, never on queuing.
+use super::{
+    hud_skin as skin,
+    sanctuary_audio::AudioCue,
+    ui_kit::{set_display_if_changed, set_text_if_changed},
+    *,
+};
+use accesskit::{Live, Role};
+use bevy::{
+    a11y::AccessibilityNode,
+    picking::Pickable,
+    prelude::*,
+    ui::{BorderColor, BorderRadius, FocusPolicy, UiRect},
+};
+
+const SAVED_DISPLAY_SECS: f32 = 4.0;
+const TOP_MARGIN_PX: f32 = 12.0;
+const COMPACT_TOP_PX: f32 = 108.0;
+const COMPACT_SAFE_WIDTH_PX: f32 = 1000.0;
+const EDGE_MARGIN_PX: f32 = 12.0;
+const FREE_DISK_SPACE: &str = "Free disk space";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SaveStatusTransition {
+    None,
+    Pending,
+    Complete,
+    Failed,
+}
+
+impl SaveStatusTransition {
+    pub(super) const fn audio_cue(self) -> Option<AudioCue> {
+        match self {
+            Self::Complete => Some(AudioCue::SaveChime),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum SaveBannerKind {
+    #[default]
+    Idle,
+    Pending,
+    Saved,
+    Failed,
+}
+
+#[derive(Debug, Resource, Default)]
+pub(super) struct SaveFeedbackState {
+    pub(super) kind: SaveBannerKind,
+    label: &'static str,
+    accessible: String,
+    remaining_secs: f32,
+    observed_ux_error: Option<String>,
+}
+
+impl SaveFeedbackState {
+    pub(super) fn mark_pending(&mut self) {
+        *self =
+            Self {
+                kind: SaveBannerKind::Pending, label: "Saving…", accessible: "Saving world…".into(), ..default()
+            };
+    }
+
+    pub(super) fn mark_saved(&mut self) {
+        *self = Self {
+            kind: SaveBannerKind::Saved,
+            label: "World saved",
+            accessible: "World saved.".into(),
+            remaining_secs: SAVED_DISPLAY_SECS,
+            observed_ux_error: None,
+        };
+    }
+
+    pub(super) fn mark_failed(&mut self, last_action: &str, last_error: Option<&str>) {
+        let label = classify_save_failure_label(last_action, last_error);
+        let accessible = match last_error {
+            Some(err) if label == FREE_DISK_SPACE => format!("Save failed. Free disk space, then retry Save. {err}"),
+            Some(err) if !err.trim().is_empty() => format!("{label}. {err}"),
+            _ => label.to_owned(),
+        };
+        *self = Self {
+            kind: SaveBannerKind::Failed,
+            label,
+            accessible,
+            remaining_secs: 0.0,
+            observed_ux_error: last_error.map(str::to_owned),
+        };
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn apply_transition(
+        &mut self,
+        transition: SaveStatusTransition,
+        last_action: &str,
+        last_error: Option<&str>,
+    ) -> Option<AudioCue> {
+        match transition {
+            SaveStatusTransition::None => {}
+            SaveStatusTransition::Pending => self.mark_pending(),
+            SaveStatusTransition::Complete => self.mark_saved(),
+            SaveStatusTransition::Failed => self.mark_failed(last_action, last_error),
+        }
+        transition.audio_cue()
+    }
+
+    pub(super) fn advance(&mut self, dt: f32) {
+        if self.kind == SaveBannerKind::Saved {
+            self.remaining_secs -= dt.clamp(0.0, 0.25);
+            if self.remaining_secs <= 0.0 {
+                self.clear();
+            }
+        }
+    }
+
+    pub(super) fn is_visible_for(&self, debug_mode: bool, station_open: bool, quit_modal: bool) -> bool {
+        self.kind != SaveBannerKind::Idle && !debug_mode && !station_open && !quit_modal
+    }
+}
+
+pub(super) fn is_save_failure_action(last_action: &str) -> bool {
+    matches!(
+        last_action,
+        "Save failed" | "UX settings save failed" | "Session stopped. Unable to save." | "Quit unavailable"
+    ) || last_action.starts_with("GPU checkpoint save failed")
+        || last_action.starts_with("Quit save failed")
+}
+
+// Checkpoint completion carries a display string across the worker boundary.
+// Compare the native message, including its OS code, in the current locale.
+pub(super) fn out_of_space(message: &str) -> bool {
+    let inner = message.strip_prefix("GPU runtime error: ").unwrap_or(message);
+    let inner = inner.strip_prefix("persistence/config error: ").unwrap_or(inner);
+    let detail = inner.strip_prefix("io error: ");
+    // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED (Windows) / ENOSPC (Unix).
+    #[cfg(windows)]
+    let codes = [39, 112, 1295];
+    #[cfg(not(windows))]
+    let codes = [28];
+    codes.into_iter().any(|code| {
+        let source = std::io::Error::from_raw_os_error(code);
+        if message == crate::GpuManualCheckpointStatus::disk_full_message(&source) {
+            return true;
+        }
+        detail.is_some_and(|text| text == source.to_string())
+    })
+}
+
+pub(super) fn file_busy(message: &str) -> bool {
+    message
+        .strip_prefix("invalid production voxel frontend launch: ")
+        .unwrap_or(message)
+        .starts_with("Another session is saving this profile")
+        || message.to_ascii_lowercase().contains("lock is busy")
+}
+
+pub(super) fn classify_save_failure_label(last_action: &str, last_error: Option<&str>) -> &'static str {
+    if last_action == "UX settings save failed" {
+        "Save failed: settings"
+    } else if matches!(last_action, "Session stopped. Unable to save." | "Quit unavailable") {
+        "Save unavailable: stopped"
+    } else if last_error.is_some_and(file_busy) {
+        "Save failed: file busy"
+    } else if last_error.is_some_and(out_of_space) {
+        FREE_DISK_SPACE
+    } else {
+        "Save failed — retry Save"
+    }
+}
+
+pub(super) fn layout_position(size: Vec2, safe_area_percent: u8) -> (f32, f32, f32) {
+    let inset = size * (((100.0 - f32::from(safe_area_percent.clamp(85, 100))) * 0.5) * 0.01);
+    let safe_width = (size.x - 2.0 * inset.x).max(0.0);
+    let top = if safe_width >= COMPACT_SAFE_WIDTH_PX { TOP_MARGIN_PX } else { COMPACT_TOP_PX } + inset.y;
+    (EDGE_MARGIN_PX + inset.x, top, (safe_width * 0.32).clamp(180.0, 280.0))
+}
+
+#[derive(Component)]
+pub(super) struct SaveFeedbackRoot;
+#[derive(Component)]
+struct SaveFeedbackDot;
+#[derive(Component)]
+struct SaveFeedbackText;
+
+pub(super) fn spawn(world: &mut World) {
+    world.init_resource::<SaveFeedbackState>();
+    let mut a11y = skin::label(Role::Status, "");
+    a11y.set_live(Live::Polite);
+    a11y.set_hidden();
+    let root = world
+        .spawn((
+            Name::new("Save status feedback"),
+            SaveFeedbackRoot,
+            Node {
+                position_type: PositionType::Absolute,
+                display: Display::None,
+                right: px(EDGE_MARGIN_PX),
+                top: px(TOP_MARGIN_PX),
+                min_height: px(34),
+                max_width: px(280),
+                padding: UiRect::axes(px(12), px(6)),
+                column_gap: px(8),
+                align_items: AlignItems::Center,
+                ..skin::border(2.0, 10.0)
+            },
+            BackgroundColor(skin::PANEL),
+            BorderColor::all(skin::BRONZE),
+            skin::shadow(),
+            Visibility::Hidden,
+            GlobalZIndex(105),
+            FocusPolicy::Pass,
+            Pickable::IGNORE,
+            a11y,
+        ))
+        .id();
+    world.spawn((
+        SaveFeedbackDot,
+        Node {
+            width: px(8),
+            height: px(8),
+            flex_shrink: 0.0,
+            border_radius: BorderRadius::all(percent(50)),
+            ..default()
+        },
+        BackgroundColor(skin::AMBER),
+        skin::decoration(),
+        ChildOf(root),
+    ));
+    world.spawn((
+        SaveFeedbackText,
+        skin::text("", 14.0),
+        TextLayout::no_wrap(),
+        Node { flex_shrink: 1.0, overflow: Overflow::clip_x(), ..default() },
+        ChildOf(root),
+    ));
+}
+
+pub(super) fn reset(world: &mut World) {
+    if let Some(mut state) = world.get_resource_mut::<SaveFeedbackState>() {
+        state.clear();
+    }
+}
+
+pub(super) fn sync(world: &mut World) {
+    world.init_resource::<SaveFeedbackState>();
+    let (debug_mode, ux_failure) = world.get_resource::<PlayState>().map_or((false, None), |ux| {
+        let failure = ux
+            .last_error
+            .as_ref()
+            .filter(|_| is_save_failure_action(&ux.last_action))
+            .map(|err| (ux.last_action.clone(), err.clone()));
+        (ux.debug_mode, failure)
+    });
+    let dt = world.get_resource::<Time<bevy::time::Real>>().map_or(0.0, |t| t.delta_secs());
+    {
+        let mut state = world.resource_mut::<SaveFeedbackState>();
+        if let Some((action, err)) = ux_failure {
+            if state.kind != SaveBannerKind::Failed || state.observed_ux_error.as_deref() != Some(err.as_str()) {
+                state.mark_failed(&action, Some(&err));
+            }
+        }
+        state.advance(dt);
+    }
+
+    let quit_modal = world.get_resource::<menu::MenuState>().is_some_and(menu::quit_captures_input);
+
+    let in_station = station_open(world);
+
+    let (kind, label, accessible, visible) = {
+        let state = world.resource::<SaveFeedbackState>();
+        (state.kind, state.label, state.accessible.clone(), state.is_visible_for(debug_mode, in_station, quit_modal))
+    };
+
+    let (safe_pct, opacity, high_contrast, cb_mode, cb_amt) =
+        if let Some(live) = world.get_resource::<settings_runtime::PlayerSettingsState>().map(|s| s.live_preview()) {
+            (
+                live.display.safe_area_percent.clamp(85, 100),
+                f32::from(live.interface.hud_opacity_percent.clamp(25, 100)) / 100.0,
+                live.accessibility.high_contrast_mode,
+                live.accessibility.colorblind_mode,
+                f32::from(live.accessibility.colorblind_intensity_percent.min(100)) / 100.0,
+            )
+        } else {
+            let hc = world.get_resource::<PlayState>().is_some_and(|ux| ux.settings.preferences.high_contrast);
+            (100, 1.0, hc, crate::player_settings::ColorblindMode::Off, 0.0)
+        };
+
+    let (right_px, top_px, max_width_px) = layout_position(menu::ui_layout_size(world), safe_pct);
+    let mut accent = match kind {
+        SaveBannerKind::Pending => skin::AMBER,
+        SaveBannerKind::Saved => skin::SAGE,
+        SaveBannerKind::Failed => skin::CORAL,
+        SaveBannerKind::Idle => skin::BRONZE,
+    };
+    if cb_mode != crate::player_settings::ColorblindMode::Off && cb_amt > 0.0 {
+        let s = accent.to_srgba();
+        let rgb = crate::player_settings::transform_color_rgb([s.red, s.green, s.blue], cb_mode, cb_amt);
+        accent = Color::srgba(rgb[0], rgb[1], rgb[2], s.alpha);
+    }
+    let panel_alpha = if high_contrast {
+        1.0
+    } else if kind == SaveBannerKind::Failed {
+        (skin::PANEL.alpha() * opacity).max(0.88)
+    } else {
+        skin::PANEL.alpha() * opacity
+    };
+    let (bg_color, border_color) =
+        (skin::PANEL.with_alpha(panel_alpha), if high_contrast { Color::WHITE } else { accent });
+
+    for (mut node, mut vis, mut bg, mut border, mut acc) in world
+        .query_filtered::<(&mut Node, &mut Visibility, &mut BackgroundColor, &mut BorderColor, &mut AccessibilityNode), With<SaveFeedbackRoot>>()
+        .iter_mut(world)
+    {
+        set_display_if_changed(&mut node, if visible { Display::Flex } else { Display::None });
+        let dims = (px(right_px), px(top_px), px(max_width_px));
+        if (node.right, node.top, node.max_width) != dims {
+            (node.right, node.top, node.max_width) = dims;
+        }
+        vis.set_if_neq(if visible { Visibility::Inherited } else { Visibility::Hidden });
+        bg.set_if_neq(BackgroundColor(bg_color));
+        border.set_if_neq(BorderColor::all(border_color));
+        if visible {
+            let needs_update = acc.is_hidden() || acc.label() != Some(accessible.as_str());
+            if acc.is_hidden() { acc.clear_hidden(); }
+            if needs_update {
+                acc.set_live(if kind == SaveBannerKind::Failed { Live::Assertive } else { Live::Polite });
+                acc.set_label(accessible.as_str());
+            }
+        } else if !acc.is_hidden() {
+            acc.set_hidden();
+        }
+    }
+    for mut dot_bg in world.query_filtered::<&mut BackgroundColor, With<SaveFeedbackDot>>().iter_mut(world) {
+        dot_bg.set_if_neq(BackgroundColor(accent));
+    }
+    for mut text in world.query_filtered::<&mut Text, With<SaveFeedbackText>>().iter_mut(world) {
+        set_text_if_changed(&mut text, if visible { label } else { "" });
+    }
+}

@@ -1,15 +1,18 @@
 //! Topological concept maps and curiosity gaps.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 mod working_set;
 pub use working_set::{active_topology, ActiveContextLimits};
 
 use crate::{
-    validate_finite, ActionId, ActionKind, AffordanceBits, CandidateActionFamily, CanonicalDigestBuilder,
-    CognitiveConceptActivation, CognitiveGapActivation, ConceptCellId, Confidence, DriveSnapshot, ExperiencePatch,
-    ExperienceSequenceId, GaussianClusterId, NormalizedScalar, OrganismId, ScaffoldContractError, SignedValence, Tick,
-    TrackedObjectId, Validate, Vec3f,
+    reject_if, validate_finite, ActionId, ActionKind, AffordanceBits, CandidateActionFamily, CanonicalDigestBuilder,
+    CognitiveConceptActivation, CognitiveGapActivation, ConceptCellId, Confidence, ContractError,
+    ContractError::{InvalidDecisionEvidence, InvalidId, InvalidMemoryQuery, TopologyCapacityExceeded},
+    ContractResult, DriveSnapshot, ExperiencePatch, ExperienceSequenceId, GaussianClusterId, NormalizedScalar,
+    OrganismId, SignedValence, Tick, TrackedObjectId, Validate, Vec3f,
 };
 
 const MAX_BINDING_REFS: usize = 32;
@@ -144,6 +147,15 @@ crate::define_nonzero_u64_id!(CognitiveEdgeId);
 crate::define_nonzero_u64_id!(CognitiveSimplexId);
 crate::define_nonzero_u64_id!(UnresolvedGapId);
 
+macro_rules! enum_raw_codec {
+    ($ty:ident, $raw:ty, $to:ident, $from:ident, [$($variant:ident => $code:literal),+ $(,)?]) => {
+        fn $to(value: $ty) -> $raw { match value { $($ty::$variant => $code),+ } }
+        fn $from(value: $raw) -> Result<$ty, ContractError> {
+            match value { $($code => Ok($ty::$variant),)+ _ => Err(InvalidMemoryQuery) }
+        }
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DriveChannel {
     Hunger,
@@ -159,6 +171,11 @@ pub enum DriveChannel {
     Extension1,
 }
 
+enum_raw_codec!(DriveChannel, u8, drive_channel_raw, drive_channel_from_raw, [
+    Hunger => 1, Fatigue => 2, Fear => 3, Pain => 4, Loneliness => 5, Curiosity => 6,
+    BrainAtp => 7, TemperatureStress => 8, ReproductiveDrive => 9, Extension0 => 10, Extension1 => 11,
+]);
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DriveBinding {
     pub channel: DriveChannel,
@@ -166,13 +183,9 @@ pub struct DriveBinding {
 }
 
 impl Validate for DriveBinding {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_finite(self.value)?;
-        if (0.0..=1.0).contains(&self.value) {
-            Ok(())
-        } else {
-            Err(ScaffoldContractError::ScalarOutOfRange)
-        }
+        reject_if(!(0.0..=1.0).contains(&self.value), ContractError::ScalarOutOfRange)
     }
 }
 
@@ -184,7 +197,7 @@ pub struct ActionObservationFact {
 }
 
 impl Validate for ActionObservationFact {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.action_id.validate()?;
         Confidence::new(self.confidence.raw())?;
         Ok(())
@@ -205,34 +218,29 @@ impl Default for EmotionValenceSummary {
 }
 
 impl EmotionValenceSummary {
-    fn record(
-        &mut self,
-        valence: SignedValence,
-        prediction_error: NormalizedScalar,
-    ) -> Result<(), ScaffoldContractError> {
+    fn record(&mut self, valence: SignedValence, prediction_error: NormalizedScalar) -> ContractResult<()> {
         self.validate_contract()?;
         SignedValence::new(valence.raw())?;
         NormalizedScalar::new(prediction_error.raw())?;
         let count = self.observation_count.saturating_add(1);
-        let previous = self.observation_count as f32;
-        let next = count as f32;
-        self.mean_valence = SignedValence::new(((self.mean_valence.raw() * previous) + valence.raw()) / next)?;
+        let (prev, next) = (self.observation_count as f32, count as f32);
+        self.mean_valence = SignedValence::new(((self.mean_valence.raw() * prev) + valence.raw()) / next)?;
         self.mean_prediction_error =
-            NormalizedScalar::new(((self.mean_prediction_error.raw() * previous) + prediction_error.raw()) / next)?;
+            NormalizedScalar::new(((self.mean_prediction_error.raw() * prev) + prediction_error.raw()) / next)?;
         self.observation_count = count;
         Ok(())
     }
 }
 
 impl Validate for EmotionValenceSummary {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         SignedValence::new(self.mean_valence.raw())?;
         NormalizedScalar::new(self.mean_prediction_error.raw())?;
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConceptBindings {
     pub objects: Vec<TrackedObjectId>,
     pub words: Vec<u32>,
@@ -248,66 +256,33 @@ pub struct ConceptBindings {
     pub cluster_refs: Vec<GaussianClusterId>,
 }
 
-impl Default for ConceptBindings {
-    fn default() -> Self {
-        Self {
-            objects: Vec::new(),
-            words: Vec::new(),
-            drives: Vec::new(),
-            actions: Vec::new(),
-            action_families: Vec::new(),
-            emotions: EmotionValenceSummary::default(),
-            locations: Vec::new(),
-            agents: Vec::new(),
-            affordances: AffordanceBits::NONE,
-            semantic_refs: Vec::new(),
-            cluster_refs: Vec::new(),
-        }
-    }
-}
-
 impl Validate for ConceptBindings {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.objects.len() > MAX_BINDING_REFS
-            || self.words.len() > MAX_BINDING_REFS
-            || self.drives.len() > MAX_BINDING_REFS
-            || self.actions.len() > MAX_BINDING_REFS
-            || self.action_families.len() > MAX_BINDING_REFS
-            || self.locations.len() > MAX_BINDING_REFS
-            || self.agents.len() > MAX_BINDING_REFS
-            || self.semantic_refs.len() > MAX_BINDING_REFS
-            || self.cluster_refs.len() > MAX_BINDING_REFS
-        {
-            return Err(ScaffoldContractError::TopologyCapacityExceeded);
-        }
-        for id in &self.objects {
-            id.validate()?;
-        }
-        for word in &self.words {
-            if *word == 0 {
-                return Err(ScaffoldContractError::InvalidId);
-            }
-        }
-        for drive in &self.drives {
-            drive.validate_contract()?;
-        }
-        for action in &self.actions {
-            action.validate_contract()?;
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            [
+                self.objects.len(),
+                self.words.len(),
+                self.drives.len(),
+                self.actions.len(),
+                self.action_families.len(),
+                self.locations.len(),
+                self.agents.len(),
+                self.semantic_refs.len(),
+                self.cluster_refs.len(),
+            ]
+            .into_iter()
+            .any(|n| n > MAX_BINDING_REFS),
+            TopologyCapacityExceeded,
+        );
+        self.objects.iter().try_for_each(|id| id.validate().map(|_| ()))?;
+        bail_if!(self.words.contains(&0), InvalidId);
+        self.drives.iter().try_for_each(Validate::validate_contract)?;
+        self.actions.iter().try_for_each(Validate::validate_contract)?;
         self.emotions.validate_contract()?;
-        for location in &self.locations {
-            location.validate()?;
-        }
-        for agent in &self.agents {
-            agent.validate()?;
-        }
-        for concept in &self.semantic_refs {
-            concept.validate()?;
-        }
-        for cluster in &self.cluster_refs {
-            cluster.validate()?;
-        }
-        Ok(())
+        self.locations.iter().try_for_each(|l| l.validate().map(|_| ()))?;
+        self.agents.iter().try_for_each(|id| id.validate().map(|_| ()))?;
+        self.semantic_refs.iter().try_for_each(|id| id.validate().map(|_| ()))?;
+        self.cluster_refs.iter().try_for_each(|id| id.validate().map(|_| ()))
     }
 }
 
@@ -325,7 +300,7 @@ pub struct ConceptCell {
 }
 
 impl ConceptCell {
-    pub fn new(id: ConceptCellId, bindings: ConceptBindings) -> Result<Self, ScaffoldContractError> {
+    pub fn new(id: ConceptCellId, bindings: ConceptBindings) -> ContractResult<Self> {
         id.validate()?;
         bindings.validate_contract()?;
         Ok(Self {
@@ -344,7 +319,7 @@ impl ConceptCell {
         mut bindings: ConceptBindings,
         tick: Tick,
         salience: NormalizedScalar,
-    ) -> Result<bool, ScaffoldContractError> {
+    ) -> ContractResult<bool> {
         bindings.validate_contract()?;
         NormalizedScalar::new(salience.raw())?;
         if self.observation_count == 0 {
@@ -365,8 +340,7 @@ impl ConceptCell {
         truncated |= append_unique_bounded(&mut self.bindings.cluster_refs, bindings.cluster_refs.drain(..));
         self.bindings.affordances |= bindings.affordances;
         self.bindings.emotions.record(bindings.emotions.mean_valence, bindings.emotions.mean_prediction_error)?;
-        let confidence = (self.observation_count as f32 / 4.0).min(1.0);
-        self.confidence = Confidence::new(confidence)?;
+        self.confidence = Confidence::new((self.observation_count as f32 / 4.0).min(1.0))?;
         self.salience = NormalizedScalar::new(self.salience.raw().max(salience.raw()))?;
         self.validate_contract()?;
         Ok(truncated)
@@ -374,13 +348,12 @@ impl ConceptCell {
 }
 
 impl Validate for ConceptCell {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.id.validate()?;
         self.bindings.validate_contract()?;
         Confidence::new(self.confidence.raw())?;
         NormalizedScalar::new(self.salience.raw())?;
-        Tick::validate_monotonic(self.first_tick, self.last_tick)?;
-        Ok(())
+        Tick::validate_monotonic(self.first_tick, self.last_tick).map(|_| ())
     }
 }
 
@@ -398,6 +371,11 @@ pub enum EdgeRelationKind {
     Blocks,
     TeacherLabels,
 }
+
+enum_raw_codec!(EdgeRelationKind, u16, edge_relation_raw, edge_relation_from_raw, [
+    Predicts => 1, Causes => 2, SatisfiesDrive => 3, BelongsTo => 4, SociallyLiked => 5, SociallyFeared => 6,
+    Contradicts => 7, CoOccurs => 8, Enables => 9, Blocks => 10, TeacherLabels => 11,
+]);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CognitiveEdge {
@@ -419,7 +397,7 @@ impl CognitiveEdge {
         relation: EdgeRelationKind,
         strength: NormalizedScalar,
         tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         Self::with_id(CognitiveEdgeId(1), from, to, relation, strength, tick)
     }
     fn with_id(
@@ -429,7 +407,7 @@ impl CognitiveEdge {
         relation: EdgeRelationKind,
         strength: NormalizedScalar,
         tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         id.validate()?;
         from.validate()?;
         to.validate()?;
@@ -446,17 +424,16 @@ impl CognitiveEdge {
             confidence: Confidence::new(strength.raw())?,
         })
     }
-    fn strengthen(&mut self, amount: f32, tick: Tick) -> Result<CognitiveEdgeId, ScaffoldContractError> {
+    fn strengthen(&mut self, amount: f32, tick: Tick) -> ContractResult<CognitiveEdgeId> {
         validate_finite(amount)?;
         Tick::validate_monotonic(self.last_tick, tick)?;
-        let next = (self.strength.raw() + amount).clamp(0.0, 1.0);
-        self.strength = NormalizedScalar::new(next)?;
+        self.strength = NormalizedScalar::new((self.strength.raw() + amount).clamp(0.0, 1.0))?;
         self.evidence_count = self.evidence_count.saturating_add(1);
         self.last_tick = tick;
         self.confidence = Confidence::new((self.evidence_count as f32 / 4.0).min(1.0))?;
         Ok(self.id)
     }
-    fn decay(&mut self, amount: f32) -> Result<(), ScaffoldContractError> {
+    fn decay(&mut self, amount: f32) -> ContractResult<()> {
         validate_finite(amount)?;
         self.strength = NormalizedScalar::new((self.strength.raw() - amount).max(0.0))?;
         Ok(())
@@ -464,14 +441,13 @@ impl CognitiveEdge {
 }
 
 impl Validate for CognitiveEdge {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.id.validate()?;
         self.from.validate()?;
         self.to.validate()?;
         NormalizedScalar::new(self.strength.raw())?;
         Confidence::new(self.confidence.raw())?;
-        Tick::validate_monotonic(self.first_tick, self.last_tick)?;
-        Ok(())
+        Tick::validate_monotonic(self.first_tick, self.last_tick).map(|_| ())
     }
 }
 
@@ -495,10 +471,10 @@ impl CognitiveSimplex {
         prediction_error: NormalizedScalar,
         salience: NormalizedScalar,
         tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
-        concept_ids.sort_by_key(|concept_id| concept_id.raw());
+    ) -> ContractResult<Self> {
+        concept_ids.sort_by_key(|c| c.raw());
         concept_ids.dedup();
-        let simplex = Self {
+        Self {
             id,
             concept_ids,
             observation_count: 1,
@@ -507,26 +483,23 @@ impl CognitiveSimplex {
             salience,
             first_tick: tick,
             last_tick: tick,
-        };
-        simplex.validate_contract()?;
-        Ok(simplex)
+        }
+        .validated()
     }
 }
 
 impl Validate for CognitiveSimplex {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.id.validate()?;
-        if self.concept_ids.is_empty() || self.concept_ids.len() > MAX_SIMPLEX_CONCEPTS {
-            return Err(ScaffoldContractError::TopologyCapacityExceeded);
-        }
-        for id in &self.concept_ids {
-            id.validate()?;
-        }
+        bail_if!(
+            self.concept_ids.is_empty() || self.concept_ids.len() > MAX_SIMPLEX_CONCEPTS,
+            TopologyCapacityExceeded,
+        );
+        self.concept_ids.iter().try_for_each(|id| id.validate().map(|_| ()))?;
         SignedValence::new(self.mean_valence.raw())?;
         NormalizedScalar::new(self.mean_prediction_error.raw())?;
         NormalizedScalar::new(self.salience.raw())?;
-        Tick::validate_monotonic(self.first_tick, self.last_tick)?;
-        Ok(())
+        Tick::validate_monotonic(self.first_tick, self.last_tick).map(|_| ())
     }
 }
 
@@ -538,12 +511,26 @@ pub enum ContradictionType {
     SocialValenceConflict,
 }
 
+enum_raw_codec!(ContradictionType, u16, contradiction_raw, contradiction_from_raw, [
+    OutcomeContradiction => 1, PredictionError => 2, TeacherLabelConflict => 3, SocialValenceConflict => 4,
+]);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GapResolutionStatus {
     Open,
     BiasingCuriosity,
     Resolved,
     Dismissed,
+}
+
+enum_raw_codec!(GapResolutionStatus, u16, gap_status_raw, gap_status_from_raw, [
+    Open => 1, BiasingCuriosity => 2, Resolved => 3, Dismissed => 4,
+]);
+
+impl GapResolutionStatus {
+    const fn is_active(self) -> bool {
+        matches!(self, Self::Open | Self::BiasingCuriosity)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -570,10 +557,10 @@ impl UnresolvedGap {
         curiosity_voltage: NormalizedScalar,
         salience: NormalizedScalar,
         tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
-        source_concepts.sort_by_key(|concept| concept.raw());
+    ) -> ContractResult<Self> {
+        source_concepts.sort_by_key(|c| c.raw());
         source_concepts.dedup();
-        let gap = Self {
+        Self {
             id,
             source_concepts,
             contradiction_type,
@@ -584,16 +571,15 @@ impl UnresolvedGap {
             last_tick: tick,
             confidence: Confidence::new(salience.raw())?,
             status: GapResolutionStatus::Open,
-        };
-        gap.validate_contract()?;
-        Ok(gap)
+        }
+        .validated()
     }
     fn reinforce(
         &mut self,
         prediction_error: NormalizedScalar,
         salience: NormalizedScalar,
         tick: Tick,
-    ) -> Result<UnresolvedGapId, ScaffoldContractError> {
+    ) -> ContractResult<UnresolvedGapId> {
         Tick::validate_monotonic(self.last_tick, tick)?;
         self.prediction_error = NormalizedScalar::new(self.prediction_error.raw().max(prediction_error.raw()))?;
         self.curiosity_voltage =
@@ -603,12 +589,7 @@ impl UnresolvedGap {
         self.confidence = Confidence::new((self.confidence.raw() + 0.2).min(1.0))?;
         Ok(self.id)
     }
-    fn resolve(
-        &mut self,
-        prediction_error: NormalizedScalar,
-        tick: Tick,
-    ) -> Result<UnresolvedGapId, ScaffoldContractError> {
-        // Stable evidence reduces pressure, but one patch does not erase a high-voltage gap.
+    fn resolve(&mut self, prediction_error: NormalizedScalar, tick: Tick) -> ContractResult<UnresolvedGapId> {
         Tick::validate_monotonic(self.last_tick, tick)?;
         self.prediction_error = NormalizedScalar::new(
             (self.prediction_error.raw() * 0.75 + prediction_error.raw() * 0.25).clamp(0.0, 1.0),
@@ -622,13 +603,11 @@ impl UnresolvedGap {
         };
         Ok(self.id)
     }
-    fn decay(&mut self, amount: f32) -> Result<(), ScaffoldContractError> {
+    fn decay(&mut self, amount: f32) -> ContractResult<()> {
         validate_finite(amount)?;
         self.curiosity_voltage = NormalizedScalar::new((self.curiosity_voltage.raw() - amount).max(0.0))?;
         self.salience = NormalizedScalar::new((self.salience.raw() - amount).max(0.0))?;
-        if self.curiosity_voltage.raw() <= GAP_RESOLUTION_VOLTAGE_THRESHOLD
-            && matches!(self.status, GapResolutionStatus::Open | GapResolutionStatus::BiasingCuriosity)
-        {
+        if self.curiosity_voltage.raw() <= GAP_RESOLUTION_VOLTAGE_THRESHOLD && self.status.is_active() {
             self.status = GapResolutionStatus::Dismissed;
         }
         Ok(())
@@ -636,21 +615,19 @@ impl UnresolvedGap {
 }
 
 impl Validate for UnresolvedGap {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.id.validate()?;
-        if self.source_concepts.is_empty() || self.source_concepts.len() > MAX_SIMPLEX_CONCEPTS {
-            return Err(ScaffoldContractError::TopologyCapacityExceeded);
-        }
-        for id in &self.source_concepts {
-            id.validate()?;
-        }
+        bail_if!(
+            self.source_concepts.is_empty() || self.source_concepts.len() > MAX_SIMPLEX_CONCEPTS,
+            TopologyCapacityExceeded,
+        );
+        self.source_concepts.iter().try_for_each(|id| id.validate().map(|_| ()))?;
         ensure_unique_raw(self.source_concepts.iter().map(|id| id.raw()))?;
         NormalizedScalar::new(self.prediction_error.raw())?;
         NormalizedScalar::new(self.curiosity_voltage.raw())?;
         NormalizedScalar::new(self.salience.raw())?;
         Confidence::new(self.confidence.raw())?;
-        Tick::validate_monotonic(self.first_tick, self.last_tick)?;
-        Ok(())
+        Tick::validate_monotonic(self.first_tick, self.last_tick).map(|_| ())
     }
 }
 
@@ -676,10 +653,11 @@ impl Default for TopologicalMapConfig {
 }
 
 impl Validate for TopologicalMapConfig {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.max_concepts == 0 || self.max_edges == 0 || self.max_simplexes == 0 || self.max_unresolved_gaps == 0 {
-            return Err(ScaffoldContractError::TopologyCapacityExceeded);
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.max_concepts == 0 || self.max_edges == 0 || self.max_simplexes == 0 || self.max_unresolved_gaps == 0,
+            TopologyCapacityExceeded,
+        );
         NormalizedScalar::new(self.edge_decay_per_tick.raw())?;
         Ok(())
     }
@@ -703,10 +681,10 @@ pub struct TopologyCounts {
 
 impl TopologyCounts {
     pub fn within(self, config: &TopologicalMapConfig) -> bool {
-        usize::try_from(self.concepts).is_ok_and(|value| value <= config.max_concepts)
-            && usize::try_from(self.edges).is_ok_and(|value| value <= config.max_edges)
-            && usize::try_from(self.simplexes).is_ok_and(|value| value <= config.max_simplexes)
-            && usize::try_from(self.unresolved_gaps).is_ok_and(|value| value <= config.max_unresolved_gaps)
+        usize::try_from(self.concepts).is_ok_and(|v| v <= config.max_concepts)
+            && usize::try_from(self.edges).is_ok_and(|v| v <= config.max_edges)
+            && usize::try_from(self.simplexes).is_ok_and(|v| v <= config.max_simplexes)
+            && usize::try_from(self.unresolved_gaps).is_ok_and(|v| v <= config.max_unresolved_gaps)
     }
 }
 
@@ -775,43 +753,41 @@ pub struct TopologyContextContribution {
 }
 
 impl Validate for TopologyContextContribution {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.active_concepts.len() > crate::MAX_ACTIVE_CONCEPTS || self.active_gaps.len() > crate::MAX_ACTIVE_GAPS {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        for concept in &self.active_concepts {
-            concept.validate_contract()?;
-        }
-        for gap in &self.active_gaps {
-            gap.validate_contract()?;
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.active_concepts.len() > crate::MAX_ACTIVE_CONCEPTS || self.active_gaps.len() > crate::MAX_ACTIVE_GAPS,
+            InvalidDecisionEvidence,
+        );
+        self.active_concepts.iter().try_for_each(Validate::validate_contract)?;
+        self.active_gaps.iter().try_for_each(Validate::validate_contract)?;
         NormalizedScalar::new(self.gap_voltage.raw())?;
         Ok(())
     }
 }
 
-fn has_grounded_binding(bindings: &ConceptBindings) -> bool {
-    !bindings.objects.is_empty()
-        || !bindings.actions.is_empty()
-        || !bindings.agents.is_empty()
-        || !bindings.locations.is_empty()
+fn has_grounded_binding(b: &ConceptBindings) -> bool {
+    !b.objects.is_empty() || !b.actions.is_empty() || !b.agents.is_empty() || !b.locations.is_empty()
 }
 
 fn causal_identity_matches(left: &[ConceptCellId], right: &[ConceptCellId]) -> bool {
-    left.len() == right.len()
-        && left.iter().all(|concept_id| right.contains(concept_id))
-        && right.iter().all(|concept_id| left.contains(concept_id))
+    left.len() == right.len() && left.iter().all(|id| right.contains(id)) && right.iter().all(|id| left.contains(id))
 }
 
-fn concepts_share_grounded_binding(left: &ConceptCell, right: &ConceptCell) -> bool {
-    left.bindings.objects.iter().any(|object| right.bindings.objects.contains(object))
-        || left
-            .bindings
-            .actions
-            .iter()
-            .any(|action| right.bindings.actions.iter().any(|other| other.action_id == action.action_id))
-        || left.bindings.agents.iter().any(|agent| right.bindings.agents.contains(agent))
-        || left.bindings.locations.iter().any(|location| right.bindings.locations.contains(location))
+fn concepts_share_grounded_binding(l: &ConceptCell, r: &ConceptCell) -> bool {
+    l.bindings.objects.iter().any(|o| r.bindings.objects.contains(o))
+        || l.bindings.actions.iter().any(|a| r.bindings.actions.iter().any(|o| o.action_id == a.action_id))
+        || l.bindings.agents.iter().any(|a| r.bindings.agents.contains(a))
+        || l.bindings.locations.iter().any(|loc| r.bindings.locations.contains(loc))
+}
+
+fn remap_concept_ids(ids: &mut Vec<ConceptCellId>, absorbed: ConceptCellId, survivor: ConceptCellId) {
+    for id in ids.iter_mut() {
+        if *id == absorbed {
+            *id = survivor;
+        }
+    }
+    ids.sort_by_key(|id| id.raw());
+    ids.dedup();
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -860,7 +836,7 @@ pub struct TopologySidecar {
 }
 
 impl TopologicalMap {
-    pub fn new(config: TopologicalMapConfig) -> Result<Self, ScaffoldContractError> {
+    pub fn new(config: TopologicalMapConfig) -> ContractResult<Self> {
         config.validate_contract()?;
         Ok(Self {
             config,
@@ -874,199 +850,169 @@ impl TopologicalMap {
             next_gap_id: 1,
         })
     }
-    pub fn concepts(&self) -> &[ConceptCell] {
-        &self.concepts
+    slice_getters! {
+        concepts: &[ConceptCell],
+        edges: &[CognitiveEdge],
+        simplexes: &[CognitiveSimplex],
+        unresolved_gaps: &[UnresolvedGap],
     }
-    pub fn edges(&self) -> &[CognitiveEdge] {
-        &self.edges
-    }
-    pub fn simplexes(&self) -> &[CognitiveSimplex] {
-        &self.simplexes
-    }
-    pub fn unresolved_gaps(&self) -> &[UnresolvedGap] {
-        &self.unresolved_gaps
-    }
+    ref_getters! { config: &TopologicalMapConfig }
     pub fn concept(&self, id: ConceptCellId) -> Option<&ConceptCell> {
-        self.concepts.iter().find(|concept| concept.id == id)
+        self.concepts.iter().find(|c| c.id == id)
     }
     pub fn edge(&self, id: CognitiveEdgeId) -> Option<&CognitiveEdge> {
-        self.edges.iter().find(|edge| edge.id == id)
+        self.edges.iter().find(|e| e.id == id)
     }
     pub fn gap(&self, id: UnresolvedGapId) -> Option<&UnresolvedGap> {
-        self.unresolved_gaps.iter().find(|gap| gap.id == id)
+        self.unresolved_gaps.iter().find(|g| g.id == id)
     }
-    pub fn context_contribution(&self) -> Result<TopologyContextContribution, ScaffoldContractError> {
+    pub fn context_contribution(&self) -> ContractResult<TopologyContextContribution> {
         self.validate_contract()?;
-        let mut concepts = self
+        let mut concepts: Vec<_> = self
             .concepts
             .iter()
-            .filter_map(|concept| {
-                let activation = concept.confidence.raw() * concept.salience.raw();
-                (activation > 0.0).then_some((q16(activation), concept.id.raw(), concept))
+            .filter_map(|c| {
+                let act = c.confidence.raw() * c.salience.raw();
+                (act > 0.0).then_some((q16(act), c.id.raw(), c))
             })
-            .collect::<Vec<_>>();
-        concepts.sort_by_key(|(score, id, _)| (std::cmp::Reverse(*score), *id));
+            .collect();
+        concepts.sort_by_key(|(s, id, _)| (std::cmp::Reverse(*s), *id));
         let active_concepts = concepts
             .into_iter()
             .take(crate::MAX_ACTIVE_CONCEPTS)
-            .map(|(_, _, concept)| {
+            .map(|(_, _, c)| {
                 Ok(CognitiveConceptActivation {
-                    concept_id: concept.id,
-                    activation: NormalizedScalar::new(concept.confidence.raw() * concept.salience.raw())?,
-                    utility: concept.salience,
+                    concept_id: c.id,
+                    activation: NormalizedScalar::new(c.confidence.raw() * c.salience.raw())?,
+                    utility: c.salience,
                 })
             })
-            .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
-        let mut gaps = self
+            .collect::<Result<Vec<_>, ContractError>>()?;
+        let mut gaps: Vec<_> = self
             .unresolved_gaps
             .iter()
-            .filter(|gap| {
-                matches!(gap.status, GapResolutionStatus::Open | GapResolutionStatus::BiasingCuriosity)
-                    && gap.curiosity_voltage.raw() > 0.0
-            })
-            .map(|gap| (q16(gap.curiosity_voltage.raw() * gap.salience.raw()), gap.id.raw(), gap))
-            .collect::<Vec<_>>();
-        gaps.sort_by_key(|(score, id, _)| (std::cmp::Reverse(*score), *id));
-        let gap_voltage = gaps.iter().map(|(_, _, gap)| gap.curiosity_voltage.raw()).fold(0.0, f32::max);
+            .filter(|g| g.status.is_active() && g.curiosity_voltage.raw() > 0.0)
+            .map(|g| (q16(g.curiosity_voltage.raw() * g.salience.raw()), g.id.raw(), g))
+            .collect();
+        gaps.sort_by_key(|(s, id, _)| (std::cmp::Reverse(*s), *id));
+        let gap_voltage = gaps.iter().map(|(_, _, g)| g.curiosity_voltage.raw()).fold(0.0, f32::max);
         let active_gaps = gaps
             .into_iter()
             .take(crate::MAX_ACTIVE_GAPS)
-            .map(|(_, _, gap)| {
+            .map(|(_, _, g)| {
                 Ok(CognitiveGapActivation {
-                    gap_id: gap.id,
-                    voltage: gap.curiosity_voltage,
-                    uncertainty: NormalizedScalar::new(
-                        (gap.prediction_error.raw() + (1.0 - gap.confidence.raw())) * 0.5,
-                    )?,
+                    gap_id: g.id,
+                    voltage: g.curiosity_voltage,
+                    uncertainty: NormalizedScalar::new((g.prediction_error.raw() + (1.0 - g.confidence.raw())) * 0.5)?,
                 })
             })
-            .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
+            .collect::<Result<Vec<_>, ContractError>>()?;
         let contribution = TopologyContextContribution {
             active_concepts,
             active_gaps,
             topology_digest: self.canonical_digest()?,
             gap_voltage: NormalizedScalar::new(gap_voltage)?,
         };
-        contribution.validate_contract()?;
-        Ok(contribution)
+        contribution.validated()
     }
-    fn decay_active_state_unchecked(&mut self, elapsed_ticks: u64) -> Result<(), ScaffoldContractError> {
+    fn decay_active_state_unchecked(&mut self, elapsed_ticks: u64) -> ContractResult<()> {
         let elapsed = elapsed_ticks.min(u64::from(u32::MAX)) as f32;
         let amount = validate_finite(self.config.edge_decay_per_tick.raw() * elapsed * ACTIVE_STATE_DECAY_SCALE)?;
-        for concept in &mut self.concepts {
-            concept.salience = NormalizedScalar::new((concept.salience.raw() - amount).max(0.0))?;
-            concept.confidence = Confidence::new((concept.confidence.raw() - amount * 0.5).max(0.0))?;
+        for c in &mut self.concepts {
+            c.salience = NormalizedScalar::new((c.salience.raw() - amount).max(0.0))?;
+            c.confidence = Confidence::new((c.confidence.raw() - amount * 0.5).max(0.0))?;
         }
-        for gap in &mut self.unresolved_gaps {
-            gap.decay(amount)?;
+        for g in &mut self.unresolved_gaps {
+            g.decay(amount)?;
         }
         Ok(())
     }
-    pub fn decay_active_state(&mut self, elapsed_ticks: u64) -> Result<(), ScaffoldContractError> {
+    pub fn decay_active_state(&mut self, elapsed_ticks: u64) -> ContractResult<()> {
         self.decay_active_state_unchecked(elapsed_ticks)?;
         self.validate_contract()
+    }
+    fn gap_eligible_for_split(gap: &UnresolvedGap) -> bool {
+        gap.source_concepts.len() == 2
+            && gap.prediction_error.raw() >= CONTRADICTION_ERROR_THRESHOLD
+            && gap.curiosity_voltage.raw() >= CONCEPT_SPLIT_MIN_GAP_VOLTAGE
+            && gap.first_tick.raw().saturating_add(CONCEPT_SPLIT_MIN_GAP_TICKS) <= gap.last_tick.raw()
+            && gap.status.is_active()
     }
     fn lifecycle_split_candidate(&self) -> Option<(ConceptCellId, NormalizedScalar)> {
         if self.concepts.len() >= self.config.max_concepts {
             return None;
         }
-        struct SplitCandidate {
-            rank: (u16, u64, u64, u64),
-            source: ConceptCellId,
-            salience: NormalizedScalar,
-        }
-        let mut candidate: Option<SplitCandidate> = None;
-        for gap in &self.unresolved_gaps {
-            if gap.source_concepts.len() != 2
-                || gap.prediction_error.raw() < CONTRADICTION_ERROR_THRESHOLD
-                || gap.curiosity_voltage.raw() < CONCEPT_SPLIT_MIN_GAP_VOLTAGE
-                || gap.first_tick.raw().saturating_add(CONCEPT_SPLIT_MIN_GAP_TICKS) > gap.last_tick.raw()
-                || !matches!(gap.status, GapResolutionStatus::Open | GapResolutionStatus::BiasingCuriosity)
-            {
-                continue;
-            }
-            let Some(secondary_id) =
-                gap.source_concepts.iter().copied().find(|concept_id| *concept_id != gap.source_concepts[0])
-            else {
+        type SplitKey = (u16, u64, u64, u64);
+        let mut best: Option<(SplitKey, ConceptCellId, NormalizedScalar)> = None;
+        for gap in self.unresolved_gaps.iter().filter(|g| Self::gap_eligible_for_split(g)) {
+            let Some(sec_id) = gap.source_concepts.iter().copied().find(|&id| id != gap.source_concepts[0]) else {
                 continue;
             };
-            let Some(secondary) = self.concept(secondary_id) else {
-                continue;
-            };
-            if secondary.bindings.actions.is_empty() || secondary.bindings.action_families.is_empty() {
+            let Some(sec) = self.concept(sec_id) else { continue };
+            if sec.bindings.actions.is_empty() || sec.bindings.action_families.is_empty() {
                 continue;
             }
-            for source_id in gap.source_concepts.iter().copied() {
-                let Some(source) = self.concept(source_id) else {
-                    continue;
-                };
-                if source.observation_count < CONCEPT_SPLIT_MIN_OBSERVATIONS
-                    || source.bindings.semantic_refs.len() >= MAX_BINDING_REFS
+            for &src_id in &gap.source_concepts {
+                let Some(src) = self.concept(src_id) else { continue };
+                if src.observation_count < CONCEPT_SPLIT_MIN_OBSERVATIONS
+                    || src.bindings.semantic_refs.len() >= MAX_BINDING_REFS
                 {
                     continue;
                 }
-                let key = (q16(gap.curiosity_voltage.raw()), gap.last_tick.raw(), gap.id.raw(), source_id.raw());
-                if candidate.as_ref().is_none_or(|best| key > best.rank) {
-                    candidate = Some(SplitCandidate { rank: key, source: source_id, salience: gap.salience });
+                let key = (q16(gap.curiosity_voltage.raw()), gap.last_tick.raw(), gap.id.raw(), src_id.raw());
+                if best.is_none_or(|b| key > b.0) {
+                    best = Some((key, src_id, gap.salience));
                 }
             }
         }
-        candidate.map(|best| (best.source, best.salience))
+        best.map(|(_, src, sal)| (src, sal))
     }
     fn lifecycle_merge_candidate(&self) -> Option<(ConceptCellId, ConceptCellId)> {
         for absorbed in &self.concepts {
-            for survivor_id in &absorbed.bindings.semantic_refs {
-                if *survivor_id == absorbed.id {
+            for &survivor_id in &absorbed.bindings.semantic_refs {
+                if survivor_id == absorbed.id {
                     continue;
                 }
-                let Some(survivor) = self.concept(*survivor_id) else {
-                    continue;
-                };
-                if survivor.observation_count < CONCEPT_MERGE_MIN_SURVIVOR_OBSERVATIONS
-                    || absorbed.observation_count < CONCEPT_MERGE_MIN_ABSORBED_OBSERVATIONS
-                    || !concepts_share_grounded_binding(survivor, absorbed)
-                    || survivor.bindings.emotions.mean_prediction_error.raw() > CONCEPT_MERGE_MAX_MEAN_PREDICTION_ERROR
+                let Some(survivor) = self.concept(survivor_id) else { continue };
+                if survivor.observation_count >= CONCEPT_MERGE_MIN_SURVIVOR_OBSERVATIONS
+                    && absorbed.observation_count >= CONCEPT_MERGE_MIN_ABSORBED_OBSERVATIONS
+                    && concepts_share_grounded_binding(survivor, absorbed)
+                    && survivor.bindings.emotions.mean_prediction_error.raw() <= CONCEPT_MERGE_MAX_MEAN_PREDICTION_ERROR
                 {
-                    continue;
+                    return Some((survivor_id, absorbed.id));
                 }
-                return Some((*survivor_id, absorbed.id));
             }
         }
         None
+    }
+    fn run_lifecycle_split_merge(&mut self, tick: Tick) {
+        if let Some((source_id, salience)) = self.lifecycle_split_candidate() {
+            let _ = self.split_concept(source_id, tick, salience);
+        }
+        if let Some((survivor_id, absorbed_id)) = self.lifecycle_merge_candidate() {
+            let _ = self.merge_concepts(survivor_id, absorbed_id, tick);
+        }
     }
     pub fn split_concept(
         &mut self,
         source_id: ConceptCellId,
         tick: Tick,
         salience: NormalizedScalar,
-    ) -> Result<ConceptCellId, ScaffoldContractError> {
+    ) -> ContractResult<ConceptCellId> {
         source_id.validate()?;
         NormalizedScalar::new(salience.raw())?;
-        let source = self.concept(source_id).cloned().ok_or(ScaffoldContractError::InvalidId)?;
-        if source.observation_count < CONCEPT_SPLIT_MIN_OBSERVATIONS {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+        let source = self.concept(source_id).cloned().ok_or(InvalidId)?;
+        bail_if!(source.observation_count < CONCEPT_SPLIT_MIN_OBSERVATIONS, InvalidDecisionEvidence);
         let gap = self
             .unresolved_gaps
             .iter()
-            .filter(|gap| {
-                gap.source_concepts.len() == 2
-                    && gap.source_concepts.contains(&source_id)
-                    && gap.prediction_error.raw() >= CONTRADICTION_ERROR_THRESHOLD
-                    && gap.curiosity_voltage.raw() >= CONCEPT_SPLIT_MIN_GAP_VOLTAGE
-                    && gap.first_tick.raw().saturating_add(CONCEPT_SPLIT_MIN_GAP_TICKS) <= gap.last_tick.raw()
-                    && matches!(gap.status, GapResolutionStatus::Open | GapResolutionStatus::BiasingCuriosity)
-            })
-            .max_by_key(|gap| (q16(gap.curiosity_voltage.raw()), gap.last_tick.raw(), gap.id.raw()))
+            .filter(|g| Self::gap_eligible_for_split(g) && g.source_concepts.contains(&source_id))
+            .max_by_key(|g| (q16(g.curiosity_voltage.raw()), g.last_tick.raw(), g.id.raw()))
             .cloned()
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+            .ok_or(InvalidDecisionEvidence)?;
         let bindings = self.split_bindings_from_evidence(source_id, &gap)?;
-        if !has_grounded_binding(&bindings) {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        if self.concepts.len() >= self.config.max_concepts {
-            return Err(ScaffoldContractError::TopologyCapacityExceeded);
-        }
+        bail_if!(!has_grounded_binding(&bindings), InvalidDecisionEvidence);
+        bail_if!(self.concepts.len() >= self.config.max_concepts, TopologyCapacityExceeded);
         let mut candidate = self.clone();
         let id = candidate.split_concept_unchecked(source_id, bindings, tick, salience)?;
         candidate.validate_contract()?;
@@ -1077,24 +1023,16 @@ impl TopologicalMap {
         &self,
         source_id: ConceptCellId,
         gap: &UnresolvedGap,
-    ) -> Result<ConceptBindings, ScaffoldContractError> {
-        let source = self.concept(source_id).ok_or(ScaffoldContractError::InvalidId)?;
-        let secondary_id = gap
-            .source_concepts
-            .iter()
-            .copied()
-            .find(|concept_id| *concept_id != source_id)
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-        let secondary = self.concept(secondary_id).ok_or(ScaffoldContractError::InvalidId)?;
-        if secondary.bindings.actions.is_empty() || secondary.bindings.action_families.is_empty() {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+    ) -> ContractResult<ConceptBindings> {
+        let source = self.concept(source_id).ok_or(InvalidId)?;
+        let sec_id = gap.source_concepts.iter().copied().find(|&id| id != source_id).ok_or(InvalidDecisionEvidence)?;
+        let sec = self.concept(sec_id).ok_or(InvalidId)?;
+        bail_if!(sec.bindings.actions.is_empty() || sec.bindings.action_families.is_empty(), InvalidDecisionEvidence);
         let mut bindings = source.bindings.clone();
-        bindings.actions = secondary.bindings.actions.clone();
-        bindings.action_families = secondary.bindings.action_families.clone();
+        bindings.actions = sec.bindings.actions.clone();
+        bindings.action_families = sec.bindings.action_families.clone();
         bindings.semantic_refs.clear();
-        bindings.validate_contract()?;
-        Ok(bindings)
+        bindings.validated()
     }
     fn split_concept_unchecked(
         &mut self,
@@ -1102,22 +1040,20 @@ impl TopologicalMap {
         mut bindings: ConceptBindings,
         tick: Tick,
         salience: NormalizedScalar,
-    ) -> Result<ConceptCellId, ScaffoldContractError> {
-        let source_index =
-            self.concepts.iter().position(|concept| concept.id == source_id).ok_or(ScaffoldContractError::InvalidId)?;
-        if self.concepts[source_index].bindings.semantic_refs.len() >= MAX_BINDING_REFS {
-            return Err(ScaffoldContractError::TopologyCapacityExceeded);
-        }
-        if bindings.semantic_refs.len() >= MAX_BINDING_REFS {
-            return Err(ScaffoldContractError::TopologyCapacityExceeded);
-        }
+    ) -> ContractResult<ConceptCellId> {
+        let src_idx = self.concepts.iter().position(|c| c.id == source_id).ok_or(InvalidId)?;
+        bail_if!(
+            self.concepts[src_idx].bindings.semantic_refs.len() >= MAX_BINDING_REFS
+                || bindings.semantic_refs.len() >= MAX_BINDING_REFS,
+            TopologyCapacityExceeded,
+        );
         bindings.semantic_refs.push(source_id);
         bindings.validate_contract()?;
         let id = ConceptCellId(self.next_concept_id);
-        self.next_concept_id = self.next_concept_id.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+        self.next_concept_id = self.next_concept_id.checked_add(1).ok_or(InvalidId)?;
         let mut child = ConceptCell::new(id, ConceptBindings::default())?;
         child.observe(bindings, tick, salience)?;
-        self.concepts[source_index].bindings.semantic_refs.push(id);
+        self.concepts[src_idx].bindings.semantic_refs.push(id);
         self.concepts.push(child);
         let mut degradations = Vec::new();
         self.ensure_edge(source_id, id, EdgeRelationKind::Contradicts, salience, tick, &mut degradations)?;
@@ -1128,20 +1064,18 @@ impl TopologicalMap {
         survivor_id: ConceptCellId,
         absorbed_id: ConceptCellId,
         tick: Tick,
-    ) -> Result<(), ScaffoldContractError> {
-        if survivor_id == absorbed_id {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        let survivor = self.concept(survivor_id).cloned().ok_or(ScaffoldContractError::InvalidId)?;
-        let absorbed = self.concept(absorbed_id).cloned().ok_or(ScaffoldContractError::InvalidId)?;
-        if survivor.observation_count < CONCEPT_MERGE_MIN_SURVIVOR_OBSERVATIONS
-            || absorbed.observation_count < CONCEPT_MERGE_MIN_ABSORBED_OBSERVATIONS
-            || !absorbed.bindings.semantic_refs.contains(&survivor_id)
-            || !concepts_share_grounded_binding(&survivor, &absorbed)
-            || survivor.bindings.emotions.mean_prediction_error.raw() > CONCEPT_MERGE_MAX_MEAN_PREDICTION_ERROR
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+    ) -> ContractResult<()> {
+        bail_if!(survivor_id == absorbed_id, InvalidId);
+        let survivor = self.concept(survivor_id).cloned().ok_or(InvalidId)?;
+        let absorbed = self.concept(absorbed_id).cloned().ok_or(InvalidId)?;
+        bail_if!(
+            survivor.observation_count < CONCEPT_MERGE_MIN_SURVIVOR_OBSERVATIONS
+                || absorbed.observation_count < CONCEPT_MERGE_MIN_ABSORBED_OBSERVATIONS
+                || !absorbed.bindings.semantic_refs.contains(&survivor_id)
+                || !concepts_share_grounded_binding(&survivor, &absorbed)
+                || survivor.bindings.emotions.mean_prediction_error.raw() > CONCEPT_MERGE_MAX_MEAN_PREDICTION_ERROR,
+            InvalidDecisionEvidence,
+        );
         let mut candidate = self.clone();
         candidate.merge_concepts_unchecked(survivor_id, absorbed_id, tick)?;
         candidate.validate_contract()?;
@@ -1153,26 +1087,16 @@ impl TopologicalMap {
         survivor_id: ConceptCellId,
         absorbed_id: ConceptCellId,
         tick: Tick,
-    ) -> Result<(), ScaffoldContractError> {
-        let survivor_index = self
-            .concepts
-            .iter()
-            .position(|concept| concept.id == survivor_id)
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        let absorbed_index = self
-            .concepts
-            .iter()
-            .position(|concept| concept.id == absorbed_id)
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        let absorbed = self.concepts[absorbed_index].clone();
+    ) -> ContractResult<()> {
+        let surv_idx = self.concepts.iter().position(|c| c.id == survivor_id).ok_or(InvalidId)?;
+        let abs_idx = self.concepts.iter().position(|c| c.id == absorbed_id).ok_or(InvalidId)?;
+        let absorbed = self.concepts[abs_idx].clone();
         let absorbed_count = absorbed.observation_count.saturating_sub(1);
-        let absorbed_bindings = absorbed.bindings;
-        let absorbed_salience = absorbed.salience;
-        self.concepts[survivor_index].observe(absorbed_bindings, tick, absorbed_salience)?;
-        self.concepts[survivor_index].observation_count =
-            self.concepts[survivor_index].observation_count.saturating_add(absorbed_count);
-        self.concepts[survivor_index].salience =
-            NormalizedScalar::new(self.concepts[survivor_index].salience.raw().max(absorbed_salience.raw()))?;
+        self.concepts[surv_idx].observe(absorbed.bindings, tick, absorbed.salience)?;
+        self.concepts[surv_idx].observation_count =
+            self.concepts[surv_idx].observation_count.saturating_add(absorbed_count);
+        self.concepts[surv_idx].salience =
+            NormalizedScalar::new(self.concepts[surv_idx].salience.raw().max(absorbed.salience.raw()))?;
         for edge in &mut self.edges {
             if edge.from == absorbed_id {
                 edge.from = survivor_id;
@@ -1181,130 +1105,112 @@ impl TopologicalMap {
                 edge.to = survivor_id;
             }
         }
-        let mut retained_edge_keys = Vec::new();
-        self.edges.retain(|edge| {
-            if edge.from == edge.to {
-                return false;
-            }
-            let key = (edge.from, edge.to, edge.relation);
-            if retained_edge_keys.contains(&key) {
-                false
-            } else {
-                retained_edge_keys.push(key);
-                true
-            }
+        let mut retained = Vec::new();
+        self.edges.retain(|e| {
+            let key = (e.from, e.to, e.relation);
+            e.from != e.to
+                && (!retained.contains(&key) && {
+                    retained.push(key);
+                    true
+                })
         });
-        for concept in &mut self.concepts {
-            for semantic_id in &mut concept.bindings.semantic_refs {
-                if *semantic_id == absorbed_id {
-                    *semantic_id = survivor_id;
+        for c in &mut self.concepts {
+            for s in &mut c.bindings.semantic_refs {
+                if *s == absorbed_id {
+                    *s = survivor_id;
                 }
             }
-            let mut seen = std::collections::BTreeSet::new();
-            concept
-                .bindings
-                .semantic_refs
-                .retain(|semantic_id| *semantic_id != concept.id && seen.insert(semantic_id.raw()));
+            let mut seen = BTreeSet::new();
+            c.bindings.semantic_refs.retain(|s| *s != c.id && seen.insert(s.raw()));
         }
-        for simplex in &mut self.simplexes {
-            for concept_id in &mut simplex.concept_ids {
-                if *concept_id == absorbed_id {
-                    *concept_id = survivor_id;
-                }
-            }
-            simplex.concept_ids.sort_by_key(|concept_id| concept_id.raw());
-            simplex.concept_ids.dedup();
+        for s in &mut self.simplexes {
+            remap_concept_ids(&mut s.concept_ids, absorbed_id, survivor_id);
         }
-        for gap in &mut self.unresolved_gaps {
-            for concept_id in &mut gap.source_concepts {
-                if *concept_id == absorbed_id {
-                    *concept_id = survivor_id;
-                }
-            }
-            gap.source_concepts.sort_by_key(|concept_id| concept_id.raw());
-            gap.source_concepts.dedup();
+        for g in &mut self.unresolved_gaps {
+            remap_concept_ids(&mut g.source_concepts, absorbed_id, survivor_id);
         }
-        self.concepts.remove(absorbed_index);
+        self.concepts.remove(abs_idx);
         self.validate_contract()
     }
-    fn plan_observation(
-        &self,
+    fn apply_observation_in_place(
+        &mut self,
         patch: &ExperiencePatch,
-        require_episodic_key: bool,
-    ) -> Result<TopologyMutationPlan, ScaffoldContractError> {
-        patch.validate_contract()?;
-        let key = patch.decision().episodic_key();
-        if require_episodic_key && key.is_none() {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        if let Some(key) = key {
-            key.validate_contract()?;
-        }
-        let observation_bindings = bindings_from_patch(patch)?;
-        let primary_signature = primary_signature(patch);
-        let action_signature = ConceptSignature::Action {
-            family: key.map_or_else(
-                || CandidateActionFamily::baseline_for_kind(patch.decision().selected_action.kind),
-                |value| value.query().action_family(),
-            ),
-            action_id: patch.decision().selected_action.action_id,
-        };
-        let mut planned = self.clone();
-        let mut degradations = Vec::new();
+        primary_sig: ConceptSignature,
+        action_sig: ConceptSignature,
+        obs: TopologyObservationBindings,
+        salience: NormalizedScalar,
+        degradations: &mut Vec<TopologyDegradationKind>,
+    ) -> ContractResult<TopologyUpdate> {
         let tick = patch.outcome().outcome_tick;
-        let salience = patch_salience(patch)?;
-        let primary_concept_id = planned.ensure_concept(
-            primary_signature.clone(),
-            observation_bindings.primary_bindings.clone(),
+        let primary_concept_id = self.ensure_concept(
+            primary_sig,
+            obs.primary_bindings.clone(),
             tick,
             salience,
             TopologyDegradationKind::PrimaryBindingTruncated,
-            &mut degradations,
+            degradations,
         )?;
-        let action_concept_id = planned.ensure_concept(
-            action_signature.clone(),
-            observation_bindings.action_bindings.clone(),
+        let action_concept_id = self.ensure_concept(
+            action_sig,
+            obs.action_bindings,
             tick,
             salience,
             TopologyDegradationKind::ActionBindingTruncated,
-            &mut degradations,
+            degradations,
         )?;
-        planned.observe_split_children(primary_concept_id, &observation_bindings.primary_bindings, tick, salience)?;
-        let edge_id = planned.ensure_edge(
+        self.observe_split_children(primary_concept_id, &obs.primary_bindings, tick, salience)?;
+        let edge_id = self.ensure_edge(
             primary_concept_id,
             action_concept_id,
             EdgeRelationKind::CoOccurs,
             salience,
             tick,
-            &mut degradations,
+            degradations,
         )?;
-        let simplex_id = planned.push_simplex(
+        let simplex_id = self.push_simplex(
             vec![primary_concept_id, action_concept_id],
             patch.outcome().experienced_valence(),
             patch.outcome().prediction_error,
             salience,
             tick,
-            &mut degradations,
+            degradations,
         )?;
-        let gap_ids = planned.detect_or_update_gap(
-            primary_concept_id,
-            action_concept_id,
+        let gap_ids =
+            self.detect_or_update_gap(primary_concept_id, action_concept_id, patch, salience, tick, degradations)?;
+        Ok(TopologyUpdate { primary_concept_id, edge_ids: vec![edge_id], simplex_id, gap_ids })
+    }
+    fn plan_observation(
+        &self,
+        patch: &ExperiencePatch,
+        require_episodic_key: bool,
+    ) -> ContractResult<TopologyMutationPlan> {
+        patch.validate_contract()?;
+        let key = patch.decision().episodic_key();
+        bail_if!(require_episodic_key && key.is_none(), InvalidMemoryQuery);
+        if let Some(key) = key {
+            key.validate_contract()?;
+        }
+        let obs = bindings_from_patch(patch)?;
+        let action_sig = ConceptSignature::Action {
+            family: key.map_or_else(
+                || CandidateActionFamily::baseline_for_kind(patch.decision().selected_action.kind),
+                |v| v.query().action_family(),
+            ),
+            action_id: patch.decision().selected_action.action_id,
+        };
+        let mut planned = self.clone();
+        let mut degradations = Vec::new();
+        let update = planned.apply_observation_in_place(
             patch,
-            salience,
-            tick,
+            primary_signature(patch),
+            action_sig,
+            obs,
+            patch_salience(patch)?,
             &mut degradations,
         )?;
         planned.validate_contract()?;
         let final_digest = planned.canonical_digest()?;
-        Ok(TopologyMutationPlan {
-            map: planned,
-            final_digest,
-            degradations,
-            update: TopologyUpdate { primary_concept_id, edge_ids: vec![edge_id], simplex_id, gap_ids },
-        })
-    }
-    pub fn config(&self) -> &TopologicalMapConfig {
-        &self.config
+        Ok(TopologyMutationPlan { map: planned, final_digest, degradations, update })
     }
     pub fn counts(&self) -> TopologyCounts {
         TopologyCounts {
@@ -1322,36 +1228,33 @@ impl TopologicalMap {
             next_gap_id: self.next_gap_id,
         }
     }
-    pub fn decay_edges(&mut self, elapsed_ticks: u64) -> Result<(), ScaffoldContractError> {
+    pub fn decay_edges(&mut self, elapsed_ticks: u64) -> ContractResult<()> {
         let amount = self.edge_decay_per_tick_amount(elapsed_ticks)?;
-        for edge in &mut self.edges {
-            edge.decay(amount)?;
-        }
-        Ok(())
+        self.edges.iter_mut().try_for_each(|e| e.decay(amount))
     }
     pub fn curiosity_biases(&self) -> Vec<CuriosityBias> {
         self.unresolved_gaps
             .iter()
-            .filter(|gap| matches!(gap.status, GapResolutionStatus::Open | GapResolutionStatus::BiasingCuriosity))
-            .map(|gap| CuriosityBias {
-                gap_id: gap.id,
-                source_concepts: gap.source_concepts.clone(),
-                salience: NormalizedScalar(gap.salience.raw().max(gap.curiosity_voltage.raw())),
-                curiosity_voltage: gap.curiosity_voltage,
-                confidence: gap.confidence,
+            .filter(|g| g.status.is_active())
+            .map(|g| CuriosityBias {
+                gap_id: g.id,
+                source_concepts: g.source_concepts.clone(),
+                salience: NormalizedScalar(g.salience.raw().max(g.curiosity_voltage.raw())),
+                curiosity_voltage: g.curiosity_voltage,
+                confidence: g.confidence,
             })
             .collect()
     }
     fn ensure_concept(
         &mut self,
         signature: ConceptSignature,
-        bindings: ConceptBindings,
+        mut bindings: ConceptBindings,
         tick: Tick,
         salience: NormalizedScalar,
         truncation: TopologyDegradationKind,
         degradations: &mut Vec<TopologyDegradationKind>,
-    ) -> Result<ConceptCellId, ScaffoldContractError> {
-        if let Some(index) = self.find_concept_index(&signature) {
+    ) -> ContractResult<ConceptCellId> {
+        if let Some(index) = self.concepts.iter().position(|c| concept_matches_signature(c, &signature)) {
             let id = self.concepts[index].id;
             if self.concepts[index].observe(bindings, tick, salience)? {
                 push_degradation(degradations, truncation);
@@ -1363,22 +1266,21 @@ impl TopologicalMap {
                 .concepts
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, concept)| (q16(concept.salience.raw()), concept.last_tick.raw(), concept.id.raw()))
-                .map(|(index, _)| index)
-                .ok_or(ScaffoldContractError::TopologyCapacityExceeded)?;
+                .min_by_key(|(_, c)| (q16(c.salience.raw()), c.last_tick.raw(), c.id.raw()))
+                .map(|(i, _)| i)
+                .ok_or(TopologyCapacityExceeded)?;
             let id = self.concepts[index].id;
-            let mut summary_bindings = bindings;
             clear_identity_specific_bindings(&mut self.concepts[index].bindings);
-            clear_identity_specific_bindings(&mut summary_bindings);
+            clear_identity_specific_bindings(&mut bindings);
             self.concepts[index].is_summary = true;
-            if self.concepts[index].observe(summary_bindings, tick, salience)? {
+            if self.concepts[index].observe(bindings, tick, salience)? {
                 push_degradation(degradations, truncation);
             }
             push_degradation(degradations, TopologyDegradationKind::ConceptMergedIntoSummary);
             return Ok(id);
         }
         let id = ConceptCellId(self.next_concept_id);
-        self.next_concept_id = self.next_concept_id.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+        self.next_concept_id = self.next_concept_id.checked_add(1).ok_or(InvalidId)?;
         let mut concept = ConceptCell::new(id, ConceptBindings::default())?;
         if concept.observe(bindings, tick, salience)? {
             push_degradation(degradations, truncation);
@@ -1386,21 +1288,16 @@ impl TopologicalMap {
         self.concepts.push(concept);
         Ok(id)
     }
-    fn find_concept_index(&self, signature: &ConceptSignature) -> Option<usize> {
-        self.concepts.iter().position(|concept| concept_matches_signature(concept, signature))
-    }
     fn observe_split_children(
         &mut self,
         source_id: ConceptCellId,
         bindings: &ConceptBindings,
         tick: Tick,
         salience: NormalizedScalar,
-    ) -> Result<(), ScaffoldContractError> {
-        let children = self
-            .concepts
-            .iter_mut()
-            .filter(|concept| concept.id != source_id && concept.bindings.semantic_refs.contains(&source_id));
-        for child in children {
+    ) -> ContractResult<()> {
+        for child in
+            self.concepts.iter_mut().filter(|c| c.id != source_id && c.bindings.semantic_refs.contains(&source_id))
+        {
             child.observe(bindings.clone(), tick, salience)?;
         }
         Ok(())
@@ -1413,23 +1310,21 @@ impl TopologicalMap {
         salience: NormalizedScalar,
         tick: Tick,
         degradations: &mut Vec<TopologyDegradationKind>,
-    ) -> Result<CognitiveEdgeId, ScaffoldContractError> {
-        if let Some(edge) =
-            self.edges.iter_mut().find(|edge| edge.from == from && edge.to == to && edge.relation == relation)
-        {
+    ) -> ContractResult<CognitiveEdgeId> {
+        if let Some(edge) = self.edges.iter_mut().find(|e| e.from == from && e.to == to && e.relation == relation) {
             return edge.strengthen(EDGE_STRENGTH_INCREMENT.max(salience.raw() * 0.2), tick);
         }
         let id = CognitiveEdgeId(self.next_edge_id);
-        self.next_edge_id = self.next_edge_id.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+        self.next_edge_id = self.next_edge_id.checked_add(1).ok_or(InvalidId)?;
         let edge = CognitiveEdge::with_id(id, from, to, relation, salience, tick)?;
         if self.edges.len() >= self.config.max_edges {
             let index = self
                 .edges
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, edge)| (q16(edge.strength.raw()), edge.last_tick.raw(), edge.id.raw()))
-                .map(|(index, _)| index)
-                .ok_or(ScaffoldContractError::TopologyCapacityExceeded)?;
+                .min_by_key(|(_, e)| (q16(e.strength.raw()), e.last_tick.raw(), e.id.raw()))
+                .map(|(i, _)| i)
+                .ok_or(TopologyCapacityExceeded)?;
             self.edges[index] = edge;
             push_degradation(degradations, TopologyDegradationKind::EdgeEvicted);
         } else {
@@ -1445,18 +1340,18 @@ impl TopologicalMap {
         salience: NormalizedScalar,
         tick: Tick,
         degradations: &mut Vec<TopologyDegradationKind>,
-    ) -> Result<CognitiveSimplexId, ScaffoldContractError> {
+    ) -> ContractResult<CognitiveSimplexId> {
         let id = CognitiveSimplexId(self.next_simplex_id);
-        self.next_simplex_id = self.next_simplex_id.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+        self.next_simplex_id = self.next_simplex_id.checked_add(1).ok_or(InvalidId)?;
         let simplex = CognitiveSimplex::new(id, concept_ids, valence, prediction_error, salience, tick)?;
         if self.simplexes.len() >= self.config.max_simplexes {
             let index = self
                 .simplexes
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, simplex)| (simplex.last_tick.raw(), simplex.id.raw()))
-                .map(|(index, _)| index)
-                .ok_or(ScaffoldContractError::TopologyCapacityExceeded)?;
+                .min_by_key(|(_, s)| (s.last_tick.raw(), s.id.raw()))
+                .map(|(i, _)| i)
+                .ok_or(TopologyCapacityExceeded)?;
             self.simplexes[index] = simplex;
             push_degradation(degradations, TopologyDegradationKind::SimplexReplaced);
         } else {
@@ -1472,7 +1367,7 @@ impl TopologicalMap {
         salience: NormalizedScalar,
         tick: Tick,
         degradations: &mut Vec<TopologyDegradationKind>,
-    ) -> Result<Vec<UnresolvedGapId>, ScaffoldContractError> {
+    ) -> ContractResult<Vec<UnresolvedGapId>> {
         let prediction_error = patch.outcome().prediction_error;
         let contradiction_type = if patch.outcome().contradiction_observed {
             Some(ContradictionType::OutcomeContradiction)
@@ -1487,46 +1382,36 @@ impl TopologicalMap {
         let Some(contradiction_type) = contradiction_type else {
             let mut resolved = Vec::new();
             if prediction_error.raw() <= GAP_RESOLUTION_ERROR_THRESHOLD {
-                for gap in &mut self.unresolved_gaps {
-                    if causal_identity_matches(&gap.source_concepts, &source_concepts)
-                        && matches!(gap.status, GapResolutionStatus::Open | GapResolutionStatus::BiasingCuriosity)
-                    {
-                        resolved.push(gap.resolve(prediction_error, tick)?);
+                for g in &mut self.unresolved_gaps {
+                    if causal_identity_matches(&g.source_concepts, &source_concepts) && g.status.is_active() {
+                        resolved.push(g.resolve(prediction_error, tick)?);
                     }
                 }
             }
             return Ok(resolved);
         };
-        if let Some(gap) = self.unresolved_gaps.iter_mut().find(|gap| {
-            causal_identity_matches(&gap.source_concepts, &source_concepts)
-                && gap.contradiction_type == contradiction_type
-                && matches!(gap.status, GapResolutionStatus::Open | GapResolutionStatus::BiasingCuriosity)
+        if let Some(gap) = self.unresolved_gaps.iter_mut().find(|g| {
+            causal_identity_matches(&g.source_concepts, &source_concepts)
+                && g.contradiction_type == contradiction_type
+                && g.status.is_active()
         }) {
-            let id = gap.reinforce(prediction_error, salience, tick)?;
-            return Ok(vec![id]);
+            return Ok(vec![gap.reinforce(prediction_error, salience, tick)?]);
         }
         let id = UnresolvedGapId(self.next_gap_id);
-        self.next_gap_id = self.next_gap_id.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
-        let curiosity_voltage = NormalizedScalar::new((prediction_error.raw() * 0.8 + salience.raw() * 0.2).min(1.0))?;
-        let gap = UnresolvedGap::new(
-            id,
-            source_concepts,
-            contradiction_type,
-            prediction_error,
-            curiosity_voltage,
-            salience,
-            tick,
-        )?;
+        self.next_gap_id = self.next_gap_id.checked_add(1).ok_or(InvalidId)?;
+        let voltage = NormalizedScalar::new((prediction_error.raw() * 0.8 + salience.raw() * 0.2).min(1.0))?;
+        let gap =
+            UnresolvedGap::new(id, source_concepts, contradiction_type, prediction_error, voltage, salience, tick)?;
         if self.unresolved_gaps.len() >= self.config.max_unresolved_gaps {
             let index = self
                 .unresolved_gaps
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, gap)| {
-                    (q16(gap.curiosity_voltage.raw()), q16(gap.salience.raw()), gap.last_tick.raw(), gap.id.raw())
+                .min_by_key(|(_, g)| {
+                    (q16(g.curiosity_voltage.raw()), q16(g.salience.raw()), g.last_tick.raw(), g.id.raw())
                 })
-                .map(|(index, _)| index)
-                .ok_or(ScaffoldContractError::TopologyCapacityExceeded)?;
+                .map(|(i, _)| i)
+                .ok_or(TopologyCapacityExceeded)?;
             self.unresolved_gaps[index] = gap;
             push_degradation(degradations, TopologyDegradationKind::GapReplaced);
         } else {
@@ -1534,98 +1419,68 @@ impl TopologicalMap {
         }
         Ok(vec![id])
     }
-    fn edge_decay_per_tick_amount(&self, elapsed_ticks: u64) -> Result<f32, ScaffoldContractError> {
-        let elapsed = elapsed_ticks.min(u64::from(u32::MAX)) as f32;
-        validate_finite(self.config.edge_decay_per_tick.raw() * elapsed)
+    fn edge_decay_per_tick_amount(&self, elapsed_ticks: u64) -> ContractResult<f32> {
+        validate_finite(self.config.edge_decay_per_tick.raw() * elapsed_ticks.min(u64::from(u32::MAX)) as f32)
     }
-    fn canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
-        let mut builder = CanonicalDigestBuilder::new(TOPOLOGY_MAP_DIGEST_DOMAIN);
-        builder.write_u64(
-            u64::try_from(self.config.max_concepts).map_err(|_| ScaffoldContractError::TopologyCapacityExceeded)?,
-        );
-        builder.write_u64(
-            u64::try_from(self.config.max_edges).map_err(|_| ScaffoldContractError::TopologyCapacityExceeded)?,
-        );
-        builder.write_u64(
-            u64::try_from(self.config.max_simplexes).map_err(|_| ScaffoldContractError::TopologyCapacityExceeded)?,
-        );
-        builder.write_u64(
-            u64::try_from(self.config.max_unresolved_gaps)
-                .map_err(|_| ScaffoldContractError::TopologyCapacityExceeded)?,
-        );
-        builder.write_f32(self.config.edge_decay_per_tick.raw())?;
-        builder.write_u64(self.next_concept_id);
-        builder.write_u64(self.next_edge_id);
-        builder.write_u64(self.next_simplex_id);
-        builder.write_u64(self.next_gap_id);
-        builder.write_sequence_len(self.concepts.len());
-        for concept in &self.concepts {
-            encode_concept(&mut builder, concept)?;
+    fn canonical_digest(&self) -> ContractResult<[u64; 4]> {
+        let mut b = CanonicalDigestBuilder::new(TOPOLOGY_MAP_DIGEST_DOMAIN);
+        for cap in [
+            self.config.max_concepts,
+            self.config.max_edges,
+            self.config.max_simplexes,
+            self.config.max_unresolved_gaps,
+        ] {
+            b.write_u64(u64::try_from(cap).map_err(|_| TopologyCapacityExceeded)?);
         }
-        builder.write_sequence_len(self.edges.len());
-        for edge in &self.edges {
-            encode_edge(&mut builder, edge)?;
-        }
-        builder.write_sequence_len(self.simplexes.len());
-        for simplex in &self.simplexes {
-            encode_simplex(&mut builder, simplex)?;
-        }
-        builder.write_sequence_len(self.unresolved_gaps.len());
-        for gap in &self.unresolved_gaps {
-            encode_gap(&mut builder, gap)?;
-        }
-        Ok(builder.finish256())
+        b.write_f32(self.config.edge_decay_per_tick.raw())?;
+        b.write_u64s(&[self.next_concept_id, self.next_edge_id, self.next_simplex_id, self.next_gap_id]);
+        b.try_write_seq(&self.concepts, encode_concept)?;
+        b.try_write_seq(&self.edges, encode_edge)?;
+        b.try_write_seq(&self.simplexes, encode_simplex)?;
+        b.try_write_seq(&self.unresolved_gaps, encode_gap)?;
+        Ok(b.finish256())
     }
 }
 
 impl Validate for TopologicalMap {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.config.validate_contract()?;
-        if self.concepts.len() > self.config.max_concepts
-            || self.edges.len() > self.config.max_edges
-            || self.simplexes.len() > self.config.max_simplexes
-            || self.unresolved_gaps.len() > self.config.max_unresolved_gaps
-        {
-            return Err(ScaffoldContractError::TopologyCapacityExceeded);
-        }
-        for concept in &self.concepts {
-            concept.validate_contract()?;
-        }
+        bail_if!(
+            self.concepts.len() > self.config.max_concepts
+                || self.edges.len() > self.config.max_edges
+                || self.simplexes.len() > self.config.max_simplexes
+                || self.unresolved_gaps.len() > self.config.max_unresolved_gaps,
+            TopologyCapacityExceeded,
+        );
+        self.concepts.iter().try_for_each(Validate::validate_contract)?;
         for edge in &self.edges {
             edge.validate_contract()?;
-            if self.concept(edge.from).is_none() || self.concept(edge.to).is_none() {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            bail_if!(self.concept(edge.from).is_none() || self.concept(edge.to).is_none(), InvalidId);
         }
         for simplex in &self.simplexes {
             simplex.validate_contract()?;
-            if simplex.concept_ids.iter().any(|id| self.concept(*id).is_none()) {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            bail_if!(simplex.concept_ids.iter().any(|&id| self.concept(id).is_none()), InvalidId);
         }
         for gap in &self.unresolved_gaps {
             gap.validate_contract()?;
-            if gap.source_concepts.iter().any(|id| self.concept(*id).is_none()) {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            bail_if!(gap.source_concepts.iter().any(|&id| self.concept(id).is_none()), InvalidId);
         }
-        if self.next_concept_id == 0
-            || self.next_edge_id == 0
-            || self.next_simplex_id == 0
-            || self.next_gap_id == 0
-            || self.concepts.iter().any(|value| value.id.raw() >= self.next_concept_id)
-            || self.edges.iter().any(|value| value.id.raw() >= self.next_edge_id)
-            || self.simplexes.iter().any(|value| value.id.raw() >= self.next_simplex_id)
-            || self.unresolved_gaps.iter().any(|value| value.id.raw() >= self.next_gap_id)
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+        reject_if(
+            self.next_concept_id == 0
+                || self.next_edge_id == 0
+                || self.next_simplex_id == 0
+                || self.next_gap_id == 0
+                || self.concepts.iter().any(|v| v.id.raw() >= self.next_concept_id)
+                || self.edges.iter().any(|v| v.id.raw() >= self.next_edge_id)
+                || self.simplexes.iter().any(|v| v.id.raw() >= self.next_simplex_id)
+                || self.unresolved_gaps.iter().any(|v| v.id.raw() >= self.next_gap_id),
+            InvalidId,
+        )
     }
 }
 
 impl TopologySidecar {
-    pub fn new(organism_id: OrganismId, config: TopologicalMapConfig) -> Result<Self, ScaffoldContractError> {
+    pub fn new(organism_id: OrganismId, config: TopologicalMapConfig) -> ContractResult<Self> {
         Self::new_profiled(
             organism_id,
             crate::SensorProfileIdentity {
@@ -1640,7 +1495,7 @@ impl TopologySidecar {
         organism_id: OrganismId,
         profile: crate::SensorProfileIdentity,
         config: TopologicalMapConfig,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         organism_id.validate()?;
         profile.validate_contract()?;
         let map = TopologicalMap::new(config)?;
@@ -1661,199 +1516,85 @@ impl TopologySidecar {
     pub fn observe_sealed_patch(&mut self, patch: &ExperiencePatch) -> TopologyObservationReceipt {
         self.observe_patch(patch, true)
     }
-
-    /// Fused bit-exact `observe_sealed_patch` + `advance_lifecycle` avoiding double cloning,
-    /// double patch validation, and double full-map BLAKE3 hashing on every tick.
-    pub fn observe_sealed_patch_and_advance_lifecycle(
-        &mut self,
-        patch: &ExperiencePatch,
-        tick: Tick,
-    ) -> Result<(), ScaffoldContractError> {
-        let sequence = patch.header().sequence_id;
-        let key = match patch.decision().episodic_key() {
-            Some(key) if key.query().organism_id() == self.organism_id => key,
-            _ => {
-                self.observe_sealed_patch(patch);
-                return self.advance_lifecycle(tick);
-            }
-        };
-        if patch.header().organism_id != self.organism_id
-            || patch.header().sensor_profile.identity() != self.profile
-            || self.last_observed_sequence_id.is_some_and(|last| sequence.raw() <= last.raw())
-        {
-            self.observe_sealed_patch(patch);
-            return self.advance_lifecycle(tick);
-        }
-        let key_digest = key.canonical_digest();
-        let observation_bindings = bindings_from_patch(patch)?;
-        let primary_signature = primary_signature(patch);
-        let action_signature = ConceptSignature::Action {
-            family: key.query().action_family(),
-            action_id: patch.decision().selected_action.action_id,
-        };
-        let salience = patch_salience(patch)?;
-        let outcome_tick = patch.outcome().outcome_tick;
-        let mut degradations = Vec::new();
-        let primary_concept_id = self.map.ensure_concept(
-            primary_signature,
-            observation_bindings.primary_bindings.clone(),
-            outcome_tick,
-            salience,
-            TopologyDegradationKind::PrimaryBindingTruncated,
-            &mut degradations,
-        )?;
-        let action_concept_id = self.map.ensure_concept(
-            action_signature,
-            observation_bindings.action_bindings,
-            outcome_tick,
-            salience,
-            TopologyDegradationKind::ActionBindingTruncated,
-            &mut degradations,
-        )?;
-        self.map.observe_split_children(
-            primary_concept_id,
-            &observation_bindings.primary_bindings,
-            outcome_tick,
-            salience,
-        )?;
-        let _ = self.map.ensure_edge(
-            primary_concept_id,
-            action_concept_id,
-            EdgeRelationKind::CoOccurs,
-            salience,
-            outcome_tick,
-            &mut degradations,
-        )?;
-        let _ = self.map.push_simplex(
-            vec![primary_concept_id, action_concept_id],
-            patch.outcome().experienced_valence(),
-            patch.outcome().prediction_error,
-            salience,
-            outcome_tick,
-            &mut degradations,
-        )?;
-        let _ = self.map.detect_or_update_gap(
-            primary_concept_id,
-            action_concept_id,
-            patch,
-            salience,
-            outcome_tick,
-            &mut degradations,
-        )?;
+    fn fast_path_key<'a>(&self, patch: &'a ExperiencePatch) -> Option<&'a crate::EpisodicDecisionKeyV2> {
+        let key = patch.decision().episodic_key()?;
+        (key.query().organism_id() == self.organism_id
+            && patch.header().organism_id == self.organism_id
+            && patch.header().sensor_profile.identity() == self.profile
+            && !self.last_observed_sequence_id.is_some_and(|last| patch.header().sequence_id.raw() <= last.raw()))
+        .then_some(key)
+    }
+    fn record_observed(&mut self, sequence: ExperienceSequenceId, key_digest: [u64; 4], deg_len: usize) {
         self.last_observed_sequence_id = Some(sequence);
         self.last_observed_key_digest = Some(key_digest);
         self.diagnostics.observations = self.diagnostics.observations.saturating_add(1);
         self.diagnostics.degradations =
-            self.diagnostics.degradations.saturating_add(u64::try_from(degradations.len()).unwrap_or(u64::MAX));
-        // Advance lifecycle in-place (exact same operations as advance_lifecycle)
+            self.diagnostics.degradations.saturating_add(u64::try_from(deg_len).unwrap_or(u64::MAX));
+    }
+    pub fn observe_sealed_patch_and_advance_lifecycle(
+        &mut self,
+        patch: &ExperiencePatch,
+        tick: Tick,
+    ) -> ContractResult<()> {
+        let Some(key) = self.fast_path_key(patch) else {
+            self.observe_sealed_patch(patch);
+            return self.advance_lifecycle(tick);
+        };
+        let sequence = patch.header().sequence_id;
+        let key_digest = key.canonical_digest();
+        let obs = bindings_from_patch(patch)?;
+        let action_sig = ConceptSignature::Action {
+            family: key.query().action_family(),
+            action_id: patch.decision().selected_action.action_id,
+        };
+        let mut degradations = Vec::new();
+        let _ = self.map.apply_observation_in_place(
+            patch,
+            primary_signature(patch),
+            action_sig,
+            obs,
+            patch_salience(patch)?,
+            &mut degradations,
+        )?;
+        self.record_observed(sequence, key_digest, degradations.len());
         self.map.decay_active_state_unchecked(1)?;
-        if let Some((source_id, split_salience)) = self.map.lifecycle_split_candidate() {
-            let _ = self.map.split_concept(source_id, tick, split_salience);
-        }
-        if let Some((survivor_id, absorbed_id)) = self.map.lifecycle_merge_candidate() {
-            let _ = self.map.merge_concepts(survivor_id, absorbed_id, tick);
-        }
-        // Single canonical digest (replaces 2 full-map digests + 2 full-map clones + 2 validations!)
+        self.map.run_lifecycle_split_merge(tick);
         self.diagnostics.canonical_digest = self.map.canonical_digest()?;
         Ok(())
     }
-
-    /// Fused in-place `observe_sealed_patch` + `advance_lifecycle` returning a
-    /// complete `TopologyObservationReceipt` with a single canonical map digest
-    /// and zero full-map clones.
     pub fn observe_sealed_patch_and_advance_lifecycle_receipt(
         &mut self,
         patch: &ExperiencePatch,
         tick: Tick,
     ) -> TopologyObservationReceipt {
         let sequence = patch.header().sequence_id;
-        let before_counts = self.map.counts();
-        let before_next_ids = self.map.next_ids();
-        let before_digest = self.diagnostics.canonical_digest;
-        let key = match patch.decision().episodic_key() {
-            Some(key) if key.query().organism_id() == self.organism_id => key,
-            _ => {
-                let receipt = self.observe_sealed_patch(patch);
-                let _ = self.advance_lifecycle(tick);
-                return receipt;
-            }
+        let (before_counts, before_next_ids, before_digest) =
+            (self.map.counts(), self.map.next_ids(), self.diagnostics.canonical_digest);
+        let fallback = |this: &mut Self| {
+            let receipt = this.observe_sealed_patch(patch);
+            let _ = this.advance_lifecycle(tick);
+            receipt
         };
-        if patch.header().organism_id != self.organism_id
-            || patch.header().sensor_profile.identity() != self.profile
-            || self.last_observed_sequence_id.is_some_and(|last| sequence.raw() <= last.raw())
-        {
-            let receipt = self.observe_sealed_patch(patch);
-            let _ = self.advance_lifecycle(tick);
-            return receipt;
-        }
+        let Some(key) = self.fast_path_key(patch) else {
+            return fallback(self);
+        };
         let key_digest = key.canonical_digest();
-        let Ok(observation_bindings) = bindings_from_patch(patch) else {
-            let receipt = self.observe_sealed_patch(patch);
-            let _ = self.advance_lifecycle(tick);
-            return receipt;
+        let (Ok(obs), Ok(salience)) = (bindings_from_patch(patch), patch_salience(patch)) else {
+            return fallback(self);
         };
-        let primary_signature = primary_signature(patch);
-        let action_signature = ConceptSignature::Action {
+        let action_sig = ConceptSignature::Action {
             family: key.query().action_family(),
             action_id: patch.decision().selected_action.action_id,
         };
-        let Ok(salience) = patch_salience(patch) else {
-            let receipt = self.observe_sealed_patch(patch);
-            let _ = self.advance_lifecycle(tick);
-            return receipt;
-        };
-        let outcome_tick = patch.outcome().outcome_tick;
         let mut degradations = Vec::new();
-        let apply_result = (|| -> Result<TopologyUpdate, ScaffoldContractError> {
-            let primary_concept_id = self.map.ensure_concept(
-                primary_signature,
-                observation_bindings.primary_bindings.clone(),
-                outcome_tick,
-                salience,
-                TopologyDegradationKind::PrimaryBindingTruncated,
-                &mut degradations,
-            )?;
-            let action_concept_id = self.map.ensure_concept(
-                action_signature,
-                observation_bindings.action_bindings,
-                outcome_tick,
-                salience,
-                TopologyDegradationKind::ActionBindingTruncated,
-                &mut degradations,
-            )?;
-            self.map.observe_split_children(
-                primary_concept_id,
-                &observation_bindings.primary_bindings,
-                outcome_tick,
-                salience,
-            )?;
-            let edge_id = self.map.ensure_edge(
-                primary_concept_id,
-                action_concept_id,
-                EdgeRelationKind::CoOccurs,
-                salience,
-                outcome_tick,
-                &mut degradations,
-            )?;
-            let simplex_id = self.map.push_simplex(
-                vec![primary_concept_id, action_concept_id],
-                patch.outcome().experienced_valence(),
-                patch.outcome().prediction_error,
-                salience,
-                outcome_tick,
-                &mut degradations,
-            )?;
-            let gap_ids = self.map.detect_or_update_gap(
-                primary_concept_id,
-                action_concept_id,
-                patch,
-                salience,
-                outcome_tick,
-                &mut degradations,
-            )?;
-            Ok(TopologyUpdate { primary_concept_id, edge_ids: vec![edge_id], simplex_id, gap_ids })
-        })();
-        let update = match apply_result {
+        let update = match self.map.apply_observation_in_place(
+            patch,
+            primary_signature(patch),
+            action_sig,
+            obs,
+            salience,
+            &mut degradations,
+        ) {
             Ok(update) => update,
             Err(_) => {
                 self.diagnostics.invalid_rejections = self.diagnostics.invalid_rejections.saturating_add(1);
@@ -1868,20 +1609,9 @@ impl TopologySidecar {
                 );
             }
         };
-        self.last_observed_sequence_id = Some(sequence);
-        self.last_observed_key_digest = Some(key_digest);
-        self.diagnostics.observations = self.diagnostics.observations.saturating_add(1);
-        self.diagnostics.degradations =
-            self.diagnostics.degradations.saturating_add(u64::try_from(degradations.len()).unwrap_or(u64::MAX));
+        self.record_observed(sequence, key_digest, degradations.len());
         let _ = self.map.decay_active_state_unchecked(1);
-        if let Some((source_id, split_salience)) = self.map.lifecycle_split_candidate() {
-            let _ = self.map.split_concept(source_id, tick, split_salience);
-        }
-        if let Some((survivor_id, absorbed_id)) = self.map.lifecycle_merge_candidate() {
-            let _ = self.map.merge_concepts(survivor_id, absorbed_id, tick);
-        }
-        let after_counts = self.map.counts();
-        let after_next_ids = self.map.next_ids();
+        self.map.run_lifecycle_split_merge(tick);
         let after_digest = self.map.canonical_digest().unwrap_or(before_digest);
         self.diagnostics.canonical_digest = after_digest;
         TopologyObservationReceipt {
@@ -1890,21 +1620,21 @@ impl TopologySidecar {
             update: Some(update),
             degradations,
             before_counts,
-            after_counts,
+            after_counts: self.map.counts(),
             before_next_ids,
-            after_next_ids,
+            after_next_ids: self.map.next_ids(),
             before_digest,
             after_digest,
             rejected_invalid: false,
             replay_rejected: false,
         }
     }
-    pub const fn organism_id(&self) -> OrganismId {
-        self.organism_id
+    copy_getters! {
+        organism_id: OrganismId,
+        profile: crate::SensorProfileIdentity,
+        diagnostics: TopologySidecarDiagnostics,
     }
-    pub const fn profile(&self) -> crate::SensorProfileIdentity {
-        self.profile
-    }
+    ref_getters! { map: &TopologicalMap }
     pub fn config(&self) -> &TopologicalMapConfig {
         self.map.config()
     }
@@ -1914,36 +1644,17 @@ impl TopologySidecar {
     pub const fn next_ids(&self) -> TopologyIdCounters {
         self.map.next_ids()
     }
-    pub const fn diagnostics(&self) -> TopologySidecarDiagnostics {
-        self.diagnostics
-    }
-    pub const fn map(&self) -> &TopologicalMap {
-        &self.map
-    }
-    pub fn context_contribution(&self) -> Result<TopologyContextContribution, ScaffoldContractError> {
+    pub fn context_contribution(&self) -> ContractResult<TopologyContextContribution> {
         self.map.context_contribution()
     }
-    pub fn decay_active_state(&mut self, elapsed_ticks: u64) -> Result<(), ScaffoldContractError> {
+    pub fn decay_active_state(&mut self, elapsed_ticks: u64) -> ContractResult<()> {
         self.map.decay_active_state(elapsed_ticks)?;
         self.refresh_diagnostics_after_map_mutation()
     }
-
-    /// Advances topology once between sealed observations and the next
-    /// pre-decision context. The pass is bounded to one split and one merge.
-    pub fn advance_lifecycle(&mut self, tick: Tick) -> Result<(), ScaffoldContractError> {
+    pub fn advance_lifecycle(&mut self, tick: Tick) -> ContractResult<()> {
         let mut candidate = self.clone();
-        // Each map mutation validates before returning success; failed split
-        // and merge attempts leave the already validated map untouched. Keep
-        // the outer rollback transaction, but publish diagnostics only once
-        // after its final mutation rather than revalidating and hashing every
-        // intermediate map. No cached digest is used as validation evidence.
         candidate.map.decay_active_state(1)?;
-        if let Some((source_id, salience)) = candidate.map.lifecycle_split_candidate() {
-            let _ = candidate.map.split_concept(source_id, tick, salience);
-        }
-        if let Some((survivor_id, absorbed_id)) = candidate.map.lifecycle_merge_candidate() {
-            let _ = candidate.map.merge_concepts(survivor_id, absorbed_id, tick);
-        }
+        candidate.map.run_lifecycle_split_merge(tick);
         candidate.organism_id.validate()?;
         candidate.profile.validate_contract()?;
         let final_digest = candidate.map.canonical_digest()?;
@@ -1952,16 +1663,16 @@ impl TopologySidecar {
         *self = candidate;
         Ok(())
     }
-    fn validate_diagnostics(&self, map_digest: [u64; 4]) -> Result<(), ScaffoldContractError> {
-        if self.diagnostics.organism_id_raw != self.organism_id.raw()
-            || self.diagnostics.canonical_digest != map_digest
-            || self.diagnostics.terminal_errors != 0
-            || self.last_observed_sequence_id.is_some() != self.last_observed_key_digest.is_some()
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        if let Some(sequence) = self.last_observed_sequence_id {
-            sequence.validate()?;
+    fn validate_diagnostics(&self, map_digest: [u64; 4]) -> ContractResult<()> {
+        bail_if!(
+            self.diagnostics.organism_id_raw != self.organism_id.raw()
+                || self.diagnostics.canonical_digest != map_digest
+                || self.diagnostics.terminal_errors != 0
+                || self.last_observed_sequence_id.is_some() != self.last_observed_key_digest.is_some(),
+            InvalidMemoryQuery,
+        );
+        if let Some(seq) = self.last_observed_sequence_id {
+            seq.validate()?;
         }
         Ok(())
     }
@@ -1970,7 +1681,7 @@ impl TopologySidecar {
         source_id: ConceptCellId,
         tick: Tick,
         salience: NormalizedScalar,
-    ) -> Result<ConceptCellId, ScaffoldContractError> {
+    ) -> ContractResult<ConceptCellId> {
         let id = self.map.split_concept(source_id, tick, salience)?;
         self.refresh_diagnostics_after_map_mutation()?;
         Ok(id)
@@ -1980,64 +1691,35 @@ impl TopologySidecar {
         survivor_id: ConceptCellId,
         absorbed_id: ConceptCellId,
         tick: Tick,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> ContractResult<()> {
         self.map.merge_concepts(survivor_id, absorbed_id, tick)?;
         self.refresh_diagnostics_after_map_mutation()
-    }
-
-    /// Preserves learned concepts and relations for a new founder while
-    /// removing bindings whose identity belongs to the source world.
-    pub fn durable_founder_clone(&self, organism_id: OrganismId) -> Result<Self, ScaffoldContractError> {
-        organism_id.validate()?;
-        let mut cloned = self.clone();
-        cloned.organism_id = organism_id;
-        for concept in &mut cloned.map.concepts {
-            concept.bindings.objects.clear();
-            concept.bindings.agents.clear();
-            concept.bindings.locations.clear();
-        }
-        cloned.diagnostics.organism_id_raw = organism_id.raw();
-        cloned.diagnostics.observations = 0;
-        cloned.diagnostics.terminal_errors = 0;
-        cloned.last_observed_sequence_id = None;
-        cloned.last_observed_key_digest = None;
-        cloned.diagnostics.canonical_digest = cloned.map.canonical_digest()?;
-        cloned.validate_contract()?;
-        Ok(cloned)
     }
     pub(crate) fn map_mut(&mut self) -> &mut TopologicalMap {
         &mut self.map
     }
-    pub fn decay_edges(&mut self, elapsed_ticks: u64) -> Result<(), ScaffoldContractError> {
+    pub fn decay_edges(&mut self, elapsed_ticks: u64) -> ContractResult<()> {
         self.map.decay_edges(elapsed_ticks)?;
         self.refresh_diagnostics_after_map_mutation()
     }
-    pub(crate) fn refresh_diagnostics_after_map_mutation(&mut self) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn refresh_diagnostics_after_map_mutation(&mut self) -> ContractResult<()> {
         self.map.validate_contract()?;
         self.diagnostics.canonical_digest = self.map.canonical_digest()?;
         Ok(())
     }
     fn observe_patch(&mut self, patch: &ExperiencePatch, require_episodic_key: bool) -> TopologyObservationReceipt {
         let sequence = patch.header().sequence_id;
-        let before_counts = self.map.counts();
-        let before_next_ids = self.map.next_ids();
-        let before_digest = self.diagnostics.canonical_digest;
+        let (before_counts, before_next_ids, before_digest) =
+            (self.map.counts(), self.map.next_ids(), self.diagnostics.canonical_digest);
         let validation = patch.validate_contract().and_then(|()| {
-            if patch.header().organism_id != self.organism_id {
-                return Err(ScaffoldContractError::BrainOwnershipMismatch);
-            }
-            if patch.header().sensor_profile.identity() != self.profile {
-                return Err(ScaffoldContractError::SensorProfileMismatch);
-            }
+            bail_if!(patch.header().organism_id != self.organism_id, ContractError::BrainOwnershipMismatch);
+            bail_if!(patch.header().sensor_profile.identity() != self.profile, ContractError::SensorProfileMismatch);
             match patch.decision().episodic_key() {
                 Some(key) => {
                     key.validate_contract()?;
-                    if key.query().organism_id() != self.organism_id {
-                        return Err(ScaffoldContractError::BrainOwnershipMismatch);
-                    }
-                    Ok(())
+                    reject_if(key.query().organism_id() != self.organism_id, ContractError::BrainOwnershipMismatch)
                 }
-                None if require_episodic_key => Err(ScaffoldContractError::InvalidMemoryQuery),
+                None if require_episodic_key => Err(InvalidMemoryQuery),
                 None => Ok(()),
             }
         });
@@ -2053,7 +1735,7 @@ impl TopologySidecar {
                 false,
             );
         }
-        let key_digest = patch.decision().episodic_key().map_or([0; 4], |key| key.canonical_digest());
+        let key_digest = patch.decision().episodic_key().map_or([0; 4], |k| k.canonical_digest());
         if self.last_observed_sequence_id.is_some_and(|last| sequence.raw() <= last.raw()) {
             self.diagnostics.replay_rejections = self.diagnostics.replay_rejections.saturating_add(1);
             return rejected_topology_receipt(
@@ -2081,23 +1763,15 @@ impl TopologySidecar {
                 );
             }
         };
-        let after_counts = plan.map.counts();
-        let after_next_ids = plan.map.next_ids();
-        let after_digest = plan.final_digest;
-        let receipt_degradations = plan.degradations;
-        let update = plan.update;
+        let (after_counts, after_next_ids, after_digest) = (plan.map.counts(), plan.map.next_ids(), plan.final_digest);
         self.map = plan.map;
-        self.last_observed_sequence_id = Some(sequence);
-        self.last_observed_key_digest = Some(key_digest);
-        self.diagnostics.observations = self.diagnostics.observations.saturating_add(1);
-        self.diagnostics.degradations =
-            self.diagnostics.degradations.saturating_add(u64::try_from(receipt_degradations.len()).unwrap_or(u64::MAX));
+        self.record_observed(sequence, key_digest, plan.degradations.len());
         self.diagnostics.canonical_digest = after_digest;
         TopologyObservationReceipt {
             organism_id_raw: self.organism_id.raw(),
             sealed_sequence_id: sequence,
-            update: Some(update),
-            degradations: receipt_degradations,
+            update: Some(plan.update),
+            degradations: plan.degradations,
             before_counts,
             after_counts,
             before_next_ids,
@@ -2108,22 +1782,20 @@ impl TopologySidecar {
             replay_rejected: false,
         }
     }
-    pub fn export_portable(&self) -> Result<PortableTopologySidecarAssetV1, ScaffoldContractError> {
+    pub fn export_portable(&self) -> ContractResult<PortableTopologySidecarAssetV1> {
         self.validate_contract()?;
-        let config = self.map.config;
+        let cfg = self.map.config;
+        let to_u32 = |n: usize| u32::try_from(n).map_err(|_| TopologyCapacityExceeded);
         let mut asset = PortableTopologySidecarAssetV1 {
             schema_version: PORTABLE_TOPOLOGY_SIDECAR_SCHEMA_VERSION,
             organism_id_raw: self.organism_id.raw(),
             profile: self.profile,
-            max_concepts: u32::try_from(config.max_concepts)
-                .map_err(|_| ScaffoldContractError::TopologyCapacityExceeded)?,
-            max_edges: u32::try_from(config.max_edges).map_err(|_| ScaffoldContractError::TopologyCapacityExceeded)?,
-            max_simplexes: u32::try_from(config.max_simplexes)
-                .map_err(|_| ScaffoldContractError::TopologyCapacityExceeded)?,
-            max_unresolved_gaps: u32::try_from(config.max_unresolved_gaps)
-                .map_err(|_| ScaffoldContractError::TopologyCapacityExceeded)?,
+            max_concepts: to_u32(cfg.max_concepts)?,
+            max_edges: to_u32(cfg.max_edges)?,
+            max_simplexes: to_u32(cfg.max_simplexes)?,
+            max_unresolved_gaps: to_u32(cfg.max_unresolved_gaps)?,
             max_bindings_per_kind: MAX_BINDING_REFS as u32,
-            edge_decay_bits: portable_topology_bits(config.edge_decay_per_tick.raw()),
+            edge_decay_bits: portable_topology_bits(cfg.edge_decay_per_tick.raw()),
             last_observed_sequence_id_raw: self.last_observed_sequence_id.map_or(0, ExperienceSequenceId::raw),
             last_observed_key_digest: self.last_observed_key_digest.unwrap_or([0; 4]),
             next_concept_id_raw: self.map.next_concept_id,
@@ -2145,16 +1817,12 @@ impl TopologySidecar {
         asset.validate_contract()?;
         Ok(asset)
     }
-    pub fn restore_portable(asset: PortableTopologySidecarAssetV1) -> Result<Self, ScaffoldContractError> {
-        asset.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+    pub fn restore_portable(asset: PortableTopologySidecarAssetV1) -> ContractResult<Self> {
+        asset.validate_contract().map_err(|_| InvalidMemoryQuery)?;
         let map = topological_map_from_portable(&asset)?;
-        let organism_id = OrganismId(asset.organism_id_raw);
-        let last_observed_sequence_id = (asset.last_observed_sequence_id_raw != 0)
-            .then_some(ExperienceSequenceId(asset.last_observed_sequence_id_raw));
-        let last_observed_key_digest =
-            (asset.last_observed_sequence_id_raw != 0).then_some(asset.last_observed_key_digest);
-        let restored = Self {
-            organism_id,
+        let has_seq = asset.last_observed_sequence_id_raw != 0;
+        Self {
+            organism_id: OrganismId(asset.organism_id_raw),
             profile: asset.profile,
             map,
             diagnostics: TopologySidecarDiagnostics {
@@ -2166,11 +1834,10 @@ impl TopologySidecar {
                 terminal_errors: 0,
                 canonical_digest: asset.map_digest,
             },
-            last_observed_sequence_id,
-            last_observed_key_digest,
-        };
-        restored.validate_contract()?;
-        Ok(restored)
+            last_observed_sequence_id: has_seq.then_some(ExperienceSequenceId(asset.last_observed_sequence_id_raw)),
+            last_observed_key_digest: has_seq.then_some(asset.last_observed_key_digest),
+        }
+        .validated()
     }
 }
 
@@ -2182,7 +1849,7 @@ impl std::ops::Deref for TopologySidecar {
 }
 
 impl Validate for TopologySidecar {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.organism_id.validate()?;
         self.profile.validate_contract()?;
         self.map.validate_contract()?;
@@ -2191,169 +1858,167 @@ impl Validate for TopologySidecar {
 }
 
 impl PortableTopologySidecarAssetV1 {
-    pub fn recompute_canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
-        let mut digest = CanonicalDigestBuilder::new(PORTABLE_TOPOLOGY_SIDECAR_DIGEST_DOMAIN);
-        digest.write_u16(self.schema_version);
-        digest.write_u64(self.organism_id_raw);
-        digest.write_u16(self.profile.profile_id.raw());
-        digest.write_u16(self.profile.profile_schema_version);
-        digest.write_u16(self.profile.sensory_abi_version);
-        digest.write_u32(self.max_concepts);
-        digest.write_u32(self.max_edges);
-        digest.write_u32(self.max_simplexes);
-        digest.write_u32(self.max_unresolved_gaps);
-        digest.write_u32(self.max_bindings_per_kind);
-        digest.write_f32(portable_topology_float(self.edge_decay_bits)?)?;
-        digest.write_u64(self.last_observed_sequence_id_raw);
-        for word in self.last_observed_key_digest {
-            digest.write_u64(word);
-        }
-        digest.write_u64(self.next_concept_id_raw);
-        digest.write_u64(self.next_edge_id_raw);
-        digest.write_u64(self.next_simplex_id_raw);
-        digest.write_u64(self.next_gap_id_raw);
-        digest.write_u64(self.observation_count);
-        digest.write_u64(self.degradation_count);
-        digest.write_u64(self.invalid_rejection_count);
-        digest.write_u64(self.replay_rejection_count);
-        for word in self.map_digest {
-            digest.write_u64(word);
-        }
-        Ok(digest.finish256())
+    pub fn recompute_canonical_digest(&self) -> ContractResult<[u64; 4]> {
+        let mut d = CanonicalDigestBuilder::new(PORTABLE_TOPOLOGY_SIDECAR_DIGEST_DOMAIN);
+        d.write_u16(self.schema_version);
+        d.write_u64(self.organism_id_raw);
+        d.write_u16s(&[
+            self.profile.profile_id.raw(),
+            self.profile.profile_schema_version,
+            self.profile.sensory_abi_version,
+        ]);
+        d.write_u32s(&[
+            self.max_concepts,
+            self.max_edges,
+            self.max_simplexes,
+            self.max_unresolved_gaps,
+            self.max_bindings_per_kind,
+        ]);
+        d.write_f32(portable_topology_float(self.edge_decay_bits)?)?;
+        d.write_u64(self.last_observed_sequence_id_raw);
+        d.write_u64s(&self.last_observed_key_digest);
+        d.write_u64s(&[
+            self.next_concept_id_raw,
+            self.next_edge_id_raw,
+            self.next_simplex_id_raw,
+            self.next_gap_id_raw,
+            self.observation_count,
+            self.degradation_count,
+            self.invalid_rejection_count,
+            self.replay_rejection_count,
+        ]);
+        d.write_u64s(&self.map_digest);
+        Ok(d.finish256())
     }
-    pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        self.profile.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+    pub fn validate_contract(&self) -> ContractResult<()> {
+        let bad = InvalidMemoryQuery;
+        self.profile.validate_contract().map_err(|_| bad)?;
         OrganismId(self.organism_id_raw).validate()?;
         let config = portable_topology_config(self)?;
-        if self.schema_version != PORTABLE_TOPOLOGY_SIDECAR_SCHEMA_VERSION
-            || self.max_bindings_per_kind != MAX_BINDING_REFS as u32
-            || self.concepts.len() > config.max_concepts
-            || self.edges.len() > config.max_edges
-            || self.simplexes.len() > config.max_simplexes
-            || self.gaps.len() > config.max_unresolved_gaps
-            || (self.last_observed_sequence_id_raw == 0) != (self.last_observed_key_digest == [0; 4])
-            || (self.observation_count == 0 && self.last_observed_sequence_id_raw != 0)
-            || (self.observation_count != 0 && self.last_observed_sequence_id_raw == 0)
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+        bail_if!(
+            self.schema_version != PORTABLE_TOPOLOGY_SIDECAR_SCHEMA_VERSION
+                || self.max_bindings_per_kind != MAX_BINDING_REFS as u32
+                || self.concepts.len() > config.max_concepts
+                || self.edges.len() > config.max_edges
+                || self.simplexes.len() > config.max_simplexes
+                || self.gaps.len() > config.max_unresolved_gaps
+                || (self.last_observed_sequence_id_raw == 0) != (self.last_observed_key_digest == [0; 4])
+                || (self.observation_count == 0) != (self.last_observed_sequence_id_raw == 0),
+            bad,
+        );
         if self.last_observed_sequence_id_raw != 0 {
             ExperienceSequenceId(self.last_observed_sequence_id_raw).validate()?;
         }
         let map = topological_map_from_portable(self)?;
-        if map.canonical_digest()? != self.map_digest || self.canonical_digest != self.recompute_canonical_digest()? {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        Ok(())
+        reject_if(
+            map.canonical_digest()? != self.map_digest || self.canonical_digest != self.recompute_canonical_digest()?,
+            bad,
+        )
     }
 }
 
-fn portable_concept(concept: &ConceptCell) -> PortableTopologyConceptV1 {
+fn portable_concept(c: &ConceptCell) -> PortableTopologyConceptV1 {
     PortableTopologyConceptV1 {
-        id_raw: concept.id.raw(),
-        is_summary: concept.is_summary,
-        bindings: portable_bindings(&concept.bindings),
-        observation_count: concept.observation_count,
-        first_tick_raw: concept.first_tick.raw(),
-        last_tick_raw: concept.last_tick.raw(),
-        confidence_bits: portable_topology_bits(concept.confidence.raw()),
-        salience_bits: portable_topology_bits(concept.salience.raw()),
+        id_raw: c.id.raw(),
+        is_summary: c.is_summary,
+        bindings: portable_bindings(&c.bindings),
+        observation_count: c.observation_count,
+        first_tick_raw: c.first_tick.raw(),
+        last_tick_raw: c.last_tick.raw(),
+        confidence_bits: portable_topology_bits(c.confidence.raw()),
+        salience_bits: portable_topology_bits(c.salience.raw()),
     }
 }
 
-fn portable_bindings(bindings: &ConceptBindings) -> PortableTopologyBindingSetV1 {
+fn portable_bindings(b: &ConceptBindings) -> PortableTopologyBindingSetV1 {
     PortableTopologyBindingSetV1 {
-        tracked_object_ids_raw: bindings.objects.iter().map(|value| value.raw()).collect(),
-        word_ids_raw: bindings.words.clone(),
-        drives: bindings
+        tracked_object_ids_raw: b.objects.iter().map(|v| v.raw()).collect(),
+        word_ids_raw: b.words.clone(),
+        drives: b
             .drives
             .iter()
-            .map(|value| PortableTopologyDriveBindingV1 {
-                channel_raw: drive_channel_raw(value.channel),
-                value_bits: portable_topology_bits(value.value),
+            .map(|v| PortableTopologyDriveBindingV1 {
+                channel_raw: drive_channel_raw(v.channel),
+                value_bits: portable_topology_bits(v.value),
             })
             .collect(),
-        actions: bindings
+        actions: b
             .actions
             .iter()
-            .map(|value| PortableTopologyActionBindingV1 {
-                action_id_raw: value.action_id.raw(),
-                action_kind_raw: value.kind.raw(),
-                confidence_bits: portable_topology_bits(value.confidence.raw()),
+            .map(|v| PortableTopologyActionBindingV1 {
+                action_id_raw: v.action_id.raw(),
+                action_kind_raw: v.kind.raw(),
+                confidence_bits: portable_topology_bits(v.confidence.raw()),
             })
             .collect(),
-        action_families_raw: bindings.action_families.iter().map(|value| value.raw()).collect(),
-        location_bits: bindings
+        action_families_raw: b.action_families.iter().map(|v| v.raw()).collect(),
+        location_bits: b
             .locations
             .iter()
-            .map(|value| {
-                [portable_topology_bits(value.x), portable_topology_bits(value.y), portable_topology_bits(value.z)]
-            })
+            .map(|v| [portable_topology_bits(v.x), portable_topology_bits(v.y), portable_topology_bits(v.z)])
             .collect(),
-        agent_ids_raw: bindings.agents.iter().map(|value| value.raw()).collect(),
-        semantic_concept_ids_raw: bindings.semantic_refs.iter().map(|value| value.raw()).collect(),
-        cluster_ids_raw: bindings.cluster_refs.iter().map(|value| value.raw()).collect(),
-        affordance_bits_raw: bindings.affordances.raw(),
-        mean_valence_bits: portable_topology_bits(bindings.emotions.mean_valence.raw()),
-        mean_prediction_error_bits: portable_topology_bits(bindings.emotions.mean_prediction_error.raw()),
-        emotion_observation_count: bindings.emotions.observation_count,
+        agent_ids_raw: b.agents.iter().map(|v| v.raw()).collect(),
+        semantic_concept_ids_raw: b.semantic_refs.iter().map(|v| v.raw()).collect(),
+        cluster_ids_raw: b.cluster_refs.iter().map(|v| v.raw()).collect(),
+        affordance_bits_raw: b.affordances.raw(),
+        mean_valence_bits: portable_topology_bits(b.emotions.mean_valence.raw()),
+        mean_prediction_error_bits: portable_topology_bits(b.emotions.mean_prediction_error.raw()),
+        emotion_observation_count: b.emotions.observation_count,
     }
 }
 
-fn portable_edge(edge: &CognitiveEdge) -> PortableTopologyEdgeV1 {
+fn portable_edge(e: &CognitiveEdge) -> PortableTopologyEdgeV1 {
     PortableTopologyEdgeV1 {
-        id_raw: edge.id.raw(),
-        from_raw: edge.from.raw(),
-        to_raw: edge.to.raw(),
-        relation_raw: edge_relation_raw(edge.relation),
-        strength_bits: portable_topology_bits(edge.strength.raw()),
-        evidence_count: edge.evidence_count,
-        first_tick_raw: edge.first_tick.raw(),
-        last_tick_raw: edge.last_tick.raw(),
-        confidence_bits: portable_topology_bits(edge.confidence.raw()),
+        id_raw: e.id.raw(),
+        from_raw: e.from.raw(),
+        to_raw: e.to.raw(),
+        relation_raw: edge_relation_raw(e.relation),
+        strength_bits: portable_topology_bits(e.strength.raw()),
+        evidence_count: e.evidence_count,
+        first_tick_raw: e.first_tick.raw(),
+        last_tick_raw: e.last_tick.raw(),
+        confidence_bits: portable_topology_bits(e.confidence.raw()),
     }
 }
 
-fn portable_simplex(simplex: &CognitiveSimplex) -> PortableTopologySimplexV1 {
+fn portable_simplex(s: &CognitiveSimplex) -> PortableTopologySimplexV1 {
     PortableTopologySimplexV1 {
-        id_raw: simplex.id.raw(),
-        concept_ids_raw: simplex.concept_ids.iter().map(|value| value.raw()).collect(),
-        observation_count: simplex.observation_count,
-        mean_valence_bits: portable_topology_bits(simplex.mean_valence.raw()),
-        mean_prediction_error_bits: portable_topology_bits(simplex.mean_prediction_error.raw()),
-        salience_bits: portable_topology_bits(simplex.salience.raw()),
-        first_tick_raw: simplex.first_tick.raw(),
-        last_tick_raw: simplex.last_tick.raw(),
+        id_raw: s.id.raw(),
+        concept_ids_raw: s.concept_ids.iter().map(|v| v.raw()).collect(),
+        observation_count: s.observation_count,
+        mean_valence_bits: portable_topology_bits(s.mean_valence.raw()),
+        mean_prediction_error_bits: portable_topology_bits(s.mean_prediction_error.raw()),
+        salience_bits: portable_topology_bits(s.salience.raw()),
+        first_tick_raw: s.first_tick.raw(),
+        last_tick_raw: s.last_tick.raw(),
     }
 }
 
-fn portable_gap(gap: &UnresolvedGap) -> PortableTopologyGapV1 {
+fn portable_gap(g: &UnresolvedGap) -> PortableTopologyGapV1 {
     PortableTopologyGapV1 {
-        id_raw: gap.id.raw(),
-        source_concept_ids_raw: gap.source_concepts.iter().map(|value| value.raw()).collect(),
-        contradiction_raw: contradiction_raw(gap.contradiction_type),
-        prediction_error_bits: portable_topology_bits(gap.prediction_error.raw()),
-        curiosity_voltage_bits: portable_topology_bits(gap.curiosity_voltage.raw()),
-        salience_bits: portable_topology_bits(gap.salience.raw()),
-        first_tick_raw: gap.first_tick.raw(),
-        last_tick_raw: gap.last_tick.raw(),
-        confidence_bits: portable_topology_bits(gap.confidence.raw()),
-        status_raw: gap_status_raw(gap.status),
+        id_raw: g.id.raw(),
+        source_concept_ids_raw: g.source_concepts.iter().map(|v| v.raw()).collect(),
+        contradiction_raw: contradiction_raw(g.contradiction_type),
+        prediction_error_bits: portable_topology_bits(g.prediction_error.raw()),
+        curiosity_voltage_bits: portable_topology_bits(g.curiosity_voltage.raw()),
+        salience_bits: portable_topology_bits(g.salience.raw()),
+        first_tick_raw: g.first_tick.raw(),
+        last_tick_raw: g.last_tick.raw(),
+        confidence_bits: portable_topology_bits(g.confidence.raw()),
+        status_raw: gap_status_raw(g.status),
     }
 }
 
-fn topological_map_from_portable(
-    asset: &PortableTopologySidecarAssetV1,
-) -> Result<TopologicalMap, ScaffoldContractError> {
+fn topological_map_from_portable(asset: &PortableTopologySidecarAssetV1) -> ContractResult<TopologicalMap> {
     let config = portable_topology_config(asset)?;
     let concepts = asset.concepts.iter().map(domain_concept).collect::<Result<Vec<_>, _>>()?;
     let edges = asset.edges.iter().map(domain_edge).collect::<Result<Vec<_>, _>>()?;
     let simplexes = asset.simplexes.iter().map(domain_simplex).collect::<Result<Vec<_>, _>>()?;
     let unresolved_gaps = asset.gaps.iter().map(domain_gap).collect::<Result<Vec<_>, _>>()?;
-    ensure_unique_raw(concepts.iter().map(|value| value.id.raw()))?;
-    ensure_unique_raw(edges.iter().map(|value| value.id.raw()))?;
-    ensure_unique_raw(simplexes.iter().map(|value| value.id.raw()))?;
-    ensure_unique_raw(unresolved_gaps.iter().map(|value| value.id.raw()))?;
+    ensure_unique_raw(concepts.iter().map(|v| v.id.raw()))?;
+    ensure_unique_raw(edges.iter().map(|v| v.id.raw()))?;
+    ensure_unique_raw(simplexes.iter().map(|v| v.id.raw()))?;
+    ensure_unique_raw(unresolved_gaps.iter().map(|v| v.id.raw()))?;
     let map = TopologicalMap {
         config,
         concepts,
@@ -2365,173 +2030,159 @@ fn topological_map_from_portable(
         next_simplex_id: asset.next_simplex_id_raw,
         next_gap_id: asset.next_gap_id_raw,
     };
-    map.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+    map.validate_contract().map_err(|_| InvalidMemoryQuery)?;
     Ok(map)
 }
 
-fn domain_concept(value: &PortableTopologyConceptV1) -> Result<ConceptCell, ScaffoldContractError> {
-    let concept = ConceptCell {
-        id: ConceptCellId(value.id_raw),
-        bindings: domain_bindings(&value.bindings)?,
-        is_summary: value.is_summary,
-        observation_count: value.observation_count,
-        first_tick: Tick::new(value.first_tick_raw),
-        last_tick: Tick::new(value.last_tick_raw),
-        confidence: Confidence::new(portable_topology_float(value.confidence_bits)?)?,
-        salience: NormalizedScalar::new(portable_topology_float(value.salience_bits)?)?,
+fn domain_concept(v: &PortableTopologyConceptV1) -> ContractResult<ConceptCell> {
+    let c = ConceptCell {
+        id: ConceptCellId(v.id_raw),
+        bindings: domain_bindings(&v.bindings)?,
+        is_summary: v.is_summary,
+        observation_count: v.observation_count,
+        first_tick: Tick::new(v.first_tick_raw),
+        last_tick: Tick::new(v.last_tick_raw),
+        confidence: Confidence::new(portable_topology_float(v.confidence_bits)?)?,
+        salience: NormalizedScalar::new(portable_topology_float(v.salience_bits)?)?,
     };
-    concept.validate_contract()?;
-    Ok(concept)
+    c.validate_contract()?;
+    Ok(c)
 }
 
-fn domain_bindings(value: &PortableTopologyBindingSetV1) -> Result<ConceptBindings, ScaffoldContractError> {
-    if value.affordance_bits_raw & !0x03ff != 0 {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
-    ensure_unique_raw(value.tracked_object_ids_raw.iter().copied())?;
-    ensure_unique_raw(value.word_ids_raw.iter().copied().map(u64::from))?;
-    ensure_unique_raw(value.agent_ids_raw.iter().copied())?;
-    ensure_unique_raw(value.semantic_concept_ids_raw.iter().copied())?;
-    ensure_unique_raw(value.cluster_ids_raw.iter().copied())?;
+fn domain_bindings(v: &PortableTopologyBindingSetV1) -> ContractResult<ConceptBindings> {
+    bail_if!(v.affordance_bits_raw & !0x03ff != 0, InvalidMemoryQuery);
+    ensure_unique_raw(v.tracked_object_ids_raw.iter().copied())?;
+    ensure_unique_raw(v.word_ids_raw.iter().copied().map(u64::from))?;
+    ensure_unique_raw(v.agent_ids_raw.iter().copied())?;
+    ensure_unique_raw(v.semantic_concept_ids_raw.iter().copied())?;
+    ensure_unique_raw(v.cluster_ids_raw.iter().copied())?;
     let bindings = ConceptBindings {
-        objects: value.tracked_object_ids_raw.iter().copied().map(TrackedObjectId).collect(),
-        words: value.word_ids_raw.clone(),
-        drives: value
+        objects: v.tracked_object_ids_raw.iter().copied().map(TrackedObjectId).collect(),
+        words: v.word_ids_raw.clone(),
+        drives: v
             .drives
             .iter()
-            .map(|drive| {
+            .map(|d| {
                 Ok(DriveBinding {
-                    channel: drive_channel_from_raw(drive.channel_raw)?,
-                    value: portable_topology_float(drive.value_bits)?,
+                    channel: drive_channel_from_raw(d.channel_raw)?,
+                    value: portable_topology_float(d.value_bits)?,
                 })
             })
-            .collect::<Result<Vec<_>, ScaffoldContractError>>()?,
-        actions: value
+            .collect::<Result<Vec<_>, ContractError>>()?,
+        actions: v
             .actions
             .iter()
-            .map(|action| {
+            .map(|a| {
                 Ok(ActionObservationFact {
-                    action_id: ActionId(action.action_id_raw),
-                    kind: ActionKind::try_from_raw(action.action_kind_raw)?,
-                    confidence: Confidence::new(portable_topology_float(action.confidence_bits)?)?,
+                    action_id: ActionId(a.action_id_raw),
+                    kind: ActionKind::try_from_raw(a.action_kind_raw)?,
+                    confidence: Confidence::new(portable_topology_float(a.confidence_bits)?)?,
                 })
             })
-            .collect::<Result<Vec<_>, ScaffoldContractError>>()?,
-        action_families: value
+            .collect::<Result<Vec<_>, ContractError>>()?,
+        action_families: v
             .action_families_raw
             .iter()
             .copied()
             .map(CandidateActionFamily::try_from_raw)
             .collect::<Result<Vec<_>, _>>()?,
         emotions: EmotionValenceSummary {
-            mean_valence: SignedValence::new(portable_topology_float(value.mean_valence_bits)?)?,
-            mean_prediction_error: NormalizedScalar::new(portable_topology_float(value.mean_prediction_error_bits)?)?,
-            observation_count: value.emotion_observation_count,
+            mean_valence: SignedValence::new(portable_topology_float(v.mean_valence_bits)?)?,
+            mean_prediction_error: NormalizedScalar::new(portable_topology_float(v.mean_prediction_error_bits)?)?,
+            observation_count: v.emotion_observation_count,
         },
-        locations: value
+        locations: v
             .location_bits
             .iter()
-            .map(|bits| {
+            .map(|b| {
                 Ok(Vec3f::new(
-                    portable_topology_float(bits[0])?,
-                    portable_topology_float(bits[1])?,
-                    portable_topology_float(bits[2])?,
+                    portable_topology_float(b[0])?,
+                    portable_topology_float(b[1])?,
+                    portable_topology_float(b[2])?,
                 ))
             })
-            .collect::<Result<Vec<_>, ScaffoldContractError>>()?,
-        agents: value.agent_ids_raw.iter().copied().map(OrganismId).collect(),
-        affordances: AffordanceBits(value.affordance_bits_raw),
-        semantic_refs: value.semantic_concept_ids_raw.iter().copied().map(ConceptCellId).collect(),
-        cluster_refs: value.cluster_ids_raw.iter().copied().map(GaussianClusterId).collect(),
+            .collect::<Result<Vec<_>, ContractError>>()?,
+        agents: v.agent_ids_raw.iter().copied().map(OrganismId).collect(),
+        affordances: AffordanceBits(v.affordance_bits_raw),
+        semantic_refs: v.semantic_concept_ids_raw.iter().copied().map(ConceptCellId).collect(),
+        cluster_refs: v.cluster_ids_raw.iter().copied().map(GaussianClusterId).collect(),
     };
     bindings.validate_contract()?;
     Ok(bindings)
 }
 
-fn domain_edge(value: &PortableTopologyEdgeV1) -> Result<CognitiveEdge, ScaffoldContractError> {
-    let edge = CognitiveEdge {
-        id: CognitiveEdgeId(value.id_raw),
-        from: ConceptCellId(value.from_raw),
-        to: ConceptCellId(value.to_raw),
-        relation: edge_relation_from_raw(value.relation_raw)?,
-        strength: NormalizedScalar::new(portable_topology_float(value.strength_bits)?)?,
-        evidence_count: value.evidence_count,
-        first_tick: Tick::new(value.first_tick_raw),
-        last_tick: Tick::new(value.last_tick_raw),
-        confidence: Confidence::new(portable_topology_float(value.confidence_bits)?)?,
+fn domain_edge(v: &PortableTopologyEdgeV1) -> ContractResult<CognitiveEdge> {
+    let e = CognitiveEdge {
+        id: CognitiveEdgeId(v.id_raw),
+        from: ConceptCellId(v.from_raw),
+        to: ConceptCellId(v.to_raw),
+        relation: edge_relation_from_raw(v.relation_raw)?,
+        strength: NormalizedScalar::new(portable_topology_float(v.strength_bits)?)?,
+        evidence_count: v.evidence_count,
+        first_tick: Tick::new(v.first_tick_raw),
+        last_tick: Tick::new(v.last_tick_raw),
+        confidence: Confidence::new(portable_topology_float(v.confidence_bits)?)?,
     };
-    edge.validate_contract()?;
-    Ok(edge)
+    e.validate_contract()?;
+    Ok(e)
 }
 
-fn domain_simplex(value: &PortableTopologySimplexV1) -> Result<CognitiveSimplex, ScaffoldContractError> {
-    ensure_unique_raw(value.concept_ids_raw.iter().copied())?;
-    let simplex = CognitiveSimplex {
-        id: CognitiveSimplexId(value.id_raw),
-        concept_ids: value.concept_ids_raw.iter().copied().map(ConceptCellId).collect(),
-        observation_count: value.observation_count,
-        mean_valence: SignedValence::new(portable_topology_float(value.mean_valence_bits)?)?,
-        mean_prediction_error: NormalizedScalar::new(portable_topology_float(value.mean_prediction_error_bits)?)?,
-        salience: NormalizedScalar::new(portable_topology_float(value.salience_bits)?)?,
-        first_tick: Tick::new(value.first_tick_raw),
-        last_tick: Tick::new(value.last_tick_raw),
+fn domain_simplex(v: &PortableTopologySimplexV1) -> ContractResult<CognitiveSimplex> {
+    ensure_unique_raw(v.concept_ids_raw.iter().copied())?;
+    let s = CognitiveSimplex {
+        id: CognitiveSimplexId(v.id_raw),
+        concept_ids: v.concept_ids_raw.iter().copied().map(ConceptCellId).collect(),
+        observation_count: v.observation_count,
+        mean_valence: SignedValence::new(portable_topology_float(v.mean_valence_bits)?)?,
+        mean_prediction_error: NormalizedScalar::new(portable_topology_float(v.mean_prediction_error_bits)?)?,
+        salience: NormalizedScalar::new(portable_topology_float(v.salience_bits)?)?,
+        first_tick: Tick::new(v.first_tick_raw),
+        last_tick: Tick::new(v.last_tick_raw),
     };
-    simplex.validate_contract()?;
-    Ok(simplex)
+    s.validate_contract()?;
+    Ok(s)
 }
 
-fn domain_gap(value: &PortableTopologyGapV1) -> Result<UnresolvedGap, ScaffoldContractError> {
-    ensure_unique_raw(value.source_concept_ids_raw.iter().copied())?;
-    let gap = UnresolvedGap {
-        id: UnresolvedGapId(value.id_raw),
-        source_concepts: value.source_concept_ids_raw.iter().copied().map(ConceptCellId).collect(),
-        contradiction_type: contradiction_from_raw(value.contradiction_raw)?,
-        prediction_error: NormalizedScalar::new(portable_topology_float(value.prediction_error_bits)?)?,
-        curiosity_voltage: NormalizedScalar::new(portable_topology_float(value.curiosity_voltage_bits)?)?,
-        salience: NormalizedScalar::new(portable_topology_float(value.salience_bits)?)?,
-        first_tick: Tick::new(value.first_tick_raw),
-        last_tick: Tick::new(value.last_tick_raw),
-        confidence: Confidence::new(portable_topology_float(value.confidence_bits)?)?,
-        status: gap_status_from_raw(value.status_raw)?,
+fn domain_gap(v: &PortableTopologyGapV1) -> ContractResult<UnresolvedGap> {
+    ensure_unique_raw(v.source_concept_ids_raw.iter().copied())?;
+    let g = UnresolvedGap {
+        id: UnresolvedGapId(v.id_raw),
+        source_concepts: v.source_concept_ids_raw.iter().copied().map(ConceptCellId).collect(),
+        contradiction_type: contradiction_from_raw(v.contradiction_raw)?,
+        prediction_error: NormalizedScalar::new(portable_topology_float(v.prediction_error_bits)?)?,
+        curiosity_voltage: NormalizedScalar::new(portable_topology_float(v.curiosity_voltage_bits)?)?,
+        salience: NormalizedScalar::new(portable_topology_float(v.salience_bits)?)?,
+        first_tick: Tick::new(v.first_tick_raw),
+        last_tick: Tick::new(v.last_tick_raw),
+        confidence: Confidence::new(portable_topology_float(v.confidence_bits)?)?,
+        status: gap_status_from_raw(v.status_raw)?,
     };
-    gap.validate_contract()?;
-    Ok(gap)
+    g.validate_contract()?;
+    Ok(g)
 }
 
-fn portable_topology_config(
-    asset: &PortableTopologySidecarAssetV1,
-) -> Result<TopologicalMapConfig, ScaffoldContractError> {
+fn portable_topology_config(asset: &PortableTopologySidecarAssetV1) -> ContractResult<TopologicalMapConfig> {
+    let to_usize = |n: u32| usize::try_from(n).map_err(|_| InvalidMemoryQuery);
     let config = TopologicalMapConfig {
-        max_concepts: usize::try_from(asset.max_concepts).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
-        max_edges: usize::try_from(asset.max_edges).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
-        max_simplexes: usize::try_from(asset.max_simplexes).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
-        max_unresolved_gaps: usize::try_from(asset.max_unresolved_gaps)
-            .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
+        max_concepts: to_usize(asset.max_concepts)?,
+        max_edges: to_usize(asset.max_edges)?,
+        max_simplexes: to_usize(asset.max_simplexes)?,
+        max_unresolved_gaps: to_usize(asset.max_unresolved_gaps)?,
         edge_decay_per_tick: NormalizedScalar::new(portable_topology_float(asset.edge_decay_bits)?)?,
     };
-    config.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+    config.validate_contract().map_err(|_| InvalidMemoryQuery)?;
     Ok(config)
 }
 
-fn ensure_unique_raw<I>(values: I) -> Result<(), ScaffoldContractError>
-where
-    I: IntoIterator<Item = u64>,
-{
-    let mut seen = std::collections::BTreeSet::new();
-    if values.into_iter().all(|value| seen.insert(value)) {
-        Ok(())
-    } else {
-        Err(ScaffoldContractError::InvalidMemoryQuery)
-    }
+fn ensure_unique_raw(values: impl IntoIterator<Item = u64>) -> ContractResult<()> {
+    let mut seen = BTreeSet::new();
+    reject_if(!values.into_iter().all(|v| seen.insert(v)), InvalidMemoryQuery)
 }
 
-fn portable_topology_float(bits: u32) -> Result<f32, ScaffoldContractError> {
+fn portable_topology_float(bits: u32) -> ContractResult<f32> {
     let value = f32::from_bits(bits);
-    if value.is_finite() && bits != (-0.0_f32).to_bits() {
-        Ok(value)
-    } else {
-        Err(ScaffoldContractError::InvalidMemoryQuery)
-    }
+    bail_if!(!value.is_finite() || bits == (-0.0_f32).to_bits(), InvalidMemoryQuery);
+    Ok(value)
 }
 
 fn portable_topology_bits(value: f32) -> u32 {
@@ -2539,110 +2190,6 @@ fn portable_topology_bits(value: f32) -> u32 {
         0.0_f32.to_bits()
     } else {
         value.to_bits()
-    }
-}
-
-fn drive_channel_raw(value: DriveChannel) -> u8 {
-    match value {
-        DriveChannel::Hunger => 1,
-        DriveChannel::Fatigue => 2,
-        DriveChannel::Fear => 3,
-        DriveChannel::Pain => 4,
-        DriveChannel::Loneliness => 5,
-        DriveChannel::Curiosity => 6,
-        DriveChannel::BrainAtp => 7,
-        DriveChannel::TemperatureStress => 8,
-        DriveChannel::ReproductiveDrive => 9,
-        DriveChannel::Extension0 => 10,
-        DriveChannel::Extension1 => 11,
-    }
-}
-
-fn drive_channel_from_raw(value: u8) -> Result<DriveChannel, ScaffoldContractError> {
-    match value {
-        1 => Ok(DriveChannel::Hunger),
-        2 => Ok(DriveChannel::Fatigue),
-        3 => Ok(DriveChannel::Fear),
-        4 => Ok(DriveChannel::Pain),
-        5 => Ok(DriveChannel::Loneliness),
-        6 => Ok(DriveChannel::Curiosity),
-        7 => Ok(DriveChannel::BrainAtp),
-        8 => Ok(DriveChannel::TemperatureStress),
-        9 => Ok(DriveChannel::ReproductiveDrive),
-        10 => Ok(DriveChannel::Extension0),
-        11 => Ok(DriveChannel::Extension1),
-        _ => Err(ScaffoldContractError::InvalidMemoryQuery),
-    }
-}
-
-fn edge_relation_raw(value: EdgeRelationKind) -> u16 {
-    match value {
-        EdgeRelationKind::Predicts => 1,
-        EdgeRelationKind::Causes => 2,
-        EdgeRelationKind::SatisfiesDrive => 3,
-        EdgeRelationKind::BelongsTo => 4,
-        EdgeRelationKind::SociallyLiked => 5,
-        EdgeRelationKind::SociallyFeared => 6,
-        EdgeRelationKind::Contradicts => 7,
-        EdgeRelationKind::CoOccurs => 8,
-        EdgeRelationKind::Enables => 9,
-        EdgeRelationKind::Blocks => 10,
-        EdgeRelationKind::TeacherLabels => 11,
-    }
-}
-
-fn edge_relation_from_raw(value: u16) -> Result<EdgeRelationKind, ScaffoldContractError> {
-    match value {
-        1 => Ok(EdgeRelationKind::Predicts),
-        2 => Ok(EdgeRelationKind::Causes),
-        3 => Ok(EdgeRelationKind::SatisfiesDrive),
-        4 => Ok(EdgeRelationKind::BelongsTo),
-        5 => Ok(EdgeRelationKind::SociallyLiked),
-        6 => Ok(EdgeRelationKind::SociallyFeared),
-        7 => Ok(EdgeRelationKind::Contradicts),
-        8 => Ok(EdgeRelationKind::CoOccurs),
-        9 => Ok(EdgeRelationKind::Enables),
-        10 => Ok(EdgeRelationKind::Blocks),
-        11 => Ok(EdgeRelationKind::TeacherLabels),
-        _ => Err(ScaffoldContractError::InvalidMemoryQuery),
-    }
-}
-
-fn contradiction_raw(value: ContradictionType) -> u16 {
-    match value {
-        ContradictionType::OutcomeContradiction => 1,
-        ContradictionType::PredictionError => 2,
-        ContradictionType::TeacherLabelConflict => 3,
-        ContradictionType::SocialValenceConflict => 4,
-    }
-}
-
-fn contradiction_from_raw(value: u16) -> Result<ContradictionType, ScaffoldContractError> {
-    match value {
-        1 => Ok(ContradictionType::OutcomeContradiction),
-        2 => Ok(ContradictionType::PredictionError),
-        3 => Ok(ContradictionType::TeacherLabelConflict),
-        4 => Ok(ContradictionType::SocialValenceConflict),
-        _ => Err(ScaffoldContractError::InvalidMemoryQuery),
-    }
-}
-
-fn gap_status_raw(value: GapResolutionStatus) -> u16 {
-    match value {
-        GapResolutionStatus::Open => 1,
-        GapResolutionStatus::BiasingCuriosity => 2,
-        GapResolutionStatus::Resolved => 3,
-        GapResolutionStatus::Dismissed => 4,
-    }
-}
-
-fn gap_status_from_raw(value: u16) -> Result<GapResolutionStatus, ScaffoldContractError> {
-    match value {
-        1 => Ok(GapResolutionStatus::Open),
-        2 => Ok(GapResolutionStatus::BiasingCuriosity),
-        3 => Ok(GapResolutionStatus::Resolved),
-        4 => Ok(GapResolutionStatus::Dismissed),
-        _ => Err(ScaffoldContractError::InvalidMemoryQuery),
     }
 }
 
@@ -2671,13 +2218,13 @@ fn rejected_topology_receipt(
     }
 }
 
-fn clear_identity_specific_bindings(bindings: &mut ConceptBindings) {
-    bindings.objects.clear();
-    bindings.words.clear();
-    bindings.locations.clear();
-    bindings.agents.clear();
-    bindings.semantic_refs.clear();
-    bindings.cluster_refs.clear();
+fn clear_identity_specific_bindings(b: &mut ConceptBindings) {
+    b.objects.clear();
+    b.words.clear();
+    b.locations.clear();
+    b.agents.clear();
+    b.semantic_refs.clear();
+    b.cluster_refs.clear();
 }
 
 fn push_degradation(degradations: &mut Vec<TopologyDegradationKind>, degradation: TopologyDegradationKind) {
@@ -2690,113 +2237,71 @@ fn q16(value: f32) -> u16 {
     (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16
 }
 
-fn encode_concept(builder: &mut CanonicalDigestBuilder, concept: &ConceptCell) -> Result<(), ScaffoldContractError> {
-    builder.write_u64(concept.id.raw());
-    builder.write_bool(concept.is_summary);
-    builder.write_u32(concept.observation_count);
-    builder.write_u64(concept.first_tick.raw());
-    builder.write_u64(concept.last_tick.raw());
-    builder.write_f32(concept.confidence.raw())?;
-    builder.write_f32(concept.salience.raw())?;
-    encode_bindings(builder, &concept.bindings)
+fn write_u64_iter(b: &mut CanonicalDigestBuilder, len: usize, iter: impl Iterator<Item = u64>) {
+    b.write_sequence_len(len);
+    for v in iter {
+        b.write_u64(v);
+    }
 }
 
-fn encode_bindings(
-    builder: &mut CanonicalDigestBuilder,
-    bindings: &ConceptBindings,
-) -> Result<(), ScaffoldContractError> {
-    builder.write_sequence_len(bindings.objects.len());
-    for value in &bindings.objects {
-        builder.write_u64(value.raw());
-    }
-    builder.write_sequence_len(bindings.words.len());
-    for value in &bindings.words {
-        builder.write_u32(*value);
-    }
-    builder.write_sequence_len(bindings.drives.len());
-    for value in &bindings.drives {
-        builder.write_u8(value.channel as u8);
-        builder.write_f32(value.value)?;
-    }
-    builder.write_sequence_len(bindings.actions.len());
-    for value in &bindings.actions {
-        builder.write_u32(value.action_id.raw());
-        builder.write_u8(value.kind as u8);
-        builder.write_f32(value.confidence.raw())?;
-    }
-    builder.write_sequence_len(bindings.action_families.len());
-    for value in &bindings.action_families {
-        builder.write_u8(value.raw());
-    }
-    builder.write_f32(bindings.emotions.mean_valence.raw())?;
-    builder.write_f32(bindings.emotions.mean_prediction_error.raw())?;
-    builder.write_u32(bindings.emotions.observation_count);
-    builder.write_sequence_len(bindings.locations.len());
-    for value in &bindings.locations {
-        builder.write_f32(value.x)?;
-        builder.write_f32(value.y)?;
-        builder.write_f32(value.z)?;
-    }
-    builder.write_sequence_len(bindings.agents.len());
-    for value in &bindings.agents {
-        builder.write_u64(value.raw());
-    }
-    builder.write_u32(bindings.affordances.raw());
-    builder.write_sequence_len(bindings.semantic_refs.len());
-    for value in &bindings.semantic_refs {
-        builder.write_u64(value.raw());
-    }
-    builder.write_sequence_len(bindings.cluster_refs.len());
-    for value in &bindings.cluster_refs {
-        builder.write_u64(value.raw());
-    }
+fn encode_concept(b: &mut CanonicalDigestBuilder, c: &ConceptCell) -> ContractResult<()> {
+    b.write_u64(c.id.raw());
+    b.write_bool(c.is_summary);
+    b.write_u32(c.observation_count);
+    b.write_u64s(&[c.first_tick.raw(), c.last_tick.raw()]);
+    b.write_f32s(&[c.confidence.raw(), c.salience.raw()])?;
+    encode_bindings(b, &c.bindings)
+}
+
+fn encode_bindings(b: &mut CanonicalDigestBuilder, bindings: &ConceptBindings) -> ContractResult<()> {
+    write_u64_iter(b, bindings.objects.len(), bindings.objects.iter().map(|v| v.raw()));
+    b.write_u32_seq(&bindings.words);
+    b.try_write_seq(&bindings.drives, |b, v| {
+        b.write_u8(v.channel as u8);
+        b.write_f32(v.value)
+    })?;
+    b.try_write_seq(&bindings.actions, |b, v| {
+        b.write_u32(v.action_id.raw());
+        b.write_u8(v.kind as u8);
+        b.write_f32(v.confidence.raw())
+    })?;
+    b.write_seq(&bindings.action_families, |b, v| b.write_u8(v.raw()));
+    b.write_f32s(&[bindings.emotions.mean_valence.raw(), bindings.emotions.mean_prediction_error.raw()])?;
+    b.write_u32(bindings.emotions.observation_count);
+    b.try_write_seq(&bindings.locations, |b, v| b.write_f32s(&[v.x, v.y, v.z]))?;
+    write_u64_iter(b, bindings.agents.len(), bindings.agents.iter().map(|v| v.raw()));
+    b.write_u32(bindings.affordances.raw());
+    write_u64_iter(b, bindings.semantic_refs.len(), bindings.semantic_refs.iter().map(|v| v.raw()));
+    write_u64_iter(b, bindings.cluster_refs.len(), bindings.cluster_refs.iter().map(|v| v.raw()));
     Ok(())
 }
 
-fn encode_edge(builder: &mut CanonicalDigestBuilder, edge: &CognitiveEdge) -> Result<(), ScaffoldContractError> {
-    builder.write_u64(edge.id.raw());
-    builder.write_u64(edge.from.raw());
-    builder.write_u64(edge.to.raw());
-    builder.write_u8(edge.relation as u8);
-    builder.write_f32(edge.strength.raw())?;
-    builder.write_u32(edge.evidence_count);
-    builder.write_u64(edge.first_tick.raw());
-    builder.write_u64(edge.last_tick.raw());
-    builder.write_f32(edge.confidence.raw())
+fn encode_edge(b: &mut CanonicalDigestBuilder, e: &CognitiveEdge) -> ContractResult<()> {
+    b.write_u64s(&[e.id.raw(), e.from.raw(), e.to.raw()]);
+    b.write_u8(e.relation as u8);
+    b.write_f32(e.strength.raw())?;
+    b.write_u32(e.evidence_count);
+    b.write_u64s(&[e.first_tick.raw(), e.last_tick.raw()]);
+    b.write_f32(e.confidence.raw())
 }
 
-fn encode_simplex(
-    builder: &mut CanonicalDigestBuilder,
-    simplex: &CognitiveSimplex,
-) -> Result<(), ScaffoldContractError> {
-    builder.write_u64(simplex.id.raw());
-    builder.write_sequence_len(simplex.concept_ids.len());
-    for value in &simplex.concept_ids {
-        builder.write_u64(value.raw());
-    }
-    builder.write_u32(simplex.observation_count);
-    builder.write_f32(simplex.mean_valence.raw())?;
-    builder.write_f32(simplex.mean_prediction_error.raw())?;
-    builder.write_f32(simplex.salience.raw())?;
-    builder.write_u64(simplex.first_tick.raw());
-    builder.write_u64(simplex.last_tick.raw());
+fn encode_simplex(b: &mut CanonicalDigestBuilder, s: &CognitiveSimplex) -> ContractResult<()> {
+    b.write_u64(s.id.raw());
+    write_u64_iter(b, s.concept_ids.len(), s.concept_ids.iter().map(|v| v.raw()));
+    b.write_u32(s.observation_count);
+    b.write_f32s(&[s.mean_valence.raw(), s.mean_prediction_error.raw(), s.salience.raw()])?;
+    b.write_u64s(&[s.first_tick.raw(), s.last_tick.raw()]);
     Ok(())
 }
 
-fn encode_gap(builder: &mut CanonicalDigestBuilder, gap: &UnresolvedGap) -> Result<(), ScaffoldContractError> {
-    builder.write_u64(gap.id.raw());
-    builder.write_sequence_len(gap.source_concepts.len());
-    for value in &gap.source_concepts {
-        builder.write_u64(value.raw());
-    }
-    builder.write_u8(gap.contradiction_type as u8);
-    builder.write_f32(gap.prediction_error.raw())?;
-    builder.write_f32(gap.curiosity_voltage.raw())?;
-    builder.write_f32(gap.salience.raw())?;
-    builder.write_u64(gap.first_tick.raw());
-    builder.write_u64(gap.last_tick.raw());
-    builder.write_f32(gap.confidence.raw())?;
-    builder.write_u8(gap.status as u8);
+fn encode_gap(b: &mut CanonicalDigestBuilder, g: &UnresolvedGap) -> ContractResult<()> {
+    b.write_u64(g.id.raw());
+    write_u64_iter(b, g.source_concepts.len(), g.source_concepts.iter().map(|v| v.raw()));
+    b.write_u8(g.contradiction_type as u8);
+    b.write_f32s(&[g.prediction_error.raw(), g.curiosity_voltage.raw(), g.salience.raw()])?;
+    b.write_u64s(&[g.first_tick.raw(), g.last_tick.raw()]);
+    b.write_f32(g.confidence.raw())?;
+    b.write_u8(g.status as u8);
     Ok(())
 }
 
@@ -2804,76 +2309,65 @@ fn primary_signature(patch: &ExperiencePatch) -> ConceptSignature {
     patch
         .decision()
         .episodic_key()
-        .and_then(|key| key.query().tracked_object_id())
+        .and_then(|k| k.query().tracked_object_id())
         .map(ConceptSignature::TrackedObject)
         .or_else(|| first_heard_word(patch).map(ConceptSignature::Word))
         .unwrap_or_else(|| ConceptSignature::Sequence(patch.header().sequence_id.raw()))
 }
 
 fn first_heard_word(patch: &ExperiencePatch) -> Option<u32> {
-    patch
-        .pre_action()
-        .sensory()
-        .context_streams
+    let s = patch.pre_action().sensory();
+    s.context_streams
         .vocal_tokens
         .iter()
+        .chain(&s.language_context.heard_tokens)
         .flatten()
-        .map(|token| token.token_id)
-        .chain(patch.pre_action().sensory().language_context.heard_tokens.iter().flatten().map(|token| token.token_id))
-        .find(|token_id| *token_id != 0)
+        .map(|t| t.token_id)
+        .find(|&id| id != 0)
 }
 
-fn bindings_from_patch(patch: &ExperiencePatch) -> Result<TopologyObservationBindings, ScaffoldContractError> {
-    let mut primary_bindings = ConceptBindings::default();
-    let mut action_bindings = ConceptBindings::default();
-    let pre = patch.pre_action();
-    let decision = patch.decision();
-    let outcome = patch.outcome();
+fn bindings_from_patch(patch: &ExperiencePatch) -> ContractResult<TopologyObservationBindings> {
+    let (mut primary_bindings, mut action_bindings) = (ConceptBindings::default(), ConceptBindings::default());
+    let (pre, decision, outcome) = (patch.pre_action(), patch.decision(), patch.outcome());
     let action = ActionObservationFact {
         action_id: decision.selected_action.action_id,
         kind: decision.selected_action.kind,
         confidence: decision.selected_action.confidence,
     };
-    primary_bindings.actions.push(action);
-    action_bindings.actions.push(action);
     let action_family = decision.episodic_key().map_or_else(
         || CandidateActionFamily::baseline_for_kind(decision.selected_action.kind),
-        |key| key.query().action_family(),
+        |k| k.query().action_family(),
     );
-    primary_bindings.action_families.push(action_family);
-    action_bindings.action_families.push(action_family);
-    primary_bindings.emotions.record(outcome.experienced_valence(), outcome.prediction_error)?;
-    action_bindings.emotions.record(outcome.experienced_valence(), outcome.prediction_error)?;
-    if let Some(tracked) = decision.episodic_key().and_then(|key| key.query().tracked_object_id()) {
+    for b in [&mut primary_bindings, &mut action_bindings] {
+        b.actions.push(action);
+        b.action_families.push(action_family);
+        b.emotions.record(outcome.experienced_valence(), outcome.prediction_error)?;
+    }
+    if let Some(tracked) = decision.episodic_key().and_then(|k| k.query().tracked_object_id()) {
         push_unique(&mut primary_bindings.objects, tracked);
     }
     push_unique(&mut primary_bindings.locations, pre.body().pose.translation);
-    primary_bindings.affordances = pre.sensory().channels.nearby_affordances;
+    let sensory = pre.sensory();
+    primary_bindings.affordances = sensory.channels.nearby_affordances;
     primary_bindings.drives = drive_bindings(pre.homeostasis().drives);
-    for token in pre.sensory().context_streams.vocal_tokens.iter().flatten() {
+    for token in sensory.context_streams.vocal_tokens.iter().chain(&sensory.language_context.heard_tokens).flatten() {
         push_unique(&mut primary_bindings.words, token.token_id);
         if let Some(speaker) = token.speaker_id {
             push_unique(&mut primary_bindings.agents, speaker);
         }
     }
-    for token in pre.sensory().language_context.heard_tokens.iter().flatten() {
-        push_unique(&mut primary_bindings.words, token.token_id);
-        if let Some(speaker) = token.speaker_id {
-            push_unique(&mut primary_bindings.agents, speaker);
-        }
-    }
-    if let Some(token) = pre.sensory().language_context.vocalized_token {
+    if let Some(token) = sensory.language_context.vocalized_token {
         push_unique(&mut primary_bindings.words, token.token_id);
     }
-    for social in pre.sensory().social_context.nearest_agents.iter().flatten() {
+    for social in sensory.social_context.nearest_agents.iter().flatten() {
         push_unique(&mut primary_bindings.agents, social.agent_id);
     }
-    if let Some(semantic) = &pre.sensory().semantic_context {
+    if let Some(semantic) = &sensory.semantic_context {
         for entry in &semantic.salience {
             push_unique(&mut primary_bindings.semantic_refs, entry.concept_id);
         }
     }
-    if let Some(gaussian) = &pre.sensory().gaussian_context {
+    if let Some(gaussian) = &sensory.gaussian_context {
         for entry in &gaussian.clusters {
             push_unique(&mut primary_bindings.cluster_refs, entry.cluster_id);
         }
@@ -2883,32 +2377,31 @@ fn bindings_from_patch(patch: &ExperiencePatch) -> Result<TopologyObservationBin
     Ok(TopologyObservationBindings { primary_bindings, action_bindings })
 }
 
-fn drive_bindings(drives: DriveSnapshot) -> Vec<DriveBinding> {
+fn drive_bindings(d: DriveSnapshot) -> Vec<DriveBinding> {
     [
-        (DriveChannel::Hunger, drives.hunger),
-        (DriveChannel::Fatigue, drives.fatigue),
-        (DriveChannel::Fear, drives.fear),
-        (DriveChannel::Pain, drives.pain),
-        (DriveChannel::Loneliness, drives.loneliness),
-        (DriveChannel::Curiosity, drives.curiosity),
-        (DriveChannel::BrainAtp, drives.brain_atp),
-        (DriveChannel::TemperatureStress, drives.temperature_stress),
-        (DriveChannel::ReproductiveDrive, drives.reproductive_drive),
-        (DriveChannel::Extension0, drives.extension[0]),
-        (DriveChannel::Extension1, drives.extension[1]),
+        (DriveChannel::Hunger, d.hunger),
+        (DriveChannel::Fatigue, d.fatigue),
+        (DriveChannel::Fear, d.fear),
+        (DriveChannel::Pain, d.pain),
+        (DriveChannel::Loneliness, d.loneliness),
+        (DriveChannel::Curiosity, d.curiosity),
+        (DriveChannel::BrainAtp, d.brain_atp),
+        (DriveChannel::TemperatureStress, d.temperature_stress),
+        (DriveChannel::ReproductiveDrive, d.reproductive_drive),
+        (DriveChannel::Extension0, d.extension[0]),
+        (DriveChannel::Extension1, d.extension[1]),
     ]
     .into_iter()
     .map(|(channel, value)| DriveBinding { channel, value })
     .collect()
 }
 
-fn patch_salience(patch: &ExperiencePatch) -> Result<NormalizedScalar, ScaffoldContractError> {
-    let pre = patch.pre_action();
-    let outcome = patch.outcome();
-    let drive_salience = pre.homeostasis().drives.curiosity.max(pre.homeostasis().drives.fear);
-    let sensory_salience = pre.sensory().channels.novelty_signal.raw().max(pre.sensory().channels.pain_signal.raw());
-    let outcome_salience = outcome.prediction_error.raw().max(outcome.experienced_valence().raw().abs());
-    NormalizedScalar::new(drive_salience.max(sensory_salience).max(outcome_salience))
+fn patch_salience(patch: &ExperiencePatch) -> ContractResult<NormalizedScalar> {
+    let (pre, outcome) = (patch.pre_action(), patch.outcome());
+    let drive = pre.homeostasis().drives.curiosity.max(pre.homeostasis().drives.fear);
+    let sensory = pre.sensory().channels.novelty_signal.raw().max(pre.sensory().channels.pain_signal.raw());
+    let out = outcome.prediction_error.raw().max(outcome.experienced_valence().raw().abs());
+    NormalizedScalar::new(drive.max(sensory).max(out))
 }
 
 fn concept_matches_signature(concept: &ConceptCell, signature: &ConceptSignature) -> bool {
@@ -2917,22 +2410,16 @@ fn concept_matches_signature(concept: &ConceptCell, signature: &ConceptSignature
         ConceptSignature::Action { family, action_id } => {
             concept.bindings.objects.is_empty()
                 && !concept.is_summary
-                && concept.bindings.actions.iter().any(|action| action.action_id == *action_id)
+                && concept.bindings.actions.iter().any(|a| a.action_id == *action_id)
                 && concept.bindings.action_families.contains(family)
         }
         ConceptSignature::Word(id) => concept.bindings.words.contains(id),
-        ConceptSignature::Sequence(sequence) => concept.id.raw() == *sequence && concept.observation_count > 0,
+        ConceptSignature::Sequence(seq) => concept.id.raw() == *seq && concept.observation_count > 0,
     }
 }
 
 trait TopologyBindingKey {
     fn topology_binding_key(self) -> u128;
-}
-
-impl TopologyBindingKey for TrackedObjectId {
-    fn topology_binding_key(self) -> u128 {
-        u128::from(self.raw())
-    }
 }
 
 impl TopologyBindingKey for u32 {
@@ -2941,60 +2428,45 @@ impl TopologyBindingKey for u32 {
     }
 }
 
-impl TopologyBindingKey for OrganismId {
-    fn topology_binding_key(self) -> u128 {
-        u128::from(self.raw())
-    }
+macro_rules! impl_raw_binding_key {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl TopologyBindingKey for $ty {
+            fn topology_binding_key(self) -> u128 { u128::from(self.raw()) }
+        })+
+    };
 }
-
-impl TopologyBindingKey for ConceptCellId {
-    fn topology_binding_key(self) -> u128 {
-        u128::from(self.raw())
-    }
-}
-
-impl TopologyBindingKey for GaussianClusterId {
-    fn topology_binding_key(self) -> u128 {
-        u128::from(self.raw())
-    }
-}
-
-impl TopologyBindingKey for CandidateActionFamily {
-    fn topology_binding_key(self) -> u128 {
-        u128::from(self.raw())
-    }
-}
+impl_raw_binding_key!(TrackedObjectId, OrganismId, ConceptCellId, GaussianClusterId, CandidateActionFamily);
 
 fn append_unique_bounded<T: Copy + PartialEq + TopologyBindingKey>(
     target: &mut Vec<T>,
     values: impl Iterator<Item = T>,
 ) -> bool {
-    let before_unique = target.len();
-    for value in values {
-        if !target.contains(&value) {
-            target.push(value);
+    let before = target.len();
+    for v in values {
+        if !target.contains(&v) {
+            target.push(v);
         }
     }
-    target.sort_by_key(|value| value.topology_binding_key());
+    target.sort_by_key(|v| v.topology_binding_key());
     target.dedup();
     let truncated = target.len() > MAX_BINDING_REFS;
     target.truncate(MAX_BINDING_REFS);
-    truncated || before_unique > MAX_BINDING_REFS
+    truncated || before > MAX_BINDING_REFS
 }
 
 fn merge_drive_bindings(
     target: &mut Vec<DriveBinding>,
     values: impl Iterator<Item = DriveBinding>,
-) -> Result<bool, ScaffoldContractError> {
-    for value in values {
-        value.validate_contract()?;
-        if let Some(existing) = target.iter_mut().find(|existing| existing.channel == value.channel) {
-            existing.value = value.value;
+) -> ContractResult<bool> {
+    for v in values {
+        v.validate_contract()?;
+        if let Some(existing) = target.iter_mut().find(|e| e.channel == v.channel) {
+            existing.value = v.value;
         } else {
-            target.push(value);
+            target.push(v);
         }
     }
-    target.sort_by_key(|value| value.channel as u8);
+    target.sort_by_key(|v| v.channel as u8);
     let truncated = target.len() > MAX_BINDING_REFS;
     target.truncate(MAX_BINDING_REFS);
     Ok(truncated)
@@ -3003,18 +2475,16 @@ fn merge_drive_bindings(
 fn merge_action_observations(
     target: &mut Vec<ActionObservationFact>,
     values: impl Iterator<Item = ActionObservationFact>,
-) -> Result<bool, ScaffoldContractError> {
-    for value in values {
-        value.validate_contract()?;
-        if let Some(existing) =
-            target.iter_mut().find(|existing| existing.action_id == value.action_id && existing.kind == value.kind)
-        {
-            existing.confidence = Confidence::new(existing.confidence.raw().max(value.confidence.raw()))?;
+) -> ContractResult<bool> {
+    for v in values {
+        v.validate_contract()?;
+        if let Some(existing) = target.iter_mut().find(|e| e.action_id == v.action_id && e.kind == v.kind) {
+            existing.confidence = Confidence::new(existing.confidence.raw().max(v.confidence.raw()))?;
         } else {
-            target.push(value);
+            target.push(v);
         }
     }
-    target.sort_by_key(|value| (value.action_id.raw(), value.kind as u8));
+    target.sort_by_key(|v| (v.action_id.raw(), v.kind as u8));
     let truncated = target.len() > MAX_BINDING_REFS;
     target.truncate(MAX_BINDING_REFS);
     Ok(truncated)
@@ -3024,22 +2494,21 @@ fn merge_location_samples(
     target: &mut Vec<Vec3f>,
     values: impl Iterator<Item = Vec3f>,
     tick: Tick,
-) -> Result<bool, ScaffoldContractError> {
+) -> ContractResult<bool> {
     let mut truncated = false;
-    for value in values {
-        value.validate()?;
-        if target.contains(&value) {
+    for v in values {
+        v.validate()?;
+        if target.contains(&v) {
             continue;
         }
         if target.len() < MAX_BINDING_REFS {
-            target.push(value);
+            target.push(v);
         } else {
-            let index = (tick.raw() as usize) % MAX_BINDING_REFS;
-            target[index] = value;
+            target[(tick.raw() as usize) % MAX_BINDING_REFS] = v;
             truncated = true;
         }
     }
-    target.sort_by_key(|value| (value.x.to_bits(), value.y.to_bits(), value.z.to_bits()));
+    target.sort_by_key(|v| (v.x.to_bits(), v.y.to_bits(), v.z.to_bits()));
     target.dedup();
     Ok(truncated)
 }
@@ -3053,9 +2522,8 @@ fn push_unique<T: Copy + PartialEq>(target: &mut Vec<T>, value: T) {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
-    // Frozen pre-optimization transaction: compare complete learned state,
-    // persistence, errors, and rollback rather than only concept counts.
-    fn reference_lifecycle(sidecar: &mut TopologySidecar, tick: Tick) -> Result<(), ScaffoldContractError> {
+
+    fn reference_lifecycle(sidecar: &mut TopologySidecar, tick: Tick) -> ContractResult<()> {
         let mut candidate = sidecar.clone();
         candidate.decay_active_state(1)?;
         if let Some((source_id, salience)) = candidate.map.lifecycle_split_candidate() {
@@ -3072,8 +2540,11 @@ mod lifecycle_tests {
         let mut sidecar = TopologySidecar::new(OrganismId(owner), TopologicalMapConfig::default()).unwrap();
         for raw in 1..=size as u64 {
             let id = ConceptCellId(raw);
-            let bindings = ConceptBindings { objects: vec![TrackedObjectId(raw)], ..ConceptBindings::default() };
-            let mut concept = ConceptCell::new(id, bindings).unwrap();
+            let mut concept = ConceptCell::new(
+                id,
+                ConceptBindings { objects: vec![TrackedObjectId(raw)], ..ConceptBindings::default() },
+            )
+            .unwrap();
             concept.observation_count = 4;
             concept.confidence = Confidence(0.9);
             concept.salience = NormalizedScalar(0.8);
@@ -3170,8 +2641,7 @@ mod lifecycle_tests {
         let mut split = mature_sidecar(1, 2);
         prepare_split(&mut split, 0, 1);
         compare_tick(&mut split, Tick(30));
-        assert_eq!(split.map.concepts.len(), 3);
-        assert_eq!(split.map.next_concept_id, 4);
+        assert_eq!((split.map.concepts.len(), split.map.next_concept_id), (3, 4));
         let mut saturated = mature_sidecar(1, 2);
         prepare_split(&mut saturated, 0, 1);
         saturated.map.config.max_concepts = 2;
@@ -3183,13 +2653,12 @@ mod lifecycle_tests {
         failed_split.map.next_concept_id = u64::MAX;
         failed_split.refresh_diagnostics_after_map_mutation().unwrap();
         compare_tick(&mut failed_split, Tick(30));
-        assert_eq!(failed_split.map.concepts.len(), 2);
-        assert_eq!(failed_split.map.next_concept_id, u64::MAX);
+        assert_eq!((failed_split.map.concepts.len(), failed_split.map.next_concept_id), (2, u64::MAX));
         let mut merged = mature_sidecar(1, 3);
         prepare_merge(&mut merged);
         compare_tick(&mut merged, Tick(30));
         assert_eq!(merged.map.concepts.len(), 2);
-        assert!(merged.map.edges.iter().all(|edge| edge.from != edge.to));
+        assert!(merged.map.edges.iter().all(|e| e.from != e.to));
         assert_eq!(merged.map.simplexes[0].concept_ids, vec![ConceptCellId(1)]);
         assert_eq!(merged.map.unresolved_gaps[0].source_concepts, vec![ConceptCellId(1)]);
         let mut failed_merge = mature_sidecar(1, 3);
@@ -3202,7 +2671,6 @@ mod lifecycle_tests {
         both.map.unresolved_gaps[2].status = GapResolutionStatus::Open;
         both.refresh_diagnostics_after_map_mutation().unwrap();
         compare_tick(&mut both, Tick(30));
-        assert_eq!(both.map.concepts.len(), 4);
-        assert_eq!(both.map.next_concept_id, 6);
+        assert_eq!((both.map.concepts.len(), both.map.next_concept_id), (4, 6));
     }
 }

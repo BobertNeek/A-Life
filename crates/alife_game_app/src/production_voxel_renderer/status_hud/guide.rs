@@ -1,0 +1,354 @@
+//! A mouse-accessible reference that leaves the island running and the dock usable.
+use super::*;
+use crate::player_settings::GameAction;
+use bevy::ui::ScrollPosition;
+
+#[derive(Component)]
+pub(super) struct Panel;
+#[derive(Component)]
+struct Body;
+#[derive(Component)]
+struct FindGiftRow;
+#[derive(Component, Default)]
+struct ReadingPane {
+    page: Option<Page>,
+}
+#[derive(Component)]
+struct PageButtons;
+#[derive(Component)]
+struct ScrollCaption(Control);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Page {
+    #[default]
+    Hand,
+    Care,
+    Island,
+    Keys,
+}
+
+pub(super) fn spawn(world: &mut World) {
+    let panel = root(
+        world,
+        Panel,
+        Node {
+            display: Display::None,
+            position_type: PositionType::Absolute,
+            flex_direction: FlexDirection::Column,
+            padding: UiRect::all(px(12.)),
+            row_gap: px(10.),
+            ..skin::border(1.5, 12.)
+        },
+        Role::Group,
+        "Island field guide",
+    );
+    world.entity_mut(panel).insert((Visibility::Hidden, GlobalZIndex(76)));
+    let row = world
+        .spawn((
+            Node { column_gap: px(4.), flex_shrink: 0., align_items: AlignItems::Center, ..default() },
+            ChildOf(panel),
+        ))
+        .id();
+    for (action, text, label) in [
+        (Control::Guide(Page::Hand), "Hand", "Camera and hand"),
+        (Control::Guide(Page::Care), "Care", "Food, gardening and speech"),
+        (Control::Guide(Page::Island), "Island", "Shaper, Studio and Kiln"),
+        (Control::Guide(Page::Keys), "Keys", "Keyboard shortcuts"),
+        (Control::CloseGuide, "×", "Close field guide"),
+    ] {
+        button(world, row, action, text, label);
+    }
+    let viewport = world
+        .spawn((
+            ReadingPane::default(),
+            ScrollPosition(Vec2::ZERO),
+            Node {
+                min_height: px(0.),
+                flex_direction: FlexDirection::Column,
+                overflow: Overflow::scroll_y(),
+                ..default()
+            },
+            FocusPolicy::Pass,
+            ChildOf(panel),
+        ))
+        .id();
+    let contents = world
+        .spawn((
+            Node { flex_direction: FlexDirection::Column, row_gap: px(10.), flex_shrink: 0., ..default() },
+            FocusPolicy::Pass,
+            ChildOf(viewport),
+        ))
+        .id();
+    {
+        let row = world
+            .spawn((FindGiftRow, Node { display: Display::None, ..default() }, Visibility::Hidden, ChildOf(contents)))
+            .id();
+        button(world, row, Control::FindGift, "Find last gift", "Find last gift");
+    }
+    #[cfg(feature = "production-voxel-frontend")]
+    workshop::spawn(world, contents);
+    world.spawn((
+        Body,
+        Text::default(),
+        TextFont::from_font_size(15.),
+        TextColor(skin::INK),
+        TextLayout::linebreak(bevy::text::LineBreak::WordOrCharacter),
+        Node { width: percent(100), ..default() },
+        FocusPolicy::Pass,
+        bevy::picking::Pickable::IGNORE,
+        ChildOf(contents),
+    ));
+    let pages = world
+        .spawn((
+            PageButtons,
+            Node { display: Display::None, column_gap: px(6.), flex_shrink: 0., ..default() },
+            Visibility::Hidden,
+            ChildOf(panel),
+        ))
+        .id();
+    button(world, pages, Control::GuideUp, "Scroll up", "Scroll guide up");
+    button(world, pages, Control::GuideDown, "Scroll down", "Scroll guide down");
+}
+
+pub(super) fn button(world: &mut World, row: Entity, action: Control, text: &str, label: &str) -> Entity {
+    let close = action == Control::CloseGuide;
+    let btn = world
+        .spawn((
+            action,
+            UiPointer::None,
+            FocusPolicy::Block,
+            skin::label(Role::Button, label),
+            Node { flex_grow: if close { 0. } else { 1. }, ..skin::button(if close { 30. } else { 0. }, 30.) },
+            BackgroundColor(skin::WELL),
+            BorderColor::all(skin::SEAM),
+            ChildOf(row),
+        ))
+        .id();
+    let mut caption = world.spawn((skin::text(text, if close { 18. } else { 14. }), ChildOf(btn)));
+    if matches!(action, Control::GuideUp | Control::GuideDown) {
+        caption.insert(ScrollCaption(action));
+    }
+    caption.id()
+}
+
+fn contents(page: Page, key: impl Fn(GameAction) -> &'static str) -> String {
+    use GameAction::*;
+    let shortcut = |action, fallback| match key(action) {
+        "Unbound" => fallback,
+        k => k,
+    };
+    let or_press = |action, base: &str| match key(action) {
+        "Unbound" => base.to_owned(),
+        k => format!("{base} or press {k}"),
+    };
+    let suffix = |action, pre: &str, post: &str| match key(action) {
+        "Unbound" => String::new(),
+        k => format!("{pre}{k}{post}"),
+    };
+    match page {
+        Page::Hand => format!(
+            "Click a creature to inspect it in place. Click its name to rename it. {} to find it. {}\n\n\
+             Drag empty ground to pan. Right-drag to orbit. Scroll to zoom.{}\n\n\
+             A creature can rest with its eyes open. Wait for the Asleep badge to clear before you pet or praise it.\n\n\
+             Hold the left button and rub side to side for a second to pet. Hold the right button to lead. Release to let go.\n\n\
+             Shift + right-click lifts a creature. Click open ground to set it down. Right-click an item to pick it up. Click again to place.",
+            or_press(FindCreature, "Click its portrait"),
+            match key(NextCreature) {
+                "Unbound" => "Click the arrow beside the portrait for the next creature.".to_owned(),
+                "Tab" => "Tab focuses the next creature. Shift+Tab goes back.".to_owned(),
+                k => format!("{k} focuses the next creature."),
+            },
+            suffix(CameraReset, " ", " resets the view."),
+        ),
+        Page::Care => format!(
+            "Select a creature or the ground. Open the apple and pick a food.{}\n\n\
+             Select soil. Use the button beside the satchel to plant, water and pick. Select a nearby creature and click the pear to offer it. Or hold the ripe pear on the plant and click the satchel.\n\n\
+             Click the sprout on the top bar{} to open Garden. Click a pin on the left to zoom in. Choose a bed or use Next Ready to find one to water or pick. Click Visit Bed.\n\n\
+             Select a creature and click the striped ball to give it a toy. Shift + right-drag a loose toy ball or fruit. Aim the dots at a chime arch and release. Ripples show a hit.\n\n\
+             Type or pick words in the speech bubble. Use the first button or Tab to choose who you address. Click Say or press Enter. Find listener shows who heard you. Next listener visits the others.\n\n\
+             {} pauses or resumes life on the island.",
+            suffix(Fieldglass, " ", " finds the last food or toy you gave."),
+            suffix(GardenSurvey, " or press ", ""),
+            shortcut(PlayPause, "The pause button"),
+        ),
+        Page::Island => format!(
+            "Right-click a clay ball. Click the gold ring by a Studio to edit it. Choose Kiln to bring it there. Take ball returns it to your hand. Fire awakens it.\n\n\
+             Click the satchel to store an item. {} to open it. Stored balls wait for you.\n\n\
+             {} to open Shaper. Scroll over cards to browse or over land to zoom. While paused, trees and buildings grow only with Shaper open. R rotates. Click to place or hold to build faster. To help later, select Move and hold Shift + left mouse on the building.\n\n\
+             In Grow, plant a Hearth oak for acorns. Hold the young stem to speed up growth. Point at its base to find an acorn. Press Esc, then right-click an acorn to carry it.\n\n\
+             Drag to lay paths. Shift erases paving. In Sculpt, click both ends of a ramp. On page two, Scoop clay, then hold Shift to pour it. Middle-drag pans. Right-drag orbits. Right-click cancels. Ctrl+Z undoes, Ctrl+Y redoes.",
+            match key(Inventory) { "Unbound" => "Click the satchel".to_owned(), k => format!("Click it or press {k}") },
+            or_press(ToggleShaper, "Click the mountain"),
+        ),
+        Page::Keys => format!(
+            "{} Pause    {} 1x    {} 2x    {} 4x    {} Max\n{} Save    {} Load    Esc Menu\n\n\
+             {} Find    {} Follow    {} Urgent\n{} Previous    {} Next    F2 Rename\n{} Isometric    {} Orbit    {} Reset\n\n\
+             {} Feed    {} Move food    {} Pet    {} Play\n{} Praise    {} Scold    {} Slap (hurts)    {} Talk\n{} Plant    {} Satchel    {} Find gift\n\n\
+             {} Map    {} Family    {} Garden    {} Shaper\n{} Photo    F12 Screenshot    {} Guide\n{} Narration    {} Translation",
+            key(PlayPause), key(Speed1x), key(Speed2x), key(Speed4x), key(SpeedMax), key(QuickSave), key(QuickLoad),
+            key(FindCreature), key(FollowToggle), key(UrgentCreature), key(PrevCreature), key(NextCreature),
+            key(CameraIsometric), key(CameraOrbit), key(CameraReset), key(PlaceFood), key(MoveFood), key(Pet),
+            key(OfferToy), key(Praise), key(Scold), key(Slap), key(OpenSpeech), key(GardenTool), key(Inventory),
+            key(Fieldglass), key(OpenMap), key(OpenFamily), key(GardenSurvey), key(ToggleShaper), key(PhotoShutter),
+            key(ToggleHelp), key(SpeechNarration), key(SpeechTranslation),
+        ),
+    }
+}
+
+fn scroll_room(node: &ComputedNode) -> f32 {
+    ((node.content_size().y - node.size().y) * node.inverse_scale_factor()).max(0.)
+}
+
+// Mouse scrolling belongs to the guide only while the pointer is over the open guide.
+pub(super) fn scroll(world: &mut World, action: &mut Option<Control>) {
+    use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+    let page_step = match *action {
+        Some(Control::GuideUp) => -1.,
+        Some(Control::GuideDown) => 1.,
+        _ => 0.,
+    };
+    if page_step != 0. {
+        *action = None;
+    }
+    let wheel = if world.get_resource::<bevy::ecs::message::Messages<MouseWheel>>().is_some_and(|e| !e.is_empty())
+        && world
+            .query_filtered::<(&UiPointer, &InheritedVisibility), With<Panel>>()
+            .iter(world)
+            .any(|(i, v)| v.get() && *i != UiPointer::None)
+    {
+        world
+            .resource_mut::<bevy::ecs::message::Messages<MouseWheel>>()
+            .drain()
+            .filter(|e| e.y.is_finite())
+            .map(|e| {
+                -e.y * match e.unit {
+                    MouseScrollUnit::Line => 42.,
+                    MouseScrollUnit::Pixel => 1.,
+                }
+            })
+            .sum::<f32>()
+    } else {
+        0.
+    };
+    if wheel == 0. && page_step == 0. {
+        return;
+    }
+    for (mut scroll, node) in
+        world.query_filtered::<(&mut ScrollPosition, &ComputedNode), With<ReadingPane>>().iter_mut(world)
+    {
+        let step = (node.size().y * node.inverse_scale_factor() - 24.).max(12.);
+        let next = (scroll.0.y + page_step * step + wheel).clamp(0., scroll_room(node));
+        if scroll.0.y != next {
+            scroll.0.y = next;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ScrollBounds {
+    above: bool,
+    below: bool,
+}
+impl ScrollBounds {
+    pub(super) fn can_move(&self, control: Control) -> bool {
+        matches!((control, self.above, self.below), (Control::GuideUp, true, _) | (Control::GuideDown, _, true))
+    }
+    pub(super) fn visible(&self) -> bool {
+        self.above || self.below
+    }
+}
+
+fn sync_pages(world: &mut World, page: Option<Page>) -> ScrollBounds {
+    let mut bounds = ScrollBounds::default();
+    for (mut pane, mut scroll, node) in
+        world.query::<(&mut ReadingPane, &mut ScrollPosition, &ComputedNode)>().iter_mut(world)
+    {
+        let room = scroll_room(node);
+        let offset = if pane.page != page || page.is_none() { 0. } else { scroll.0.y.clamp(0., room) };
+        if scroll.0.y != offset {
+            scroll.0.y = offset;
+        }
+        if pane.page != page {
+            pane.page = page;
+        }
+        if page.is_some() && room > 0.5 {
+            bounds.above = offset > 0.25;
+            bounds.below = room - offset > 0.25;
+        }
+    }
+    let overflow = bounds.visible();
+    if overflow {
+        for (caption, mut text) in world.query::<(&ScrollCaption, &mut Text)>().iter_mut(world) {
+            let label = match (caption.0, bounds.can_move(caption.0)) {
+                (Control::GuideUp, false) => "Top of page",
+                (Control::GuideUp, true) => "Scroll up",
+                (_, false) => "End of page",
+                (_, true) => "Scroll down",
+            };
+            set_text_if_changed(&mut text, label);
+        }
+    }
+    for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<PageButtons>>().iter_mut(world)
+    {
+        set_shown(&mut node, &mut vis, overflow);
+    }
+    bounds
+}
+
+fn guide_text(page: Page, settings: Option<&settings_runtime::PlayerSettingsState>) -> String {
+    contents(page, |action| {
+        if page == Page::Hand
+            && action == GameAction::NextCreature
+            && settings_runtime::action_keys(settings, action).any(|key| key == KeyCode::Tab)
+        {
+            return "Tab";
+        }
+        care_dock::action_key_label(settings, action)
+    })
+}
+
+pub(super) fn sync(world: &mut World, size: Vec2, blocked: bool) -> (bool, ScrollBounds) {
+    let open = !blocked
+        && world.resource::<PlayState>().show_help
+        && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
+        && !station_or_shaper_open(world);
+    let open = open && !world.get_resource::<ConversationLineageUi>().is_some_and(|s| s.blocks_world_shortcuts());
+    let settings = world.get_resource::<settings_runtime::PlayerSettingsState>();
+    let inset =
+        settings.map_or(0., |s| f32::from(100 - s.live_preview().display.safe_area_percent.clamp(85, 100)) * 0.005);
+    let text_scale = settings.map_or(1., |s| s.live_preview().accessibility.ui_text_size.scale());
+    let margin = Vec2::splat(12.) + size * inset;
+    let page = world.resource::<HudInput>().page;
+    let text = open.then(|| guide_text(page, settings));
+    for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<FindGiftRow>>().iter_mut(world)
+    {
+        set_shown(&mut node, &mut vis, open && page == Page::Care);
+    }
+    #[cfg(feature = "production-voxel-frontend")]
+    workshop::sync(world, open && page == Page::Island);
+    for (mut n, mut v, mut a) in
+        world.query_filtered::<(&mut Node, &mut Visibility, &mut AccessibilityNode), With<Panel>>().iter_mut(world)
+    {
+        set_shown(&mut n, &mut v, open);
+        set_a11y_hidden(&mut a, !open);
+        if open {
+            let width = px((size.x - 2. * margin.x).clamp(0., 435.));
+            let below_strip = if size.x - 2. * margin.x < 355. { 82. } else { 50. };
+            let top = margin.y + if size.y - 2. * margin.y - below_strip >= 200. { below_strip } else { 0. };
+            let height = px((size.y - top - margin.y).max(0.));
+            if (n.left, n.top, n.width, n.max_height) != (px(margin.x), px(top), width, height) {
+                (n.left, n.top, n.width, n.max_height) = (px(margin.x), px(top), width, height);
+            }
+        }
+    }
+    if let Some(text) = text {
+        let font_px = if size.y < 620. || size.x < 460. { 13. } else { 15. } * text_scale;
+        for (mut value, mut font) in world.query_filtered::<(&mut Text, &mut TextFont), With<Body>>().iter_mut(world) {
+            set_text_if_changed(&mut value, &text);
+            if font.font_size != bevy::text::FontSize::Px(font_px) {
+                font.font_size = bevy::text::FontSize::Px(font_px);
+            }
+        }
+    }
+    (open, sync_pages(world, open.then_some(page)))
+}

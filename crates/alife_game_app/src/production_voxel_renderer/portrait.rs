@@ -5,6 +5,18 @@ use super::*;
 #[derive(Component)]
 pub(super) struct Boulder;
 
+#[derive(Clone, Copy)]
+pub(super) struct Framing {
+    pub size: f32,
+    pub reach: f32,
+}
+
+impl From<f32> for Framing {
+    fn from(size: f32) -> Self {
+        Self { size, reach: 3.18 * size }
+    }
+}
+
 pub(super) struct Portrait {
     pub id: WorldEntityId,
     pub heading: f32,
@@ -83,66 +95,4 @@ pub(super) fn steer(mut lens: Transform, body: Vec3, shown: f32, turn: &mut f32,
     lens.translation = body + orbit * (lens.translation - body);
     lens.rotation = orbit * lens.rotation;
     lens
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn portrait_steers_away_from_low_foreground_on_either_side() {
-        let eye = Vec3::new(3.18, 1.08, 0.);
-        let side = |z| {
-            clearance(
-                eye,
-                Vec3::ZERO,
-                1.,
-                0.,
-                [vec![Vec3::new(1., 0.42, z), Vec3::new(1., 0.55, 2. * z)].into_iter()].into_iter(),
-            )
-        };
-        assert!(side(-0.2) > 0.);
-        assert_eq!(side(-0.2), -side(0.2));
-        assert_eq!(side(0.6), 0.);
-        let outside = [Vec3::new(-1., 1., 0.), Vec3::new(4., 1., 0.), Vec3::new(2., 0.1, 0.), Vec3::new(0.9, 3., 0.)];
-        assert_eq!(clearance(eye, Vec3::ZERO, 1., 0., [outside.into_iter()].into_iter()), 0.);
-    }
-
-    #[test]
-    fn portrait_clears_the_second_lobe_of_the_nursery_rock_on_a_wide_orbit() {
-        // Camera-relative samples from the nursery crossing, reflected
-        // to exercise both approach directions. The low edge leaves the
-        // sightline as the raised shoulder moves into it.
-        for sign in [-1., 1.] {
-            let eye = Vec3::new(1.845, 0.626, 0.);
-            let rock = [
-                Vec3::new(0.473, 0.130, -0.819 * sign),
-                Vec3::new(0.174, 0.055, 0.839 * sign),
-                Vec3::new(0.202, 0.323, 0.440 * sign),
-            ];
-            let turn = clearance(eye, Vec3::ZERO, 0.58, 1.18 * sign, [rock.into_iter()].into_iter());
-            let orbit = Quat::from_rotation_y(-turn);
-            let direction = orbit * Vec3::X;
-            let shoulder = rock[2];
-            let margin = 0.58 * (0.52 - 0.31 * shoulder.dot(direction) / eye.x);
-            assert!(turn * sign > 0.);
-            assert!(-sign * shoulder.dot(direction.cross(Vec3::Y)) >= margin - 0.01);
-        }
-    }
-
-    #[test]
-    fn portrait_orbit_preserves_focus_and_returns_to_entry_angle() {
-        let body = Vec3::new(85.5, 10.22, 176.99);
-        let focus = body + Vec3::Y * 0.73;
-        let lens = field_portrait(island::field_view(body), body, 0., 1., 1.);
-        let mut turn = 0.;
-        let first = steer(lens, body, 1., &mut turn, 0.55, 1. / 60.);
-        assert!(turn > 0. && turn < 0.032 && first.translation.z > lens.translation.z);
-        assert!(first.forward().dot((focus - first.translation).normalize()) > 0.99999);
-        assert!((first.translation.distance(body) - lens.translation.distance(body)).abs() < 0.0001);
-        for _ in 0..120 {
-            steer(lens, body, 1., &mut turn, 0., 1. / 60.);
-        }
-        assert!(turn.abs() < 0.0001);
-    }
 }

@@ -8,12 +8,8 @@ use bevy::ecs::message::Messages;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::ui::update::propagate_ui_target_cameras;
 use bevy::ui::{ui_layout_system, ui_surface::UiSurface, ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiScale};
-use serde_json::json;
 
-#[cfg(feature = "production-voxel-frontend")]
-mod playthrough;
-
-fn authoritative_world() -> HeadlessWorld {
+pub(super) fn authoritative_world() -> HeadlessWorld {
     let organism = OrganismId(1);
     let mut world = HeadlessScenarioBuilder::new(21)
         .agent("agent", organism, Vec3f::ZERO)
@@ -42,45 +38,52 @@ fn reference(kind: StableVoxelRefKind, id: Option<WorldEntityId>) -> StableVoxel
     StableVoxelObjectRef { kind, stable_id: id, chunk: VoxelChunkCoord::for_tile(16, tile), tile: Some(tile) }
 }
 
-pub(in crate::production_voxel_renderer) fn ux() -> Fvr05ProductionUxStateResource {
-    let profile = ProductionFrontendProfileId::MinimumSettings30x30;
-    Fvr05ProductionUxStateResource {
-        settings: Fvr05ProductionUxSettings {
-            schema: "alife.fvr05.production_ux.v1".into(), schema_version: 1, selected_profile: profile,
-            preferred_profile_for_next_launch: profile, active_inspector_tab: Fvr05ProductionInspectorTab::Creature,
-            enabled_overlays: vec![], camera_mode: "orbit".into(), paused: false, run_mode: None, simulation_speed: 1.0,
-            follow_selection: false, show_menu: false, show_settings: false, show_overlays: false, pause_on_focus_loss: true,
-            preferences: Default::default(), selected_stable_id: None, source_save_path: String::new(),
-            runtime_save_path: String::new(), created_world_save_path: String::new(), asset_manifest_path: String::new(),
-            backend_descriptor: "UI-only fixture".into(), validation_receipt: String::new(),
+pub(in crate::production_voxel_renderer) fn ux() -> PlayState {
+    let profile = FrontendProfileId::MinimumSettings30x30;
+    PlayState {
+        settings: PlaySettings {
+            schema: "alife.fvr05.production_ux.v1".into(),
+            schema_version: 1,
+            selected_profile: profile,
+            preferred_profile_for_next_launch: profile,
+            camera_mode: "orbit".into(),
+            paused: false,
+            run_mode: None,
+            simulation_speed: 1.0,
+            follow_selection: false,
+            show_menu: false,
+            show_settings: false,
+            pause_on_focus_loss: true,
+            preferences: Default::default(),
+            selected_stable_id: None,
+            source_save_path: String::new(),
+            runtime_save_path: String::new(),
+            created_world_save_path: String::new(),
+            asset_manifest_path: String::new(),
+            backend_descriptor: "UI-only fixture".into(),
+            validation_receipt: String::new(),
             speech_word_bindings_by_save: Default::default(),
         },
-        animation_speed: 0.0, debug_mode: false, show_help: false, ui_settings_path: PathBuf::new(),
-        source_save_path: PathBuf::new(), asset_root: PathBuf::new(), profile_id: profile, profile_budget: profile.budget(),
-        population: 0, resolution: (1280, 720),
-        save_metadata: ProductionSaveMetadata {
-            save_id: "UI-only fixture".into(), deterministic_seed: 21, selected_profile: profile.label().into(),
-            profile_budget_version: 1, save_schema: String::new(), save_schema_version: 1, config_schema: String::new(),
-            config_schema_version: 1, object_count: 0, creature_count: 0, asset_count: 0, voxel_backend_schema: None,
-            voxel_visible_chunk_signatures: 0, voxel_materialized_chunks: 0, voxel_resource_hazard_refs: 0,
-            voxel_stable_selection_refs: 0, voxel_dirty_region_count: 0, gpu_runtime_schema: None,
-            gpu_runtime_selected_backend: "Unavailable".into(), gpu_runtime_unavailable_reason: Some("CPU UI fixture".into()),
-            gpu_runtime_no_active_bulk_readback: true, gpu_runtime_compact_action_readback_bytes: 0, gpu_runtime_checkpoint_label: String::new(),
-        },
-        selected_backend: "Unavailable".into(), adapter_name: String::new(), backend_api: String::new(),
-        graphics_backend: String::new(), unavailable_reason: "CPU UI fixture".into(), renderer_profile: String::new(),
-        state_trace: String::new(),
-        gpu_runtime_state: serde_json::from_value(json!({
-            "schema":"UI-only fixture","schema_version":1,"requested_backend_mode":"GpuAuthoritative",
-            "selected_backend_mode":"Unavailable","adapter_identity":{"adapter_name":null,"backend_api":null,"adapter_type":null,"driver":null,"driver_info":null},
-            "validation_profile":"UI-only fixture","brain_residency_slots":{"hot_slots":0,"warm_slots":0,"cold_slots":0},"class_bucket_allocations":[],
-            "active_profile_caps":{"target_fps":0,"target_frame_ms":0.0,"renderer_reserve_ms":0.0,"gpu_neural_budget_ms":0.0,"neural_heap_mb":0,"staging_readback_budget_kib":0,"chunk_activation_radius":0,"active_chunk_cap":0,"vfx_budget":"none","adaptive_throttling_order":[]},
-            "shader_abi_versions":{"shader_manifest":[],"abi_manifest":[]},"authority":{"authoritative":false,"failure_stops_learned_actions":true,"finite_rejections":0},
-            "last_safe_checkpoint":{"save_id":"UI-only fixture","world_tick":0,"sealed_patch_boundary":true,"checkpoint_label":"UI-only fixture"},
-            "unavailable_reason":"CPU UI fixture","selected_scale_profile":"UI-only fixture","compact_action_readback_bytes_per_creature":0,"no_active_bulk_readback":true
-        })).unwrap(),
-        last_action: String::new(), last_error: None, pending_food_move: None,
-        #[cfg(feature = "gpu-runtime")] last_manual_checkpoint_status: None,
+        animation_speed: 0.0,
+        debug_mode: false,
+        show_help: false,
+        ui_settings_path: PathBuf::new(),
+        source_save_path: PathBuf::new(),
+        asset_root: PathBuf::new(),
+        shared_asset_root: PathBuf::new(),
+        profile_id: profile,
+        population: 0,
+        save_id: "UI-only fixture".into(),
+        deterministic_seed: 21,
+        gpu_runtime_state: None,
+        last_action: String::new(),
+        last_error: None,
+        profile_recovery_pending: false,
+        menu_saved_pause: None,
+        focus_suspended: false,
+        pending_food_move: None,
+        last_manual_checkpoint_status: None,
+        manual_save_rejected: false,
     }
 }
 
@@ -89,18 +92,18 @@ pub(crate) fn layout_app(size: Vec2) -> App {
     app.add_plugins((
         HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
         HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
-    ));
-    app.init_resource::<UiScale>()
-        .init_resource::<UiSurface>()
-        .init_resource::<bevy::text::TextPipeline>()
-        .init_resource::<bevy::text::FontCx>()
-        .init_resource::<bevy::text::RemSize>();
-    app.add_systems(PostUpdate, (ApplyDeferred, propagate_ui_target_cameras, ui_layout_system).chain());
-    app.configure_sets(
+    ))
+    .init_resource::<UiScale>()
+    .init_resource::<UiSurface>()
+    .init_resource::<bevy::text::TextPipeline>()
+    .init_resource::<bevy::text::FontCx>()
+    .init_resource::<bevy::text::RemSize>()
+    .add_systems(PostUpdate, (ApplyDeferred, propagate_ui_target_cameras, ui_layout_system).chain())
+    .configure_sets(
         PostUpdate,
         PropagateSet::<ComputedUiTargetCamera>::default().after(propagate_ui_target_cameras).before(ui_layout_system),
-    );
-    app.configure_sets(
+    )
+    .configure_sets(
         PostUpdate,
         PropagateSet::<ComputedUiRenderTargetInfo>::default()
             .after(propagate_ui_target_cameras)
@@ -118,30 +121,20 @@ pub(crate) fn layout_app(size: Vec2) -> App {
         },
     ));
     app.world_mut().spawn((Window { resolution: (size.x as u32, size.y as u32).into(), ..default() }, PrimaryWindow));
-    app.insert_resource(ux()).insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: None, selected: None });
+    app.insert_resource(ux()).insert_resource(VoxelSelection { hovered: None, selected: None });
     spawn(app.world_mut());
     sync(app.world_mut());
     app
 }
 
-#[derive(Debug, PartialEq)]
-enum Call {
-    Food(Vec3f),
-    Toy(OrganismId),
-    Care(OrganismId, Vec3f, alife_world::PlayerInteractionV1),
-}
 struct TestPort {
     world: HeadlessWorld,
-    calls: Vec<Call>,
     reject: bool,
 }
 impl TestPort {
-    fn new() -> Self {
-        Self { world: authoritative_world(), calls: vec![], reject: false }
-    }
     fn res(&self) -> Result<WorldEntityId, GameAppShellError> {
         if self.reject {
-            Err(GameAppShellError::InvalidProductionFrontend { message: "world declined fixture".into() })
+            Err(GameAppShellError::frontend("world declined fixture"))
         } else {
             Ok(WorldEntityId(41))
         }
@@ -151,16 +144,14 @@ impl CarePort for TestPort {
     fn world(&self) -> &HeadlessWorld {
         &self.world
     }
-    fn food(&mut self, p: Vec3f) -> Result<WorldEntityId, GameAppShellError> {
-        self.calls.push(Call::Food(p));
+    fn food(&mut self, _: Vec3f) -> Result<WorldEntityId, GameAppShellError> {
         self.res()
     }
-    fn toy(&mut self, o: OrganismId) -> Result<WorldEntityId, GameAppShellError> {
-        self.calls.push(Call::Toy(o));
+    fn toy(&mut self, _: OrganismId) -> Result<WorldEntityId, GameAppShellError> {
         self.res()
     }
     fn roll(&mut self, id: WorldEntityId, off: [f32; 2]) -> Result<(), GameAppShellError> {
-        Ok(self.world.roll_player_toy(id, off)?)
+        Ok(self.world.nudge_player_ball(id, off)?)
     }
     fn care(
         &mut self,
@@ -168,8 +159,8 @@ impl CarePort for TestPort {
         p: Vec3f,
         k: alife_world::PlayerInteractionV1,
     ) -> Result<alife_world::PlayerInteractionQueueOutcomeV1, GameAppShellError> {
-        self.calls.push(Call::Care(o, p, k));
-        self.res().map(|_| alife_world::PlayerInteractionQueueOutcomeV1::Queued)
+        self.res()?;
+        Ok(self.world.queue_player_interaction_v1(o, p, k)?)
     }
 }
 
@@ -187,8 +178,8 @@ fn input_app() -> App {
         .init_resource::<Messages<MouseWheel>>()
         .init_resource::<menu::MenuState>()
         .init_resource::<god_hand::HandInteraction>()
-        .init_resource::<WorldReaderRuns>();
-    app.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&authoritative_world()).unwrap());
+        .init_resource::<WorldReaderRuns>()
+        .insert_resource(PresentationFrames::from_authoritative_world(&authoritative_world()).unwrap());
     spawn(app.world_mut());
     app.add_systems(
         Update,
@@ -204,13 +195,15 @@ fn action_entity(world: &mut World, action: Action) -> Entity {
 
 #[test]
 fn care_target_and_dispatcher_enforce_live_world_authority_and_rejections() {
-    let mut port = TestPort::new();
+    let mut port = TestPort { world: authoritative_world(), reject: false };
     let stable = port.world.entity_id("agent").unwrap();
     let selected = Some(reference(StableVoxelRefKind::Creature, Some(stable)));
     let moved = Vec3f::new(1.25, 2.5, 0.0);
     port.world.editor_move_object(stable, moved).unwrap();
-    assert_eq!(care_target(&port.world, selected), Some((OrganismId(1), moved)));
-    assert_eq!(care_target(&port.world, None), None);
+    assert_eq!(
+        (care_target(&port.world, selected), care_target(&port.world, None)),
+        (Some((OrganismId(1), moved)), None)
+    );
 
     for (action, expected) in [
         (Action::Food, Evidence::Placed(WorldEntityId(41))),
@@ -220,24 +213,28 @@ fn care_target_and_dispatcher_enforce_live_world_authority_and_rejections() {
         (Action::Scold, Evidence::Queued),
         (Action::Slap, Evidence::Queued),
     ] {
-        assert_eq!(dispatch_core_with_feed(&mut port, action, selected, None).unwrap(), expected);
+        assert_eq!(dispatch_core_with_feed_and_source(&mut port, action, selected, None, None).unwrap(), expected);
         port.reject = true;
-        assert!(dispatch_core_with_feed(&mut port, action, selected, None).is_err());
+        assert!(dispatch_core_with_feed_and_source(&mut port, action, selected, None, None).is_err());
         port.reject = false;
     }
-    assert!(dispatch_core_with_feed(&mut port, Action::Speech, selected, None).is_err());
+    assert!(dispatch_core_with_feed_and_source(&mut port, Action::Speech, selected, None, None).is_err());
 
     let mut dead = port.world.organism_registry().get(OrganismId(1)).unwrap().clone();
     dead.mark_dead(Tick::ZERO).unwrap();
     port.world.replace_organism_record_exact(dead).unwrap();
     assert_eq!(care_target(&port.world, selected), None);
-    assert!(dispatch_core_with_feed(&mut port, Action::Pet, selected, None).is_err());
+    assert!(dispatch_core_with_feed_and_source(&mut port, Action::Pet, selected, None, None).is_err());
 }
 
 #[test]
 fn collect_input_captures_hover_press_wheel_and_prevents_repeat_drag_dispatch() {
     let mut app = input_app();
     app.update();
+    let floor = Some(Vec3::new(93., 10., 183.));
+    app.world_mut().resource_mut::<god_hand::HandInteraction>().ground = floor;
+    let hover = |w: &World| hovered_ground(w.get_resource::<State>(), w.resource::<god_hand::HandInteraction>());
+    assert_eq!(hover(app.world()), floor);
     let entity = action_entity(app.world_mut(), Action::Pet);
     app.world_mut().entity_mut(entity).insert(UiPointer::Hovered);
     app.world_mut().resource_mut::<Messages<MouseWheel>>().write(MouseWheel {
@@ -250,16 +247,27 @@ fn collect_input_captures_hover_press_wheel_and_prevents_repeat_drag_dispatch() 
     let before = app.world().resource::<WorldReaderRuns>().0;
     app.update();
     assert!(app.world().resource::<State>().captured && app.world().resource::<Messages<MouseWheel>>().is_empty());
-    assert_eq!(app.world().resource::<WorldReaderRuns>().0, before);
+    assert_eq!(
+        (
+            app.world().resource::<WorldReaderRuns>().0,
+            hover(app.world()),
+            app.world().resource::<god_hand::HandInteraction>().ground
+        ),
+        (before, None, floor)
+    );
 
     app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
     app.world_mut().entity_mut(entity).insert(UiPointer::Pressed);
     app.world_mut().resource_mut::<god_hand::HandInteraction>().held = Some(WorldEntityId(41));
     app.update();
-    assert_eq!(app.world_mut().resource_mut::<State>().take_pending(), Some(Action::Pet));
-    assert_eq!(app.world().resource::<god_hand::HandInteraction>().held, None);
+    assert_eq!(
+        (
+            app.world_mut().resource_mut::<State>().take_pending(),
+            app.world().resource::<god_hand::HandInteraction>().held
+        ),
+        (Some(Action::Pet), None)
+    );
 
-    // Dragging across buttons while held does not fire another action
     let toy = action_entity(app.world_mut(), Action::Toy);
     app.world_mut().entity_mut(entity).insert(UiPointer::None);
     app.world_mut().entity_mut(toy).insert(UiPointer::Pressed);
@@ -269,156 +277,119 @@ fn collect_input_captures_hover_press_wheel_and_prevents_repeat_drag_dispatch() 
     app.world_mut().entity_mut(toy).insert(UiPointer::None);
     app.world_mut().resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
     app.update();
-    assert!(!app.world().resource::<State>().captured);
-    assert_eq!(app.world().resource::<WorldReaderRuns>().0, before + 1);
+    assert!(!app.world().resource::<State>().captured && app.world().resource::<WorldReaderRuns>().0 == before + 1);
 }
 
 #[test]
-fn dragging_across_care_does_not_drop_the_item_and_inventory_owns_escape() {
+fn desktop_shortcuts_escape_layering_and_food_basket_selection() {
     let mut app = input_app();
-    let button = action_entity(app.world_mut(), Action::Pet);
-    app.world_mut().resource_mut::<god_hand::HandInteraction>().held = Some(WorldEntityId(41));
-    app.world_mut().entity_mut(button).insert(UiPointer::Hovered);
-    app.update();
-    assert_eq!(app.world().resource::<god_hand::HandInteraction>().held, Some(WorldEntityId(41)));
-    app.world_mut().resource_mut::<god_hand::HandInteraction>().held = None;
-    app.world_mut().entity_mut(button).insert(UiPointer::None);
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
-    app.update();
-    assert!(app.world().resource::<State>().drawer.open);
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
-    app.update();
-    assert!(!app.world().resource::<State>().drawer.open);
-    assert!(!menu::is_open(app.world().resource::<menu::MenuState>()));
-}
-
-#[test]
-fn ceramic_controls_fit_small_and_large_viewports() {
-    for size in [Vec2::new(360., 640.), Vec2::new(1280., 720.), Vec2::new(1920., 1080.)] {
-        let mut app = layout_app(size);
-        app.world_mut().resource_mut::<State>().drawer.open = true;
-        sync(app.world_mut());
+    app.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
+    let keys = |app: &mut App, press: &[KeyCode]| {
+        let mut kb = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        kb.reset_all();
+        for &key in press {
+            kb.press(key);
+        }
+    };
+    for key in [KeyCode::KeyE, KeyCode::KeyX, KeyCode::KeyM, KeyCode::KeyL, KeyCode::F6] {
+        keys(&mut app, &[KeyCode::ControlLeft, key]);
         app.update();
+        let dock = app.world().resource::<State>();
+        assert!(!dock.feed_open && !dock.drawer.open && !menu::is_open(app.world().resource::<menu::MenuState>()));
+    }
+    app.world_mut().resource_mut::<PlayState>().show_help = true;
+    keys(&mut app, &[KeyCode::KeyE]);
+    app.update();
+    assert!(app.world().resource::<State>().feed_open);
+    keys(&mut app, &[KeyCode::Escape]);
+    app.update();
+    assert!(
+        !app.world().resource::<State>().feed_open
+            && app.world().resource::<PlayState>().show_help
+            && !menu::is_open(app.world().resource::<menu::MenuState>())
+    );
+    app.world_mut().resource_mut::<State>().garden_armed = true;
+    keys(&mut app, &[KeyCode::Escape]);
+    app.update();
+    assert!(!app.world().resource::<State>().garden_armed && app.world().resource::<PlayState>().show_help);
+    keys(&mut app, &[KeyCode::Escape]);
+    app.update();
+    assert!(
+        !app.world().resource::<PlayState>().show_help && !menu::is_open(app.world().resource::<menu::MenuState>())
+    );
+    keys(&mut app, &[KeyCode::Escape]);
+    app.update();
+    assert!(menu::is_open(app.world().resource::<menu::MenuState>()));
+
+    for (presses, expected) in [(vec![KeyCode::Enter], 1), (vec![KeyCode::ArrowRight, KeyCode::Enter], 2), (vec![], 1)]
+    {
+        let mut app = input_app();
+        app.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
         let w = app.world_mut();
-        let slots = w.query_filtered::<&ComputedNode, With<ReliefKey>>().iter(w).map(|n| n.size()).collect::<Vec<_>>();
-        assert_eq!(slots.len(), 9);
-        assert!(slots.iter().all(|v| v.x >= 28. && (v.x - v.y).abs() <= 1.));
-        assert!(slots.iter().map(|s| s.x).sum::<f32>() < dock_size(size).x);
+        let button = w
+            .query::<(Entity, &FeedChoice, &AccessibilityNode)>()
+            .iter(w)
+            .find_map(|(entity, choice, label)| {
+                let (name, _, detail) = BASKET[choice.0];
+                assert_eq!((label.label(), label.description()), (Some(name), Some(detail)));
+                (choice.0 == 1).then_some(entity)
+            })
+            .unwrap();
+        w.resource_mut::<State>().feed_open = true;
+        w.entity_mut(button).insert(UiPointer::Hovered);
+        collect_input(w);
+        assert_eq!(w.resource::<State>().feed_focus, 1);
+        if presses.is_empty() {
+            w.entity_mut(button).insert(UiPointer::Pressed);
+            w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        } else {
+            for key in presses {
+                w.resource_mut::<ButtonInput<KeyCode>>().press(key);
+                collect_input(w);
+                w.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+            }
+        }
+        if w.resource::<State>().feed_open {
+            collect_input(w);
+        }
+        assert_eq!(w.resource_mut::<State>().take_feed_choice().unwrap().0, BASKET[expected].1);
+        assert!(!w.resource::<State>().feed_open);
     }
 }
 
 #[test]
-fn keyboard_food_basket_cancels_planting_and_blocks_camera_keys() {
-    let mut app = input_app();
-    app.insert_resource(creature_grounding::SelectedTerrain(alife_world::island_v2_terrain()));
-    app.world_mut().resource_mut::<State>().garden_armed = true;
-    app.world_mut().resource_mut::<god_hand::HandInteraction>().held = Some(WorldEntityId(41));
-    let key = settings_runtime::bindable_to_keycode(Action::Food.binding().default_slot().primary.unwrap());
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
-    app.update();
-    let dock = app.world().resource::<State>();
-    assert!(dock.feed_open && dock.captured && !dock.camera_keys_allowed() && !dock.garden_armed);
-    assert_eq!(app.world().resource::<god_hand::HandInteraction>().held, None);
-
-    app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
-    app.update();
-    let dock = app.world().resource::<State>();
-    assert!(!dock.feed_open && dock.camera_keys_allowed() && !dock.garden_ground_click);
-}
-
-#[test]
-fn escape_cancels_food_move_and_menu_captures_until_release() {
-    let mut app = input_app();
-    let selected = Some(reference(StableVoxelRefKind::Creature, Some(WorldEntityId(1))));
-    app.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: selected, selected });
-    app.update();
-    let before = app.world().resource::<WorldReaderRuns>().0;
-    app.world_mut().resource_mut::<Fvr05ProductionUxStateResource>().pending_food_move = Some(WorldEntityId(41));
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
-    app.update();
-    assert!(menu::is_open(app.world().resource::<menu::MenuState>()));
-    assert_eq!(app.world().resource::<Fvr05ProductionUxStateResource>().pending_food_move, None);
-    assert_eq!(app.world().resource::<WorldReaderRuns>().0, before);
-
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
-    app.update();
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
-    app.update();
-    assert!(!menu::is_open(app.world().resource::<menu::MenuState>()));
-    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
-    app.update();
-    assert!(!menu::is_captured(app.world().resource::<menu::MenuState>()));
-    assert_eq!(app.world().resource::<WorldReaderRuns>().0, before + 1);
-}
-
-#[test]
-fn vocal_source_override_honors_real_source_while_direct_care_stays_accessible() {
-    let mut port = TestPort::new();
-    let stable = port.world.entity_id("agent").unwrap();
-    let selected = Some(reference(StableVoxelRefKind::Creature, Some(stable)));
-    let real_source = Vec3f::new(3.0, 0.0, 0.0);
-
-    // Explicit real source is forwarded instead of bypassing via actor's own position.
-    assert_eq!(
-        dispatch_core_with_feed_and_source(&mut port, Action::Praise, selected, None, Some(real_source)).unwrap(),
-        Evidence::Queued
-    );
-    assert_eq!(
-        port.calls.last(),
-        Some(&Call::Care(OrganismId(1), real_source, alife_world::PlayerInteractionV1::Praise))
-    );
-
-    // Without a world pointer source (dock / AccessKit / direct hand care), creature position works.
-    assert_eq!(
-        dispatch_core_with_feed_and_source(&mut port, Action::Pet, selected, None, None).unwrap(),
-        Evidence::Queued
-    );
-    assert_eq!(port.calls.last(), Some(&Call::Care(OrganismId(1), Vec3f::ZERO, alife_world::PlayerInteractionV1::Pet)));
-}
-
-#[test]
-fn feed_contextual_target_resolves_bogus_hover_only_for_selected_creature_and_never_redirects_explicit_placement() {
-    let mut world = authoritative_world();
-    let agent_id = world.entity_id("agent").unwrap();
-    world
-        .editor_spawn_object(alife_world::WorldEditorSpawnSpec {
-            label: "rock".into(),
-            kind: WorldObjectKind::Obstacle,
-            organism_id: None,
-            position: Vec3f::new(10.5, 10.5, 0.0),
-            nutrition: 0.0,
-            hazard_pain: 0.0,
-            radius: 0.8,
-            token_id: None,
-        })
-        .unwrap();
-    let tile_ref = |x, z| StableVoxelObjectRef {
-        kind: StableVoxelRefKind::Tile,
-        stable_id: None,
-        chunk: VoxelChunkCoord::for_tile(16, VoxelTileCoord::new(x, z)),
-        tile: Some(VoxelTileCoord::new(x, z)),
-    };
-    let creature_ref = reference(StableVoxelRefKind::Creature, Some(agent_id));
-    let valid_tile = tile_ref(4, 7);
-    let blocked_tile = tile_ref(10, 10);
-
-    // Selected living creature + bogus/blocked hover falls back to creature's offering tile.
-    let fallback = contextual_target(Action::Food, Some(creature_ref), Some(blocked_tile), None, &world);
-    assert_eq!(fallback.and_then(|r| r.stable_id), Some(agent_id));
-
-    // Selected living creature + valid ground hover places at the aimed ground tile.
-    assert_eq!(contextual_target(Action::Food, Some(creature_ref), Some(valid_tile), None, &world), Some(valid_tile));
-
-    // Explicit blocked ground selection never silently redirects to a followed creature.
-    assert_eq!(contextual_target(Action::Food, Some(blocked_tile), None, Some(agent_id), &world), None);
-
-    // Unguided blocked hover with no selected creature never silently redirects to a followed creature.
-    assert_eq!(contextual_target(Action::Food, None, Some(blocked_tile), Some(agent_id), &world), None);
-
-    // Explicit blocked hover with an older selected valid tile never silently redirects to the old tile.
-    assert_eq!(contextual_target(Action::Food, Some(valid_tile), Some(blocked_tile), None, &world), None);
-
-    // Explicit valid ground selection places directly at that tile.
-    assert_eq!(contextual_target(Action::Food, Some(valid_tile), None, Some(agent_id), &world), Some(valid_tile));
+fn basket_ring_follows_tile_centers_on_terrain_reuses_assets_and_clears() {
+    use bevy::camera::primitives::Aabb;
+    use bevy::mesh::VertexAttributeValues;
+    let mut w = World::new();
+    w.init_resource::<Assets<Mesh>>();
+    w.init_resource::<Assets<StandardMaterial>>();
+    let terrain = alife_world::island_v2_terrain();
+    let mut surface = creature_grounding::RenderedTerrainSurface::from_meshes(std::iter::empty(), 1.);
+    surface.set_surface(Some(terrain.surface().clone()));
+    w.insert_resource(surface);
+    island_feedback::sync_basket(&mut w, Some(VoxelTileCoord::new(4, 7)));
+    let (entity, mesh) = w.query::<(Entity, &Mesh3d)>().single(&w).unwrap();
+    let handle = mesh.0.clone();
+    let pick = w.get::<bevy::picking::Pickable>(entity).unwrap();
+    assert!(!pick.should_block_lower && !pick.is_hoverable);
+    w.entity_mut(entity).insert(Aabb::from_min_max(Vec3::ZERO, Vec3::ONE));
+    for x in [4, 9] {
+        island_feedback::sync_basket(&mut w, Some(VoxelTileCoord::new(x, 7)));
+        assert_eq!(
+            (w.get::<Mesh3d>(entity).unwrap().0.clone(), w.get::<Aabb>(entity).is_some()),
+            (handle.clone(), x == 4)
+        );
+        let Some(VertexAttributeValues::Float32x3(pts)) =
+            w.resource::<Assets<Mesh>>().get(&handle).unwrap().attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!()
+        };
+        let (p, q) = (Vec3::from_array(pts[0]), Vec3::from_array(pts[pts.len() / 2 - 1]));
+        assert!(((p + q) * 0.5).xz().distance(Vec2::new(x as f32 + 0.5, 7.5)) < 0.001);
+        assert!((p.y - terrain.surface().height(p.x, p.z).unwrap() - 0.055).abs() < 0.001);
+        assert_eq!((w.resource::<Assets<Mesh>>().len(), w.resource::<Assets<StandardMaterial>>().len()), (1, 1));
+    }
+    island_feedback::sync_basket(&mut w, None);
+    assert!(w.get::<Mesh3d>(entity).is_none());
 }

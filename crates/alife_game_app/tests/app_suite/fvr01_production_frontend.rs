@@ -1,6 +1,6 @@
 use alife_core::PolicyBackend;
 use alife_game_app::{default_environment_manifest_path, select_environment_scenario};
-use alife_game_app::{GraphicalBrainPolicyMode, ProductionFrontendProfileId, ProductionVoxelLaunchConfig};
+use alife_game_app::{FrontendProfileId, GraphicalBrainPolicyMode, VoxelLaunchConfig};
 
 #[cfg(feature = "gpu-runtime")]
 use alife_game_app::{run_production_voxel_frontend_dry_run, ProductionAppState, FVR01_PRODUCTION_FRONTEND_SCHEMA};
@@ -20,12 +20,7 @@ fn default_environment_selects_the_production_voxel_world_with_gpu_cognition() {
     assert!(selection.entry.tags.iter().any(|tag| tag == "production"));
     assert!(selection.entry.tags.iter().any(|tag| tag == "voxel"));
     assert!(!selection.entry.tags.iter().any(|tag| tag == "alpha"));
-    let launch = ProductionVoxelLaunchConfig::from_manifest(
-        manifest_path,
-        None,
-        ProductionFrontendProfileId::MinSpecComfort1080p,
-    )
-    .unwrap();
+    let launch = VoxelLaunchConfig::from_manifest(manifest_path, None, FrontendProfileId::MinSpecComfort1080p).unwrap();
     assert_eq!(launch.app_launch.brain_policy, PolicyBackend::NeuralClosedLoopGpu);
     assert_eq!(launch.gpu_mode, GraphicalBrainPolicyMode::GpuRequired);
     assert!(launch.app_launch.brain_policy.requires_gpu());
@@ -37,7 +32,7 @@ fn both_profiles_load_the_same_real_population_through_the_production_pipeline()
     let fixture = CurrentProductionLaunchFixture::new();
     let summary = run_production_voxel_frontend_dry_run(&fixture.launch).unwrap();
     assert_eq!(summary.schema, FVR01_PRODUCTION_FRONTEND_SCHEMA);
-    assert_eq!(summary.profile_id, ProductionFrontendProfileId::MinSpecComfort1080p);
+    assert_eq!(summary.profile_id, FrontendProfileId::MinSpecComfort1080p);
     assert_eq!(
         summary.state_trace,
         vec![
@@ -70,11 +65,11 @@ fn both_profiles_load_the_same_real_population_through_the_production_pipeline()
     assert!(!summary.diagnostics.asset_manifest_path.as_os_str().is_empty());
 
     let mut launch = fixture.launch;
-    launch.profile_id = ProductionFrontendProfileId::MinimumSettings30x30;
+    launch.profile_id = FrontendProfileId::MinimumSettings30x30;
     launch.population = Some(30);
     launch.dry_run = true;
     let summary = run_production_voxel_frontend_dry_run(&launch).unwrap();
-    assert_eq!(summary.profile_id, ProductionFrontendProfileId::MinimumSettings30x30);
+    assert_eq!(summary.profile_id, FrontendProfileId::MinimumSettings30x30);
     assert_eq!(summary.effective_population, 30);
     assert_eq!(summary.profile_budget.target_fps, 30);
     assert_eq!(summary.profile_budget.active_chunk_cap, 128);

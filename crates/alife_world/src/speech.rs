@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use alife_core::{
-    Confidence, HeardToken, LanguageCodebookV1, LanguageTokenId, OrganismId, PlayerUtterance, ScaffoldContractError,
-    SpeechActKind, SpeechMotorPayload, TeacherPerceptionChannel, Tick, UtteranceId, UtteranceSourceKind, Validate,
-    Vec3f,
+    Confidence, ContractError, ContractResult, HeardToken, LanguageCodebookV1, LanguageTokenId, OrganismId,
+    PlayerUtterance, SpeechActKind, SpeechMotorPayload, TeacherPerceptionChannel, Tick, UtteranceId,
+    UtteranceSourceKind, Validate, Vec3f,
 };
 
 pub const DEFAULT_SPEECH_HEARING_RADIUS: f32 = 6.0;
@@ -28,7 +28,7 @@ pub struct AudibleUtterance {
 }
 
 impl AudibleUtterance {
-    pub fn from_player(value: PlayerUtterance, emitted_tick: Tick) -> Result<Self, ScaffoldContractError> {
+    pub fn from_player(value: PlayerUtterance, emitted_tick: Tick) -> ContractResult<Self> {
         value.validate_contract()?;
         Self::try_new(
             value.utterance_id,
@@ -50,7 +50,7 @@ impl AudibleUtterance {
         source_position: Vec3f,
         payload: SpeechMotorPayload,
         emitted_tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         payload.validate_contract()?;
         Self::try_new(
             utterance_id,
@@ -72,7 +72,7 @@ impl AudibleUtterance {
         tokens: Vec<LanguageTokenId>,
         teacher_channel: TeacherPerceptionChannel,
         emitted_tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         Self::try_new(
             utterance_id,
             UtteranceSourceKind::Teacher,
@@ -98,7 +98,7 @@ impl AudibleUtterance {
         teacher_channel: Option<TeacherPerceptionChannel>,
         speech_act: Option<SpeechActKind>,
         emitted_tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         let value = Self {
             utterance_id,
             source_kind,
@@ -118,15 +118,15 @@ impl AudibleUtterance {
 }
 
 impl Validate for AudibleUtterance {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.tokens.is_empty()
-            || self.tokens.len() > usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS)
-            || self.tokens.iter().any(|token| token.raw() == 0)
-            || self.expires_after_tick.raw() < self.emitted_tick.raw()
-            || (self.speech_act.is_some() && self.source_kind != UtteranceSourceKind::Creature)
-        {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.tokens.is_empty()
+                || self.tokens.len() > usize::from(LanguageCodebookV1::MAX_HEARD_TOKENS)
+                || self.tokens.iter().any(|token| token.raw() == 0)
+                || self.expires_after_tick.raw() < self.emitted_tick.raw()
+                || (self.speech_act.is_some() && self.source_kind != UtteranceSourceKind::Creature),
+            ContractError::InvalidPerceptionFrame
+        );
         if let Some(speaker_id) = self.speaker_id {
             speaker_id.validate()?;
         }
@@ -134,7 +134,7 @@ impl Validate for AudibleUtterance {
             addressee.validate()?;
         }
         if self.source_kind == UtteranceSourceKind::Creature && self.speaker_id.is_none() {
-            return Err(ScaffoldContractError::BrainOwnershipMismatch);
+            return Err(ContractError::BrainOwnershipMismatch);
         }
         self.source_position.validate()?;
         Confidence::new(self.confidence.raw())?;
@@ -148,11 +148,11 @@ pub struct SpatialSpeechBus {
 }
 
 impl SpatialSpeechBus {
-    pub fn restore(utterances: Vec<AudibleUtterance>, tick: Tick) -> Result<Self, ScaffoldContractError> {
+    pub fn restore(utterances: Vec<AudibleUtterance>, tick: Tick) -> ContractResult<Self> {
         let mut bus = Self::default();
         for utterance in utterances {
             if utterance.emitted_tick.raw() > tick.raw() || utterance.expires_after_tick.raw() < tick.raw() {
-                return Err(ScaffoldContractError::InvalidPerceptionFrame);
+                return Err(ContractError::InvalidPerceptionFrame);
             }
             bus.emit(utterance)?;
         }
@@ -161,12 +161,10 @@ impl SpatialSpeechBus {
     pub fn snapshot(&self) -> Vec<AudibleUtterance> {
         self.utterances.values().cloned().collect()
     }
-    pub fn emit(&mut self, utterance: AudibleUtterance) -> Result<(), ScaffoldContractError> {
+    pub fn emit(&mut self, utterance: AudibleUtterance) -> ContractResult<()> {
         utterance.validate_contract()?;
         let utterance_id = utterance.utterance_id.raw();
-        if self.utterances.contains_key(&utterance_id) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(self.utterances.contains_key(&utterance_id), ContractError::InvalidId);
         self.utterances.insert(utterance_id, utterance);
         Ok(())
     }
@@ -178,7 +176,7 @@ impl SpatialSpeechBus {
         listener: OrganismId,
         listener_position: Vec3f,
         tick: Tick,
-    ) -> Result<Vec<HeardToken>, ScaffoldContractError> {
+    ) -> ContractResult<Vec<HeardToken>> {
         self.heard_tokens_filtered(listener, listener_position, tick, |_| false)
     }
     pub fn heard_tokens_filtered(
@@ -187,7 +185,7 @@ impl SpatialSpeechBus {
         listener_position: Vec3f,
         tick: Tick,
         skip_utterance: impl Fn(UtteranceId) -> bool,
-    ) -> Result<Vec<HeardToken>, ScaffoldContractError> {
+    ) -> ContractResult<Vec<HeardToken>> {
         let mut eligible: Vec<(&AudibleUtterance, f32)> = self
             .utterances
             .values()
@@ -234,7 +232,7 @@ impl SpatialSpeechBus {
                 heard.push(HeardToken {
                     utterance_id: utterance.utterance_id,
                     sequence_position: u8::try_from(sequence_position)
-                        .map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?,
+                        .map_err(|_| ContractError::InvalidPerceptionFrame)?,
                     source_kind: utterance.source_kind,
                     speaker_id: utterance.speaker_id,
                     addressee: utterance.addressee,
@@ -266,7 +264,7 @@ pub fn speak_in_world(
     subject: OrganismId,
     position: Vec3f,
     tokens: Vec<LanguageTokenId>,
-) -> Result<AudibleUtterance, ScaffoldContractError> {
+) -> ContractResult<AudibleUtterance> {
     let teacher = if let Some(existing) = world.entity_id("nursery-teacher") {
         world.editor_move_object(existing, position)?;
         existing

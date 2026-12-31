@@ -302,9 +302,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let sun = day * (1.0 - light.weather.z) * (1.0 - light.weather.w*0.62);
     let caustic = (flux-0.21) * sun * ripple_range * 1.42 * smoothstep(0.04,0.44,path);
     let halfway = normalize(eye + light.key_direction.xyz);
-    let spec = clamp(dot(normal,halfway),0.0,1.0);
-    let glints = (0.24 * pow(spec,142.0) + 4.5 * pow(spec,830.0) * ripple_range)
-        * (1.0 - light.weather.z * 0.93);
+    let spec = clamp(dot(normal, halfway), 0.0, 1.0);
+    var glints = 0.0;
+    if spec > 0.92 {
+        glints = (0.24 * pow(spec, 142.0) + 4.5 * pow(spec, 830.0) * ripple_range)
+            * (1.0 - light.weather.z * 0.93);
+    }
     let bubbles = cross_wave.a * 0.52 + swell.b * 0.32 + 0.36 * swell.a;
     var foam = 0.0;
     if !ocean {

@@ -1,4 +1,4 @@
-use alife_core::{ScaffoldContractError, Tick, Vec3f};
+use alife_core::{ContractError, Tick, Vec3f};
 use serde::{Deserialize, Serialize};
 
 use crate::{EcologyZoneId, TerrainZone, TerrainZoneKind, WorldTerrain, NURSERY_CENTER};
@@ -92,7 +92,7 @@ impl ZoneMicroclimate {
 pub const SILVER_RUN_CROSSING: [f32; 2] = [15., 130.];
 pub const SILVER_RUN_FORD: [f32; 2] = [25., 220.];
 
-pub(crate) fn zones(terrain: &WorldTerrain) -> Result<Vec<TerrainZone>, ScaffoldContractError> {
+pub(crate) fn zones(terrain: &WorldTerrain) -> alife_core::ContractResult<Vec<TerrainZone>> {
     use IslandWater::{Fresh, Salt};
     use TerrainZoneKind::{Grove, Meadow, Nest, Rocky, Wetland};
     // Lake and river form the watershed in numbered region 4.
@@ -116,7 +116,7 @@ pub(crate) fn zones(terrain: &WorldTerrain) -> Result<Vec<TerrainZone>, Scaffold
         .into_iter()
         .enumerate()
         .map(|(i, (name, map, kind, x, z, radius, warmth, wind, humidity, water))| {
-            let y = terrain.surface().height(x, z).ok_or(ScaffoldContractError::InvalidId)?;
+            let y = terrain.surface().height(x, z).ok_or(ContractError::InvalidId)?;
             let mut zone = TerrainZone::new(
                 EcologyZoneId(i as u32 + 1),
                 name,
@@ -180,14 +180,23 @@ fn river_stage(x: f32, z: f32) -> Option<f32> {
 }
 
 pub(crate) fn water_at(terrain: &WorldTerrain, x: f32, z: f32) -> Option<IslandWater> {
+    water_column(terrain, x, z).map(|(kind, _)| kind)
+}
+
+/// Bed queries still see a river under a bridge. Foot contact also needs its level.
+pub(crate) fn water_column(terrain: &WorldTerrain, x: f32, z: f32) -> Option<(IslandWater, f32)> {
     let ground = terrain.surface().bed_height(x, z)?;
-    if terrain.surface().water_level.is_some_and(|sea| ground < sea) {
-        return Some(IslandWater::Salt);
+    if let Some(sea) = terrain.surface().water_level.filter(|&sea| ground < sea) {
+        // A shaped flood can overtop a deck even where the bed is below sea level.
+        let level = terrain.surface().water_height_at(x, z).map_or(sea, |flood| sea.max(flood));
+        return Some((IslandWater::Salt, level));
     }
-    if terrain.surface().flood().depth.contains_key(&crate::shaping::at(x, z)) {
-        return terrain.surface().water_height_at(x, z).filter(|y| *y > ground).map(|_| IslandWater::Fresh);
-    }
-    fresh_stage(terrain, x, z).map(|_| IslandWater::Fresh)
+    let stage = if terrain.surface().flood().depth.contains_key(&crate::shaping::at(x, z)) {
+        terrain.surface().water_height_at(x, z).filter(|y| *y > ground)?
+    } else {
+        fresh_stage(terrain, x, z)?
+    };
+    Some((IslandWater::Fresh, stage))
 }
 
 pub(crate) fn fresh_stage(terrain: &WorldTerrain, x: f32, z: f32) -> Option<f32> {

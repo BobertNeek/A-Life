@@ -5,7 +5,7 @@ use crate::production_voxel_renderer::ui_kit::UiPointer;
 use crate::production_voxel_renderer::{
     menu, parchment as paper, sanctuary_ink as ink, spatial_audio,
     status_hud::{Control as HudControl, HudInput},
-    ProductionVoxelPresentationSet,
+    PresentationSet,
 };
 use accesskit::{Action as A11yAction, Role};
 use bevy::{
@@ -24,7 +24,7 @@ mod view;
 use art::{a11y, button, image, signs, Signs};
 use pedigree::{Album, ColonyChronicle, Member, Relative, TraitBand, PAGE};
 use view::draw;
-type ArchivedSelection = (OrganismId, Blake3Digest);
+type ArchivedSelection = (OrganismId, alife_core::Blake3Digest);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AlbumTab {
@@ -60,7 +60,7 @@ struct State {
     held: bool,
     controls: Vec<Entity>,
     promotion_name: Option<String>,
-    promotion_status: Option<&'static str>,
+    promotion_status: Option<String>,
     edit_focus: Option<Control>,
     name_reader: MessageCursor<KeyboardInput>,
     archived: std::collections::BTreeMap<u64, ArchivedSelection>,
@@ -81,16 +81,16 @@ pub(super) fn install(app: &mut App) {
         input
             .after(crate::production_voxel_renderer::status_hud::collect_input)
             .before(care_dock::collect_input)
-            .in_set(ProductionVoxelPresentationSet::Input),
+            .in_set(PresentationSet::Input),
     )
-    .add_systems(Update, (draw, focus_appearance).chain().in_set(ProductionVoxelPresentationSet::RootReaders));
+    .add_systems(Update, (draw, focus_appearance).chain().in_set(PresentationSet::RootReaders));
 }
 
 fn input(world: &mut World) {
     #[cfg(debug_assertions)]
     if world.resource::<State>().review_scene {
         if world.resource::<State>().album.is_none() {
-            let adult = world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|rt| {
+            let adult = world.get_non_send::<BrainRuntime>().and_then(|rt| {
                 rt.runtime
                     .world()
                     .organism_registry()
@@ -177,11 +177,12 @@ fn input(world: &mut World) {
         Some(if naming { Control::CancelBreed } else { Control::Close })
     } else if !naming
         && (family
-            || settings_runtime::is_action_just_pressed(
-                world.get_resource::<PlayerSettingsState>(),
-                keys,
-                GameAction::OpenFamily,
-            ))
+            || !crate::production_voxel_renderer::system_chord(keys)
+                && settings_runtime::is_action_just_pressed(
+                    world.get_resource::<PlayerSettingsState>(),
+                    keys,
+                    GameAction::OpenFamily,
+                ))
     {
         Some(Control::Open)
     } else if !naming && keys.just_pressed(KeyCode::Backspace) {
@@ -246,11 +247,11 @@ fn input(world: &mut World) {
         choice
     });
     let blocked = world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
-        || world.get_resource::<Fvr05ProductionUxStateResource>().is_some_and(|u| u.debug_mode);
+        || world.get_resource::<PlayState>().is_some_and(|u| u.debug_mode);
     if world.resource::<State>().held {
         if !any_down {
             world.resource_mut::<State>().held = false;
-            world.resource_mut::<ProductionConversationLineageUiState>().family_capture = false;
+            world.resource_mut::<ConversationLineageUi>().family_capture = false;
         }
         return;
     }
@@ -269,7 +270,7 @@ fn input(world: &mut World) {
         s.archived.clear();
         s.dirty = true;
         s.held = any_down;
-        let mut ui = world.resource_mut::<ProductionConversationLineageUiState>();
+        let mut ui = world.resource_mut::<ConversationLineageUi>();
         ui.family_open = false;
         ui.family_capture = any_down;
     } else if was_open {
@@ -310,14 +311,14 @@ fn input(world: &mut World) {
                 };
                 let res = menu::promote_breed(world, stable, &name, archived);
                 let mut s = world.resource_mut::<State>();
-                s.promotion_status = Some(if res.is_ok() { "Promoted" } else { "Unavailable" });
-                if res.is_ok() {
-                    s.promotion_name = None;
-                }
+                s.promotion_status = Some(match res {
+                    Ok(()) => {
+                        s.promotion_name = None;
+                        "Promoted".into()
+                    }
+                    Err(reason) => reason,
+                });
                 s.dirty = true;
-                if let Err(e) = res {
-                    eprintln!("Breed promotion: {e}");
-                }
             }
             Some(Control::CancelBreed) => {
                 let mut s = world.resource_mut::<State>();
@@ -337,11 +338,12 @@ fn input(world: &mut World) {
             _ => {}
         }
     } else if !blocked
+        && !crate::production_voxel_renderer::station_or_shaper_open(world)
         && action == Some(Control::Open)
-        && !world.resource::<ProductionConversationLineageUiState>().blocks_world_shortcuts()
+        && !world.resource::<ConversationLineageUi>().blocks_world_shortcuts()
     {
         let selected = world
-            .get_resource::<Fvr03ProductionVoxelSelectionResource>()
+            .get_resource::<VoxelSelection>()
             .and_then(|s| s.selected)
             .and_then(|s| s.stable_id)
             .map(WorldEntityId::raw);
@@ -352,26 +354,33 @@ fn input(world: &mut World) {
 }
 
 fn open_album(world: &mut World, selected: Option<u64>) -> bool {
-    let snapshot = world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|r| {
-        let (mut members, mut archived, mut key) =
-            (Album::living_members(&r.runtime), std::collections::BTreeMap::new(), u64::MAX);
-        for m in crate::founder_promotion::archived(&r.runtime) {
-            while members.iter().any(|live| live.id == key) {
+    let snapshot = world.get_non_send::<BrainRuntime>().and_then(|r| {
+        let mut members = Album::living_members(&r.runtime);
+        let mut archived = std::collections::BTreeMap::new();
+        if r.runtime.world().island_dressing_state().is_some() {
+            Album::add_memorials(&r.runtime, &mut members, &mut archived);
+        } else {
+            let mut key = u64::MAX;
+            for m in crate::founder_promotion::archived(&r.runtime) {
+                while members.iter().any(|live| live.id == key) {
+                    key -= 1;
+                }
+                archived.insert(key, (m.organism, m.digest));
+                members.push(Member {
+                    id: key,
+                    genome: m.genome.id.raw(),
+                    parents: m.genome.parent_genome_ids.iter().map(|id| id.raw()).collect(),
+                    founder: !m.genome.provenance.ordinary_birth,
+                    born: m.born.raw(),
+                    alive: false,
+                    name: format!("Archived {}", m.organism.raw()),
+                    brain_tier: crate::production_voxel_renderer::ui_kit::tier_badge(
+                        m.genome.foundation.brain_class_id,
+                    ),
+                    promotion: pedigree::PromotionEligibility::Eligible,
+                });
                 key -= 1;
             }
-            archived.insert(key, (m.organism, m.digest));
-            members.push(Member {
-                id: key,
-                genome: m.genome.id.raw(),
-                parents: m.genome.parent_genome_ids.iter().map(|id| id.raw()).collect(),
-                founder: !m.genome.provenance.ordinary_birth,
-                born: m.born.raw(),
-                alive: false,
-                name: format!("Archived {}", m.organism.raw()),
-                brain_tier: crate::production_voxel_renderer::ui_kit::tier_badge(m.genome.foundation.brain_class_id),
-                promotion: pedigree::PromotionEligibility::Eligible,
-            });
-            key -= 1;
         }
         Album::new(members, selected).map(|album| {
             let c = ColonyChronicle::from_runtime(&r.runtime, &album);
@@ -385,7 +394,7 @@ fn open_album(world: &mut World, selected: Option<u64>) -> bool {
         s.tab = AlbumTab::Tree;
         s.archived = archived;
         s.dirty = true;
-        world.resource_mut::<ProductionConversationLineageUiState>().family_open = true;
+        world.resource_mut::<ConversationLineageUi>().family_open = true;
         rustle(world);
         true
     } else {

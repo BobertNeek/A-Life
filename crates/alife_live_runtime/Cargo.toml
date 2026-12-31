@@ -1,0 +1,62 @@
+[package]
+name = "alife_live_runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+alife_storage.workspace = true
+alife_core = { path = "../alife_core" }
+alife_world = { path = "../alife_world" }
+ferracotta_core = { path = "../ferracotta_core" }
+alife_archive = { path = "../alife_archive", optional = true }
+alife_gpu_backend = { path = "../alife_gpu_backend", optional = true }
+alife_runtime = { path = "../alife_runtime", optional = true }
+alife_semantic = { path = "../alife_semantic", features = ["local-llamacpp"], optional = true }
+blake3.workspace = true
+rayon = { version = "1.11", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+alife_semantic = { path = "../alife_semantic" }
+
+[features]
+default = []
+qualia-village-review = ["alife_world/qualia-village-review"]
+bevy-app = ["alife_core/game-frontend", "dep:windows-sys"]
+gpu-runtime = [
+    "dep:rayon",
+    "dep:windows-sys",
+    "dep:alife_archive",
+    "dep:alife_gpu_backend",
+    "dep:alife_runtime",
+    "dep:alife_semantic",
+]
+gpu-tests = [
+    "alife_core/lab-gpu-tests",
+    "gpu-runtime",
+    "alife_gpu_backend/gpu-tests",
+    "alife_runtime/gpu-tests",
+]
+hot-weight-workbench = [
+    "gpu-runtime",
+    "alife_gpu_backend/hot-weight-workbench",
+    "alife_runtime/hot-weight-workbench",
+    "dep:sha2",
+    "serde_json/raw_value",
+]
+production-voxel-frontend = ["bevy-app", "gpu-runtime"]
+hot-reload = ["alife_gpu_backend/hot-shaders"]

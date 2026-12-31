@@ -1,7 +1,11 @@
 //! Bounded, deliberately approximate recall for ordinary live cognition.
-//! Cached values are somatic scratch state; decision queries are always fresh.
+//! A living creature resumes its cached values. Decision queries are always fresh.
 use super::candidate_recall::{recall_family_channel_with_budget, recall_target_channel_with_budget};
 use super::*;
+use crate::ContractResult;
+
+mod checkpoint;
+pub use checkpoint::RuntimeCognitionCheckpoint;
 
 pub const RUNTIME_MEMORY_SEARCH_CAP: usize = 16;
 
@@ -12,7 +16,7 @@ pub(super) fn retain_observed_social_recognition(
     query: &CandidateMemoryQueryV2,
     emission: Option<crate::NeuralEmission>,
     recognition: &mut std::collections::BTreeMap<crate::TrackedObjectId, crate::NeuralEmission>,
-) -> Result<(), ScaffoldContractError> {
+) -> ContractResult<()> {
     if let (Some(tracked), Some(emission), crate::CandidateObservationRef::ObjectSlot(slot)) =
         (query.tracked_object_id(), emission, candidate.observation)
     {
@@ -43,7 +47,7 @@ pub(super) fn retain_observed_social_recognition(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct RecallKey {
     target: Option<crate::TrackedObjectId>,
     untracked_entity: Option<crate::WorldEntityId>,
@@ -51,7 +55,7 @@ struct RecallKey {
     action: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct CachedCandidate {
     key: RecallKey,
     context: CandidateMemoryContextV1,
@@ -73,7 +77,7 @@ impl RecallKey {
 
 /// Small reusable value bank. It intentionally excludes exact query features:
 /// a cached expectancy may survive modest movement or drive changes.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeMemoryRecallCache {
     owner: u64,
     profile: Option<crate::SensorProfileIdentity>,
@@ -88,12 +92,15 @@ impl RuntimeMemoryRecallCache {
     fn from_entries(
         owner: u64,
         profile: crate::SensorProfileIdentity,
-        entries: Vec<CachedCandidate>,
-    ) -> Result<Self, ScaffoldContractError> {
-        let attention = entries
-            .iter()
-            .map(|entry| crate::memory_query::memory_attention_evidence_for_context(entry.key.target, &entry.context))
-            .collect::<Result<_, ScaffoldContractError>>()?;
+        rows: impl ExactSizeIterator<Item = CachedCandidate>,
+    ) -> ContractResult<Self> {
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut attention = Vec::with_capacity(rows.len());
+        for entry in rows {
+            attention
+                .push(crate::memory_query::memory_attention_evidence_for_context(entry.key.target, &entry.context)?);
+            entries.push(entry);
+        }
         Ok(Self { owner, profile: Some(profile), entries, attention })
     }
     pub fn is_empty(&self) -> bool {
@@ -102,17 +109,16 @@ impl RuntimeMemoryRecallCache {
 }
 
 impl PreparedMemoryRecall {
-    pub(super) fn validate_runtime_binding(&self, draft: &PerceptionFrameDraft) -> Result<(), ScaffoldContractError> {
-        if self.receipt.organism_id_raw != draft.organism_id().raw()
-            || self.context.tick != draft.tick()
-            || self.context.profile != draft.profile_provenance().identity()
-            || self.base_frame_digest != draft.base_digest()
-            || self.candidate_queries.len() != draft.candidates().len()
-            || self.context.candidates.len() != draft.candidates().len()
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        Ok(())
+    pub(super) fn validate_runtime_binding(&self, draft: &PerceptionFrameDraft) -> ContractResult<()> {
+        crate::reject_if(
+            self.receipt.organism_id_raw != draft.organism_id().raw()
+                || self.context.tick != draft.tick()
+                || self.context.profile != draft.profile_provenance().identity()
+                || self.base_frame_digest != draft.base_digest()
+                || self.candidate_queries.len() != draft.candidates().len()
+                || self.context.candidates.len() != draft.candidates().len(),
+            ContractError::InvalidMemoryQuery,
+        )
     }
 }
 
@@ -128,7 +134,7 @@ impl MemoryBank {
         draft: &PerceptionFrameDraft,
         cache: &RuntimeMemoryRecallCache,
         refresh: bool,
-    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError> {
+    ) -> ContractResult<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>)> {
         draft.validate_contract()?;
         let (mut prepared, next) = self.recall_frame_runtime(draft, cache, refresh)?;
         self.populate_execution_evidence(&mut prepared)?;
@@ -142,20 +148,20 @@ impl MemoryBank {
         draft: &PerceptionFrameDraft,
         cache: &RuntimeMemoryRecallCache,
         refresh: bool,
-    ) -> Result<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>), ScaffoldContractError> {
+    ) -> ContractResult<(PreparedMemoryRecall, Option<RuntimeMemoryRecallCache>)> {
         let profile = draft.profile_provenance().identity();
         let owner = draft.organism_id().raw();
         let refresh = refresh || cache.owner != owner || cache.profile != Some(profile);
         let mut queries = Vec::with_capacity(draft.candidates().len());
         let mut contexts = Vec::with_capacity(draft.candidates().len());
-        let mut emissions = Vec::with_capacity(draft.candidates().len());
+        // A later miss needs the emissions from earlier hits in this bounded draft.
+        let mut emissions = [None; MAX_ACTION_CANDIDATES];
         let mut social_recognition = std::collections::BTreeMap::new();
         let mut evaluations = 0_u32;
         let mut searched_any = refresh;
-        for candidate in draft.candidates() {
+        for (index, candidate) in draft.candidates().iter().enumerate() {
             let query = MemoryQueryEncoderV2::encode_validated_candidate(draft, candidate)?;
             let key = RecallKey::from_candidate(&query, candidate);
-            let (target_bucket, family_bucket) = keys_for_query(&query);
             let cached =
                 (!refresh).then(|| cache.entries.iter().find(|entry| entry.key == key)).flatten().filter(|entry| {
                     let context = &entry.context;
@@ -168,6 +174,7 @@ impl MemoryBank {
                 (entry.context, entry.social_emission)
             } else {
                 searched_any = true;
+                let (target_bucket, family_bucket) = keys_for_query(&query);
                 let target = recall_target_channel_with_budget(
                     &self.candidate_store,
                     &query,
@@ -200,24 +207,20 @@ impl MemoryBank {
             retain_observed_social_recognition(draft, candidate, &query, emission, &mut social_recognition)?;
             contexts.push(context);
             queries.push(query);
-            emissions.push(emission);
+            emissions[index] = emission;
         }
         let next = searched_any
             .then(|| {
                 RuntimeMemoryRecallCache::from_entries(
                     owner,
                     profile,
-                    queries
-                        .iter()
-                        .zip(draft.candidates())
-                        .zip(&contexts)
-                        .zip(emissions)
-                        .map(|(((query, candidate), context), social_emission)| CachedCandidate {
+                    queries.iter().zip(draft.candidates()).zip(&contexts).zip(&emissions).map(
+                        |(((query, candidate), context), &social_emission)| CachedCandidate {
                             key: RecallKey::from_candidate(query, candidate),
                             context: *context,
                             social_emission,
-                        })
-                        .collect(),
+                        },
+                    ),
                 )
             })
             .transpose()?;
@@ -241,7 +244,6 @@ impl MemoryBank {
             neighbor_bucket_reads: 0,
             similarity_evaluations: evaluations,
             execution_evidence_work,
-            joint_membership_sources: Vec::new(),
             candidates: Vec::new(),
             degradations: Vec::new(),
         };
@@ -249,7 +251,6 @@ impl MemoryBank {
             PreparedMemoryRecall {
                 blockage_support: None,
                 executed_actions,
-                family_sources: None,
                 context,
                 encoded_context,
                 candidate_queries: queries,

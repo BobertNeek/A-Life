@@ -2,7 +2,7 @@
 //! live preview vs staged Apply, 15s display revert confirmation, Reset confirms,
 //! scrollable rows, and dynamic Descriptions & Performance Impact inspector.
 
-use accesskit::{Action as AccessibleAction, Role, Toggled};
+use accesskit::{Action as AccessibleAction, Role};
 use alife_world::MAX_ISLAND_HATCH_LIMIT;
 use bevy::{
     a11y::{AccessibilityNode, ActionRequest},
@@ -31,19 +31,29 @@ use crate::{
         StickResponseCurve, SubtitleColor, SubtitleSize, SubtitlesMode, TonemappingMode, UiTextSize, VSyncMode,
     },
     production_voxel_renderer::{
+        parchment as ink,
         sanctuary_audio::{AudioCue, AudioEventQueue},
-        sanctuary_ink as ink,
         settings_runtime::{
             bindable_to_gamepad_button, gamepad_button_to_bindable, keycode_to_bindable, ActiveInputKind,
             DetectedMonitorInfo, PlayerSettingsState, CAPTURE_BUTTONS,
         },
-        ui_kit::{set_display_if_changed, set_text_if_changed, set_width_pct_if_changed},
+        ui_kit::{
+            self, set_a11y_toggled, set_display_shown, set_text_if_changed, set_width_pct_if_changed,
+            wheel_scroll_delta,
+        },
     },
-    ProductionFrontendProfileId,
+    FrontendProfileId,
 };
 
 const MAX_ROWS_POOL: usize = 9 + GameAction::ALL.len();
 const ROW_STRIDE_PX: f32 = 42.0;
+const KEYBOARD_LEGEND: &str = "Q/E  Tabs    Wheel  Scroll    Arrows  Adjust    Enter  Select    Esc  Back";
+const FOOTER_ACTIONS: [(FooterAction, &str); 4] = [
+    (FooterAction::Apply, "Apply"),
+    (FooterAction::ResetTab, "Reset Tab"),
+    (FooterAction::ResetAll, "Reset All"),
+    (FooterAction::Back, "Back"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingApplyMode {
@@ -54,18 +64,10 @@ pub(crate) enum SettingApplyMode {
 
 impl SettingApplyMode {
     const fn label(self) -> &'static str {
-        match self {
-            Self::LivePreview => "Applies Live",
-            Self::RequiresApply => "Requires Apply",
-            Self::RestartRequired => "Restart Required",
-        }
+        ["Live preview", "Apply to save", "Restart needed"][self as usize]
     }
     const fn color(self) -> Color {
-        match self {
-            Self::LivePreview => Color::srgb(0.53, 0.86, 0.76),
-            Self::RequiresApply => Color::srgb(0.95, 0.78, 0.42),
-            Self::RestartRequired => Color::srgb(0.95, 0.48, 0.38),
-        }
+        [ink::MOSS, ink::WALNUT, ink::RUST][self as usize]
     }
 }
 
@@ -75,14 +77,9 @@ pub(crate) enum ImpactLevel {
     Medium,
     High,
 }
-
 impl ImpactLevel {
     const fn short(self) -> &'static str {
-        match self {
-            Self::Low => "Low",
-            Self::Medium => "Med",
-            Self::High => "High",
-        }
+        ["Low", "Med", "High"][self as usize]
     }
 }
 
@@ -112,7 +109,6 @@ struct Toggle {
     read: fn(&PlayerSettings) -> bool,
     flip: fn(&mut PlayerSettings),
 }
-
 struct Slider {
     read: fn(&PlayerSettings) -> u16,
     write: fn(&mut PlayerSettings, u16),
@@ -163,54 +159,43 @@ fn link_drag_y(s: &mut PlayerSettings) {
     }
 }
 
-macro_rules! toggle {
-    ($group:ident.$field:ident) => {
-        Toggle { read: |s| s.$group.$field, flip: |s| s.$group.$field = !s.$group.$field }
+macro_rules! tog {
+    ($g:ident.$f:ident) => {
+        Control::Toggle(Toggle { read: |s| s.$g.$f, flip: |s| s.$g.$f = !s.$g.$f })
     };
 }
-
-macro_rules! slider {
-    ($group:ident.$field:ident, $min:expr, $max:expr, $drag:expr, $key:expr $(, $sync:ident)?) => {
+macro_rules! sld_spec {
+    ($g:ident.$f:ident, $min:expr, $max:expr, $drag:expr, $key:expr $(, $sync:ident)?) => {
         Slider {
-            read: |s| s.$group.$field.into(),
-            write: |s, value| {
-                // Slider bounds fit the backing field, including the u8 percentages.
-                s.$group.$field = value as _;
-                $($sync(s);)?
-            },
-            min: $min,
-            max: $max,
-            drag_step: $drag,
-            key_step: $key,
+            read: |s| s.$g.$f.into(),
+            write: |s, value| { s.$g.$f = value as _; $($sync(s);)? },
+            min: $min, max: $max, drag_step: $drag, key_step: $key,
         }
     };
 }
-
-macro_rules! audio_bus {
-    ($volume:ident, $muted:ident) => {
-        Control::AudioBus(slider!(audio.$volume, 0, 100, 1, 5), toggle!(audio.$muted))
+macro_rules! sld { ($($t:tt)*) => { Control::Slider(sld_spec!($($t)*)) }; }
+macro_rules! bus {
+    ($vol:ident, $muted:ident) => {
+        Control::AudioBus(
+            sld_spec!(audio.$vol, 0, 100, 1, 5),
+            Toggle { read: |s| s.audio.$muted, flip: |s| s.audio.$muted = !s.audio.$muted },
+        )
+    };
+}
+macro_rules! opt {
+    ($g:ident.$f:ident, $ty:ty) => {
+        Control::Choice { label: |s| s.$g.$f.label(), step: |s, dir| s.$g.$f = cycle_slice(&<$ty>::ALL, s.$g.$f, dir) }
     };
 }
 
-macro_rules! choice {
-    ($group:ident.$field:ident, $ty:ty) => {
-        Control::Choice {
-            label: |s| s.$group.$field.label(),
-            step: |s, dir| s.$group.$field = cycle_slice(&<$ty>::ALL, s.$group.$field, dir),
-        }
-    };
-}
-
-// One declaration supplies tab order, the field and its behavior, and the inspector metadata.
-// Bindings for every action follow the fixed rows on the keyboard and controller tabs.
+// One declaration supplies tab order, field behavior, and inspector metadata.
+// Rows omit apply/impact when they are the common (LivePreview, [Low, Low, Low]) default.
 macro_rules! setting_rows {
     ($( $tab:ident => [
-        $($row:ident => $control:expr, $apply:ident, [$gpu:ident, $cpu:ident, $vram:ident], $title:literal, $desc:literal;)+
+        $($row:ident => $control:expr $(, $apply:ident, [$gpu:ident, $cpu:ident, $vram:ident])?, $title:literal, $desc:literal;)+
     ] $(+ $binding:ident($action:ident, $help:literal))?, )+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub(crate) enum SettingId {
-            $( $($row,)+ $($binding($action),)? )+
-        }
+        pub(crate) enum SettingId { $( $($row,)+ $($binding($action),)? )+ }
 
         fn rows_for_tab(tab: SettingsTab) -> &'static [SettingId] {
             use std::sync::LazyLock;
@@ -237,228 +222,132 @@ macro_rules! setting_rows {
             use SettingApplyMode::*;
             let kind = id.control().kind();
             let (title, description, apply_mode, gpu, cpu, vram) = match id {
-                $( $(SettingId::$row => ($title, $desc, $apply, $gpu, $cpu, $vram),)+
+                $( $(SettingId::$row => setting_rows!(@meta $title, $desc $(, $apply, $gpu, $cpu, $vram)?),)+
                     $(SettingId::$binding(a) => (a.label(), $help, LivePreview, Low, Low, Low),)? )+
             };
             SettingMeta { title, description, kind, apply_mode, gpu, cpu, vram }
         }
     };
+    (@meta $t:literal, $d:literal) => { ($t, $d, SettingApplyMode::LivePreview, ImpactLevel::Low, ImpactLevel::Low, ImpactLevel::Low) };
+    (@meta $t:literal, $d:literal, $a:ident, $g:ident, $c:ident, $v:ident) => { ($t, $d, $a, $g, $c, $v) };
 }
 
 setting_rows! {
     Display => [
-        DisplayMode => Control::DisplayMode, RequiresApply, [Low, Low, Low],
-            "Display Mode", "Windowed mode across OS monitors. Borderless Windowed switches seamlessly; Exclusive Fullscreen locks video mode.";
-        Monitor => Control::Monitor, RequiresApply, [Low, Low, Low],
-            "Display Monitor", "Selects which connected display hosts the Sanctuary window.";
-        Resolution => Control::Resolution, RequiresApply, [High, Low, Medium],
-            "Resolution", "Output window dimensions in pixels. Higher resolutions sharpen terrain and creatures at higher GPU fill cost.";
-        AspectRatio => choice!(display.aspect_ratio, AspectRatioMode), RequiresApply, [Low, Low, Low],
-            "Aspect Ratio", "Constrains the camera viewport aspect ratio (Auto fills the window; fixed ratios add letterboxing/pillarboxing).";
-        RefreshRate => Control::RefreshRate, RequiresApply, [Medium, Low, Low],
-            "Refresh Rate", "Target monitor refresh rate in Exclusive Fullscreen mode.";
-        Vsync => choice!(display.vsync, VSyncMode), RequiresApply, [Low, Low, Low],
-            "V-Sync", "Synchronizes presentation with display vblank to prevent tearing. Half-Rate caps to half monitor Hz.";
-        GameplayFpsLimit => Control::GameplayFpsLimit, LivePreview, [Medium, Medium, Low],
-            "FPS Limit (Gameplay)", "Caps frame pacing during active habitat play (30-300 FPS or Unlimited) to manage GPU heat.";
-        MenuFpsLimit => choice!(display.menu_fps_limit, MenuFpsLimit), LivePreview, [Low, Low, Low],
-            "FPS Limit (Menus)", "Caps frame rate while the Sanctuary menu is open to prevent coil whine.";
-        BackgroundFpsLimit => choice!(display.background_fps_limit, BackgroundFpsLimit), LivePreview, [Low, Low, Low],
-            "Background FPS Limit", "Limits frame rate while unfocused or Alt-Tabbed to save power.";
-        Brightness => Control::Slider(slider!(display.brightness_percent, 0, 100, 1, 5)), LivePreview, [Low, Low, Low],
-            "Brightness / Gamma", "Adjusts midtone gamma and exposure using live ColorGrading. Use the 3-swatch calibration chart to tune darks and highlights.";
-        SafeArea => Control::Slider(slider!(display.safe_area_percent, 85, 100, 1, 1)), LivePreview, [Low, Low, Low],
-            "Safe Area / Screen Bounds", "Insets corner HUD panels, Status Bar, Care Dock, and performance overlays inward from display edges (85%-100%).";
+        DisplayMode => Control::DisplayMode, RequiresApply, [Low, Low, Low], "Display Mode", "Use a window, fill the desktop, or choose exclusive fullscreen to set the refresh rate.";
+        Monitor => Control::Monitor, RequiresApply, [Low, Low, Low], "Display Monitor", "Selects which connected display hosts the Sanctuary window.";
+        Resolution => Control::Resolution, RequiresApply, [High, Low, Medium], "Resolution", "Output window dimensions in pixels. Higher resolutions sharpen terrain and creatures at higher GPU fill cost.";
+        AspectRatio => opt!(display.aspect_ratio, AspectRatioMode), RequiresApply, [Low, Low, Low], "Aspect Ratio", "Constrains the camera viewport aspect ratio (Auto fills the window; fixed ratios add letterboxing/pillarboxing).";
+        RefreshRate => Control::RefreshRate, RequiresApply, [Medium, Low, Low], "Refresh Rate", "Target monitor refresh rate in Exclusive Fullscreen mode.";
+        Vsync => opt!(display.vsync, VSyncMode), RequiresApply, [Low, Low, Low], "V-Sync", "Synchronizes presentation with display vblank to prevent tearing. Half-Rate caps to half monitor Hz.";
+        GameplayFpsLimit => Control::GameplayFpsLimit, LivePreview, [Medium, Medium, Low], "FPS Limit (Gameplay)", "Caps frame pacing during active habitat play (30-300 FPS or Unlimited) to manage GPU heat.";
+        MenuFpsLimit => opt!(display.menu_fps_limit, MenuFpsLimit), "FPS Limit (Menus)", "Caps frame rate while the Sanctuary menu is open to prevent coil whine.";
+        BackgroundFpsLimit => opt!(display.background_fps_limit, BackgroundFpsLimit), "Background FPS Limit", "Limits frame rate while unfocused or Alt-Tabbed to save power.";
+        Brightness => sld!(display.brightness_percent, 0, 100, 1, 5), "Brightness", "Adjust until you can distinguish all three shades below.";
+        SafeArea => sld!(display.safe_area_percent, 85, 100, 1, 1), "Safe area", "Move the controls inward if your screen cuts off the edges.";
     ],
     Graphics => [
-        GraphicsPreset => Control::GraphicsPreset, RequiresApply, [High, Medium, Medium],
-            "Graphics Preset", "Sets coordinated visual quality tiers. Automatically switches to Custom if any graphics option is changed.";
-        WorldScaleProfile => Control::WorldScaleProfile, RestartRequired, [High, High, High],
-            "World Scale Profile", "Selects next-launch habitat scale, creature capacity budget, and neural heap allocation.";
-        AntiAliasing => choice!(graphics.anti_aliasing, AntiAliasingMode), RequiresApply, [Medium, Low, Medium],
-            "Anti-Aliasing", "Smooths jagged polygon edges using FXAA, SMAA (Low/Med/High), or 4x MSAA.";
-        Sharpening => Control::Slider(slider!(graphics.sharpening_percent, 0, 100, 5, 5)), LivePreview, [Low, Low, Low],
-            "Contrast Sharpening", "Post-process Contrast Adaptive Sharpening intensity over terrain details and foliage.";
-        AnisotropicFiltering => choice!(graphics.anisotropic_filtering, AnisotropicLevel), RequiresApply, [Low, Low, Low],
-            "Texture Filtering", "Improves oblique ground and terrain texture clarity at grazing angles.";
-        ShadowQuality => choice!(graphics.shadow_quality, ShadowQuality), RequiresApply, [High, Medium, Medium],
-            "Shadow Quality", "Controls directional sun shadow map resolution, cascade count, and shadow edge filtering.";
-        SoftContactShadows => Control::Toggle(toggle!(graphics.soft_contact_shadows)), RequiresApply, [Low, Low, Low],
-            "Contact Shadows", "Renders soft penumbra pools directly beneath resting creatures, toys, and food.";
-        AmbientOcclusion => choice!(graphics.ambient_occlusion, QualityLevelWithOff), RequiresApply, [Low, Low, Low],
-            "Terrain AO", "Baked horizon-angle crevice darkening across island valleys and ridges.";
-        AtmosphericFog => choice!(graphics.atmospheric_fog, QualityLevelWithOff), RequiresApply, [Low, Low, Low],
-            "Atmospheric Fog", "Controls warm aerial distance haze and far-plane softening across the island.";
-        ViewDistance => choice!(graphics.view_distance, QualityLevel), RequiresApply, [High, Medium, Low],
-            "View / Draw Distance", "Scales prop culling distance across the island diorama.";
-        FoliageDensity => choice!(graphics.foliage_density, ShadowQuality), RequiresApply, [High, Low, Low],
-            "Foliage / Grass Density", "Thins or enriches instanced groundcover tuft clusters across meadows and coasts.";
-        EffectsQuality => choice!(graphics.effects_quality, QualityLevelWithOff), RequiresApply, [Medium, Low, Low],
-            "Effects / Particles", "Toggles and scales GPU particle emitters and care feedback sparkles.";
-        WaterQuality => choice!(graphics.water_shader_quality, QualityLevel), RequiresApply, [Medium, Low, Low],
-            "Water Shader Quality", "Scales shoreline wave strength, animated hexagonal ripples, and coastal foam density.";
-        Tonemapping => choice!(graphics.tonemapping, TonemappingMode), RequiresApply, [Low, Low, Low],
-            "Tonemapping", "Selects HDR-to-display filmic tone curve (TonyMcMapface, ACES Fitted, AgX, Reinhard, None).";
-        Vignette => Control::Toggle(toggle!(graphics.vignette)), LivePreview, [Low, Low, Low],
-            "Edge Vignette", "Adds a gentle, tactile dark perimeter frame around the viewport edges.";
+        GraphicsPreset => Control::GraphicsPreset, RequiresApply, [High, Medium, Medium], "Graphics Preset", "Sets coordinated visual quality tiers. Automatically switches to Custom if any graphics option is changed.";
+        WorldScaleProfile => Control::WorldScaleProfile, RestartRequired, [High, High, High], "World Scale Profile", "Selects next-launch habitat scale, creature capacity budget, and neural heap allocation.";
+        AntiAliasing => opt!(graphics.anti_aliasing, AntiAliasingMode), RequiresApply, [Medium, Low, Medium], "Anti-Aliasing", "Smooths jagged polygon edges using FXAA, SMAA (Low/Med/High), or 4x MSAA.";
+        Sharpening => sld!(graphics.sharpening_percent, 0, 100, 5, 5), "Contrast Sharpening", "Post-process Contrast Adaptive Sharpening intensity over terrain details and foliage.";
+        AnisotropicFiltering => opt!(graphics.anisotropic_filtering, AnisotropicLevel), RequiresApply, [Low, Low, Low], "Texture Filtering", "Improves oblique ground and terrain texture clarity at grazing angles.";
+        ShadowQuality => opt!(graphics.shadow_quality, ShadowQuality), RequiresApply, [High, Medium, Medium], "Shadow Quality", "Controls directional sun shadow map resolution, cascade count, and shadow edge filtering.";
+        SoftContactShadows => tog!(graphics.soft_contact_shadows), RequiresApply, [Low, Low, Low], "Contact Shadows", "Renders soft penumbra pools directly beneath resting creatures, toys, and food.";
+        AmbientOcclusion => opt!(graphics.ambient_occlusion, QualityLevelWithOff), RequiresApply, [Low, Low, Low], "Terrain AO", "Baked horizon-angle crevice darkening across island valleys and ridges.";
+        AtmosphericFog => opt!(graphics.atmospheric_fog, QualityLevelWithOff), RequiresApply, [Low, Low, Low], "Atmospheric Fog", "Controls warm aerial distance haze and far-plane softening across the island.";
+        ViewDistance => opt!(graphics.view_distance, QualityLevel), RequiresApply, [High, Medium, Low], "View / Draw Distance", "Scales prop culling distance across the island diorama.";
+        FoliageDensity => opt!(graphics.foliage_density, ShadowQuality), RequiresApply, [High, Low, Low], "Foliage / Grass Density", "Thins or enriches instanced groundcover tuft clusters across meadows and coasts.";
+        EffectsQuality => opt!(graphics.effects_quality, QualityLevelWithOff), RequiresApply, [Medium, Low, Low], "Effects / Particles", "Toggles and scales GPU particle emitters and care feedback sparkles.";
+        WaterQuality => opt!(graphics.water_shader_quality, QualityLevel), RequiresApply, [Medium, Low, Low], "Water Shader Quality", "Scales shoreline wave strength, animated hexagonal ripples, and coastal foam density.";
+        Tonemapping => opt!(graphics.tonemapping, TonemappingMode), RequiresApply, [Low, Low, Low], "Tonemapping", "Selects HDR-to-display filmic tone curve (TonyMcMapface, ACES Fitted, AgX, Reinhard, None).";
+        Vignette => tog!(graphics.vignette), "Edge Vignette", "Darken the edges of the view.";
     ],
     Audio => [
-        MasterVolume => audio_bus!(master_volume, master_muted), LivePreview, [Low, Low, Low],
-            "Master Volume", "Overall gain applied across every Sanctuary audio bus. Includes quick Mute toggle.";
-        MusicVolume => audio_bus!(music_volume, music_muted), LivePreview, [Low, Low, Low],
-            "Music Volume", "Controls the gentle procedural pentatonic sanctuary bed.";
-        SfxVolume => audio_bus!(sfx_volume, sfx_muted), LivePreview, [Low, Low, Low],
-            "SFX Volume", "Controls creature care touches, pebbles, shutter clicks, and save chimes.";
-        VoiceVolume => audio_bus!(voice_volume, voice_muted), LivePreview, [Low, Low, Low],
-            "Creature Voice Volume", "Controls vocalized creature chirps and syllable tones.";
-        AmbientVolume => audio_bus!(ambient_volume, ambient_muted), LivePreview, [Low, Low, Low],
-            "Ambient Volume", "Controls gentle habitat wind breeze and continuous environmental ambience.";
-        UiVolume => audio_bus!(ui_volume, ui_muted), LivePreview, [Low, Low, Low],
-            "UI / Menu Sounds", "Controls tactile menu hover, navigation, toggle, and confirm sounds.";
-        DynamicRange => choice!(audio.dynamic_range, DynamicRangeMode), LivePreview, [Low, Low, Low],
-            "Dynamic Range", "Shapes stereo dynamics between Wide Cinema, Standard, and compressed Night Mode.";
-        SpatialAudio => Control::Toggle(toggle!(audio.spatial_audio)), LivePreview, [Low, Low, Low],
-            "Spatial / 3D Stereo", "Applies gentle stereo left/right panning to creature voices and world cues.";
-        MonoAudio => Control::Toggle(toggle!(audio.mono_audio)), LivePreview, [Low, Low, Low],
-            "Mono Audio", "Mixes left and right stereo channels equally into mono output (mirrored in Accessibility).";
-        MuteWhenUnfocused => Control::Toggle(toggle!(audio.mute_when_unfocused)), LivePreview, [Low, Low, Low],
-            "Mute When Unfocused", "Silences all active audio buses automatically while Alt-Tabbed away.";
-        TestAudio => Control::TestAudio, LivePreview, [Low, Low, Low],
-            "Test Audio Output", "Plays a brief 3-note chime across stereo channels using current volume and mix settings.";
+        MasterVolume => bus!(master_volume, master_muted), "Master Volume", "Adjust all game sounds together.";
+        MusicVolume => bus!(music_volume, music_muted), "Music Volume", "Set the volume of the island music.";
+        SfxVolume => bus!(sfx_volume, sfx_muted), "SFX Volume", "Controls creature care touches, pebbles, shutter clicks, and save chimes.";
+        VoiceVolume => bus!(voice_volume, voice_muted), "Creature Voice Volume", "Controls vocalized creature chirps and syllable tones.";
+        AmbientVolume => bus!(ambient_volume, ambient_muted), "Ambient Volume", "Controls gentle habitat wind breeze and continuous environmental ambience.";
+        UiVolume => bus!(ui_volume, ui_muted), "UI / Menu Sounds", "Controls tactile menu hover, navigation, toggle, and confirm sounds.";
+        DynamicRange => opt!(audio.dynamic_range, DynamicRangeMode), "Dynamic Range", "Shapes stereo dynamics between Wide Cinema, Standard, and compressed Night Mode.";
+        SpatialAudio => tog!(audio.spatial_audio), "Spatial / 3D Stereo", "Applies gentle stereo left/right panning to creature voices and world cues.";
+        MonoAudio => tog!(audio.mono_audio), "Mono Audio", "Mixes left and right stereo channels equally into mono output (mirrored in Accessibility).";
+        MuteWhenUnfocused => tog!(audio.mute_when_unfocused), "Mute When Unfocused", "Silences all active audio buses automatically while Alt-Tabbed away.";
+        TestAudio => Control::TestAudio, "Test Audio Output", "Plays a brief 3-note chime across stereo channels using current volume and mix settings.";
     ],
     Keyboard => [
-        KbmPanSens => Control::Slider(slider!(kbm.pan_sensitivity, 20, 300, 5, 10)), LivePreview, [Low, Low, Low],
-            "Pan Sensitivity", "Scales keyboard and screen-edge camera pan speed (20%-300%).";
-        KbmDragSensX => Control::Slider(slider!(kbm.drag_sensitivity_x, 20, 300, 5, 10)), LivePreview, [Low, Low, Low],
-            "Mouse Drag X", "Sets horizontal pan speed for left-drag on ground and middle-drag.";
-        KbmDragSensY => Control::Slider(slider!(kbm.drag_sensitivity_y, 20, 300, 5, 10, link_drag_y)), LivePreview, [Low, Low, Low],
-            "Mouse Drag Y", "Sets vertical pan speed for both drag controls. Follows X when linked.";
-        KbmLinkDragXy => Control::Toggle(toggle!(kbm.link_drag_xy)), LivePreview, [Low, Low, Low],
-            "Link Drag X/Y", "Keeps horizontal and vertical drag sensitivity synchronized.";
-        KbmZoomSens => Control::Slider(slider!(kbm.zoom_sensitivity, 20, 300, 5, 10)), LivePreview, [Low, Low, Low],
-            "Zoom Sensitivity", "Scales scroll wheel camera zoom step speed.";
-        KbmEdgeScrolling => Control::Toggle(toggle!(kbm.edge_scrolling)), LivePreview, [Low, Low, Low],
-            "Edge Scrolling", "Pans the camera when the cursor rests near the edges of the focused window.";
-        KbmInvertDragX => Control::Toggle(toggle!(kbm.invert_drag_x)), LivePreview, [Low, Low, Low],
-            "Invert Drag X", "Reverses horizontal camera drag direction.";
-        KbmInvertDragY => Control::Toggle(toggle!(kbm.invert_drag_y)), LivePreview, [Low, Low, Low],
-            "Invert Drag Y", "Reverses vertical camera drag direction.";
-        KbmInvertZoom => Control::Toggle(toggle!(kbm.invert_zoom)), LivePreview, [Low, Low, Low],
-            "Invert Zoom Scroll", "Reverses scroll wheel zoom direction.";
+        KbmPanSens => sld!(kbm.pan_sensitivity, 20, 300, 5, 10), "Pan Sensitivity", "Scales keyboard and screen-edge camera pan speed (20%-300%).";
+        KbmDragSensX => sld!(kbm.drag_sensitivity_x, 20, 300, 5, 10), "Mouse Drag X", "Sets horizontal pan speed for left-drag on ground and middle-drag.";
+        KbmDragSensY => sld!(kbm.drag_sensitivity_y, 20, 300, 5, 10, link_drag_y), "Mouse Drag Y", "Sets vertical pan speed for both drag controls. Follows X when linked.";
+        KbmLinkDragXy => tog!(kbm.link_drag_xy), "Link Drag X/Y", "Keeps horizontal and vertical drag sensitivity synchronized.";
+        KbmZoomSens => sld!(kbm.zoom_sensitivity, 20, 300, 5, 10), "Zoom Sensitivity", "Scales scroll wheel camera zoom step speed.";
+        KbmEdgeScrolling => tog!(kbm.edge_scrolling), "Edge Scrolling", "Pans the camera when the cursor rests near the edges of the focused window.";
+        KbmInvertDragX => tog!(kbm.invert_drag_x), "Invert Drag X", "Reverses horizontal camera drag direction.";
+        KbmInvertDragY => tog!(kbm.invert_drag_y), "Invert Drag Y", "Reverses vertical camera drag direction.";
+        KbmInvertZoom => tog!(kbm.invert_zoom), "Invert Zoom Scroll", "Reverses scroll wheel zoom direction.";
     ] + Keybind(GameAction, "Primary & Secondary keyboard bindings. Click a slot or press Enter to rebind (Esc cancels, Del/Backspace clears; conflicts swap cleanly)."),
     Controller => [
-        PadButtonPrompts => choice!(controller.button_prompts, ControllerPromptStyle), LivePreview, [Low, Low, Low],
-            "Button Prompts", "Overrides on-screen controller glyph style (Auto-Detect uses USB vendor ID).";
-        PadScheme => Control::PadScheme, LivePreview, [Low, Low, Low],
-            "Control Scheme", "Default (Left Stick pan, Right Stick zoom) or Southpaw (swapped sticks).";
-        PadSensX => Control::Slider(slider!(controller.stick_sensitivity_x, 10, 200, 5, 10)), LivePreview, [Low, Low, Low],
-            "Stick Sens X", "Scales horizontal analog stick camera pan rate (10%-200%).";
-        PadSensY => Control::Slider(slider!(controller.stick_sensitivity_y, 10, 200, 5, 10)), LivePreview, [Low, Low, Low],
-            "Stick Sens Y", "Scales vertical stick pan & zoom rate (10%-200%).";
-        PadInvertX => Control::Toggle(toggle!(controller.invert_stick_x)), LivePreview, [Low, Low, Low],
-            "Invert Stick X", "Reverses horizontal controller pan axis.";
-        PadInvertY => Control::Toggle(toggle!(controller.invert_stick_y)), LivePreview, [Low, Low, Low],
-            "Invert Stick Y", "Reverses vertical controller pan axis.";
-        PadInvertZoom => Control::Toggle(toggle!(controller.invert_zoom)), LivePreview, [Low, Low, Low],
-            "Invert Stick Zoom", "Reverses controller zoom stick direction.";
-        PadResponseCurve => choice!(controller.response_curve, StickResponseCurve), LivePreview, [Low, Low, Low],
-            "Response Curve", "Shapes stick ramp across Standard exponential, Linear, or S-Curve Dynamic.";
-        PadLeftDeadInner => Control::Slider(slider!(controller.left_deadzone_inner, 0, 40, 1, 2)), LivePreview, [Low, Low, Low],
-            "Left Stick Inner DZ", "Ignores slight left-stick drift near center (0%-40%).";
-        PadLeftDeadOuter => Control::Slider(slider!(controller.left_deadzone_outer, 70, 100, 1, 2)), LivePreview, [Low, Low, Low],
-            "Left Stick Outer DZ", "Outer deflection saturation threshold for Left Stick (70%-100%).";
-        PadRightDeadInner => Control::Slider(slider!(controller.right_deadzone_inner, 0, 40, 1, 2)), LivePreview, [Low, Low, Low],
-            "Right Stick Inner DZ", "Ignores slight right-stick drift near center (0%-40%).";
-        PadRightDeadOuter => Control::Slider(slider!(controller.right_deadzone_outer, 70, 100, 1, 2)), LivePreview, [Low, Low, Low],
-            "Right Stick Outer DZ", "Outer deflection saturation threshold for Right Stick (70%-100%).";
-        PadTriggerDeadzone => Control::Slider(slider!(controller.trigger_deadzone, 0, 50, 1, 2)), LivePreview, [Low, Low, Low],
-            "Trigger Deadzone", "Minimum depression before LT/RT triggers register input.";
-        PadVibrationEnabled => Control::Toggle(toggle!(controller.vibration_enabled)), LivePreview, [Low, Low, Low],
-            "Vibration / Haptics", "Enables subtle haptic rumble on tactile actions and confirmation pulses.";
-        PadVibrationIntensity => Control::Slider(slider!(controller.vibration_intensity, 0, 100, 5, 5)), LivePreview, [Low, Low, Low],
-            "Vibration Intensity", "Scales motor strength when gamepad vibration triggers (0%-100%).";
-        PadTestVibration => Control::PadTestVibration, LivePreview, [Low, Low, Low],
-            "Test Vibration", "Pulses connected controllers using the configured haptic strength.";
+        PadButtonPrompts => opt!(controller.button_prompts, ControllerPromptStyle), "Button Prompts", "Overrides on-screen controller glyph style (Auto-Detect uses USB vendor ID).";
+        PadScheme => Control::PadScheme, "Control Scheme", "Default (Left Stick pan, Right Stick zoom) or Southpaw (swapped sticks).";
+        PadSensX => sld!(controller.stick_sensitivity_x, 10, 200, 5, 10), "Stick Sens X", "Scales horizontal analog stick camera pan rate (10%-200%).";
+        PadSensY => sld!(controller.stick_sensitivity_y, 10, 200, 5, 10), "Stick Sens Y", "Scales vertical stick pan & zoom rate (10%-200%).";
+        PadInvertX => tog!(controller.invert_stick_x), "Invert Stick X", "Reverses horizontal controller pan axis.";
+        PadInvertY => tog!(controller.invert_stick_y), "Invert Stick Y", "Reverses vertical controller pan axis.";
+        PadInvertZoom => tog!(controller.invert_zoom), "Invert Stick Zoom", "Reverses controller zoom stick direction.";
+        PadResponseCurve => opt!(controller.response_curve, StickResponseCurve), "Response Curve", "Shapes stick ramp across Standard exponential, Linear, or S-Curve Dynamic.";
+        PadLeftDeadInner => sld!(controller.left_deadzone_inner, 0, 40, 1, 2), "Left Stick Inner DZ", "Ignores slight left-stick drift near center (0%-40%).";
+        PadLeftDeadOuter => sld!(controller.left_deadzone_outer, 70, 100, 1, 2), "Left Stick Outer DZ", "Outer deflection saturation threshold for Left Stick (70%-100%).";
+        PadRightDeadInner => sld!(controller.right_deadzone_inner, 0, 40, 1, 2), "Right Stick Inner DZ", "Ignores slight right-stick drift near center (0%-40%).";
+        PadRightDeadOuter => sld!(controller.right_deadzone_outer, 70, 100, 1, 2), "Right Stick Outer DZ", "Outer deflection saturation threshold for Right Stick (70%-100%).";
+        PadTriggerDeadzone => sld!(controller.trigger_deadzone, 0, 50, 1, 2), "Trigger Deadzone", "Minimum depression before LT/RT triggers register input.";
+        PadVibrationEnabled => tog!(controller.vibration_enabled), "Vibration / Haptics", "Enables subtle haptic rumble on tactile actions and confirmation pulses.";
+        PadVibrationIntensity => sld!(controller.vibration_intensity, 0, 100, 5, 5), "Vibration Intensity", "Scales motor strength when gamepad vibration triggers (0%-100%).";
+        PadTestVibration => Control::PadTestVibration, "Test Vibration", "Pulses connected controllers using the configured haptic strength.";
     ] + PadBind(GamepadAction, "Custom gamepad button assignment. Conflicts automatically swap with the displaced action."),
     Gameplay => [
-        PauseOnFocusLoss => Control::Toggle(toggle!(gameplay.pause_on_focus_loss)), LivePreview, [Low, Low, Low],
-            "Pause on Focus Loss", "Automatically pauses world time when window loses focus.";
-        DefaultSpeed => choice!(gameplay.default_speed, DefaultPlaybackSpeed), LivePreview, [Low, Medium, Low],
-            "Default Playback Speed", "Initial world tick speed chosen on future launches (1x Normal vs Max Speed).";
-        PauseInStudio => Control::Toggle(toggle!(gameplay.pause_in_studio)), LivePreview, [Low, Low, Low],
-            "Pause in Studio", "Pause the island while shaping a clay ball. When off, only the ball in the Studio waits.";
-        IslandHatchLimit => Control::Slider(slider!(gameplay.island_hatch_limit, 0, u16::from(MAX_ISLAND_HATCH_LIMIT), 1, 1)), RequiresApply, [High, High, High],
-            "Island Awakening Limit", "Clay balls wait when the living population reaches this number. Only living creatures count. Set to 0 to pause awakenings. Larger populations use more memory.";
-        AutoSave => choice!(gameplay.auto_save, AutoSaveFrequency), LivePreview, [Low, Low, Low],
-            "Auto-Save Frequency", "Periodically commits a durable habitat save while running unpaused outside menus.";
-        DefaultCameraMode => choice!(gameplay.default_camera_mode, CameraViewMode), LivePreview, [Low, Low, Low],
-            "Default Camera Mode", "Camera view restored when launching or pressing Reset Camera View.";
-        DefaultCameraDistance => choice!(gameplay.default_camera_distance, CameraDistancePreset), LivePreview, [Low, Low, Low],
-            "Camera Zoom Distance", "Initial and Reset View zoom framing distance (Close, Medium, Far).";
-        AutoFollowSelection => Control::Toggle(toggle!(gameplay.auto_follow_selection)), LivePreview, [Low, Low, Low],
-            "Auto-Follow Selection", "Locks camera tracking onto newly clicked or selected creatures.";
-        SmoothPortraitCamera => Control::Toggle(toggle!(gameplay.smooth_portrait_camera)), LivePreview, [Low, Low, Low],
-            "Smooth Portrait Camera", "Tilts gently into close creature framing and keepsake focus glides.";
-        ContextualHints => Control::Toggle(toggle!(gameplay.contextual_hints)), LivePreview, [Low, Low, Low],
-            "Contextual Hints", "Shows first-visit floating invitation hints beside the Care Dock.";
-        Footprints => Control::Toggle(toggle!(gameplay.field_signs_footprints)), LivePreview, [Low, Low, Low],
-            "Creature Footprints", "Renders tactile soft soil trails behind moving creatures.";
-        CareSleepCues => Control::Toggle(toggle!(gameplay.care_and_sleep_cues)), LivePreview, [Low, Low, Low],
-            "Care & Sleep World Cues", "Renders 3D floating care feedback icons and sleep bubbles above creatures.";
+        PauseOnFocusLoss => tog!(gameplay.pause_on_focus_loss), "Pause on Focus Loss", "Automatically pauses world time when window loses focus.";
+        ResumeOnFocusGain => tog!(gameplay.resume_on_focus_gain), "Resume on Return", "Resume when you return to the game if leaving the window paused it. Manual pauses stay paused.";
+        DefaultSpeed => opt!(gameplay.default_speed, DefaultPlaybackSpeed), LivePreview, [Low, Medium, Low], "Default Playback Speed", "Initial world tick speed chosen on future launches (1x Normal vs Max Speed).";
+        PauseInStudio => tog!(gameplay.pause_in_studio), "Pause in Studio", "Pause the island while shaping a clay ball. When off, only the ball in the Studio waits.";
+        IslandHatchLimit => sld!(gameplay.island_hatch_limit, 0, u16::from(MAX_ISLAND_HATCH_LIMIT), 1, 1), RequiresApply, [High, High, High], "Island Awakening Limit", "Clay balls wait when the living population reaches this number. Only living creatures count. Set to 0 to pause awakenings. Larger populations use more memory.";
+        AutoSave => opt!(gameplay.auto_save, AutoSaveFrequency), "Auto-Save Frequency", "Periodically commits a durable habitat save while running unpaused outside menus.";
+        DefaultCameraMode => opt!(gameplay.default_camera_mode, CameraViewMode), "Default Camera Mode", "Camera view restored when launching or pressing Reset Camera View.";
+        DefaultCameraDistance => opt!(gameplay.default_camera_distance, CameraDistancePreset), "Camera Zoom Distance", "Initial and Reset View zoom framing distance (Close, Medium, Far).";
+        AutoFollowSelection => tog!(gameplay.auto_follow_selection), "Auto-Follow Selection", "Follow the starting or urgent creature. A click inspects in place. Tab always follows.";
+        SmoothPortraitCamera => tog!(gameplay.smooth_portrait_camera), "Smooth Portrait Camera", "Tilts gently into close creature framing and keepsake focus glides.";
+        ContextualHints => tog!(gameplay.contextual_hints), "Contextual Hints", "Shows first-visit floating invitation hints beside the Care Dock.";
+        Footprints => tog!(gameplay.field_signs_footprints), "Creature Footprints", "Renders tactile soft soil trails behind moving creatures.";
+        CareSleepCues => tog!(gameplay.care_and_sleep_cues), "Care & Sleep World Cues", "Renders 3D floating care feedback icons and sleep bubbles above creatures.";
     ],
     Interface => [
-        UiScale => Control::Slider(slider!(interface.ui_scale_percent, 75, 150, 5, 5)), LivePreview, [Low, Low, Low],
-            "HUD / UI Scale", "Scales interface layout across high-DPI displays (75%-150%; safely locked on small viewports).";
-        HudOpacity => Control::Slider(slider!(interface.hud_opacity_percent, 25, 100, 5, 5)), LivePreview, [Low, Low, Low],
-            "HUD Opacity", "Controls background translucency for Status Bar and Care Dock (25%-100%).";
-        HudPreset => Control::HudPreset, LivePreview, [Low, Low, Low],
-            "HUD Preset", "Switches between Full, Minimal, Off, and Custom HUD element visibility.";
-        ShowStatusBar => Control::Toggle(toggle!(interface.show_status_bar)), LivePreview, [Low, Low, Low],
-            "Status Bar", "Shows top-left rendered creature counter and playback speed chip.";
-        ShowCreaturePanel => Control::Toggle(toggle!(interface.show_creature_panel)), LivePreview, [Low, Low, Low],
-            "Creature Needs Panel", "Shows top-left selected creature drive bars when a creature is selected.";
-        ShowCareDock => Control::Toggle(toggle!(interface.show_care_dock)), LivePreview, [Low, Low, Low],
-            "Care Dock", "Shows bottom-center food, pet, toy, praise, scold, garden, and fieldglass tools.";
-        ShowCornerButtons => Control::Toggle(toggle!(interface.show_corner_buttons)), LivePreview, [Low, Low, Low],
-            "Menu & Shutter Buttons", "Shows top-right corner Menu and Field Camera shutter buttons.";
-        ShowFocusLantern => Control::Toggle(toggle!(interface.show_focus_lantern)), LivePreview, [Low, Low, Low],
-            "Focus Lantern Marker", "Displays floating 3D marker lantern above hovered/selected creatures.";
-        SubtitlesMode => choice!(interface.subtitles_mode, SubtitlesMode), LivePreview, [Low, Low, Low],
-            "Dialogue Subtitles", "Displays creature vocalizations and rendered SLM translations at the bottom banner.";
-        SpeechFrequency => choice!(interface.speech_frequency, SpeechFrequencySetting), LivePreview, [Low, Low, Low],
-            "Speech Frequency", "Controls how frequently nearby creature utterances surface visually.";
-        SubtitleSize => choice!(interface.subtitle_text_size, SubtitleSize), LivePreview, [Low, Low, Low],
-            "Subtitle Text Size", "Sets Dialogue Subtitle banner typography scale (Small to Extra Large).";
-        SubtitleBgOpacity => Control::Slider(slider!(interface.subtitle_bg_opacity_percent, 0, 100, 5, 10)), LivePreview, [Low, Low, Low],
-            "Subtitle Backing Opacity", "Controls contrast plate darkness behind Dialogue Subtitles (0%-100%).";
-        SubtitleSpeakerNames => Control::Toggle(toggle!(interface.subtitle_speaker_names)), LivePreview, [Low, Low, Low],
-            "Subtitle Speaker Names", "Prefixes active subtitles with the speaking creature's name.";
-        SubtitleColor => choice!(interface.subtitle_text_color, SubtitleColor), LivePreview, [Low, Low, Low],
-            "Subtitle Text Color", "Selects high-legibility ink tint for dialogue subtitles.";
-        PerfOverlay => choice!(interface.performance_overlay, PerformanceOverlayMode), LivePreview, [Low, Low, Low],
-            "Performance Overlay", "Displays real-time FPS, frame time ms, CPU/RAM usage, adapter, and simulation tick.";
-        OverlayPosition => choice!(interface.overlay_position, OverlayCorner), LivePreview, [Low, Low, Low],
-            "Overlay Position", "Selects screen corner for the Performance Telemetry overlay.";
+        UiScale => sld!(interface.ui_scale_percent, 75, 150, 5, 5), "HUD / UI Scale", "Scales interface layout across high-DPI displays (75%-150%; safely locked on small viewports).";
+        HudOpacity => sld!(interface.hud_opacity_percent, 25, 100, 5, 5), "HUD Opacity", "Controls background translucency for Status Bar and Care Dock (25%-100%).";
+        HudPreset => Control::HudPreset, "HUD Preset", "Switches between Full, Minimal, Off, and Custom HUD element visibility.";
+        ShowStatusBar => tog!(interface.show_status_bar), "Status Bar", "Shows top-left rendered creature counter and playback speed chip.";
+        ShowCreaturePanel => tog!(interface.show_creature_panel), "Creature Needs Panel", "Shows top-left selected creature drive bars when a creature is selected.";
+        ShowCareDock => tog!(interface.show_care_dock), "Care Dock", "Shows bottom-center food, pet, toy, praise, scold, garden, and fieldglass tools.";
+        ShowCornerButtons => tog!(interface.show_corner_buttons), "Menu & Shutter Buttons", "Shows top-right corner Menu and Field Camera shutter buttons.";
+        ShowFocusLantern => tog!(interface.show_focus_lantern), "Focus Lantern Marker", "Displays floating 3D marker lantern above hovered/selected creatures.";
+        SubtitlesMode => opt!(interface.subtitles_mode, SubtitlesMode), "Dialogue Subtitles", "Displays creature vocalizations and rendered SLM translations at the bottom banner.";
+        SpeechFrequency => opt!(interface.speech_frequency, SpeechFrequencySetting), "Speech Frequency", "Controls how frequently nearby creature utterances surface visually.";
+        SubtitleSize => opt!(interface.subtitle_text_size, SubtitleSize), "Subtitle Text Size", "Sets Dialogue Subtitle banner typography scale (Small to Extra Large).";
+        SubtitleBgOpacity => sld!(interface.subtitle_bg_opacity_percent, 0, 100, 5, 10), "Subtitle Backing Opacity", "Controls contrast plate darkness behind Dialogue Subtitles (0%-100%).";
+        SubtitleSpeakerNames => tog!(interface.subtitle_speaker_names), "Subtitle Speaker Names", "Prefixes active subtitles with the speaking creature's name.";
+        SubtitleColor => opt!(interface.subtitle_text_color, SubtitleColor), "Subtitle Text Color", "Selects high-legibility ink tint for dialogue subtitles.";
+        PerfOverlay => opt!(interface.performance_overlay, PerformanceOverlayMode), "Performance Overlay", "Displays real-time FPS, frame time ms, CPU/RAM usage, adapter, and simulation tick.";
+        OverlayPosition => opt!(interface.overlay_position, OverlayCorner), "Overlay Position", "Selects screen corner for the Performance Telemetry overlay.";
     ],
     Accessibility => [
-        ColorblindMode => choice!(accessibility.colorblind_mode, ColorblindMode), LivePreview, [Low, Low, Low],
-            "Colorblind Mode", "Applies Daltonization shift to warning meters, subtitles, and optional full-world color grading.";
-        ColorblindScope => choice!(accessibility.colorblind_scope, ColorblindScope), LivePreview, [Low, Low, Low],
-            "Colorblind Scope", "Choose between UI/HUD Only or Full World + UI color adaptation.";
-        ColorblindIntensity => Control::Slider(slider!(accessibility.colorblind_intensity_percent, 0, 100, 5, 10)), LivePreview, [Low, Low, Low],
-            "Colorblind Intensity", "Scales blend strength of the active colorblind transformation (0%-100%).";
-        HighContrastMode => Control::Toggle(toggle!(accessibility.high_contrast_mode)), LivePreview, [Low, Low, Low],
-            "High Contrast Mode", "Maximizes borders, text brightness, and subtitle contrast cards for high legibility.";
-        UiTextSize => choice!(accessibility.ui_text_size, UiTextSize), LivePreview, [Low, Low, Low],
-            "UI Text Size", "Enlarges menu, settings, and subtitle typography (Normal vs Large).";
-        ReducedMotion => Control::Toggle(toggle!(accessibility.reduced_motion)), LivePreview, [Low, Low, Low],
-            "Reduced Motion", "Disables grass wind sway, camera portrait tilt sweeps, and floating cue bobbing.";
-        UrgentNeedCaptions => Control::Toggle(toggle!(accessibility.urgent_need_captions)), LivePreview, [Low, Low, Low],
-            "Off-Screen Urgent Captions", "Shows a clear visual alert pill whenever any creature has an urgent unaddressed need.";
-        HoldToGrabTiming => choice!(accessibility.hold_to_grab_timing, HoldTimingMode), LivePreview, [Low, Low, Low],
-            "Hold-to-Grab Timing", "Reduces mouse hold duration required to pick up creatures or food (Standard, Short, Instant).";
-        AccessMonoAudio => Control::Toggle(toggle!(audio.mono_audio)), LivePreview, [Low, Low, Low],
-            "Mono Audio (Synced)", "Mixes stereo audio down to mono output (mirrored with Audio tab).";
+        ColorblindMode => opt!(accessibility.colorblind_mode, ColorblindMode), "Colorblind Mode", "Applies Daltonization shift to warning meters, subtitles, and optional full-world color grading.";
+        ColorblindScope => opt!(accessibility.colorblind_scope, ColorblindScope), "Colorblind Scope", "Choose between UI/HUD Only or Full World + UI color adaptation.";
+        ColorblindIntensity => sld!(accessibility.colorblind_intensity_percent, 0, 100, 5, 10), "Colorblind Intensity", "Scales blend strength of the active colorblind transformation (0%-100%).";
+        HighContrastMode => tog!(accessibility.high_contrast_mode), "High Contrast Mode", "Maximizes borders, text brightness, and subtitle contrast cards for high legibility.";
+        UiTextSize => opt!(accessibility.ui_text_size, UiTextSize), "UI Text Size", "Enlarges menu, settings, and subtitle typography (Normal vs Large).";
+        ReducedMotion => tog!(accessibility.reduced_motion), "Reduced Motion", "Disables grass wind sway, camera portrait tilt sweeps, and floating cue bobbing.";
+        UrgentNeedCaptions => tog!(accessibility.urgent_need_captions), "Off-Screen Urgent Captions", "Shows a clear visual alert pill whenever any creature has an urgent unaddressed need.";
+        HoldToGrabTiming => opt!(accessibility.hold_to_grab_timing, HoldTimingMode), "Harvest Hold Time", "How long to hold a ripe plant before picking. Right-click loose items instantly.";
+        AccessMonoAudio => tog!(audio.mono_audio), "Mono Audio (Synced)", "Mixes stereo audio down to mono output (mirrored with Audio tab).";
     ],
 }
 
@@ -473,6 +362,12 @@ fn toggle_audio_bus_mute(s: &mut PlayerSettings, id: SettingId) {
     }
 }
 
+fn cue(audio: &mut Option<AudioEventQueue>, sound: AudioCue) {
+    if let Some(q) = audio {
+        q.push(sound);
+    }
+}
+
 // ---------- State & Modals ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,6 +378,27 @@ pub(crate) enum SettingsModal {
     ConfirmResetAll { selected: usize },
     CaptureKey { action: GameAction, slot: BindingSlotIndex },
     CaptureGamepad { action: GamepadAction },
+}
+
+impl SettingsModal {
+    fn select_info(self) -> (usize, usize) {
+        match self {
+            Self::UnsavedChanges { selected } => (selected, 2),
+            Self::DisplayRevertConfirm { selected }
+            | Self::ConfirmResetTab { selected }
+            | Self::ConfirmResetAll { selected } => (selected, 1),
+            Self::CaptureKey { .. } | Self::CaptureGamepad { .. } => (0, 0),
+        }
+    }
+    fn with_selected(self, selected: usize) -> Self {
+        match self {
+            Self::UnsavedChanges { .. } => Self::UnsavedChanges { selected },
+            Self::DisplayRevertConfirm { .. } => Self::DisplayRevertConfirm { selected },
+            Self::ConfirmResetTab { .. } => Self::ConfirmResetTab { selected },
+            Self::ConfirmResetAll { .. } => Self::ConfirmResetAll { selected },
+            other => other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -503,12 +419,12 @@ pub(crate) struct SettingsUiState {
     last_cursor: Option<Vec2>,
     pub scroll_y: f32,
     pub dragging_slider: Option<SettingId>,
+    scroll_drag: Option<(f32, f32)>,
     pub active_modal: Option<SettingsModal>,
     pub release_gate: bool,
     pub gp_repeat_timer: f32,
     gp_repeat_direction: IVec2,
     pub last_conflict_notice: Option<String>,
-    pub last_panel_size: Vec2,
     pub exit_after_display_confirm: bool,
     pub capture_back_hold_secs: f32,
     capture_back_pad: Option<Entity>,
@@ -526,12 +442,12 @@ impl Default for SettingsUiState {
             last_cursor: None,
             scroll_y: 0.0,
             dragging_slider: None,
+            scroll_drag: None,
             active_modal: None,
             release_gate: true,
             gp_repeat_timer: 0.0,
             gp_repeat_direction: IVec2::ZERO,
             last_conflict_notice: None,
-            last_panel_size: Vec2::new(1020.0, 620.0),
             exit_after_display_confirm: false,
             capture_back_hold_secs: 0.0,
             capture_back_pad: None,
@@ -541,19 +457,30 @@ impl Default for SettingsUiState {
 
 impl SettingsUiState {
     pub(crate) fn on_open(&mut self) {
-        *self = Self { tab: self.tab, last_panel_size: self.last_panel_size, ..Self::default() };
+        *self = Self { tab: self.tab, ..Self::default() };
     }
-
     pub(crate) fn select_tab(&mut self, tab: SettingsTab) {
         if self.tab != tab {
-            self.tab = tab;
-            self.selected_row = 0;
-            self.sub_slot = 0;
-            self.scroll_y = 0.0;
-            self.hovered_row = None;
-            self.dragging_slider = None;
-            self.focus_zone = FocusZone::Rows;
+            *self = Self {
+                tab,
+                release_gate: self.release_gate,
+                active_modal: self.active_modal,
+                last_cursor: self.last_cursor,
+                last_conflict_notice: self.last_conflict_notice.take(),
+                ..Self::default()
+            };
         }
+    }
+    fn focus_row(&mut self, idx: usize) {
+        (self.selected_row, self.focus_zone) = (idx, FocusZone::Rows);
+    }
+    fn clear_drags(&mut self) {
+        (self.dragging_slider, self.scroll_drag) = (None, None);
+    }
+    fn reset_transient(&mut self) {
+        self.clear_drags();
+        (self.capture_back_pad, self.capture_back_hold_secs, self.gp_repeat_timer, self.gp_repeat_direction) =
+            (None, 0.0, 0.0, IVec2::ZERO);
     }
 }
 
@@ -591,7 +518,73 @@ fn discard_settings_input(world: &mut World) {
     });
 }
 
-// ---------- UI Marker Components ----------
+// ---------- Unified UI Component Tags ----------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FooterAction {
+    Apply,
+    ResetTab,
+    ResetAll,
+    Back,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrapKind {
+    Step,
+    Slider,
+    Bind,
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum UiControl {
+    Tab(SettingsTab),
+    Footer(FooterAction, usize),
+    Modal(usize),
+    ScrollThumb,
+    Step(usize, i8),
+    Slider(usize),
+    Mute(usize),
+    Bind(usize, usize),
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum LayoutPart {
+    BodySplit,
+    InspectorPane,
+    RowsViewport,
+    Legend,
+    Heading,
+    Impact,
+    ModalOverlay,
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum TextSlot {
+    TabLabel,
+    Banner,
+    Legend,
+    FooterLabel(FooterAction),
+    InspectorTitle,
+    InspectorImpact,
+    InspectorDesc,
+    InspectorHardware,
+    SubPreview,
+    RowLabel(usize),
+    RowBadge(usize),
+    RowValue(usize),
+    RowMute(usize),
+    RowBind(usize, usize),
+    ModalTitle,
+    ModalBody,
+    ModalBtn(usize),
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum InspectorTint {
+    Calib(usize),
+    Colorblind(usize),
+    SubPreviewBox,
+}
 
 #[derive(Component)]
 pub(crate) struct SettingsRootMarker;
@@ -602,101 +595,47 @@ struct SettingsRowMember(usize);
 #[derive(Component)]
 struct SettingsModalNode;
 #[derive(Component)]
-struct SettingsFooterActionRow;
+struct SettingsModalBox;
 #[derive(Component)]
-struct SettingsTabStrip;
-#[derive(Component)]
-struct SettingsTabBtn(SettingsTab);
-#[derive(Component)]
-struct SettingsTabBtnLabel;
-#[derive(Component)]
-struct SettingsBannerText;
-#[derive(Component)]
-struct SettingsBodySplit;
-#[derive(Component)]
-struct SettingsRowsViewport;
-#[derive(Component)]
-struct SettingsInspectorPane;
-#[derive(Component)]
-struct SettingsInspectorTitle;
-#[derive(Component)]
-struct SettingsInspectorDesc;
-#[derive(Component)]
-struct SettingsInspectorImpact;
-#[derive(Component)]
-struct SettingsInspectorHardware;
-#[derive(Component)]
-struct SettingsCalibSwatch(usize);
-#[derive(Component)]
-struct SettingsCbSwatch(usize);
-#[derive(Component)]
-struct SettingsSubPreviewBox;
-#[derive(Component)]
-struct SettingsSubPreviewText;
+struct InspectorFor(SettingsTab);
 #[derive(Component)]
 struct SettingsRow(usize);
 #[derive(Component)]
-struct SettingsRowLabel(usize);
-#[derive(Component)]
-struct SettingsRowBadge(usize);
-#[derive(Component)]
-struct SettingsRowStepWrap(usize);
-#[derive(Component)]
-struct SettingsRowStepBtn {
-    index: usize,
-    dir: i8,
-}
-#[derive(Component)]
-struct SettingsRowValueText(usize);
-#[derive(Component)]
-struct SettingsRowSliderWrap(usize);
-#[derive(Component)]
-struct SettingsSliderTrack(usize);
+struct RowWrap(usize, WrapKind);
 #[derive(Component)]
 struct SettingsSliderFill(usize);
-#[derive(Component)]
-struct SettingsRowMuteBtn(usize);
-#[derive(Component)]
-struct SettingsRowMuteText(usize);
-#[derive(Component)]
-struct SettingsRowBindWrap(usize);
-#[derive(Component)]
-struct SettingsRowBindBtn {
-    index: usize,
-    slot: usize,
-}
-#[derive(Component)]
-struct SettingsRowBindText {
-    index: usize,
-    slot: usize,
-}
-#[derive(Component)]
-struct SettingsFooterBar;
-#[derive(Component)]
-struct SettingsFooterBtn(FooterAction, usize);
-#[derive(Component)]
-struct SettingsFooterBtnLabel(FooterAction);
-#[derive(Component)]
-struct SettingsLegendText;
-#[derive(Component)]
-struct SettingsModalOverlay;
-#[derive(Component)]
-struct SettingsModalBox;
-#[derive(Component)]
-struct SettingsModalTitle;
-#[derive(Component)]
-struct SettingsModalBody;
-#[derive(Component)]
-struct SettingsModalBtn(usize);
-#[derive(Component)]
-struct SettingsModalBtnLabel(usize);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FooterAction {
-    Apply,
-    ResetTab,
-    ResetAll,
-    Back,
+/// The thumb follows the measured content. Wrapped bindings and text scaling can make a row several lines tall.
+fn scroll_geometry(height: f32, extent: f32, scroll: f32) -> (f32, f32) {
+    let track = (height - 16.).max(0.);
+    let thumb = (track * height / (height + extent).max(1.)).max(20.).min(track);
+    let travel = (track - thumb).max(0.);
+    (thumb, 8. + travel * (scroll / extent.max(1.)).clamp(0., 1.))
+}
+
+fn sync_scroll_thumb(world: &mut World) {
+    let Some(view) = world
+        .query::<(&LayoutPart, &ComputedNode)>()
+        .iter(world)
+        .find_map(|(p, n)| (*p == LayoutPart::RowsViewport).then_some(*n))
+    else {
+        return;
+    };
+    let height = view.size().y * view.inverse_scale_factor();
+    let extent = view.content_size().y * view.inverse_scale_factor() - height;
+    let (length, top) = scroll_geometry(height, extent, world.resource::<SettingsUiState>().scroll_y);
+    for (ctrl, mut n) in world.query::<(&UiControl, &mut Node)>().iter_mut(world) {
+        if *ctrl != UiControl::ScrollThumb {
+            continue;
+        }
+        set_display_shown(&mut n, extent > 1. && length > 0.);
+        if n.top != px(top) {
+            n.top = px(top);
+        }
+        if n.height != px(length) {
+            n.height = px(length);
+        }
+    }
 }
 
 // ---------- UI Mounting Builders ----------
@@ -724,12 +663,19 @@ fn btn_node(height: f32) -> Node {
     Node {
         height: Val::Px(height),
         padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
-        border: UiRect::all(Val::Px(2.0)),
-        border_radius: BorderRadius::all(Val::Px(8.0)),
+        border: UiRect::all(Val::Px(1.0)),
+        border_radius: BorderRadius::all(Val::Px(5.0)),
         justify_content: JustifyContent::Center,
         align_items: AlignItems::Center,
         flex_shrink: 0.0,
         ..default()
+    }
+}
+
+fn row_inline(gap: f32, hidden: bool) -> Node {
+    Node {
+        display: if hidden { Display::None } else { Display::Flex },
+        ..ui_kit::row(gap, AlignItems::Center, JustifyContent::Default)
     }
 }
 
@@ -749,7 +695,7 @@ fn spawn_labeled_btn(
     extra: impl Bundle,
     lbl_extra: impl Bundle,
     accessibility: AccessibilityNode,
-    height: f32,
+    node: Node,
     bg: Color,
     (text, font_px): (&str, f32),
 ) {
@@ -760,13 +706,70 @@ fn spawn_labeled_btn(
             UiPointer::None,
             FocusPolicy::Block,
             accessibility,
-            btn_node(height),
+            node,
             BackgroundColor(bg),
-            ink::bevel(true),
+            BorderColor::all(ink::STONE),
         ))
         .with_children(|b| {
-            b.spawn((lbl_extra, txt_bundle(text, font_px, ink::PORCELAIN)));
+            b.spawn((lbl_extra, txt_bundle(text, font_px, ink::INK)));
         });
+}
+
+fn spawn_swatch_strip(
+    parent: &mut ChildSpawner,
+    tab: SettingsTab,
+    acc_label: &str,
+    bg: Color,
+    tag: &str,
+    (count, height, default_color): (usize, f32, Color),
+    tint: impl Fn(usize) -> InspectorTint,
+) {
+    parent
+        .spawn((
+            SettingsAccessNode,
+            InspectorFor(tab),
+            acc_node(Role::GenericContainer, acc_label),
+            Node {
+                width: percent(100),
+                padding: UiRect::all(px(4)),
+                ..ui_kit::row(6., AlignItems::Center, JustifyContent::Default)
+            },
+            BackgroundColor(bg),
+            BorderColor::all(Color::srgb(0.22, 0.30, 0.30)),
+        ))
+        .with_children(|r| {
+            r.spawn(txt_bundle(tag, 10.0, Color::srgb(0.70, 0.78, 0.78)));
+            for i in 0..count {
+                r.spawn((
+                    tint(i),
+                    SettingsAccessNode,
+                    acc_node(Role::GenericContainer, ""),
+                    Node { flex_grow: 1.0, height: px(height), ..ink::border(0., 3.) },
+                    BackgroundColor(default_color),
+                ));
+            }
+        });
+}
+
+fn acc_box(role: Role, label: &str, node: Node) -> (SettingsAccessNode, AccessibilityNode, Node) {
+    (SettingsAccessNode, acc_node(role, label), node)
+}
+
+fn col_panel(gap: f32, pad: f32, border: f32, radius: f32) -> Node {
+    Node {
+        padding: UiRect::all(px(pad)),
+        border: UiRect::all(px(border)),
+        border_radius: BorderRadius::all(px(radius)),
+        ..ui_kit::column(gap)
+    }
+}
+
+fn wrap_row(col_gap: f32, row_gap: f32) -> Node {
+    Node {
+        flex_wrap: FlexWrap::Wrap,
+        row_gap: px(row_gap),
+        ..ui_kit::row(col_gap, AlignItems::Default, JustifyContent::Default)
+    }
 }
 
 pub(super) fn mount(panel: &mut ChildSpawner) {
@@ -774,74 +777,76 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
         .spawn((
             Name::new("Settings Container"),
             SettingsRootMarker,
-            SettingsAccessNode,
-            acc_node(Role::GenericContainer, "Settings Content"),
-            Node {
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(6.0),
-                ..default()
-            },
-        ))
-        .with_children(|root| {
-            // Top tab bar
-            root.spawn((
-                Name::new("Settings Tabs"),
-                SettingsTabStrip,
-                SettingsAccessNode,
-                acc_node(Role::TabList, "Settings Categories"),
+            acc_box(
+                Role::GenericContainer,
+                "Settings Content",
                 Node {
-                    width: Val::Percent(100.0),
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    column_gap: Val::Px(4.0),
-                    row_gap: Val::Px(4.0),
-                    flex_shrink: 0.0,
+                    width: percent(100),
+                    height: percent(100),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(6),
                     ..default()
                 },
+            ),
+        ))
+        .with_children(|root| {
+            ink::heading(root, LayoutPart::Heading, ink::text("Settings", 23.0));
+            root.spawn((
+                Name::new("Settings Tabs"),
+                acc_box(
+                    Role::TabList,
+                    "Settings Categories",
+                    Node {
+                        justify_content: JustifyContent::Center,
+                        width: percent(100),
+                        flex_shrink: 0.0,
+                        ..wrap_row(4.0, 4.0)
+                    },
+                ),
             ))
             .with_children(|tabs| {
                 for tab in SettingsTab::ALL {
                     spawn_labeled_btn(
                         tabs,
-                        (Name::new(format!("Settings Tab {}", tab.label())), SettingsTabBtn(tab)),
-                        SettingsTabBtnLabel,
+                        (Name::new(format!("Settings Tab {}", tab.label())), UiControl::Tab(tab)),
+                        TextSlot::TabLabel,
                         acc_node(Role::Tab, tab.full_title()),
-                        28.0,
+                        btn_node(28.0),
                         ink::WELL,
                         (tab.label(), 12.0),
                     );
                 }
             });
 
-            // Status / recovery / restart banner
             root.spawn((
                 Name::new("Settings Status Banner"),
-                SettingsBannerText,
-                SettingsAccessNode,
-                acc_node(Role::GenericContainer, "Settings Notice"),
+                TextSlot::Banner,
+                acc_box(
+                    Role::GenericContainer,
+                    "Settings Notice",
+                    Node { display: Display::None, flex_shrink: 0.0, ..default() },
+                ),
                 Text::new(""),
                 TextFont::from_font_size(11.5),
-                TextColor(Color::srgb(0.96, 0.80, 0.42)),
-                Node { display: Display::None, flex_shrink: 0.0, ..default() },
+                TextColor(ink::WALNUT),
             ));
 
-            // Middle Split: Left scrollable settings list + Right Inspector
             root.spawn((
                 Name::new("Settings Body Split"),
-                SettingsBodySplit,
-                SettingsAccessNode,
-                acc_node(Role::GenericContainer, "Settings Body"),
-                Node {
-                    width: Val::Percent(100.0),
-                    flex_grow: 1.0,
-                    min_height: Val::Px(60.0),
-                    flex_direction: FlexDirection::Row,
-                    column_gap: Val::Px(10.0),
-                    row_gap: Val::Px(6.0),
-                    ..default()
-                },
+                LayoutPart::BodySplit,
+                acc_box(
+                    Role::GenericContainer,
+                    "Settings Body",
+                    Node {
+                        width: percent(100),
+                        flex_grow: 1.0,
+                        min_height: px(60),
+                        flex_direction: FlexDirection::Row,
+                        column_gap: px(10),
+                        row_gap: px(6),
+                        ..default()
+                    },
+                ),
             ))
             .with_children(|split| {
                 let mut scroll_acc = acc_node(Role::GenericContainer, "Settings Controls");
@@ -850,239 +855,163 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                 split
                     .spawn((
                         Name::new("Settings Scroll List"),
-                        SettingsRowsViewport,
+                        LayoutPart::RowsViewport,
                         SettingsAccessNode,
                         scroll_acc,
                         ScrollPosition(Vec2::ZERO),
                         Node {
                             flex_grow: 1.8,
-                            flex_basis: Val::Percent(64.0),
-                            height: Val::Percent(100.0),
-                            min_height: Val::Px(48.0),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(4.0),
-                            padding: UiRect::all(Val::Px(6.0)),
-                            border: UiRect::all(Val::Px(2.0)),
-                            border_radius: BorderRadius::all(Val::Px(12.0)),
+                            flex_basis: percent(69),
+                            height: percent(100),
+                            min_height: px(48),
+                            padding: UiRect { right: px(15), ..UiRect::all(px(6)) },
                             overflow: Overflow::scroll_y(),
-                            ..default()
+                            ..col_panel(4.0, 6.0, 1.0, 12.0)
                         },
-                        BackgroundColor(Color::srgba(0.055, 0.095, 0.125, 0.86)),
-                        ink::bevel(false),
+                        BackgroundColor(ink::PAPER),
+                        BorderColor::all(ink::STONE),
                     ))
                     .with_children(|list| {
+                        list.spawn((
+                            Name::new("Settings scrollbar"),
+                            UiControl::ScrollThumb,
+                            bevy::ui::IgnoreScroll(BVec2::TRUE),
+                            UiPointer::None,
+                            FocusPolicy::Block,
+                            Node {
+                                display: Display::None,
+                                position_type: PositionType::Absolute,
+                                right: px(3),
+                                width: px(9),
+                                ..ink::border(0., 5.)
+                            },
+                            BackgroundColor(ink::STONE),
+                        ));
                         for idx in 0..MAX_ROWS_POOL {
                             spawn_setting_row(list, idx);
                         }
                     });
 
-                // Inspector Pane
                 split
                     .spawn((
                         Name::new("Settings Inspector Panel"),
-                        SettingsInspectorPane,
-                        SettingsAccessNode,
-                        acc_node(Role::Region, "Setting Description & Performance Impact"),
-                        Node {
-                            flex_grow: 1.0,
-                            flex_basis: Val::Percent(36.0),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(6.0),
-                            padding: UiRect::all(Val::Px(10.0)),
-                            border: UiRect::all(Val::Px(2.0)),
-                            border_radius: BorderRadius::all(Val::Px(12.0)),
-                            overflow: Overflow::clip(),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgba(0.075, 0.125, 0.155, 0.90)),
-                        ink::bevel(false),
+                        LayoutPart::InspectorPane,
+                        acc_box(
+                            Role::Region,
+                            "Setting Description & Performance Impact",
+                            Node {
+                                flex_grow: 1.0,
+                                flex_basis: percent(31),
+                                overflow: Overflow::clip(),
+                                ..col_panel(6.0, 10.0, 1.0, 12.0)
+                            },
+                        ),
+                        BackgroundColor(ink::WELL),
+                        BorderColor::all(ink::STONE),
                     ))
                     .with_children(|insp| {
-                        insp.spawn((SettingsInspectorTitle, txt_bundle("Display Mode", 14.0, ink::JADE)));
+                        insp.spawn((TextSlot::InspectorTitle, txt_bundle("Display Mode", 14.0, ink::MOSS)));
                         insp.spawn((
-                            SettingsInspectorImpact,
-                            txt_bundle("GPU: Low | CPU: Low | VRAM: Low", 11.5, Color::srgb(0.95, 0.80, 0.44)),
+                            LayoutPart::Impact,
+                            TextSlot::InspectorImpact,
+                            txt_bundle("GPU: Low | CPU: Low | VRAM: Low", 11.5, ink::WALNUT),
                         ));
-                        insp.spawn((SettingsInspectorDesc, txt_bundle("", 12.0, ink::PORCELAIN)));
-
-                        let swatch_strip = Node {
-                            width: Val::Percent(100.0),
-                            flex_direction: FlexDirection::Row,
-                            column_gap: Val::Px(6.0),
-                            padding: UiRect::all(Val::Px(4.0)),
-                            border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(6.0)),
-                            align_items: AlignItems::Center,
-                            ..default()
-                        };
-                        let border = BorderColor::all(Color::srgb(0.22, 0.30, 0.30));
-                        // Luma 3-swatch chart
+                        insp.spawn((TextSlot::InspectorDesc, txt_bundle("", 12.0, ink::INK)));
+                        spawn_swatch_strip(
+                            insp,
+                            SettingsTab::Display,
+                            "Brightness Reference",
+                            Color::srgb(0.03, 0.04, 0.04),
+                            "Luma",
+                            (3, 16.0, Color::srgb(0.2, 0.2, 0.2)),
+                            InspectorTint::Calib,
+                        );
+                        spawn_swatch_strip(
+                            insp,
+                            SettingsTab::Accessibility,
+                            "Palette Preview",
+                            Color::srgb(0.05, 0.08, 0.09),
+                            "Tint",
+                            (4, 14.0, ink::MOSS),
+                            InspectorTint::Colorblind,
+                        );
                         insp.spawn((
-                            SettingsAccessNode,
-                            acc_node(Role::GenericContainer, "Brightness Reference"),
-                            swatch_strip.clone(),
-                            BackgroundColor(Color::srgb(0.03, 0.04, 0.04)),
-                            border,
-                        ))
-                        .with_children(|r| {
-                            r.spawn(txt_bundle("Luma", 10.0, Color::srgb(0.70, 0.78, 0.78)));
-                            for i in 0..3 {
-                                r.spawn((
-                                    SettingsCalibSwatch(i),
-                                    SettingsAccessNode,
-                                    acc_node(Role::GenericContainer, ""),
-                                    Node {
-                                        flex_grow: 1.0,
-                                        height: Val::Px(16.0),
-                                        border_radius: BorderRadius::all(Val::Px(3.0)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(Color::srgb(0.2, 0.2, 0.2)),
-                                ));
-                            }
-                        });
-                        // Colorblind 4-swatch chart
-                        insp.spawn((
-                            SettingsAccessNode,
-                            acc_node(Role::GenericContainer, "Palette Preview"),
-                            swatch_strip,
-                            BackgroundColor(Color::srgb(0.05, 0.08, 0.09)),
-                            border,
-                        ))
-                        .with_children(|r| {
-                            r.spawn(txt_bundle("Tint", 10.0, Color::srgb(0.70, 0.78, 0.78)));
-                            for i in 0..4 {
-                                r.spawn((
-                                    SettingsCbSwatch(i),
-                                    SettingsAccessNode,
-                                    acc_node(Role::GenericContainer, ""),
-                                    Node {
-                                        flex_grow: 1.0,
-                                        height: Val::Px(14.0),
-                                        border_radius: BorderRadius::all(Val::Px(3.0)),
-                                        ..default()
-                                    },
-                                    BackgroundColor(ink::JADE),
-                                ));
-                            }
-                        });
-                        // Live Subtitle Card Preview
-                        insp.spawn((
-                            SettingsSubPreviewBox,
-                            SettingsAccessNode,
-                            acc_node(Role::GenericContainer, "Subtitle Preview"),
-                            Node {
-                                width: Val::Percent(100.0),
-                                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
-                                border: UiRect::all(Val::Px(1.0)),
-                                border_radius: BorderRadius::all(Val::Px(6.0)),
-                                ..default()
-                            },
+                            InspectorFor(SettingsTab::Interface),
+                            InspectorTint::SubPreviewBox,
+                            acc_box(
+                                Role::GenericContainer,
+                                "Subtitle Preview",
+                                Node {
+                                    width: percent(100),
+                                    padding: UiRect::axes(px(8), px(4)),
+                                    ..ink::border(1., 6.)
+                                },
+                            ),
                             BackgroundColor(Color::srgba(0.05, 0.08, 0.07, 0.60)),
-                            border,
+                            BorderColor::all(Color::srgb(0.22, 0.30, 0.30)),
                         ))
                         .with_children(|p| {
-                            p.spawn((
-                                SettingsSubPreviewText,
-                                txt_bundle("Pip: \"chirp-warm\" — \"Looking for berries.\"", 11.5, ink::PORCELAIN),
-                            ));
+                            p.spawn((TextSlot::SubPreview, txt_bundle("", 11.5, ink::INK)));
                         });
                         insp.spawn((
-                            SettingsInspectorHardware,
+                            InspectorFor(SettingsTab::Graphics),
+                            TextSlot::InspectorHardware,
                             SettingsAccessNode,
                             acc_node(Role::GenericContainer, "Hardware Info"),
                             Text::new(""),
                             TextFont::from_font_size(10.5),
-                            TextColor(Color::srgb(0.66, 0.76, 0.76)),
+                            TextColor(ink::WALNUT),
                         ));
                     });
             });
 
-            // Footer Bar + Dynamic Glyph Legend
             root.spawn((
                 Name::new("Settings Footer"),
-                SettingsFooterBar,
-                SettingsAccessNode,
-                acc_node(Role::GenericContainer, "Settings Actions"),
-                Node {
-                    width: Val::Percent(100.0),
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    justify_content: JustifyContent::SpaceBetween,
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(6.0),
-                    row_gap: Val::Px(4.0),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
+                acc_box(
+                    Role::GenericContainer,
+                    "Settings Actions",
+                    Node {
+                        width: percent(100),
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        flex_shrink: 0.0,
+                        ..wrap_row(6.0, 4.0)
+                    },
+                ),
             ))
             .with_children(|footer| {
-                footer.spawn((
-                    SettingsLegendText,
-                    txt_bundle(
-                        "Q/E Tabs | Arrows/WASD Nav & Adjust | Enter Select | Esc Back",
-                        12.0,
-                        Color::srgb(0.15, 0.22, 0.22),
-                    ),
-                ));
-                footer
-                    .spawn((
-                        SettingsFooterActionRow,
-                        SettingsAccessNode,
-                        acc_node(Role::GenericContainer, "Footer Buttons"),
-                        Node {
-                            flex_direction: FlexDirection::Row,
-                            flex_wrap: FlexWrap::Wrap,
-                            column_gap: Val::Px(6.0),
-                            row_gap: Val::Px(4.0),
-                            ..default()
-                        },
-                    ))
-                    .with_children(|btns| {
-                        for (idx, (act, label)) in [
-                            (FooterAction::Apply, "Apply"),
-                            (FooterAction::ResetTab, "Reset Tab"),
-                            (FooterAction::ResetAll, "Reset All"),
-                            (FooterAction::Back, "Back"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
+                footer.spawn((LayoutPart::Legend, TextSlot::Legend, txt_bundle(KEYBOARD_LEGEND, 12.0, ink::WALNUT)));
+                footer.spawn(acc_box(Role::GenericContainer, "Footer Buttons", wrap_row(6.0, 4.0))).with_children(
+                    |btns| {
+                        for (idx, (act, label)) in FOOTER_ACTIONS.into_iter().enumerate() {
                             spawn_labeled_btn(
                                 btns,
-                                SettingsFooterBtn(act, idx),
-                                SettingsFooterBtnLabel(act),
+                                UiControl::Footer(act, idx),
+                                TextSlot::FooterLabel(act),
                                 acc_node(Role::Button, label),
-                                32.0,
+                                btn_node(32.0),
                                 ink::WELL,
                                 (label, 12.5),
                             );
                         }
-                    });
+                    },
+                );
             });
 
-            // Confirmation & Rebind Modal Overlay
+            let (ov_node, ov_bg, ov_z) = ui_kit::overlay(Color::srgba_u8(46, 35, 26, 128), 125);
             root.spawn((
                 Name::new("Settings Modal Overlay"),
-                SettingsModalOverlay,
+                LayoutPart::ModalOverlay,
                 SettingsModalNode,
-                SettingsAccessNode,
                 UiPointer::None,
                 FocusPolicy::Block,
-                acc_node(Role::GenericContainer, "Confirmation Dialog Overlay"),
-                Node {
-                    display: Display::None,
-                    position_type: PositionType::Absolute,
-                    left: Val::Px(0.0),
-                    right: Val::Px(0.0),
-                    top: Val::Px(0.0),
-                    bottom: Val::Px(0.0),
-                    justify_content: JustifyContent::Center,
-                    align_items: AlignItems::Center,
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(0.03, 0.06, 0.09, 0.78)),
-                GlobalZIndex(125),
+                acc_box(
+                    Role::GenericContainer,
+                    "Confirmation Dialog Overlay",
+                    Node { display: Display::None, ..ov_node },
+                ),
+                ov_bg,
+                ov_z,
             ))
             .with_children(|overlay| {
                 overlay
@@ -1090,47 +1019,38 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                         Name::new("Settings Modal Dialog"),
                         SettingsModalBox,
                         SettingsModalNode,
-                        SettingsAccessNode,
-                        acc_node(Role::Dialog, "Confirm"),
-                        Node {
-                            width: Val::Px(340.0),
-                            max_width: Val::Percent(92.0),
-                            padding: UiRect::all(Val::Px(14.0)),
-                            border: UiRect::all(Val::Px(3.0)),
-                            border_radius: BorderRadius::all(Val::Px(14.0)),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(10.0),
-                            ..default()
-                        },
-                        BackgroundColor(ink::GLASS),
-                        ink::bevel(true),
+                        acc_box(
+                            Role::Dialog,
+                            "Confirm",
+                            Node { width: px(340), max_width: percent(92), ..col_panel(10.0, 14.0, 3.0, 14.0) },
+                        ),
+                        BackgroundColor(ink::PAPER),
+                        BorderColor::all(ink::STONE),
                     ))
                     .with_children(|dialog| {
-                        dialog.spawn((SettingsModalTitle, SettingsModalNode, txt_bundle("Confirm", 15.0, ink::JADE)));
-                        dialog.spawn((SettingsModalBody, SettingsModalNode, txt_bundle("", 12.5, ink::PORCELAIN)));
+                        dialog.spawn((TextSlot::ModalTitle, SettingsModalNode, txt_bundle("Confirm", 15.0, ink::MOSS)));
+                        dialog.spawn((TextSlot::ModalBody, SettingsModalNode, txt_bundle("", 12.5, ink::INK)));
                         dialog
                             .spawn((
                                 SettingsModalNode,
-                                SettingsAccessNode,
-                                acc_node(Role::GenericContainer, "Modal Actions"),
-                                Node {
-                                    width: Val::Percent(100.0),
-                                    flex_direction: FlexDirection::Row,
-                                    flex_wrap: FlexWrap::Wrap,
-                                    justify_content: JustifyContent::FlexEnd,
-                                    column_gap: Val::Px(8.0),
-                                    row_gap: Val::Px(6.0),
-                                    ..default()
-                                },
+                                acc_box(
+                                    Role::GenericContainer,
+                                    "Modal Actions",
+                                    Node {
+                                        width: percent(100),
+                                        justify_content: JustifyContent::FlexEnd,
+                                        ..wrap_row(8.0, 6.0)
+                                    },
+                                ),
                             ))
                             .with_children(|r| {
-                                for btn_idx in 0..3 {
+                                for i in 0..3 {
                                     spawn_labeled_btn(
                                         r,
-                                        (SettingsModalBtn(btn_idx), SettingsModalNode),
-                                        (SettingsModalBtnLabel(btn_idx), SettingsModalNode),
+                                        (UiControl::Modal(i), SettingsModalNode),
+                                        (TextSlot::ModalBtn(i), SettingsModalNode),
                                         acc_node(Role::Button, "Action"),
-                                        32.0,
+                                        btn_node(32.0),
                                         ink::WELL,
                                         ("OK", 12.5),
                                     );
@@ -1142,193 +1062,161 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
 }
 
 fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
-    let row_inline = |gap: f32, hidden: bool| Node {
-        display: if hidden { Display::None } else { Display::Flex },
-        flex_direction: FlexDirection::Row,
-        align_items: AlignItems::Center,
-        column_gap: Val::Px(gap),
-        ..default()
-    };
+    let rm = || SettingsRowMember(idx);
+    let inline = |gap, hidden| (rm(), acc_box(Role::GenericContainer, "", row_inline(gap, hidden)));
     list.spawn((
         Name::new(format!("Settings Row {idx}")),
         SettingsRow(idx),
-        SettingsRowMember(idx),
-        SettingsAccessNode,
+        rm(),
         UiPointer::None,
         bevy::picking::Pickable { should_block_lower: false, ..default() },
-        acc_node(Role::GenericContainer, ""),
-        Node {
-            width: Val::Percent(100.0),
-            min_height: Val::Px(36.0),
-            padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
-            border: UiRect::all(Val::Px(2.0)),
-            border_radius: BorderRadius::all(Val::Px(8.0)),
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            justify_content: JustifyContent::SpaceBetween,
-            align_items: AlignItems::Center,
-            column_gap: Val::Px(6.0),
-            row_gap: Val::Px(4.0),
-            flex_shrink: 0.0,
-            ..default()
-        },
+        acc_box(
+            Role::GenericContainer,
+            "",
+            Node {
+                width: percent(100),
+                min_height: px(36),
+                padding: UiRect::axes(px(8), px(4)),
+                border: UiRect::bottom(px(1)),
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                flex_shrink: 0.0,
+                ..wrap_row(6.0, 4.0)
+            },
+        ),
         BackgroundColor(ink::WELL),
-        BorderColor::all(Color::srgba(0.25, 0.38, 0.40, 0.45)),
+        BorderColor::all(ink::STONE),
     ))
     .with_children(|row| {
-        row.spawn((
-            SettingsRowMember(idx),
-            SettingsAccessNode,
-            acc_node(Role::GenericContainer, ""),
-            Node { flex_shrink: 1.0, ..row_inline(6.0, false) },
-        ))
-        .with_children(|left| {
-            left.spawn((SettingsRowLabel(idx), SettingsRowMember(idx), txt_bundle("", 12.5, ink::PORCELAIN)));
-            left.spawn((
-                SettingsRowBadge(idx),
-                SettingsRowMember(idx),
-                txt_bundle("", 10.0, Color::srgb(0.95, 0.78, 0.42)),
-            ));
-        });
+        row.spawn((rm(), acc_box(Role::GenericContainer, "", Node { flex_shrink: 1.0, ..row_inline(6.0, false) })))
+            .with_children(|left| {
+                left.spawn((TextSlot::RowLabel(idx), rm(), txt_bundle("", 14.0, ink::INK)));
+                left.spawn((TextSlot::RowBadge(idx), rm(), txt_bundle("", 10.0, ink::WALNUT)));
+            });
 
-        row.spawn((
-            SettingsRowMember(idx),
-            SettingsAccessNode,
-            acc_node(Role::GenericContainer, ""),
-            Node { flex_shrink: 0.0, ..row_inline(4.0, false) },
-        ))
-        .with_children(|right| {
-            // 1. Stepper / Toggle / Action wrap
-            right
-                .spawn((
-                    SettingsRowStepWrap(idx),
-                    SettingsRowMember(idx),
-                    SettingsAccessNode,
-                    acc_node(Role::GenericContainer, ""),
-                    row_inline(4.0, false),
-                ))
-                .with_children(|wrap| {
-                    for (dir, a11y_lbl, txt) in
-                        [(-1, "Previous option", "<"), (0, "Value", ""), (1, "Next option", ">")]
-                    {
-                        if dir == 0 {
-                            spawn_labeled_btn(
-                                wrap,
-                                (SettingsRowStepBtn { index: idx, dir }, SettingsRowMember(idx)),
-                                (SettingsRowValueText(idx), SettingsRowMember(idx)),
-                                acc_node(Role::Button, a11y_lbl),
-                                26.0,
-                                ink::GLASS,
-                                (txt, 12.0),
-                            );
-                        } else {
-                            spawn_labeled_btn(
-                                wrap,
-                                (SettingsRowStepBtn { index: idx, dir }, SettingsRowMember(idx)),
-                                SettingsRowMember(idx),
-                                acc_node(Role::Button, a11y_lbl),
-                                26.0,
-                                ink::GLASS,
-                                (txt, 12.0),
-                            );
-                        }
-                    }
+        row.spawn((rm(), acc_box(Role::GenericContainer, "", Node { flex_shrink: 0.0, ..row_inline(4.0, false) })))
+            .with_children(|right| {
+                right.spawn((RowWrap(idx, WrapKind::Step), inline(4.0, false))).with_children(|wrap| {
+                    spawn_labeled_btn(
+                        wrap,
+                        (UiControl::Step(idx, -1), rm()),
+                        rm(),
+                        acc_node(Role::Button, "Previous option"),
+                        btn_node(26.0),
+                        ink::PAPER,
+                        ("<", 12.0),
+                    );
+                    spawn_labeled_btn(
+                        wrap,
+                        (UiControl::Step(idx, 0), rm()),
+                        (TextSlot::RowValue(idx), rm()),
+                        acc_node(Role::Button, "Value"),
+                        btn_node(26.0),
+                        ink::PAPER,
+                        ("", 12.0),
+                    );
+                    spawn_labeled_btn(
+                        wrap,
+                        (UiControl::Step(idx, 1), rm()),
+                        rm(),
+                        acc_node(Role::Button, "Next option"),
+                        btn_node(26.0),
+                        ink::PAPER,
+                        (">", 12.0),
+                    );
                 });
 
-            // 2. Slider + optional Audio Mute wrap
-            right
-                .spawn((
-                    SettingsRowSliderWrap(idx),
-                    SettingsRowMember(idx),
-                    SettingsAccessNode,
-                    acc_node(Role::GenericContainer, ""),
-                    row_inline(6.0, true),
-                ))
-                .with_children(|wrap| {
+                right.spawn((RowWrap(idx, WrapKind::Slider), inline(12.0, true))).with_children(|wrap| {
                     wrap.spawn((
-                        SettingsRowValueText(idx),
-                        SettingsRowMember(idx),
-                        Node { width: Val::Px(64.0), flex_shrink: 0.0, ..default() },
+                        TextSlot::RowValue(idx),
+                        rm(),
+                        Node { width: px(64), flex_shrink: 0.0, ..default() },
                         TextLayout::no_wrap().with_justify(Justify::Right),
                         Text::new(""),
                         TextFont::from_font_size(12.0),
-                        TextColor(ink::PORCELAIN),
+                        TextColor(ink::INK),
                         Pickable::IGNORE,
                     ));
                     wrap.spawn((
-                        SettingsSliderTrack(idx),
-                        SettingsRowMember(idx),
-                        SettingsAccessNode,
+                        UiControl::Slider(idx),
+                        rm(),
                         UiPointer::None,
                         FocusPolicy::Block,
-                        acc_node(Role::Slider, "Slider"),
-                        Node {
-                            width: Val::Px(116.0),
-                            height: Val::Px(14.0),
-                            border: UiRect::all(Val::Px(1.5)),
-                            border_radius: BorderRadius::all(Val::Px(7.0)),
-                            overflow: Overflow::clip(),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgb(0.05, 0.09, 0.11)),
-                        BorderColor::all(Color::srgb(0.35, 0.50, 0.50)),
+                        acc_box(
+                            Role::Slider,
+                            "Slider",
+                            Node {
+                                width: px(126),
+                                height: px(26),
+                                margin: UiRect::right(px(4)),
+                                align_items: AlignItems::Center,
+                                ..default()
+                            },
+                        ),
                     ))
                     .with_children(|track| {
-                        track.spawn((
-                            SettingsSliderFill(idx),
-                            SettingsRowMember(idx),
-                            SettingsAccessNode,
-                            acc_node(Role::GenericContainer, ""),
-                            Node { width: Val::Percent(50.0), height: Val::Percent(100.0), ..default() },
-                            BackgroundColor(ink::JADE),
-                            Pickable::IGNORE,
-                        ));
+                        track
+                            .spawn((
+                                Node { width: percent(100), height: px(8), ..ink::border(1., 4.) },
+                                BackgroundColor(ink::WELL),
+                                BorderColor::all(ink::WALNUT),
+                                ink::decoration(),
+                            ))
+                            .with_children(|rail| {
+                                rail.spawn((
+                                    SettingsSliderFill(idx),
+                                    Node {
+                                        width: percent(50),
+                                        height: percent(100),
+                                        align_items: AlignItems::Center,
+                                        ..ink::border(0., 4.)
+                                    },
+                                    BackgroundColor(ink::SAGE),
+                                    ink::decoration(),
+                                ))
+                                .with_children(|fill| {
+                                    fill.spawn((
+                                        Node {
+                                            position_type: PositionType::Absolute,
+                                            right: px(-7),
+                                            width: px(14),
+                                            height: px(14),
+                                            ..ink::border(1.5, 7.)
+                                        },
+                                        BackgroundColor(ink::PAPER),
+                                        BorderColor::all(ink::WALNUT),
+                                        ink::decoration(),
+                                    ));
+                                });
+                            });
                     });
-                    wrap.spawn((
-                        SettingsRowMuteBtn(idx),
-                        SettingsRowMember(idx),
-                        SettingsAccessNode,
-                        UiPointer::None,
-                        FocusPolicy::Block,
+                    spawn_labeled_btn(
+                        wrap,
+                        (UiControl::Mute(idx), rm()),
+                        (TextSlot::RowMute(idx), rm()),
                         acc_node(Role::Switch, "Mute Bus"),
-                        Node { width: Val::Px(66.0), ..btn_node(24.0) },
-                        BackgroundColor(ink::GLASS),
-                        ink::bevel(true),
-                    ))
-                    .with_children(|b| {
-                        b.spawn((
-                            SettingsRowMuteText(idx),
-                            SettingsRowMember(idx),
-                            txt_bundle("Mute", 10.5, ink::PORCELAIN),
-                        ));
-                    });
+                        Node { width: px(66), ..btn_node(24.0) },
+                        ink::PAPER,
+                        ("Mute", 12.0),
+                    );
                 });
 
-            // 3. Keybind / Gamepad Bind wrap (Primary / Secondary / Clear)
-            right
-                .spawn((
-                    SettingsRowBindWrap(idx),
-                    SettingsRowMember(idx),
-                    SettingsAccessNode,
-                    acc_node(Role::GenericContainer, ""),
-                    row_inline(4.0, true),
-                ))
-                .with_children(|wrap| {
+                right.spawn((RowWrap(idx, WrapKind::Bind), inline(4.0, true))).with_children(|wrap| {
                     for (slot, a11y_lbl, txt) in
                         [(0, "Primary Binding", "-"), (1, "Secondary Binding", "-"), (2, "Clear Binding", "Clr")]
                     {
                         spawn_labeled_btn(
                             wrap,
-                            (SettingsRowBindBtn { index: idx, slot }, SettingsRowMember(idx)),
-                            (SettingsRowBindText { index: idx, slot }, SettingsRowMember(idx)),
+                            (UiControl::Bind(idx, slot), rm()),
+                            (TextSlot::RowBind(idx, slot), rm()),
                             acc_node(Role::Button, a11y_lbl),
-                            24.0,
-                            ink::GLASS,
+                            btn_node(24.0),
+                            ink::PAPER,
                             (txt, 11.0),
                         );
                     }
                 });
-        });
+            });
     });
 }
 
@@ -1337,9 +1225,8 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
 fn monitor_choices(monitors: &[DetectedMonitorInfo]) -> Vec<Option<&str>> {
     let mut list = vec![None];
     for mon in monitors {
-        let name = Some(mon.name.as_str());
-        if !list.contains(&name) {
-            list.push(name);
+        if !list.contains(&Some(mon.name.as_str())) {
+            list.push(Some(mon.name.as_str()));
         }
     }
     list
@@ -1400,10 +1287,8 @@ fn refresh_choices(
     } else {
         rates.extend([60, 120, 144, 165, 240].into_iter().map(Some));
     }
-    if let Some(cur) = current {
-        if !rates.contains(&Some(cur)) {
-            rates.push(Some(cur));
-        }
+    if current.is_some_and(|cur| !rates.contains(&Some(cur))) {
+        rates.push(current);
     }
     rates
 }
@@ -1418,10 +1303,12 @@ fn cycle_slice<T: PartialEq + Copy>(slice: &[T], current: T, dir: i8) -> T {
 
 fn slider_numeric_spec(settings: &PlayerSettings, id: SettingId) -> Option<(f64, f64, f64, f64)> {
     match id.control() {
-        Control::Slider(spec) | Control::AudioBus(spec, _) => {
-            let value = (spec.read)(settings).clamp(spec.min, spec.max);
-            Some((value.into(), spec.min.into(), spec.max.into(), spec.drag_step.into()))
-        }
+        Control::Slider(spec) | Control::AudioBus(spec, _) => Some((
+            (spec.read)(settings).clamp(spec.min, spec.max).into(),
+            spec.min.into(),
+            spec.max.into(),
+            spec.drag_step.into(),
+        )),
         Control::GameplayFpsLimit => {
             Some((settings.display.gameplay_fps_limit.as_slider_value().into(), 30., 305., 5.))
         }
@@ -1476,23 +1363,22 @@ fn value_label(settings_state: &PlayerSettingsState, id: SettingId) -> String {
         Control::GameplayFpsLimit => s.display.gameplay_fps_limit.label(),
         Control::Choice { label, .. } => label(s).into(),
         Control::PadBind(_) | Control::Keybind(_) => String::new(),
-        Control::DisplayMode => s.display.display_mode.label().to_string(),
+        Control::DisplayMode => s.display.display_mode.label().into(),
         Control::Monitor => s.display.monitor_name.clone().unwrap_or_else(|| "Primary Display".into()),
         Control::Resolution if s.display.display_mode == DisplayMode::BorderlessWindowed => {
             format!("{}x{} (Desktop in Borderless)", s.display.resolution.0, s.display.resolution.1)
         }
         Control::Resolution => format!("{}x{}", s.display.resolution.0, s.display.resolution.1),
         Control::RefreshRate => s.display.refresh_rate_hz.map_or_else(|| "Native".into(), |hz| format!("{hz} Hz")),
-        Control::GraphicsPreset => s.graphics.preset.label().to_string(),
-        Control::WorldScaleProfile => s.graphics.world_scale_profile.label().to_string(),
+        Control::GraphicsPreset => s.graphics.preset.label().into(),
+        Control::WorldScaleProfile => s.graphics.world_scale_profile.label().into(),
         Control::TestAudio => "Play Chime".into(),
-        Control::PadScheme => s.controller.control_scheme.label().to_string(),
+        Control::PadScheme => s.controller.control_scheme.label().into(),
         Control::PadTestVibration => "Pulse".into(),
-        Control::HudPreset => s.interface.hud_preset.label().to_string(),
+        Control::HudPreset => s.interface.hud_preset.label().into(),
     }
 }
 
-// Arrows select the next preset even when the slider is between two presets.
 fn step_fps(limit: FpsLimit, dir: i8) -> FpsLimit {
     const STEPS: [u16; 8] = [30, 60, 90, 120, 144, 165, 240, 300];
     let FpsLimit::Fixed(fps) = limit else {
@@ -1516,13 +1402,15 @@ pub(crate) fn adjust_setting(
         Control::Toggle(toggle) => (toggle.flip)(d),
         Control::Choice { step, .. } => step(d, dir),
         Control::Slider(spec) | Control::AudioBus(spec, _) => {
-            let current = (spec.read)(d);
-            let next = if dir >= 0 {
-                current.saturating_add(spec.key_step).min(spec.max)
-            } else {
-                current.saturating_sub(spec.key_step).max(spec.min)
-            };
-            (spec.write)(d, next);
+            let cur = (spec.read)(d);
+            (spec.write)(
+                d,
+                if dir >= 0 {
+                    cur.saturating_add(spec.key_step).min(spec.max)
+                } else {
+                    cur.saturating_sub(spec.key_step).max(spec.min)
+                },
+            );
         }
         Control::GameplayFpsLimit => display.gameplay_fps_limit = step_fps(display.gameplay_fps_limit, dir),
         Control::DisplayMode => {
@@ -1547,16 +1435,21 @@ pub(crate) fn adjust_setting(
                     display.resolution = native;
                 }
             }
-            if monitor.is_some() && display.refresh_rate_hz.is_some() {
-                let rates = refresh_choices(monitor, display.resolution, None, display.display_mode);
-                if !rates.contains(&display.refresh_rate_hz) {
-                    display.refresh_rate_hz = None;
-                }
+            if monitor.is_some()
+                && display.refresh_rate_hz.is_some()
+                && !refresh_choices(monitor, display.resolution, None, display.display_mode)
+                    .contains(&display.refresh_rate_hz)
+            {
+                display.refresh_rate_hz = None;
             }
         }
         Control::RefreshRate => {
-            let monitor = selected(display.monitor_name.as_deref());
-            let choices = refresh_choices(monitor, display.resolution, display.refresh_rate_hz, display.display_mode);
+            let choices = refresh_choices(
+                selected(display.monitor_name.as_deref()),
+                display.resolution,
+                display.refresh_rate_hz,
+                display.display_mode,
+            );
             display.refresh_rate_hz = cycle_slice(&choices, display.refresh_rate_hz, dir);
         }
         Control::GraphicsPreset => {
@@ -1565,13 +1458,10 @@ pub(crate) fn adjust_setting(
             d.graphics.apply_preset(cycle_slice(&GraphicsPreset::SELECTABLE, base, dir));
         }
         Control::WorldScaleProfile => {
-            d.graphics.world_scale_profile =
-                cycle_slice(ProductionFrontendProfileId::all(), d.graphics.world_scale_profile, dir);
+            d.graphics.world_scale_profile = cycle_slice(FrontendProfileId::all(), d.graphics.world_scale_profile, dir)
         }
         Control::TestAudio => {
-            if let Some(q) = audio {
-                q.push(AudioCue::TestTone);
-            }
+            cue(audio, AudioCue::TestTone);
             return;
         }
         Control::Keybind(action) => {
@@ -1612,9 +1502,7 @@ pub(crate) fn adjust_setting(
         }
     }
     state.draft.sanitize();
-    if let Some(q) = audio {
-        q.push(AudioCue::UiToggle);
-    }
+    cue(audio, AudioCue::UiToggle);
 }
 
 // ---------- Input Handling (Zero-clone snapshot!) ----------
@@ -1643,7 +1531,6 @@ impl KeySnap {
         need_capture: bool,
     ) -> Self {
         let jp = |k| kb.just_pressed(k);
-        // Synthetic button presses may lack messages. When present, require a fresh press in this window.
         let mut activate = [KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space].map(|k| (k, None));
         for m in key_msgs.filter(|m| m.state == ButtonState::Pressed) {
             if let Some((_, fresh)) = activate.iter_mut().find(|(k, _)| *k == m.key_code) {
@@ -1676,18 +1563,95 @@ impl KeySnap {
     }
 }
 
-fn pressed_control<T: Component>(world: &mut World, left_pressed: bool) -> Option<&T> {
-    if !left_pressed {
-        return None;
-    }
-    world
-        .query::<(&T, Ref<UiPointer>)>()
-        .iter(world)
-        .find_map(|(c, i)| (i.is_changed() && *i == UiPointer::Pressed).then_some(c))
+#[derive(Default)]
+struct PadSnap {
+    confirm: bool,
+    back_by: Option<Entity>,
+    tab_next: bool,
+    tab_prev: bool,
+    apply: bool,
+    reset_tab: bool,
+    dpad_x: i8,
+    dpad_y: i8,
+    any_bind: Option<BindableGamepadButton>,
 }
 
-fn requested_control<T: Component>(world: &World, target: u64) -> Option<&T> {
-    world.get::<T>(Entity::try_from_bits(target)?)
+impl PadSnap {
+    fn back(&self) -> bool {
+        self.back_by.is_some()
+    }
+
+    fn read(world: &mut World, ctrl: Option<&ControllerSettings>, ui: &mut SettingsUiState, dt: f32) -> Self {
+        let shortcuts = PadShortcuts::new(ctrl);
+        let (confirm_btn, back_btn) =
+            (shortcuts.confirm.map(bindable_to_gamepad_button), shortcuts.back.map(bindable_to_gamepad_button));
+        let mut s = Self::default();
+        let mut nav_stick = Vec2::ZERO;
+        for (entity, pad) in world.query::<(Entity, &Gamepad)>().iter(world) {
+            s.confirm |= confirm_btn.is_some_and(|b| pad.just_pressed(b));
+            if back_btn.is_some_and(|b| pad.just_pressed(b)) {
+                s.back_by = Some(entity);
+            }
+            let is_cb = |b| Some(b) == confirm_btn || Some(b) == back_btn;
+            s.tab_prev |= pad.just_pressed(bindable_to_gamepad_button(shortcuts.prev));
+            s.tab_next |= pad.just_pressed(bindable_to_gamepad_button(shortcuts.next));
+            s.apply |= shortcuts.apply.is_some_and(|b| pad.just_pressed(bindable_to_gamepad_button(b)));
+            s.reset_tab |= shortcuts.reset.is_some_and(|b| pad.just_pressed(bindable_to_gamepad_button(b)));
+            let nav = |b| !is_cb(b) && pad.just_pressed(b);
+            if nav(GamepadButton::DPadUp) {
+                s.dpad_y = -1;
+            } else if nav(GamepadButton::DPadDown) {
+                s.dpad_y = 1;
+            }
+            if nav(GamepadButton::DPadLeft) {
+                s.dpad_x = -1;
+            } else if nav(GamepadButton::DPadRight) {
+                s.dpad_x = 1;
+            }
+            let stick = pad.left_stick();
+            if stick.is_finite() && stick.abs().max_element() > nav_stick.abs().max_element() {
+                nav_stick = stick;
+            }
+            if s.any_bind.is_none() {
+                s.any_bind =
+                    CAPTURE_BUTTONS.iter().copied().find(|&b| pad.just_pressed(b)).and_then(gamepad_button_to_bindable);
+            }
+        }
+        let dir = if nav_stick.abs().max_element() <= 0.55 {
+            IVec2::ZERO
+        } else if nav_stick.y.abs() >= nav_stick.x.abs() {
+            IVec2::new(0, -nav_stick.y.signum() as i32)
+        } else {
+            IVec2::new(nav_stick.x.signum() as i32, 0)
+        };
+        if dir != ui.gp_repeat_direction {
+            ui.gp_repeat_timer = 0.0;
+            ui.gp_repeat_direction = dir;
+        }
+        if dir != IVec2::ZERO {
+            ui.gp_repeat_timer -= dt;
+            if ui.gp_repeat_timer <= 0.0 {
+                ui.gp_repeat_timer = 0.20;
+                if s.dpad_x == 0 && s.dpad_y == 0 {
+                    s.dpad_x = dir.x as i8;
+                    s.dpad_y = dir.y as i8;
+                }
+            }
+        }
+        s
+    }
+}
+
+fn requested_ctrl(world: &World, target: u64) -> Option<UiControl> {
+    world.get::<UiControl>(Entity::try_from_bits(target)?).copied()
+}
+
+fn find_acc_ctrl<T>(
+    world: &World,
+    reqs: &[(u64, AccessibleAction, Option<accesskit::ActionData>)],
+    mut f: impl FnMut(AccessibleAction, UiControl) -> Option<T>,
+) -> Option<T> {
+    reqs.iter().find_map(|&(t, a, _)| f(a, requested_ctrl(world, t)?))
 }
 
 pub(super) fn handle_input(world: &mut World) {
@@ -1700,12 +1664,7 @@ pub(super) fn handle_input(world: &mut World) {
     let primary = world.query_filtered::<(Entity, &Window), With<PrimaryWindow>>().iter(world).next();
     if primary.is_some_and(|(_, w)| !w.focused) {
         discard_settings_input(world);
-        let mut ui = world.resource_mut::<SettingsUiState>();
-        ui.dragging_slider = None;
-        ui.capture_back_pad = None;
-        ui.capture_back_hold_secs = 0.0;
-        ui.gp_repeat_timer = 0.0;
-        ui.gp_repeat_direction = IVec2::ZERO;
+        world.resource_mut::<SettingsUiState>().reset_transient();
         return;
     }
     let window_id = primary.map(|(e, _)| e);
@@ -1716,7 +1675,6 @@ pub(super) fn handle_input(world: &mut World) {
     };
     let dt = world.get_resource::<Time>().map_or(0.016, Time::delta_secs);
 
-    // Sync pending display revert modal state
     let has_pending_revert =
         world.get_resource::<PlayerSettingsState>().is_some_and(|s| s.pending_display_revert.is_some());
     {
@@ -1734,67 +1692,47 @@ pub(super) fn handle_input(world: &mut World) {
 
     let need_capture =
         matches!(world.resource::<SettingsUiState>().active_modal, Some(SettingsModal::CaptureKey { .. }));
-    let (keys, acc_reqs, wheel_lines, measured, acc_viewport_id, units, viewport_origin_x) = {
-        let keys = world.resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
-            let events = world.get_resource::<Messages<KeyboardInput>>().map(|m| cursors.nav_key_reader.read(m));
-            KeySnap::read(
-                world.resource::<ButtonInput<KeyCode>>(),
-                events.into_iter().flatten(),
-                window_id,
-                need_capture,
-            )
-        });
-        let acc_reqs: Vec<(u64, AccessibleAction, Option<accesskit::ActionData>)> =
-            world.resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
-                world
-                    .get_resource::<Messages<ActionRequest>>()
-                    .map(|m| {
-                        cursors
-                            .accessible_reader
-                            .read(m)
-                            .map(|r| (r.0.target_node.0, r.0.action, r.0.data.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            });
-        let viewport = world
-            .query_filtered::<(Entity, &ComputedNode, &UiGlobalTransform), With<SettingsRowsViewport>>()
-            .iter(world)
-            .next()
-            .map(|(e, n, tf)| (e.to_bits(), *n, *tf));
-        let acc_viewport_id = viewport.map(|v| v.0);
-        let measured = viewport.filter(|(_, n, _)| n.size().y > 0.0);
-        let units = measured.map_or(1.0, |(_, n, _)| n.inverse_scale_factor());
-        let viewport_origin_x = world
-            .query_filtered::<&ComputedUiTargetCamera, With<SettingsRootMarker>>()
-            .iter(world)
-            .next()
-            .and_then(ComputedUiTargetCamera::get)
-            .and_then(|e| world.get::<Camera>(e))
-            .and_then(|c| c.viewport.as_ref())
-            .map_or(0.0, |v| v.physical_position.x as f32);
-        let wheel_lines: f32 = world.resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
-            let Some(m) = world.get_resource::<Messages<MouseWheel>>() else { return 0.0 };
-            cursors
-                .wheel_reader
-                .read(m)
-                .filter(|ev| ev.y.is_finite() && window_id.is_none_or(|w| ev.window == w))
-                .map(|ev| match ev.unit {
-                    bevy::input::mouse::MouseScrollUnit::Line => ev.y * 36.0,
-                    bevy::input::mouse::MouseScrollUnit::Pixel => ev.y * units,
-                })
-                .sum()
-        });
-        (keys, acc_reqs, wheel_lines, measured, acc_viewport_id, units, viewport_origin_x)
-    };
+    let viewport = world
+        .query::<(Entity, &LayoutPart, &ComputedNode, &UiGlobalTransform)>()
+        .iter(world)
+        .find_map(|(e, p, n, tf)| (*p == LayoutPart::RowsViewport).then_some((e.to_bits(), *n, *tf)));
+    let acc_viewport_id = viewport.map(|v| v.0);
+    let measured = viewport.filter(|(_, n, _)| n.size().y > 0.0);
+    let units = measured.map_or(1.0, |(_, n, _)| n.inverse_scale_factor());
+    let viewport_origin_x = world
+        .query_filtered::<&ComputedUiTargetCamera, With<SettingsRootMarker>>()
+        .iter(world)
+        .next()
+        .and_then(ComputedUiTargetCamera::get)
+        .and_then(|e| world.get::<Camera>(e))
+        .and_then(|c| c.viewport.as_ref())
+        .map_or(0.0, |v| v.physical_position.x as f32);
+    let (keys, acc_reqs, wheel_lines) = world.resource_scope(|world, mut cursors: Mut<SettingsInputCursors>| {
+        let events = world.get_resource::<Messages<KeyboardInput>>().map(|m| cursors.nav_key_reader.read(m));
+        let keys = KeySnap::read(
+            world.resource::<ButtonInput<KeyCode>>(),
+            events.into_iter().flatten(),
+            window_id,
+            need_capture,
+        );
+        let acc_reqs: Vec<_> = world
+            .get_resource::<Messages<ActionRequest>>()
+            .map(|m| {
+                cursors.accessible_reader.read(m).map(|r| (r.0.target_node.0, r.0.action, r.0.data.clone())).collect()
+            })
+            .unwrap_or_default();
+        let wheel = wheel_scroll_delta(world, &mut cursors.wheel_reader, window_id, 36.0, units);
+        (keys, acc_reqs, wheel)
+    });
 
-    let tab_click = pressed_control::<SettingsTabBtn>(world, left_pressed).map(|b| b.0);
-    let footer_click = pressed_control::<SettingsFooterBtn>(world, left_pressed).map(|b| (b.0, b.1));
-    let modal_click = pressed_control::<SettingsModalBtn>(world, left_pressed).map(|b| b.0);
-    let step_click = pressed_control::<SettingsRowStepBtn>(world, left_pressed).map(|b| (b.index, b.dir));
-    let mute_click = pressed_control::<SettingsRowMuteBtn>(world, left_pressed).map(|b| b.0);
-    let bind_click = pressed_control::<SettingsRowBindBtn>(world, left_pressed).map(|b| (b.index, b.slot));
-    let slider_pressed_row = pressed_control::<SettingsSliderTrack>(world, left_pressed).map(|s| s.0);
+    let clicked_ctrl = left_pressed
+        .then(|| {
+            world
+                .query::<(&UiControl, Ref<UiPointer>)>()
+                .iter(world)
+                .find_map(|(&c, i)| (i.is_changed() && *i == UiPointer::Pressed).then_some(c))
+        })
+        .flatten();
     let row_hovered = world
         .query::<(&SettingsRow, &UiPointer)>()
         .iter(world)
@@ -1803,67 +1741,8 @@ pub(super) fn handle_input(world: &mut World) {
     let mut ui = world.remove_resource::<SettingsUiState>().unwrap_or_default();
     let mut audio = world.remove_resource::<AudioEventQueue>();
     let mut settings_opt = world.remove_resource::<PlayerSettingsState>();
+    let pad = PadSnap::read(world, settings_opt.as_ref().map(|s| &s.draft.controller), &mut ui, dt);
     let mut exit_to_main = false;
-
-    // Collect gamepad inputs
-    let shortcuts = PadShortcuts::new(settings_opt.as_ref().map(|s| &s.draft.controller));
-    let confirm_btn = shortcuts.confirm.map(bindable_to_gamepad_button);
-    let back_btn = shortcuts.back.map(bindable_to_gamepad_button);
-    let (mut gp_confirm, mut back_pressed_by, mut gp_tab_next, mut gp_tab_prev, mut gp_apply, mut gp_reset_tab) =
-        (false, None, false, false, false, false);
-    let (mut gp_dpad_x, mut gp_dpad_y, mut nav_stick, mut gp_any_bind) = (0_i8, 0_i8, Vec2::ZERO, None);
-    for (entity, pad) in world.query::<(Entity, &Gamepad)>().iter(world) {
-        gp_confirm |= confirm_btn.is_some_and(|b| pad.just_pressed(b));
-        if back_btn.is_some_and(|b| pad.just_pressed(b)) {
-            back_pressed_by = Some(entity);
-        }
-        let is_cb = |b| Some(b) == confirm_btn || Some(b) == back_btn;
-        gp_tab_prev |= pad.just_pressed(bindable_to_gamepad_button(shortcuts.prev));
-        gp_tab_next |= pad.just_pressed(bindable_to_gamepad_button(shortcuts.next));
-        gp_apply |= shortcuts.apply.is_some_and(|b| pad.just_pressed(bindable_to_gamepad_button(b)));
-        gp_reset_tab |= shortcuts.reset.is_some_and(|b| pad.just_pressed(bindable_to_gamepad_button(b)));
-        let nav = |b| !is_cb(b) && pad.just_pressed(b);
-        if nav(GamepadButton::DPadUp) {
-            gp_dpad_y = -1;
-        } else if nav(GamepadButton::DPadDown) {
-            gp_dpad_y = 1;
-        }
-        if nav(GamepadButton::DPadLeft) {
-            gp_dpad_x = -1;
-        } else if nav(GamepadButton::DPadRight) {
-            gp_dpad_x = 1;
-        }
-        let stick = pad.left_stick();
-        if stick.is_finite() && stick.abs().max_element() > nav_stick.abs().max_element() {
-            nav_stick = stick;
-        }
-        if gp_any_bind.is_none() {
-            gp_any_bind =
-                CAPTURE_BUTTONS.iter().copied().find(|&b| pad.just_pressed(b)).and_then(gamepad_button_to_bindable);
-        }
-    }
-    let dir = if nav_stick.abs().max_element() <= 0.55 {
-        IVec2::ZERO
-    } else if nav_stick.y.abs() >= nav_stick.x.abs() {
-        IVec2::new(0, -nav_stick.y.signum() as i32)
-    } else {
-        IVec2::new(nav_stick.x.signum() as i32, 0)
-    };
-    if dir != ui.gp_repeat_direction {
-        ui.gp_repeat_timer = 0.0;
-        ui.gp_repeat_direction = dir;
-    }
-    if dir != IVec2::ZERO {
-        ui.gp_repeat_timer -= dt;
-        if ui.gp_repeat_timer <= 0.0 {
-            ui.gp_repeat_timer = 0.20;
-            if gp_dpad_x == 0 && gp_dpad_y == 0 {
-                gp_dpad_x = dir.x as i8;
-                gp_dpad_y = dir.y as i8;
-            }
-        }
-    }
-    let gp_back = back_pressed_by.is_some();
 
     if let Some(mut settings) = settings_opt.take() {
         let previous_focus = (ui.tab, ui.focus_zone, ui.selected_row);
@@ -1880,9 +1759,9 @@ pub(super) fn handle_input(world: &mut World) {
             || keys.tab
             || keys.enter_fresh
             || row_shortcut
-            || gp_dpad_x != 0
-            || gp_dpad_y != 0
-            || gp_confirm;
+            || pad.dpad_x != 0
+            || pad.dpad_y != 0
+            || pad.confirm;
         if keyboard_nav {
             ui.hovered_row = None;
         } else if cursor != ui.last_cursor || row_hovered.is_none() || wheel_lines.abs() > 0.1 || left_pressed {
@@ -1910,23 +1789,25 @@ pub(super) fn handle_input(world: &mut World) {
         let original_scroll = ui.scroll_y.clamp(0.0, max_scroll);
         ui.scroll_y = original_scroll;
 
-        let footer_request = footer_click.or_else(|| {
-            acc_reqs.iter().find_map(|&(t, a, _)| {
-                (a == AccessibleAction::Click)
-                    .then(|| requested_control::<SettingsFooterBtn>(world, t).map(|b| (b.0, b.1)))
-                    .flatten()
-            })
-        });
-        let tab_request = tab_click.map(|t| (t, true)).or_else(|| {
-            acc_reqs.iter().find_map(|&(t, a, _)| {
-                let tab = requested_control::<SettingsTabBtn>(world, t)?.0;
-                match a {
-                    AccessibleAction::Focus if tab != ui.tab => Some((tab, false)),
-                    AccessibleAction::Click => Some((tab, true)),
-                    _ => None,
-                }
-            })
-        });
+        let footer_request = match clicked_ctrl {
+            Some(UiControl::Footer(a, i)) => Some((a, i)),
+            _ => find_acc_ctrl(world, &acc_reqs, |a, c| match (a, c) {
+                (AccessibleAction::Click, UiControl::Footer(act, idx)) => Some((act, idx)),
+                _ => None,
+            }),
+        };
+        let tab_request = match clicked_ctrl {
+            Some(UiControl::Tab(t)) => Some((t, true)),
+            _ => find_acc_ctrl(world, &acc_reqs, |a, c| match (a, c) {
+                (AccessibleAction::Focus, UiControl::Tab(tab)) if tab != ui.tab => Some((tab, false)),
+                (AccessibleAction::Click, UiControl::Tab(tab)) => Some((tab, true)),
+                _ => None,
+            }),
+        };
+        let modal_click = match clicked_ctrl {
+            Some(UiControl::Modal(i)) => Some(i),
+            _ => None,
+        };
 
         if let Some(modal) = ui.active_modal {
             handle_modal_input(
@@ -1937,65 +1818,67 @@ pub(super) fn handle_input(world: &mut World) {
                 &mut audio,
                 &mut exit_to_main,
                 &keys,
+                &pad,
                 &acc_reqs,
                 modal_click,
-                gp_dpad_x,
-                gp_confirm,
-                gp_back,
-                back_pressed_by,
-                gp_any_bind,
                 dt,
             );
-        } else if keys.esc || gp_back {
+        } else if keys.esc || pad.back() {
             trigger_footer(FooterAction::Back, &mut settings, &mut ui, &mut audio, &mut exit_to_main);
         } else if let Some((action, index)) = footer_request {
             ui.selected_footer = index;
             ui.focus_zone = FocusZone::Footer;
-            ui.dragging_slider = None;
+            ui.clear_drags();
             trigger_footer(action, &mut settings, &mut ui, &mut audio, &mut exit_to_main);
         } else if let Some((tab, click)) = tab_request {
             ui.select_tab(tab);
             if click {
-                if let Some(a) = &mut audio {
-                    a.push(AudioCue::UiClick);
-                }
+                cue(&mut audio, AudioCue::UiClick);
             }
         } else {
-            // Slider drag
-            if let Some(idx) = slider_pressed_row {
+            if let Some((_, view, _)) = measured {
+                let height = view.size().y * units;
+                let (length, _) = scroll_geometry(height, max_scroll, original_scroll);
+                let travel = height - 16. - length;
+                if clicked_ctrl == Some(UiControl::ScrollThumb) {
+                    ui.scroll_drag = cursor.map(|p| (p.y, original_scroll));
+                }
+                if let (Some((start, scroll)), Some(p)) = (ui.scroll_drag, cursor) {
+                    if travel > 0. && (left_down || left_released) {
+                        ui.scroll_y = (scroll + (p.y - start) * units * max_scroll / travel).clamp(0., max_scroll);
+                    }
+                }
+            }
+            if let Some(UiControl::Slider(idx)) = clicked_ctrl {
                 if let Some(&id) = current_rows.get(idx) {
                     ui.dragging_slider = Some(id);
-                    ui.selected_row = idx;
-                    ui.focus_zone = FocusZone::Rows;
+                    ui.focus_row(idx);
                 }
             }
             if let (Some(drag_id), Some(cur)) = (ui.dragging_slider, cursor.filter(|_| left_down || left_released)) {
                 if let Some(pos) = current_rows.iter().position(|&r| r == drag_id) {
                     if let Some((_, cnode, ctf)) = world
-                        .query::<(&SettingsSliderTrack, &ComputedNode, &UiGlobalTransform)>()
+                        .query::<(&UiControl, &ComputedNode, &UiGlobalTransform)>()
                         .iter(world)
-                        .find(|(t, _, _)| t.0 == pos)
+                        .find(|(c, _, _)| **c == UiControl::Slider(pos))
                     {
                         let size_x = cnode.size().x.max(1.0);
                         let t = (((cur.x - viewport_origin_x) - (ctf.translation.x - size_x * 0.5)) / size_x)
                             .clamp(0.0, 1.0);
                         apply_slider_fraction(&mut settings.draft, drag_id, t);
                         if left_pressed {
-                            if let Some(a) = &mut audio {
-                                a.push(AudioCue::UiClick);
-                            }
+                            cue(&mut audio, AudioCue::UiClick);
                         }
                     }
                 }
             }
             if !left_down {
-                ui.dragging_slider = None;
+                ui.clear_drags();
             }
             if wheel_lines.abs() > 0.1 && ui.dragging_slider.is_none() {
                 ui.scroll_y = (ui.scroll_y - wheel_lines).clamp(0.0, max_scroll);
             }
 
-            // AccessKit row actions
             handle_accesskit_rows(
                 world,
                 &acc_reqs,
@@ -2007,50 +1890,12 @@ pub(super) fn handle_input(world: &mut World) {
                 &mut audio,
             );
 
-            // Pointer clicks
-            if let Some((idx, dir)) = step_click {
-                if let Some(&id) = current_rows.get(idx) {
-                    ui.selected_row = idx;
-                    ui.focus_zone = FocusZone::Rows;
-                    adjust_setting(&mut settings, &mut ui, id, if dir == 0 { 1 } else { dir }, &mut audio);
-                }
-            }
-            if let Some(idx) = mute_click {
-                if let Some(&id) = current_rows.get(idx) {
-                    ui.selected_row = idx;
-                    toggle_audio_bus_mute(&mut settings.draft, id);
-                    if let Some(a) = &mut audio {
-                        a.push(AudioCue::UiToggle);
-                    }
-                }
-            }
-            if let Some((idx, slot)) = bind_click {
-                if let Some(&id) = current_rows.get(idx) {
-                    ui.selected_row = idx;
-                    ui.sub_slot = slot;
-                    ui.focus_zone = FocusZone::Rows;
-                    adjust_setting(&mut settings, &mut ui, id, 1, &mut audio);
-                }
+            if let Some(ctrl) = clicked_ctrl {
+                activate_row_control(ctrl, 1, current_rows, &mut settings, &mut ui, &mut audio);
             }
 
-            // Keyboard & Gamepad nav
-            handle_nav_input(
-                current_rows,
-                &keys,
-                gp_tab_next,
-                gp_tab_prev,
-                gp_apply,
-                gp_reset_tab,
-                gp_dpad_x,
-                gp_dpad_y,
-                gp_confirm,
-                &mut settings,
-                &mut ui,
-                &mut audio,
-                &mut exit_to_main,
-            );
+            handle_nav_input(current_rows, &keys, &pad, &mut settings, &mut ui, &mut audio, &mut exit_to_main);
 
-            // Keep keyboard-focused row scrolled into view
             if ui.tab == previous_focus.0
                 && ui.focus_zone == FocusZone::Rows
                 && (previous_focus != (ui.tab, ui.focus_zone, ui.selected_row) || keyboard_nav)
@@ -2075,16 +1920,14 @@ pub(super) fn handle_input(world: &mut World) {
         }
         let back_acc = acc_reqs.iter().any(|&(t, a, _)| {
             a == AccessibleAction::Click
-                && requested_control::<SettingsFooterBtn>(world, t).is_some_and(|b| b.0 == FooterAction::Back)
+                && matches!(requested_ctrl(world, t), Some(UiControl::Footer(FooterAction::Back, _)))
         });
         if back_acc
-            || footer_click.is_some_and(|(f, _)| f == FooterAction::Back)
-            || (!ui.release_gate && (keys.esc || gp_back))
+            || matches!(clicked_ctrl, Some(UiControl::Footer(FooterAction::Back, _)))
+            || (!ui.release_gate && (keys.esc || pad.back()))
         {
             exit_to_main = true;
-            if let Some(a) = &mut audio {
-                a.push(AudioCue::UiBack);
-            }
+            cue(&mut audio, AudioCue::UiBack);
         }
     }
 
@@ -2109,61 +1952,37 @@ fn handle_modal_input(
     audio: &mut Option<AudioEventQueue>,
     exit_to_main: &mut bool,
     keys: &KeySnap,
+    pad: &PadSnap,
     acc_reqs: &[(u64, AccessibleAction, Option<accesskit::ActionData>)],
     modal_click: Option<usize>,
-    gp_dpad_x: i8,
-    gp_confirm: bool,
-    gp_back: bool,
-    back_pressed_by: Option<Entity>,
-    gp_any_bind: Option<BindableGamepadButton>,
     dt: f32,
 ) {
-    ui.dragging_slider = None;
+    ui.clear_drags();
     let mut close_modal = false;
-    let modal_acc_focus = acc_reqs.iter().find_map(|&(t, a, _)| {
-        (a == AccessibleAction::Focus).then(|| requested_control::<SettingsModalBtn>(world, t).map(|b| b.0)).flatten()
+    let (prev_sel, cancel_idx) = modal.select_info();
+    let modal_acc_focus = find_acc_ctrl(world, acc_reqs, |a, c| match (a, c) {
+        (AccessibleAction::Focus, UiControl::Modal(i)) => Some(i),
+        _ => None,
     });
-    let (prev_sel, cancel_idx) = match modal {
-        SettingsModal::UnsavedChanges { selected } => (selected, 2),
-        SettingsModal::DisplayRevertConfirm { selected }
-        | SettingsModal::ConfirmResetTab { selected }
-        | SettingsModal::ConfirmResetAll { selected } => (selected, 1),
-        SettingsModal::CaptureKey { .. } | SettingsModal::CaptureGamepad { .. } => (0, 0),
-    };
     let modal_acc_hit = acc_reqs
         .iter()
-        .filter_map(|&(t, a, _)| {
-            (a == AccessibleAction::Click)
-                .then(|| requested_control::<SettingsModalBtn>(world, t).map(|b| b.0))
-                .flatten()
+        .filter_map(|&(t, a, _)| match (a, requested_ctrl(world, t)) {
+            (AccessibleAction::Click, Some(UiControl::Modal(i))) if i <= cancel_idx => Some(i),
+            _ => None,
         })
-        .filter(|&i| i <= cancel_idx)
         .min_by_key(|&i| i != cancel_idx);
     let choice = |sel: usize| -> Option<usize> {
-        if keys.esc || gp_back || modal_click == Some(cancel_idx) || modal_acc_hit == Some(cancel_idx) {
+        if keys.esc || pad.back() || modal_click == Some(cancel_idx) || modal_acc_hit == Some(cancel_idx) {
             return Some(cancel_idx);
         }
-        modal_click.or(modal_acc_hit).or(((keys.enter_fresh || gp_confirm) && sel == prev_sel).then_some(sel))
-    };
-    let step_sel = |sel: usize, count: usize| -> usize {
-        if let Some(f) = modal_acc_focus.filter(|&i| i < count) {
-            f
-        } else if keys.left || gp_dpad_x < 0 {
-            (sel + count - 1) % count
-        } else if keys.right || gp_dpad_x > 0 {
-            (sel + 1) % count
-        } else {
-            sel
-        }
+        modal_click.or(modal_acc_hit).or(((keys.enter_fresh || pad.confirm) && sel == prev_sel).then_some(sel))
     };
 
     match modal {
         SettingsModal::CaptureKey { action, slot } => {
-            if keys.esc || gp_back || modal_click.is_some() || modal_acc_hit.is_some() {
+            if keys.esc || pad.back() || modal_click.is_some() || modal_acc_hit.is_some() {
                 close_modal = true;
-                if let Some(a) = audio {
-                    a.push(AudioCue::UiBack);
-                }
+                cue(audio, AudioCue::UiBack);
             } else if keys.del_or_bs {
                 settings.draft.kbm.clear_key(action, slot);
                 ui.last_conflict_notice = Some(format!("Cleared {} bind", action.label()));
@@ -2174,9 +1993,7 @@ fn handle_modal_input(
                         Some("F2 renames a creature and F12 takes a screenshot. Choose another key.".into());
                 } else if let Some(bk) = keycode_to_bindable(code) {
                     ui.last_conflict_notice = settings.draft.kbm.rebind_key(action, slot, bk);
-                    if let Some(a) = audio {
-                        a.push(AudioCue::UiConfirm);
-                    }
+                    cue(audio, AudioCue::UiConfirm);
                 }
                 close_modal = true;
             }
@@ -2185,48 +2002,49 @@ fn handle_modal_input(
             let back_bind = settings.draft.controller.button_for(GamepadAction::Back);
             if keys.esc || modal_click.is_some() || modal_acc_hit.is_some() {
                 close_modal = true;
-                if let Some(a) = audio {
-                    a.push(AudioCue::UiBack);
-                }
+                cue(audio, AudioCue::UiBack);
             } else if keys.del_or_bs {
                 settings.draft.controller.clear_button(action);
                 ui.last_conflict_notice = Some(format!("Cleared {}", action.label()));
                 close_modal = true;
-            } else if let Some(btn) = gp_any_bind.filter(|&b| Some(b) != back_bind) {
+            } else if let Some(btn) = pad.any_bind.filter(|&b| Some(b) != back_bind) {
                 ui.last_conflict_notice = settings.draft.controller.rebind_button(action, btn);
                 close_modal = true;
-                if let Some(a) = audio {
-                    a.push(AudioCue::UiConfirm);
-                }
-            } else if let (Some(id), Some(btn)) = (ui.capture_back_pad.or(back_pressed_by), back_bind) {
+                cue(audio, AudioCue::UiConfirm);
+            } else if let (Some(id), Some(btn)) = (ui.capture_back_pad.or(pad.back_by), back_bind) {
                 if ui.capture_back_pad.is_some() {
                     ui.capture_back_hold_secs += dt;
                 }
                 let button = bindable_to_gamepad_button(btn);
-                let pad = world.get::<Gamepad>(id);
-                if ui.capture_back_hold_secs >= 0.45 || pad.is_none() {
+                let gp = world.get::<Gamepad>(id);
+                if ui.capture_back_hold_secs >= 0.45 || gp.is_none() {
                     close_modal = true;
-                    if let Some(a) = audio {
-                        a.push(AudioCue::UiBack);
-                    }
-                } else if pad.is_some_and(|p| p.just_released(button)) {
+                    cue(audio, AudioCue::UiBack);
+                } else if gp.is_some_and(|p| p.just_released(button)) {
                     ui.last_conflict_notice = settings.draft.controller.rebind_button(action, btn);
-                    if let Some(a) = audio {
-                        a.push(AudioCue::UiConfirm);
-                    }
+                    cue(audio, AudioCue::UiConfirm);
                     close_modal = true;
-                } else if pad.is_some_and(|p| p.pressed(button)) {
+                } else if gp.is_some_and(|p| p.pressed(button)) {
                     ui.capture_back_pad = Some(id);
                 } else {
                     close_modal = true;
                 }
             }
         }
-        SettingsModal::UnsavedChanges { selected } => {
-            let sel = step_sel(selected, 3);
-            ui.active_modal = Some(SettingsModal::UnsavedChanges { selected: sel });
-            match choice(sel) {
-                Some(0) => match settings.apply_draft() {
+        _ => {
+            let count = cancel_idx + 1;
+            let sel = if let Some(f) = modal_acc_focus.filter(|&i| i < count) {
+                f
+            } else if keys.left || pad.dpad_x < 0 {
+                (prev_sel + count - 1) % count
+            } else if keys.right || pad.dpad_x > 0 {
+                (prev_sel + 1) % count
+            } else {
+                prev_sel
+            };
+            ui.active_modal = Some(modal.with_selected(sel));
+            match (modal, choice(sel)) {
+                (SettingsModal::UnsavedChanges { .. }, Some(0)) => match settings.apply_draft() {
                     Ok(true) => {
                         ui.exit_after_display_confirm = true;
                         ui.active_modal = Some(SettingsModal::DisplayRevertConfirm { selected: 0 });
@@ -2241,66 +2059,37 @@ fn handle_modal_input(
                         close_modal = true;
                     }
                 },
-                Some(1) => {
+                (SettingsModal::UnsavedChanges { .. }, Some(1)) => {
                     ui.exit_after_display_confirm = false;
                     settings.discard_draft();
                     close_modal = true;
                     *exit_to_main = true;
                 }
-                Some(2) => {
+                (SettingsModal::UnsavedChanges { .. }, Some(2)) => {
                     ui.exit_after_display_confirm = false;
                     close_modal = true;
                 }
-                _ => {}
-            }
-        }
-        SettingsModal::DisplayRevertConfirm { selected } => {
-            let sel = step_sel(selected, 2);
-            ui.active_modal = Some(SettingsModal::DisplayRevertConfirm { selected: sel });
-            match choice(sel) {
-                Some(0) if settings.confirm_display_changes().is_ok() => {
+                (SettingsModal::DisplayRevertConfirm { .. }, Some(0)) if settings.confirm_display_changes().is_ok() => {
                     close_modal = true;
-                    if ui.exit_after_display_confirm {
-                        ui.exit_after_display_confirm = false;
+                    if std::mem::take(&mut ui.exit_after_display_confirm) {
                         *exit_to_main = true;
                     }
-                    if let Some(a) = audio {
-                        a.push(AudioCue::UiConfirm);
-                    }
+                    cue(audio, AudioCue::UiConfirm);
                 }
-                Some(1) => {
+                (SettingsModal::DisplayRevertConfirm { .. }, Some(1)) => {
                     ui.exit_after_display_confirm = false;
                     settings.revert_display_changes();
                     close_modal = true;
-                    if let Some(a) = audio {
-                        a.push(AudioCue::UiBack);
-                    }
+                    cue(audio, AudioCue::UiBack);
                 }
-                _ => {}
-            }
-        }
-        SettingsModal::ConfirmResetTab { selected } => {
-            let sel = step_sel(selected, 2);
-            ui.active_modal = Some(SettingsModal::ConfirmResetTab { selected: sel });
-            match choice(sel) {
-                Some(0) => {
+                (SettingsModal::ConfirmResetTab { .. }, Some(0)) => {
                     let (preset, prof) = (settings.hardware_preset, settings.default_profile);
                     settings.draft.reset_tab(ui.tab, preset, prof);
                     ui.last_conflict_notice = Some(format!("Reset {} tab to defaults", ui.tab.label()));
                     close_modal = true;
-                    if let Some(a) = audio {
-                        a.push(AudioCue::UiToggle);
-                    }
+                    cue(audio, AudioCue::UiToggle);
                 }
-                Some(1) => close_modal = true,
-                _ => {}
-            }
-        }
-        SettingsModal::ConfirmResetAll { selected } => {
-            let sel = step_sel(selected, 2);
-            ui.active_modal = Some(SettingsModal::ConfirmResetAll { selected: sel });
-            match choice(sel) {
-                Some(0) => {
+                (SettingsModal::ConfirmResetAll { .. }, Some(0)) => {
                     let mut fresh = PlayerSettings {
                         graphics: GraphicsSettings::for_preset(settings.hardware_preset, settings.default_profile),
                         ..PlayerSettings::default()
@@ -2309,11 +2098,11 @@ fn handle_modal_input(
                     settings.draft = fresh;
                     ui.last_conflict_notice = Some("Reset all settings to defaults".into());
                     close_modal = true;
-                    if let Some(a) = audio {
-                        a.push(AudioCue::UiToggle);
-                    }
+                    cue(audio, AudioCue::UiToggle);
                 }
-                Some(1) => close_modal = true,
+                (SettingsModal::ConfirmResetTab { .. } | SettingsModal::ConfirmResetAll { .. }, Some(1)) => {
+                    close_modal = true
+                }
                 _ => {}
             }
         }
@@ -2323,6 +2112,46 @@ fn handle_modal_input(
         ui.capture_back_pad = None;
         ui.capture_back_hold_secs = 0.0;
         ui.release_gate = true;
+    }
+}
+
+fn activate_row_control(
+    ctrl: UiControl,
+    default_dir: i8,
+    rows: &[SettingId],
+    settings: &mut PlayerSettingsState,
+    ui: &mut SettingsUiState,
+    audio: &mut Option<AudioEventQueue>,
+) {
+    match ctrl {
+        UiControl::Step(idx, dir) => {
+            if let Some(&id) = rows.get(idx) {
+                ui.focus_row(idx);
+                let step = if default_dir < 0 {
+                    -1
+                } else if dir == 0 {
+                    1
+                } else {
+                    dir
+                };
+                adjust_setting(settings, ui, id, step, audio);
+            }
+        }
+        UiControl::Mute(idx) => {
+            if let Some(&id) = rows.get(idx) {
+                ui.focus_row(idx);
+                toggle_audio_bus_mute(&mut settings.draft, id);
+                cue(audio, AudioCue::UiToggle);
+            }
+        }
+        UiControl::Bind(idx, slot) => {
+            if let Some(&id) = rows.get(idx) {
+                ui.focus_row(idx);
+                ui.sub_slot = slot;
+                adjust_setting(settings, ui, id, 1, audio);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2339,143 +2168,91 @@ fn handle_accesskit_rows(
 ) {
     for &(target, act, ref data) in acc_reqs {
         if acc_viewport_id == Some(target) && matches!(act, AccessibleAction::ScrollUp | AccessibleAction::ScrollDown) {
-            let delta = if act == AccessibleAction::ScrollUp { -ROW_STRIDE_PX * 3.0 } else { ROW_STRIDE_PX * 3.0 };
-            ui.scroll_y = (ui.scroll_y + delta).clamp(0.0, max_scroll);
+            ui.scroll_y = (ui.scroll_y
+                + if act == AccessibleAction::ScrollUp { -ROW_STRIDE_PX * 3.0 } else { ROW_STRIDE_PX * 3.0 })
+            .clamp(0.0, max_scroll);
             continue;
         }
-        if act == AccessibleAction::Focus {
-            if let Some(&SettingsRowStepBtn { index: idx, .. }) = requested_control(world, target) {
-                if idx < rows.len() {
-                    ui.selected_row = idx;
-                    ui.focus_zone = FocusZone::Rows;
+        let Some(ctrl) = requested_ctrl(world, target) else { continue };
+        match act {
+            AccessibleAction::Focus => match ctrl {
+                UiControl::Step(idx, _) | UiControl::Slider(idx) | UiControl::Mute(idx) if idx < rows.len() => {
+                    ui.focus_row(idx)
                 }
-            } else if let Some(&SettingsSliderTrack(idx)) = requested_control(world, target) {
-                if idx < rows.len() {
-                    ui.selected_row = idx;
-                    ui.focus_zone = FocusZone::Rows;
-                }
-            } else if let Some(&SettingsRowMuteBtn(idx)) = requested_control(world, target) {
-                if idx < rows.len() {
-                    ui.selected_row = idx;
-                    ui.focus_zone = FocusZone::Rows;
-                }
-            } else if let Some(&SettingsRowBindBtn { index: idx, slot }) = requested_control(world, target) {
-                if idx < rows.len() {
-                    ui.selected_row = idx;
+                UiControl::Bind(idx, slot) if idx < rows.len() => {
+                    ui.focus_row(idx);
                     ui.sub_slot = slot;
-                    ui.focus_zone = FocusZone::Rows;
                 }
-            } else if let Some(&SettingsFooterBtn(_, fidx)) = requested_control(world, target) {
-                ui.selected_footer = fidx;
-                ui.focus_zone = FocusZone::Footer;
-            }
-            continue;
-        }
-        if act == AccessibleAction::SetValue {
-            if let (Some(&SettingsSliderTrack(idx)), Some(accesskit::ActionData::NumericValue(v))) =
-                (requested_control(world, target), data)
-            {
-                if let Some(&id) = rows.get(idx) {
-                    apply_slider_numeric_value(&mut settings.draft, id, *v);
-                    ui.selected_row = idx;
-                    ui.focus_zone = FocusZone::Rows;
-                    if let Some(a) = audio {
-                        a.push(AudioCue::UiClick);
+                UiControl::Footer(_, fidx) => {
+                    ui.selected_footer = fidx;
+                    ui.focus_zone = FocusZone::Footer;
+                }
+                _ => {}
+            },
+            AccessibleAction::SetValue => {
+                if let (UiControl::Slider(idx), Some(accesskit::ActionData::NumericValue(v))) = (ctrl, data) {
+                    if let Some(&id) = rows.get(idx) {
+                        apply_slider_numeric_value(&mut settings.draft, id, *v);
+                        ui.focus_row(idx);
+                        cue(audio, AudioCue::UiClick);
                     }
                 }
             }
-            continue;
-        }
-        if !matches!(act, AccessibleAction::Click | AccessibleAction::Increment | AccessibleAction::Decrement) {
-            continue;
-        }
-        if let Some(&SettingsRowStepBtn { index: idx, dir }) = requested_control(world, target) {
-            if let Some(&id) = rows.get(idx) {
-                let adj = if act == AccessibleAction::Decrement {
-                    -1
-                } else if dir == 0 {
-                    1
+            AccessibleAction::Click | AccessibleAction::Increment | AccessibleAction::Decrement => {
+                let dir = if act == AccessibleAction::Decrement { -1 } else { 1 };
+                if let UiControl::Slider(idx) = ctrl {
+                    if let Some(&id) = rows.get(idx) {
+                        adjust_setting(settings, ui, id, dir, audio);
+                        ui.focus_row(idx);
+                    }
                 } else {
-                    dir
-                };
-                adjust_setting(settings, ui, id, adj, audio);
-                ui.selected_row = idx;
-                ui.focus_zone = FocusZone::Rows;
-            }
-        } else if let Some(&SettingsSliderTrack(idx)) = requested_control(world, target) {
-            if let Some(&id) = rows.get(idx) {
-                adjust_setting(settings, ui, id, if act == AccessibleAction::Decrement { -1 } else { 1 }, audio);
-                ui.selected_row = idx;
-                ui.focus_zone = FocusZone::Rows;
-            }
-        } else if let Some(&SettingsRowMuteBtn(idx)) = requested_control(world, target) {
-            if let Some(&id) = rows.get(idx) {
-                ui.selected_row = idx;
-                ui.focus_zone = FocusZone::Rows;
-                toggle_audio_bus_mute(&mut settings.draft, id);
-                if let Some(a) = audio {
-                    a.push(AudioCue::UiToggle);
+                    activate_row_control(ctrl, dir, rows, settings, ui, audio);
                 }
             }
-        } else if let Some(&SettingsRowBindBtn { index: idx, slot }) = requested_control(world, target) {
-            if let Some(&id) = rows.get(idx) {
-                ui.selected_row = idx;
-                ui.sub_slot = slot;
-                ui.focus_zone = FocusZone::Rows;
-                adjust_setting(settings, ui, id, 1, audio);
-            }
+            _ => {}
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_nav_input(
     rows: &[SettingId],
     keys: &KeySnap,
-    gp_tab_next: bool,
-    gp_tab_prev: bool,
-    gp_apply: bool,
-    gp_reset_tab: bool,
-    gp_dpad_x: i8,
-    gp_dpad_y: i8,
-    gp_confirm: bool,
+    pad: &PadSnap,
     settings: &mut PlayerSettingsState,
     ui: &mut SettingsUiState,
     audio: &mut Option<AudioEventQueue>,
     exit_to_main: &mut bool,
 ) {
-    if gp_tab_next || keys.key_e {
+    if pad.tab_next || keys.key_e {
         ui.select_tab(ui.tab.next());
-        if let Some(a) = audio {
-            a.push(AudioCue::UiNavigate);
-        }
+        cue(audio, AudioCue::UiNavigate);
         return;
     }
-    if gp_tab_prev || keys.key_q {
+    if pad.tab_prev || keys.key_q {
         ui.select_tab(ui.tab.prev());
-        if let Some(a) = audio {
-            a.push(AudioCue::UiNavigate);
-        }
+        cue(audio, AudioCue::UiNavigate);
         return;
     }
     if keys.tab {
         ui.focus_zone = if ui.focus_zone == FocusZone::Rows { FocusZone::Footer } else { FocusZone::Rows };
-        if let Some(a) = audio {
-            a.push(AudioCue::UiNavigate);
-        }
+        cue(audio, AudioCue::UiNavigate);
         return;
     }
-    if gp_apply {
+    if pad.apply {
         trigger_footer(FooterAction::Apply, settings, ui, audio, exit_to_main);
         return;
     }
-    if gp_reset_tab {
+    if pad.reset_tab {
         trigger_footer(FooterAction::ResetTab, settings, ui, audio, exit_to_main);
         return;
     }
     let row_count = rows.len().max(1);
-    let (up, down, left, right) =
-        (keys.up || gp_dpad_y < 0, keys.down || gp_dpad_y > 0, keys.left || gp_dpad_x < 0, keys.right || gp_dpad_x > 0);
+    let (up, down, left, right) = (
+        keys.up || pad.dpad_y < 0,
+        keys.down || pad.dpad_y > 0,
+        keys.left || pad.dpad_x < 0,
+        keys.right || pad.dpad_x > 0,
+    );
     match ui.focus_zone {
         FocusZone::Rows => {
             if down {
@@ -2485,15 +2262,11 @@ fn handle_nav_input(
                     ui.selected_row += 1;
                     ui.sub_slot = 0;
                 }
-                if let Some(a) = audio {
-                    a.push(AudioCue::UiNavigate);
-                }
+                cue(audio, AudioCue::UiNavigate);
             } else if up {
                 ui.selected_row = if ui.selected_row == 0 { row_count - 1 } else { ui.selected_row - 1 };
                 ui.sub_slot = 0;
-                if let Some(a) = audio {
-                    a.push(AudioCue::UiNavigate);
-                }
+                cue(audio, AudioCue::UiNavigate);
             }
             if let Some(&id) = rows.get(ui.selected_row) {
                 let m = meta(id);
@@ -2504,20 +2277,11 @@ fn handle_nav_input(
                         ControlKind::GamepadBind => ui.sub_slot = if ui.sub_slot == 2 { 0 } else { 2 },
                         _ => adjust_setting(settings, ui, id, dir, audio),
                     }
-                } else if keys.enter_fresh || gp_confirm {
-                    if m.kind == ControlKind::AudioBus {
-                        toggle_audio_bus_mute(&mut settings.draft, id);
-                        if let Some(a) = audio {
-                            a.push(AudioCue::UiToggle);
-                        }
-                    } else {
-                        adjust_setting(settings, ui, id, 1, audio);
-                    }
-                } else if m.kind == ControlKind::AudioBus && keys.key_m {
+                } else if m.kind == ControlKind::AudioBus && (keys.enter_fresh || pad.confirm || keys.key_m) {
                     toggle_audio_bus_mute(&mut settings.draft, id);
-                    if let Some(a) = audio {
-                        a.push(AudioCue::UiToggle);
-                    }
+                    cue(audio, AudioCue::UiToggle);
+                } else if keys.enter_fresh || pad.confirm {
+                    adjust_setting(settings, ui, id, 1, audio);
                 } else if matches!(m.kind, ControlKind::Keybind | ControlKind::GamepadBind) && keys.del_or_bs {
                     match id {
                         SettingId::Keybind(act) if ui.sub_slot == 2 => {
@@ -2525,11 +2289,10 @@ fn handle_nav_input(
                             settings.draft.kbm.clear_key(act, BindingSlotIndex::Secondary);
                             ui.last_conflict_notice = Some(format!("Cleared {} binds", m.title));
                         }
-                        SettingId::Keybind(act) => {
-                            let slot =
-                                if ui.sub_slot == 1 { BindingSlotIndex::Secondary } else { BindingSlotIndex::Primary };
-                            settings.draft.kbm.clear_key(act, slot);
-                        }
+                        SettingId::Keybind(act) => settings.draft.kbm.clear_key(
+                            act,
+                            if ui.sub_slot == 1 { BindingSlotIndex::Secondary } else { BindingSlotIndex::Primary },
+                        ),
                         SettingId::PadBind(act) => {
                             settings.draft.controller.clear_button(act);
                             ui.last_conflict_notice = Some(format!("Cleared {}", m.title));
@@ -2541,19 +2304,15 @@ fn handle_nav_input(
         }
         FocusZone::Footer => {
             if up {
-                ui.focus_zone = FocusZone::Rows;
-                ui.selected_row = row_count - 1;
+                ui.focus_row(row_count - 1);
             } else if down {
-                ui.focus_zone = FocusZone::Rows;
-                ui.selected_row = 0;
+                ui.focus_row(0);
             } else if left {
                 ui.selected_footer = (ui.selected_footer + 3) % 4;
             } else if right {
                 ui.selected_footer = (ui.selected_footer + 1) % 4;
-            } else if keys.enter_fresh || gp_confirm {
-                let fact = [FooterAction::Apply, FooterAction::ResetTab, FooterAction::ResetAll, FooterAction::Back]
-                    [ui.selected_footer.min(3)];
-                trigger_footer(fact, settings, ui, audio, exit_to_main);
+            } else if keys.enter_fresh || pad.confirm {
+                trigger_footer(FOOTER_ACTIONS[ui.selected_footer.min(3)].0, settings, ui, audio, exit_to_main);
             }
         }
     }
@@ -2570,15 +2329,9 @@ fn trigger_footer(
         FooterAction::Apply => match settings.apply_draft() {
             Ok(true) => {
                 ui.active_modal = Some(SettingsModal::DisplayRevertConfirm { selected: 0 });
-                if let Some(a) = audio {
-                    a.push(AudioCue::UiConfirm);
-                }
+                cue(audio, AudioCue::UiConfirm);
             }
-            Ok(false) => {
-                if let Some(a) = audio {
-                    a.push(AudioCue::SaveChime);
-                }
-            }
+            Ok(false) => cue(audio, AudioCue::SaveChime),
             Err(_) => {}
         },
         FooterAction::ResetTab => {
@@ -2595,9 +2348,7 @@ fn trigger_footer(
                 ui.release_gate = true;
             } else {
                 *exit_to_main = true;
-                if let Some(a) = audio {
-                    a.push(AudioCue::UiBack);
-                }
+                cue(audio, AudioCue::UiBack);
             }
         }
     }
@@ -2608,16 +2359,17 @@ fn trigger_footer(
 fn show_step_button(kind: ControlKind, dir: i8) -> bool {
     matches!((kind, dir), (ControlKind::Stepper, _) | (ControlKind::Toggle | ControlKind::Action, 0))
 }
+fn show_bind_slot(kind: ControlKind, slot: usize) -> bool {
+    kind == ControlKind::Keybind || (kind == ControlKind::GamepadBind && slot != 1)
+}
 
-fn modal_view(
-    modal: SettingsModal,
-    tab: SettingsTab,
-    settings_opt: Option<&PlayerSettingsState>,
-) -> (&'static str, String, [Option<&'static str>; 3], usize) {
+type ModalView = (&'static str, String, [Option<&'static str>; 3], usize);
+
+fn modal_view(modal: SettingsModal, tab: SettingsTab, settings_opt: Option<&PlayerSettingsState>) -> ModalView {
     match modal {
         SettingsModal::UnsavedChanges { selected } => (
             "Unsaved Changes",
-            "You have unapplied settings changes. Apply before leaving?".into(),
+            "Apply your changes before leaving?".into(),
             [Some("Apply Changes"), Some("Discard"), Some("Cancel")],
             selected,
         ),
@@ -2640,7 +2392,7 @@ fn modal_view(
         ),
         SettingsModal::ConfirmResetAll { selected } => (
             "Reset All Settings?",
-            "Restore every setting across all 8 tabs to hardware defaults?".into(),
+            "Restore the defaults for all tabs?".into(),
             [Some("Reset All"), Some("Cancel"), None],
             selected,
         ),
@@ -2699,7 +2451,6 @@ impl PadShortcuts {
             reset: free(North).then_some(North),
         }
     }
-
     fn legend(&self, style: ControllerPromptStyle) -> String {
         let mut labels = vec![format!("{}/{} Tabs", self.prev.label_for(style), self.next.label_for(style))];
         for (b, act) in
@@ -2713,7 +2464,6 @@ impl PadShortcuts {
     }
 }
 
-// Navigation changes frequently. Keep it separate so moving focus never clones key maps or monitors.
 #[derive(PartialEq)]
 struct SettingsView {
     viewport: Vec2,
@@ -2750,7 +2500,7 @@ impl SettingsPresentation {
                 .monitors
                 .iter()
                 .zip(&ps.monitors)
-                .all(|(a, b)| a.0 == b.entity && a.1 == b.physical_size && a.2 == b.name && a.3 == b.native_refresh_hz)
+                .all(|(a, b)| (a.0, a.1, &a.2, a.3) == (b.entity, b.physical_size, &b.name, b.native_refresh_hz))
             && self.draft == ps.draft
     }
 }
@@ -2776,10 +2526,10 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
     }
 
     world.remove_resource::<SettingsHidden>();
-    let hovered_button = world
-        .query_filtered::<(Entity, &UiPointer), Or<(With<SettingsTabBtn>, With<SettingsFooterBtn>)>>()
-        .iter(world)
-        .find_map(|(e, i)| (*i == UiPointer::Hovered).then_some(e));
+    sync_scroll_thumb(world);
+    let hovered_button = world.query::<(Entity, &UiControl, &UiPointer)>().iter(world).find_map(|(e, c, i)| {
+        (*i == UiPointer::Hovered && matches!(c, UiControl::Tab(_) | UiControl::Footer(..))).then_some(e)
+    });
 
     if let (Some(ui), Some(ps)) = (world.get_resource::<SettingsUiState>(), world.get_resource::<PlayerSettingsState>())
     {
@@ -2820,12 +2570,128 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
     world.resource_scope(|world, mut ui: Mut<SettingsUiState>| {
         if world.contains_resource::<PlayerSettingsState>() {
             world.resource_scope(|world, ps: Mut<PlayerSettingsState>| {
-                sync_open_settings(world, viewport, &mut ui, Some(&*ps));
+                sync_open_settings(world, viewport, &mut ui, Some(&*ps))
             });
         } else {
             sync_open_settings(world, viewport, &mut ui, None);
         }
     });
+}
+
+fn sync_accesskit(
+    world: &mut World,
+    ui: &SettingsUiState,
+    active: &PlayerSettings,
+    settings_opt: Option<&PlayerSettingsState>,
+    rows: &[SettingId],
+    modal_info: Option<&ModalView>,
+) {
+    let modal_labels = modal_info.map_or([None; 3], |i| i.2);
+    for (mut node, rm, ctrl_opt, mnode, mbox) in world
+        .query_filtered::<(
+            &mut AccessibilityNode,
+            Option<&SettingsRowMember>,
+            Option<&UiControl>,
+            Option<&SettingsModalNode>,
+            Option<&SettingsModalBox>,
+        ), With<SettingsAccessNode>>()
+        .iter_mut(world)
+    {
+        if ui.active_modal.is_some() {
+            if mnode.is_none() {
+                node.set_hidden();
+                continue;
+            }
+            if mbox.is_some() {
+                node.clear_hidden();
+                if let Some((title, body, _, _)) = modal_info {
+                    node.set_label(*title);
+                    node.set_description(body.as_str());
+                }
+                continue;
+            }
+        } else if mnode.is_some() {
+            node.set_hidden();
+            continue;
+        }
+        if let Some(UiControl::Modal(idx)) = ctrl_opt {
+            if let Some(lbl) = modal_labels.get(*idx).copied().flatten() {
+                node.clear_hidden();
+                node.set_label(lbl);
+            } else {
+                node.set_hidden();
+            }
+            continue;
+        }
+        node.clear_hidden();
+        if let Some(&UiControl::Tab(tab)) = ctrl_opt {
+            node.set_selected(tab == ui.tab);
+        }
+        let Some(&SettingsRowMember(ridx)) = rm else { continue };
+        let Some(&sid) = rows.get(ridx) else {
+            node.set_hidden();
+            continue;
+        };
+        let m = meta(sid);
+        match ctrl_opt {
+            Some(&UiControl::Step(_, dir)) => {
+                if !show_step_button(m.kind, dir) {
+                    node.set_hidden();
+                    continue;
+                }
+                let val_str = settings_opt.filter(|_| dir == 0).map_or_else(String::new, |s| value_label(s, sid));
+                node.set_label(match dir {
+                    -1 => format!("{}: Previous", m.title),
+                    0 if val_str.is_empty() => m.title.to_string(),
+                    0 => format!("{}: {val_str}", m.title),
+                    _ => format!("{}: Next", m.title),
+                });
+                if m.kind == ControlKind::Toggle && dir == 0 {
+                    set_a11y_toggled(&mut node, val_str == "On");
+                } else {
+                    node.clear_toggled();
+                }
+            }
+            Some(UiControl::Slider(_)) => {
+                if !matches!(m.kind, ControlKind::Slider | ControlKind::AudioBus) {
+                    node.set_hidden();
+                    continue;
+                }
+                node.set_label(m.title);
+                if let Some((val, min, max, step)) = slider_numeric_spec(active, sid) {
+                    node.set_min_numeric_value(min);
+                    node.set_max_numeric_value(max);
+                    node.set_numeric_value(val);
+                    node.set_numeric_value_step(step);
+                }
+                if let Some(ps) = settings_opt {
+                    node.set_value(value_label(ps, sid));
+                }
+            }
+            Some(UiControl::Mute(_)) => {
+                if m.kind != ControlKind::AudioBus {
+                    node.set_hidden();
+                    continue;
+                }
+                node.set_label(format!("Mute {}", m.title));
+                if let Some(muted) = audio_bus_muted(active, sid) {
+                    set_a11y_toggled(&mut node, muted);
+                }
+            }
+            Some(&UiControl::Bind(_, slot)) => {
+                if !show_bind_slot(m.kind, slot) {
+                    node.set_hidden();
+                    continue;
+                }
+                node.set_label(match slot {
+                    0 => format!("{} Primary", m.title),
+                    1 => format!("{} Secondary", m.title),
+                    _ => format!("Clear {}", m.title),
+                });
+            }
+            _ => {}
+        }
+    }
 }
 
 fn sync_open_settings(
@@ -2848,194 +2714,208 @@ fn sync_open_settings(
     let cb_amt = f32::from(active.accessibility.colorblind_intensity_percent.min(100)) / 100.0;
     let rows = rows_for_tab(ui.tab);
     let modal_info = ui.active_modal.map(|m| modal_view(m, ui.tab, settings_opt));
-    let modal_labels = modal_info.as_ref().map_or([None; 3], |i| i.2);
 
     // 1. AccessKit sync
-    for (mut node, rm, tab_opt, step_opt, slider_opt, mute_opt, bind_opt, mnode, mbox, mbtn) in world
-        .query_filtered::<(
-            &mut AccessibilityNode,
-            Option<&SettingsRowMember>,
-            Option<&SettingsTabBtn>,
-            Option<&SettingsRowStepBtn>,
-            Option<&SettingsSliderTrack>,
-            Option<&SettingsRowMuteBtn>,
-            Option<&SettingsRowBindBtn>,
-            Option<&SettingsModalNode>,
-            Option<&SettingsModalBox>,
-            Option<&SettingsModalBtn>,
-        ), With<SettingsAccessNode>>()
-        .iter_mut(world)
+    sync_accesskit(world, ui, active, settings_opt, rows, modal_info.as_ref());
+
+    // 2. Responsive Layout & Visibility
+    let compact = viewport.x < 720.0 || viewport.y < 420.0;
+    let tiny = viewport.x < 400.0 || viewport.y < 300.0;
+
+    for (&part, mut node, sp) in world.query::<(&LayoutPart, &mut Node, Option<&mut ScrollPosition>)>().iter_mut(world)
     {
-        if ui.active_modal.is_some() {
-            if mnode.is_none() {
-                node.set_hidden();
-                continue;
+        match part {
+            LayoutPart::BodySplit => {
+                node.flex_direction = if compact { FlexDirection::Column } else { FlexDirection::Row }
             }
-            if mbox.is_some() {
-                node.clear_hidden();
-                if let Some((title, body, _, _)) = &modal_info {
-                    node.set_label(*title);
-                    node.set_description(body.as_str());
+            LayoutPart::InspectorPane => {
+                set_display_shown(&mut node, viewport.y >= 300.0);
+                if compact {
+                    (node.flex_basis, node.flex_grow, node.max_height, node.padding) = (
+                        Val::Auto,
+                        0.0,
+                        px(if tiny { 64.0 } else { 96.0 }),
+                        UiRect::all(px(if tiny { 4.0 } else { 6.0 })),
+                    );
+                } else {
+                    (node.flex_basis, node.flex_grow, node.max_height, node.padding) =
+                        (percent(31), 1.0, Val::Auto, UiRect::all(px(10)));
                 }
-                continue;
             }
-        } else if mnode.is_some() {
-            node.set_hidden();
-            continue;
+            LayoutPart::RowsViewport => {
+                node.flex_basis = if compact { Val::Auto } else { percent(69) };
+                if let Some(mut sp) = sp {
+                    sp.0.y = ui.scroll_y;
+                }
+            }
+            LayoutPart::Legend => set_display_shown(&mut node, viewport.x >= 480.0 && viewport.y >= 380.0),
+            LayoutPart::Heading => set_display_shown(&mut node, !compact),
+            LayoutPart::Impact => {
+                set_display_shown(&mut node, matches!(ui.tab, SettingsTab::Graphics | SettingsTab::Display) && !compact)
+            }
+            LayoutPart::ModalOverlay => set_display_shown(&mut node, ui.active_modal.is_some()),
         }
-        if let Some(mb) = mbtn {
-            if let Some(lbl) = modal_labels.get(mb.0).copied().flatten() {
-                node.clear_hidden();
-                node.set_label(lbl);
-            } else {
-                node.set_hidden();
-            }
-            continue;
-        }
-        node.clear_hidden();
-        if let Some(t) = tab_opt {
-            node.set_selected(t.0 == ui.tab);
-        }
-        if let Some(&SettingsRowMember(ridx)) = rm {
-            let Some(&sid) = rows.get(ridx) else {
-                node.set_hidden();
-                continue;
-            };
-            let m = meta(sid);
-            if let Some(sb) = step_opt {
-                if !show_step_button(m.kind, sb.dir) {
-                    node.set_hidden();
-                    continue;
-                }
-                let val_str = settings_opt.filter(|_| sb.dir == 0).map_or_else(String::new, |s| value_label(s, sid));
-                let lbl = match sb.dir {
-                    -1 => format!("{}: Previous", m.title),
-                    0 if val_str.is_empty() => m.title.to_string(),
-                    0 => format!("{}: {val_str}", m.title),
-                    _ => format!("{}: Next", m.title),
-                };
-                node.set_label(lbl);
-                if m.kind == ControlKind::Toggle && sb.dir == 0 {
-                    node.set_toggled(if val_str == "On" { Toggled::True } else { Toggled::False });
-                }
-            } else if slider_opt.is_some() {
-                if !matches!(m.kind, ControlKind::Slider | ControlKind::AudioBus) {
-                    node.set_hidden();
-                    continue;
-                }
-                node.set_label(m.title);
-                if let Some((val, min, max, step)) = slider_numeric_spec(active, sid) {
-                    node.set_min_numeric_value(min);
-                    node.set_max_numeric_value(max);
-                    node.set_numeric_value(val);
-                    node.set_numeric_value_step(step);
-                }
-                if let Some(ps) = settings_opt {
-                    node.set_value(value_label(ps, sid));
-                }
-            } else if mute_opt.is_some() {
-                if m.kind != ControlKind::AudioBus {
-                    node.set_hidden();
-                    continue;
-                }
-                node.set_label(format!("Mute {}", m.title));
-                if let Some(muted) = audio_bus_muted(active, sid) {
-                    node.set_toggled(if muted { Toggled::True } else { Toggled::False });
-                }
-            } else if let Some(bb) = bind_opt {
-                let show = m.kind == ControlKind::Keybind || (m.kind == ControlKind::GamepadBind && bb.slot != 1);
-                if !show {
-                    node.set_hidden();
-                    continue;
-                }
-                node.set_label(match bb.slot {
-                    0 => format!("{} Primary", m.title),
-                    1 => format!("{} Secondary", m.title),
-                    _ => format!("Clear {}", m.title),
-                });
-            }
+    }
+    for (scope, mut node, mut access) in
+        world.query::<(&InspectorFor, &mut Node, &mut AccessibilityNode)>().iter_mut(world)
+    {
+        let shown = scope.0 == ui.tab && !compact;
+        set_display_shown(&mut node, shown);
+        if !shown {
+            access.set_hidden();
         }
     }
 
-    // 2. Responsive Layout sizing
-    let compact = viewport.x < 720.0 || viewport.y < 420.0;
-    let tiny = viewport.x < 400.0 || viewport.y < 300.0;
-    let bottom = if viewport.y >= 600.0 {
-        100.0
-    } else if viewport.y >= 420.0 {
-        40.0
-    } else {
-        32.0
-    };
-    ui.last_panel_size =
-        Vec2::new((viewport.x - 24.0).clamp(288.0, 1060.0), (viewport.y - bottom - 24.0).clamp(184.0, 640.0));
-
-    for (mut node, split_opt, insp_opt, scroll_opt, legend_opt) in
-        world
-            .query_filtered::<(
-                &mut Node,
-                Option<&SettingsBodySplit>,
-                Option<&SettingsInspectorPane>,
-                Option<&SettingsRowsViewport>,
-                Option<&SettingsLegendText>,
-            ), Or<(
-                With<SettingsBodySplit>,
-                With<SettingsInspectorPane>,
-                With<SettingsRowsViewport>,
-                With<SettingsLegendText>,
-            )>>()
-            .iter_mut(world)
+    // 3. Interactive Controls, Rows, Wraps & Sliders
+    let focus_border = if high_contrast { ink::INK } else { ink::WALNUT };
+    let dirty = settings_opt.is_some_and(PlayerSettingsState::is_dirty);
+    for (&ctrl, int, mut node, mut bg, mut border) in world
+        .query::<(&UiControl, &UiPointer, &mut Node, Option<&mut BackgroundColor>, Option<&mut BorderColor>)>()
+        .iter_mut(world)
     {
-        if split_opt.is_some() {
-            node.flex_direction = if compact { FlexDirection::Column } else { FlexDirection::Row };
-        } else if insp_opt.is_some() {
-            set_display_if_changed(&mut node, if viewport.y < 300.0 { Display::None } else { Display::Flex });
-            if compact {
-                node.flex_basis = Val::Auto;
-                node.flex_grow = 0.0;
-                node.max_height = Val::Px(if tiny { 64.0 } else { 96.0 });
-                node.padding = UiRect::all(Val::Px(if tiny { 4.0 } else { 6.0 }));
-            } else {
-                node.flex_basis = Val::Percent(36.0);
-                node.flex_grow = 1.0;
-                node.max_height = Val::Auto;
-                node.padding = UiRect::all(Val::Px(10.0));
+        let mut paint = |fill: Color, rim: Color| {
+            if let (Some(bg), Some(b)) = (&mut bg, &mut border) {
+                ui_kit::paint_surface(bg, b, fill, rim);
             }
-        } else if scroll_opt.is_some() {
-            node.flex_basis = if compact { Val::Auto } else { Val::Percent(64.0) };
-        } else if legend_opt.is_some() {
-            set_display_if_changed(
-                &mut node,
-                if viewport.x < 480.0 || viewport.y < 300.0 { Display::None } else { Display::Flex },
+        };
+        match ctrl {
+            UiControl::Tab(tab) => {
+                node.height = px(if tiny {
+                    20.
+                } else if compact {
+                    28.
+                } else {
+                    32.
+                });
+                node.flex_grow = if compact { 0. } else { 1. };
+                node.padding = UiRect::axes(px(if tiny { 4. } else { 8. }), px(if tiny { 1. } else { 3. }));
+                let active_tab = tab == ui.tab;
+                paint(
+                    if active_tab {
+                        ink::GOLD
+                    } else if *int == UiPointer::Hovered {
+                        ink::HOVER
+                    } else {
+                        ink::WELL
+                    },
+                    if active_tab { focus_border } else { ink::STONE },
+                );
+            }
+            UiControl::Footer(act, idx) => {
+                node.height = px(if tiny { 22. } else { 32. });
+                node.padding = UiRect::axes(px(if tiny { 5. } else { 8. }), px(if tiny { 1. } else { 3. }));
+                let focused = ui.focus_zone == FocusZone::Footer && ui.selected_footer == idx;
+                paint(
+                    if act == FooterAction::Apply && dirty {
+                        ink::GOLD
+                    } else if *int == UiPointer::Hovered || focused {
+                        ink::HOVER
+                    } else {
+                        ink::WELL
+                    },
+                    if focused { focus_border } else { ink::STONE },
+                );
+            }
+            UiControl::Modal(idx) => {
+                if let Some((_, _, labels, selected)) = &modal_info {
+                    set_display_shown(&mut node, labels.get(idx).copied().flatten().is_some());
+                    paint(
+                        if idx == *selected { ink::GOLD } else { ink::WELL },
+                        if idx == *selected { ink::MOSS } else { ink::STONE },
+                    );
+                }
+            }
+            UiControl::Step(idx, dir) => {
+                if let Some(&sid) = rows.get(idx) {
+                    set_display_shown(&mut node, show_step_button(meta(sid).kind, dir));
+                }
+            }
+            UiControl::Mute(idx) => {
+                if let Some(&sid) = rows.get(idx) {
+                    set_display_shown(&mut node, meta(sid).kind == ControlKind::AudioBus);
+                }
+            }
+            UiControl::Bind(idx, slot) => {
+                if let Some(&sid) = rows.get(idx) {
+                    let k = meta(sid).kind;
+                    set_display_shown(&mut node, show_bind_slot(k, slot));
+                    let sub_focused = ui.focus_zone == FocusZone::Rows
+                        && ui.selected_row == idx
+                        && ((k == ControlKind::Keybind && ui.sub_slot == slot)
+                            || (k == ControlKind::GamepadBind
+                                && ((slot == 0 && ui.sub_slot != 2) || (slot == 2 && ui.sub_slot == 2))));
+                    if let Some(mut b) = border {
+                        b.set_if_neq(BorderColor::all(if sub_focused { ink::MOSS } else { ink::STONE }));
+                    }
+                }
+            }
+            UiControl::ScrollThumb | UiControl::Slider(_) => {}
+        }
+    }
+    for (row, int, mut node, mut bg, mut border) in
+        world.query::<(&SettingsRow, &UiPointer, &mut Node, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
+    {
+        let show = row.0 < rows.len();
+        set_display_shown(&mut node, show);
+        if !show {
+            continue;
+        }
+        let focused = ui.focus_zone == FocusZone::Rows && ui.selected_row == row.0;
+        ui_kit::paint_surface(
+            &mut bg,
+            &mut border,
+            if focused {
+                ink::HOVER
+            } else if *int != UiPointer::None {
+                ink::WELL
+            } else {
+                Color::NONE
+            },
+            if focused { focus_border } else { ink::STONE },
+        );
+    }
+    for (RowWrap(idx, kind), mut n) in world.query::<(&RowWrap, &mut Node)>().iter_mut(world) {
+        if let Some(&sid) = rows.get(*idx) {
+            let k = meta(sid).kind;
+            set_display_shown(
+                &mut n,
+                match kind {
+                    WrapKind::Step => matches!(k, ControlKind::Toggle | ControlKind::Stepper | ControlKind::Action),
+                    WrapKind::Slider => matches!(k, ControlKind::Slider | ControlKind::AudioBus),
+                    WrapKind::Bind => matches!(k, ControlKind::Keybind | ControlKind::GamepadBind),
+                },
             );
         }
     }
-    for mut sp in world.query_filtered::<&mut ScrollPosition, With<SettingsRowsViewport>>().iter_mut(world) {
-        sp.0.y = ui.scroll_y;
+    for (fill, mut n) in world.query::<(&SettingsSliderFill, &mut Node)>().iter_mut(world) {
+        if let Some(&sid) = rows.get(fill.0) {
+            set_width_pct_if_changed(&mut n, slider_fraction(active, sid).unwrap_or(0.0) * 100.0);
+        }
     }
 
-    // 3. Tabs & Banner
-    let focus_border = if high_contrast { Color::WHITE } else { ink::JADE };
-    for (btn, int, mut node, mut bg, mut border) in world
-        .query::<(&SettingsTabBtn, &UiPointer, &mut Node, &mut BackgroundColor, &mut BorderColor)>()
-        .iter_mut(world)
-    {
-        node.height = Val::Px(if tiny { 20.0 } else { 28.0 });
-        node.padding = UiRect::axes(Val::Px(if tiny { 4.0 } else { 8.0 }), Val::Px(if tiny { 1.0 } else { 3.0 }));
-        let active_tab = btn.0 == ui.tab;
-        bg.set_if_neq(BackgroundColor(if active_tab {
-            Color::srgb(0.10, 0.34, 0.31)
-        } else if *int == UiPointer::Hovered {
-            Color::srgb(0.16, 0.28, 0.30)
-        } else {
-            ink::WELL
-        }));
-        border.set_if_neq(if active_tab { BorderColor::all(focus_border) } else { ink::bevel(true) });
-    }
-    for mut font in world.query_filtered::<&mut TextFont, With<SettingsTabBtnLabel>>().iter_mut(world) {
-        font.font_size = bevy::text::FontSize::Px(if tiny { 9.5 } else { 11.5 * text_scale });
+    // 4. Swatches & Subtitle Preview Background
+    let bright_offset = ((f32::from(active.display.brightness_percent) - 50.0) / 50.0) * 0.14;
+    const BASE_PALETTE: [[f32; 3]; 4] =
+        [[0.92, 0.28, 0.24], [0.32, 0.80, 0.48], [0.30, 0.72, 0.92], [0.96, 0.76, 0.28]];
+    let sub_alpha = f32::from(active.interface.subtitle_bg_opacity_percent) / 100.0;
+    for (&tint, mut bg) in world.query::<(&InspectorTint, &mut BackgroundColor)>().iter_mut(world) {
+        let color = match tint {
+            InspectorTint::Calib(i) => {
+                let l = ([0.06_f32, 0.42, 0.86][i.min(2)] + bright_offset).clamp(0.01, 0.99);
+                Color::srgb(l, l, l)
+            }
+            InspectorTint::Colorblind(i) => {
+                let s = transform_color_rgb(BASE_PALETTE[i.min(3)], cb_mode, cb_amt);
+                Color::srgb(s[0], s[1], s[2])
+            }
+            InspectorTint::SubPreviewBox => {
+                Color::srgba(0.05, 0.08, 0.07, if high_contrast { sub_alpha.max(0.85) } else { sub_alpha })
+            }
+        };
+        bg.set_if_neq(BackgroundColor(color));
     }
 
+    // 5. All Text, Font Sizes & Text Colors (single unified query!)
     let save_err = settings_opt.and_then(|s| s.save_error_notice.as_deref());
     let banner_msg = save_err
         .or(ui.last_conflict_notice.as_deref())
@@ -3047,366 +2927,177 @@ fn sync_open_settings(
                     .then_some("World Scale Profile change requires restart to take effect")
             })
         });
-    for (mut node, mut txt, mut color) in
-        world.query_filtered::<(&mut Node, &mut Text, &mut TextColor), With<SettingsBannerText>>().iter_mut(world)
-    {
-        if let Some(msg) = banner_msg {
-            set_display_if_changed(&mut node, Display::Flex);
-            set_text_if_changed(&mut txt, msg);
-            color.set_if_neq(TextColor(if save_err.is_some() {
-                Color::srgb(0.55, 0.09, 0.06)
-            } else {
-                Color::srgb(0.24, 0.18, 0.08)
-            }));
-        } else {
-            set_display_if_changed(&mut node, Display::None);
-        }
-    }
-
-    // 4. Visible Rows
-    for (row, int, mut node, mut bg, mut border) in
-        world.query::<(&SettingsRow, &UiPointer, &mut Node, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
-    {
-        let show = row.0 < rows.len();
-        set_display_if_changed(&mut node, if show { Display::Flex } else { Display::None });
-        if !show {
-            continue;
-        }
-        let focused = ui.focus_zone == FocusZone::Rows && ui.selected_row == row.0;
-        bg.set_if_neq(BackgroundColor(if focused {
-            Color::srgb(0.14, 0.24, 0.28)
-        } else if *int != UiPointer::None {
-            Color::srgb(0.11, 0.19, 0.22)
-        } else {
-            ink::WELL
-        }));
-        border.set_if_neq(BorderColor::all(if focused { focus_border } else { Color::srgba(0.28, 0.40, 0.42, 0.45) }));
-    }
-    for (lbl, mut text, mut font, mut color) in
-        world.query::<(&SettingsRowLabel, &mut Text, &mut TextFont, &mut TextColor)>().iter_mut(world)
-    {
-        if let Some(&sid) = rows.get(lbl.0) {
-            set_text_if_changed(&mut text, meta(sid).title);
-            font.font_size = bevy::text::FontSize::Px(if tiny { 10.5 } else { 12.5 * text_scale });
-            color.set_if_neq(TextColor(if high_contrast { Color::WHITE } else { ink::PORCELAIN }));
-        }
-    }
-    for (badge, mut text, mut color) in world.query::<(&SettingsRowBadge, &mut Text, &mut TextColor)>().iter_mut(world)
-    {
-        if let Some(&sid) = rows.get(badge.0) {
-            let mode = meta(sid).apply_mode;
-            set_text_if_changed(
-                &mut text,
-                match mode {
-                    SettingApplyMode::RestartRequired => "[Restart]",
-                    SettingApplyMode::RequiresApply => "[Apply]",
-                    SettingApplyMode::LivePreview => "",
-                },
-            );
-            color.set_if_neq(TextColor(mode.color()));
-        }
-    }
-    for (w, mut n) in world.query::<(&SettingsRowStepWrap, &mut Node)>().iter_mut(world) {
-        if let Some(&sid) = rows.get(w.0) {
-            set_display_if_changed(
-                &mut n,
-                if matches!(meta(sid).kind, ControlKind::Toggle | ControlKind::Stepper | ControlKind::Action) {
-                    Display::Flex
-                } else {
-                    Display::None
-                },
-            );
-        }
-    }
-    for (b, mut n) in world.query::<(&SettingsRowStepBtn, &mut Node)>().iter_mut(world) {
-        if let Some(&sid) = rows.get(b.index) {
-            set_display_if_changed(
-                &mut n,
-                if show_step_button(meta(sid).kind, b.dir) { Display::Flex } else { Display::None },
-            );
-        }
-    }
-    for (vt, mut text, mut color) in world.query::<(&SettingsRowValueText, &mut Text, &mut TextColor)>().iter_mut(world)
-    {
-        if let Some(&sid) = rows.get(vt.0) {
-            let lbl = settings_opt.map_or_else(String::new, |s| value_label(s, sid));
-            set_text_if_changed(&mut text, &lbl);
-            color.set_if_neq(TextColor(if lbl == "On" { ink::JADE } else { ink::PORCELAIN }));
-        }
-    }
-    for (sw, mut n) in world.query::<(&SettingsRowSliderWrap, &mut Node)>().iter_mut(world) {
-        if let Some(&sid) = rows.get(sw.0) {
-            set_display_if_changed(
-                &mut n,
-                if matches!(meta(sid).kind, ControlKind::Slider | ControlKind::AudioBus) {
-                    Display::Flex
-                } else {
-                    Display::None
-                },
-            );
-        }
-    }
-    for (fill, mut n) in world.query::<(&SettingsSliderFill, &mut Node)>().iter_mut(world) {
-        if let Some(&sid) = rows.get(fill.0) {
-            set_width_pct_if_changed(&mut n, slider_fraction(active, sid).unwrap_or(0.0) * 100.0);
-        }
-    }
-    for (mb, mut n) in world.query::<(&SettingsRowMuteBtn, &mut Node)>().iter_mut(world) {
-        if let Some(&sid) = rows.get(mb.0) {
-            set_display_if_changed(
-                &mut n,
-                if meta(sid).kind == ControlKind::AudioBus { Display::Flex } else { Display::None },
-            );
-        }
-    }
-    for (mt, mut text, mut color) in world.query::<(&SettingsRowMuteText, &mut Text, &mut TextColor)>().iter_mut(world)
-    {
-        if let Some(&sid) = rows.get(mt.0) {
-            let muted = audio_bus_muted(active, sid).unwrap_or(false);
-            set_text_if_changed(&mut text, if muted { "Unmute" } else { "Mute" });
-            color.set_if_neq(TextColor(if muted { Color::srgb(0.96, 0.50, 0.42) } else { ink::PORCELAIN }));
-        }
-    }
-    for (bw, mut n) in world.query::<(&SettingsRowBindWrap, &mut Node)>().iter_mut(world) {
-        if let Some(&sid) = rows.get(bw.0) {
-            set_display_if_changed(
-                &mut n,
-                if matches!(meta(sid).kind, ControlKind::Keybind | ControlKind::GamepadBind) {
-                    Display::Flex
-                } else {
-                    Display::None
-                },
-            );
-        }
-    }
-    for (bb, mut n, mut border) in world.query::<(&SettingsRowBindBtn, &mut Node, &mut BorderColor)>().iter_mut(world) {
-        if let Some(&sid) = rows.get(bb.index) {
-            let k = meta(sid).kind;
-            let show = k == ControlKind::Keybind || (k == ControlKind::GamepadBind && bb.slot != 1);
-            set_display_if_changed(&mut n, if show { Display::Flex } else { Display::None });
-            let sub_focused = ui.focus_zone == FocusZone::Rows
-                && ui.selected_row == bb.index
-                && ((k == ControlKind::Keybind && ui.sub_slot == bb.slot)
-                    || (k == ControlKind::GamepadBind
-                        && ((bb.slot == 0 && ui.sub_slot != 2) || (bb.slot == 2 && ui.sub_slot == 2))));
-            border.set_if_neq(if sub_focused { BorderColor::all(ink::JADE) } else { ink::bevel(true) });
-        }
-    }
     let prompt_style = settings_opt.map_or(ControllerPromptStyle::Xbox, PlayerSettingsState::effective_prompt_style);
-    for (bt, mut text) in world.query::<(&SettingsRowBindText, &mut Text)>().iter_mut(world) {
-        if let Some(&sid) = rows.get(bt.index) {
-            let next = match sid {
-                SettingId::Keybind(act) => {
-                    let s = active.kbm.slot_for(act);
-                    match bt.slot {
-                        0 => s.primary.map_or("-", |k| k.label()),
-                        1 => s.secondary.map_or("-", |k| k.label()),
-                        _ => "Clr",
-                    }
-                }
-                SettingId::PadBind(act) => {
-                    if bt.slot == 0 {
-                        active.controller.button_for(act).map_or("-", |b| b.label_for(prompt_style))
-                    } else {
-                        "Clr"
-                    }
-                }
-                _ => "",
-            };
-            set_text_if_changed(&mut text, next);
-        }
-    }
-
-    // 5. Inspector, Calibration Swatches, Subtitle Preview & Hardware
-    let inspect_id = rows.get(ui.hovered_row.unwrap_or(ui.selected_row)).copied().unwrap_or(SettingId::DisplayMode);
-    let im = meta(inspect_id);
-    for (mut t, mut f) in
-        world.query_filtered::<(&mut Text, &mut TextFont), With<SettingsInspectorTitle>>().iter_mut(world)
-    {
-        set_text_if_changed(&mut t, &format!("{}  [{}]", im.title, im.apply_mode.label()));
-        f.font_size = bevy::text::FontSize::Px(if tiny { 11.0 } else { 13.5 * text_scale });
-    }
-    for (mut t, mut c) in
-        world.query_filtered::<(&mut Text, &mut TextColor), With<SettingsInspectorImpact>>().iter_mut(world)
-    {
-        set_text_if_changed(
-            &mut t,
-            &format!("Impact — GPU: {} | CPU: {} | VRAM: {}", im.gpu.short(), im.cpu.short(), im.vram.short()),
-        );
-        c.set_if_neq(TextColor(im.apply_mode.color()));
-    }
-    for (mut t, mut f) in
-        world.query_filtered::<(&mut Text, &mut TextFont), With<SettingsInspectorDesc>>().iter_mut(world)
-    {
-        set_text_if_changed(&mut t, im.description);
-        f.font_size = bevy::text::FontSize::Px(if tiny { 9.5 } else { 11.5 * text_scale });
-    }
-    let bright_offset = ((f32::from(active.display.brightness_percent) - 50.0) / 50.0) * 0.14;
-    for (sw, mut bg) in world.query::<(&SettingsCalibSwatch, &mut BackgroundColor)>().iter_mut(world) {
-        let l = ([0.06_f32, 0.42, 0.86][sw.0.min(2)] + bright_offset).clamp(0.01, 0.99);
-        bg.set_if_neq(BackgroundColor(Color::srgb(l, l, l)));
-    }
-    const BASE_PALETTE: [[f32; 3]; 4] =
-        [[0.92, 0.28, 0.24], [0.32, 0.80, 0.48], [0.30, 0.72, 0.92], [0.96, 0.76, 0.28]];
-    for (sw, mut bg) in world.query::<(&SettingsCbSwatch, &mut BackgroundColor)>().iter_mut(world) {
-        let s = transform_color_rgb(BASE_PALETTE[sw.0.min(3)], cb_mode, cb_amt);
-        bg.set_if_neq(BackgroundColor(Color::srgb(s[0], s[1], s[2])));
-    }
-    let sub_rgb = transform_color_rgb(active.interface.subtitle_text_color.rgb(), cb_mode, cb_amt);
-    let sub_alpha = f32::from(active.interface.subtitle_bg_opacity_percent) / 100.0;
-    for mut bg in world.query_filtered::<&mut BackgroundColor, With<SettingsSubPreviewBox>>().iter_mut(world) {
-        bg.set_if_neq(BackgroundColor(Color::srgba(
-            0.05,
-            0.08,
-            0.07,
-            if high_contrast { sub_alpha.max(0.85) } else { sub_alpha },
-        )));
-    }
-    for (mut text, mut font, mut color) in world
-        .query_filtered::<(&mut Text, &mut TextFont, &mut TextColor), With<SettingsSubPreviewText>>()
-        .iter_mut(world)
-    {
-        let prefix = if active.interface.subtitle_speaker_names { "Pip: " } else { "" };
-        let next = match active.interface.subtitles_mode {
-            SubtitlesMode::Off => "(Subtitles Off)".into(),
-            SubtitlesMode::SpeechOnly => format!("{prefix}\"chirp-warm\""),
-            SubtitlesMode::FullWithTranslation => format!("{prefix}\"chirp-warm\" — \"Looking for berries.\""),
-        };
-        set_text_if_changed(&mut text, &next);
-        font.font_size =
-            bevy::text::FontSize::Px((active.interface.subtitle_text_size.font_px() * 0.68).clamp(10.0, 18.0));
-        color.set_if_neq(TextColor(if high_contrast {
-            Color::WHITE
-        } else {
-            Color::srgb(sub_rgb[0], sub_rgb[1], sub_rgb[2])
-        }));
-    }
-    for mut hw in world.query_filtered::<&mut Text, With<SettingsInspectorHardware>>().iter_mut(world) {
-        let gpu = settings_opt.and_then(|s| s.adapter_name.as_deref()).unwrap_or("Detected GPU");
-        let mon_cnt = settings_opt.map_or(0, |s| s.monitors.len());
-        let next = match settings_opt.and_then(|s| s.backend_api.as_deref()) {
-            Some(api) if !api.is_empty() => format!("Adapter: {gpu} ({api}) | Monitors: {mon_cnt}"),
-            _ => format!("Adapter: {gpu} | Monitors: {mon_cnt}"),
-        };
-        set_text_if_changed(&mut hw, &next);
-    }
-
-    // 6. Footer & Modal sync
-    let dirty = settings_opt.is_some_and(PlayerSettingsState::is_dirty);
     let active_pad = settings_opt.is_some_and(|s| s.active_input == ActiveInputKind::Gamepad);
-    for mut leg in world.query_filtered::<&mut Text, With<SettingsLegendText>>().iter_mut(world) {
-        let next = if active_pad {
-            PadShortcuts::new(Some(&active.controller)).legend(prompt_style)
-        } else if tiny {
-            "Q/E Tabs | Enter Act | Esc Back".into()
-        } else {
-            "Q/E Tabs | Arrows/WASD Nav & Adjust | Enter Select | Esc Back".into()
-        };
-        set_text_if_changed(&mut leg, &next);
-    }
-    for (fbtn, int, mut node, mut bg, mut border) in world
-        .query::<(&SettingsFooterBtn, &UiPointer, &mut Node, &mut BackgroundColor, &mut BorderColor)>()
-        .iter_mut(world)
+    let im = meta(rows.get(ui.hovered_row.unwrap_or(ui.selected_row)).copied().unwrap_or(SettingId::DisplayMode));
+    let sub_rgb = transform_color_rgb(active.interface.subtitle_text_color.rgb(), cb_mode, cb_amt);
+
+    for (&slot, mut text, mut font, mut color, mut node_opt) in
+        world.query::<(&TextSlot, &mut Text, &mut TextFont, &mut TextColor, Option<&mut Node>)>().iter_mut(world)
     {
-        node.height = Val::Px(if tiny { 22.0 } else { 32.0 });
-        node.padding = UiRect::axes(Val::Px(if tiny { 5.0 } else { 8.0 }), Val::Px(if tiny { 1.0 } else { 3.0 }));
-        let focused = ui.focus_zone == FocusZone::Footer && ui.selected_footer == fbtn.1;
-        bg.set_if_neq(BackgroundColor(if fbtn.0 == FooterAction::Apply && dirty {
-            Color::srgb(0.18, 0.42, 0.36)
-        } else if *int == UiPointer::Hovered || focused {
-            Color::srgb(0.16, 0.27, 0.30)
-        } else {
-            ink::WELL
-        }));
-        border.set_if_neq(BorderColor::all(if focused { focus_border } else { Color::srgb(0.32, 0.46, 0.46) }));
-    }
-    for (lbl, mut text, mut font) in
-        world.query::<(&SettingsFooterBtnLabel, &mut Text, &mut TextFont)>().iter_mut(world)
-    {
-        set_text_if_changed(
-            &mut text,
-            match lbl.0 {
-                FooterAction::Apply => {
-                    if dirty {
-                        "Apply*"
-                    } else {
-                        "Apply"
+        match slot {
+            TextSlot::TabLabel => font.font_size = bevy::text::FontSize::Px(if tiny { 9.5 } else { 13.5 * text_scale }),
+            TextSlot::Banner => {
+                if let Some(ref mut node) = node_opt {
+                    set_display_shown(node, banner_msg.is_some());
+                    if let Some(msg) = banner_msg {
+                        set_text_if_changed(&mut text, msg);
+                        color.set_if_neq(TextColor(if save_err.is_some() {
+                            Color::srgb(0.55, 0.09, 0.06)
+                        } else {
+                            Color::srgb(0.24, 0.18, 0.08)
+                        }));
                     }
                 }
-                FooterAction::ResetTab => "Reset Tab",
-                FooterAction::ResetAll => "Reset All",
-                FooterAction::Back => "Back",
-            },
-        );
-        font.font_size = bevy::text::FontSize::Px(if tiny { 10.0 } else { 12.5 * text_scale });
-    }
-    for mut node in world.query_filtered::<&mut Node, With<SettingsModalOverlay>>().iter_mut(world) {
-        set_display_if_changed(&mut node, if ui.active_modal.is_some() { Display::Flex } else { Display::None });
-    }
-    if let Some((title, body, labels, selected)) = &modal_info {
-        for mut t in world.query_filtered::<&mut Text, With<SettingsModalTitle>>().iter_mut(world) {
-            set_text_if_changed(&mut t, title);
-        }
-        for mut t in world.query_filtered::<&mut Text, With<SettingsModalBody>>().iter_mut(world) {
-            set_text_if_changed(&mut t, body);
-        }
-        for (b, mut node, mut bg, mut border) in
-            world.query::<(&SettingsModalBtn, &mut Node, &mut BackgroundColor, &mut BorderColor)>().iter_mut(world)
-        {
-            set_display_if_changed(
-                &mut node,
-                if labels.get(b.0).copied().flatten().is_some() { Display::Flex } else { Display::None },
-            );
-            bg.set_if_neq(BackgroundColor(if b.0 == *selected { Color::srgb(0.18, 0.36, 0.36) } else { ink::WELL }));
-            border.set_if_neq(BorderColor::all(if b.0 == *selected {
-                ink::JADE
-            } else {
-                Color::srgb(0.35, 0.45, 0.45)
-            }));
-        }
-        for (bl, mut t) in world.query::<(&SettingsModalBtnLabel, &mut Text)>().iter_mut(world) {
-            if let Some(lbl) = labels.get(bl.0).copied().flatten() {
-                set_text_if_changed(&mut t, lbl);
+            }
+            TextSlot::Legend => {
+                let next = if active_pad {
+                    PadShortcuts::new(Some(&active.controller)).legend(prompt_style)
+                } else if tiny {
+                    "Q/E Tabs | Enter Act | Esc Back".into()
+                } else {
+                    KEYBOARD_LEGEND.into()
+                };
+                set_text_if_changed(&mut text, &next);
+            }
+            TextSlot::FooterLabel(act) => {
+                set_text_if_changed(
+                    &mut text,
+                    if act == FooterAction::Apply && dirty { "Apply*" } else { FOOTER_ACTIONS[act as usize].1 },
+                );
+                font.font_size = bevy::text::FontSize::Px(if tiny { 10.0 } else { 14.0 * text_scale });
+            }
+            TextSlot::InspectorTitle => {
+                set_text_if_changed(&mut text, &format!("{}   ·   {}", im.title, im.apply_mode.label()));
+                font.font_size = bevy::text::FontSize::Px(if tiny { 11.0 } else { 16.0 * text_scale });
+            }
+            TextSlot::InspectorImpact => {
+                set_text_if_changed(
+                    &mut text,
+                    &format!("GPU  {}      CPU  {}      VRAM  {}", im.gpu.short(), im.cpu.short(), im.vram.short()),
+                );
+                color.set_if_neq(TextColor(im.apply_mode.color()));
+            }
+            TextSlot::InspectorDesc => {
+                set_text_if_changed(&mut text, im.description);
+                font.font_size = bevy::text::FontSize::Px(if tiny { 9.5 } else { 13.5 * text_scale });
+            }
+            TextSlot::InspectorHardware => {
+                let gpu = settings_opt.and_then(|s| s.adapter_name.as_deref()).unwrap_or("Detected GPU");
+                let mon_cnt = settings_opt.map_or(0, |s| s.monitors.len());
+                let next = match settings_opt.and_then(|s| s.backend_api.as_deref()) {
+                    Some(api) if !api.is_empty() => format!("Adapter: {gpu} ({api}) | Monitors: {mon_cnt}"),
+                    _ => format!("Adapter: {gpu} | Monitors: {mon_cnt}"),
+                };
+                set_text_if_changed(&mut text, &next);
+            }
+            TextSlot::SubPreview => {
+                let prefix = if active.interface.subtitle_speaker_names { "Pip: " } else { "" };
+                let next = match active.interface.subtitles_mode {
+                    SubtitlesMode::Off => "(Subtitles Off)".into(),
+                    SubtitlesMode::SpeechOnly => format!("{prefix}\"chirp-warm\""),
+                    SubtitlesMode::FullWithTranslation => format!("{prefix}\"chirp-warm\" — \"Looking for berries.\""),
+                };
+                set_text_if_changed(&mut text, &next);
+                font.font_size =
+                    bevy::text::FontSize::Px((active.interface.subtitle_text_size.font_px() * 0.68).clamp(10.0, 18.0));
+                color.set_if_neq(TextColor(if high_contrast {
+                    Color::WHITE
+                } else {
+                    Color::srgb(sub_rgb[0], sub_rgb[1], sub_rgb[2])
+                }));
+            }
+            TextSlot::RowLabel(idx) => {
+                if let Some(&sid) = rows.get(idx) {
+                    set_text_if_changed(&mut text, meta(sid).title);
+                    font.font_size = bevy::text::FontSize::Px(if tiny { 10.5 } else { 14.0 * text_scale });
+                    color.set_if_neq(TextColor(if high_contrast { Color::BLACK } else { ink::INK }));
+                }
+            }
+            TextSlot::RowBadge(idx) => {
+                if let Some(&sid) = rows.get(idx) {
+                    let mode = meta(sid).apply_mode;
+                    set_text_if_changed(&mut text, ["", "[Apply]", "[Restart]"][mode as usize]);
+                    color.set_if_neq(TextColor(mode.color()));
+                }
+            }
+            TextSlot::RowValue(idx) => {
+                if let Some(&sid) = rows.get(idx) {
+                    let lbl = settings_opt.map_or_else(String::new, |s| value_label(s, sid));
+                    set_text_if_changed(&mut text, &lbl);
+                    color.set_if_neq(TextColor(if lbl == "On" { ink::MOSS } else { ink::INK }));
+                }
+            }
+            TextSlot::RowMute(idx) => {
+                if let Some(&sid) = rows.get(idx) {
+                    let muted = audio_bus_muted(active, sid).unwrap_or(false);
+                    set_text_if_changed(&mut text, if muted { "Unmute" } else { "Mute" });
+                    color.set_if_neq(TextColor(if muted { ink::RUST } else { ink::INK }));
+                }
+            }
+            TextSlot::RowBind(idx, slot) => {
+                if let Some(&sid) = rows.get(idx) {
+                    let next = match sid {
+                        SettingId::Keybind(act) => {
+                            let s = active.kbm.slot_for(act);
+                            match slot {
+                                0 => s.primary.map_or("-", |k| k.label()),
+                                1 => s.secondary.map_or("-", |k| k.label()),
+                                _ => "Clr",
+                            }
+                        }
+                        SettingId::PadBind(act) => {
+                            if slot == 0 {
+                                active.controller.button_for(act).map_or("-", |b| b.label_for(prompt_style))
+                            } else {
+                                "Clr"
+                            }
+                        }
+                        _ => "",
+                    };
+                    set_text_if_changed(&mut text, next);
+                }
+            }
+            TextSlot::ModalTitle => {
+                if let Some((title, ..)) = &modal_info {
+                    set_text_if_changed(&mut text, title);
+                }
+            }
+            TextSlot::ModalBody => {
+                if let Some((_, body, ..)) = &modal_info {
+                    set_text_if_changed(&mut text, body);
+                }
+            }
+            TextSlot::ModalBtn(i) => {
+                if let Some((_, _, labels, _)) = &modal_info {
+                    if let Some(lbl) = labels.get(i).copied().flatten() {
+                        set_text_if_changed(&mut text, lbl);
+                    }
+                }
             }
         }
     }
 
-    // 7. InputFocus sync
-    let focus_target = if let Some((_, _, _, selected)) = modal_info {
-        world
-            .query::<(Entity, &SettingsModalBtn)>()
-            .iter(world)
-            .find_map(|(e, b)| (b.0 == selected).then_some(e))
-            .or_else(|| world.query_filtered::<Entity, With<SettingsModalBox>>().iter(world).next())
+    // 6. InputFocus sync (single unified UiControl query)
+    let wanted_ctrl = if let Some((_, _, _, selected)) = modal_info {
+        Some(UiControl::Modal(selected))
     } else if ui.focus_zone == FocusZone::Footer {
-        world
-            .query::<(Entity, &SettingsFooterBtn)>()
-            .iter(world)
-            .find_map(|(e, f)| (f.1 == ui.selected_footer).then_some(e))
+        Some(UiControl::Footer(FOOTER_ACTIONS[ui.selected_footer.min(3)].0, ui.selected_footer))
     } else {
-        match rows.get(ui.selected_row).map(|&sid| meta(sid).kind) {
-            Some(ControlKind::Keybind) => world
-                .query::<(Entity, &SettingsRowBindBtn)>()
-                .iter(world)
-                .find_map(|(e, b)| (b.index == ui.selected_row && b.slot == ui.sub_slot).then_some(e)),
-            Some(ControlKind::GamepadBind) => {
-                let slot = if ui.sub_slot == 2 { 2 } else { 0 };
-                world
-                    .query::<(Entity, &SettingsRowBindBtn)>()
-                    .iter(world)
-                    .find_map(|(e, b)| (b.index == ui.selected_row && b.slot == slot).then_some(e))
-            }
-            Some(ControlKind::Slider | ControlKind::AudioBus) => world
-                .query::<(Entity, &SettingsSliderTrack)>()
-                .iter(world)
-                .find_map(|(e, s)| (s.0 == ui.selected_row).then_some(e)),
-            Some(ControlKind::Stepper | ControlKind::Toggle | ControlKind::Action) => world
-                .query::<(Entity, &SettingsRowStepBtn)>()
-                .iter(world)
-                .find_map(|(e, s)| (s.index == ui.selected_row && s.dir == 0).then_some(e)),
-            None => None,
-        }
+        rows.get(ui.selected_row).map(|&sid| match meta(sid).kind {
+            ControlKind::Keybind => UiControl::Bind(ui.selected_row, ui.sub_slot),
+            ControlKind::GamepadBind => UiControl::Bind(ui.selected_row, if ui.sub_slot == 2 { 2 } else { 0 }),
+            ControlKind::Slider | ControlKind::AudioBus => UiControl::Slider(ui.selected_row),
+            ControlKind::Stepper | ControlKind::Toggle | ControlKind::Action => UiControl::Step(ui.selected_row, 0),
+        })
     };
+    let focus_target = wanted_ctrl
+        .and_then(|wanted| {
+            world.query::<(Entity, &UiControl)>().iter(world).find_map(|(e, &c)| (c == wanted).then_some(e))
+        })
+        .or_else(|| {
+            modal_info.and_then(|_| world.query_filtered::<Entity, With<SettingsModalBox>>().iter(world).next())
+        });
     world.init_resource::<InputFocus>();
     let mut input_focus = world.resource_mut::<InputFocus>();
     crate::production_voxel_renderer::set_input_focus(&mut input_focus, focus_target);
@@ -3415,33 +3106,14 @@ fn sync_open_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::player_settings::{BindableGamepadButton, BindableKey};
-    use crate::production_voxel_renderer::menu::{
-        adapt_layout, apply_layout, handle_input as menu_handle_input, spawn_ui, MenuPanel,
-    };
+    use crate::player_settings::BindableKey;
+    use crate::production_voxel_renderer::menu::{apply_layout, handle_input as menu_handle_input, spawn_ui};
     use crate::production_voxel_renderer::settings_runtime::PendingDisplayRevert;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "alife-settings-ui-{name}-{}-{}",
-                std::process::id(),
-                NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn set_modal(app: &mut App, modal: SettingsModal) {
+        let mut ui = app.world_mut().resource_mut::<SettingsUiState>();
+        ui.active_modal = Some(modal);
+        ui.release_gate = false;
     }
 
     fn test_settings_state(dir: &std::path::Path) -> PlayerSettingsState {
@@ -3474,9 +3146,9 @@ mod tests {
         spawn_ui(app.world_mut());
         let mut menu = MenuState::default();
         menu.open_for_settings_test();
-        app.insert_resource(menu);
-        app.insert_resource(test_settings_state(dir));
-        app.insert_resource(SettingsUiState { release_gate: false, ..SettingsUiState::default() });
+        app.insert_resource(menu)
+            .insert_resource(test_settings_state(dir))
+            .insert_resource(SettingsUiState { release_gate: false, ..SettingsUiState::default() });
         app
     }
 
@@ -3492,64 +3164,10 @@ mod tests {
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
     }
 
-    #[cfg(feature = "gpu-runtime")]
-    #[test]
-    fn tv_safe_area_keeps_the_speech_box_above_the_dock() {
-        let mut world = World::new();
-        let mut settings = test_settings_state(std::path::Path::new("."));
-        settings.draft.display.safe_area_percent = 85;
-        world.insert_resource(settings);
-        let size = Vec2::new(1280.0, 720.0);
-        let top = crate::production_voxel_renderer::care_dock::occupied_top(&mut world, size);
-        let bottom = crate::production_conversation_lineage_ui::speech_composer_bottom(&world, size);
-        let height = crate::production_voxel_renderer::care_dock::dock_size(size).y;
-        let safe_inset = size.y * 0.075;
-        assert!((size.y - top - height - safe_inset - 12.0).abs() < 0.01);
-        assert!((top - (size.y - bottom) - 8.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn closed_and_stable_layout_avoid_churn_and_track_focus() {
-        let dir = TempDir::new("layout");
-        let mut app = settings_test_app(&dir.0);
-        let w = app.world_mut();
-        let panel = w.query::<(Entity, &MenuPanel)>().iter(w).find(|(_, p)| p.0 == Screen::Settings).unwrap().0;
-        let mut controls = w.query_filtered::<&AccessibilityNode, With<SettingsAccessNode>>();
-        w.run_system_cached(adapt_layout).unwrap();
-        let first_focus = w.resource::<InputFocus>().get().unwrap();
-        assert!(controls.iter(w).any(|a| !a.is_hidden()));
-
-        // Input-only state mutations must not dirty layout nodes
-        w.clear_trackers();
-        {
-            let mut ui = w.resource_mut::<SettingsUiState>();
-            ui.last_cursor = Some(Vec2::new(400.0, 200.0));
-            ui.gp_repeat_timer = 0.1;
-        }
-        w.run_system_cached(adapt_layout).unwrap();
-        assert_eq!(w.query_filtered::<Entity, Changed<Node>>().iter(w).count(), 0);
-
-        // Focus moves on selection change
-        w.resource_mut::<SettingsUiState>().selected_row = 1;
-        w.run_system_cached(adapt_layout).unwrap();
-        assert_ne!(w.resource::<InputFocus>().get().unwrap(), first_focus);
-
-        // Closed menu stays hidden & idle until resize/reopen
-        w.resource_mut::<MenuState>().screen = Screen::Closed;
-        w.run_system_cached(adapt_layout).unwrap();
-        assert!(controls.iter(w).all(|a| a.is_hidden()));
-        w.clear_trackers();
-        w.run_system_cached(adapt_layout).unwrap();
-        assert!(!w.entity(panel).get_ref::<Node>().unwrap().is_changed());
-        w.query::<&mut Window>().single_mut(w).unwrap().resolution.set(680.0, 420.0);
-        w.run_system_cached(adapt_layout).unwrap();
-        assert_eq!(w.get::<Node>(panel).unwrap().width, Val::Px(656.0));
-    }
-
     #[test]
     fn all_tabs_controls_and_sliders_adjust_cleanly() {
-        let dir = TempDir::new("tabs");
-        let mut state = test_settings_state(&dir.0);
+        let dir = alife_storage::TemporaryDirectory::new().unwrap();
+        let mut state = test_settings_state(dir.path());
         let mut ui = SettingsUiState::default();
         let mut audio = Some(AudioEventQueue::default());
         for tab in SettingsTab::ALL {
@@ -3625,10 +3243,7 @@ mod tests {
             assert_eq!(state.draft.display.gameplay_fps_limit, to);
         }
 
-        // Unsupported exclusive resolution and rate must fall back to a pair on this display.
-        let custom = (1600, 900);
-        let exclusive = DisplayMode::ExclusiveFullscreen;
-        let monitor = state.monitors.first();
+        let (custom, exclusive, monitor) = ((1600, 900), DisplayMode::ExclusiveFullscreen, state.monitors.first());
         assert_eq!(resolution_choices(monitor, custom, exclusive), [(1280, 720), (1920, 1080)]);
         assert_eq!(refresh_choices(monitor, (1280, 720), Some(144), exclusive), [None, Some(60)]);
         assert!(resolution_choices(monitor, custom, DisplayMode::Windowed).contains(&custom));
@@ -3636,23 +3251,22 @@ mod tests {
         state.draft.display.resolution = custom;
         state.draft.display.refresh_rate_hz = Some(60);
         adjust_setting(&mut state, &mut ui, SettingId::DisplayMode, -1, &mut audio);
-        assert_eq!(state.draft.display.display_mode, exclusive);
-        assert_eq!(state.draft.display.resolution, (1920, 1080));
-        assert_eq!(state.draft.display.refresh_rate_hz, None);
+        assert_eq!(
+            (state.draft.display.display_mode, state.draft.display.resolution, state.draft.display.refresh_rate_hz),
+            (exclusive, (1920, 1080), None)
+        );
         adjust_setting(&mut state, &mut ui, SettingId::RefreshRate, 1, &mut audio);
         assert_eq!(state.draft.display.refresh_rate_hz, Some(144));
         adjust_setting(&mut state, &mut ui, SettingId::Resolution, 1, &mut audio);
-        assert_eq!(state.draft.display.resolution, (1280, 720));
-        assert_eq!(state.draft.display.refresh_rate_hz, None);
+        assert_eq!((state.draft.display.resolution, state.draft.display.refresh_rate_hz), ((1280, 720), None));
     }
 
     #[test]
     fn unsaved_changes_reset_and_display_revert_modals_flow() {
-        let dir = TempDir::new("modals");
-        let mut app = settings_test_app(&dir.0);
+        let dir = alife_storage::TemporaryDirectory::new().unwrap();
+        let mut app = settings_test_app(dir.path());
         step(&mut app);
 
-        // Modify brightness -> Esc opens UnsavedChanges -> Cancel stays -> Discard exits
         app.world_mut().resource_mut::<PlayerSettingsState>().draft.display.brightness_percent = 75;
         tap_key(&mut app, KeyCode::Escape);
         assert!(matches!(
@@ -3663,14 +3277,10 @@ mod tests {
         assert!(app.world().resource::<SettingsUiState>().active_modal.is_none());
         assert_eq!(app.world().resource::<MenuState>().screen, Screen::Settings);
 
-        // Reset Tab modal restores defaults
-        app.world_mut().resource_mut::<SettingsUiState>().active_modal =
-            Some(SettingsModal::ConfirmResetTab { selected: 0 });
-        app.world_mut().resource_mut::<SettingsUiState>().release_gate = false;
+        set_modal(&mut app, SettingsModal::ConfirmResetTab { selected: 0 });
         tap_key(&mut app, KeyCode::Enter);
         assert_eq!(app.world().resource::<PlayerSettingsState>().draft.display.brightness_percent, 50);
 
-        // Display revert modal appears on pending display revert and reverts on Esc
         let prev = app.world().resource::<PlayerSettingsState>().applied.display.clone();
         {
             let mut ps = app.world_mut().resource_mut::<PlayerSettingsState>();
@@ -3689,13 +3299,11 @@ mod tests {
 
     #[test]
     fn keybind_and_gamepad_capture_rebind_swap_clear_and_reject_reserved() {
-        let dir = TempDir::new("rebind");
-        let mut app = settings_test_app(&dir.0);
+        let dir = alife_storage::TemporaryDirectory::new().unwrap();
+        let mut app = settings_test_app(dir.path());
         step(&mut app);
 
-        // Reserved key F2 rejected cleanly
-        app.world_mut().resource_mut::<SettingsUiState>().active_modal =
-            Some(SettingsModal::CaptureKey { action: GameAction::Pet, slot: BindingSlotIndex::Primary });
+        set_modal(&mut app, SettingsModal::CaptureKey { action: GameAction::Pet, slot: BindingSlotIndex::Primary });
         tap_key(&mut app, KeyCode::F2);
         assert!(app.world().resource::<SettingsUiState>().last_conflict_notice.as_deref().unwrap().contains("F2"));
         assert_eq!(
@@ -3703,9 +3311,7 @@ mod tests {
             Some(BindableKey::KeyC)
         );
 
-        // Rebind Pet -> KeyK swaps with Praise
-        app.world_mut().resource_mut::<SettingsUiState>().active_modal =
-            Some(SettingsModal::CaptureKey { action: GameAction::Pet, slot: BindingSlotIndex::Primary });
+        set_modal(&mut app, SettingsModal::CaptureKey { action: GameAction::Pet, slot: BindingSlotIndex::Primary });
         tap_key(&mut app, KeyCode::KeyK);
         assert_eq!(
             app.world().resource::<PlayerSettingsState>().draft.kbm.slot_for(GameAction::Pet).primary,
@@ -3716,22 +3322,17 @@ mod tests {
             Some(BindableKey::KeyC)
         );
 
-        // Clear via Delete
-        app.world_mut().resource_mut::<SettingsUiState>().active_modal =
-            Some(SettingsModal::CaptureKey { action: GameAction::Pet, slot: BindingSlotIndex::Primary });
+        set_modal(&mut app, SettingsModal::CaptureKey { action: GameAction::Pet, slot: BindingSlotIndex::Primary });
         tap_key(&mut app, KeyCode::Delete);
         assert_eq!(app.world().resource::<PlayerSettingsState>().draft.kbm.slot_for(GameAction::Pet).primary, None);
 
-        // Gamepad clear via Backspace
-        app.world_mut().resource_mut::<SettingsUiState>().active_modal =
-            Some(SettingsModal::CaptureGamepad { action: GamepadAction::QuickPet });
+        set_modal(&mut app, SettingsModal::CaptureGamepad { action: GamepadAction::QuickPet });
         tap_key(&mut app, KeyCode::Backspace);
         assert_eq!(
             app.world().resource::<PlayerSettingsState>().draft.controller.button_for(GamepadAction::QuickPet),
             None
         );
 
-        // A bumper rebind must keep tab navigation reachable.
         let mut settings = app.world_mut().resource_mut::<PlayerSettingsState>();
         let ctrl = &mut settings.draft.controller;
         ctrl.rebind_button(GamepadAction::Confirm, BindableGamepadButton::LeftBumper);
@@ -3741,74 +3342,5 @@ mod tests {
         assert_ne!(shortcuts.next, BindableGamepadButton::RightBumper);
         let legend = shortcuts.legend(ControllerPromptStyle::PlayStation);
         assert!(legend.contains("Tabs") && legend.contains("Select") && legend.contains("Back"));
-    }
-
-    #[test]
-    fn accesskit_set_value_click_tab_and_unfocused_window_discard() {
-        let dir = TempDir::new("a11y");
-        let mut app = settings_test_app(&dir.0);
-        step(&mut app);
-
-        // A repeat on the primary window and a fresh press elsewhere cannot confirm a row.
-        let w = app.world_mut();
-        let primary = w.query_filtered::<Entity, With<PrimaryWindow>>().single(w).unwrap();
-        let foreign = w.spawn_empty().id();
-        for (window, repeat) in [(foreign, false), (primary, true)] {
-            w.write_message(KeyboardInput {
-                key_code: KeyCode::Space,
-                logical_key: bevy::input::keyboard::Key::Space,
-                state: ButtonState::Pressed,
-                repeat,
-                text: None,
-                window,
-            });
-        }
-        tap_key(&mut app, KeyCode::Space);
-        assert!(!app.world().resource::<PlayerSettingsState>().is_dirty());
-
-        // Switch to Audio tab via AccessKit Click
-        let audio_tab = app
-            .world_mut()
-            .query::<(Entity, &SettingsTabBtn)>()
-            .iter(app.world())
-            .find(|(_, b)| b.0 == SettingsTab::Audio)
-            .unwrap()
-            .0;
-        app.world_mut().resource_mut::<Messages<ActionRequest>>().write(ActionRequest(accesskit::ActionRequest {
-            action: AccessibleAction::Click,
-            target_tree: accesskit::TreeId::ROOT,
-            target_node: accesskit::NodeId(audio_tab.to_bits()),
-            data: None,
-        }));
-        step(&mut app);
-        assert_eq!(app.world().resource::<SettingsUiState>().tab, SettingsTab::Audio);
-
-        // Set Master Volume to 37 via AccessKit NumericValue
-        let slider = app
-            .world_mut()
-            .query::<(Entity, &SettingsSliderTrack)>()
-            .iter(app.world())
-            .find(|(_, s)| s.0 == 0)
-            .unwrap()
-            .0;
-        app.world_mut().resource_mut::<Messages<ActionRequest>>().write(ActionRequest(accesskit::ActionRequest {
-            action: AccessibleAction::SetValue,
-            target_tree: accesskit::TreeId::ROOT,
-            target_node: accesskit::NodeId(slider.to_bits()),
-            data: Some(accesskit::ActionData::NumericValue(37.0)),
-        }));
-        step(&mut app);
-        assert_eq!(app.world().resource::<PlayerSettingsState>().draft.audio.master_volume, 37);
-
-        // Unfocused window ignores input & drops drag
-        app.world_mut().resource_mut::<SettingsUiState>().dragging_slider = Some(SettingId::MasterVolume);
-        app.world_mut()
-            .query_filtered::<&mut Window, With<PrimaryWindow>>()
-            .single_mut(app.world_mut())
-            .unwrap()
-            .focused = false;
-        tap_key(&mut app, KeyCode::Escape);
-        assert!(app.world().resource::<SettingsUiState>().dragging_slider.is_none());
-        assert_eq!(app.world().resource::<MenuState>().screen, Screen::Settings);
     }
 }

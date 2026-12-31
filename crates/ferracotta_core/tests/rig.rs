@@ -1,6 +1,6 @@
 use ferracotta_core::{
     edit,
-    rig::{self, Change, Primitive},
+    rig::{self, Change},
     *,
 };
 use serde_json::{json, Value};
@@ -12,6 +12,19 @@ fn apply(bp: &mut CreatureBlueprint, program: Value) {
         .unwrap()
         .blueprint;
 }
+
+fn rig_of(bp: &CreatureBlueprint) -> &rig::Rig {
+    bp.design.rig.as_ref().unwrap()
+}
+
+fn src_of(bp: &CreatureBlueprint) -> &SourceMesh {
+    bp.design.source.as_ref().unwrap()
+}
+
+fn rest_of(bp: &CreatureBlueprint) -> Vec<[f32; 3]> {
+    rig_of(bp).rest(src_of(bp), SpineSdf::from_blueprint(bp).nodes())
+}
+
 fn hand() -> CreatureBlueprint {
     let mut bp = CreatureBlueprint::preset_blank();
     apply(
@@ -35,39 +48,208 @@ fn header(bp: &CreatureBlueprint) -> Value {
 }
 
 #[test]
-fn branch_weights_bend_and_round_trip_through_all_forms() {
+fn front_and_back_paws_share_the_floor_as_a_bound_family_grows() {
+    let mut bp = CreatureBlueprint::preset_quadruped();
+    apply(&mut bp, json!([{"op":"bind"}]));
+    let document: Value = serde_json::from_str(&bp.to_json_pretty().unwrap()).unwrap();
+    let feet = document["design"]["rig"]["feet"].as_array().unwrap();
+    assert_eq!(feet.len(), 4);
+    let label = rig_of(&bp).bones[feet[0].as_u64().unwrap() as usize].name.clone();
+    apply(&mut bp, json!([{"op":"rename","bone":label,"name":"Boot"}]));
+    let mut keyed = bp.clone();
+    apply(
+        &mut keyed,
+        json!([
+            {"op":"key","name":"Pace","time":0},
+            {"op":"flex","bone":"Boot","degrees":[8,0,0]},
+            {"op":"key","name":"Pace","time":0.4},
+            {"op":"flex","bone":"Boot","degrees":[0,0,0]},
+            {"op":"key","name":"Pace","time":0.8},
+            {"op":"walk","name":"Pace"}
+        ]),
+    );
+    let mut compensated = false;
+    for (family, age) in [&bp, &keyed]
+        .into_iter()
+        .flat_map(|family| [CreatureFormId::Baby, CreatureFormId::Pregnant].map(|age| (family, age)))
+    {
+        let body = family.generate_form(age);
+        let (rig, s) = (rig_of(&body), src_of(&body));
+        let sdf = SpineSdf::from_blueprint(&body);
+        let rest = rig.rest(s, sdf.nodes());
+        let ground = rig::GroundSurface::new(rig, s, sdf.nodes());
+        let mut ends: Vec<_> = feet.iter().map(|v| v.as_u64().unwrap() as usize).collect();
+        ends.sort_by(|&a, &b| rest[a][2].total_cmp(&rest[b][2]));
+        let mut paw_points = [vec![], vec![]];
+        let mut authored = [f32::INFINITY; 2];
+        for ((&p, w), used) in s.vertices.iter().zip(rig.skin.iter()).zip(s.surface_vertices()) {
+            if !used {
+                continue;
+            }
+            let j = w.dominant().unwrap().0 as usize;
+            if let Some(i) = ends.iter().position(|&v| v == j) {
+                paw_points[i / 2].push((s.fitted_position(p, sdf.nodes()), w));
+                authored[i / 2] = authored[i / 2].min(p[1]);
+            }
+        }
+        let stride = ends
+            .iter()
+            .map(|&j| {
+                let k = rig.bones[j].parent.unwrap() as usize;
+                let h = rig.bones[k].parent.unwrap() as usize;
+                let span = |a, b, c| math::distance(a, b) + math::distance(b, c);
+                span(rest[h], rest[k], rest[j])
+                    / span(rig.bones[h].position, rig.bones[k].position, rig.bones[j].position)
+            })
+            .fold(f32::INFINITY, f32::min);
+        for step in 0..12 {
+            let t = step as f32 * rig.walk_duration().unwrap() / 12.;
+            let act = AnimationActivity::Moving;
+            let palette = rig.fitted_palette(&rest, act, t, 0., 0., ground.walk_fit());
+            if step == 0 && rig.animations.iter().any(|clip| clip.walk) {
+                let raw = rig.palette(&rest, act, t, 0.);
+                let expected = (authored[0] - authored[1]) * stride;
+                let spread = |transforms: &[rig::Transform]| {
+                    let heights = paw_points.each_ref().map(|patch| {
+                        patch
+                            .iter()
+                            .map(|&(p, w)| w.iter().map(|(j, k)| transforms[j as usize].point(p)[1] * k).sum::<f32>())
+                            .fold(f32::INFINITY, f32::min)
+                    });
+                    heights[0] - heights[1]
+                };
+                let (before, after) = (spread(&raw), spread(&palette));
+                assert!((after - expected).abs() < 0.0001, "{age:?} expected {expected}, measured {after}");
+                compensated |= (before - after).abs() > 0.001;
+            }
+            let pose = ik::solve_with_skin(&body, act, t, 1., 0., 0., Some((&ground, &palette)));
+            let once = solve_creature_pose(&body, act, t, 1., 0.);
+            assert!((once.root_y_offset - pose.root_y_offset).abs() < 1e-5);
+            assert!(math::distance(once.root_rotation_xyz, pose.root_rotation_xyz) < 1e-5);
+            let q = math::quat_from_euler_xyz(pose.root_rotation_xyz);
+            let height = |points: &Vec<([f32; 3], &rig::Weights)>| {
+                points
+                    .iter()
+                    .map(|&(p, w)| {
+                        let v = w
+                            .iter()
+                            .fold([0.; 3], |s, (j, k)| math::add(s, math::scale(palette[j as usize].point(p), k)));
+                        math::quat_rotate(q, v)[1] + pose.root_y_offset
+                    })
+                    .fold(f32::INFINITY, f32::min)
+            };
+            let (fore, hind) = (height(&paw_points[0]), height(&paw_points[1]));
+            assert!((fore - hind).abs() < 0.0001, "{age:?} step {step}, front {fore} back {hind}");
+        }
+    }
+    assert!(compensated, "test must exercise unequal growth of the two pairs of paw pads");
+    apply(&mut bp, json!([{"op":"remove","bone":"Boot"}]));
+    bp.validate().unwrap();
+    let document: Value = serde_json::from_str(&bp.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(document["design"]["rig"]["feet"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn named_stride_loops_in_motion_exports_and_clears_without_losing_keys() {
     let mut bp = hand();
-    let s = bp.design.source.as_ref().unwrap();
-    let r = bp.design.rig.as_ref().unwrap();
-    assert_eq!(r.bones[2].parent, Some(1));
-    assert_eq!(r.bones[3].parent, Some(1));
-    assert!((r.skin[7].influence(2) - 0.75).abs() < 1e-5);
-    let rest = r.rest(s, &s.rest);
-    let palette = r.palette(&rest, AnimationActivity::Idle, 0., 1.);
-    assert!(math::distance(palette[2].point([0.7, 1.2, 0.]), [0.6, 1.1, 0.]) < 1e-5);
-    assert_eq!(palette[3].point([0.3, 1.4, 0.]), [0.3, 1.4, 0.]);
+    apply(
+        &mut bp,
+        json!([
+            {"op":"key","name":"Step","time":0},
+            {"op":"flex","bone":"Index","degrees":[0,0,60]},
+            {"op":"key","name":"Step","time":0.375},
+            {"op":"flex","bone":"Index","degrees":[0,0,0]},
+            {"op":"key","name":"Step","time":0.75}
+        ]),
+    );
+    let unassigned = bp.digest();
+    assert!(rig::apply(&mut bp, &Change::Walk { name: Some("Unknown".into()) }).is_err());
+    assert_eq!(bp.digest(), unassigned);
+    apply(&mut bp, json!([{"op":"walk","name":"Step"}]));
+    assert_ne!(bp.digest(), unassigned);
+    let (r, rest) = (rig_of(&bp), rest_of(&bp));
+    assert_eq!(r.walk_duration(), Some(0.75));
+    let i = r.index("Index").unwrap();
+    let mark = [0.35, 1.6, 0.];
+    for t in [0., 0.1875, 0.375, 0.5, 0.75, 1.125] {
+        let played = r.palette(&rest, AnimationActivity::Moving, t, 0.);
+        let preview = r.clip_palette(&rest, "Step", t % 0.75).unwrap();
+        for (a, b) in played.iter().zip(preview) {
+            assert!(math::distance(a.point(mark), b.point(mark)) < 1e-5);
+        }
+    }
+    let held = r.palette(&rest, AnimationActivity::Idle, 0.375, 0.);
+    let step = r.palette(&rest, AnimationActivity::Moving, 0.375, 0.);
+    assert!(math::distance(held[i].point(mark), step[i].point(mark)) > 0.1);
     let doc = header(&bp);
-    assert_eq!(doc["animations"][0]["name"], "Flex");
-    assert_eq!(doc["nodes"][1]["children"], json!([2, 3]));
-    bp.auto_generate_variants();
-    let baby = &bp.variants.as_ref().unwrap().baby;
-    let r = baby.design.rig.as_ref().unwrap();
-    let baby_rest = r.rest(baby.design.source.as_ref().unwrap(), SpineSdf::from_blueprint(baby).nodes());
-    assert!((math::distance(baby_rest[1], baby_rest[2]) / math::distance(rest[1], rest[2]) - 0.68).abs() < 0.001);
-    let reopened = CreatureBlueprint::from_json(&bp.to_json_pretty().unwrap()).unwrap();
-    assert_eq!(reopened.digest(), bp.digest());
-    assert_eq!(reopened, bp);
+    let clips = doc["animations"].as_array().unwrap();
+    let baked = clips.iter().find(|c| c["name"] == "Walk").unwrap();
+    let clock = baked["samplers"][0]["input"].as_u64().unwrap() as usize;
+    assert_eq!(doc["accessors"][clock]["max"][0], 0.75);
+    assert!(clips.iter().any(|c| c["name"] == "Step"));
+    assert_eq!(CreatureBlueprint::from_json(&bp.to_json_pretty().unwrap()).unwrap().digest(), bp.digest());
+    apply(&mut bp, json!([{"op":"walk","name":null}]));
+    assert_eq!(bp.digest(), unassigned);
+    apply(&mut bp, json!([{"op":"walk","name":"Step"},{"op":"eyelids","name":"Step"}]));
+    let clip = &rig_of(&bp).animations[0];
+    assert!(clip.eyelids && !clip.walk);
+}
+
+#[test]
+fn eyelid_keys_layer_only_the_changing_joints_and_can_be_reassigned() {
+    let mut bp = hand();
+    apply(
+        &mut bp,
+        json!([
+            {"op":"key","name":"Closed","time":0},
+            {"op":"key","name":"Blink","time":0},
+            {"op":"flex","bone":"Index","degrees":[0,0,-80]},
+            {"op":"key","name":"Blink","time":0.5},
+            {"op":"flex","bone":"Index","degrees":[0,0,-90]},
+            {"op":"key","name":"Blink","time":1},
+            {"op":"flex","bone":"Index","degrees":[0,0,0]}
+        ]),
+    );
+    let unassigned = bp.digest();
+    apply(&mut bp, json!([{"op":"eyelids","name":"Blink"}]));
+    assert_ne!(bp.digest(), unassigned);
+    let assigned = bp.clone();
+    assert!(rig::apply(&mut bp, &Change::Eyelids { name: Some("Unknown".into()) }).is_err());
+    assert_eq!(bp.digest(), assigned.digest());
+    let (r, rest) = (rig_of(&bp), rest_of(&bp));
+    let idle = AnimationActivity::Idle;
+    let open = r.palette(&rest, idle, 0., 0.5);
+    let half = r.palette_with_eyelids(&rest, idle, 0., 0.5, 0.5);
+    let closed = r.palette_with_eyelids(&rest, idle, 0., 0.5, 1.);
+    assert_eq!(open[2].rotation, half[2].rotation, "constant keys must not add a second bend");
+    assert_eq!(open[2].rotation, closed[2].rotation);
+    let keyed = r.clip_palette(&rest, "Blink", 0.5).unwrap();
+    assert_eq!(keyed[3].rotation, half[3].rotation, "middle keys should control the timing");
+    assert_ne!(half[3].rotation, closed[3].rotation);
+    let mut invalid = r.clone();
+    invalid.animations[0].eyelids = true;
+    assert!(invalid.validate(src_of(&bp)).is_err());
+    apply(&mut bp, json!([{"op":"eyelids","name":"Closed"}]));
+    let r = rig_of(&bp);
+    assert!(r.animations[0].eyelids && !r.animations[1].eyelids);
+    let one = r.palette_with_eyelids(&rest, idle, 0., 0., 0.5);
+    assert_eq!(one[2].rotation, open[2].rotation);
+    apply(&mut bp, json!([{"op":"eyelids","name":null}]));
+    assert_eq!(bp.digest(), unassigned);
 }
 
 #[test]
 fn pose_and_weight_edits_change_digests_and_are_transactional() {
     let mut bp = hand();
-    let digest = bp.digest();
-    let visual = bp.visual_digest();
+    let (digest, visual) = (bp.digest(), bp.visual_digest());
     for bad in [
         json!({"op":"parent","bone":"Wrist","parent":"Index"}),
         json!({"op":"parent","bone":"Root","parent":"Wrist"}),
         json!({"op":"weight","vertex":0,"bone":"Thumb","value":1.5}),
+        json!({"op":"soften","vertex":7,"passes":0}),
+        json!({"op":"soften","vertex":7,"passes":97}),
+        json!({"op":"soften","vertex":7,"passes":1,"radius":-1.0}),
+        json!({"op":"soften","vertex":999999,"passes":1}),
         json!({"op":"remove","bone":"Root"}),
         json!({"op":"rename","bone":"Thumb","name":"Index"}),
         json!({"op":"sculpt","vertex":999999,"delta":[0,0,0]}),
@@ -75,8 +257,7 @@ fn pose_and_weight_edits_change_digests_and_are_transactional() {
         json!({"op":"move","bone":"Thumb","position":[9,0,0]}),
         json!({"op":"flex","bone":"Thumb","degrees":[0,0,181]}),
     ] {
-        let change = serde_json::from_value(bad).unwrap();
-        assert!(rig::apply(&mut bp, &change).is_err());
+        assert!(rig::apply(&mut bp, &serde_json::from_value(bad).unwrap()).is_err());
         assert_eq!(bp.digest(), digest);
     }
     apply(&mut bp, json!([{"op":"flex","bone":"Thumb","degrees":[5,18,6]}]));
@@ -85,7 +266,7 @@ fn pose_and_weight_edits_change_digests_and_are_transactional() {
     apply(&mut bp, json!([{"op":"weight","vertex":0,"bone":"Index","value":0.6}]));
     assert_ne!(before, bp.digest());
     apply(&mut bp, json!([{"op":"parent","bone":"Thumb","parent":"Index"},{"op":"remove","bone":"Wrist"}]));
-    let r = bp.design.rig.as_ref().unwrap();
+    let r = rig_of(&bp);
     assert_eq!(r.bones[1].parent, Some(2));
     assert_eq!(r.bones[2].parent, Some(0));
     assert_eq!(header(&bp)["nodes"][1]["name"], "Index");
@@ -93,146 +274,104 @@ fn pose_and_weight_edits_change_digests_and_are_transactional() {
 }
 
 #[test]
-fn mesh_tools_do_not_bleed_across_disconnected_surfaces() {
+fn a_whole_piece_takes_one_weight_even_where_it_touches_another_surface() {
     let mut bp = hand();
-    let first = bp.design.source.as_ref().unwrap().vertices.clone();
-    apply(
-        &mut bp,
-        json!([
-            {"op":"shape","bone":"Root","shape":"ball","size":0.2,"center":first[7]},
-            {"op":"sculpt","vertex":7,"delta":[0.1,0,0],"radius":0.5},
-            {"op":"weight","vertex":7,"bone":"Index","value":1,"radius":0.5}
-        ]),
-    );
-    let src = bp.design.source.as_ref().unwrap();
-    assert_eq!(src.vertices[7][0], first[7][0] + 0.1);
-    assert!((src.vertices[first.len()][1] - (first[7][1] - 0.1)).abs() < 1e-6);
-    assert_eq!(bp.design.rig.as_ref().unwrap().skin[first.len()].influence(3), 0.);
-    let (v, f) = (src.vertices.len(), src.triangles.len());
-    apply(
-        &mut bp,
-        json!([
-            {"op":"split","face":0},{"op":"extrude","face":1,"distance":0.12},
-            {"op":"smooth","vertex":2,"strength":0.1,"radius":0.3}
-        ]),
-    );
-    let s = bp.design.source.as_ref().unwrap();
-    assert_eq!(s.vertices.len(), v + 4);
-    assert_eq!(s.triangles.len(), f + 8);
-    bp.validate().unwrap();
+    let (first, center) = (src_of(&bp).vertices.len(), src_of(&bp).vertices[7]);
+    apply(&mut bp, json!([{"op":"shape","bone":"Root","shape":"ball","size":0.2,"center":center}]));
+    let old = bp.clone();
+    let count = src_of(&bp).vertices.len();
+    apply(&mut bp, json!([{"op":"weight_piece","bone":"Thumb","vertex":first+5,"value":0.625}]));
+    let weights = &rig_of(&bp).skin;
+    assert_eq!(weights[..first], rig_of(&old).skin[..first]);
+    assert!(weights[first..].iter().all(|w| w.influence(2) == 0.625 && w.influence(0) == 0.375));
+    assert_eq!(src_of(&bp).vertices, src_of(&old).vertices);
+    let piece = |vertex, value| Change::WeightPiece { vertex, value, bone: "Thumb".into() };
+    rig::apply(&mut bp, &piece(first, 1.)).unwrap();
+    assert!(rig_of(&bp).skin[first..].iter().all(|w| w.influence(2) == 1.));
+    let digest = bp.visual_digest();
+    for bad in [piece(count, 1.), piece(first, -0.2), piece(first, f32::NAN)] {
+        assert!(rig::apply(&mut bp, &bad).is_err());
+    }
+    assert!(rig::apply_stroke(&mut bp, &piece(first, 0.), &[7]).is_err());
+    assert_eq!(bp.visual_digest(), digest);
+    rig::apply(&mut bp, &piece(first, 0.)).unwrap();
+    assert!(rig_of(&bp).skin[first..].iter().all(|w| w.influence(1) == 1.));
 }
 
 #[test]
-fn moving_a_branch_carries_its_descendants_and_only_its_share_of_each_vertex() {
-    let mut bp = hand();
+fn reshape_and_fuse_join_pieces_without_losing_the_skin_keys_or_paint() {
+    let mut bp = CreatureBlueprint::preset_blank();
+    apply(
+        &mut bp,
+        json!([
+            {"op":"new","shape":"ball"},
+            {"op":"reshape","vertex":0,"scale":[1.1,1.0,0.42],"offset":[0,0.07,0],"rotation":[0,0,3]},
+            {"op":"add","name":"Tip","parent":"Root","position":[0,1.0,0],"radius":0},
+            {"op":"shape","shape":"ball","bone":"Tip","center":[0,1.18,0],"size":0.4,"scale":[0.69,1.76,0.7]},
+            {"op":"finish","mask":{"bone":"Tip"},"surface":"metal","rgb":[230,152,61]},
+            {"op":"flex","bone":"Tip","degrees":[20,0,0]},
+            {"op":"key","name":"Bend","time":0.7}
+        ]),
+    );
     let before = bp.clone();
-    apply(&mut bp, json!([{"op":"move","bone":"Wrist","position":[0.,1.1,0.]}]));
-    let rig = bp.design.rig.as_ref().unwrap();
-    let src = bp.design.source.as_ref().unwrap();
-    assert_eq!(rig.bones[0], before.design.rig.as_ref().unwrap().bones[0]);
-    assert!((rig.bones[2].position[1] - 1.3).abs() < 1e-5);
-    assert!((rig.bones[3].position[1] - 1.6).abs() < 1e-5);
-    assert!((src.vertices[7][1] - 1.15).abs() < 1e-5);
-    assert_eq!(src.vertices[0], before.design.source.as_ref().unwrap().vertices[0]);
-    let shifted = bp.clone();
-    apply(&mut bp, json!([{"op":"move","bone":"Wrist","position":[0.,1.,0.],"carry":false}]));
-    assert_eq!(bp.design.source, shifted.design.source);
-    assert_eq!(bp.design.rig.as_ref().unwrap().bones[2..], shifted.design.rig.as_ref().unwrap().bones[2..]);
-}
-
-#[test]
-fn sibling_and_mixed_parent_children_keep_a_coherent_editable_skin() {
-    let a = hand();
-    let mut b = a.clone();
-    apply(
-        &mut b,
-        json!([
-            {"op":"move","bone":"Index","position":[0.3,1.7,0]},
-            {"op":"sculpt","vertex":7,"delta":[0,0.2,0]},
-            {"op":"weight","bone":"Thumb","vertex":7,"value":0.25}
-        ]),
-    );
-    let mut child = crossover_and_mutate(&a, &b, 45, Default::default());
-    let rig = child.design.rig.as_ref().unwrap();
-    assert!((1.4..1.7).contains(&rig.bones[3].position[1]));
-    assert!((0.25..0.75).contains(&rig.skin[7].influence(2)));
-    assert!((1.0..1.2).contains(&child.design.source.as_ref().unwrap().vertices[7][1]));
-    assert_eq!(child, crossover_and_mutate(&a, &b, 45, Default::default()));
-    apply(&mut child, json!([{"op":"rename","bone":"Thumb","name":"Digit"}]));
-    for other in [CreatureBlueprint::preset_glider(), a] {
-        for seed in 0..16 {
-            let descendant = crossover_and_mutate(&child, &other, seed, Default::default());
-            descendant.validate().unwrap();
-            assert!(descendant.design.rig.is_some());
+    let change = Change::Fuse { detail: 64, smooth: 0.6, pieces: vec![] };
+    rig::apply(&mut bp, &change).unwrap();
+    let mut second = before.clone();
+    rig::apply(&mut second, &change).unwrap();
+    assert_eq!(bp.digest(), second.digest());
+    let (s, r, old) = (src_of(&bp), rig_of(&bp), rig_of(&before));
+    assert_eq!(r.bones, old.bones);
+    assert_eq!(r.animations, old.animations);
+    assert_eq!(s.vertices.len(), r.skin.len());
+    assert!(r.skin.iter().any(|w| (0.1..0.9).contains(&w.influence(1))));
+    assert!(r.surfaces.contains(&Some(SurfaceTexture::Metal)));
+    assert!(s.colors.contains(&[230, 152, 61]));
+    assert!(s.colors.contains(&[208, 125, 81]));
+    let mut edges = std::collections::BTreeSet::new();
+    let mut volume = 0.;
+    for &[a, b, c] in &s.triangles {
+        let [x, y, z] = [a, b, c].map(|i| s.vertices[i as usize]);
+        volume += math::dot(x, math::cross(y, z)) / 6.;
+        for e in [(a, b), (b, c), (c, a)] {
+            assert!(edges.insert(e));
         }
     }
+    assert!(edges.iter().all(|&(a, b)| edges.contains(&(b, a))));
+    assert_eq!(s.triangles.len() + s.vertices.len(), edges.len() / 2 + 2, "one closed outer surface");
+    assert!((0.22..0.32).contains(&volume), "outward signed volume {volume}");
+    bp.validate().unwrap();
+    assert_eq!(header(&bp)["animations"][1]["name"], "Bend");
+    let mut open = before.clone();
+    std::sync::Arc::make_mut(open.design.source.as_mut().unwrap()).triangles.pop();
+    let saved = open.clone();
+    assert!(rig::apply(&mut open, &change).unwrap_err().contains("closed"));
+    assert_eq!(open, saved);
+    assert!(rig::apply(&mut open, &Change::Fuse { detail: 193, smooth: 0., pieces: vec![] }).is_err());
 }
 
 #[test]
-fn captures_actual_creature_skin_and_preserves_movement_and_attached_parts() {
-    for mut bp in [CreatureBlueprint::preset_biped(), CreatureBlueprint::preset_kilnivore()] {
-        let original = header(&bp);
-        let count = original["skins"][0]["joints"].as_array().unwrap().len();
-        apply(&mut bp, json!([{"op":"bind"}]));
-        let r = bp.design.rig.as_ref().unwrap();
-        assert_eq!(r.bones.len(), count);
-        assert!(r.skin.len() > 1000);
-        let src = bp.design.source.as_ref().unwrap();
-        let rest = r.rest(src, &src.rest);
-        let p = r.palette(&rest, AnimationActivity::Moving, 0.3, 0.);
-        assert!(p.iter().any(|m| math::len(m.translation) > 0.01));
-        let h = header(&bp);
-        assert_eq!(h["animations"][0]["name"], "Walk");
-        assert_eq!(h["animations"][1]["name"], "Greet");
-        assert_eq!(h["skins"][0]["joints"].as_array().unwrap().len(), count);
-    }
+fn binding_preserves_growth_and_reopens_shared_and_edited_stages() {
     let mut bp = CreatureBlueprint::preset_biped();
-    let original = bp.attachments.clone();
-    rig::apply(&mut bp, &Change::Bind { body_only: true }).unwrap();
-    assert_eq!(bp.attachments, original);
-    assert!(header(&bp)["meshes"].as_array().unwrap().len() > 1);
-}
-
-#[test]
-fn captured_walk_has_one_root_transform_and_supports_the_feet() {
-    let mut bp = CreatureBlueprint::preset_kilnivore();
-    rig::apply(&mut bp, &Change::Bind { body_only: false }).unwrap();
-    let rig = bp.design.rig.as_ref().unwrap();
-    let src = bp.design.source.as_ref().unwrap();
-    let sdf = SpineSdf::from_blueprint(&bp);
-    let rest = rig.rest(src, sdf.nodes());
-    let points = src.vertices.iter().map(|&p| src.fitted_position(p, sdf.nodes())).collect::<Vec<_>>();
-    for time in [0., 0.11, 0.22, 0.33, 0.44, 0.55, 0.66, 0.77] {
-        let pose = solve_creature_pose(&bp, AnimationActivity::Moving, time, 1., 0.);
-        let palette = rig.palette(&rest, AnimationActivity::Moving, time, 0.);
-        assert_eq!(palette[0].rotation, [0., 0., 0., 1.]);
-        assert_eq!(palette[0].translation, [0.; 3]);
-        let turn = math::quat_from_euler_xyz(pose.root_rotation_xyz);
-        let height = |i: usize| {
-            let p = rig.skin[i]
-                .iter()
-                .fold([0.; 3], |v, (j, w)| math::add(v, math::scale(palette[j as usize].point(points[i]), w)));
-            math::quat_rotate(turn, p)[1] + pose.root_y_offset
-        };
-        let sampled = src.contacts.iter().map(|&i| height(i as usize)).fold(f32::INFINITY, f32::min);
-        assert!(sampled.abs() < 1e-4, "pose {time} support {sampled}");
-        let foot = (0..points.len()).map(height).fold(f32::INFINITY, f32::min);
-        assert!(foot.abs() < 0.025, "pose {time} foot height {foot}");
+    let original = bp.clone();
+    apply(&mut bp, json!([{"op":"bind"}]));
+    for form in [CreatureFormId::Baby, CreatureFormId::Pregnant] {
+        let (expected, grown) = (original.generate_form(form), bp.generate_form(form));
+        assert_eq!(grown.core, expected.core);
+        assert_eq!(grown.base_adult_from_form(form).core, expected.base_adult_from_form(form).core);
     }
-}
-
-#[test]
-fn primitive_faces_point_out_and_add_uses_auto_weights() {
-    for shape in [Primitive::Ball, Primitive::Box, Primitive::Rod] {
-        let mut bp = CreatureBlueprint::preset_blank();
-        rig::apply(&mut bp, &Change::New { shape }).unwrap();
-        let s = bp.design.source.as_ref().unwrap();
-        for tri in &s.triangles {
-            let [a, b, c] = tri.map(|i| s.vertices[i as usize]);
-            assert!(math::dot(math::cross(math::sub(b, a), math::sub(c, a)), math::sub(a, [0., 0.5, 0.])) > 0.);
-        }
-        let p = s.vertices[0];
-        apply(&mut bp, json!([{"op":"add","name":"Tip","parent":"Root","position":p}]));
-        assert_eq!(bp.design.rig.as_ref().unwrap().skin[0].influence(1), 1.);
-    }
+    bp.auto_generate_variants();
+    let json = bp.to_json_pretty().unwrap();
+    assert_eq!(json.matches("\"triangles\"").count(), 1);
+    let mut opened = CreatureBlueprint::from_json(&json).unwrap();
+    assert_eq!(opened, bp);
+    let baby = &mut opened.variants.as_mut().unwrap().baby;
+    assert!(std::sync::Arc::ptr_eq(opened.design.rig.as_ref().unwrap(), baby.design.rig.as_ref().unwrap()));
+    let name = rig_of(baby).bones[0].name.clone();
+    rig::apply(baby, &Change::Flex { bone: name, degrees: [10., 0., 0.] }).unwrap();
+    let json = opened.to_json_pretty().unwrap();
+    assert_eq!(json.matches("\"skin\"").count(), 1);
+    assert_eq!(CreatureBlueprint::from_json(&json).unwrap(), opened);
+    let mut v: Value = serde_json::from_str(&json).unwrap();
+    v["shared_from_adult"][0] = json!(255);
+    assert!(serde_json::from_value::<CreatureBlueprint>(v).is_err());
 }

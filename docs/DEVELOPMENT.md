@@ -35,13 +35,36 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_prod
 - `-PreviewCommand`: prints the Cargo invocation without running it.
 - Default profile: `MinSpecComfort1080p`; graphics floor: `MinimumSettings30x30` (GPU cognition still required). Use `-BuildProfile dev` for unoptimized iteration.
 
+### Private Windows package
+
+The package builder writes an extracted tree and a ZIP under
+`target/artifacts/fvr08_windows_production`. Extract the ZIP into a **new**
+writable folder. [Play Qualia.cmd](../scripts/windows_package/Play%20Qualia.cmd)
+starts two rival pairs the first time and resumes the newest launcher Island
+on later runs. The [packaged guide](../scripts/windows_package/README_PACKAGE.md)
+covers saved worlds, skins and backup. Use `-Preflight` on the packaged runner
+to verify file checksums and execute the GPU checks without playing.
+
+From the checkout used for the build, Python 3.11+ can check the ZIP, embedded
+R86 inputs, fonts, Kilnkin, model dependencies, notices and shaders. It checks
+the bundled WGSL against the executable to catch a stale build. The second
+command also extracts into a new folder, gives the game a disposable Windows
+profile and checks that a second process continues the exact saved tick on
+Vulkan. `--render` adds a silent hidden window with a timed rendering receipt.
+
+```powershell
+$zip = 'target/artifacts/fvr08_windows_production/alife-production-voxel-windows.zip'
+python -B scripts/windows_package/verify.py $zip
+python -B scripts/windows_package/smoke.py $zip "target/artifacts/windows-package-check-$([guid]::NewGuid())" --render
+```
+
 ## Graphics and neural backends
 
 Windows uses Vulkan by default. Pass `-GraphicsBackend dx12` to render through DirectX 12. This option controls Bevy graphics independently of neural compute.
 
 For a DirectX 12 neural run, set `$env:ALIFE_GPU_BACKEND = "dx12"` in the launching PowerShell session. The neural shaders require DXC. The game looks for `dxcompiler.dll` beside the executable and in the installed Windows 10 or 11 SDK, then uses the Windows DLL search path. The legacy FXC compiler is disabled for neural dispatch because it can cause device loss. Remove the override with `Remove-Item Env:ALIFE_GPU_BACKEND` to restore automatic selection.
 
-Keep the neural backend consistent when reopening a checkpoint. Vulkan and DirectX 12 have distinct compatibility digests. Changing only the renderer leaves the neural backend selection intact.
+Keep the neural backend consistent when reopening a checkpoint. Vulkan and DirectX 12 produce different checkpoint identifiers. Changing only the renderer leaves the neural backend selection intact.
 
 ## Controls & UI
 
@@ -82,7 +105,7 @@ cargo check --locked --workspace --all-features --all-targets
 cargo test --locked --workspace --all-features --all-targets
 ```
 
-These checks cover current and legacy save admission, assets, textures, and multigeneration survival.
+These checks cover save validation, assets, textures, and multigeneration survival.
 
 ```powershell
 cargo test --locked -p alife_tools --test save_load_configs_assets
@@ -90,6 +113,20 @@ cargo run -p alife_game_app --bin alife_game_app -- validate-production-assets
 cargo test --locked -p alife_game_app --features production-voxel-frontend --test bevy_texture_decode
 cargo test --locked -p alife_world --test integration generational_survivor_loop::
 ```
+
+## Saving on window close
+
+The Windows close button and Alt+F4 use the same checkpoint as Quit in the menu. The game waits for the requested save to finish, even on a busy drive. Choose **Stay in game** or press Esc to cancel the exit while the save continues. A failed save keeps the window open for a retry. A timed graphical capture exits after its final screenshots and does not ask to save on quit.
+
+The following silent Vulkan test starts a four-founder world, sends a native close request during play, then starts a separate process and verifies the saved tick and all four GPU brain checkpoints. It uses an isolated profile under `target/artifacts/native-close`.
+
+```powershell
+cargo test --locked -p alife_game_app --features production-voxel-frontend --lib native_close_saves_and_reopens_live_gpu_world -- --ignored --nocapture --test-threads=1
+```
+
+## Capturing gameplay after the loading screen
+
+Set `ALIFE_GRAPHICS_CAPTURE_DIR` to an empty output folder and `ALIFE_GRAPHICS_CAPTURE_AFTER_OPENING=1` to start the automatic capture delay when the island becomes visible. `ALIFE_GRAPHICS_CAPTURE_START_SECONDS` still sets the delay in seconds. By default the delay starts at launch, which also lets you record the opening. F12 screenshots and the action trace remain available throughout. Allow enough time for loading when setting `--smoke-seconds`.
 
 ## Headless production life trace (`headless-max`)
 
@@ -119,8 +156,7 @@ VK_ICD_FILENAMES=/no-vulkan-icd.json cargo test --locked -p alife_training --fea
 ```
 
 Canonical private CPU checkpoints use schema 2 and retain observer tracked-object
-records and next-ID cursors. Schema 1 remains inspectable and cannot resume an
-exact private life. GPU saves keep their existing formats.
+records and next-ID cursors.
 
 ## GPU measurements
 
@@ -132,7 +168,7 @@ cargo run -p alife_tools --bin benchmark_tiers -- --backend gpu-closed-loop --ta
 
 Supports `--write-canonical-targets PATH` and `--validate PATH`. Record source, hardware, config, and observed timings; never treat CPU fixtures or preflight as GPU evidence.
 
-## Dependency security & texture compatibility
+## Dependency security and texture decoding
 
 `alife_game_app` enables `bevy/zstd_c` (workspace `zstd 0.13.5`) rather than `zstd_rust` (avoiding `ruzstd ^0.8.0` / [RUSTSEC-2026-0344](https://rustsec.org/advisories/RUSTSEC-2026-0344.html)) while keeping KTX2 and tonemapping LUT support enabled (tested by `bevy_texture_decode`). Lockfile pins also resolve `anyhow 1.0.103` ([0190](https://rustsec.org/advisories/RUSTSEC-2026-0190.html)), `event-listener 5.4.2` ([0221](https://rustsec.org/advisories/RUSTSEC-2026-0221.html)), `memmap2 0.9.11` ([0186](https://rustsec.org/advisories/RUSTSEC-2026-0186.html)), and `quick-xml 0.41.0` ([0194](https://rustsec.org/advisories/RUSTSEC-2026-0194.html), [0195](https://rustsec.org/advisories/RUSTSEC-2026-0195.html) — Linux build-time `wayland-scanner` only). Reassess the dependency graph on future upgrades.
 

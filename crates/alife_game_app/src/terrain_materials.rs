@@ -7,7 +7,7 @@ use bevy::{
     prelude::{AlphaMode, App, AssetServer, Assets, Color, Handle, Image, Resource, StandardMaterial},
 };
 
-use crate::{Fvr03ProductionVoxelMaterialKind as M, Fvr11TerrainSurfaceRole as R};
+use crate::{TerrainSurfaceRole as R, VoxelMaterialKind as M};
 
 pub(crate) const TERRAIN_ALBEDO_ATLAS_PATH: &str = "production_voxel_v1/terrain/terrain_albedo_atlas.png";
 pub(crate) const TERRAIN_NORMAL_ATLAS_PATH: &str = "production_voxel_v1/terrain/terrain_normal_atlas.png";
@@ -20,9 +20,6 @@ pub(crate) struct ProductionTerrainMaterialSpec {
     pub side_slot: u8,
     pub base_tint: [f32; 4],
     pub perceptual_roughness: f32,
-    pub base_color_path: &'static str,
-    pub normal_path: &'static str,
-    pub orm_path: &'static str,
 }
 
 impl ProductionTerrainMaterialSpec {
@@ -36,14 +33,8 @@ impl ProductionTerrainMaterialSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Resource)]
-pub struct Fvr11ProductionTerrainMaterialContract {
+pub struct TerrainMaterialContract {
     pub material_count: usize,
-    pub atlas_dimensions: [u32; 2],
-    pub base_color_path: &'static str,
-    pub normal_path: &'static str,
-    pub orm_path: &'static str,
-    pub real_assets_requested: bool,
-    pub display_only: bool,
 }
 
 pub(crate) struct TerrainMaterialLibrary {
@@ -80,9 +71,6 @@ pub(crate) fn production_terrain_material_specs() -> [ProductionTerrainMaterialS
         side_slot,
         base_tint,
         perceptual_roughness,
-        base_color_path: TERRAIN_ALBEDO_ATLAS_PATH,
-        normal_path: TERRAIN_NORMAL_ATLAS_PATH,
-        orm_path: TERRAIN_ORM_ATLAS_PATH,
     };
     [
         s(M::SafeGrass, 0, 1, [0.30, 0.57, 0.22, 1.0], 0.86),
@@ -127,7 +115,6 @@ pub(crate) fn create_production_terrain_material_library(app: &mut App) -> Terra
             .with_settings(|s: &mut ImageLoaderSettings| s.is_srgb = false)
             .load(TERRAIN_ORM_ATLAS_PATH),
     });
-    let real_assets_requested = textures.is_some();
     let specs = production_terrain_material_specs();
     let (mut top, mut side, mut transition) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     let water = {
@@ -178,14 +165,6 @@ pub(crate) fn create_production_terrain_material_library(app: &mut App) -> Terra
             ..Default::default()
         })
     };
-    app.insert_resource(Fvr11ProductionTerrainMaterialContract {
-        material_count: specs.len(),
-        atlas_dimensions: [272, 272],
-        base_color_path: TERRAIN_ALBEDO_ATLAS_PATH,
-        normal_path: TERRAIN_NORMAL_ATLAS_PATH,
-        orm_path: TERRAIN_ORM_ATLAS_PATH,
-        real_assets_requested,
-        display_only: true,
-    });
+    app.insert_resource(TerrainMaterialContract { material_count: specs.len() });
     TerrainMaterialLibrary { top, side, transition, water }
 }

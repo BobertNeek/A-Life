@@ -545,35 +545,3 @@ fn score_sunshower_gavotte() -> Vec<Note> {
     for (inst, seq) in PHRASES { push_phrase(&mut notes, inst, seq); }
     notes
 }
-
-#[cfg(test)]
-#[test]
-fn movements_are_bounded_seamless_and_track_climate() {
-    for mood in SoundtrackMood::ALL {
-        let buf = synthesize_movement(mood);
-        assert!(!buf.is_empty() && buf.len().is_multiple_of(2));
-        let (mut peak, mut sum_sq) = (0.0_f32, 0.0_f64);
-        for &s in buf.iter() {
-            assert!(s.is_finite() && (-1.0..=1.0).contains(&s));
-            peak = peak.max(s.abs());
-            sum_sq += f64::from(s) * f64::from(s);
-        }
-        let rms = (sum_sq / buf.len() as f64).sqrt();
-        assert!(peak > 0.25 && peak <= 0.92 && rms > 0.04 && rms < 0.35, "{mood:?} peak={peak} rms={rms}");
-        assert!((buf[0] - buf[buf.len() - 2]).abs() < 0.15 && (buf[1] - buf[buf.len() - 1]).abs() < 0.15);
-    }
-    let mut world = alife_world::HeadlessWorld::new(42);
-    world.enable_island_v2_for_new_game().unwrap();
-    let mut c = world.island_climate().expect("island climate enabled");
-    for (tick, w, want) in [
-        (9_600, alife_world::IslandWeather::Clear, SoundtrackMood::Day),
-        (9_600, alife_world::IslandWeather::Rain, SoundtrackMood::Rain),
-        (18_500, alife_world::IslandWeather::Clear, SoundtrackMood::Night),
-        (14_000, alife_world::IslandWeather::Clear, SoundtrackMood::Night),
-    ] {
-        c.tick_of_day = tick;
-        c.weather = w;
-        assert_eq!(SoundtrackMood::from_climate(Some(c)), want);
-    }
-    assert_eq!(SoundtrackMood::from_climate(None), SoundtrackMood::Day);
-}

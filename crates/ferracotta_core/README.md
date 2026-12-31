@@ -2,8 +2,6 @@
 
 Pure-Rust, engine-agnostic core for Spore-style 3D creature creation: smooth-min SDF spines, Surface Nets surface extraction, modular procedural parts, 5 linked life-stage forms, genetic breeding, procedural inverse kinematics (IK), and rigged glTF/GLB export. Use this crate when you want to generate, mutate, validate, or export creatures headless with no window or GPU. For live Bevy rendering and the interactive editor, use [`bevy_ferracotta`](https://github.com/BobertNeek/Ferracotta/tree/main/crates/bevy_ferracotta).
 
-If you construct parts with Rust struct literals, see the
-[0.2 migration notes](https://github.com/BobertNeek/Ferracotta/blob/main/docs/migrating-to-0.2.md).
 Add the core library with `cargo add ferracotta_core@0.2.0`.
 
 ```rust

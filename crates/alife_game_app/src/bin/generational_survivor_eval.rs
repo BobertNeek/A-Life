@@ -27,14 +27,14 @@ Options:
   --natural-supplies       Leave food and toy placement and renewal entirely to the Island.
   --hatch-limit <N>        Island living population limit for new hatches (0 pauses hatching)
   --no-mutations           Keep parental recombination without new mutations (Island only).
+  --guided-evolution       Check changed inherited circuits during pregnancy. Research only, no graduation.
+  --observe-learning       Report per-creature waking updates from committed GPU receipts.
   --stall-control <DIR>    Create a new directory for wait/stop decisions on GPU save timeouts.
   --ticks <T>              Simulation horizon in world ticks (default: 6000)
   --seed <S>               Deterministic world/founder seed (default: 2026120901)
   --habitat <island|gardens>
                            World habitat mode (default: island)
   --out <JSON_PATH>        Optional path to write the JSON report (isolated from checkpoint dir)
-  --cpu                    Opt-in explicit CPU backend (requires --features cpu-training;
-                           results are explicitly labeled cpu_opt_in)
 
 Graduation Threshold Overrides (all optional):
   --min-gen2-born <N>      Minimum Gen 2 births required (default: 2)
@@ -66,12 +66,14 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
     let mut adult_founders = false;
     let mut natural_supplies = false;
     let mut mutations_disabled = false;
+    let mut guided_evolution = false;
+    let mut observe_learning = false;
     let mut hatch_limit = None;
     let mut stall_control = None;
     let mut ticks: Option<u64> = None;
     let mut seed: Option<u64> = None;
     let mut habitat = GenerationalHabitat::Island;
-    let mut backend = ExecutionBackendMode::GpuAuthoritative;
+    let backend = ExecutionBackendMode::GpuAuthoritative;
     let mut thresholds = alife_game_app::generational_survivor::GraduationThresholds::default();
 
     while let Some(arg) = iter.next() {
@@ -91,6 +93,8 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
                 hatch_limit = Some(raw.parse().map_err(|_| format!("invalid --hatch-limit {raw:?}"))?);
             }
             "--no-mutations" => mutations_disabled = true,
+            "--guided-evolution" => guided_evolution = true,
+            "--observe-learning" => observe_learning = true,
             "--stall-control" => {
                 stall_control = Some(PathBuf::from(next_value(&mut iter, "--stall-control")?));
             }
@@ -118,9 +122,6 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
             }
             "--out" => {
                 out_path = Some(PathBuf::from(next_value(&mut iter, "--out")?));
-            }
-            "--cpu" => {
-                backend = ExecutionBackendMode::CpuOptIn;
             }
             "--min-gen2-born" => {
                 let raw = parse_str(next_value(&mut iter, "--min-gen2-born")?, "--min-gen2-born")?;
@@ -163,6 +164,8 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
     config.adult_founders = adult_founders;
     config.natural_supplies = natural_supplies;
     config.mutations_disabled = mutations_disabled;
+    config.guided_evolution = guided_evolution;
+    config.observe_learning = observe_learning;
     config.hatch_limit = hatch_limit;
     config.stall_control = stall_control;
     config.backend = backend;
@@ -180,7 +183,7 @@ fn main() -> Result<(), Error> {
     let resolved_out = if let Some(out) = &cli.out_path {
         let canonical_ckpt = cli.config.checkpoint_path.canonicalize()?;
         let protected = canonical_ckpt.parent().map(std::path::Path::to_path_buf).into_iter().collect::<Vec<_>>();
-        Some(alife_training::resolve_isolated_training_output(out, protected.iter().map(PathBuf::as_path))?)
+        Some(alife_game_app::r86_checkpoint::resolve_isolated_output(out, protected.iter().map(PathBuf::as_path))?)
     } else {
         None
     };

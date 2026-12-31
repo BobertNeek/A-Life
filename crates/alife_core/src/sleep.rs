@@ -1,5 +1,5 @@
 //! Sleep scheduling, durable GPU consolidation, and bounded memory, predictor,
-//! and topology replay. Legacy report types remain readable for checkpoints.
+//! and topology replay.
 
 use std::collections::BTreeSet;
 
@@ -11,10 +11,11 @@ mod replay;
 pub use replay::*;
 
 use crate::{
-    predictive::GroundedSuccessorPredictor, require_current_version, validate_finite, CanonicalDigestBuilder,
-    ChemistryModulation, Confidence, DurationTicks, HomeostaticParameters, HomeostaticSnapshot, MemoryBank, MemoryId,
-    NormalizedScalar, ProjectionRoutingRef, RecoveryTrigger, ScaffoldContractError, SchemaKind, SchemaVersions, Tick,
-    TopologicalMap, TopologySidecar, Validate,
+    predictive::GroundedSuccessorPredictor,
+    require_current_version, validate_finite, CanonicalDigestBuilder, ChemistryModulation, Confidence, ContractError,
+    ContractError::{ConsolidationGenerationMismatch, ScalarOutOfRange},
+    ContractResult, DurationTicks, HomeostaticParameters, HomeostaticSnapshot, MemoryBank, MemoryId, NormalizedScalar,
+    ProjectionRoutingRef, RecoveryTrigger, SchemaKind, SchemaVersions, Tick, TopologicalMap, TopologySidecar, Validate,
 };
 
 pub const SLEEP_CONSOLIDATION_SCHEMA_VERSION: u16 = SchemaVersions::CURRENT.sleep_consolidation.0;
@@ -33,14 +34,14 @@ impl SleepPhase {
     pub const fn raw(self) -> u16 {
         self as u16
     }
-    pub fn try_from_raw(raw: u16) -> Result<Self, ScaffoldContractError> {
+    pub fn try_from_raw(raw: u16) -> ContractResult<Self> {
         match raw {
             1 => Ok(Self::Awake),
             2 => Ok(Self::EnteringSleep),
             3 => Ok(Self::Consolidating),
             4 => Ok(Self::Waking),
             5 => Ok(Self::ForcedRecoverySleep),
-            _ => Err(ScaffoldContractError::ScalarOutOfRange),
+            _ => Err(ScalarOutOfRange),
         }
     }
 }
@@ -54,6 +55,9 @@ pub enum SleepTrigger {
     CatatoniaEnergyHypoplasia,
     ExtremeFatigue,
     UnsafeActiveState,
+    /// Experimental voluntary entry. One validated Rest interval left
+    /// measurable sleep pressure in a developmentally ready organism.
+    RestOnsetV1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,17 +68,19 @@ pub struct SleepTransition {
     pub trigger: SleepTrigger,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct SleepState {
-    pub schema_version: u16,
-    pub phase: SleepPhase,
-    pub phase_started_tick: Tick,
-    pub entered_sleep_tick: Option<Tick>,
-    pub cycles_completed: u32,
-    pub last_trigger: Option<SleepTrigger>,
-    pub active_cycle_id: u64,
-    pub last_consolidated_cycle_id: u64,
-    pub consolidation: ConsolidationState,
+validated_record! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub struct SleepState {
+        pub schema_version: u16,
+        pub phase: SleepPhase,
+        pub phase_started_tick: Tick,
+        pub entered_sleep_tick: Option<Tick>,
+        pub cycles_completed: u32,
+        pub last_trigger: Option<SleepTrigger>,
+        pub active_cycle_id: u64,
+        pub last_consolidated_cycle_id: u64,
+        pub consolidation: ConsolidationState,
+    } => validate_contract
 }
 
 impl SleepState {
@@ -93,69 +99,27 @@ impl SleepState {
     }
 }
 
-impl<'de> Deserialize<'de> for SleepState {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            phase: SleepPhase,
-            phase_started_tick: Tick,
-            entered_sleep_tick: Option<Tick>,
-            cycles_completed: u32,
-            last_trigger: Option<SleepTrigger>,
-            #[serde(default)]
-            active_cycle_id: u64,
-            #[serde(default)]
-            last_consolidated_cycle_id: u64,
-            #[serde(default)]
-            consolidation: ConsolidationState,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let migrated_last = if wire.last_consolidated_cycle_id == 0 && wire.cycles_completed != 0 {
-            u64::from(wire.cycles_completed)
-        } else {
-            wire.last_consolidated_cycle_id
-        };
-        let migrated_active = if wire.active_cycle_id == 0 && wire.phase != SleepPhase::Awake {
-            migrated_last.saturating_add(1)
-        } else {
-            wire.active_cycle_id
-        };
-        let state = Self {
-            schema_version: wire.schema_version,
-            phase: wire.phase,
-            phase_started_tick: wire.phase_started_tick,
-            entered_sleep_tick: wire.entered_sleep_tick,
-            cycles_completed: wire.cycles_completed,
-            last_trigger: wire.last_trigger,
-            active_cycle_id: migrated_active,
-            last_consolidated_cycle_id: migrated_last,
-            consolidation: wire.consolidation,
-        };
-        state.validate_contract().map_err(D::Error::custom)?;
-        Ok(state)
-    }
-}
-
 impl Validate for SleepState {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         require_current_version(SchemaKind::SleepConsolidation, self.schema_version)?;
         if let Some(entered) = self.entered_sleep_tick {
             Tick::validate_monotonic(entered, self.phase_started_tick)?;
         }
-        if self.last_consolidated_cycle_id > u64::from(self.cycles_completed)
-            || (self.phase == SleepPhase::Awake
-                && (self.active_cycle_id != 0 || self.consolidation != ConsolidationState::None))
-            || (self.phase != SleepPhase::Awake && self.active_cycle_id == 0)
-            || (!matches!(self.phase, SleepPhase::Consolidating | SleepPhase::Waking)
-                && self.consolidation != ConsolidationState::None)
-            || (self.phase == SleepPhase::Waking && !matches!(self.consolidation, ConsolidationState::Committed { .. }))
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
+        bail_if!(
+            self.last_consolidated_cycle_id > u64::from(self.cycles_completed)
+                || (self.last_trigger == Some(SleepTrigger::RestOnsetV1)
+                    && (self.phase == SleepPhase::ForcedRecoverySleep
+                        || (self.phase == SleepPhase::Awake && self.cycles_completed == 0)
+                        || (self.phase != SleepPhase::Awake && self.entered_sleep_tick.is_none())))
+                || (self.phase == SleepPhase::Awake
+                    && (self.active_cycle_id != 0 || self.consolidation != ConsolidationState::None))
+                || (self.phase != SleepPhase::Awake && self.active_cycle_id == 0)
+                || (!matches!(self.phase, SleepPhase::Consolidating | SleepPhase::Waking)
+                    && self.consolidation != ConsolidationState::None)
+                || (self.phase == SleepPhase::Waking
+                    && !matches!(self.consolidation, ConsolidationState::Committed { .. })),
+            ConsolidationGenerationMismatch,
+        );
         if matches!(self.phase, SleepPhase::Consolidating | SleepPhase::Waking) {
             self.consolidation.validate_for_cycle(self.active_cycle_id)?;
         }
@@ -191,19 +155,18 @@ impl SleepConsolidationConfig {
 }
 
 impl Validate for SleepConsolidationConfig {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         require_current_version(SchemaKind::SleepConsolidation, self.schema_version)?;
         NormalizedScalar::new(self.fatigue_threshold.raw())?;
         NormalizedScalar::new(self.sleep_pressure_threshold.raw())?;
-        if self.entering_duration.raw() == 0
-            || self.waking_duration.raw() == 0
-            || self.forced_recovery_min_duration.raw() == 0
-            || self.memory_max_records_after == 0
-            || self.concept_simplex_consolidation_limit == 0
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        crate::reject_if(
+            self.entering_duration.raw() == 0
+                || self.waking_duration.raw() == 0
+                || self.forced_recovery_min_duration.raw() == 0
+                || self.memory_max_records_after == 0
+                || self.concept_simplex_consolidation_limit == 0,
+            ScalarOutOfRange,
+        )
     }
 }
 
@@ -214,30 +177,23 @@ pub struct SleepController {
 }
 
 impl SleepController {
-    pub fn new(config: SleepConsolidationConfig) -> Result<Self, ScaffoldContractError> {
+    pub fn new(config: SleepConsolidationConfig) -> ContractResult<Self> {
         config.validate_contract()?;
         Ok(Self { config, state: SleepState::awake_at(Tick::ZERO) })
     }
-
-    /// Restores an already validated durable sleep transaction without
-    /// replaying phase transitions or manufacturing consolidation progress.
-    pub fn restore(config: SleepConsolidationConfig, state: SleepState) -> Result<Self, ScaffoldContractError> {
+    /// Restores an already validated durable sleep transaction without replaying phase transitions.
+    pub fn restore(config: SleepConsolidationConfig, state: SleepState) -> ContractResult<Self> {
         config.validate_contract()?;
         state.validate_contract()?;
         Ok(Self { config, state })
     }
-    pub const fn config(&self) -> SleepConsolidationConfig {
-        self.config
-    }
-    pub const fn state(&self) -> SleepState {
-        self.state
-    }
+    copy_getters! { config: SleepConsolidationConfig, state: SleepState }
     pub fn evaluate_homeostasis(
         &mut self,
         homeostasis: &HomeostaticSnapshot,
         parameters: HomeostaticParameters,
         tick: Tick,
-    ) -> Result<Option<SleepTransition>, ScaffoldContractError> {
+    ) -> ContractResult<Option<SleepTransition>> {
         homeostasis.validate_contract()?;
         parameters.validate_contract()?;
         Tick::validate_monotonic(self.state.phase_started_tick, tick)?;
@@ -258,24 +214,73 @@ impl SleepController {
         };
         Ok(Some(self.transition_to(phase, tick, trigger)?))
     }
-    pub fn force_sleep(&mut self, tick: Tick, trigger: SleepTrigger) -> Result<SleepTransition, ScaffoldContractError> {
+
+    /// Opt in for this evaluation only. Standard threshold and emergency transitions take precedence.
+    pub fn evaluate_rest_onset_v1(
+        &mut self,
+        organism_id: crate::OrganismId,
+        biology: &crate::BiochemistryState,
+        phenotype: &crate::CreaturePhenotype,
+        parameters: HomeostaticParameters,
+        patch: &crate::ExperiencePatch,
+    ) -> ContractResult<Option<SleepTransition>> {
+        let tick = biology.tick;
+        let ordinary = self.evaluate_homeostasis(&biology.homeostasis, parameters, tick)?;
+        if ordinary.is_some() || self.state.phase != SleepPhase::Awake {
+            return Ok(ordinary);
+        }
+        let schedule = &phenotype.brain_genome.developmental_schedule;
+        let cadence = u64::from(schedule.consolidation_cadence_ticks);
+        let dev = &biology.development;
+        if !biology.body.sleeping
+            || !dev.sleep_maturation_ready
+            || dev.maturation < schedule.sleep_pressure_maturation_gate.raw()
+            || dev.age_ticks.raw() < cadence
+            || tick.raw().saturating_sub(self.state.phase_started_tick.raw()) < cadence
+            || biology.homeostasis.hormones.sleep_pressure <= 0.0
+        {
+            return Ok(None);
+        }
+        let (header, outcome) = (patch.header(), patch.outcome());
+        let Some(measured) = &outcome.measured_physiology else { return Ok(None) };
+        if header.organism_id != organism_id
+            || header.phase != crate::ExperiencePatchPhase::Sealed
+            || header.world_tick.raw().checked_add(1) != Some(tick.raw())
+            || outcome.outcome_tick != tick
+            || measured.before.tick != header.world_tick
+            || measured.before.body.sleeping
+            || measured.after != *biology
+            || measured.before.homeostasis.hormones.sleep_pressure <= biology.homeostasis.hormones.sleep_pressure
+            || !outcome.joint.as_ref().is_some_and(|j| {
+                j.channel_outcomes.iter().any(|c| {
+                    c.channel == crate::MotorChannel::Posture
+                        && c.execution_evidence.is_some_and(|e| {
+                            e.primitive == crate::ActionKind::Rest.canonical_id()
+                                && e.succeeded
+                                && e.body_inputs.sleep_recovery > 0.0
+                        })
+                })
+            })
+        {
+            return Ok(None);
+        }
+        patch.validate_contract()?;
+        biology.validate_against(phenotype)?;
+        Ok(Some(self.transition_to(SleepPhase::EnteringSleep, tick, SleepTrigger::RestOnsetV1)?))
+    }
+
+    pub fn force_sleep(&mut self, tick: Tick, trigger: SleepTrigger) -> ContractResult<SleepTransition> {
         Tick::validate_monotonic(self.state.phase_started_tick, tick)?;
         let trigger = match trigger {
-            SleepTrigger::ForcedRequest
-            | SleepTrigger::RecoveryProtocol
-            | SleepTrigger::UnsafeActiveState
-            | SleepTrigger::SeizureHyperactivity
-            | SleepTrigger::CatatoniaEnergyHypoplasia
-            | SleepTrigger::ExtremeFatigue => trigger,
-            SleepTrigger::FatigueThreshold => SleepTrigger::ForcedRequest,
+            SleepTrigger::FatigueThreshold | SleepTrigger::RestOnsetV1 => SleepTrigger::ForcedRequest,
+            other => other,
         };
         self.transition_to(SleepPhase::ForcedRecoverySleep, tick, trigger)
     }
-    pub fn advance(&mut self, tick: Tick) -> Result<Option<SleepTransition>, ScaffoldContractError> {
+    pub fn advance(&mut self, tick: Tick) -> ContractResult<Option<SleepTransition>> {
         Tick::validate_monotonic(self.state.phase_started_tick, tick)?;
         let elapsed = tick.raw().saturating_sub(self.state.phase_started_tick.raw()).min(u64::from(u32::MAX)) as u32;
         let next_phase = match self.state.phase {
-            SleepPhase::Awake => None,
             SleepPhase::EnteringSleep if elapsed >= self.config.entering_duration.raw() => {
                 Some(SleepPhase::Consolidating)
             }
@@ -288,19 +293,15 @@ impl SleepController {
             }
             _ => None,
         };
-        let Some(next_phase) = next_phase else {
-            return Ok(None);
-        };
+        let Some(next_phase) = next_phase else { return Ok(None) };
         let trigger = self.state.last_trigger.unwrap_or(SleepTrigger::RecoveryProtocol);
         Ok(Some(self.transition_to(next_phase, tick, trigger)?))
     }
-    pub fn apply_consolidation_driver_event(
-        &mut self,
-        event: ConsolidationDriverEvent,
-    ) -> Result<(), ScaffoldContractError> {
-        if self.state.phase != SleepPhase::Consolidating || self.state.active_cycle_id == 0 {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
+    pub fn apply_consolidation_driver_event(&mut self, event: ConsolidationDriverEvent) -> ContractResult<()> {
+        bail_if!(
+            self.state.phase != SleepPhase::Consolidating || self.state.active_cycle_id == 0,
+            ConsolidationGenerationMismatch,
+        );
         let active_cycle_id = self.state.active_cycle_id;
         let next = match (self.state.consolidation, event) {
             (
@@ -338,9 +339,9 @@ impl SleepController {
                 ConsolidationDriverEvent::Submitted { request, job_id },
             ) if request == expected => ConsolidationState::Submitted { request, job_id },
             (
-                ConsolidationState::Submitted { request: expected, job_id: expected_lost_job },
+                ConsolidationState::Submitted { request: expected, job_id: expected_lost },
                 ConsolidationDriverEvent::RecoveredSubmitted { request, lost_job_id, recovered_job_id },
-            ) if request == expected && lost_job_id == expected_lost_job && recovered_job_id != lost_job_id => {
+            ) if request == expected && lost_job_id == expected_lost && recovered_job_id != lost_job_id => {
                 ConsolidationState::Submitted { request, job_id: recovered_job_id }
             }
             (
@@ -359,7 +360,7 @@ impl SleepController {
             {
                 ConsolidationState::Committed { cycle_id, output_generation, output_digest }
             }
-            _ => return Err(ScaffoldContractError::ConsolidationGenerationMismatch),
+            _ => return Err(ConsolidationGenerationMismatch),
         };
         next.validate_for_cycle(active_cycle_id)?;
         self.state.consolidation = next;
@@ -370,12 +371,11 @@ impl SleepController {
         phase: SleepPhase,
         tick: Tick,
         trigger: SleepTrigger,
-    ) -> Result<SleepTransition, ScaffoldContractError> {
+    ) -> ContractResult<SleepTransition> {
         let from = self.state.phase;
         let entered_sleep_tick = match (from, phase, self.state.entered_sleep_tick) {
-            (SleepPhase::Awake, SleepPhase::Awake, _) => None,
+            (SleepPhase::Awake, SleepPhase::Awake, _) | (_, SleepPhase::Awake, _) => None,
             (SleepPhase::Awake, _, _) => Some(tick),
-            (_, SleepPhase::Awake, _) => None,
             (_, _, existing) => existing,
         };
         let cycles_completed = if phase == SleepPhase::Awake && from != SleepPhase::Awake {
@@ -388,20 +388,18 @@ impl SleepController {
                 (0, self.state.last_consolidated_cycle_id, ConsolidationState::None)
             }
             (SleepPhase::Awake, _) => (
-                self.state.last_consolidated_cycle_id.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?,
+                self.state.last_consolidated_cycle_id.checked_add(1).ok_or(ContractError::InvalidId)?,
                 self.state.last_consolidated_cycle_id,
                 ConsolidationState::None,
             ),
             (_, SleepPhase::Awake) => {
-                if !matches!(self.state.consolidation, ConsolidationState::Committed { .. }) {
-                    return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-                }
+                bail_if!(
+                    !matches!(self.state.consolidation, ConsolidationState::Committed { .. }),
+                    ConsolidationGenerationMismatch,
+                );
                 (0, self.state.active_cycle_id, ConsolidationState::None)
             }
-            (_, SleepPhase::Consolidating) => {
-                (self.state.active_cycle_id, self.state.last_consolidated_cycle_id, self.state.consolidation)
-            }
-            (_, SleepPhase::Waking) => {
+            (_, SleepPhase::Consolidating | SleepPhase::Waking) => {
                 (self.state.active_cycle_id, self.state.last_consolidated_cycle_id, self.state.consolidation)
             }
             _ => (self.state.active_cycle_id, self.state.last_consolidated_cycle_id, ConsolidationState::None),
@@ -423,7 +421,7 @@ impl SleepController {
 }
 
 impl Validate for SleepController {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.config.validate_contract()?;
         self.state.validate_contract()
     }
@@ -450,13 +448,11 @@ pub struct HTraceDrainReport {
 }
 
 impl Validate for HTraceDrainReport {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         require_current_version(SchemaKind::SleepConsolidation, self.schema_version)?;
-        validate_finite(self.h_operational_delta_l1)?;
-        validate_finite(self.h_shadow_decay_l1)?;
-        validate_finite(self.lifetime_delta_l1)?;
-        if self.h_operational_delta_l1 < 0.0 || self.h_shadow_decay_l1 < 0.0 || self.lifetime_delta_l1 < 0.0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
+        for v in [self.h_operational_delta_l1, self.h_shadow_decay_l1, self.lifetime_delta_l1] {
+            validate_finite(v)?;
+            bail_if!(v < 0.0, ScalarOutOfRange);
         }
         Ok(())
     }
@@ -517,7 +513,7 @@ impl SleepWorkReceipt {
         predictor_update_count: u32,
         concept: Option<ConceptConsolidationReport>,
         work_units: u64,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         let mut receipt = Self {
             schema_version: SLEEP_CONSOLIDATION_SCHEMA_VERSION,
             tick,
@@ -534,86 +530,74 @@ impl SleepWorkReceipt {
             canonical_digest: [0; 4],
         };
         receipt.canonical_digest = receipt.recompute_canonical_digest()?;
-        receipt.validate_contract()?;
-        Ok(receipt)
+        receipt.validated()
     }
-    pub fn recompute_canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
-        let mut digest = CanonicalDigestBuilder::new(b"ALIFE-SLEEP-WORK-RECEIPT-V1");
-        digest.write_u16(self.schema_version);
-        digest.write_u64(self.tick.raw());
-        digest.write_u8(self.status as u8);
-        digest.write_f32(self.fatigue.raw())?;
-        digest.write_f32(self.sleep_pressure.raw())?;
-        digest.write_sequence_len(self.replay_digest.len());
-        for word in self.replay_digest {
-            digest.write_u64(word);
-        }
-        digest.write_u32(self.replay_event_count);
-        digest.write_u32(self.replay_eligibility_sample_count);
-        digest.write_sequence_len(self.promoted_memory_ids.len());
-        for memory_id in &self.promoted_memory_ids {
-            digest.write_u64(memory_id.raw());
-        }
-        digest.write_u32(self.predictor_update_count);
-        if let Some(concept) = self.concept {
-            digest.write_u8(1);
-            digest.write_u32(concept.concepts_considered);
-            digest.write_u32(concept.simplexes_considered);
-            digest.write_u32(concept.preserved_gap_count);
-            digest.write_u32(concept.decayed_gap_count);
-            digest.write_u32(concept.curiosity_bias_count);
+    pub fn recompute_canonical_digest(&self) -> ContractResult<[u64; 4]> {
+        let mut d = CanonicalDigestBuilder::new(b"ALIFE-SLEEP-WORK-RECEIPT-V1");
+        d.write_u16(self.schema_version);
+        d.write_u64(self.tick.raw());
+        d.write_u8(self.status as u8);
+        d.write_f32s(&[self.fatigue.raw(), self.sleep_pressure.raw()])?;
+        d.write_u64_seq(&self.replay_digest);
+        d.write_u32s(&[self.replay_event_count, self.replay_eligibility_sample_count]);
+        d.write_seq(&self.promoted_memory_ids, |d, id| d.write_u64(id.raw()));
+        d.write_u32(self.predictor_update_count);
+        if let Some(c) = self.concept {
+            d.write_u8(1);
+            d.write_u32s(&[
+                c.concepts_considered,
+                c.simplexes_considered,
+                c.preserved_gap_count,
+                c.decayed_gap_count,
+                c.curiosity_bias_count,
+            ]);
         } else {
-            digest.write_u8(0);
+            d.write_u8(0);
         }
-        digest.write_u64(self.work_units);
-        Ok(digest.finish256())
+        d.write_u64(self.work_units);
+        Ok(d.finish256())
     }
 }
 
 impl Validate for SleepWorkReceipt {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         require_current_version(SchemaKind::SleepConsolidation, self.schema_version)?;
         NormalizedScalar::new(self.fatigue.raw())?;
         NormalizedScalar::new(self.sleep_pressure.raw())?;
-        let mut unique_promoted_memory_ids = BTreeSet::new();
-        for memory_id in &self.promoted_memory_ids {
-            memory_id.validate()?;
-            if !unique_promoted_memory_ids.insert(memory_id.raw()) {
-                return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-            }
+        let mut seen = BTreeSet::new();
+        for id in &self.promoted_memory_ids {
+            id.validate()?;
+            bail_if!(!seen.insert(id.raw()), ConsolidationGenerationMismatch);
         }
         match self.status {
             SleepWorkStatus::SkippedLowPressure | SleepWorkStatus::NoRetainedMemories => {
                 let needs_replay = self.status == SleepWorkStatus::NoRetainedMemories;
-                if (self.replay_digest != [0; 4]) != needs_replay
-                    || self.replay_event_count != 0
-                    || self.replay_eligibility_sample_count != 0
-                    || !self.promoted_memory_ids.is_empty()
-                    || self.predictor_update_count != 0
-                    || self.concept.is_some()
-                    || self.work_units != 0
-                {
-                    return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-                }
+                bail_if!(
+                    (self.replay_digest != [0; 4]) != needs_replay
+                        || self.replay_event_count != 0
+                        || self.replay_eligibility_sample_count != 0
+                        || !self.promoted_memory_ids.is_empty()
+                        || self.predictor_update_count != 0
+                        || self.concept.is_some()
+                        || self.work_units != 0,
+                    ConsolidationGenerationMismatch,
+                );
             }
             SleepWorkStatus::Consolidated => {
-                if self.replay_digest == [0; 4]
-                    || self.replay_event_count == 0
-                    || self.replay_eligibility_sample_count == 0
-                    || self.promoted_memory_ids.is_empty()
-                    || self.promoted_memory_ids.len() > self.replay_event_count as usize
-                    || self.predictor_update_count != self.replay_event_count
-                    || self.concept.is_none()
-                    || self.work_units == 0
-                {
-                    return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-                }
+                bail_if!(
+                    self.replay_digest == [0; 4]
+                        || self.replay_event_count == 0
+                        || self.replay_eligibility_sample_count == 0
+                        || self.promoted_memory_ids.is_empty()
+                        || self.promoted_memory_ids.len() > self.replay_event_count as usize
+                        || self.predictor_update_count != self.replay_event_count
+                        || self.concept.is_none()
+                        || self.work_units == 0,
+                    ConsolidationGenerationMismatch,
+                );
             }
         }
-        if self.canonical_digest != self.recompute_canonical_digest()? {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
-        Ok(())
+        crate::reject_if(self.canonical_digest != self.recompute_canonical_digest()?, ConsolidationGenerationMismatch)
     }
 }
 
@@ -662,18 +646,14 @@ impl StructuralEditCandidate {
         salience: NormalizedScalar,
         confidence: Confidence,
         estimated_synapses: u32,
-    ) -> Result<Self, ScaffoldContractError> {
-        let candidate = Self { candidate_id, projection, kind, reason, salience, confidence, estimated_synapses };
-        candidate.validate_contract()?;
-        Ok(candidate)
+    ) -> ContractResult<Self> {
+        Self { candidate_id, projection, kind, reason, salience, confidence, estimated_synapses }.validated()
     }
 }
 
 impl Validate for StructuralEditCandidate {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.candidate_id == 0 || self.estimated_synapses == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(self.candidate_id == 0 || self.estimated_synapses == 0, ContractError::InvalidId);
         NormalizedScalar::new(self.salience.raw())?;
         Confidence::new(self.confidence.raw())?;
         Ok(())
@@ -693,42 +673,29 @@ impl StructuralEditBatch {
         tick: Tick,
         mut candidates: Vec<StructuralEditCandidate>,
         max_candidates: usize,
-    ) -> Result<Self, ScaffoldContractError> {
-        if max_candidates == 0 || candidates.len() > max_candidates {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        candidates.sort_by_key(|candidate| {
-            (
-                candidate.candidate_id,
-                candidate.kind,
-                candidate.reason,
-                candidate.projection.source_lobe.raw(),
-                candidate.projection.target_lobe.raw(),
-            )
+    ) -> ContractResult<Self> {
+        bail_if!(max_candidates == 0 || candidates.len() > max_candidates, ScalarOutOfRange);
+        candidates.sort_by_key(|c| {
+            (c.candidate_id, c.kind, c.reason, c.projection.source_lobe.raw(), c.projection.target_lobe.raw())
         });
-        let batch = Self {
+        Self {
             schema_version: SLEEP_CONSOLIDATION_SCHEMA_VERSION,
             tick,
             candidates,
             application_status: StructuralEditApplicationStatus::DeferredForSleepCompilation,
-        };
-        batch.validate_contract()?;
-        Ok(batch)
+        }
+        .validated()
     }
-    pub fn candidates(&self) -> &[StructuralEditCandidate] {
-        &self.candidates
-    }
+    slice_getters! { candidates: &[StructuralEditCandidate] }
 }
 
 impl Validate for StructuralEditBatch {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         require_current_version(SchemaKind::SleepConsolidation, self.schema_version)?;
         let mut seen = BTreeSet::new();
-        for candidate in &self.candidates {
-            candidate.validate_contract()?;
-            if !seen.insert(candidate.candidate_id) {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+        for c in &self.candidates {
+            c.validate_contract()?;
+            bail_if!(!seen.insert(c.candidate_id), ContractError::InvalidId);
         }
         Ok(())
     }
@@ -747,27 +714,45 @@ pub struct SleepConsolidationReport {
 }
 
 impl Validate for SleepConsolidationReport {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         require_current_version(SchemaKind::SleepConsolidation, self.schema_version)?;
         self.neural.validate_contract()?;
-        self.structural_edits.validate_contract()?;
-        Ok(())
+        self.structural_edits.validate_contract()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SleepConsolidator {
     config: SleepConsolidationConfig,
+    // Re-derived from the sealed phase. Never persist permission for a later tick.
+    #[serde(skip)]
+    admitted_rest_tick: Option<Tick>,
 }
 
 impl SleepConsolidator {
-    pub fn new(config: SleepConsolidationConfig) -> Result<Self, ScaffoldContractError> {
+    pub fn new(config: SleepConsolidationConfig) -> ContractResult<Self> {
         config.validate_contract()?;
-        Ok(Self { config })
+        Ok(Self { config, admitted_rest_tick: None })
     }
-    pub const fn config(&self) -> SleepConsolidationConfig {
-        self.config
+    /// A voluntary cycle has already qualified at entry. Keep actual concentrations in the receipt.
+    pub fn for_scheduled_work(config: SleepConsolidationConfig, state: SleepState, tick: Tick) -> ContractResult<Self> {
+        let mut value = Self::new(config)?;
+        if state.last_trigger == Some(SleepTrigger::RestOnsetV1) {
+            state.validate_contract()?;
+            bail_if!(
+                state.phase != SleepPhase::Consolidating
+                    || state.consolidation != ConsolidationState::None
+                    || state.phase_started_tick != tick
+                    || !state.entered_sleep_tick.is_some_and(
+                        |e| tick.raw().saturating_sub(e.raw()) >= u64::from(config.entering_duration.raw())
+                    ),
+                ConsolidationGenerationMismatch,
+            );
+            value.admitted_rest_tick = Some(tick);
+        }
+        Ok(value)
     }
+    copy_getters! { config: SleepConsolidationConfig }
     pub fn run_bounded_transaction(
         &self,
         homeostasis: &HomeostaticSnapshot,
@@ -776,12 +761,20 @@ impl SleepConsolidator {
         memory: &mut MemoryBank,
         predictor: &mut GroundedSuccessorPredictor,
         topology: &mut TopologySidecar,
-    ) -> Result<SleepWorkReceipt, ScaffoldContractError> {
+    ) -> ContractResult<SleepWorkReceipt> {
         homeostasis.validate_contract()?;
         let fatigue = NormalizedScalar::new(homeostasis.drives.fatigue)?;
         let sleep_pressure = NormalizedScalar::new(homeostasis.hormones.sleep_pressure)?;
-        let sleep_due = fatigue.raw() >= self.config.fatigue_threshold.raw()
-            || sleep_pressure.raw() >= self.config.sleep_pressure_threshold.raw();
+        let sleep_due = match self.admitted_rest_tick {
+            Some(admitted) if admitted != tick || homeostasis.tick != tick => {
+                return Err(ContractError::NonMonotonicTick)
+            }
+            Some(_) => true,
+            None => {
+                fatigue.raw() >= self.config.fatigue_threshold.raw()
+                    || sleep_pressure.raw() >= self.config.sleep_pressure_threshold.raw()
+            }
+        };
         if !sleep_due {
             return SleepWorkReceipt::new(
                 tick,
@@ -798,17 +791,11 @@ impl SleepConsolidator {
             );
         }
         evidence.validate_contract()?;
-        if evidence.batch.events.is_empty() {
-            return Err(ScaffoldContractError::MissingPhaseData);
-        }
-        // GPU replay can outlive bounded memory. Keep validated event/target
-        // pairs whose sealed experience is still retained in either memory
-        // representation, while stale replay entries remain discardable.
+        bail_if!(evidence.batch.events.is_empty(), ContractError::MissingPhaseData);
         let mut eligible_events = Vec::with_capacity(evidence.batch.events.len());
         let mut eligible_event_indices = BTreeSet::new();
         let mut eligible_memory_ids = Vec::with_capacity(evidence.batch.events.len());
-        for (event_index, (event, target)) in evidence.batch.events.iter().zip(&evidence.prediction_targets).enumerate()
-        {
+        for (idx, (event, target)) in evidence.batch.events.iter().zip(&evidence.prediction_targets).enumerate() {
             let Some(memory_id) = memory.memory_id_for_sleep_sequence(
                 event.sequence_id,
                 target.organism_id,
@@ -819,7 +806,7 @@ impl SleepConsolidator {
             else {
                 continue;
             };
-            eligible_event_indices.insert(event_index);
+            eligible_event_indices.insert(idx);
             eligible_events.push((event, target));
             eligible_memory_ids.push(memory_id);
         }
@@ -838,10 +825,9 @@ impl SleepConsolidator {
                 0,
             );
         }
-        let source_sequences = eligible_events.iter().map(|(event, _)| event.sequence_id).collect::<Vec<_>>();
-        let mut next_memory = memory.clone();
-        let mut next_predictor = predictor.clone();
-        let mut next_topology = topology.clone();
+        let source_sequences = eligible_events.iter().map(|(e, _)| e.sequence_id).collect::<Vec<_>>();
+        let (mut next_memory, mut next_predictor, mut next_topology) =
+            (memory.clone(), predictor.clone(), topology.clone());
         let promoted_memory_ids = next_memory.memory_ids_for_sleep(
             &source_sequences,
             &eligible_memory_ids,
@@ -853,25 +839,28 @@ impl SleepConsolidator {
             predictor_update_count = predictor_update_count.saturating_add(1);
         }
         let concept = self.consolidate_topology_sidecar(&mut next_topology, 1)?;
-        let replay_event_count =
-            u32::try_from(eligible_events.len()).map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
+        let replay_event_count = u32::try_from(eligible_events.len()).map_err(|_| ScalarOutOfRange)?;
         let replay_eligibility_sample_count = u32::try_from(
             evidence
                 .batch
                 .eligibility_samples
                 .iter()
-                .filter(|sample| eligible_event_indices.contains(&usize::from(sample.event_index)))
+                .filter(|s| eligible_event_indices.contains(&usize::from(s.event_index)))
                 .count(),
         )
-        .map_err(|_| ScaffoldContractError::ScalarOutOfRange)?;
-        let work_units = u64::from(replay_event_count)
-            .saturating_add(u64::from(replay_eligibility_sample_count))
-            .saturating_add(u64::try_from(promoted_memory_ids.len()).unwrap_or(u64::MAX))
-            .saturating_add(u64::from(predictor_update_count))
-            .saturating_add(u64::from(concept.concepts_considered))
-            .saturating_add(u64::from(concept.simplexes_considered))
-            .saturating_add(u64::from(concept.preserved_gap_count))
-            .saturating_add(u64::from(concept.decayed_gap_count));
+        .map_err(|_| ScalarOutOfRange)?;
+        let work_units = [
+            u64::from(replay_event_count),
+            u64::from(replay_eligibility_sample_count),
+            u64::try_from(promoted_memory_ids.len()).unwrap_or(u64::MAX),
+            u64::from(predictor_update_count),
+            u64::from(concept.concepts_considered),
+            u64::from(concept.simplexes_considered),
+            u64::from(concept.preserved_gap_count),
+            u64::from(concept.decayed_gap_count),
+        ]
+        .into_iter()
+        .fold(0_u64, u64::saturating_add);
         let receipt = SleepWorkReceipt::new(
             tick,
             SleepWorkStatus::Consolidated,
@@ -894,7 +883,7 @@ impl SleepConsolidator {
         &self,
         topology: &mut TopologicalMap,
         elapsed_ticks: u64,
-    ) -> Result<ConceptConsolidationReport, ScaffoldContractError> {
+    ) -> ContractResult<ConceptConsolidationReport> {
         topology.validate_contract()?;
         topology.decay_edges(elapsed_ticks)?;
         let limit = self.config.concept_simplex_consolidation_limit;
@@ -910,7 +899,7 @@ impl SleepConsolidator {
         &self,
         topology: &mut TopologySidecar,
         elapsed_ticks: u64,
-    ) -> Result<ConceptConsolidationReport, ScaffoldContractError> {
+    ) -> ContractResult<ConceptConsolidationReport> {
         let report = self.consolidate_topology(topology.map_mut(), elapsed_ticks)?;
         topology.refresh_diagnostics_after_map_mutation()?;
         Ok(report)
@@ -918,7 +907,7 @@ impl SleepConsolidator {
 }
 
 impl Validate for SleepConsolidator {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.config.validate_contract()
     }
 }

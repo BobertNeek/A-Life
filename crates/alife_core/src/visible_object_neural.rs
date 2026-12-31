@@ -2,7 +2,7 @@
 //!
 //! This does not supply a target, hidden position, learned label or world ID.
 //! Slot availability is supplied by the world's line-of-sight observation.
-use crate::{GroundedObjectSlotV1, ScaffoldContractError, SensorProfile, Validate};
+use crate::{ContractError, GroundedObjectSlotV1, SensorProfile, Validate};
 
 pub const NEURAL_VISIBLE_OBJECT_COUNT: usize = 4;
 pub const NEURAL_VISIBLE_OBJECT_WIDTH: usize = 12;
@@ -15,10 +15,8 @@ pub const NEURAL_VISIBLE_OBJECT_LANES: usize = NEURAL_VISIBLE_OBJECT_COUNT * NEU
 pub fn visible_object_neural_lanes(
     profile: SensorProfile,
     slots: &[GroundedObjectSlotV1],
-) -> Result<[f32; NEURAL_VISIBLE_OBJECT_LANES], ScaffoldContractError> {
-    if profile != SensorProfile::GroundedTerrainVisionV1 && profile != SensorProfile::GroundedTerrainObjectPortsV2 {
-        return Err(ScaffoldContractError::SensorProfileMismatch);
-    }
+) -> crate::ContractResult<[f32; NEURAL_VISIBLE_OBJECT_LANES]> {
+    bail_if!(!profile.has_terrain_vision(), ContractError::SensorProfileMismatch);
     let mut ordered = slots.iter().collect::<Vec<_>>();
     for slot in &ordered {
         slot.validate_contract()?;
@@ -44,44 +42,4 @@ pub fn visible_object_neural_lanes(
         ]);
     }
     Ok(lanes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Confidence, TrackedObjectId};
-    fn slot(index: u16, distance: f32, bearing: f32, id: u64) -> GroundedObjectSlotV1 {
-        GroundedObjectSlotV1 {
-            slot_index: index,
-            tracked_object_id: TrackedObjectId(id),
-            bearing: [bearing, 0.5],
-            distance,
-            relative_velocity: [0.; 3],
-            color: [0.1, 0.2, 0.3],
-            material: [0.; 3],
-            shape: [0.4, 0.5, 0.6],
-            chemical: [0.; 3],
-            contact: 0.,
-            proprioception: [0.; 2],
-            temperature: 0.,
-            terrain: [0.; 2],
-            confidence: Confidence::new(0.8).unwrap(),
-        }
-    }
-    #[test]
-    fn nearest_slots_are_deterministic_bounded_and_never_encode_identity() {
-        let first = slot(2, 0.2, -0.6, 5);
-        let second = slot(1, 0.8, 0.4, 6);
-        let a = visible_object_neural_lanes(SensorProfile::GroundedTerrainVisionV1, &[second, first]).unwrap();
-        let mut first_other_id = first;
-        first_other_id.tracked_object_id = TrackedObjectId(999);
-        let b = visible_object_neural_lanes(SensorProfile::GroundedTerrainVisionV1, &[first_other_id, second]).unwrap();
-        assert_eq!(a, b);
-        assert_eq!(a[0], 0.8);
-        assert_eq!(a[1], 0.);
-        assert!((a[2] - 0.48).abs() < 1e-6);
-        assert!((a[4] - 0.64).abs() < 1e-6);
-        assert_eq!(a[NEURAL_VISIBLE_OBJECT_WIDTH], 0.8);
-        assert!(a[2 * NEURAL_VISIBLE_OBJECT_WIDTH..].iter().all(|x| *x == 0.));
-    }
 }

@@ -4,33 +4,20 @@ use crate::editor::palette::{Action as Paint, Knob, Page, Rgb};
 fn paint_cmd(action: Paint) -> Act {
     tool(Cmd::Paint(action))
 }
-fn caption(l: &mut Rail, x: f32, y: f32, w: f32, h: f32, text: impl Into<String>) {
-    l.items.push(Cell {
-        rect: l.rect(x, y, w, h),
-        shape: Shape::Flat,
-        art: Some(Art::Label(text.into())),
-        action: None,
-        tip: String::new(),
-        active: false,
-    });
-}
 fn adjust(l: &mut Rail, y: f32, label: &str, value: impl std::fmt::Display, minus: Act, plus: Act) {
-    caption(l, 74., y, 178., 34., format!("{label}   {value}"));
+    l.label([74., y, 178., 34.], format!("{label}   {value}"));
     for (x, name, act, word) in [(31., "minus", minus, "Decrease"), (258., "plus", plus, "Increase")] {
-        l.add(x, y, 36., 34., Shape::Tile, Art::Glyph(name), act, format!("{word} {label}"), false);
+        l.tile([x, y, 36., 34.], Art::Glyph(name), act, format!("{word} {label}"), false);
     }
 }
 fn swatch_grid(l: &mut Rail, y: f32, target: Option<Rgb>) {
     for (i, &rgb) in COLOR_SWATCHES.iter().enumerate() {
-        l.add(
-            30. + 44. * (i % 6) as f32,
-            y + 37. * (i / 6) as f32,
-            42.,
-            36.,
-            Shape::Flat,
+        let tip = format!("Color  #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+        l.flat(
+            [30. + 44. * (i % 6) as f32, y + 37. * (i / 6) as f32, 42., 36.],
             Art::Swatch(rgb),
             tool(Cmd::SetColor(rgb)),
-            format!("Color  #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+            tip,
             target == Some(rgb),
         );
     }
@@ -39,12 +26,8 @@ fn materials(l: &mut Rail, y: f32, coat: &CoatAppearance, brush: bool, selected:
     let row = if brush { 60. } else { 65. };
     for (i, m) in SurfaceTexture::ALL.into_iter().enumerate() {
         let act = if brush { paint_cmd(Paint::Material(m)) } else { Act::SetSurface(m) };
-        l.add(
-            30. + 67. * (i % 4) as f32,
-            y + row * (i / 4) as f32,
-            61.,
-            row - 3.,
-            Shape::Flat,
+        l.flat(
+            [30. + 67. * (i % 4) as f32, y + row * (i / 4) as f32, 61., row - 3.],
             Art::Surface(m, coat.primary_rgb),
             act,
             m.label(),
@@ -53,24 +36,19 @@ fn materials(l: &mut Rail, y: f32, coat: &CoatAppearance, brush: bool, selected:
     }
 }
 fn colors(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint, coat: &CoatAppearance) {
-    let t = &state.tools;
-    let target = paint_target(state, bp);
+    let (t, target) = (&state.tools, paint_target(state, bp));
     if t.part_paint && !t.picker {
-        caption(l, 30., y, 263., 38., if target.is_some() { "Part finish" } else { "Click a part on the creature" });
+        l.label([30., y, 263., 38.], if target.is_some() { "Part finish" } else { "Click a part on the creature" });
         materials(l, y + 47., coat, false, target.map(|_| coat.surface));
-        caption(l, 30., y + 240., 263., 38., "Part color");
+        l.label([30., y + 240., 263., 38.], "Part color");
         swatch_grid(l, y + 288., target);
         return;
     }
     if t.brush.is_none() && !t.part_paint {
         channels(l, y, state, coat);
         for (i, &locked) in bp.design.style.locks.iter().enumerate() {
-            l.add(
-                30. + 62.5 * i as f32,
-                y + 48.,
-                58.,
-                28.,
-                Shape::Flat,
+            l.flat(
+                [30. + 62.5 * i as f32, y + 48., 58., 28.],
                 Art::Label(if locked { "Held" } else { "Lock" }.into()),
                 paint_cmd(Paint::Lock(i)),
                 "Keep this color during Randomize and palette changes",
@@ -78,106 +56,56 @@ fn colors(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint, coa
             );
         }
     } else {
-        caption(l, 30., y, 263., 34., if t.part_paint { "Part color" } else { "Brush color" });
+        l.label([30., y, 263., 34.], if t.part_paint { "Part color" } else { "Brush color" });
         if let Some(rgb) = target {
-            l.add(
-                118.,
-                y + 36.,
-                88.,
-                42.,
-                Shape::Tile,
-                Art::Swatch(rgb),
-                tool(Cmd::PickColor),
-                "Sample from creature",
-                false,
-            );
+            l.tile([118., y + 36., 88., 42.], Art::Swatch(rgb), tool(Cmd::PickColor), "Sample from creature", false);
         }
     }
     let side = if t.picker { 248. } else { 172. };
-    l.add(
-        162. - side * 0.5,
-        y + 82.,
-        side,
-        side,
-        Shape::Flat,
+    l.flat(
+        [162. - side * 0.5, y + 82., side, side],
         Art::Spectrum,
         tool(Cmd::SetColor(t.paint)),
         "Hue around the wheel • Saturation from center to edge",
         false,
     );
     let row = y + side + 86.;
-    l.add(32., row, 260., 30., Shape::Flat, Art::Value, tool(Cmd::SetColor(t.paint)), "Drag to set brightness", false);
+    l.flat([32., row, 260., 30.], Art::Value, tool(Cmd::SetColor(t.paint)), "Drag to set brightness", false);
     let [r, g, b] = target.unwrap_or(t.paint);
     let hex = t.kit.hex.as_ref().map_or_else(|| format!("#{r:02X}{g:02X}{b:02X}"), |v| v.display(9));
-    l.add(
-        32.,
-        row + 36.,
-        155.,
-        36.,
-        Shape::Tile,
+    l.tile(
+        [32., row + 36., 155., 36.],
         Art::Name(hex),
         paint_cmd(Paint::Hex),
         "Type a hex color • Enter to apply • Esc to cancel",
         t.kit.hex.is_some(),
     );
     if t.brush.is_none() && !t.part_paint {
-        l.add(
-            193.,
-            row + 36.,
-            99.,
-            36.,
-            Shape::Tile,
+        l.tile(
+            [193., row + 36., 99., 36.],
             Art::Label("Harmony".into()),
             paint_cmd(Paint::Harmony),
             "Coordinate colors around the primary with a complementary iris",
             false,
         );
     } else {
-        l.add(
-            193.,
-            row + 36.,
-            99.,
-            36.,
-            Shape::Tile,
-            Art::Glyph("pick"),
-            tool(Cmd::PickColor),
-            "Pick color",
-            t.dropper,
-        );
+        l.tile([193., row + 36., 99., 36.], Art::Glyph("pick"), tool(Cmd::PickColor), "Pick color", t.dropper);
     }
     if !t.picker {
         swatch_grid(l, row + 83., target);
     }
 }
 fn layers(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
-    let t = &state.tools;
-    let k = &t.kit;
-    let x = l.w - 323.;
-    l.panel(x, y, 216., 245.);
-    caption(l, x + 10., y + 6., 196., 30., "Paint layers");
+    let (k, x) = (&state.tools.kit, l.w - 323.);
+    l.panel([x, y, 216., 245.]);
+    l.label([x + 10., y + 6., 196., 30.], "Paint layers");
     for (row, &layer) in bp.design.style.order.iter().rev().enumerate() {
-        let i = layer as usize;
-        let top = y + 41. + 39. * row as f32;
-        let shown = !bp.design.style.hidden[i];
-        l.add(
-            x + 10.,
-            top,
-            36.,
-            35.,
-            Shape::Flat,
-            Art::Glyph(if shown { "eye" } else { "close" }),
-            paint_cmd(Paint::Visible(i)),
-            if shown { "Hide layer" } else { "Show layer" },
-            false,
-        );
-        let count = bp.design.layer(i).len();
-        l.add(
-            x + 50.,
-            top,
-            155.,
-            35.,
-            Shape::Tile,
-            Art::Label(format!("Layer {}   ·   {}", i + 1, count)),
+        let (i, top, shown) = (layer as usize, y + 41. + 39. * row as f32, !bp.design.style.hidden[layer as usize]);
+        let (icon, tip) = if shown { ("eye", "Hide layer") } else { ("close", "Show layer") };
+        l.flat([x + 10., top, 36., 35.], Art::Glyph(icon), paint_cmd(Paint::Visible(i)), tip, false);
+        l.tile(
+            [x + 50., top, 155., 35.],
+            Art::Label(format!("Layer {}   ·   {}", i + 1, bp.design.layer(i).len())),
             paint_cmd(Paint::Layer(i)),
             "Select layer • Number shows brush samples",
             k.layer == i,
@@ -192,22 +120,16 @@ fn layers(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
     .into_iter()
     .enumerate()
     {
-        l.add(x + 12. + 49. * i as f32, y + 200., 44., 36., Shape::Flat, Art::Glyph(icon), action, tip, false);
+        l.flat([x + 12. + 49. * i as f32, y + 200., 44., 36.], Art::Glyph(icon), action, tip, false);
     }
 }
 fn book(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
-    let t = &state.tools;
-    let k = &t.kit;
-    let x = l.w - 323.;
-    l.panel(x, y, 216., 245.);
-    caption(l, x + 10., y + 6., 196., 29., "Recent colors");
+    let (k, x) = (&state.tools.kit, l.w - 323.);
+    l.panel([x, y, 216., 245.]);
+    l.label([x + 10., y + 6., 196., 29.], "Recent colors");
     for (i, &rgb) in k.recent.iter().take(5).enumerate() {
-        l.add(
-            x + 10. + 40. * i as f32,
-            y + 36.,
-            37.,
-            36.,
-            Shape::Flat,
+        l.flat(
+            [x + 10. + 40. * i as f32, y + 36., 37., 36.],
             Art::Swatch(rgb),
             tool(Cmd::SetColor(rgb)),
             "Use this color",
@@ -215,18 +137,14 @@ fn book(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
         );
     }
     if k.recent.is_empty() {
-        caption(l, x + 10., y + 36., 196., 34., "Pick a color to start");
+        l.label([x + 10., y + 36., 196., 34.], "Pick a color to start");
     }
     l.line(x + 15., y + 78., 186.);
     let offset = k.offset.min(k.saved.len().saturating_sub(1) / 3) * 3;
-    caption(l, x + 41., y + 83., 134., 30., format!("Palettes   {}", offset / 3 + 1));
+    l.label([x + 41., y + 83., 134., 30.], format!("Palettes   {}", offset / 3 + 1));
     for (dx, icon, step) in [(8., "back", -1), (176., "next", 1)] {
-        l.add(
-            x + dx,
-            y + 82.,
-            31.,
-            32.,
-            Shape::Flat,
+        l.flat(
+            [x + dx, y + 82., 31., 32.],
             Art::Glyph(icon),
             paint_cmd(Paint::Book(step)),
             "Browse saved palettes",
@@ -235,12 +153,8 @@ fn book(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
     }
     for (row, colors) in k.saved.iter().skip(offset).take(3).enumerate() {
         for (j, &color) in colors.iter().enumerate() {
-            l.add(
-                x + 12. + 49. * j as f32,
-                y + 115. + 29. * row as f32,
-                45.,
-                28.,
-                Shape::Flat,
+            l.flat(
+                [x + 12. + 49. * j as f32, y + 115. + 29. * row as f32, 45., 28.],
                 Art::Swatch(color),
                 paint_cmd(Paint::Recall(offset + row)),
                 "Apply four colors to unlocked coat channels",
@@ -249,58 +163,37 @@ fn book(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
         }
     }
     if k.saved.is_empty() {
-        caption(l, x + 10., y + 136., 196., 40., "No palettes saved");
+        l.label([x + 10., y + 136., 196., 40.], "No palettes saved");
     }
-    l.add(
-        x + 12.,
-        y + 205.,
-        192.,
-        32.,
-        Shape::Tile,
+    let active = k.saved.first() == Some(&crate::editor::palette::colors(&bp.coat));
+    l.tile(
+        [x + 12., y + 205., 192., 32.],
         Art::Label("Save coat palette".into()),
         paint_cmd(Paint::Save),
         "Save these four colors in your library",
-        k.saved.first() == Some(&crate::editor::palette::colors(&bp.coat)),
+        active,
     );
 }
 
 pub(super) fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlueprint) {
     use Knob::*;
-    let t = &state.tools;
-    let k = &t.kit;
+    let (t, k) = (&state.tools, &state.tools.kit);
     let part = bp.attachments.iter().find(|a| Some(a.id) == state.selected_attachment && t.part_paint);
     let coat = part.map_or(bp.coat, |a| a.design.coat(&bp.coat));
     let style = &bp.design.style;
     let top = y - 12.;
-    l.panel(16., top, 292., 552.);
-    caption(
-        l,
-        29.,
-        top + 5.,
-        266.,
-        29.,
-        match k.page {
-            Page::Colors => "Colors",
-            Page::Materials => "Materials",
-            Page::Patterns => "Patterns",
-            Page::Brushes => "Brushes",
-        },
-    );
-    for (i, (page, icon, title)) in [
+    l.panel([16., top, 292., 552.]);
+    const PAGES: [(Page, &str, &str); 4] = [
         (Page::Colors, "palette", "Colors"),
         (Page::Materials, "cube", "Materials"),
         (Page::Patterns, "spots", "Patterns"),
         (Page::Brushes, "brush", "Brushes"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        l.add(
-            30. + 67. * i as f32,
-            top + 37.,
-            62.,
-            47.,
-            Shape::Flat,
+    ];
+    let title = PAGES.iter().find(|&&(p, ..)| p == k.page).map_or("Colors", |&(_, _, s)| s);
+    l.label([29., top + 5., 266., 29.], title);
+    for (i, (page, icon, title)) in PAGES.into_iter().enumerate() {
+        l.flat(
+            [30. + 67. * i as f32, top + 37., 62., 47.],
             Art::Glyph(icon),
             paint_cmd(Paint::Page(page)),
             title,
@@ -313,7 +206,7 @@ pub(super) fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlue
         Page::Materials => {
             let f = style.finishes[coat.surface as usize];
             materials(l, y, &coat, false, Some(coat.surface));
-            caption(l, 30., y + 193., 263., 22., coat.surface.label());
+            l.label([30., y + 193., 263., 22.], coat.surface.label());
             for (i, (name, key, v)) in [
                 ("Texture size", Size, f.size),
                 ("Depth", Depth, f.depth),
@@ -333,12 +226,8 @@ pub(super) fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlue
                     paint_cmd(Paint::Adjust(key, 1)),
                 );
             }
-            l.add(
-                30.,
-                y + 413.,
-                263.,
-                32.,
-                Shape::Tile,
+            l.tile(
+                [30., y + 413., 263., 32.],
                 Art::Label("Reset this material".into()),
                 paint_cmd(Paint::Reset),
                 "Restore original surface settings • Negative wear polishes, positive wear ages",
@@ -347,24 +236,16 @@ pub(super) fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlue
         }
         Page::Patterns => {
             for (i, p) in CoatPattern::ALL.into_iter().enumerate() {
-                l.add(
-                    30. + 67. * (i % 4) as f32,
-                    y + 65. * (i / 4) as f32,
-                    61.,
-                    62.,
-                    Shape::Flat,
+                l.flat(
+                    [30. + 67. * (i % 4) as f32, y + 65. * (i / 4) as f32, 61., 62.],
                     Art::Pattern(p, [coat.primary_rgb, coat.secondary_rgb, coat.accent_rgb]),
                     Act::SetPattern(p),
                     p.label(),
                     coat.pattern == p,
                 );
             }
-            l.add(
-                30.,
-                y + 132.,
-                263.,
-                35.,
-                Shape::Tile,
+            l.tile(
+                [30., y + 132., 263., 35.],
                 Art::Label("Natural markings".into()),
                 paint_cmd(Paint::Anatomy),
                 "Dark back, eye masks, ear and limb shading, pale belly",
@@ -387,36 +268,18 @@ pub(super) fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlue
                     paint_cmd(Paint::Adjust(key, 1)),
                 );
             }
-            adjust(
-                l,
-                y + 287.,
-                "Density",
-                format!("{:.0}%", coat.marking_density * 100.),
-                Act::AdjustDensity(-0.08),
-                Act::AdjustDensity(0.08),
-            );
-            adjust(
-                l,
-                y + 325.,
-                "Belly",
-                format!("{:.0}%", coat.belly_patch * 100.),
-                Act::AdjustBellyPatch(-0.08),
-                Act::AdjustBellyPatch(0.08),
-            );
-            adjust(
-                l,
-                y + 363.,
-                "Fur length",
-                format!("{:.0}%", coat.fur_fluff * 100.),
-                Act::AdjustFluff(-0.08),
-                Act::AdjustFluff(0.08),
-            );
-            l.add(
-                30.,
-                y + 405.,
-                263.,
-                35.,
-                Shape::Tile,
+            for (i, (name, pct, minus, plus)) in [
+                ("Density", coat.marking_density, Act::AdjustDensity(-0.08), Act::AdjustDensity(0.08)),
+                ("Belly", coat.belly_patch, Act::AdjustBellyPatch(-0.08), Act::AdjustBellyPatch(0.08)),
+                ("Fur length", coat.fur_fluff, Act::AdjustFluff(-0.08), Act::AdjustFluff(0.08)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                adjust(l, y + 287. + 38. * i as f32, name, format!("{:.0}%", pct * 100.), minus, plus);
+            }
+            l.tile(
+                [30., y + 405., 263., 35.],
                 Art::Label("Toggle pale belly".into()),
                 Act::ToggleWhiteBelly,
                 "Toggle belly marking",
@@ -433,46 +296,24 @@ pub(super) fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlue
             .into_iter()
             .enumerate()
             {
-                l.add(
-                    30. + 89. * i as f32,
-                    y,
-                    85.,
-                    36.,
-                    Shape::Tile,
-                    Art::Label(label.into()),
-                    paint_cmd(cmd),
-                    label,
-                    active,
-                );
+                l.tile([30. + 89. * i as f32, y, 85., 36.], Art::Label(label.into()), paint_cmd(cmd), label, active);
             }
-            l.add(
-                32.,
-                y + 42.,
-                74.,
-                44.,
-                Shape::Tile,
+            l.tile(
+                [32., y + 42., 74., 44.],
                 Art::Swatch(t.paint),
                 paint_cmd(Paint::Page(Page::Colors)),
                 "Choose brush or gradient start color",
                 false,
             );
-            l.add(
-                113.,
-                y + 42.,
-                92.,
-                44.,
-                Shape::Flat,
+            l.flat(
+                [113., y + 42., 92., 44.],
                 Art::Label("Swap".into()),
                 paint_cmd(Paint::Swap),
                 "Swap the two gradient colors",
                 false,
             );
-            l.add(
-                213.,
-                y + 42.,
-                74.,
-                44.,
-                Shape::Tile,
+            l.tile(
+                [213., y + 42., 74., 44.],
                 Art::Swatch(k.end),
                 paint_cmd(Paint::Swap),
                 "Swap colors, then edit the first color",
@@ -502,24 +343,16 @@ pub(super) fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlue
             }
             if material.is_some() {
                 materials(l, y + 244., &coat, true, material);
-                l.add(
-                    30.,
-                    y + 422.,
-                    263.,
-                    25.,
-                    Shape::Flat,
+                l.flat(
+                    [30., y + 422., 263., 25.],
                     Art::Label("Return to color brush".into()),
                     tool(Cmd::Brush(Some(BrushKind::Color))),
                     "Paint colors again",
                     false,
                 );
             } else {
-                l.add(
-                    30.,
-                    y + 245.,
-                    263.,
-                    40.,
-                    Shape::Tile,
+                l.tile(
+                    [30., y + 245., 263., 40.],
                     Art::Label("Paint a material".into()),
                     paint_cmd(Paint::Material(coat.surface)),
                     "Choose a texture to brush onto the body",
@@ -531,15 +364,11 @@ pub(super) fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlue
     }
     if k.page == Page::Patterns {
         let x = l.w - 323.;
-        l.panel(x, top, 216., 245.);
-        caption(l, x + 10., top + 6., 196., 32., "Coat presets");
+        l.panel([x, top, 216., 245.]);
+        l.label([x + 10., top + 6., 196., 32.], "Coat presets");
         for (i, theme) in COAT_THEMES.iter().enumerate() {
-            l.add(
-                x + 10. + 50. * (i % 4) as f32,
-                top + 44. + 63. * (i / 4) as f32,
-                47.,
-                55.,
-                Shape::Flat,
+            l.flat(
+                [x + 10. + 50. * (i % 4) as f32, top + 44. + 63. * (i / 4) as f32, 47., 55.],
                 Art::Ball(i),
                 Act::ApplyTheme(i),
                 theme.label,
@@ -552,12 +381,8 @@ pub(super) fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlue
     if t.shelf.game.is_none() && !t.part_paint && t.brush.is_none() {
         book(l, top + 254., state, bp);
     }
-    l.add(
-        l.w - 312.,
-        top + 508.,
-        195.,
-        39.,
-        Shape::Tile,
+    l.tile(
+        [l.w - 312., top + 508., 195., 39.],
         Art::Label("Neutral daylight".into()),
         paint_cmd(Paint::Daylight),
         "Compare colors under white lights",
@@ -577,13 +402,13 @@ pub(super) fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlue
     ] {
         tools.push((icon, tool(Cmd::Brush(Some(kind))), tip, t.brush == Some(kind)));
     }
-    tools.push(("mirror", tool(Cmd::StampPair), "Mirror brush strokes", t.brush_pair));
-    let clear = if t.part_paint {
+    let clear_tip = if t.part_paint {
         "Reset the selected part’s color and texture"
     } else {
         "Clear only the selected paint layer"
     };
-    tools.push(("clear", tool(Cmd::ClearPaint), clear, false));
+    tools.push(("mirror", tool(Cmd::StampPair), "Mirror brush strokes", t.brush_pair));
+    tools.push(("clear", tool(Cmd::ClearPaint), clear_tip, false));
     l.rail(tools);
     let sample_tip = if t.part_paint {
         "Pick a color from the creature for the selected part"
@@ -602,7 +427,7 @@ pub(super) fn paint(l: &mut Rail, y: f32, state: &StudioState, bp: &CreatureBlue
     .enumerate()
     {
         if i < 2 || t.brush.is_some() {
-            l.add(20. + 70. * i as f32, l.h - 80., 58., 58., Shape::Button, Art::Glyph(name), tool(cmd), tip, active);
+            l.add([20. + 70. * i as f32, l.h - 80., 58., 58.], Shape::Button, Art::Glyph(name), tool(cmd), tip, active);
         }
     }
 }

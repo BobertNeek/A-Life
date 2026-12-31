@@ -56,7 +56,9 @@ fn decode(bytes: &[u8]) -> Result<Image, TextureError> {
 
 #[test]
 fn bevy_decodes_zstd_supercompressed_ktx2_pixels() {
-    let mut mip = zstd::encode_all(PIXELS.as_slice(), 0).unwrap();
+    // Valid 25-byte Zstandard frame with 1 raw block containing PIXELS (16 bytes).
+    let mut mip = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, PIXELS.len() as u8, 0x81, 0x00, 0x00];
+    mip.extend_from_slice(&PIXELS);
     let image = decode(&ktx2_with_zstd_mip(&mip)).unwrap();
     assert_eq!(image.data.as_deref(), Some(PIXELS.as_slice()));
     assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba8Unorm);

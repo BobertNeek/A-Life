@@ -655,11 +655,72 @@ fn validate_slice_a_slot(slot_index:u32, header:GpuPerceptionHeader) -> bool {
     && learning.replay_plan_identity_offset == extension.replay_plan_identity_offset;
 }
 
+// The optional N4096 research row appends maturation and one one-hot
+// nibble per GPU-local synapse. All ordinary rows retain their original ABI.
+override selective_plasticity_enabled:bool = false;
+const STRATUM_PROTECTED:u32 = 1u;
+const STRATUM_INHERITED:u32 = 2u;
+const STRATUM_RESERVE:u32 = 4u;
+const STRATUM_INVALID:u32 = 8u;
+
+fn plasticity_stratum(brain:GpuBrainSlotRecord, synapse:u32, base:u32) -> u32 {
+  if (!selective_plasticity_enabled || brain.class_id != 4u) { return 0u; }
+  let limit = arrayLength(&frame_payload_words);
+  if (base >= limit) { return STRATUM_INVALID; }
+  let header = frame_payload_words[base];
+  let tag = header & 0xffff0000u;
+  if (tag == 0u) { return 0u; }
+  let routes = header & 0xffffu;
+  let size = 6u + 2u*routes;
+  if (tag != 0x51530000u || brain.neuron_count != 4096u || brain.synapse_count != 65536u
+      || brain.recurrent_synapse_count != 49152u || synapse >= brain.synapse_count
+      || routes == 0u || routes != load_state_u32(brain.extension_record_offset+1u)
+      || size+8193u > limit-base || frame_payload_words[base+size] > 0x3f800000u) {
+    return STRATUM_INVALID;
+  }
+  let packed = frame_payload_words[base+size+1u+synapse/8u];
+  let mode = (packed >> ((synapse%8u)*4u)) & 15u;
+  if (mode != STRATUM_PROTECTED && mode != STRATUM_INHERITED && mode != STRATUM_RESERVE) {
+    return STRATUM_INVALID;
+  }
+  if (synapse < brain.recurrent_synapse_count) {
+    let route = immutable_plan_words[brain.route_indices_offset + synapse];
+    if (route >= routes) { return STRATUM_INVALID; }
+    let factor = frame_payload_words[base+4u+route];
+    if (factor < 0x3f800000u || factor > 0x40000000u) { return STRATUM_INVALID; }
+  }
+  return mode;
+}
+
+fn valid_plasticity_chemistry(appetitive:f32, aversive:f32) -> bool {
+  return (bitcast<u32>(appetitive) & 0x7fffffffu) <= 0x3f800000u
+      && (bitcast<u32>(aversive) & 0x7fffffffu) <= 0x3f800000u;
+}
+
+// Only recruited recurrent reserve gets extra chemical sensitivity. Keep
+// receptor cancellation, sign and zero credit, including for normalization.
+// The original signed projection still supplies the learning direction.
+fn selective_third_factor(brain:GpuBrainSlotRecord, synapse:u32, base:u32, mode:u32,
+    receptor:GpuPlasticityReceptorRecord, appetitive:f32, aversive:f32, projected:f32) -> f32 {
+  if (!selective_plasticity_enabled || mode != STRATUM_RESERVE || synapse >= brain.recurrent_synapse_count) { return projected; }
+  let a = receptor.receptor_weights[6];
+  let b = receptor.receptor_weights[7];
+  let sensitivity = abs(a)+abs(b);
+  if (sensitivity == 0.0) { return projected; }
+  let routes = frame_payload_words[base] & 0xffffu;
+  let route = immutable_plan_words[brain.route_indices_offset + synapse];
+  let bias = bitcast<f32>(frame_payload_words[base+4u+route])-1.0;
+  let maturity = bitcast<f32>(frame_payload_words[base+6u+2u*routes]);
+  let chemistry = min(abs(a*appetitive+b*aversive)/sensitivity,1.0);
+  return clamp(projected*(1.0+bias*(1.0-maturity)*chemistry),-1.0,1.0);
+}
+
 // Submission-local current-age modulation; immutable receptor rows remain shared.
 // Decoder scales are already capped. Fixed recurrent rates stay zero.
 fn developmental_plasticity_rate(brain:GpuBrainSlotRecord, local_synapse:u32,
     rate:f32, ceiling_lane:u32, payload_base:u32) -> f32 {
-  let route_count = frame_payload_words[payload_base];
+  let raw_count = frame_payload_words[payload_base];
+  let route_count = select(raw_count,raw_count & 0xffffu,selective_plasticity_enabled);
   if (route_count == 0u) { return rate; }
   let gains = payload_base + 4u + route_count;
   var capped = rate;

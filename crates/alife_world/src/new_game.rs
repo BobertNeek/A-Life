@@ -1,12 +1,11 @@
 use alife_core::{
-    BrainCapacityClass, BrainScaleTier, FoundationGeneticIdentity, FoundationWeightAsset, GenomeId, LineageId,
-    OrganismId, ScaffoldContractError, SensorProfile, Tick, Vec3f, WorldEntityId,
+    BrainCapacityClass, BrainScaleTier, ContractError, ContractResult, FoundationGeneticIdentity,
+    FoundationWeightAsset, GenomeId, LineageId, OrganismId, SensorProfile, Tick, Vec3f, WorldEntityId,
 };
 
 use crate::{
-    CreatureAppearanceGenome, CreatureMindSaveSummary, CreatureSaveState, EcologyZoneId, HabitatAuthority, HabitatId,
-    HeadlessWorld, LearningTraceSaveSummary, PortableAssetDigest, TerrainZone, TerrainZoneKind, WeightLayerSaveSummary,
-    WorldEditorSpawnSpec, WorldObjectKind, WorldOrganismRecord,
+    CreatureAppearanceGenome, CreatureSaveState, EcologyZoneId, HabitatAuthority, HabitatId, HeadlessWorld,
+    TerrainZone, TerrainZoneKind, WorldEditorSpawnSpec, WorldObjectKind, WorldOrganismRecord,
 };
 
 pub const PHASE3_NEW_GAME_SCHEMA_VERSION: u16 = 1;
@@ -19,8 +18,6 @@ pub const RENDERED_PERFORMANCE_MAX_POPULATION: u16 = 50;
 pub struct CanonicalNewGameConfig {
     pub schema_version: u16,
     pub world_seed: u64,
-    /// Defaults to world_seed; explicit candidate cohorts may keep one
-    /// inherited graph while varying the world's deterministic seed.
     pub founder_seed_base: u64,
     pub founder_count: u16,
     pub brain_class: BrainScaleTier,
@@ -28,15 +25,15 @@ pub struct CanonicalNewGameConfig {
 }
 
 impl CanonicalNewGameConfig {
-    pub fn phase3(world_seed: u64, founder_count: u16) -> Result<Self, ScaffoldContractError> {
+    pub fn phase3(world_seed: u64, founder_count: u16) -> ContractResult<Self> {
         Self::with_population_limit(world_seed, founder_count, PHASE3_MAX_POPULATION)
     }
-    pub fn rendered_performance(world_seed: u64, founder_count: u16) -> Result<Self, ScaffoldContractError> {
+    pub fn rendered_performance(world_seed: u64, founder_count: u16) -> ContractResult<Self> {
         Self::with_population_limit(world_seed, founder_count, RENDERED_PERFORMANCE_MAX_POPULATION)
     }
-    fn with_population_limit(world_seed: u64, founder_count: u16, maximum: u16) -> Result<Self, ScaffoldContractError> {
+    fn with_population_limit(world_seed: u64, founder_count: u16, maximum: u16) -> ContractResult<Self> {
         if world_seed == 0 || !(PHASE3_MIN_POPULATION..=maximum).contains(&founder_count) {
-            return Err(ScaffoldContractError::InvalidId);
+            return Err(ContractError::InvalidId);
         }
         Ok(Self {
             schema_version: PHASE3_NEW_GAME_SCHEMA_VERSION,
@@ -76,17 +73,22 @@ pub struct CanonicalNewGame {
 pub fn create_canonical_new_game(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
+) -> ContractResult<CanonicalNewGame> {
     validate_phase3_inputs(config, foundation)?;
-    create_new_game_inner(config, foundation, None, false)
+    create_new_game_inner(
+        config,
+        foundation,
+        None,
+        config.brain_class == BrainScaleTier::Standard2048,
+        FoundingBreedPlan::None,
+    )
 }
 
-/// Isolated renderer load fixture using ordinary, independently admitted founders.
-pub fn create_canonical_render_benchmark(world_seed: u64) -> Result<CanonicalNewGame, ScaffoldContractError> {
+pub fn create_canonical_render_benchmark(world_seed: u64) -> ContractResult<CanonicalNewGame> {
     let mut config = CanonicalNewGameConfig::phase3(world_seed, PHASE3_DEFAULT_POPULATION)?;
     config.founder_count = 50;
     let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
-    create_new_game_inner(&config, &foundation, None, false)
+    create_new_game_inner(&config, &foundation, None, false, FoundingBreedPlan::None)
 }
 
 #[cfg(test)]
@@ -95,87 +97,21 @@ fn renderer_benchmark_has_fifty_separately_registered_nursery_residents() {
     let mut game = create_canonical_render_benchmark(9399).unwrap();
     game.world.enable_island_v2_for_new_game().unwrap();
     game.world.validate_organism_bindings().unwrap();
-    assert_eq!(game.creatures.len(), 50);
-    assert_eq!(game.world.organism_registry().len(), 50);
+    assert_eq!((game.creatures.len(), game.world.organism_registry().len()), (50, 50));
     assert!(CanonicalNewGameConfig::phase3(9399, 50).is_err());
 }
 
-/// Fresh opt-in physiology fixture. This does not admit a new neural action or
-/// alter any existing founder, saved phenotype, acquired state or default recipe.
-pub fn create_canonical_new_game_with_awake_rest_research_v1(
-    config: &CanonicalNewGameConfig,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
-    validate_phase3_inputs(config, &foundation)?;
-    create_new_game_with_identity_and_research(
-        config,
-        &foundation,
-        None,
-        false,
-        1,
-        FreshRecoveryResearch::AwakeRestV1,
-        None,
-        false,
-        FoundingBreedPlan::None,
-    )
-}
-
-/// Fresh opt-in body-rate study with the existing awake-rest mechanism. Ordinary
-/// births and loaded creatures retain their exact inherited chemistry and clocks.
-pub fn create_canonical_new_game_with_recovery_timescale_research_v1(
-    config: &CanonicalNewGameConfig,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
-    validate_phase3_inputs(config, &foundation)?;
-    create_new_game_with_identity_and_research(
-        config,
-        &foundation,
-        None,
-        false,
-        1,
-        FreshRecoveryResearch::TimescaleV1,
-        None,
-        false,
-        FoundingBreedPlan::None,
-    )
-}
-
-/// First-class fresh `Standard2048` sanctuary using the promoted built-in
-/// `N2048` foundation asset without attaching an external candidate blob to
-/// genomes. Founders and offspring compile natively from `builtin_n2048_v1`.
 pub fn create_canonical_new_game_builtin_n2048(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
+) -> ContractResult<CanonicalNewGame> {
     validate_builtin_n2048_inputs(config, foundation)?;
-    create_new_game_with_identity_and_research(
-        config,
-        foundation,
-        None,
-        false,
-        1,
-        FreshRecoveryResearch::None,
-        None,
-        false,
-        FoundingBreedPlan::None,
-    )
+    create_new_game_inner(config, foundation, None, false, FoundingBreedPlan::None)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FreshRecoveryResearch {
-    None,
-    AwakeRestV1,
-    TimescaleV1,
-}
-
-/// Distinct pre-release founding breeds that share the exact same trained
-/// `Standard2048` brain while expressing different chemistry, temperament,
-/// appearance hue, and heritable kin scent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FoundingChemistryBreed {
-    /// Warm, social, calmer baseline settlers (terracotta palette, Hearthkin scent).
     Hearthkin,
-    /// Alert, curious, independent foragers (sage-teal palette, Bramblekin scent).
     Bramblekin,
 }
 
@@ -186,14 +122,12 @@ impl FoundingChemistryBreed {
             Self::Bramblekin => "Bramblekin",
         }
     }
-
     pub const fn kin_scent_signature(self) -> [f32; alife_core::KIN_SCENT_CHANNELS] {
         match self {
             Self::Hearthkin => [0.88, 0.84, 0.16, 0.18],
             Self::Bramblekin => [0.16, 0.18, 0.88, 0.84],
         }
     }
-
     pub fn lineage_id(self, world_seed: u64) -> LineageId {
         let salt = match self {
             Self::Hearthkin => 0x4845_4152_5448_0001_u64,
@@ -204,40 +138,35 @@ impl FoundingChemistryBreed {
     }
 }
 
-/// How a fresh sanctuary assigns founding chemistry breeds across slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FoundingBreedPlan {
-    /// Legacy/benchmark default: ordinary un-differentiated founders, no kin scent.
     #[default]
     None,
-    /// Default player sanctuary: two rival founding clans (`Hearthkin` & `Bramblekin`)
-    /// sharing the exact same trained `Standard2048` brain, with opposite-sex pairs
-    /// in both clans when `founder_count >= 4`.
     RivalLineages,
-    /// Single chemistry breed across all founders.
     Single(FoundingChemistryBreed),
 }
 
 impl FoundingBreedPlan {
     pub fn breed_for_slot(self, slot: u16) -> Option<FoundingChemistryBreed> {
+        use FoundingChemistryBreed::*;
         match self {
             Self::None => None,
             Self::Single(breed) => Some(breed),
             Self::RivalLineages => Some(match slot {
-                0 | 1 => FoundingChemistryBreed::Hearthkin,
-                2 | 3 => FoundingChemistryBreed::Bramblekin,
+                0 | 1 => Hearthkin,
+                2 | 3 => Bramblekin,
                 4..=7 => {
-                    if slot % 2 == 0 {
-                        FoundingChemistryBreed::Hearthkin
+                    if slot.is_multiple_of(2) {
+                        Hearthkin
                     } else {
-                        FoundingChemistryBreed::Bramblekin
+                        Bramblekin
                     }
                 }
                 _ => {
-                    if (slot / 2) % 2 == 0 {
-                        FoundingChemistryBreed::Hearthkin
+                    if (slot / 2).is_multiple_of(2) {
+                        Hearthkin
                     } else {
-                        FoundingChemistryBreed::Bramblekin
+                        Bramblekin
                     }
                 }
             }),
@@ -245,101 +174,73 @@ impl FoundingBreedPlan {
     }
 }
 
-/// Apply a chemistry-driven founding breed onto a founder genome without altering
-/// its brain architecture, weights, sleep trigger, or inherited wiring.
 pub fn apply_founding_chemistry_breed(
     genome: &mut alife_core::CreatureGenome,
     breed: FoundingChemistryBreed,
     world_seed: u64,
-) -> Result<(), ScaffoldContractError> {
+) -> ContractResult<()> {
     use alife_core::{ContinuousLocus, KinScentLoci};
     genome.lineage_id = breed.lineage_id(world_seed);
-    match breed {
-        FoundingChemistryBreed::Hearthkin => {
-            genome.chemistry.stress_baseline = ContinuousLocus::mean(0.16, 0.22)?;
-            genome.chemistry.reward_sensitivity = ContinuousLocus::mean(0.66, 0.74)?;
-            genome.chemistry.bonding_sensitivity = ContinuousLocus::mean(0.72, 0.80)?;
-            genome.chemistry.hormone_production = ContinuousLocus::mean(0.44, 0.52)?;
-            genome.chemistry.hunger_threshold = ContinuousLocus::mean(0.40, 0.46)?;
-            genome.predisposition.social_attention = ContinuousLocus::mean(0.72, 0.80)?;
-            genome.predisposition.novelty_bias = ContinuousLocus::mean(0.36, 0.44)?;
-            genome.body.appearance_hue = ContinuousLocus::mean(0.08, 0.14)?;
-        }
-        FoundingChemistryBreed::Bramblekin => {
-            genome.chemistry.stress_baseline = ContinuousLocus::mean(0.34, 0.42)?;
-            genome.chemistry.reward_sensitivity = ContinuousLocus::mean(0.48, 0.56)?;
-            genome.chemistry.bonding_sensitivity = ContinuousLocus::mean(0.34, 0.42)?;
-            genome.chemistry.hormone_production = ContinuousLocus::mean(0.58, 0.66)?;
-            genome.chemistry.hunger_threshold = ContinuousLocus::mean(0.50, 0.56)?;
-            genome.predisposition.social_attention = ContinuousLocus::mean(0.36, 0.44)?;
-            genome.predisposition.novelty_bias = ContinuousLocus::mean(0.66, 0.74)?;
-            genome.body.appearance_hue = ContinuousLocus::mean(0.46, 0.54)?;
-        }
-    }
+    let [stress, reward, bonding, hormone, hunger, social, novelty, hue] = match breed {
+        FoundingChemistryBreed::Hearthkin => [
+            (0.16, 0.22),
+            (0.66, 0.74),
+            (0.72, 0.80),
+            (0.44, 0.52),
+            (0.40, 0.46),
+            (0.72, 0.80),
+            (0.36, 0.44),
+            (0.08, 0.14),
+        ],
+        FoundingChemistryBreed::Bramblekin => [
+            (0.34, 0.42),
+            (0.48, 0.56),
+            (0.34, 0.42),
+            (0.58, 0.66),
+            (0.50, 0.56),
+            (0.36, 0.44),
+            (0.66, 0.74),
+            (0.46, 0.54),
+        ],
+    };
+    genome.chemistry.stress_baseline = ContinuousLocus::mean(stress.0, stress.1)?;
+    genome.chemistry.reward_sensitivity = ContinuousLocus::mean(reward.0, reward.1)?;
+    genome.chemistry.bonding_sensitivity = ContinuousLocus::mean(bonding.0, bonding.1)?;
+    genome.chemistry.hormone_production = ContinuousLocus::mean(hormone.0, hormone.1)?;
+    genome.chemistry.hunger_threshold = ContinuousLocus::mean(hunger.0, hunger.1)?;
+    genome.predisposition.social_attention = ContinuousLocus::mean(social.0, social.1)?;
+    genome.predisposition.novelty_bias = ContinuousLocus::mean(novelty.0, novelty.1)?;
+    genome.body.appearance_hue = ContinuousLocus::mean(hue.0, hue.1)?;
     genome.kin_scent = Some(KinScentLoci::homozygous(breed.kin_scent_signature())?);
     Ok(())
-}
-
-/// Explicit N2048 experiment using the same ecology and inherited physiology.
-/// The asset remains bound into each genome for archive and exact restore.
-pub fn create_canonical_new_game_with_n2048_experimental_candidate(
-    config: &CanonicalNewGameConfig,
-    foundation: &FoundationWeightAsset,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    if !foundation.is_n2048_experimental_graph() {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
-    create_n2048_candidate_inner(config, foundation)
 }
 
 pub fn create_canonical_new_game_with_n2048_candidate(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    if foundation.is_n2048_experimental_graph() {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
-    create_n2048_candidate_inner(config, foundation)
-}
-
-/// Start new lives with the input coordinates that the trained weights learned.
-/// The checkpoint's personal experience and body state stay with its owner.
-pub fn create_canonical_new_game_with_n2048_checkpoint(
-    config: &CanonicalNewGameConfig,
-    inputs: &alife_core::PhenotypeCompilerInputs,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    create_canonical_new_game_with_n2048_germline(config, inputs, None, None)
+) -> ContractResult<CanonicalNewGame> {
+    validate_n2048_inputs(config, foundation)?;
+    create_new_game_inner(config, foundation, None, true, FoundingBreedPlan::None)
 }
 
 #[derive(Clone, Copy)]
 struct CheckpointBrain<'a> {
     source: &'a alife_core::BrainGenome,
     donor: Option<&'a alife_core::CreatureGenome>,
-    wiring: Option<&'a alife_core::dendritic::InheritedNeuralWiring>,
+    wiring: Option<&'a std::sync::Arc<alife_core::dendritic::InheritedNeuralWiring>>,
 }
 
 impl CheckpointBrain<'_> {
-    fn bind(
-        self,
-        mut genome: alife_core::CreatureGenome,
-        foundation: &FoundationWeightAsset,
-    ) -> Result<alife_core::CreatureGenome, ScaffoldContractError> {
+    fn bind(self, mut genome: alife_core::CreatureGenome) -> ContractResult<alife_core::CreatureGenome> {
         let Self { source, donor, wiring } = self;
-        if source.brain_class_id != BrainCapacityClass::N2048_ID {
-            return Err(ScaffoldContractError::IncompatibleGeneticClass);
-        }
-        if !foundation.is_n2048_experimental_graph() {
-            genome.n2048_sensor_layout_seed = Some(source.seeds.sensor_layout_seed);
-        }
+        bail_if!(source.brain_class_id != BrainCapacityClass::N2048_ID, ContractError::IncompatibleGeneticClass);
+        genome.n2048_sensor_layout_seed = Some(source.seeds.sensor_layout_seed);
         if let Some(donor) = donor {
             inherit_brain_loci(&mut genome, donor);
         } else {
             genome.brain.inherit_allocation(source.neural_allocation)?;
             genome.inherit_receptor_counts(&source.sensor_layout)?;
-            // Preserve the ordinary two founder copies when they already
-            // express the requested value. An expressed-only handoff
-            // cannot tell us which other allele combinations produced it.
-            let set = |gene: &mut alife_core::ContinuousLocus, value: f32| -> Result<(), ScaffoldContractError> {
+            let set = |gene: &mut alife_core::ContinuousLocus, value: f32| -> ContractResult<()> {
                 if gene.expressed()? != value {
                     *gene = alife_core::ContinuousLocus::mean(value, value)?;
                 }
@@ -367,27 +268,28 @@ impl CheckpointBrain<'_> {
         }
         let inherited = &mut genome.brain.construction;
         let count = wiring.map_or(0, |w| w.dendritic_branches.branches().len());
-        inherited.n2048_germline_branches =
-            Some(u16::try_from(count).map_err(|_| ScaffoldContractError::PhenotypeCompile)?);
-        inherited.inherited_wiring = wiring.cloned().map(std::sync::Arc::new);
+        inherited.n2048_germline_branches = Some(u16::try_from(count).map_err(|_| ContractError::PhenotypeCompile)?);
+        inherited.inherited_wiring = wiring.cloned();
         genome.bind_newborn_foundation()
     }
 }
 
-/// Preserve both homologs when the donor is available. Older checkpoints may
-/// only supply expressed compiler inputs and a separate V11 wiring asset.
 pub fn create_canonical_new_game_with_n2048_germline(
     config: &CanonicalNewGameConfig,
     inputs: &alife_core::PhenotypeCompilerInputs,
     donor: Option<&alife_core::CreatureGenome>,
     wiring: Option<&alife_core::dendritic::InheritedNeuralWiring>,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    create_canonical_new_game_with_n2048_germline_and_breeds(config, inputs, donor, wiring, FoundingBreedPlan::None, false)
+) -> ContractResult<CanonicalNewGame> {
+    create_canonical_new_game_with_n2048_germline_and_breeds(
+        config,
+        inputs,
+        donor,
+        wiring,
+        FoundingBreedPlan::None,
+        false,
+    )
 }
 
-/// Start a certified `Standard2048` sanctuary (or rendered performance cohort)
-/// sharing the exact same trained germline brain while optionally differentiating
-/// founders into chemistry-driven rival lineages (`Hearthkin` & `Bramblekin`).
 pub fn create_canonical_new_game_with_n2048_germline_and_breeds(
     config: &CanonicalNewGameConfig,
     inputs: &alife_core::PhenotypeCompilerInputs,
@@ -395,101 +297,76 @@ pub fn create_canonical_new_game_with_n2048_germline_and_breeds(
     wiring: Option<&alife_core::dendritic::InheritedNeuralWiring>,
     breeds: FoundingBreedPlan,
     rendered_cohort: bool,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    let foundation = inputs.n2048_candidate_asset().ok_or(ScaffoldContractError::PhenotypeCompile)?;
+) -> ContractResult<CanonicalNewGame> {
+    let foundation = inputs.n2048_candidate_asset().ok_or(ContractError::PhenotypeCompile)?;
     if rendered_cohort {
         CanonicalNewGameConfig::rendered_performance(config.world_seed, config.founder_count)?;
-        let single = CanonicalNewGameConfig { founder_count: 1, ..*config };
-        validate_n2048_inputs(&single, foundation)?;
+        validate_n2048_inputs(&CanonicalNewGameConfig { founder_count: 1, ..*config }, foundation)?;
     } else {
         validate_n2048_inputs(config, foundation)?;
     }
     let source = inputs.genome();
-    let wiring = source.inherited_wiring.as_deref().or(wiring);
     if let Some(donor) = donor {
-        if donor.express()?.brain_genome != *source {
-            return Err(ScaffoldContractError::IncompatibleGeneticClass);
-        }
+        bail_if!(donor.express()?.brain_genome != *source, ContractError::IncompatibleGeneticClass);
     }
-    create_new_game_with_identity_and_research(
+    let wiring = source.inherited_wiring.as_deref().or(wiring).cloned().map(std::sync::Arc::new);
+    create_new_game_inner(
         config,
         foundation,
-        None,
-        false,
-        1,
-        FreshRecoveryResearch::None,
-        Some(CheckpointBrain { source, donor, wiring }),
+        Some(CheckpointBrain { source, donor, wiring: wiring.as_ref() }),
         true,
         breeds,
     )
 }
 
-fn create_n2048_candidate_inner(
-    config: &CanonicalNewGameConfig,
-    foundation: &FoundationWeightAsset,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    validate_n2048_inputs(config, foundation)?;
-    create_new_game_inner(config, foundation, None, false)
-}
-
 fn validate_builtin_n2048_inputs(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
-) -> Result<(), ScaffoldContractError> {
+) -> ContractResult<()> {
     let mut expected = CanonicalNewGameConfig::phase3(config.world_seed, config.founder_count)?;
     expected.brain_class = BrainScaleTier::Standard2048;
     expected.founder_seed_base = config.founder_seed_base;
     expected.sensor_profile = config.sensor_profile;
     let builtin = FoundationWeightAsset::builtin_n2048_v1(config.sensor_profile)?;
-    if config.founder_seed_base == 0
-        || *config != expected
-        || foundation.is_n2048_experimental_graph()
-        || foundation.manifest().capacity_class_id() != BrainCapacityClass::N2048_ID
-        || foundation != &builtin
-    {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
+    bail_if!(
+        config.founder_seed_base == 0
+            || *config != expected
+            || foundation.manifest().capacity_class_id() != BrainCapacityClass::N2048_ID
+            || foundation != &builtin,
+        ContractError::PhenotypeCompile
+    );
     foundation.encode_canonical()?;
     Ok(())
 }
 
-fn validate_n2048_inputs(
-    config: &CanonicalNewGameConfig,
-    foundation: &FoundationWeightAsset,
-) -> Result<(), ScaffoldContractError> {
+fn validate_n2048_inputs(config: &CanonicalNewGameConfig, foundation: &FoundationWeightAsset) -> ContractResult<()> {
     let mut expected = CanonicalNewGameConfig::phase3(config.world_seed, config.founder_count)?;
     expected.brain_class = BrainScaleTier::Standard2048;
     expected.founder_seed_base = config.founder_seed_base;
     expected.sensor_profile = foundation.manifest().sensor_profile();
-    if config.founder_seed_base == 0
-        || *config != expected
-        || foundation.manifest().capacity_class_id() != BrainCapacityClass::N2048_ID
-        || foundation.manifest().sensor_profile() != config.sensor_profile
-    {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
+    bail_if!(
+        config.founder_seed_base == 0
+            || *config != expected
+            || foundation.manifest().capacity_class_id() != BrainCapacityClass::N2048_ID
+            || foundation.manifest().sensor_profile() != config.sensor_profile,
+        ContractError::PhenotypeCompile
+    );
     foundation.encode_canonical()?;
     Ok(())
 }
 
-/// Explicit production-rendered workload with ordinary shared ecology and
-/// independently initialized residents. Normal New Game keeps its own cap.
 pub fn create_canonical_rendered_performance_cohort(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
-    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
+) -> ContractResult<CanonicalNewGame> {
     CanonicalNewGameConfig::rendered_performance(config.world_seed, config.founder_count)?;
     let single = CanonicalNewGameConfig { founder_count: 1, ..*config };
     let attach_n2048_candidate = match config.brain_class {
         BrainScaleTier::Nano512 => {
             validate_phase3_inputs(&single, foundation)?;
-            if candidate.is_some_and(|asset| asset.source().sensor_profile() != config.sensor_profile) {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
             false
         }
-        BrainScaleTier::Standard2048 if candidate.is_none() => {
+        BrainScaleTier::Standard2048 => {
             if foundation.manifest().sensor_profile() != config.sensor_profile {
                 validate_builtin_n2048_inputs(&single, foundation)?;
                 false
@@ -498,276 +375,77 @@ pub fn create_canonical_rendered_performance_cohort(
                 true
             }
         }
-        _ => return Err(ScaffoldContractError::PhenotypeCompile),
+        _ => return Err(ContractError::PhenotypeCompile),
     };
-    create_new_game_with_identity_and_research(
-        config,
-        foundation,
-        candidate,
-        false,
-        1,
-        FreshRecoveryResearch::None,
-        None,
-        attach_n2048_candidate,
-        FoundingBreedPlan::None,
-    )
-}
-
-/// Explicit offline group of fifty newborns sharing one inherited neural policy.
-/// Each has a distinct organism/body/chemistry/memory identity. The ordinary
-/// New Game population limit is unchanged; this is a training admission only.
-pub fn create_canonical_foundation_training_group(
-    world_seed: u64,
-    founder_seed_base: u64,
-    foundation: &FoundationWeightAsset,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    let mut config = CanonicalNewGameConfig::phase3(world_seed, 1)?;
-    if foundation.is_n2048_experimental_graph()
-        || founder_seed_base == 0
-        || foundation.manifest().capacity_class_id() != BrainCapacityClass::N2048_ID
-    {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
-    foundation.encode_canonical()?;
-    config.founder_count = 50;
-    config.founder_seed_base = founder_seed_base;
-    config.brain_class = BrainScaleTier::Standard2048;
-    config.sensor_profile = foundation.manifest().sensor_profile();
-    create_new_game_inner(&config, foundation, None, true)
-}
-
-/// Explicit experimental founder: candidate cognition and inherited pain sensing
-/// from birth. This does not change builtin admission or copy acquired state.
-pub fn create_canonical_new_game_with_nociceptive_candidate(
-    config: &CanonicalNewGameConfig,
-    candidate: &alife_core::Nano512ActionCreditCandidateV2,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
-    validate_phase3_inputs(config, &foundation)?;
-    if candidate.source().sensor_profile() != config.sensor_profile {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
-    create_new_game_inner(config, &foundation, Some(candidate), false)
+    create_new_game_inner(config, foundation, None, attach_n2048_candidate, FoundingBreedPlan::None)
 }
 
 fn create_new_game_inner(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
-    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
-    training_group: bool,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    create_new_game_with_identity(config, foundation, candidate, training_group, 1)
-}
-
-/// Explicit offline new individual, with the usual newborn biology/ecology.
-/// Identity is allocated by the training lineage owner, never reused from a save.
-pub fn create_canonical_training_new_life(
-    config: &CanonicalNewGameConfig,
-    foundation: &FoundationWeightAsset,
-    organism_id: OrganismId,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    if organism_id.raw() == 0 || config.founder_count != 1 {
-        return Err(ScaffoldContractError::InvalidId);
-    }
-    // Apply the ordinary candidate admission before allocating a new identity.
-    create_canonical_new_game_with_n2048_candidate(config, foundation)?;
-    create_new_game_with_identity(config, foundation, None, false, organism_id.raw())
-}
-
-fn create_new_game_with_identity(
-    config: &CanonicalNewGameConfig,
-    foundation: &FoundationWeightAsset,
-    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
-    training_group: bool,
-    first_organism_id: u64,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    create_new_game_with_identity_and_research(
-        config,
-        foundation,
-        candidate,
-        training_group,
-        first_organism_id,
-        FreshRecoveryResearch::None,
-        None,
-        config.brain_class == BrainScaleTier::Standard2048,
-        FoundingBreedPlan::None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn create_new_game_with_identity_and_research(
-    config: &CanonicalNewGameConfig,
-    foundation: &FoundationWeightAsset,
-    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
-    training_group: bool,
-    first_organism_id: u64,
-    recovery_research: FreshRecoveryResearch,
     checkpoint: Option<CheckpointBrain<'_>>,
     attach_n2048_candidate: bool,
     breeds: FoundingBreedPlan,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
+) -> ContractResult<CanonicalNewGame> {
     let manifest = foundation.manifest();
     let foundation_identity = FoundationGeneticIdentity::new(
         manifest.foundation_id().raw(),
-        u16::try_from(manifest.foundation_version().raw()).map_err(|_| ScaffoldContractError::InvalidId)?,
+        u16::try_from(manifest.foundation_version().raw()).map_err(|_| ContractError::InvalidId)?,
         manifest.compatibility_family_id().raw(),
         config.brain_class.default_class_id(),
     )?;
-    let mut world = HeadlessWorld::new(config.world_seed);
-    let mut habitats = HabitatAuthority::default();
-    let mut creatures: Vec<CreatureSaveState> = Vec::with_capacity(usize::from(config.founder_count));
-    let mut founders = Vec::with_capacity(usize::from(config.founder_count));
+    let (mut world, mut habitats) = (HeadlessWorld::new(config.world_seed), HabitatAuthority::default());
+    let count = usize::from(config.founder_count);
+    let mut slots = Vec::with_capacity(count);
     for slot in 0..config.founder_count {
         let ordinal = u64::from(slot) + 1;
-        let organism_id =
-            OrganismId(first_organism_id.checked_add(u64::from(slot)).ok_or(ScaffoldContractError::InvalidId)?);
+        let organism_id = OrganismId(ordinal);
         let founder_seed = config
             .founder_seed_base
             .checked_mul(16)
-            .and_then(|seed| seed.checked_add(if training_group { 1 } else { ordinal }))
-            .ok_or(ScaffoldContractError::InvalidId)?;
+            .and_then(|s| s.checked_add(ordinal))
+            .ok_or(ContractError::InvalidId)?;
         let world_label = format!("founder-{ordinal:02}");
-        let position = if training_group {
-            Vec3f::new((f32::from(slot % 10) - 4.5) * 24.0, (f32::from(slot / 10) - 2.0) * 24.0, 0.0)
-        } else if config.founder_count > PHASE3_MAX_POPULATION {
-            // Stagger residents for a dense local view, with several out to LOD1
-            // and LOD2 distances. Slot zero remains the Nursery anchor.
-            let col = f32::from(slot % 10);
-            let row = f32::from(slot / 10);
-            let depth = [0., -3.2, -6.4, -32., -88.][usize::from(slot / 10)];
-            Vec3f::new(col * 2.5 - row * 2.0, depth, 0.)
+        let position = if config.founder_count > PHASE3_MAX_POPULATION {
+            let (col, row) = (f32::from(slot % 10), f32::from(slot / 10));
+            Vec3f::new(col * 2.5 - row * 2.0, [0., -3.2, -6.4, -32., -88.][usize::from(slot / 10)], 0.)
         } else {
             founder_position(slot)
         };
-        let mut genome = fresh_founder_genome(founder_seed, foundation_identity)?;
-        if let Some(breed) = breeds.breed_for_slot(slot) {
-            apply_founding_chemistry_breed(&mut genome, breed, config.world_seed)?;
-        }
-        if recovery_research != FreshRecoveryResearch::None {
-            genome.chemistry.graph = genome
-                .chemistry
-                .graph
-                .with_awake_rest_recovery_v1(alife_core::AlleleSide::Maternal)?
-                .with_awake_rest_recovery_v1(alife_core::AlleleSide::Paternal)?;
-        }
-        if recovery_research == FreshRecoveryResearch::TimescaleV1 {
-            genome.chemistry.graph = genome
-                .chemistry
-                .graph
-                .with_recovery_timescale_v1(alife_core::AlleleSide::Maternal)?
-                .with_recovery_timescale_v1(alife_core::AlleleSide::Paternal)?;
-        }
-        if let Some(candidate) = candidate {
-            genome = genome.with_nano512_action_credit_candidate(candidate.clone())?;
-        }
-        if config.brain_class == BrainScaleTier::Standard2048 && attach_n2048_candidate {
-            genome = genome.with_n2048_foundation_candidate(foundation.clone())?;
-            if let Some(origin) = checkpoint {
-                genome = origin.bind(genome, foundation)?;
-            }
-        }
-        let phenotype = genome.express()?;
         let world_entity_id = world.spawn_social_agent(&world_label, organism_id, position, 0.0)?;
-        let mut record = WorldOrganismRecord::newborn(organism_id, world_entity_id, genome, phenotype, Tick::ZERO)
-            .map_err(|_| ScaffoldContractError::InvalidId)?;
-        let mut creature = initial_creature_save(&record, slot, founder_seed, config.brain_class)?;
-        // Give each fresh founder pair a chance to reproduce. The first sex
-        // is seed-derived. Offspring roll independently at conception.
-        if !training_group && slot % 2 == 1 {
-            creature.appearance = creature.appearance.complement_founder(creatures[usize::from(slot - 1)].appearance);
+        slots.push(PreparedFounderSlot { slot, organism_id, founder_seed, world_label, world_entity_id });
+    }
+    let built = build_founder_slots(
+        &slots,
+        config,
+        foundation_identity,
+        foundation,
+        checkpoint,
+        attach_n2048_candidate,
+        breeds,
+    )?;
+    let (mut creatures, mut founders) = (Vec::<CreatureSaveState>::with_capacity(count), Vec::with_capacity(count));
+    for (meta, (mut record, mut creature)) in slots.into_iter().zip(built) {
+        if meta.slot % 2 == 1 {
+            creature.appearance =
+                creature.appearance.complement_founder(creatures[usize::from(meta.slot - 1)].appearance);
         }
         record.birth_appearance = Some(creature.appearance);
-        let receipt = CanonicalFounderReceipt {
-            organism_id,
-            world_entity_id,
+        founders.push(CanonicalFounderReceipt {
+            organism_id: meta.organism_id,
+            world_entity_id: meta.world_entity_id,
             genome_id: record.genome().id,
             lineage_id: record.genome().lineage_id,
-            world_label,
-        };
+            world_label: meta.world_label,
+        });
         world.register_organism_record(record)?;
         habitats
-            .register_creature(organism_id, HabitatId::DEFAULT_WILD, Tick::ZERO)
-            .map_err(|_| ScaffoldContractError::InvalidId)?;
+            .register_creature(meta.organism_id, HabitatId::DEFAULT_WILD, Tick::ZERO)
+            .map_err(|_| ContractError::InvalidId)?;
         creatures.push(creature);
-        founders.push(receipt);
     }
-    world.replace_habitat_authority(habitats).map_err(|_| ScaffoldContractError::InvalidId)?;
+    world.replace_habitat_authority(habitats).map_err(|_| ContractError::InvalidId)?;
     spawn_phase3_ecology(&mut world)?;
-    if training_group {
-        // Ordinary physical walls prevent accidental competition between plots.
-        let mut obstacles = Vec::new();
-        for founder in &founders {
-            let p = world.entity(founder.world_entity_id).ok_or(ScaffoldContractError::InvalidId)?.position;
-            // Terrain admission converts legacy X/Y into grounded X/Z.
-            let (x, z) = (p.x, p.y);
-            obstacles.extend([
-                [x - 8.2, z - 8.2, x - 7.8, z + 8.2, 0.0, 3.0],
-                [x + 7.8, z - 8.2, x + 8.2, z + 8.2, 0.0, 3.0],
-                [x - 8.2, z - 8.2, x + 8.2, z - 7.8, 0.0, 3.0],
-                [x - 8.2, z + 7.8, x + 8.2, z + 8.2, 0.0, 3.0],
-            ]);
-        }
-        world.enable_terrain_for_new_game(
-            crate::WorldTerrain::new(
-                crate::TerrainData {
-                    width: 2,
-                    depth: 2,
-                    origin_x: -256.0,
-                    origin_z: -256.0,
-                    spacing: 512.0,
-                    heights: vec![0.0; 4],
-                    obstacles,
-                    water_level: None,
-                },
-                crate::LocomotionLimits::default(),
-            )?,
-            Vec3f::ZERO,
-        )?;
-        // A shared habitat, with distinct local starting scenes. No success
-        // labels or scores enter perception; all resources are ordinary objects.
-        for founder in &founders {
-            let position = world.entity(founder.world_entity_id).ok_or(ScaffoldContractError::InvalidId)?.position;
-            let angle =
-                ((config.world_seed ^ founder.organism_id.raw().wrapping_mul(0x9e3779b9)) % 6283) as f32 / 1000.0;
-            let distance = 0.6
-                + ((config.world_seed.rotate_left(17) ^ founder.organism_id.raw().wrapping_mul(7919)) % 1800) as f32
-                    / 1000.0;
-            let food = world.editor_spawn_object(WorldEditorSpawnSpec {
-                label: format!("group-food-{}", founder.organism_id.raw()),
-                kind: WorldObjectKind::Food,
-                organism_id: None,
-                position: Vec3f::new(
-                    position.x + distance * angle.cos(),
-                    position.y,
-                    position.z + distance * angle.sin(),
-                ),
-                nutrition: 0.65,
-                hazard_pain: 0.0,
-                radius: 0.45,
-                token_id: None,
-            })?;
-            world
-                .set_food_variety(food, crate::FoodVariety::from_seed(config.world_seed ^ founder.organism_id.raw()))?;
-            if founder.organism_id.raw() % 3 == 0 {
-                world.editor_spawn_object(WorldEditorSpawnSpec {
-                    label: format!("group-hazard-{}", founder.organism_id.raw()),
-                    kind: WorldObjectKind::Hazard,
-                    organism_id: None,
-                    position: Vec3f::new(position.x - angle.sin() * 3.0, 0.0, position.z + angle.cos() * 3.0),
-                    nutrition: 0.0,
-                    hazard_pain: 0.12,
-                    radius: 0.5,
-                    token_id: None,
-                })?;
-            } else {
-                world.spawn_toy(
-                    &format!("group-toy-{}", founder.organism_id.raw()),
-                    Vec3f::new(position.x - angle.cos() * 2.5, 0.0, position.z - angle.sin() * 2.5),
-                    founder.organism_id.raw() % 2 == 0,
-                )?;
-            }
-        }
-    }
     Ok(CanonicalNewGame {
         world,
         creatures,
@@ -780,14 +458,11 @@ fn create_new_game_with_identity_and_research(
     })
 }
 
-/// Canonical first generation, for both a new island and a new Studio family.
 pub(crate) fn fresh_founder_genome(
     seed: u64,
     foundation: FoundationGeneticIdentity,
-) -> Result<alife_core::CreatureGenome, ScaffoldContractError> {
+) -> ContractResult<alife_core::CreatureGenome> {
     let mut genome = alife_core::CreatureGenome::early_mammal_founder(seed, foundation)?;
-    // Founder reserve economics are inherited biology. The allele midpoint
-    // expresses ~1/400 legacy turnover, with ordinary recombination later.
     let turnover_log2 = (1.0_f32 / 400.0).log2();
     genome.body.metabolic_turnover_log2 =
         alife_core::ContinuousLocus::with_bounds(turnover_log2 - 0.1, turnover_log2 + 0.1, -10.0, 0.0, 0.5)?;
@@ -796,15 +471,12 @@ pub(crate) fn fresh_founder_genome(
     Ok(genome)
 }
 
-/// Preserve the neural decoder and receptor layout without transferring
-/// acquired state or the donor's endocrine and social dispositions.
 pub(crate) fn inherit_brain_loci(genome: &mut alife_core::CreatureGenome, donor: &alife_core::CreatureGenome) {
     genome.brain = donor.brain.clone();
     genome.body.sensory_acuity = donor.body.sensory_acuity;
     genome.predisposition.reflex_strength = donor.predisposition.reflex_strength;
     genome.predisposition.food_attraction = donor.predisposition.food_attraction;
     genome.predisposition.hazard_aversion = donor.predisposition.hazard_aversion;
-    // Birth seed selects which homolog supplies linked layouts and decoder policies.
     if (donor.conception_seed ^ genome.conception_seed) & 1 != 0 {
         let c = &mut genome.brain.construction;
         std::mem::swap(&mut c.maternal_architecture, &mut c.paternal_architecture);
@@ -812,30 +484,22 @@ pub(crate) fn inherit_brain_loci(genome: &mut alife_core::CreatureGenome, donor:
     }
 }
 
-fn calibrate_inherited_founder_biochemistry(
-    genome: &mut alife_core::CreatureGenome,
-) -> Result<(), ScaffoldContractError> {
+fn calibrate_inherited_founder_biochemistry(genome: &mut alife_core::CreatureGenome) -> ContractResult<()> {
     use alife_core::{AlleleSide, BiochemicalTargetLocus};
-    let graph = genome.chemistry.graph.expressed();
-    let repair_receptor = graph
+    let repair_receptor = genome
+        .chemistry
+        .graph
+        .expressed()
         .receptors()
         .iter()
-        .position(|receptor| receptor.target == BiochemicalTargetLocus::OrganRepair)
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        .position(|r| r.target == BiochemicalTargetLocus::OrganRepair)
+        .ok_or(ContractError::PhenotypeCompile)?;
     for allele in [AlleleSide::Maternal, AlleleSide::Paternal] {
         genome.chemistry.graph = genome
             .chemistry
             .graph
             .clone()
-            // Repair remains reserve-paid and damage-limited after acute pain
-            // fades (including during Rest); it cannot heal without reserve.
-            .with_receptor_nominal(allele, repair_receptor, 0.02)?;
-    }
-    for allele in [AlleleSide::Maternal, AlleleSide::Paternal] {
-        genome.chemistry.graph = genome
-            .chemistry
-            .graph
-            .clone()
+            .with_receptor_nominal(allele, repair_receptor, 0.02)?
             .with_waking_recovery(allele)?
             .with_health_distress(allele)?
             .with_player_reward(allele)?
@@ -845,27 +509,27 @@ fn calibrate_inherited_founder_biochemistry(
     genome.chemistry.graph.calibrate_founder_signals()
 }
 
-fn enable_inherited_newborn_nociception(genome: &mut alife_core::CreatureGenome) -> Result<(), ScaffoldContractError> {
+fn enable_inherited_newborn_nociception(genome: &mut alife_core::CreatureGenome) -> ContractResult<()> {
     use alife_core::{AlleleSide, BiochemicalDriveChannel, BiochemicalSourceLocus, BiochemicalTargetLocus};
     let graph = genome.chemistry.graph.expressed();
     let pain = graph
         .receptors()
         .iter()
-        .find(|receptor| receptor.target == BiochemicalTargetLocus::Drive(BiochemicalDriveChannel::Pain))
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?
+        .find(|r| r.target == BiochemicalTargetLocus::Drive(BiochemicalDriveChannel::Pain))
+        .ok_or(ContractError::PhenotypeCompile)?
         .source;
     let emitter = graph
         .emitters()
         .iter()
-        .position(|emitter| emitter.source == BiochemicalSourceLocus::Damage && emitter.target == pain)
-        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        .position(|e| e.source == BiochemicalSourceLocus::Damage && e.target == pain)
+        .ok_or(ContractError::PhenotypeCompile)?;
     for allele in [AlleleSide::Maternal, AlleleSide::Paternal] {
         genome.chemistry.graph = genome.chemistry.graph.clone().with_emitter_expression_floor(allele, emitter, 1.0)?;
     }
     Ok(())
 }
 
-fn spawn_phase3_ecology(world: &mut HeadlessWorld) -> Result<(), ScaffoldContractError> {
+fn spawn_phase3_ecology(world: &mut HeadlessWorld) -> ContractResult<()> {
     let meadow = EcologyZoneId(1);
     world.add_terrain_zone(TerrainZone::new(
         meadow,
@@ -877,55 +541,31 @@ fn spawn_phase3_ecology(world: &mut HeadlessWorld) -> Result<(), ScaffoldContrac
         0.0,
     )?)?;
     let food_id = world.editor_spawn_object(WorldEditorSpawnSpec {
-        label: "food-01".to_string(),
-        kind: WorldObjectKind::Food,
-        organism_id: None,
-        position: founder_position(0),
         nutrition: 0.65,
-        hazard_pain: 0.0,
-        radius: 0.45,
-        token_id: None,
+        ..WorldEditorSpawnSpec::simple("food-01", WorldObjectKind::Food, founder_position(0), 0.45)
     })?;
     world.set_food_variety(food_id, crate::FoodVariety::from_seed(world.seed()))?;
     world.track_resource_lifecycle(food_id, meadow, 48, 240)?;
     world.spawn_toy("meadow-ball", Vec3f::new(4.0, 0.0, 0.0), true)?;
     world.spawn_toy("meadow-activity-toy", Vec3f::new(-4.0, 0.0, 0.0), false)?;
     world.editor_spawn_object(WorldEditorSpawnSpec {
-        label: "hazard-01".to_string(),
-        kind: WorldObjectKind::Hazard,
-        organism_id: None,
-        position: Vec3f::new(9.0, 6.0, 0.0),
-        nutrition: 0.0,
         hazard_pain: 0.12,
-        radius: 0.8,
-        token_id: None,
+        ..WorldEditorSpawnSpec::simple("hazard-01", WorldObjectKind::Hazard, Vec3f::new(9.0, 6.0, 0.0), 0.8)
     })?;
-    for (label, position) in [("obstacle-01", Vec3f::new(0.0, -7.0, 0.0)), ("obstacle-02", Vec3f::new(0.0, 7.0, 0.0))] {
-        world.editor_spawn_object(WorldEditorSpawnSpec {
-            label: label.to_string(),
-            kind: WorldObjectKind::Obstacle,
-            organism_id: None,
-            position,
-            nutrition: 0.0,
-            hazard_pain: 0.0,
-            radius: 1.1,
-            token_id: None,
-        })?;
+    for (label, pos) in [("obstacle-01", Vec3f::new(0.0, -7.0, 0.0)), ("obstacle-02", Vec3f::new(0.0, 7.0, 0.0))] {
+        world.editor_spawn_object(WorldEditorSpawnSpec::simple(label, WorldObjectKind::Obstacle, pos, 1.1))?;
     }
     Ok(())
 }
 
-fn validate_phase3_inputs(
-    config: &CanonicalNewGameConfig,
-    foundation: &FoundationWeightAsset,
-) -> Result<(), ScaffoldContractError> {
+fn validate_phase3_inputs(config: &CanonicalNewGameConfig, foundation: &FoundationWeightAsset) -> ContractResult<()> {
     let mut canonical = CanonicalNewGameConfig::phase3(config.world_seed, config.founder_count)?;
     if !matches!(config.sensor_profile, SensorProfile::GroundedObjectSlotsV1 | SensorProfile::GroundedTerrainVisionV1) {
-        return Err(ScaffoldContractError::PhenotypeCompile);
+        return Err(ContractError::PhenotypeCompile);
     }
     canonical.sensor_profile = config.sensor_profile;
     if *config != canonical || foundation != &FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)? {
-        return Err(ScaffoldContractError::PhenotypeCompile);
+        return Err(ContractError::PhenotypeCompile);
     }
     Ok(())
 }
@@ -945,46 +585,183 @@ fn initial_creature_save(
     slot: u16,
     founder_seed: u64,
     brain_class: BrainScaleTier,
-) -> Result<CreatureSaveState, ScaffoldContractError> {
-    let biochemistry = record.biochemistry();
-    let genome_bytes = serde_json::to_vec(record.genome()).map_err(|_| ScaffoldContractError::InvalidId)?;
-    Ok(CreatureSaveState {
-        organism_id: record.organism_id(),
-        genome_id: record.genome().id,
-        brain_class,
-        development_tick: biochemistry.development.last_update_tick,
-        appearance: CreatureAppearanceGenome::founder_for_species(
-            u8::try_from(slot).map_err(|_| ScaffoldContractError::InvalidId)?,
-            founder_seed,
+) -> ContractResult<CreatureSaveState> {
+    let appearance = CreatureAppearanceGenome::founder_for_species(
+        u8::try_from(slot).map_err(|_| ContractError::InvalidId)?,
+        founder_seed,
+    )
+    .with_body_phenotype(&record.phenotype().body);
+    Ok(CreatureSaveState::from_record(record, brain_class, appearance))
+}
+
+struct PreparedFounderSlot {
+    slot: u16,
+    organism_id: OrganismId,
+    founder_seed: u64,
+    world_label: String,
+    world_entity_id: WorldEntityId,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_founder_slot(
+    meta: &PreparedFounderSlot,
+    config: &CanonicalNewGameConfig,
+    foundation_identity: FoundationGeneticIdentity,
+    foundation: &FoundationWeightAsset,
+    checkpoint: Option<CheckpointBrain<'_>>,
+    attach_n2048_candidate: bool,
+    breeds: FoundingBreedPlan,
+) -> ContractResult<(WorldOrganismRecord, CreatureSaveState)> {
+    let mut genome = fresh_founder_genome(meta.founder_seed, foundation_identity)?;
+    if let Some(breed) = breeds.breed_for_slot(meta.slot) {
+        apply_founding_chemistry_breed(&mut genome, breed, config.world_seed)?;
+    }
+    if config.brain_class == BrainScaleTier::Standard2048 && attach_n2048_candidate {
+        genome = genome.with_n2048_foundation_candidate(foundation.clone())?;
+        if let Some(origin) = checkpoint {
+            genome = origin.bind(genome)?;
+        }
+    }
+    let phenotype = genome.express()?;
+    let record = WorldOrganismRecord::newborn(meta.organism_id, meta.world_entity_id, genome, phenotype, Tick::ZERO)
+        .map_err(|_| ContractError::InvalidId)?;
+    let creature = initial_creature_save(&record, meta.slot, meta.founder_seed, config.brain_class)?;
+    Ok((record, creature))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_founder_slots(
+    slots: &[PreparedFounderSlot],
+    config: &CanonicalNewGameConfig,
+    foundation_identity: FoundationGeneticIdentity,
+    foundation: &FoundationWeightAsset,
+    checkpoint: Option<CheckpointBrain<'_>>,
+    attach_n2048_candidate: bool,
+    breeds: FoundingBreedPlan,
+) -> ContractResult<Vec<(WorldOrganismRecord, CreatureSaveState)>> {
+    let build = |meta: &PreparedFounderSlot| {
+        build_single_founder_slot(
+            meta,
+            config,
+            foundation_identity,
+            foundation,
+            checkpoint,
+            attach_n2048_candidate,
+            breeds,
         )
-        .with_body_phenotype(&record.phenotype().body),
-        mind: CreatureMindSaveSummary {
-            tick: biochemistry.tick,
-            homeostasis: biochemistry.homeostasis,
-            memory_record_count: 0,
-            memory_source_ids: Vec::new(),
-            concept_count: 0,
-            edge_count: 0,
-            simplex_count: 0,
-            unresolved_gap_count: 0,
-            sleep_state_label: "awake".to_string(),
-            diagnostics: vec!["new founder awaiting GPU admission".to_string()],
-        },
-        weights: WeightLayerSaveSummary {
-            generated_weight_asset_id: None,
-            genetic_fixed_digest: PortableAssetDigest::for_bytes(&genome_bytes).0,
-            genetic_layer_mutable: false,
-            lifetime_consolidated_entries: 0,
-            h_operational_entries: 0,
-            h_shadow_entries: 0,
-        },
-        learning: LearningTraceSaveSummary {
-            lifetime_learning_enabled: true,
-            lamarckian_mode_enabled: false,
-            last_consolidated_tick: None,
-        },
-        composite_genetics: None,
-        lifetime_state_asset: None,
-        gpu_brain: None,
-    })
+    };
+    let workers =
+        std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1).min(8).min(slots.len());
+    if slots.len() < 2 || workers <= 1 {
+        return slots.iter().map(build).collect();
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (next_index, earliest_err) = (AtomicUsize::new(0), AtomicUsize::new(slots.len()));
+    let run_worker = || {
+        let mut local = Vec::new();
+        loop {
+            let idx = next_index.fetch_add(1, Ordering::Relaxed);
+            if idx >= slots.len() || idx >= earliest_err.load(Ordering::Acquire) {
+                break;
+            }
+            let built = build(&slots[idx]);
+            if built.is_err() {
+                earliest_err.fetch_min(idx, Ordering::AcqRel);
+            }
+            local.push((idx, built));
+        }
+        local
+    };
+    let per_worker = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers - 1).map(|_| scope.spawn(run_worker)).collect();
+        let mut collected = run_worker();
+        for h in handles {
+            collected.extend(h.join().expect("new game founder staging worker panicked"));
+        }
+        collected
+    });
+    let mut results: Vec<_> = (0..slots.len()).map(|_| None).collect();
+    for (idx, item) in per_worker {
+        results[idx] = Some(item);
+    }
+    results.into_iter().map(|slot| slot.expect("founder slot built")).collect()
+}
+
+#[cfg(test)]
+mod parallel_founder_staging_tests {
+    use super::*;
+    use alife_core::{dendritic::InheritedNeuralWiring, CreatureGenome, PhenotypeCompilerInputs};
+    use std::sync::Arc;
+
+    #[test]
+    fn r86_batch_matches_individually_bound_founders() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/founders/standard-n2048-r86");
+        let read = |file: &str| std::fs::read(root.join(file)).unwrap();
+        let inputs: PhenotypeCompilerInputs = serde_json::from_slice(&read("compiler-inputs.json")).unwrap();
+        let donor: CreatureGenome = serde_json::from_slice(&read("donor-genome.json")).unwrap();
+        let wiring: InheritedNeuralWiring = serde_json::from_slice(&read("inherited-wiring.json")).unwrap();
+        assert!(inputs.genome().inherited_wiring.is_none());
+        let (foundation, breeds) = (inputs.n2048_candidate_asset().unwrap(), FoundingBreedPlan::RivalLineages);
+        for population in [4, 8] {
+            let mut config = CanonicalNewGameConfig::phase3(53047, population).unwrap();
+            config.brain_class = BrainScaleTier::Standard2048;
+            config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+            let game = create_canonical_new_game_with_n2048_germline_and_breeds(
+                &config,
+                &inputs,
+                Some(&donor),
+                Some(&wiring),
+                breeds,
+                false,
+            )
+            .unwrap();
+            assert_eq!(game.receipt.founders.len(), usize::from(population));
+            for (slot, receipt) in game.receipt.founders.iter().enumerate() {
+                let record = game.world.organism_registry().get(receipt.organism_id).unwrap();
+                let meta = PreparedFounderSlot {
+                    slot: slot as u16,
+                    organism_id: OrganismId(slot as u64 + 1),
+                    founder_seed: config.founder_seed_base * 16 + slot as u64 + 1,
+                    world_label: receipt.world_label.clone(),
+                    world_entity_id: receipt.world_entity_id,
+                };
+                let private = Arc::new(wiring.clone());
+                let origin = CheckpointBrain { source: inputs.genome(), donor: Some(&donor), wiring: Some(&private) };
+                let (mut expected, mut creature) =
+                    build_single_founder_slot(&meta, &config, donor.foundation, foundation, Some(origin), true, breeds)
+                        .unwrap();
+                if slot % 2 == 1 {
+                    creature.appearance = creature.appearance.complement_founder(game.creatures[slot - 1].appearance);
+                }
+                expected.birth_appearance = Some(creature.appearance);
+                assert!(serde_json::to_vec(&expected).unwrap() == serde_json::to_vec(record).unwrap(), "slot {slot}");
+                assert_eq!(creature, game.creatures[slot]);
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_founder_staging_matches_sequential_slot_by_slot() {
+        let mut config = CanonicalNewGameConfig::phase3(21419, 4).unwrap();
+        config.brain_class = BrainScaleTier::Nano512;
+        config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
+        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+        let game = create_canonical_new_game(&config, &foundation).unwrap();
+        assert_eq!(
+            (game.creatures.len(), game.receipt.founders.len(), game.world.organism_registry().len()),
+            (4, 4, 4)
+        );
+        for (idx, creature) in game.creatures.iter().enumerate() {
+            assert_eq!(creature.organism_id, OrganismId((idx + 1) as u64));
+            assert_eq!(game.receipt.founders[idx].world_label, format!("founder-{:02}", idx + 1));
+        }
+        assert_ne!(game.creatures[0].appearance.sex(), game.creatures[1].appearance.sex());
+        assert_ne!(game.creatures[2].appearance.sex(), game.creatures[3].appearance.sex());
+        let repeat = create_canonical_new_game(&config, &foundation).unwrap();
+        assert_eq!(
+            game.world.canonical_signature_digest().unwrap(),
+            repeat.world.canonical_signature_digest().unwrap()
+        );
+        assert_eq!((&game.creatures, &game.receipt), (&repeat.creatures, &repeat.receipt));
+    }
 }

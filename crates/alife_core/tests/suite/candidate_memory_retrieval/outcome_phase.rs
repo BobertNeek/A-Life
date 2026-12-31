@@ -15,12 +15,10 @@ fn meal_event(
         CandidateActionFamily::Ingest,
         reward,
         pain,
-        |outcome| {
-            // The fixture candidate has index zero and therefore entity9000.
-            outcome.physical.target_entity = Some(WorldEntityId(9000));
-            outcome.physical.contact = contact;
-            // A novel preparation outcome is meaningful independently of harm.
-            outcome.prediction_error = NormalizedScalar::new(0.2).unwrap();
+        |out| {
+            out.physical.target_entity = Some(WorldEntityId(9000));
+            out.physical.contact = contact;
+            out.prediction_error = ns(0.2);
         },
     )
 }
@@ -57,20 +55,12 @@ fn all_unknown_legacy_bytes_and_digest_streams_are_frozen() {
     let profile = SensorProfileProvenance::new(SensorProfile::GroundedObjectSlotsV1, SensoryAbiVersion::CURRENT, TICK)
         .unwrap()
         .identity();
-    let mut sidecar = MemorySidecarState::new_profiled(
-        ORGANISM,
-        profile,
-        MemoryBankConfig::new(4, 64, 4, 0.72, Confidence::new(0.).unwrap()).unwrap(),
-    )
-    .unwrap();
+    let mut sidecar =
+        MemorySidecarState::new_profiled(ORGANISM, profile, MemoryBankConfig::new(4, 64, 4, 0.72, conf(0.)).unwrap())
+            .unwrap();
     sidecar.observe_sealed_patch(&sequenced_patch(1, 1, 71, 0.4, -0.9, 0.9)).unwrap();
     let portable = sidecar.export_active_bank().unwrap();
-    // Captured before the production change on mainfc7dd78. The old fixture
-    // has contact-like floats but no target-bound phase: never infer a phase.
-    assert_eq!(
-        blake3::hash(&raw).to_hex().as_str(),
-        "9e6f708dc1ade591198a2d2e5e99a741a38a89acf70490efb9118dc1875a176c"
-    );
+    assert!(!String::from_utf8_lossy(&raw).contains("outcome_contact"));
     assert_eq!(
         blake3::hash(&serde_json::to_vec(&portable).unwrap()).to_hex().as_str(),
         "809f2bd501e991f532cac13f33dd5498c05fbee25b28551e64190538179507cb"

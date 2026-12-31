@@ -1,5 +1,5 @@
-//! A host owns the template, the editing session and the final save. There
-//! are no native dialogs, dropped documents or library writes on this path.
+//! The host owns each session and the final save. Games may opt in to
+//! editable PNG cards. The player's library stays outside the session.
 use super::*;
 use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
 use ferracotta_core::{PartBlueprint, PartCategory, PartDescriptor};
@@ -33,6 +33,8 @@ pub struct StudioRules {
     pub initial_form: Option<CreatureFormId>,
     /// Optional second way to accept the edits, with a host-provided label and tooltip.
     pub alternate_accept: Option<(String, String)>,
+    /// Accept the current forms and pass them on to another host screen.
+    pub transfer_accept: Option<(String, String)>,
 }
 
 impl Default for StudioRules {
@@ -52,6 +54,7 @@ impl Default for StudioRules {
             initial_view_degrees: None,
             initial_form: None,
             alternate_accept: None,
+            transfer_accept: None,
         }
     }
 }
@@ -175,7 +178,22 @@ impl StudioTemplate {
 
     /// Install after DefaultPlugins. No camera, stage or document is opened
     /// until the host calls [StudioSession::open] or [StudioSession::edit].
-    pub fn install(mut self, app: &mut App) -> Result<(), String> {
+    pub fn install(self, app: &mut App) -> Result<(), String> {
+        self.install_editor(app, false)
+    }
+
+    /// Enable editable PNG card dialogs and drops in an unrestricted editor.
+    /// Opening a card replaces the draft, with undo. Only the host applies an
+    /// accepted result. No model converters or personal libraries are enabled.
+    pub fn install_with_cards(self, app: &mut App) -> Result<(), String> {
+        let r = &self.rules;
+        if !r.build || !r.forms || !r.paint || !r.builtin_parts || r.part_ids.is_some() || r.palette.is_some() {
+            return Err("Creature cards require full building, painting, forms and the built-in catalog".into());
+        }
+        self.install_editor(app, true)
+    }
+
+    fn install_editor(mut self, app: &mut App, cards: bool) -> Result<(), String> {
         if app.is_plugin_added::<FerracottaEditorPlugin>() {
             return Err("Install one StudioTemplate instead of the standalone editor plugin".into());
         }
@@ -188,7 +206,9 @@ impl StudioTemplate {
             }
         });
         starter.validate().map_err(|e| e.to_string())?;
-        let menu = Arc::new(Menu::new(self.rules, self.parts, app.world().get_resource::<CreaturePartRegistry>())?);
+        let mut menu = Menu::new(self.rules, self.parts, app.world().get_resource::<CreaturePartRegistry>())?;
+        menu.cards = cards;
+        let menu = Arc::new(menu);
         if !app.world().contains_resource::<Assets<Shader>>() {
             return Err("Install DefaultPlugins before the game editor".into());
         }
@@ -216,6 +236,7 @@ impl StudioTemplate {
                 pending: None,
                 running: false,
                 exit: None,
+                exit_draft: false,
                 result: None,
                 had_forms: false,
             })
@@ -232,6 +253,7 @@ pub(super) struct Slot {
 
 pub(super) struct Menu {
     pub rules: StudioRules,
+    pub cards: bool,
     pub slots: BTreeMap<String, Slot>,
 }
 
@@ -281,20 +303,21 @@ impl Menu {
                 return Err("Duplicate .fpart recipe in template".into());
             }
         }
-        Ok(Self { rules, slots })
+        Ok(Self { rules, slots, cards: false })
     }
 
-    /// The toolbar and all keyboard shortcuts share this allowlist. File
-    /// operations, breeding and other ways to replace an actor are never exposed.
+    /// Toolbar and shortcuts share this allowlist. Only an explicit host
+    /// opt-in permits the two card operations on the editable draft.
     pub(super) fn allows(&self, action: &StudioAction) -> bool {
         use tools::Command as C;
         use StudioAction::*;
+        let r = &self.rules;
         match action {
-            SwitchTab(tab) => self.rules.tab(*tab),
-            SwitchForm(_) => self.rules.forms,
-            SelectPart(id) => self.rules.build && self.slots.contains_key(id),
-            SelectPartCategory(name) => self.rules.build && self.slots.values().any(|s| s.category.title() == name),
-            UndoEdit | RedoEdit => self.rules.build || self.rules.paint,
+            SwitchTab(tab) => r.tab(*tab),
+            SwitchForm(_) => r.forms,
+            SelectPart(id) => r.build && self.slots.contains_key(id),
+            SelectPartCategory(name) => r.build && self.slots.values().any(|s| s.category.title() == name),
+            UndoEdit | RedoEdit => r.build || r.paint,
             SculptMode
             | InflateNode(_)
             | AddSpineNode
@@ -306,21 +329,23 @@ impl Menu {
             | DeleteSelectedPart
             | AdjustLimbLength(_)
             | AdjustLimbThickness(_)
-            | FlipLimbKnee => self.rules.build,
-            CycleEndEffector => self.rules.build && self.rules.builtin_parts && self.rules.part_ids.is_none(),
-            SelectPaintChannel(_) => self.rules.paint,
-            PickSwatch(rgb) => self.rules.paint && self.rules.palette.as_ref().is_none_or(|p| p.contains(rgb)),
+            | FlipLimbKnee => r.build,
+            CycleEndEffector => r.build && r.builtin_parts && r.part_ids.is_none(),
+            SelectPaintChannel(_) => r.paint,
+            PickSwatch(rgb) => r.paint && r.palette.as_ref().is_none_or(|p| p.contains(rgb)),
             ApplyTheme(_) | SetSurface(_) | SetPattern(_) | AdjustFluff(_) | AdjustDensity(_) | ToggleWhiteBelly
-            | AdjustBellyPatch(_) => self.rules.paint && self.rules.palette.is_none(),
+            | AdjustBellyPatch(_) => r.paint && r.palette.is_none(),
             ToggleTurntableSpin | TogglePause => true,
-            SetActivity(..) => self.rules.test_drive,
-            AutoGenAllForms => self.rules.forms && self.rules.build,
+            SetActivity(..) => r.test_drive,
+            AutoGenAllForms => r.forms && r.build,
             MutateSlight => false,
             Tool(cmd) => match cmd {
-                C::PromptAutoGen | C::CancelAutoGen => self.rules.forms && self.rules.build,
-                C::FinishAlternate => self.rules.alternate_accept.is_some(),
+                C::File(tools::FileAction::Open | tools::FileAction::Card) => self.cards,
+                C::PromptAutoGen | C::CancelAutoGen => r.forms && r.build,
+                C::FinishAlternate => r.alternate_accept.is_some(),
+                C::FinishTransfer => r.transfer_accept.is_some(),
                 C::Finish(_) | C::Frame | C::Zoom(_) | C::QuickHelp => true,
-                C::Light => self.rules.lighting,
+                C::Light => r.lighting,
                 C::Rig(_)
                 | C::Edit(_)
                 | C::TogglePair
@@ -329,9 +354,9 @@ impl Menu {
                 | C::Flip
                 | C::MirrorAcross
                 | C::Categories
-                | C::Browse(_) => self.rules.build,
+                | C::Browse(_) => r.build,
                 C::Paint(palette::Action::Save | palette::Action::Recall(_)) => false,
-                C::Paint(palette::Action::Daylight) => self.rules.lighting,
+                C::Paint(palette::Action::Daylight) => r.lighting,
                 C::Paint(_)
                 | C::Brush(_)
                 | C::BrushSize(_)
@@ -340,9 +365,9 @@ impl Menu {
                 | C::CustomColor
                 | C::SetColor(_)
                 | C::ClearPaint
-                | C::StampPair => self.rules.paint && self.rules.palette.is_none(),
-                C::Companion => self.rules.test_drive && self.rules.forms,
-                C::Emotion(_) | C::Sprint | C::Arena | C::Jump | C::Dance | C::Sing | C::Home => self.rules.test_drive,
+                | C::StampPair => r.paint && r.palette.is_none(),
+                C::Companion => r.test_drive && r.forms,
+                C::Emotion(_) | C::Sprint | C::Arena | C::Jump | C::Dance | C::Sing | C::Home => r.test_drive,
                 _ => false,
             },
         }
@@ -355,6 +380,9 @@ impl Menu {
 pub enum StudioOutcome {
     Accepted(Box<CreatureBlueprint>),
     AcceptedAlternate(Box<CreatureBlueprint>),
+    AcceptedTransfer(Box<CreatureBlueprint>),
+    /// The host requested a recoverable copy before showing its quit choices.
+    ExitDraft(Box<CreatureBlueprint>),
     Cancelled,
 }
 
@@ -363,9 +391,10 @@ pub enum StudioOutcome {
 pub struct StudioSession {
     starter: CreatureBlueprint,
     menu: Arc<Menu>,
-    pending: Option<CreatureBlueprint>,
+    pending: Option<(CreatureBlueprint, Option<String>)>,
     running: bool,
     exit: Option<bool>,
+    exit_draft: bool,
     result: Option<StudioOutcome>,
     had_forms: bool,
 }
@@ -374,35 +403,40 @@ impl StudioSession {
     pub fn is_open(&self) -> bool {
         self.pending.is_some() || self.running
     }
-
     /// Start a fresh copy of the configured game starter.
     pub fn open(&mut self) -> Result<(), String> {
         self.edit(self.starter.clone())
     }
-
-    /// Open an existing game-owned creature. New choices are restricted to
-    /// the template. The host is responsible for trusting its initial input.
+    /// Open an existing game-owned creature. New choices are restricted to the template.
     pub fn edit(&mut self, creature: CreatureBlueprint) -> Result<(), String> {
+        self.edit_with_accept_tip(creature, None)
+    }
+
+    /// Like [Self::edit], with an optional checkmark tip for this opening only.
+    pub fn edit_with_accept_tip(&mut self, creature: CreatureBlueprint, tip: Option<String>) -> Result<(), String> {
         if self.is_open() || self.result.is_some() {
             return Err("Finish the current session and take its result first".into());
         }
         creature.validate().map_err(|e| e.to_string())?;
-        self.pending = Some(creature);
+        self.pending = Some((creature, tip.filter(|s| !s.trim().is_empty())));
         Ok(())
     }
 
+    pub fn request_exit_draft(&mut self) {
+        if self.is_open() {
+            self.exit_draft = true;
+        }
+    }
     pub fn accept(&mut self) {
         if self.is_open() {
             self.exit = Some(true);
         }
     }
-
     pub fn cancel(&mut self) {
         if self.is_open() {
             self.exit = Some(false);
         }
     }
-
     pub fn take_result(&mut self) -> Option<StudioOutcome> {
         self.result.take()
     }
@@ -419,6 +453,9 @@ pub(super) fn active(session: Option<Res<StudioSession>>) -> bool {
 }
 pub(super) fn standalone(session: Option<Res<StudioSession>>) -> bool {
     session.is_none()
+}
+pub(super) fn file_access(session: Option<Res<StudioSession>>) -> bool {
+    session.is_none_or(|s| s.menu.cards)
 }
 
 pub(super) fn install(app: &mut App) {
@@ -464,7 +501,7 @@ fn begin(
     mut theme: ResMut<StudioTheme>,
 ) {
     let Workspace { mut state, mut bank, mut history, mut hud } = workspace;
-    let Some(subject) = session.pending.take() else { return };
+    let Some((subject, accept_tip)) = session.pending.take() else { return };
     session.had_forms = subject.variants.is_some();
     bank.load_from_blueprint(subject);
     *state = StudioState::initial(PathBuf::new());
@@ -478,6 +515,8 @@ fn begin(
         .expect("validated tabs");
     state.active_part_category = menu.slots.values().next().map_or("", |s| s.category.title()).into();
     state.tools.shelf.game = Some(menu.clone());
+    state.tools.notice = accept_tip.clone();
+    state.tools.accept_tip = accept_tip;
     *history = default();
     *orbit = default();
     if let Some(angle) = menu.rules.initial_view_degrees {
@@ -512,23 +551,35 @@ fn isolate(
 fn finish(
     mut commands: Commands,
     mut session: ResMut<StudioSession>,
+    mut io: ResMut<files::Io>,
     workspace: Workspace,
     subject: Query<&CreatureBlueprintComponent, With<StudioCreatureRoot>>,
     roots: Query<Entity, With<Owned>>,
 ) {
     let Workspace { mut state, mut bank, mut history, mut hud } = workspace;
     use tools::Decision;
-    let Some(decision) = session.exit.take().map(Decision::from).or(state.tools.finish.take()) else { return };
+    let draft = std::mem::take(&mut session.exit_draft);
+    let gesture = session.exit.take().map(Decision::from).or(state.tools.finish.take());
+    let decision = if draft { Some(Decision::from(true)) } else { gesture };
+    let Some(decision) = decision else { return };
     let outcome = if decision != Decision::Cancel {
         let Ok(component) = subject.single() else { return };
+        if io.busy() {
+            state.tools.notice = Some("Finish opening or saving the card before accepting changes".into());
+            return;
+        }
         bank.store_current(&component.blueprint);
         let bp = if session.had_forms || session.menu.rules.forms { bank.pack_for_save() } else { bank.female.clone() };
         if let Err(e) = bp.validate() {
             state.tools.notice = Some(e.to_string());
             return;
         }
-        if decision == Decision::Alternate && session.menu.rules.alternate_accept.is_some() {
+        if draft {
+            StudioOutcome::ExitDraft(Box::new(bp))
+        } else if decision == Decision::Alternate && session.menu.rules.alternate_accept.is_some() {
             StudioOutcome::AcceptedAlternate(Box::new(bp))
+        } else if decision == Decision::Transfer && session.menu.rules.transfer_accept.is_some() {
+            StudioOutcome::AcceptedTransfer(Box::new(bp))
         } else {
             StudioOutcome::Accepted(Box::new(bp))
         }
@@ -540,6 +591,8 @@ fn finish(
     }
     session.result = Some(outcome);
     session.running = false;
+    // A pending dialog or decoder must never open a card in the next session.
+    *io = default();
     // No previous player's history, in-flight tool or document survives.
     bank.load_from_blueprint(session.starter.clone());
     *state = StudioState::initial(PathBuf::new());
@@ -548,4 +601,4 @@ fn finish(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

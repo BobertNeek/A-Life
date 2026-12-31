@@ -1,14 +1,14 @@
 //! Deterministic sexual reproduction: blueprint crossover, bounded mutation, and validation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::blueprint::{
     AttachmentAnchor, BodyCore, CoatAppearance, CoatPattern, CreatureBlueprint, LimbChain, LimbSegment,
-    ModularAttachment, PartRole, SpineNode, SurfaceTexture, SymmetryMode, CREATURE_BLUEPRINT_SCHEMA_VERSION,
-    MAX_ATTACHMENTS, MAX_COORD_EXTENT, MAX_NODE_RADIUS, MAX_SCALE, MAX_SMOOTH_K, MAX_SPINE_NODES, MIN_NODE_RADIUS,
-    MIN_SCALE, MIN_SMOOTH_K, MIN_SPINE_NODES,
+    ModularAttachment, SpineNode, SurfaceTexture, SymmetryMode, CREATURE_BLUEPRINT_SCHEMA_VERSION, MAX_ATTACHMENTS,
+    MAX_COORD_EXTENT, MAX_NODE_RADIUS, MAX_SCALE, MAX_SMOOTH_K, MAX_SPINE_NODES, MIN_NODE_RADIUS, MIN_SCALE,
+    MIN_SMOOTH_K, MIN_SPINE_NODES,
 };
 use crate::math::{distance, lerp, lerp3, normalize_or, SplitMix64};
 
@@ -25,6 +25,48 @@ pub struct BreedingConfig {
 impl Default for BreedingConfig {
     fn default() -> Self {
         Self { mutation_rate: 0.22, max_mutation_delta: 0.14, discrete_mutation_rate: 0.08 }
+    }
+}
+
+/// Breed all authored stages with the same seed. Only generate a missing
+/// parent's stages. A saved baby or elder may have its own rig and pigments.
+pub fn crossover_family(
+    a: &CreatureBlueprint,
+    b: &CreatureBlueprint,
+    seed: u64,
+    config: BreedingConfig,
+) -> CreatureBlueprint {
+    let cross = |x, y| crossover_and_mutate(x, y, seed, config);
+    let mut child = cross(a, b);
+    if a.variants.is_none() && b.variants.is_none() {
+        child.auto_generate_variants();
+        return child;
+    }
+    fn stages(p: &CreatureBlueprint) -> std::borrow::Cow<'_, crate::CreatureVariantSet> {
+        if let Some(v) = &p.variants {
+            std::borrow::Cow::Borrowed(v)
+        } else {
+            let mut base = p.clone();
+            base.auto_generate_variants();
+            std::borrow::Cow::Owned(base.variants.unwrap())
+        }
+    }
+    let (l, r) = (stages(a), stages(b));
+    child.variants = Some(crate::CreatureVariantSet {
+        baby: Box::new(cross(&l.baby, &r.baby)),
+        male: Box::new(cross(&l.male, &r.male)),
+        pregnant: Box::new(cross(&l.pregnant, &r.pregnant)),
+        elder: Box::new(cross(&l.elder, &r.elder)),
+    });
+    child
+}
+
+fn fallback_sdf(max_segment: Option<u8>, dir: [f32; 3], default: [f32; 3]) -> AttachmentAnchor {
+    AttachmentAnchor::SdfSurface {
+        spine_segment: max_segment.unwrap_or(0) / 2,
+        t: 0.5,
+        radial_dir: normalize_or(dir, default),
+        embed_depth: 0.03,
     }
 }
 
@@ -70,7 +112,7 @@ pub fn crossover_and_mutate(
     }
     let mut remaining =
         crate::MAX_SOURCE_VERTICES.saturating_sub(design.source.as_ref().map_or(0, |src| src.vertices.len()));
-    let mut inherited_regions = std::collections::BTreeSet::new();
+    let mut inherited_regions = BTreeSet::new();
     attachments.retain(|p| {
         if p.part_id.starts_with("region-")
             && (parent_a.design.region(p).is_some() || parent_b.design.region(p).is_some())
@@ -78,7 +120,6 @@ pub fn crossover_and_mutate(
         {
             return false;
         }
-
         let n = p.design.source.as_ref().map_or(0, |src| src.vertices.len());
         if n > remaining {
             return false;
@@ -86,23 +127,14 @@ pub fn crossover_and_mutate(
         remaining -= n;
         true
     });
-    // Re-validate LimbJoint and PartSurface parents after MAX_SOURCE_VERTICES pruning and normalize
-    // anchors if SdfSpine x RiggedBase crossover mixed incompatible core types.
-    let valid_limbs: std::collections::BTreeSet<u32> =
-        attachments.iter().filter(|a| a.limb_chain.is_some()).map(|a| a.id).collect();
-    let valid_part_hosts: std::collections::BTreeSet<u32> =
-        attachments.iter().filter(|a| a.limb_chain.is_none()).map(|a| a.id).collect();
+    let valid_limbs: BTreeSet<u32> = attachments.iter().filter(|a| a.limb_chain.is_some()).map(|a| a.id).collect();
+    let valid_part_hosts: BTreeSet<u32> = attachments.iter().filter(|a| a.limb_chain.is_none()).map(|a| a.id).collect();
     let is_rigged = matches!(core, BodyCore::RiggedBase { .. });
     let fallback_anchor = |dir: [f32; 3]| {
         if is_rigged {
             AttachmentAnchor::BoneSocket { socket: "spine".into(), local_offset: [0.0; 3] }
         } else {
-            AttachmentAnchor::SdfSurface {
-                spine_segment: max_segment.unwrap_or(0) / 2,
-                t: 0.5,
-                radial_dir: normalize_or(dir, [1., 0., 0.]),
-                embed_depth: 0.03,
-            }
+            fallback_sdf(max_segment, dir, [1., 0., 0.])
         }
     };
     for idx in 0..attachments.len() {
@@ -117,7 +149,7 @@ pub fn crossover_and_mutate(
                 let id = attachments[idx].id;
                 let mut ok = *parent_attachment_id != id && valid_part_hosts.contains(parent_attachment_id);
                 if ok {
-                    let mut seen = std::collections::BTreeSet::from([id]);
+                    let mut seen = BTreeSet::from([id]);
                     let mut cur_pid = Some(*parent_attachment_id);
                     for _ in 0..=attachments.len() {
                         let Some(pid) = cur_pid else { break };
@@ -140,12 +172,7 @@ pub fn crossover_and_mutate(
         }
         match (&core, &mut attachments[idx].anchor) {
             (BodyCore::SdfSpine { .. }, AttachmentAnchor::BoneSocket { .. }) => {
-                attachments[idx].anchor = AttachmentAnchor::SdfSurface {
-                    spine_segment: max_segment.unwrap_or(0) / 2,
-                    t: 0.5,
-                    radial_dir: [1.0, 0.0, 0.0],
-                    embed_depth: 0.03,
-                };
+                attachments[idx].anchor = fallback_sdf(max_segment, [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
             }
             (BodyCore::RiggedBase { .. }, AttachmentAnchor::SdfSurface { .. } | AttachmentAnchor::Cage { .. }) => {
                 attachments[idx].anchor =
@@ -235,15 +262,15 @@ fn breed_core(a: &BodyCore, b: &BodyCore, rng: &mut SplitMix64, mut_rate: f32, d
                 let chosen = match (slots_a.get(key), slots_b.get(key)) {
                     (Some(va), Some(vb)) => {
                         if rng.chance(0.5) {
-                            va.clone()
+                            va
                         } else {
-                            vb.clone()
+                            vb
                         }
                     }
-                    (Some(v), None) | (None, Some(v)) => v.clone(),
+                    (Some(v), None) | (None, Some(v)) => v,
                     (None, None) => continue,
                 };
-                slots.insert(key.clone(), chosen);
+                slots.insert(key.clone(), chosen.clone());
             }
 
             let mut bone_scales = BTreeMap::new();
@@ -261,14 +288,10 @@ fn breed_core(a: &BodyCore, b: &BodyCore, rng: &mut SplitMix64, mut_rate: f32, d
 
             BodyCore::RiggedBase { base_id, slots, bone_scales }
         }
-        // Hybrid cross (SdfSpine x RiggedBase): inherit dominant core with slight mutation.
         (sdf @ BodyCore::SdfSpine { .. }, rigged @ BodyCore::RiggedBase { .. })
         | (rigged @ BodyCore::RiggedBase { .. }, sdf @ BodyCore::SdfSpine { .. }) => {
-            if rng.chance(0.5) {
-                breed_core(sdf, sdf, rng, mut_rate, delta)
-            } else {
-                breed_core(rigged, rigged, rng, mut_rate, delta)
-            }
+            let dominant = if rng.chance(0.5) { sdf } else { rigged };
+            breed_core(dominant, dominant, rng, mut_rate, delta)
         }
     }
 }
@@ -320,28 +343,19 @@ fn breed_attachments(
     mut_rate: f32,
     delta: f32,
 ) -> Vec<ModularAttachment> {
-    // Group parent attachments by (role, symmetry) for Mendelian pairing.
-    let mut buckets_a: BTreeMap<(PartRole, SymmetryMode), Vec<&ModularAttachment>> = BTreeMap::new();
-    let mut buckets_b: BTreeMap<(PartRole, SymmetryMode), Vec<&ModularAttachment>> = BTreeMap::new();
-    for att in a {
-        buckets_a.entry((att.role, att.symmetry)).or_default().push(att);
+    let mut groups = BTreeMap::<_, [Vec<&ModularAttachment>; 2]>::new();
+    for (parent, attachments) in [a, b].into_iter().enumerate() {
+        for att in attachments {
+            groups.entry((att.role, att.symmetry)).or_default()[parent].push(att);
+        }
     }
-    for att in b {
-        buckets_b.entry((att.role, att.symmetry)).or_default().push(att);
-    }
-
-    let mut keys: Vec<(PartRole, SymmetryMode)> = buckets_a.keys().chain(buckets_b.keys()).copied().collect();
-    keys.sort();
-    keys.dedup();
 
     let mut result = Vec::new();
     let mut next_id = 1u32;
     let mut old_ids = BTreeMap::new();
     let mut origins = Vec::new();
 
-    for key in keys {
-        let list_a = buckets_a.get(&key).map_or(&[][..], |v| v.as_slice());
-        let list_b = buckets_b.get(&key).map_or(&[][..], |v| v.as_slice());
+    for [list_a, list_b] in groups.into_values() {
         let pair_count = list_a.len().max(list_b.len());
 
         for idx in 0..pair_count {
@@ -358,11 +372,7 @@ fn breed_attachments(
             let chosen = match (pa, pb) {
                 (Some(pa), Some(pb)) => Some(blend_attachment(pa, pb, max_segment, rng, mut_rate, delta, side == 0)),
                 (Some(p), None) | (None, Some(p)) => {
-                    if rng.chance(0.55) {
-                        Some(mutate_attachment(p, max_segment, rng, mut_rate, delta))
-                    } else {
-                        None
-                    }
+                    rng.chance(0.55).then(|| mutate_attachment(p, max_segment, rng, mut_rate, delta))
                 }
                 (None, None) => None,
             };
@@ -386,8 +396,7 @@ fn breed_attachments(
         .iter()
         .filter_map(|a| a.limb_chain.as_ref().map(|c| (a.id, c.segments.len())))
         .collect::<BTreeMap<_, _>>();
-    let inherited_parts =
-        result.iter().filter(|a| a.limb_chain.is_none()).map(|a| a.id).collect::<std::collections::BTreeSet<_>>();
+    let inherited_parts = result.iter().filter(|a| a.limb_chain.is_none()).map(|a| a.id).collect::<BTreeSet<_>>();
     for (part, side) in result.iter_mut().zip(origins) {
         match &mut part.anchor {
             AttachmentAnchor::LimbJoint { parent_attachment_id, segment_index, radial_dir, .. } => {
@@ -398,13 +407,7 @@ fn breed_attachments(
                     *parent_attachment_id = id;
                     *segment_index = (*segment_index).min((len - 1) as u8);
                 } else {
-                    // This parent limb was not inherited. Keep the ornament on the torso.
-                    part.anchor = AttachmentAnchor::SdfSurface {
-                        spine_segment: max_segment.unwrap_or(0) / 2,
-                        t: 0.5,
-                        radial_dir: normalize_or(*radial_dir, [1., 0., 0.]),
-                        embed_depth: 0.03,
-                    };
+                    part.anchor = fallback_sdf(max_segment, *radial_dir, [1., 0., 0.]);
                 }
             }
             AttachmentAnchor::PartSurface { parent_attachment_id, local_normal, .. } => {
@@ -414,12 +417,7 @@ fn breed_attachments(
                 {
                     *parent_attachment_id = id;
                 } else {
-                    part.anchor = AttachmentAnchor::SdfSurface {
-                        spine_segment: max_segment.unwrap_or(0) / 2,
-                        t: 0.5,
-                        radial_dir: normalize_or(*local_normal, [0., 0., 1.]),
-                        embed_depth: 0.03,
-                    };
+                    part.anchor = fallback_sdf(max_segment, *local_normal, [0., 0., 1.]);
                 }
             }
             _ => {}
@@ -486,9 +484,9 @@ fn mutate_attachment(
             }
             if rng.chance(mut_rate) {
                 *t = (*t + rng.next_signed() * delta * 0.25).clamp(0.0, 1.0);
-                radial_dir[0] += rng.next_signed() * delta * 0.2;
-                radial_dir[1] += rng.next_signed() * delta * 0.2;
-                radial_dir[2] += rng.next_signed() * delta * 0.2;
+                for c in radial_dir.iter_mut() {
+                    *c += rng.next_signed() * delta * 0.2;
+                }
             }
             if att.symmetry == SymmetryMode::Centerline {
                 radial_dir[0] = 0.0;
@@ -560,72 +558,48 @@ fn breed_coat(
 ) -> CoatAppearance {
     let blend_rgb = |ca: [u8; 3], cb: [u8; 3], rng: &mut SplitMix64| -> [u8; 3] {
         let w = rng.next_f32();
-        let mut out = [0u8; 3];
-        for i in 0..3 {
+        std::array::from_fn(|i| {
             let mut v = lerp(f32::from(ca[i]), f32::from(cb[i]), w);
             if rng.chance(mut_rate) {
                 v += rng.next_signed() * delta * 90.0;
             }
-            out[i] = v.round().clamp(0.0, 255.0) as u8;
+            v.round().clamp(0.0, 255.0) as u8
+        })
+    };
+    fn pick<T: Copy>(all: &[T], xa: T, xb: T, rng: &mut SplitMix64, rate: f32) -> T {
+        if rng.chance(rate) {
+            all[(rng.next_u64() as usize) % all.len()]
+        } else if rng.chance(0.5) {
+            xa
+        } else {
+            xb
         }
-        out
-    };
-
-    let surface = if rng.chance(disc_rate) {
-        SurfaceTexture::ALL[(rng.next_u64() as usize) % SurfaceTexture::ALL.len()]
-    } else if rng.chance(0.5) {
-        a.surface
-    } else {
-        b.surface
-    };
-
-    let pattern = if rng.chance(disc_rate) {
-        CoatPattern::ALL[(rng.next_u64() as usize) % CoatPattern::ALL.len()]
-    } else if rng.chance(0.5) {
-        a.pattern
-    } else {
-        b.pattern
-    };
-
-    let mut density = lerp(a.marking_density, b.marking_density, rng.next_f32());
-    if rng.chance(mut_rate) {
-        density += rng.next_signed() * delta;
     }
-
-    let mut fluff = lerp(a.fur_fluff, b.fur_fluff, rng.next_f32());
-    if rng.chance(mut_rate) {
-        fluff += rng.next_signed() * delta;
-    }
-
-    let mut belly_patch = lerp(a.belly_patch, b.belly_patch, rng.next_f32());
-    if rng.chance(mut_rate) {
-        belly_patch += rng.next_signed() * delta;
-    }
-
+    let blend_unit = |xa: f32, xb: f32, rng: &mut SplitMix64| {
+        let mut v = lerp(xa, xb, rng.next_f32());
+        if rng.chance(mut_rate) {
+            v += rng.next_signed() * delta;
+        }
+        v.clamp(0.0, 1.0)
+    };
     CoatAppearance {
         primary_rgb: blend_rgb(a.primary_rgb, b.primary_rgb, rng),
         secondary_rgb: blend_rgb(a.secondary_rgb, b.secondary_rgb, rng),
         accent_rgb: blend_rgb(a.accent_rgb, b.accent_rgb, rng),
         iris_rgb: blend_rgb(a.iris_rgb, b.iris_rgb, rng),
-        surface,
-        pattern,
-        marking_density: density.clamp(0.0, 1.0),
-        fur_fluff: fluff.clamp(0.0, 1.0),
-        belly_patch: belly_patch.clamp(0.0, 1.0),
+        surface: pick(&SurfaceTexture::ALL, a.surface, b.surface, rng, disc_rate),
+        pattern: pick(&CoatPattern::ALL, a.pattern, b.pattern, rng, disc_rate),
+        marking_density: blend_unit(a.marking_density, b.marking_density, rng),
+        fur_fluff: blend_unit(a.fur_fluff, b.fur_fluff, rng),
+        belly_patch: blend_unit(a.belly_patch, b.belly_patch, rng),
     }
 }
 
 fn breed_name(a: &str, b: &str, rng: &mut SplitMix64) -> String {
-    let first = a.split_whitespace().next().unwrap_or("Kin");
-    let second = b.split_whitespace().last().unwrap_or("Child");
-    let combined = if rng.chance(0.5) {
-        format!("{first} {second}")
-    } else {
-        let first_b = b.split_whitespace().next().unwrap_or("Kin");
-        let second_a = a.split_whitespace().last().unwrap_or("Child");
-        format!("{first_b} {second_a}")
-    };
-    let mut name = combined;
+    let (x, y) = if rng.chance(0.5) { (a, b) } else { (b, a) };
+    let first = x.split_whitespace().next().unwrap_or("Kin");
+    let second = y.split_whitespace().last().unwrap_or("Child");
+    let mut name = format!("{first} {second}");
     while name.len() > 64 {
         name.pop();
     }

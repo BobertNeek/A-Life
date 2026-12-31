@@ -1,33 +1,33 @@
 //! Opt-in portrait on a fresh, six-creature Island. The two crosses use
 //! ordinary conception and coat inheritance. Only ages and poses are staged.
 use super::*;
-use crate::{CanonicalNewGame, CreatureAppearanceGenome, PortableAssetDigest};
-use alife_core::{BiochemistryState, CreatureGenome, PassiveBodyUpkeepPolicy};
+use crate::{CanonicalNewGame, CreatureAppearanceGenome};
+use alife_core::{BiochemistryState, ContractError::InvalidId, CreatureGenome, PassiveBodyUpkeepPolicy};
 
 impl CanonicalNewGame {
-    pub fn prepare_island_generation_capture(&mut self) -> Result<(), ScaffoldContractError> {
+    pub fn prepare_island_generation_capture(&mut self) -> alife_core::ContractResult<()> {
         let mut state = self.world.save_state();
-        let records = state.organism_records.as_mut().ok_or(ScaffoldContractError::InvalidId)?;
-        if self.world.tick() != Tick::ZERO
-            || self.world.island_dressing_state().is_none()
-            || records.len() != 6
-            || self.creatures.len() != 6
-            || self.receipt.founders.len() != 6
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        let records = state.organism_records.as_mut().ok_or(InvalidId)?;
+        bail_if!(
+            self.world.tick() != Tick::ZERO
+                || self.world.island_dressing_state().is_none()
+                || records.len() != 6
+                || self.creatures.len() != 6
+                || self.receipt.founders.len() != 6,
+            InvalidId
+        );
         let mut creatures = self.creatures.clone();
         let mut receipt = self.receipt.clone();
         let now = Tick::new(PassiveBodyUpkeepPolicy::reference_lifespan_ticks(records[0].phenotype()) * 4 / 5);
         for slot in 0..6 {
             let record = &records[slot];
             let saved = &creatures[slot];
-            if saved.organism_id != record.organism_id()
-                || receipt.founders[slot].organism_id != record.organism_id()
-                || saved.genome_id != record.genome().id
-            {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            bail_if!(
+                saved.organism_id != record.organism_id()
+                    || receipt.founders[slot].organism_id != record.organism_id()
+                    || saved.genome_id != record.genome().id,
+                InvalidId
+            );
             let parents = match slot {
                 2 => Some((0, 1)),
                 4 | 5 => Some((2, 3)),
@@ -55,13 +55,11 @@ impl CanonicalNewGame {
                 .with_body_phenotype(&phenotype.body);
                 creatures[slot].appearance = appearance;
                 creatures[slot].genome_id = genome.id;
-                let bytes = serde_json::to_vec(&genome).map_err(|_| ScaffoldContractError::InvalidId)?;
-                creatures[slot].weights.genetic_fixed_digest = PortableAssetDigest::for_bytes(&bytes).0;
                 receipt.founders[slot].genome_id = genome.id;
                 receipt.founders[slot].lineage_id = genome.lineage_id;
             }
             creatures[slot].development_tick = biology.development.last_update_tick;
-            creatures[slot].mind.tick = now;
+
             creatures[slot].mind.homeostasis = biology.homeostasis;
             records[slot] = WorldOrganismRecord::new(
                 record.organism_id(),
@@ -69,7 +67,7 @@ impl CanonicalNewGame {
                 genome,
                 phenotype,
                 biology,
-                Tick::new(now.raw().checked_sub(age).ok_or(ScaffoldContractError::InvalidId)?),
+                Tick::new(now.raw().checked_sub(age).ok_or(InvalidId)?),
             )
             .map_err(map_organism_registry_error)?;
             records[slot].birth_appearance = Some(creatures[slot].appearance);
@@ -84,7 +82,7 @@ impl CanonicalNewGame {
         for (slot, founder) in receipt.founders.iter().enumerate() {
             let id = founder.world_entity_id;
             world.editor_move_object(id, Vec3f::new(94.75 + 1.5 * slot as f32, 0., 186.4))?;
-            let agent = world.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+            let agent = world.objects.get_mut(&id.raw()).ok_or(InvalidId)?;
             agent.body_yaw = std::f32::consts::FRAC_PI_2;
             agent.head_yaw = 0.;
             agent.grounded_physical.velocity = Vec3f::new(0., 0., 0.);

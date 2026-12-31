@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CanonicalDigestBuilder, ConceptCellId, Confidence, ExperienceSequenceId, NormalizedScalar, OrganismId,
-    ScaffoldContractError, Tick, TrackedObjectId, Validate,
+    CanonicalDigestBuilder, ConceptCellId, Confidence, ContractError, ContractResult, ExperienceSequenceId,
+    NormalizedScalar, OrganismId, Tick, TrackedObjectId, Validate,
 };
 
 pub const ATTENTION_SCHEMA_VERSION: u16 = 1;
@@ -12,29 +12,7 @@ pub const MAX_PERIPHERAL_SUMMARIES: usize = 64;
 pub const MAX_FOCAL_TARGETS: usize = 8;
 pub const MAX_ATTENTION_SALIENCE_COMPONENTS: usize = 64;
 
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct NeuralStructuralIdentity(pub u64);
-
-impl NeuralStructuralIdentity {
-    pub const fn new(raw: u64) -> Option<Self> {
-        if raw == 0 {
-            None
-        } else {
-            Some(Self(raw))
-        }
-    }
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-    pub fn validate(self) -> Result<Self, ScaffoldContractError> {
-        if self.0 == 0 {
-            Err(ScaffoldContractError::InvalidId)
-        } else {
-            Ok(self)
-        }
-    }
-}
+crate::define_nonzero_u64_id!(NeuralStructuralIdentity);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StableFocusIdentity {
@@ -45,7 +23,7 @@ pub enum StableFocusIdentity {
 }
 
 impl StableFocusIdentity {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         match self {
             Self::TrackedObject(id) => id.validate().map(|_| ()),
             Self::Organism(id) => id.validate().map(|_| ()),
@@ -79,32 +57,39 @@ fn default_peripheral_intensity() -> NormalizedScalar {
     NormalizedScalar(0.0)
 }
 
+impl SalienceComponents {
+    const fn values(self) -> [f32; 7] {
+        [
+            self.peripheral_intensity.raw(),
+            self.drive.raw(),
+            self.memory_expectancy.raw(),
+            self.concept.raw(),
+            self.novelty.raw(),
+            self.uncertainty.raw(),
+            self.gap_voltage.raw(),
+        ]
+    }
+}
+
 impl Default for SalienceComponents {
     fn default() -> Self {
+        let z = NormalizedScalar(0.0);
         Self {
-            peripheral_intensity: NormalizedScalar(0.0),
-            drive: NormalizedScalar(0.0),
-            memory_expectancy: NormalizedScalar(0.0),
-            concept: NormalizedScalar(0.0),
-            novelty: NormalizedScalar(0.0),
-            uncertainty: NormalizedScalar(0.0),
-            gap_voltage: NormalizedScalar(0.0),
+            peripheral_intensity: z,
+            drive: z,
+            memory_expectancy: z,
+            concept: z,
+            novelty: z,
+            uncertainty: z,
+            gap_voltage: z,
         }
     }
 }
 
 impl Validate for SalienceComponents {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        for value in [
-            self.peripheral_intensity,
-            self.drive,
-            self.memory_expectancy,
-            self.concept,
-            self.novelty,
-            self.uncertainty,
-            self.gap_voltage,
-        ] {
-            NormalizedScalar::new(value.raw())?;
+    fn validate_contract(&self) -> ContractResult<()> {
+        for v in self.values() {
+            NormalizedScalar::new(v)?;
         }
         Ok(())
     }
@@ -128,7 +113,7 @@ impl Default for PeripheralSummary {
 }
 
 impl Validate for PeripheralSummary {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.identity.validate_contract()?;
         self.salience.validate_contract()?;
         Confidence::new(self.confidence.raw())?;
@@ -141,6 +126,22 @@ pub struct HysteresisState {
     pub previous_identity: Option<StableFocusIdentity>,
     pub retained_ticks: u16,
     pub switch_margin: NormalizedScalar,
+}
+
+impl Default for HysteresisState {
+    fn default() -> Self {
+        Self { previous_identity: None, retained_ticks: 0, switch_margin: NormalizedScalar(0.0) }
+    }
+}
+
+impl Validate for HysteresisState {
+    fn validate_contract(&self) -> ContractResult<()> {
+        if let Some(id) = self.previous_identity {
+            id.validate_contract()?;
+        }
+        NormalizedScalar::new(self.switch_margin.raw())?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -165,31 +166,15 @@ impl Default for AttentionSelectionPolicy {
 }
 
 impl Validate for AttentionSelectionPolicy {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if usize::from(self.focal_capacity) > MAX_FOCAL_TARGETS
-            || self.protected_minimum > self.focal_capacity
-            || self.requested_focal_count > self.focal_capacity
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            usize::from(self.focal_capacity) > MAX_FOCAL_TARGETS
+                || self.protected_minimum > self.focal_capacity
+                || self.requested_focal_count > self.focal_capacity,
+            ContractError::InvalidDecisionEvidence
+        );
         NormalizedScalar::new(self.switch_cost.raw())?;
         NormalizedScalar::new(self.hysteresis_margin.raw())?;
-        Ok(())
-    }
-}
-
-impl Default for HysteresisState {
-    fn default() -> Self {
-        Self { previous_identity: None, retained_ticks: 0, switch_margin: NormalizedScalar(0.0) }
-    }
-}
-
-impl Validate for HysteresisState {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if let Some(identity) = self.previous_identity {
-            identity.validate_contract()?;
-        }
-        NormalizedScalar::new(self.switch_margin.raw())?;
         Ok(())
     }
 }
@@ -213,8 +198,8 @@ impl AttentionBudgetReceipt {
         requested_focal_count: u8,
         granted_focal_count: u8,
         work_units: u64,
-    ) -> Result<Self, ScaffoldContractError> {
-        let receipt = Self {
+    ) -> ContractResult<Self> {
+        Self {
             schema_version: ATTENTION_SCHEMA_VERSION,
             peripheral_capacity,
             focal_capacity,
@@ -222,9 +207,8 @@ impl AttentionBudgetReceipt {
             requested_focal_count,
             granted_focal_count,
             work_units,
-        };
-        receipt.validate_contract()?;
-        Ok(receipt)
+        }
+        .validated()
     }
 }
 
@@ -243,18 +227,17 @@ impl Default for AttentionBudgetReceipt {
 }
 
 impl Validate for AttentionBudgetReceipt {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != ATTENTION_SCHEMA_VERSION
-            || usize::from(self.peripheral_capacity) > MAX_PERIPHERAL_SUMMARIES
-            || usize::from(self.focal_capacity) > MAX_FOCAL_TARGETS
-            || self.protected_minimum > self.focal_capacity
-            || self.requested_focal_count > self.focal_capacity
-            || self.granted_focal_count > self.requested_focal_count
-            || self.granted_focal_count < self.protected_minimum
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        crate::reject_if(
+            self.schema_version != ATTENTION_SCHEMA_VERSION
+                || usize::from(self.peripheral_capacity) > MAX_PERIPHERAL_SUMMARIES
+                || usize::from(self.focal_capacity) > MAX_FOCAL_TARGETS
+                || self.protected_minimum > self.focal_capacity
+                || self.requested_focal_count > self.focal_capacity
+                || self.granted_focal_count > self.requested_focal_count
+                || self.granted_focal_count < self.protected_minimum,
+            ContractError::InvalidDecisionEvidence,
+        )
     }
 }
 
@@ -272,11 +255,7 @@ pub struct AttentionFrame {
 }
 
 impl AttentionFrame {
-    pub fn empty(
-        organism_id: OrganismId,
-        sequence_id: ExperienceSequenceId,
-        world_tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn empty(organism_id: OrganismId, sequence_id: ExperienceSequenceId, world_tick: Tick) -> ContractResult<Self> {
         Self::new(
             organism_id,
             sequence_id,
@@ -298,8 +277,8 @@ impl AttentionFrame {
         salience_components: Vec<SalienceComponents>,
         hysteresis: HysteresisState,
         budget_receipt: AttentionBudgetReceipt,
-    ) -> Result<Self, ScaffoldContractError> {
-        let frame = Self {
+    ) -> ContractResult<Self> {
+        Self {
             schema_version: ATTENTION_SCHEMA_VERSION,
             organism_id,
             sequence_id,
@@ -309,83 +288,82 @@ impl AttentionFrame {
             salience_components,
             hysteresis,
             budget_receipt,
-        };
-        frame.validate_contract()?;
-        Ok(frame)
+        }
+        .validated()
     }
-    pub fn canonical_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
+    pub fn canonical_digest(&self) -> ContractResult<[u64; 4]> {
         self.validate_contract()?;
         let mut builder = CanonicalDigestBuilder::new(b"ALIFE-V11-ATTENTION-FRAME");
         builder.write_u16(self.schema_version);
-        builder.write_u64(self.organism_id.raw());
-        builder.write_u64(self.sequence_id.raw());
-        builder.write_u64(self.world_tick.raw());
+        builder.write_u64s(&[self.organism_id.raw(), self.sequence_id.raw(), self.world_tick.raw()]);
         builder.write_sequence_len(self.peripheral_summaries.len());
         for summary in &self.peripheral_summaries {
             write_identity(&mut builder, summary.identity);
-            write_salience(&mut builder, summary.salience)?;
+            builder.write_f32s(&summary.salience.values())?;
             builder.write_f32(summary.confidence.raw())?;
         }
         builder.write_sequence_len(self.focal_targets.len());
-        for identity in &self.focal_targets {
-            write_identity(&mut builder, *identity);
+        for &identity in &self.focal_targets {
+            write_identity(&mut builder, identity);
         }
         builder.write_sequence_len(self.salience_components.len());
-        for salience in &self.salience_components {
-            write_salience(&mut builder, *salience)?;
+        for &salience in &self.salience_components {
+            builder.write_f32s(&salience.values())?;
         }
-        write_hysteresis(&mut builder, self.hysteresis)?;
-        builder.write_u16(self.budget_receipt.schema_version);
-        builder.write_u16(self.budget_receipt.peripheral_capacity);
-        builder.write_u8(self.budget_receipt.focal_capacity);
-        builder.write_u8(self.budget_receipt.protected_minimum);
-        builder.write_u8(self.budget_receipt.requested_focal_count);
-        builder.write_u8(self.budget_receipt.granted_focal_count);
-        builder.write_u64(self.budget_receipt.work_units);
+        builder.write_opt(self.hysteresis.previous_identity, |b, id| {
+            write_identity(b, id);
+            Ok(())
+        })?;
+        builder.write_u16(self.hysteresis.retained_ticks);
+        builder.write_f32(self.hysteresis.switch_margin.raw())?;
+        let r = self.budget_receipt;
+        builder.write_u16(r.schema_version);
+        builder.write_u16(r.peripheral_capacity);
+        for v in [r.focal_capacity, r.protected_minimum, r.requested_focal_count, r.granted_focal_count] {
+            builder.write_u8(v);
+        }
+        builder.write_u64(r.work_units);
         Ok(builder.finish256())
     }
 }
 
 impl Validate for AttentionFrame {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != ATTENTION_SCHEMA_VERSION {
-            return Err(ScaffoldContractError::IncompatibleAbi {
+    fn validate_contract(&self) -> ContractResult<()> {
+        let err = ContractError::InvalidDecisionEvidence;
+        bail_if!(
+            self.schema_version != ATTENTION_SCHEMA_VERSION,
+            ContractError::IncompatibleAbi {
                 kind: crate::SchemaKind::Experience,
                 expected: ATTENTION_SCHEMA_VERSION,
                 actual: self.schema_version,
-            });
-        }
+            }
+        );
         self.organism_id.validate()?;
         self.sequence_id.validate()?;
-        if self.peripheral_summaries.len() > MAX_PERIPHERAL_SUMMARIES
-            || self.focal_targets.len() > MAX_FOCAL_TARGETS
-            || self.salience_components.len() > MAX_ATTENTION_SALIENCE_COMPONENTS
-            || self.focal_targets.len() > usize::from(self.budget_receipt.granted_focal_count)
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+        bail_if!(
+            self.peripheral_summaries.len() > MAX_PERIPHERAL_SUMMARIES
+                || self.focal_targets.len() > MAX_FOCAL_TARGETS
+                || self.salience_components.len() > MAX_ATTENTION_SALIENCE_COMPONENTS
+                || self.focal_targets.len() > usize::from(self.budget_receipt.granted_focal_count),
+            err
+        );
         for summary in &self.peripheral_summaries {
             summary.validate_contract()?;
         }
-        for identity in &self.focal_targets {
-            identity.validate_contract()?;
-        }
-        for (index, identity) in self.focal_targets.iter().enumerate() {
-            if self.focal_targets[..index].contains(identity) {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
-            }
+        for (i, id) in self.focal_targets.iter().enumerate() {
+            id.validate_contract()?;
+            bail_if!(self.focal_targets[..i].contains(id), err);
         }
         for salience in &self.salience_components {
             salience.validate_contract()?;
         }
         self.hysteresis.validate_contract()?;
         self.budget_receipt.validate_contract()?;
-        if usize::from(self.budget_receipt.peripheral_capacity) < self.peripheral_summaries.len()
-            || self.budget_receipt.granted_focal_count as usize != self.focal_targets.len()
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        Ok(())
+        crate::reject_if(
+            usize::from(self.budget_receipt.peripheral_capacity) < self.peripheral_summaries.len()
+                || self.budget_receipt.granted_focal_count as usize != self.focal_targets.len(),
+            err,
+        )
     }
 }
 
@@ -395,24 +373,6 @@ fn write_identity(builder: &mut CanonicalDigestBuilder, identity: StableFocusIde
     builder.write_u64(raw);
 }
 
-fn write_salience(
-    builder: &mut CanonicalDigestBuilder,
-    salience: SalienceComponents,
-) -> Result<(), ScaffoldContractError> {
-    for value in [
-        salience.peripheral_intensity,
-        salience.drive,
-        salience.memory_expectancy,
-        salience.concept,
-        salience.novelty,
-        salience.uncertainty,
-        salience.gap_voltage,
-    ] {
-        builder.write_f32(value.raw())?;
-    }
-    Ok(())
-}
-
 pub fn select_focal_targets(
     organism_id: OrganismId,
     sequence_id: ExperienceSequenceId,
@@ -420,117 +380,80 @@ pub fn select_focal_targets(
     peripheral_summaries: &[PeripheralSummary],
     previous_hysteresis: HysteresisState,
     policy: AttentionSelectionPolicy,
-) -> Result<AttentionFrame, ScaffoldContractError> {
+) -> ContractResult<AttentionFrame> {
+    let err = ContractError::InvalidDecisionEvidence;
     policy.validate_contract()?;
-    if peripheral_summaries.len() > MAX_PERIPHERAL_SUMMARIES
-        || usize::from(policy.requested_focal_count) < usize::from(policy.protected_minimum)
-    {
-        return Err(ScaffoldContractError::InvalidDecisionEvidence);
-    }
+    bail_if!(
+        peripheral_summaries.len() > MAX_PERIPHERAL_SUMMARIES
+            || usize::from(policy.requested_focal_count) < usize::from(policy.protected_minimum),
+        err
+    );
     for summary in peripheral_summaries {
         summary.validate_contract()?;
     }
     let requested = usize::from(policy.requested_focal_count);
-    let mut ranked = peripheral_summaries
-        .iter()
-        .enumerate()
-        .map(|(index, summary)| (index, salience_score(summary.salience)))
-        .collect::<Vec<_>>();
-    ranked.sort_by(|left, right| {
-        right.1.total_cmp(&left.1).then_with(|| {
-            peripheral_summaries[left.0]
-                .identity
-                .canonical_key()
-                .cmp(&peripheral_summaries[right.0].identity.canonical_key())
+    let mut ranked: Vec<_> =
+        peripheral_summaries.iter().enumerate().map(|(i, s)| (i, salience_score(s.salience))).collect();
+    ranked.sort_by(|l, r| {
+        r.1.total_cmp(&l.1).then_with(|| {
+            peripheral_summaries[l.0].identity.canonical_key().cmp(&peripheral_summaries[r.0].identity.canonical_key())
         })
     });
-    let mut selected = ranked.iter().take(requested).map(|(index, _)| *index).collect::<Vec<_>>();
-    if let Some(previous_identity) = previous_hysteresis.previous_identity {
-        if let Some(previous_index) =
-            peripheral_summaries.iter().position(|summary| summary.identity == previous_identity)
-        {
-            let previous_score = salience_score(peripheral_summaries[previous_index].salience);
-            let challenger_exceeds_switch_cost = ranked
-                .iter()
-                .find_map(|(index, score)| (*index != previous_index).then_some(*score))
-                .is_some_and(|score| score > previous_score + policy.switch_cost.raw());
-            // The incumbent can fall just outside raw top-k after a small
-            // salience change. Keep it until a challenger pays the switch cost,
-            // including when only one focal slot is available.
-            if !challenger_exceeds_switch_cost && requested > 0 {
-                selected.retain(|index| *index != previous_index);
-                selected.insert(0, previous_index);
-            }
+    let mut selected: Vec<_> = ranked.iter().take(requested).map(|&(i, _)| i).collect();
+    if let Some(prev_idx) = previous_hysteresis
+        .previous_identity
+        .and_then(|prev| peripheral_summaries.iter().position(|s| s.identity == prev))
+    {
+        let prev_score = salience_score(peripheral_summaries[prev_idx].salience);
+        let challenger_exceeds = ranked
+            .iter()
+            .find_map(|&(i, score)| (i != prev_idx).then_some(score))
+            .is_some_and(|score| score > prev_score + policy.switch_cost.raw());
+        if !challenger_exceeds && requested > 0 {
+            selected.retain(|&i| i != prev_idx);
+            selected.insert(0, prev_idx);
         }
     }
-    // The ranked prefix already has deterministic salience/tie order. Moving
-    // the incumbent to the front leaves every other selected index in that order.
     selected.truncate(requested);
-    if selected.len() < usize::from(policy.protected_minimum) {
-        return Err(ScaffoldContractError::InvalidDecisionEvidence);
-    }
-    let first_identity = selected.first().map(|index| peripheral_summaries[*index].identity);
-    let switches: u64 =
-        if previous_hysteresis.previous_identity.is_some_and(|previous| Some(previous) != first_identity) {
-            1
-        } else {
-            0
-        };
+    bail_if!(selected.len() < usize::from(policy.protected_minimum), err);
+    let first_identity = selected.first().map(|&i| peripheral_summaries[i].identity);
+    let switches = u64::from(previous_hysteresis.previous_identity.is_some_and(|p| Some(p) != first_identity));
     let work_units = u64::try_from(peripheral_summaries.len())
         .unwrap_or(u64::MAX)
         .saturating_add(u64::try_from(ranked.len()).unwrap_or(u64::MAX).saturating_mul(2))
         .saturating_add(u64::try_from(selected.len()).unwrap_or(u64::MAX).saturating_mul(3))
         .saturating_add(switches.saturating_mul(7));
     let budget_receipt = AttentionBudgetReceipt::new(
-        u16::try_from(peripheral_summaries.len()).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?,
+        u16::try_from(peripheral_summaries.len()).map_err(|_| err)?,
         policy.focal_capacity,
         policy.protected_minimum,
         policy.requested_focal_count,
-        u8::try_from(selected.len()).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?,
+        u8::try_from(selected.len()).map_err(|_| err)?,
         work_units,
     )?;
     let retained_ticks = if previous_hysteresis.previous_identity == first_identity {
         previous_hysteresis.retained_ticks.saturating_add(1)
     } else {
-        if first_identity.is_some() {
-            1
-        } else {
-            0
-        }
+        u16::from(first_identity.is_some())
     };
     AttentionFrame::new(
         organism_id,
         sequence_id,
         world_tick,
         peripheral_summaries.to_vec(),
-        selected.iter().map(|index| peripheral_summaries[*index].identity).collect(),
-        selected.iter().map(|index| peripheral_summaries[*index].salience).collect(),
+        selected.iter().map(|&i| peripheral_summaries[i].identity).collect(),
+        selected.iter().map(|&i| peripheral_summaries[i].salience).collect(),
         HysteresisState { previous_identity: first_identity, retained_ticks, switch_margin: policy.hysteresis_margin },
         budget_receipt,
     )
 }
 
-fn salience_score(salience: SalienceComponents) -> f32 {
-    0.20 * salience.peripheral_intensity.raw()
-        + 0.10 * salience.novelty.raw()
-        + 0.10 * salience.uncertainty.raw()
-        + 0.20 * salience.drive.raw()
-        + 0.20 * salience.memory_expectancy.raw()
-        + 0.10 * salience.concept.raw()
-        + 0.10 * salience.gap_voltage.raw()
-}
-
-fn write_hysteresis(
-    builder: &mut CanonicalDigestBuilder,
-    hysteresis: HysteresisState,
-) -> Result<(), ScaffoldContractError> {
-    match hysteresis.previous_identity {
-        Some(identity) => {
-            builder.write_some();
-            write_identity(builder, identity);
-        }
-        None => builder.write_none(),
-    }
-    builder.write_u16(hysteresis.retained_ticks);
-    builder.write_f32(hysteresis.switch_margin.raw())
+fn salience_score(s: SalienceComponents) -> f32 {
+    0.20 * s.peripheral_intensity.raw()
+        + 0.10 * s.novelty.raw()
+        + 0.10 * s.uncertainty.raw()
+        + 0.20 * s.drive.raw()
+        + 0.20 * s.memory_expectancy.raw()
+        + 0.10 * s.concept.raw()
+        + 0.10 * s.gap_voltage.raw()
 }

@@ -1,25 +1,11 @@
 //! Raw keyboard boundary and Bevy input-edge contracts; no neural runtime fixture.
 use super::*;
+use crate::tests::key_msg as key;
 use bevy::{
     ecs::message::{MessageCursor, Messages},
-    input::{keyboard::Key, InputPlugin},
-    prelude::Entity,
+    input::InputPlugin,
 };
 
-fn key(key_code: KeyCode, state: ButtonState, text: Option<&str>, repeat: bool) -> KeyboardInput {
-    KeyboardInput {
-        key_code,
-        logical_key: match key_code {
-            KeyCode::Enter | KeyCode::NumpadEnter => Key::Enter,
-            KeyCode::Backspace => Key::Backspace,
-            _ => Key::Character(text.unwrap_or_default().into()),
-        },
-        state,
-        text: text.map(Into::into),
-        repeat,
-        window: Entity::PLACEHOLDER,
-    }
-}
 fn enter(repeat: bool) -> KeyboardInput {
     key(KeyCode::Enter, ButtonState::Pressed, Some("\r"), repeat)
 }

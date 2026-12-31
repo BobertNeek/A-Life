@@ -8,10 +8,16 @@ use std::sync::Arc;
 mod edit;
 mod inherit;
 mod motion;
-pub use edit::{apply, guide, Change, Primitive};
+mod poses;
+mod support;
+pub(crate) use edit::apply_to_validated;
+pub use edit::{apply, apply_stroke, brush_selection, guide, piece_mask, Change, Mask, Primitive};
 pub(crate) use inherit::inherit;
+pub use inherit::{inheritance, Inheritance};
 pub use motion::Transform;
 pub(crate) use motion::{Clip, Track};
+pub use poses::{PoseClip, PoseKey};
+pub use support::{GroundSurface, WalkFit};
 
 type V = [f32; 3];
 type Q = [f32; 4];
@@ -25,9 +31,32 @@ pub struct Bone {
     pub parent: Option<u16>,
     /// Absolute pivot in the same space as SourceMesh::vertices.
     pub position: V,
+    /// Rest axes in the mesh frame, as XYZ angles in degrees. Zero means
+    /// the original mesh axes. Changing them never moves the rest surface.
+    #[serde(default, skip_serializing_if = "aligned")]
+    pub axes: V,
     /// Local XYZ bend in degrees when the host requests full grip.
     #[serde(default)]
     pub flex: V,
+}
+
+fn aligned(axes: &V) -> bool {
+    *axes == [0.; 3]
+}
+
+impl Bone {
+    pub fn basis(&self) -> Q {
+        quat_from_euler_xyz(self.axes.map(f32::to_radians))
+    }
+
+    fn bend(&self, degrees: V) -> Q {
+        let local = quat_from_euler_xyz(degrees.map(f32::to_radians));
+        if aligned(&self.axes) || degrees == [0.; 3] {
+            return local;
+        }
+        let frame = self.basis();
+        quat_normalize(quat_mul(quat_mul(frame, local), quat_conj(frame)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -46,6 +75,12 @@ impl Weights {
     }
     pub fn iter(&self) -> impl Iterator<Item = (u16, f32)> {
         self.joints.into_iter().zip(self.weights).filter(|&(_, w)| w > 0.)
+    }
+    pub fn dominant(&self) -> Option<(u16, f32)> {
+        self.iter().max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+    pub(crate) fn deform(&self, p: V, palette: &[Transform]) -> V {
+        self.iter().fold([0.; 3], |sum, (j, w)| add(sum, scale(palette[j as usize].point(p), w)))
     }
     // Retain the four strongest distinct influences. The index breaks ties
     // so a child's document does not depend on platform or traversal order.
@@ -69,8 +104,7 @@ impl Weights {
         }
         let mut dst = Self { joints: [0; 4], weights: [0.; 4] };
         for (i, (j, w)) in merged.into_iter().enumerate() {
-            dst.joints[i] = j;
-            dst.weights[i] = w / sum;
+            (dst.joints[i], dst.weights[i]) = (j, w / sum);
         }
         dst
     }
@@ -100,11 +134,22 @@ pub struct Rig {
     pub bones: Vec<Bone>,
     /// Bend gestures and undo entries share vertex data until a brush or
     /// topology edit actually changes an influence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skin: Arc<Vec<Weights>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emission: Arc<Vec<f32>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animations: Vec<PoseClip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Arc<Vec<Option<crate::SurfaceTexture>>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub procedural: bool,
+    /// Ends of captured locomotion chains. Renaming an ankle must not
+    /// change the stance of a growing quadruped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) feet: Vec<u16>,
 }
 
 impl Rig {
@@ -122,6 +167,24 @@ impl Rig {
         {
             return Err(format!("A rig needs 1–{MAX_BONES} bones and exactly one skin entry and pigment per vertex"));
         }
+        if !self.surfaces.is_empty() && self.surfaces.len() != self.skin.len() {
+            return Err("Expected one finish per vertex".into());
+        }
+        let mut seen = BTreeSet::new();
+        if self.feet.iter().any(|&j| j == 0 || j as usize >= n || !seen.insert(j)) {
+            return Err("Each captured foot must identify a different limb joint.".into());
+        }
+        let mut names = BTreeSet::new();
+        if self.animations.iter().filter(|a| a.eyelids).count() > 1
+            || self.animations.iter().filter(|a| a.walk).count() > 1
+            || self.animations.iter().filter(|a| a.greet).count() > 1
+            || self.animations.iter().any(|a| u8::from(a.walk) + u8::from(a.eyelids) + u8::from(a.greet) > 1)
+        {
+            return Err("Choose separate clips for walking, blinking and greeting, one per activity.".into());
+        }
+        if self.animations.len() > 32 || self.animations.iter().any(|a| !a.valid(n) || !names.insert(&a.name)) {
+            return Err("Use up to 32 uniquely named clips, 1–64 bytes each, with up to 128 ordered keys per clip. Walk, Greet and Flex are reserved.".into());
+        }
         let mut names = BTreeSet::new();
         for (i, b) in self.bones.iter().enumerate() {
             if b.name.trim().is_empty()
@@ -133,7 +196,7 @@ impl Rig {
             }
             if !all_finite(b.position)
                 || b.position.iter().any(|x| x.abs() > 8.)
-                || b.flex.iter().any(|x| !(-180.0..=180.).contains(x))
+                || b.flex.iter().chain(&b.axes).any(|x| !(-180.0..=180.).contains(x))
             {
                 return Err(format!("{} is outside the eight metre workspace or the ±180° bend range", b.name));
             }
@@ -181,6 +244,18 @@ impl Rig {
         Ok(order)
     }
 
+    /// The selected joint and all its descendants, in stored bone order.
+    pub fn branch_mask(&self, joint: usize) -> Result<Vec<bool>, String> {
+        if joint >= self.bones.len() {
+            return Err("Unknown joint".into());
+        }
+        let mut mask = vec![false; self.bones.len()];
+        for k in self.order()? {
+            mask[k] = k == joint || self.bones[k].parent.is_some_and(|p| mask[p as usize]);
+        }
+        Ok(mask)
+    }
+
     pub fn rest(&self, source: &SourceMesh, nodes: &[SpineNode]) -> Vec<V> {
         self.bones.iter().map(|b| source.bind_point(b.position, nodes).0).collect()
     }
@@ -196,17 +271,39 @@ impl Rig {
     }
     pub(crate) fn hash_design(&self, h: &mut blake3::Hasher) {
         h.update(b"fitted_rig_v1");
-        h.update(&(self.bones.len() as u32).to_le_bytes());
+        crate::hash_len(h, self.bones.len());
         for b in &self.bones {
-            h.update(&(b.name.len() as u32).to_le_bytes());
+            crate::hash_len(h, b.name.len());
             h.update(b.name.as_bytes());
             h.update(&b.parent.unwrap_or(u16::MAX).to_le_bytes());
             for x in b.position.into_iter().chain(b.flex) {
                 h.update(&x.to_le_bytes());
             }
+            if !aligned(&b.axes) {
+                h.update(b"rest_axes");
+                for x in b.axes {
+                    h.update(&x.to_le_bytes());
+                }
+            }
+        }
+        if self.procedural {
+            h.update(b"procedural_growth");
+        }
+        if !self.feet.is_empty() {
+            h.update(b"foot_joints");
+            crate::hash_len(h, self.feet.len());
+            for j in &self.feet {
+                h.update(&j.to_le_bytes());
+            }
+        }
+        if !self.animations.is_empty() {
+            h.update(b"pose_keys");
+            for c in &self.animations {
+                c.hash(h);
+            }
         }
         self.hash_skin(h);
-        h.update(&(self.clips.len() as u32).to_le_bytes());
+        crate::hash_len(h, self.clips.len());
         for clip in &self.clips {
             clip.hash(h);
         }
@@ -215,6 +312,12 @@ impl Rig {
     /// Only the vertex attributes require a different mesh. Rest pivots,
     /// hierarchy and bend angles are applied by the animation system.
     pub fn hash_skin(&self, h: &mut blake3::Hasher) {
+        if !self.surfaces.is_empty() {
+            h.update(b"rig_finishes");
+            for s in self.surfaces.iter() {
+                h.update(&[s.map_or(255, |v| v as u8)]);
+            }
+        }
         h.update(&(self.skin.len() as u32).to_le_bytes());
         for v in self.skin.iter() {
             for j in v.joints {

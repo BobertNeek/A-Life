@@ -401,6 +401,9 @@ pub(super) fn sync_creature_blueprints(
         };
         bake.bind(&mut piece, palette, None);
         if let Some(skin) = &mut piece.skin {
+            if let Some((rig, src)) = bp.design.rig.as_deref().zip(bp.design.source.as_deref()) {
+                skin.ground = Some(Arc::new(ferracotta_core::rig::GroundSurface::new(rig, src, sdf.nodes())));
+            }
             skin.sockets = pose
                 .limbs
                 .iter()
@@ -586,6 +589,7 @@ pub(super) fn sync_creature_blueprints(
             previewing: preview.is_some(),
             last_digest: digest,
             last_driver: None,
+            last_eye_override: None,
             had_ground: false,
             since_pose: 0.,
             sleep: 0.,

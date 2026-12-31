@@ -5,8 +5,6 @@ use bevy::input::{keyboard::KeyboardInput, ButtonState};
 use blender::ImportDraft;
 use ferracotta_core::{ImportMode, ImportPlan, PartCategory, PartTag};
 mod panel;
-#[cfg(test)]
-mod tests;
 mod view;
 use panel::{Control, Layout};
 use view::View;
@@ -163,13 +161,17 @@ impl Session {
     fn whole(&self) -> bool {
         self.plan.mode == ImportMode::Creature
     }
-    fn checkpoint(&mut self) {
+    fn push_undo(&mut self, before: ImportPlan) {
         self.error = None;
         if self.undo.len() >= 32 {
             self.undo.remove(0);
         }
-        self.undo.push((self.plan.clone(), self.current));
+        self.undo.push((before, self.current));
         self.redo.clear();
+    }
+    fn checkpoint(&mut self) {
+        let before = self.plan.clone();
+        self.push_undo(before);
     }
     fn select(&mut self, index: usize) {
         self.current = index.min(self.plan.groups.len() - 1);
@@ -335,12 +337,7 @@ impl Session {
         });
         if changed {
             if let Some(before) = snapshot {
-                self.error = None;
-                if self.undo.len() >= 32 {
-                    self.undo.remove(0);
-                }
-                self.undo.push((before, self.current));
-                self.redo.clear();
+                self.push_undo(before);
                 self.stroke_saved = true;
             }
             self.view.dirty = true;

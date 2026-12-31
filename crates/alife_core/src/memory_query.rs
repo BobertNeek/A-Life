@@ -7,11 +7,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
     ensure_current_version, ActionCandidate, ActionId, ActionKind, BodySnapshot, CandidateActionFamily,
-    CandidateFeatureDigest, CandidateObservationRef, CanonicalDigestBuilder, Confidence, FinalizedMemoryRecall,
-    HomeostaticSnapshot, MemoryId, NormalizedScalar, OrganismId, PerceptionBaseDigest, PerceptionContextBlock,
-    PerceptionContextDigest, PerceptionContextKind, PerceptionFrame, PerceptionFrameDigest, PerceptionFrameDraft,
-    ScaffoldContractError, SchemaKind, SchemaVersions, SensorProfileIdentity, SensorySnapshot, Tick, TrackedObjectId,
-    Validate, MAX_ACTION_CANDIDATES,
+    CandidateFeatureDigest, CandidateObservationRef, CanonicalDigestBuilder, Confidence,
+    ContractError::InvalidMemoryQuery, ContractResult, HomeostaticSnapshot, MemoryId, NormalizedScalar, OrganismId,
+    PerceptionBaseDigest, PerceptionContextBlock, PerceptionContextDigest, PerceptionContextKind, PerceptionFrame,
+    PerceptionFrameDigest, PerceptionFrameDraft, SchemaKind, SchemaVersions, SensorProfile, SensorProfileIdentity,
+    SensorySnapshot, Tick, TrackedObjectId, Validate, MAX_ACTION_CANDIDATES,
 };
 
 pub const MEMORY_QUERY_V2_FEATURE_COUNT: usize = 96;
@@ -23,12 +23,12 @@ pub const MEMORY_ACTION_KIND_RANGE: Range<usize> = 40..49;
 pub const MEMORY_ACTION_FAMILY_RANGE: Range<usize> = 49..57;
 pub const MEMORY_TARGET_RANGE: Range<usize> = 57..81;
 pub const MEMORY_PROFILE_RANGE: Range<usize> = 81..83;
-// Consume formerly reserved lanes without shifting any legacy feature or
-// widening the frozen 96-value query. Old query bytes and digests stay exact.
+// Formerly reserved lanes; preserves the frozen 96-value query layout and digests.
 pub const MEMORY_LOOK_KIND_LANE: usize = 83;
 pub const MEMORY_TERRAIN_VISION_PROFILE_LANE: usize = 84;
 pub const MEMORY_OBJECT_PORT_PROFILE_LANE: usize = 85;
-pub const MEMORY_RESERVED_RANGE: Range<usize> = 86..96;
+pub const MEMORY_TERRAIN_MOTION_PROFILE_LANE: usize = 86;
+pub const MEMORY_RESERVED_RANGE: Range<usize> = 87..96;
 pub const MEMORY_LATENT_V1_COUNT: usize = 8;
 pub const MEMORY_VALUE_V1_COUNT: usize = 4;
 pub const MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE: usize = 16;
@@ -48,10 +48,8 @@ pub struct FinalizedMemoryAttentionEvidence {
 }
 
 impl Validate for FinalizedMemoryAttentionEvidence {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.source_count > MEMORY_CONTEXT_V1_MAX_SOURCES {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(self.source_count > MEMORY_CONTEXT_V1_MAX_SOURCES, InvalidMemoryQuery);
         if let Some(id) = self.tracked_object_id {
             id.validate()?;
         }
@@ -61,37 +59,18 @@ impl Validate for FinalizedMemoryAttentionEvidence {
     }
 }
 
-pub fn finalized_memory_attention_evidence(
-    recall: &FinalizedMemoryRecall,
-) -> Result<Vec<FinalizedMemoryAttentionEvidence>, ScaffoldContractError> {
-    let context = recall.context();
-    let keys = recall.candidate_keys();
-    context.validate_contract()?;
-    if keys.len() != context.candidates.len() || keys.len() > MAX_FINALIZED_MEMORY_ATTENTION_EVIDENCE {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
-    let mut evidence = Vec::with_capacity(keys.len());
-    for (key, candidate) in keys.iter().zip(&context.candidates) {
-        key.validate_contract()?;
-        evidence.push(memory_attention_evidence_for_candidate(key.query(), candidate)?);
-    }
-    Ok(evidence)
-}
-
 pub(crate) fn memory_attention_evidence_for_candidate(
     query: &CandidateMemoryQueryV2,
     candidate: &CandidateMemoryContextV1,
-) -> Result<FinalizedMemoryAttentionEvidence, ScaffoldContractError> {
-    if query.candidate_index() != candidate.candidate_index {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
+) -> ContractResult<FinalizedMemoryAttentionEvidence> {
+    bail_if!(query.candidate_index() != candidate.candidate_index, InvalidMemoryQuery);
     memory_attention_evidence_for_context(query.tracked_object_id(), candidate)
 }
 
 pub(crate) fn memory_attention_evidence_for_context(
     tracked_object_id: Option<TrackedObjectId>,
     candidate: &CandidateMemoryContextV1,
-) -> Result<FinalizedMemoryAttentionEvidence, ScaffoldContractError> {
+) -> ContractResult<FinalizedMemoryAttentionEvidence> {
     let confidence = candidate.target_confidence.raw().max(candidate.family_confidence.raw());
     let source_count = candidate.target_source_count.max(candidate.family_source_count);
     let signal =
@@ -116,147 +95,81 @@ pub enum MemoryQueryVersion {
 
 impl MemoryQueryVersion {
     pub const fn raw(self) -> u16 {
-        match self {
-            Self::StateActionTargetV2 => 2,
-        }
+        self as u16
     }
-    pub fn try_from_raw(raw: u16) -> Result<Self, ScaffoldContractError> {
+    pub fn try_from_raw(raw: u16) -> ContractResult<Self> {
         match raw {
             2 => Ok(Self::StateActionTargetV2),
-            _ => Err(ScaffoldContractError::InvalidMemoryQuery),
+            _ => Err(InvalidMemoryQuery),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct CandidateMemoryQueryV2 {
-    schema_version: u16,
-    organism_id: OrganismId,
-    tick: Tick,
-    profile: SensorProfileIdentity,
-    candidate_index: u16,
-    action_id: ActionId,
-    action_kind: ActionKind,
-    action_family: CandidateActionFamily,
-    base_frame_digest: PerceptionBaseDigest,
-    candidate_feature_digest: CandidateFeatureDigest,
-    tracked_object_id: Option<TrackedObjectId>,
-    features: [f32; MEMORY_QUERY_V2_FEATURE_COUNT],
-    canonical_digest: [u64; 4],
-}
-
-impl Serialize for CandidateMemoryQueryV2 {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            schema_version: u16,
-            organism_id: OrganismId,
-            tick: Tick,
-            profile: SensorProfileIdentity,
-            candidate_index: u16,
-            action_id: ActionId,
-            action_kind: ActionKind,
-            action_family: CandidateActionFamily,
-            base_frame_digest: PerceptionBaseDigest,
-            candidate_feature_digest: CandidateFeatureDigest,
-            tracked_object_id: Option<TrackedObjectId>,
-            features: &'a [f32],
-            canonical_digest: [u64; 4],
-        }
-        Wire {
-            schema_version: self.schema_version,
-            organism_id: self.organism_id,
-            tick: self.tick,
-            profile: self.profile,
-            candidate_index: self.candidate_index,
-            action_id: self.action_id,
-            action_kind: self.action_kind,
-            action_family: self.action_family,
-            base_frame_digest: self.base_frame_digest,
-            candidate_feature_digest: self.candidate_feature_digest,
-            tracked_object_id: self.tracked_object_id,
-            features: &self.features,
-            canonical_digest: self.canonical_digest,
-        }
-        .serialize(serializer)
+mod features_serde {
+    use super::*;
+    pub fn serialize<S: Serializer>(v: &[f32; MEMORY_QUERY_V2_FEATURE_COUNT], s: S) -> Result<S::Ok, S::Error> {
+        v.as_slice().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; MEMORY_QUERY_V2_FEATURE_COUNT], D::Error> {
+        Vec::<f32>::deserialize(d)?.try_into().map_err(|f: Vec<f32>| {
+            D::Error::custom(format_args!(
+                "memory query features must contain exactly {MEMORY_QUERY_V2_FEATURE_COUNT} lanes, got {}",
+                f.len()
+            ))
+        })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct EpisodicDecisionKeyV2 {
-    query: CandidateMemoryQueryV2,
-    retrieval_context_digest: PerceptionContextDigest,
-    final_frame_digest: PerceptionFrameDigest,
-    canonical_digest: [u64; 4],
+validated_record! {
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct CandidateMemoryQueryV2 {
+        schema_version: u16,
+        organism_id: OrganismId,
+        tick: Tick,
+        profile: SensorProfileIdentity,
+        candidate_index: u16,
+        action_id: ActionId,
+        action_kind: ActionKind,
+        action_family: CandidateActionFamily,
+        base_frame_digest: PerceptionBaseDigest,
+        candidate_feature_digest: CandidateFeatureDigest,
+        tracked_object_id: Option<TrackedObjectId>,
+        #[serde(with = "features_serde")]
+        features: [f32; MEMORY_QUERY_V2_FEATURE_COUNT],
+        canonical_digest: [u64; 4],
+    } => validate_contract
 }
 
-struct EncodedCandidateMemoryQueryV2 {
-    organism_id: OrganismId,
-    tick: Tick,
-    profile: SensorProfileIdentity,
-    candidate_index: u16,
-    action_id: ActionId,
-    action_kind: ActionKind,
-    action_family: CandidateActionFamily,
-    base_frame_digest: PerceptionBaseDigest,
-    candidate_feature_digest: CandidateFeatureDigest,
-    tracked_object_id: Option<TrackedObjectId>,
-    features: [f32; MEMORY_QUERY_V2_FEATURE_COUNT],
+validated_record! {
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct EpisodicDecisionKeyV2 {
+        query: CandidateMemoryQueryV2,
+        retrieval_context_digest: PerceptionContextDigest,
+        final_frame_digest: PerceptionFrameDigest,
+        canonical_digest: [u64; 4],
+    } => validate_contract
 }
 
 impl CandidateMemoryQueryV2 {
-    fn try_new(encoded: EncodedCandidateMemoryQueryV2) -> Result<Self, ScaffoldContractError> {
-        let mut query = Self {
-            schema_version: MemoryQueryVersion::StateActionTargetV2.raw(),
-            organism_id: encoded.organism_id,
-            tick: encoded.tick,
-            profile: encoded.profile,
-            candidate_index: encoded.candidate_index,
-            action_id: encoded.action_id,
-            action_kind: encoded.action_kind,
-            action_family: encoded.action_family,
-            base_frame_digest: encoded.base_frame_digest,
-            candidate_feature_digest: encoded.candidate_feature_digest,
-            tracked_object_id: encoded.tracked_object_id,
-            features: encoded.features,
-            canonical_digest: [0; 4],
-        };
-        validate_query_fields(&query)?;
-        query.canonical_digest = compute_query_digest(&query)?;
-        Ok(query)
+    fn finish(mut self) -> ContractResult<Self> {
+        validate_query_fields(&self)?;
+        self.canonical_digest = compute_query_digest(&self)?;
+        Ok(self)
     }
-    pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    pub fn validate_contract(&self) -> ContractResult<()> {
         validate_query_fields(self)?;
-        if compute_query_digest(self)? == self.canonical_digest {
-            Ok(())
-        } else {
-            Err(ScaffoldContractError::InvalidMemoryQuery)
-        }
+        crate::reject_if(compute_query_digest(self)? != self.canonical_digest, InvalidMemoryQuery)
     }
-    pub fn validate_against_frame(
-        &self,
-        frame: &PerceptionFrame,
-        candidate: &ActionCandidate,
-    ) -> Result<(), ScaffoldContractError> {
-        frame.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+    pub fn validate_against_frame(&self, frame: &PerceptionFrame, candidate: &ActionCandidate) -> ContractResult<()> {
+        frame.validate_contract().map_err(|_| InvalidMemoryQuery)?;
         self.validate_against_validated_frame(frame, candidate)
     }
-
-    /// The enclosing recall validator has validated this immutable frame.
     pub(crate) fn validate_against_validated_frame(
         &self,
         frame: &PerceptionFrame,
         candidate: &ActionCandidate,
-    ) -> Result<(), ScaffoldContractError> {
-        let expected = MemoryQueryEncoderV2::encode_from_frame(frame, candidate)?;
-        if &expected == self {
-            Ok(())
-        } else {
-            Err(ScaffoldContractError::InvalidMemoryQuery)
-        }
+    ) -> ContractResult<()> {
+        crate::reject_if(MemoryQueryEncoderV2::encode_from_frame(frame, candidate)? != *self, InvalidMemoryQuery)
     }
     pub const fn version(&self) -> MemoryQueryVersion {
         MemoryQueryVersion::StateActionTargetV2
@@ -272,71 +185,14 @@ impl CandidateMemoryQueryV2 {
         base_frame_digest: PerceptionBaseDigest,
         candidate_feature_digest: CandidateFeatureDigest,
         tracked_object_id: Option<TrackedObjectId>,
+        canonical_digest: [u64; 4],
     }
-    pub fn features(&self) -> &[f32; MEMORY_QUERY_V2_FEATURE_COUNT] {
-        &self.features
-    }
-    pub const fn canonical_digest(&self) -> [u64; 4] {
-        self.canonical_digest
-    }
+    ref_getters! { features: &[f32; MEMORY_QUERY_V2_FEATURE_COUNT] }
 }
 
 impl Validate for CandidateMemoryQueryV2 {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         Self::validate_contract(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for CandidateMemoryQueryV2 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u16,
-            organism_id: OrganismId,
-            tick: Tick,
-            profile: SensorProfileIdentity,
-            candidate_index: u16,
-            action_id: ActionId,
-            action_kind: ActionKind,
-            action_family: CandidateActionFamily,
-            base_frame_digest: PerceptionBaseDigest,
-            candidate_feature_digest: CandidateFeatureDigest,
-            tracked_object_id: Option<TrackedObjectId>,
-            features: Vec<f32>,
-            canonical_digest: [u64; 4],
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        if wire.schema_version != MemoryQueryVersion::StateActionTargetV2.raw() {
-            return Err(D::Error::custom("unsupported memory query schema"));
-        }
-        let features: [f32; MEMORY_QUERY_V2_FEATURE_COUNT] =
-            wire.features.try_into().map_err(|features: Vec<f32>| {
-                D::Error::custom(format_args!(
-                    "memory query features must contain exactly {MEMORY_QUERY_V2_FEATURE_COUNT} lanes, got {}",
-                    features.len()
-                ))
-            })?;
-        let query = Self::try_new(EncodedCandidateMemoryQueryV2 {
-            organism_id: wire.organism_id,
-            tick: wire.tick,
-            profile: wire.profile,
-            candidate_index: wire.candidate_index,
-            action_id: wire.action_id,
-            action_kind: wire.action_kind,
-            action_family: wire.action_family,
-            base_frame_digest: wire.base_frame_digest,
-            candidate_feature_digest: wire.candidate_feature_digest,
-            tracked_object_id: wire.tracked_object_id,
-            features,
-        })
-        .map_err(D::Error::custom)?;
-        if query.canonical_digest != wire.canonical_digest {
-            return Err(D::Error::custom("memory query digest mismatch"));
-        }
-        Ok(query)
     }
 }
 
@@ -345,7 +201,7 @@ impl EpisodicDecisionKeyV2 {
         query: CandidateMemoryQueryV2,
         retrieval_context_digest: PerceptionContextDigest,
         final_frame_digest: PerceptionFrameDigest,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         query.validate_contract()?;
         Self::try_new_validated(query, retrieval_context_digest, final_frame_digest)
     }
@@ -353,32 +209,27 @@ impl EpisodicDecisionKeyV2 {
         query: CandidateMemoryQueryV2,
         retrieval_context_digest: PerceptionContextDigest,
         final_frame_digest: PerceptionFrameDigest,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         #[cfg(debug_assertions)]
         query.validate_contract()?;
-        if query.base_frame_digest.0 == final_frame_digest.0 {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+        bail_if!(query.base_frame_digest.0 == final_frame_digest.0, InvalidMemoryQuery);
         let canonical_digest =
             compute_decision_key_digest(query.canonical_digest, retrieval_context_digest, final_frame_digest);
         Ok(Self { query, retrieval_context_digest, final_frame_digest, canonical_digest })
     }
-    pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    pub fn validate_contract(&self) -> ContractResult<()> {
         self.query.validate_contract()?;
-        if self.query.base_frame_digest.0 == self.final_frame_digest.0
-            || compute_decision_key_digest(
-                self.query.canonical_digest,
-                self.retrieval_context_digest,
-                self.final_frame_digest,
-            ) != self.canonical_digest
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        Ok(())
+        crate::reject_if(
+            self.query.base_frame_digest.0 == self.final_frame_digest.0
+                || compute_decision_key_digest(
+                    self.query.canonical_digest,
+                    self.retrieval_context_digest,
+                    self.final_frame_digest,
+                ) != self.canonical_digest,
+            InvalidMemoryQuery,
+        )
     }
-    pub fn query(&self) -> &CandidateMemoryQueryV2 {
-        &self.query
-    }
+    ref_getters! { query: &CandidateMemoryQueryV2 }
     copy_getters! {
         retrieval_context_digest: PerceptionContextDigest,
         final_frame_digest: PerceptionFrameDigest,
@@ -387,30 +238,8 @@ impl EpisodicDecisionKeyV2 {
 }
 
 impl Validate for EpisodicDecisionKeyV2 {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         Self::validate_contract(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for EpisodicDecisionKeyV2 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            query: CandidateMemoryQueryV2,
-            retrieval_context_digest: PerceptionContextDigest,
-            final_frame_digest: PerceptionFrameDigest,
-            canonical_digest: [u64; 4],
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let key = Self::try_new(wire.query, wire.retrieval_context_digest, wire.final_frame_digest)
-            .map_err(D::Error::custom)?;
-        if key.canonical_digest != wire.canonical_digest {
-            return Err(D::Error::custom("episodic decision key digest mismatch"));
-        }
-        Ok(key)
     }
 }
 
@@ -420,16 +249,14 @@ impl MemoryQueryEncoderV2 {
     pub fn encode_candidate(
         draft: &PerceptionFrameDraft,
         candidate: &ActionCandidate,
-    ) -> Result<CandidateMemoryQueryV2, ScaffoldContractError> {
-        draft.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+    ) -> ContractResult<CandidateMemoryQueryV2> {
+        draft.validate_contract().map_err(|_| InvalidMemoryQuery)?;
         Self::encode_validated_candidate(draft, candidate)
     }
-
-    /// The enclosing recall operation has validated this immutable draft.
     pub(crate) fn encode_validated_candidate(
         draft: &PerceptionFrameDraft,
         candidate: &ActionCandidate,
-    ) -> Result<CandidateMemoryQueryV2, ScaffoldContractError> {
+    ) -> ContractResult<CandidateMemoryQueryV2> {
         encode_query(
             draft.organism_id(),
             draft.tick(),
@@ -446,7 +273,7 @@ impl MemoryQueryEncoderV2 {
     pub(crate) fn encode_from_frame(
         frame: &PerceptionFrame,
         candidate: &ActionCandidate,
-    ) -> Result<CandidateMemoryQueryV2, ScaffoldContractError> {
+    ) -> ContractResult<CandidateMemoryQueryV2> {
         encode_query(
             frame.organism_id(),
             frame.tick(),
@@ -474,19 +301,16 @@ fn encode_query(
     base_frame_digest: PerceptionBaseDigest,
     candidate_count: usize,
     candidate: &ActionCandidate,
-) -> Result<CandidateMemoryQueryV2, ScaffoldContractError> {
-    candidate.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-    profile.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-    if usize::from(candidate.candidate_index) >= candidate_count {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
+) -> ContractResult<CandidateMemoryQueryV2> {
+    candidate.validate_contract().map_err(|_| InvalidMemoryQuery)?;
+    let sensor_profile = profile.profile().map_err(|_| InvalidMemoryQuery)?;
+    let body = body.neural_projection(sensor_profile);
+    bail_if!(usize::from(candidate.candidate_index) >= candidate_count, InvalidMemoryQuery);
     let tracked_object_id = match candidate.observation {
         CandidateObservationRef::None => None,
         CandidateObservationRef::ObjectSlot(index) => {
-            let slot = slots.get(usize::from(index)).ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
-            if slot.slot_index != index {
-                return Err(ScaffoldContractError::InvalidMemoryQuery);
-            }
+            let slot = slots.get(usize::from(index)).ok_or(InvalidMemoryQuery)?;
+            bail_if!(slot.slot_index != index, InvalidMemoryQuery);
             Some(slot.tracked_object_id)
         }
     };
@@ -517,14 +341,9 @@ fn encode_query(
     }
     features[MEMORY_ACTION_FAMILY_RANGE.start + usize::from(candidate.family.raw())] = 1.0;
     features[MEMORY_TARGET_RANGE].copy_from_slice(&candidate.features.0);
-    match profile.profile_id.raw() {
-        1 => features[MEMORY_PROFILE_RANGE.start] = 1.0,
-        2 => features[MEMORY_PROFILE_RANGE.start + 1] = 1.0,
-        3 => features[MEMORY_TERRAIN_VISION_PROFILE_LANE] = 1.0,
-        4 => features[MEMORY_OBJECT_PORT_PROFILE_LANE] = 1.0,
-        _ => return Err(ScaffoldContractError::InvalidMemoryQuery),
-    };
-    CandidateMemoryQueryV2::try_new(EncodedCandidateMemoryQueryV2 {
+    features[profile_lane(sensor_profile)] = 1.0;
+    CandidateMemoryQueryV2 {
+        schema_version: MemoryQueryVersion::StateActionTargetV2.raw(),
         organism_id,
         tick,
         profile,
@@ -536,105 +355,83 @@ fn encode_query(
         candidate_feature_digest: candidate.feature_digest()?,
         tracked_object_id,
         features,
-    })
+        canonical_digest: [0; 4],
+    }
+    .finish()
 }
 
 fn write_mean_max(output: &mut [f32], values: &[f32]) {
     debug_assert_eq!(output.len(), 2);
-    let sum = values.iter().copied().sum::<f32>();
+    let sum: f32 = values.iter().copied().sum();
     output[0] = if values.is_empty() { 0.0 } else { sum / values.len() as f32 };
     output[1] = values.iter().copied().fold(0.0, f32::max);
 }
 
-fn validate_query_fields(query: &CandidateMemoryQueryV2) -> Result<(), ScaffoldContractError> {
-    ensure_current_version(SchemaKind::MemoryQuery, query.schema_version)
-        .map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+fn profile_lane(profile: SensorProfile) -> usize {
+    match profile {
+        SensorProfile::PrivilegedAffordanceV1 => MEMORY_PROFILE_RANGE.start,
+        SensorProfile::GroundedObjectSlotsV1 => MEMORY_PROFILE_RANGE.start + 1,
+        SensorProfile::GroundedTerrainVisionV1 => MEMORY_TERRAIN_VISION_PROFILE_LANE,
+        SensorProfile::GroundedTerrainObjectPortsV2 => MEMORY_OBJECT_PORT_PROFILE_LANE,
+        SensorProfile::GroundedTerrainMotionV3 => MEMORY_TERRAIN_MOTION_PROFILE_LANE,
+    }
+}
+
+fn validate_query_fields(query: &CandidateMemoryQueryV2) -> ContractResult<()> {
+    let bad = InvalidMemoryQuery;
+    ensure_current_version(SchemaKind::MemoryQuery, query.schema_version).map_err(|_| bad)?;
     MemoryQueryVersion::try_from_raw(query.schema_version)?;
-    query.organism_id.validate().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-    query.profile.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-    query.action_id.validate().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-    if !query.action_family.is_compatible_with(query.action_kind) {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
+    query.organism_id.validate().map_err(|_| bad)?;
+    let sensor_profile = query.profile.profile().map_err(|_| bad)?;
+    query.action_id.validate().map_err(|_| bad)?;
+    bail_if!(!query.action_family.is_compatible_with(query.action_kind), bad);
+    if let Some(id) = query.tracked_object_id {
+        id.validate().map_err(|_| bad)?;
     }
-    if let Some(tracked_object_id) = query.tracked_object_id {
-        tracked_object_id.validate().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-    }
-    if query.features.iter().any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
-        || query.features[MEMORY_RESERVED_RANGE].iter().any(|value| *value != 0.0)
-    {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
+    bail_if!(
+        query.features.iter().any(|v| !v.is_finite() || !(-1.0..=1.0).contains(v))
+            || query.features[MEMORY_RESERVED_RANGE].iter().any(|&v| v != 0.0),
+        bad,
+    );
     if query.action_kind == ActionKind::Look {
-        if query.features[MEMORY_ACTION_KIND_RANGE].iter().any(|value| *value != 0.0)
-            || query.features[MEMORY_LOOK_KIND_LANE] != 1.0
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+        bail_if!(
+            query.features[MEMORY_ACTION_KIND_RANGE].iter().any(|&v| v != 0.0)
+                || query.features[MEMORY_LOOK_KIND_LANE] != 1.0,
+            bad,
+        );
     } else {
         require_exact_one_hot(&query.features[MEMORY_ACTION_KIND_RANGE], usize::from(query.action_kind.raw()))?;
-        if query.features[MEMORY_LOOK_KIND_LANE] != 0.0 {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+        bail_if!(query.features[MEMORY_LOOK_KIND_LANE] != 0.0, bad);
     }
     require_exact_one_hot(&query.features[MEMORY_ACTION_FAMILY_RANGE], usize::from(query.action_family.raw()))?;
-    if matches!(query.profile.profile_id.raw(), 3 | 4) {
-        let is_new = query.profile.profile_id.raw() == 4;
-        return if query.features[MEMORY_PROFILE_RANGE].iter().all(|value| *value == 0.0)
-            && query.features[MEMORY_TERRAIN_VISION_PROFILE_LANE] == f32::from(!is_new)
-            && query.features[MEMORY_OBJECT_PORT_PROFILE_LANE] == f32::from(is_new)
-        {
-            Ok(())
-        } else {
-            Err(ScaffoldContractError::InvalidMemoryQuery)
-        };
+    let expected = profile_lane(sensor_profile);
+    for lane in MEMORY_PROFILE_RANGE.chain(MEMORY_TERRAIN_VISION_PROFILE_LANE..=MEMORY_TERRAIN_MOTION_PROFILE_LANE) {
+        bail_if!(query.features[lane] != f32::from(lane == expected), bad);
     }
-    if query.features[MEMORY_OBJECT_PORT_PROFILE_LANE] != 0.0
-        || query.features[MEMORY_TERRAIN_VISION_PROFILE_LANE] != 0.0
-    {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
-    let profile_index = match query.profile.profile_id.raw() {
-        1 => 0,
-        2 => 1,
-        _ => return Err(ScaffoldContractError::InvalidMemoryQuery),
-    };
-    require_exact_one_hot(&query.features[MEMORY_PROFILE_RANGE], profile_index)
+    Ok(())
 }
 
-fn require_exact_one_hot(values: &[f32], expected: usize) -> Result<(), ScaffoldContractError> {
-    if values.iter().enumerate().all(|(index, value)| *value == f32::from(index == expected)) {
-        Ok(())
-    } else {
-        Err(ScaffoldContractError::InvalidMemoryQuery)
-    }
+fn require_exact_one_hot(values: &[f32], expected: usize) -> ContractResult<()> {
+    crate::reject_if(!values.iter().enumerate().all(|(i, &v)| v == f32::from(i == expected)), InvalidMemoryQuery)
 }
 
-fn compute_query_digest(query: &CandidateMemoryQueryV2) -> Result<[u64; 4], ScaffoldContractError> {
-    let mut builder = CanonicalDigestBuilder::new(MEMORY_QUERY_DOMAIN);
-    builder.write_u16(query.schema_version);
-    builder.write_u64(query.organism_id.raw());
-    builder.write_u64(query.tick.raw());
-    builder.write_u16(query.profile.profile_id.raw());
-    builder.write_u16(query.profile.profile_schema_version);
-    builder.write_u16(query.profile.sensory_abi_version);
-    builder.write_u16(query.candidate_index);
-    builder.write_u32(query.action_id.raw());
-    builder.write_u8(query.action_kind.raw());
-    builder.write_u8(query.action_family.raw());
-    write_u64_digest(&mut builder, query.base_frame_digest.0);
-    write_u64_digest_128(&mut builder, query.candidate_feature_digest.0);
-    match query.tracked_object_id {
-        Some(id) => {
-            builder.write_some();
-            builder.write_u64(id.raw());
-        }
-        None => builder.write_none(),
-    }
-    builder.write_sequence_len(query.features.len());
-    for value in query.features {
-        builder.write_f32(value)?;
-    }
-    Ok(builder.finish256())
+fn compute_query_digest(query: &CandidateMemoryQueryV2) -> ContractResult<[u64; 4]> {
+    let mut b = CanonicalDigestBuilder::new(MEMORY_QUERY_DOMAIN);
+    b.write_u16(query.schema_version);
+    b.write_u64s(&[query.organism_id.raw(), query.tick.raw()]);
+    b.write_u16s(&[
+        query.profile.profile_id.raw(),
+        query.profile.profile_schema_version,
+        query.profile.sensory_abi_version,
+        query.candidate_index,
+    ]);
+    b.write_u32(query.action_id.raw());
+    b.write_u8s(&[query.action_kind.raw(), query.action_family.raw()]);
+    b.write_u64_seq(&query.base_frame_digest.0);
+    b.write_u64_seq(&query.candidate_feature_digest.0);
+    b.write_opt_with(query.tracked_object_id, |b, id| b.write_u64(id.raw()));
+    b.write_f32_seq(&query.features)?;
+    Ok(b.finish256())
 }
 
 fn compute_decision_key_digest(
@@ -642,25 +439,11 @@ fn compute_decision_key_digest(
     context_digest: PerceptionContextDigest,
     frame_digest: PerceptionFrameDigest,
 ) -> [u64; 4] {
-    let mut builder = CanonicalDigestBuilder::new(EPISODIC_DECISION_KEY_DOMAIN);
-    write_u64_digest(&mut builder, query_digest);
-    write_u64_digest(&mut builder, context_digest.0);
-    write_u64_digest(&mut builder, frame_digest.0);
-    builder.finish256()
-}
-
-fn write_u64_digest(builder: &mut CanonicalDigestBuilder, digest: [u64; 4]) {
-    builder.write_sequence_len(digest.len());
-    for value in digest {
-        builder.write_u64(value);
-    }
-}
-
-fn write_u64_digest_128(builder: &mut CanonicalDigestBuilder, digest: [u64; 2]) {
-    builder.write_sequence_len(digest.len());
-    for value in digest {
-        builder.write_u64(value);
-    }
+    let mut b = CanonicalDigestBuilder::new(EPISODIC_DECISION_KEY_DOMAIN);
+    b.write_u64_seq(&query_digest);
+    b.write_u64_seq(&context_digest.0);
+    b.write_u64_seq(&frame_digest.0);
+    b.finish256()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -677,15 +460,14 @@ pub struct CandidateMemoryContextV1 {
 }
 
 impl Validate for CandidateMemoryContextV1 {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self
-            .target_latent
-            .iter()
-            .chain(self.family_value.iter())
-            .any(|value| !value.is_finite() || !(-1.0..=1.0).contains(value))
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.target_latent
+                .iter()
+                .chain(self.family_value.iter())
+                .any(|v| !v.is_finite() || !(-1.0..=1.0).contains(v)),
+            InvalidMemoryQuery,
+        );
         Confidence::new(self.target_confidence.raw())?;
         Confidence::new(self.family_confidence.raw())?;
         for source in [self.best_target_source, self.best_family_source].into_iter().flatten() {
@@ -702,8 +484,7 @@ impl Validate for CandidateMemoryContextV1 {
             self.family_confidence,
             self.family_source_count,
             self.best_family_source,
-        )?;
-        Ok(())
+        )
     }
 }
 
@@ -712,19 +493,18 @@ fn validate_recall_channel_sources(
     confidence: Confidence,
     source_count: u16,
     best_source: Option<MemoryId>,
-) -> Result<(), ScaffoldContractError> {
-    if source_count > MEMORY_CONTEXT_V1_MAX_SOURCES {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
+) -> ContractResult<()> {
+    let bad = InvalidMemoryQuery;
+    bail_if!(source_count > MEMORY_CONTEXT_V1_MAX_SOURCES, bad);
     if source_count == 0 {
-        if best_source.is_some()
-            || confidence.raw().to_bits() != 0.0_f32.to_bits()
-            || values.iter().any(|value| value.to_bits() != 0.0_f32.to_bits())
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-    } else if best_source.is_none() || confidence.raw() <= 0.0 {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
+        bail_if!(
+            best_source.is_some()
+                || confidence.raw().to_bits() != 0.0_f32.to_bits()
+                || values.iter().any(|v| v.to_bits() != 0.0_f32.to_bits()),
+            bad,
+        );
+    } else {
+        bail_if!(best_source.is_none() || confidence.raw() <= 0.0, bad);
     }
     Ok(())
 }
@@ -742,37 +522,36 @@ impl EpisodicRetrievalContextV1 {
         tick: Tick,
         profile: SensorProfileIdentity,
         candidates: Vec<CandidateMemoryContextV1>,
-    ) -> Result<Self, ScaffoldContractError> {
-        let context = Self { schema_version: EPISODIC_RETRIEVAL_CONTEXT_SCHEMA_VERSION, tick, profile, candidates };
-        context.validate_contract()?;
-        Ok(context)
+    ) -> ContractResult<Self> {
+        Self { schema_version: EPISODIC_RETRIEVAL_CONTEXT_SCHEMA_VERSION, tick, profile, candidates }.validated()
     }
-    pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != EPISODIC_RETRIEVAL_CONTEXT_SCHEMA_VERSION
-            || self.candidates.is_empty()
-            || self.candidates.len() > MAX_ACTION_CANDIDATES
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        self.profile.validate_contract().map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+    pub fn validate_contract(&self) -> ContractResult<()> {
+        let bad = InvalidMemoryQuery;
+        bail_if!(
+            self.schema_version != EPISODIC_RETRIEVAL_CONTEXT_SCHEMA_VERSION
+                || self.candidates.is_empty()
+                || self.candidates.len() > MAX_ACTION_CANDIDATES,
+            bad,
+        );
+        self.profile.validate_contract().map_err(|_| bad)?;
         for (index, candidate) in self.candidates.iter().enumerate() {
             candidate.validate_contract()?;
-            if usize::from(candidate.candidate_index) != index {
-                return Err(ScaffoldContractError::InvalidMemoryQuery);
-            }
+            bail_if!(usize::from(candidate.candidate_index) != index, bad);
         }
         Ok(())
     }
-    pub fn to_perception_context_block(&self) -> Result<PerceptionContextBlock, ScaffoldContractError> {
+    pub fn to_perception_context_block(&self) -> ContractResult<PerceptionContextBlock> {
         self.validate_contract()?;
         let mut values = Vec::with_capacity(self.candidates.len() * MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE);
-        for candidate in &self.candidates {
-            values.extend_from_slice(&candidate.target_latent);
-            values.extend_from_slice(&candidate.family_value);
-            values.push(candidate.target_confidence.raw());
-            values.push(candidate.family_confidence.raw());
-            values.push(f32::from(candidate.target_source_count));
-            values.push(f32::from(candidate.family_source_count));
+        for c in &self.candidates {
+            values.extend_from_slice(&c.target_latent);
+            values.extend_from_slice(&c.family_value);
+            values.extend_from_slice(&[
+                c.target_confidence.raw(),
+                c.family_confidence.raw(),
+                f32::from(c.target_source_count),
+                f32::from(c.family_source_count),
+            ]);
         }
         PerceptionContextBlock::try_new(
             SchemaVersions::CURRENT.perception.raw(),
@@ -783,7 +562,7 @@ impl EpisodicRetrievalContextV1 {
 }
 
 impl Validate for EpisodicRetrievalContextV1 {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         Self::validate_contract(self)
     }
 }

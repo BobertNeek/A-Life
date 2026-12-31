@@ -28,8 +28,10 @@ import package::shaders::island_sky_light::{sky_noise, sky_hash};
 struct MeadowCover {
     focus: vec4<f32>,
     rows: array<vec4<u32>,11>,
+    edits: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(116) var<uniform> meadow: MeadowCover;
+@group(constants::MATERIAL_BIND_GROUP) @binding(117) var edit_mask: texture_2d<f32>;
 
 // Undo the exact quarter turn of the live cell. The two extra grass tiers
 // disappear inside their mesh cutoffs, so their contact must fade there too.
@@ -52,13 +54,19 @@ fn root_contact(pos: vec2<f32>, footprint: f32) -> f32 {
     let local = select(offset,vec2(-offset.y,offset.x),(turn & 1u) != 0u)
         * select(1.0,-1.0,(turn & 2u) != 0u);
     let sample_uv = local / (size + 1.0) + 0.5;
+    var growth = 1.0;
+    if meadow.edits.z > 0.0 {
+        let edit_uv = (pos - meadow.edits.xy) * meadow.edits.z;
+        let edit = textureSampleLevel(edit_mask, garden_sampler, edit_uv, 0.0).rg;
+        growth = (1.0 - smoothstep(0.12,0.39,edit.r)) * (1.0 - smoothstep(0.0,0.04,edit.g));
+    }
     let shade = textureSampleLevel(root_map,root_sampler,sample_uv,0.0).rgb;
     let ends = min(vec3(reach,13.0,7.0),vec3(reach));
     let layers = 1.0 - smoothstep(0.61*ends,ends,vec3(range));
     let edge = max(abs(local.x),abs(local.y));
     let feather = 1.0 - smoothstep(0.5*size-0.066,0.5*size,edge);
     return min(0.76,dot(shade*layers,vec3(0.61,0.62,0.24)))
-        * feather * (1.0 - smoothstep(0.018,0.057,footprint));
+        * growth * feather * (1.0 - smoothstep(0.018,0.057,footprint));
 }
 
 const TURN: mat2x2<f32> = mat2x2<f32>(
@@ -455,31 +463,35 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
     var color = surface.material.base_color.rgb * (1.0 - 0.44 * frame);
     let middle = smoothstep(13.0,61.0,range);
     if middle > 0.0 {
-        // The canopy footprint survives the end of the sun's shadow cascades.
-        // Dry shoulders separate exposed ground from cooler grass in hollows.
+        let distant_mix = max(1.0 - reach, middle * (1.0 - strength));
         let turf = leaf * (1.0 - rock);
-        // The near blades share a periodic clumping function. At island
-        // scale that would stamp rows of yellow circles across the valley.
-        // Vary meadow colour over several catchments instead, following the
-        // underlying soil, contour lines and the edge of the woodland.
-        var straw = dry;
-        if turf > 0.0 && reach < 1.0 {
-            let basin = sky_noise(world_pos.xz * 0.026 + vec2(-0.062,0.037)*world_pos.y);
-            let field = sky_noise(TURN * world_pos.xz * 0.109 + vec2(basin,land.g)*1.72);
-            let aridity = 0.56 * basin + 0.38 * field + 0.06 * dry
-                - 0.17 * understory + 0.38 * (land.r - land.g);
-            straw = mix(dry,smoothstep(0.35,0.79,aridity),smoothstep(0.0,0.28,1.0-reach));
+        var distant = vec3(0.0);
+        if distant_mix > 0.0 {
+            // The canopy footprint survives the end of the sun's shadow cascades.
+            // Dry shoulders separate exposed ground from cooler grass in hollows.
+            // The near blades share a periodic clumping function. At island
+            // scale that would stamp rows of yellow circles across the valley.
+            // Vary meadow colour over several catchments instead, following the
+            // underlying soil, contour lines and the edge of the woodland.
+            var straw = dry;
+            if turf > 0.0 && reach < 1.0 {
+                let basin = sky_noise(world_pos.xz * 0.026 + vec2(-0.062,0.037)*world_pos.y);
+                let field = sky_noise(TURN * world_pos.xz * 0.109 + vec2(basin,land.g)*1.72);
+                let aridity = 0.56 * basin + 0.38 * field + 0.06 * dry
+                    - 0.17 * understory + 0.38 * (land.r - land.g);
+                straw = mix(dry,smoothstep(0.35,0.79,aridity),smoothstep(0.0,0.28,1.0-reach));
+            }
+            let ochre = mix(vec3(0.30,0.46,0.43),vec3(0.91,0.74,0.40),straw);
+            let forest = mix(land,soil,0.81) * (1.0 - 0.61 * understory);
+            // The sun reaches the smooth terrain behind the jutting beds even
+            // beyond the last cascade. Carry weathered talus into these gaps
+            // instead of exposing a bright strip of hillside under each ledge.
+            let talus = smoothstep(0.025,0.24,1.0-n.y + 0.085*slip)
+                * smoothstep(19.0,54.0,world_pos.y) * (1.0 - 0.68*leaf);
+            let shale = mix(vec3(0.078,0.086,0.096),vec3(0.176,0.142,0.109),
+                smoothstep(-1.2,1.2,slip+0.47*fold));
+            distant = mix(forest * mix(vec3(1.0),ochre,turf),shale,0.74 * talus);
         }
-        let ochre = mix(vec3(0.30,0.46,0.43),vec3(0.91,0.74,0.40),straw);
-        let forest = mix(land,soil,0.81) * (1.0 - 0.61 * understory);
-        // The sun reaches the smooth terrain behind the jutting beds even
-        // beyond the last cascade. Carry weathered talus into these gaps
-        // instead of exposing a bright strip of hillside under each ledge.
-        let talus = smoothstep(0.025,0.24,1.0-n.y + 0.085*slip)
-            * smoothstep(19.0,54.0,world_pos.y) * (1.0 - 0.68*leaf);
-        let shale = mix(vec3(0.078,0.086,0.096),vec3(0.176,0.142,0.109),
-            smoothstep(-1.2,1.2,slip+0.47*fold));
-        var distant = mix(forest * mix(vec3(1.0),ochre,turf),shale,0.74 * talus);
         var relief_delta = vec2(0.0);
         let resolved = 1.0 - smoothstep(0.35,1.74,footprint);
         if cliff < 1.0 && resolved > 0.0 {
@@ -493,9 +505,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
                 let scree = atlas_contact(vec2(0.0,3.0),scree_uv,scree_dx,scree_dy,false);
                 bank = blend_contact(bank,scree,rock);
             }
-            let carpet = (bank.contrast - 1.0) * resolved * (1.0 - cliff);
-            distant *= clamp(1.0 + 0.95 * carpet,0.49,1.59);
-            distant *= mix(vec3(1.0),vec3(1.17,1.08,0.82),turf * smoothstep(0.04,0.41,carpet));
+            if distant_mix > 0.0 {
+                let carpet = (bank.contrast - 1.0) * resolved * (1.0 - cliff);
+                distant *= clamp(1.0 + 0.95 * carpet,0.49,1.59);
+                distant *= mix(vec3(1.0),vec3(1.17,1.08,0.82),turf * smoothstep(0.04,0.41,carpet));
+            }
             relief_delta += transpose(TURN) * bank.slope * (0.63 * resolved * (1.0 - cliff));
         }
         if cliff > 0.0 && resolved > 0.0 {
@@ -509,19 +523,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> FragmentOut
                 block = mix(block,faults.contrast - 1.0,0.39 * joint_weight);
                 relief_delta += faults.slope * (0.69 * joint_weight * cliff);
             }
-            let crack = 1.0 - smoothstep(-0.48,-0.03,block + 0.07 * strata_wave);
-            let lichen = smoothstep(0.47,0.82,n.y) * smoothstep(0.05,0.39,grass_variation - block)
-                * (1.0 - smoothstep(72.0,119.0,world_pos.y));
-            let granite = mix(vec3(0.087,0.101,0.119),vec3(0.244,0.201,0.155),
-                smoothstep(-0.37,0.40,block + 0.063 * strata_wave + 0.08 * fold));
-            let outcrop = mix(granite,vec3(0.089,0.118,0.048),lichen*0.61);
-            let strata_tint = mix(land,outcrop,1.0 - 0.16 * stain) * strata * (1.0 - 0.46 * crack);
-            distant = mix(distant,strata_tint,cliff * resolved);
+            if distant_mix > 0.0 {
+                let crack = 1.0 - smoothstep(-0.48,-0.03,block + 0.07 * strata_wave);
+                let lichen = smoothstep(0.47,0.82,n.y) * smoothstep(0.05,0.39,grass_variation - block)
+                    * (1.0 - smoothstep(72.0,119.0,world_pos.y));
+                let granite = mix(vec3(0.087,0.101,0.119),vec3(0.244,0.201,0.155),
+                    smoothstep(-0.37,0.40,block + 0.063 * strata_wave + 0.08 * fold));
+                let outcrop = mix(granite,vec3(0.089,0.118,0.048),lichen*0.61);
+                let strata_tint = mix(land,outcrop,1.0 - 0.16 * stain) * strata * (1.0 - 0.46 * crack);
+                distant = mix(distant,strata_tint,cliff * resolved);
+            }
             relief_delta += ledges.slope * (cliff * 0.74 * resolved);
         }
         // At grazing angles the contact atlas can disappear well before the
         // distance cutoff. Let the larger beds fill that interval as well.
-        color = mix(color,distant,max(1.0 - reach,middle * (1.0 - strength)));
+        if distant_mix > 0.0 {
+            color = mix(color,distant,distant_mix);
+        }
         surface.N = normalize(surface.N + middle * (east * relief_delta.x + south * relief_delta.y));
     }
     // Keep the low banks cool and the ridgeline dry. Use the same pigment

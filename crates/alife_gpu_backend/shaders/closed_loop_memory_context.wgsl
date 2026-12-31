@@ -101,12 +101,12 @@ fn add_candidate_memory_context(@builtin(global_invocation_id) gid:vec3<u32>) {
       atomicOr(&mutable_state_words[brain.diagnostic_offset + MEMORY_CONTEXT_DIAGNOSTIC_LANE], CONTRACT_INVALID_DIAGNOSTIC_BIT);
       return;
     }
-    let channel = metadata.input_lane - plan.target_latent_lane_start;
+    let sample = samples[metadata.input_lane - plan.target_latent_lane_start];
     let genetic = bitcast<f32>(immutable_weight_words[brain.genetic_weight_offset + local_synapse]);
     let alpha = bitcast<f32>(immutable_weight_words[brain.alpha_offset + local_synapse]);
     let lifetime = load_state_f32(weight_bases.lifetime + local_synapse);
     let fast = load_state_f32(weight_bases.fast + local_synapse);
-    delta += samples[channel] * (genetic + lifetime + alpha * fast);
+    delta += sample * (genetic + lifetime + alpha * fast);
     if (!finite_memory_value(delta)) {
       atomicOr(&mutable_state_words[brain.diagnostic_offset + MEMORY_CONTEXT_DIAGNOSTIC_LANE], CONTRACT_INVALID_DIAGNOSTIC_BIT);
       return;

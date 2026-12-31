@@ -16,5 +16,5 @@ New founders use chemical receptors to regulate upkeep and repair across the exi
 six organ roles. Repair consumes organ energy. Older graphs without these receptors
 retain their previous upkeep and sleep-repair behavior.
 
-The passive `MeanBrainAtp` metric retains the legacy `EnergyStability` wire name;
+The passive `MeanBrainAtp` metric serializes as `EnergyStability`;
 its meaning and accumulated values are unchanged.

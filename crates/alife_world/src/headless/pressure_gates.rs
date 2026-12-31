@@ -1,6 +1,7 @@
 //! A world-owned plate can move a linked solid gate once when loaded by a
 //! loose object. Creature actions, player placement and rolling share this path.
 use super::*;
+use alife_core::ContractError::InvalidId;
 
 const MAX_LINKS: usize = 32;
 const PLATE_TRAVEL: f32 = 4.0;
@@ -43,37 +44,37 @@ impl PressureGate {
         next_id: u64,
         plate: Option<(WorldObjectKind, bool)>,
         gate: Option<(WorldObjectKind, bool, Vec3f)>,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> alife_core::ContractResult<()> {
         self.plate.validate()?;
         self.gate.validate()?;
         self.closed_position.validate()?;
         self.open_position.validate()?;
         let travel = distance(self.closed_position, self.open_position);
-        if key != self.plate.raw()
-            || !(0.6..=PLATE_TRAVEL).contains(&travel)
-            || !(0.10..=1.0).contains(&self.minimum_load_radius)
-            || self.delay_ticks > MAX_DELAY_TICKS
-            || plate != Some((WorldObjectKind::PressurePlate, false))
-            || gate
-                != Some((
-                    WorldObjectKind::Obstacle,
-                    false,
-                    self.activation.map_or(self.closed_position, |_| self.open_position),
-                ))
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(
+            key != self.plate.raw()
+                || !(0.6..=PLATE_TRAVEL).contains(&travel)
+                || !(0.10..=1.0).contains(&self.minimum_load_radius)
+                || self.delay_ticks > MAX_DELAY_TICKS
+                || plate != Some((WorldObjectKind::PressurePlate, false))
+                || gate
+                    != Some((
+                        WorldObjectKind::Obstacle,
+                        false,
+                        self.activation.map_or(self.closed_position, |_| self.open_position),
+                    )),
+            InvalidId
+        );
         for activation in [self.activation, self.armed_at].into_iter().flatten() {
             activation.load.validate()?;
             activation.load_position.validate()?;
             activation.load_position.validate()?;
-            if activation.tick > tick
-                || activation.load.raw() >= next_id
-                || activation.load == self.plate
-                || activation.load == self.gate
-            {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            bail_if!(
+                activation.tick > tick
+                    || activation.load.raw() >= next_id
+                    || activation.load == self.plate
+                    || activation.load == self.gate,
+                InvalidId
+            );
         }
         match (self.delay_ticks, self.armed_at, self.activation) {
             (0, None, _) | (1.., _, None) => {}
@@ -81,7 +82,7 @@ impl PressureGate {
                 if active.tick.raw().saturating_sub(armed.tick.raw()) >= u64::from(self.delay_ticks)
                     && active.load == armed.load
                     && active.load_position == armed.load_position => {}
-            _ => return Err(ScaffoldContractError::InvalidId),
+            _ => return Err(InvalidId),
         }
         Ok(())
     }
@@ -96,7 +97,7 @@ impl HeadlessWorld {
         gate: WorldEntityId,
         open_position: Vec3f,
         minimum_load_radius: f32,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> alife_core::ContractResult<()> {
         self.editor_link_pressure_gate_after(plate, gate, open_position, minimum_load_radius, 0)
     }
 
@@ -110,23 +111,21 @@ impl HeadlessWorld {
         mut open_position: Vec3f,
         minimum_load_radius: f32,
         delay_ticks: u16,
-    ) -> Result<(), ScaffoldContractError> {
-        if self.pressure_gates.len() >= MAX_LINKS
-            || self.pressure_gates.contains_key(&plate.raw())
-            || self.pressure_gates.values().any(|link| link.gate == gate)
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    ) -> alife_core::ContractResult<()> {
+        bail_if!(
+            self.pressure_gates.len() >= MAX_LINKS
+                || self.pressure_gates.contains_key(&plate.raw())
+                || self.pressure_gates.values().any(|link| link.gate == gate),
+            InvalidId
+        );
         open_position.validate()?;
         let plate_object = self.entity(plate);
-        let gate_object = self.entity(gate).ok_or(ScaffoldContractError::InvalidId)?;
+        let gate_object = self.entity(gate).ok_or(InvalidId)?;
         if let Some(terrain) = &self.terrain {
             let mut limits = terrain.limits();
             limits.body_radius = gate_object.radius;
-            open_position = terrain
-                .surface()
-                .resolve_move_with(gate_object.position, open_position, limits)
-                .ok_or(ScaffoldContractError::InvalidId)?;
+            open_position =
+                terrain.surface().resolve_move_with(gate_object.position, open_position, limits).ok_or(InvalidId)?;
         }
         let link = PressureGate {
             plate,
@@ -172,7 +171,9 @@ impl HeadlessWorld {
             };
             // Verify an armed delayed latch still has its load resting on the plate.
             let armed = link.armed_at.filter(|armed| {
-                self.objects.get(&armed.load.raw()).is_some_and(|o| is_valid_load(o) && o.position == armed.load_position)
+                self.objects
+                    .get(&armed.load.raw())
+                    .is_some_and(|o| is_valid_load(o) && o.position == armed.load_position)
             });
             if link.armed_at.is_some() && armed.is_none() {
                 self.pressure_gates.get_mut(&link.plate.raw()).expect("active link exists").armed_at = None;
@@ -224,17 +225,13 @@ impl crate::WorldSaveState {
     pub(crate) fn validate_pressure_gates(
         &self,
         terrain: Option<&crate::WorldTerrain>,
-    ) -> Result<(), ScaffoldContractError> {
-        if self.pressure_gates.len() > MAX_LINKS {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    ) -> alife_core::ContractResult<()> {
+        bail_if!(self.pressure_gates.len() > MAX_LINKS, InvalidId);
         let mut used_gates = BTreeSet::new();
         for (&key, link) in &self.pressure_gates {
             let plate = self.objects.iter().find(|o| o.id == link.plate);
-            let gate = self.objects.iter().find(|o| o.id == link.gate).ok_or(ScaffoldContractError::InvalidId)?;
-            if !used_gates.insert(link.gate.raw()) {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            let gate = self.objects.iter().find(|o| o.id == link.gate).ok_or(InvalidId)?;
+            bail_if!(!used_gates.insert(link.gate.raw()), InvalidId);
             link.validate(
                 key,
                 self.tick,
@@ -245,11 +242,11 @@ impl crate::WorldSaveState {
             if let Some(terrain) = terrain {
                 let mut limits = terrain.limits();
                 limits.body_radius = gate.radius;
-                if terrain.surface().resolve_move_with(link.closed_position, link.open_position, limits)
-                    != Some(link.open_position)
-                {
-                    return Err(ScaffoldContractError::InvalidId);
-                }
+                bail_if!(
+                    terrain.surface().resolve_move_with(link.closed_position, link.open_position, limits)
+                        != Some(link.open_position),
+                    InvalidId
+                );
             }
         }
         Ok(())

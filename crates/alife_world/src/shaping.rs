@@ -1,5 +1,4 @@
-//! Local refinements of the island heightfield. The authored map remains shared
-//! by unedited games. Coordinates here are exact subdivisions of its triangles.
+//! Local refinements of the island heightfield.
 use crate::{TerrainSurface, WorldTerrain};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,6 +6,8 @@ use std::sync::Arc;
 
 pub const STEP: f32 = 2.8125 / 4.;
 pub const EDGE: i32 = 640;
+const WATER_MARGIN: f32 = STEP * 3.;
+
 pub fn cell(x: i32, z: i32) -> u32 {
     ((z + EDGE) * 1281 + x + EDGE) as u32
 }
@@ -30,6 +31,7 @@ pub fn disk([x, z]: [f32; 2], radius: f32) -> impl Iterator<Item = (u32, f32)> {
         })
     })
 }
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Relief {
     pub heights: BTreeMap<u32, f32>,
@@ -39,34 +41,40 @@ pub struct Relief {
     pub springs: BTreeSet<u32>,
     pub drains: BTreeSet<u32>,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Span {
     pub center: [f32; 2],
     pub yaw: f32,
     pub length: f32,
 }
+
 impl Span {
     pub fn end(&self, sign: f32) -> [f32; 2] {
         let l = sign * self.length * 0.5;
         [self.center[0] + self.yaw.cos() * l, self.center[1] - self.yaw.sin() * l]
     }
-    pub fn deck(&self, s: &TerrainSurface, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
+    fn deck_params(&self, s: &TerrainSurface, x: f32, z: f32) -> Option<(f32, f32, f32, f32, f32)> {
         let (sin, cos) = self.yaw.sin_cos();
-        let dx = x - self.center[0];
-        let dz = z - self.center[1];
+        let (dx, dz) = (x - self.center[0], z - self.center[1]);
         let t = (dx * cos - dz * sin) / self.length + 0.5;
         if !(-1e-4..=1.0001).contains(&t) || (dx * sin + dz * cos).abs() > 1.1501 {
             return None;
         }
-        let t = t.clamp(0., 1.);
-        let [a, b] = self.end(-1.);
-        let [c, d] = self.end(1.);
-        let lo = s.bed_height(a, b)?;
-        let hi = s.bed_height(c, d)?;
+        let ([a, b], [c, d]) = (self.end(-1.), self.end(1.));
+        Some((t.clamp(0., 1.), s.bed_height(a, b)?, s.bed_height(c, d)?, sin, cos))
+    }
+    pub fn deck(&self, s: &TerrainSurface, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
+        let (t, lo, hi, sin, cos) = self.deck_params(s, x, z)?;
         let rise = (hi - lo + 2.78 * (1. - 2. * t)) / self.length;
         Some((lo + (hi - lo) * t + 0.055 + 2.78 * t * (1. - t), [rise * cos, -rise * sin]))
     }
+    pub(crate) fn deck_height(&self, s: &TerrainSurface, x: f32, z: f32) -> Option<f32> {
+        let (t, lo, hi, _, _) = self.deck_params(s, x, z)?;
+        Some(lo + (hi - lo) * t + 0.055 + 2.78 * t * (1. - t))
+    }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Brush {
     Raise,
@@ -86,12 +94,24 @@ pub enum Brush {
     Grass,
     Sand,
 }
+impl Brush {
+    pub(crate) fn finish(self) -> Option<u8> {
+        match self {
+            Self::Soil => Some(1),
+            Self::Stone => Some(2),
+            Self::Sand => Some(3),
+            Self::Grass => Some(4),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Water {
-    /// Metres above the local bed. Explicit dry cells also mask the baked river.
     pub depth: BTreeMap<u32, f32>,
     pub revision: u64,
 }
+
 impl TerrainSurface {
     pub fn relief(&self) -> &Relief {
         &self.relief
@@ -100,20 +120,38 @@ impl TerrainSurface {
         &self.flood
     }
     pub fn base_height(&self, x: f32, z: f32) -> Option<f32> {
-        self.base_sample(x, z).map(|p| p.0)
+        self.base_height_only(x, z)
+    }
+    fn shaped_quad(&self, x: f32, z: f32) -> Option<(f32, f32, [f32; 4])> {
+        let (u, v) = (x / STEP, z / STEP);
+        let (i, j) = ((u.floor() as i32).clamp(-EDGE, EDGE - 1), (v.floor() as i32).clamp(-EDGE, EDGE - 1));
+        let h = |a, b| {
+            self.relief
+                .heights
+                .get(&cell(a, b))
+                .copied()
+                .or_else(|| self.base_height_only(a as f32 * STEP, b as f32 * STEP))
+        };
+        Some((
+            (u - i as f32).clamp(0., 1.),
+            (v - j as f32).clamp(0., 1.),
+            [h(i, j)?, h(i + 1, j)?, h(i + 1, j + 1)?, h(i, j + 1)?],
+        ))
+    }
+    pub(crate) fn shaped_height_only(&self, x: f32, z: f32) -> Option<f32> {
+        let base = self.base_height_only(x, z)?;
+        if self.relief.heights.is_empty() {
+            return Some(base);
+        }
+        let (u, v, [a, b, c, d]) = self.shaped_quad(x, z)?;
+        Some(if v >= u { a * (1. - v) + d * (v - u) + c * u } else { a * (1. - u) + b * (u - v) + c * v })
     }
     pub(crate) fn shaped_sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
         let base = self.base_sample(x, z)?;
         if self.relief.heights.is_empty() {
             return Some(base);
         }
-        let (u, v) = (x / STEP, z / STEP);
-        let (i, j) = ((u.floor() as i32).clamp(-EDGE, EDGE - 1), (v.floor() as i32).clamp(-EDGE, EDGE - 1));
-        let (u, v) = ((u - i as f32).clamp(0., 1.), (v - j as f32).clamp(0., 1.));
-        let h = |a, b| {
-            self.relief.heights.get(&cell(a, b)).copied().or_else(|| self.base_height(a as f32 * STEP, b as f32 * STEP))
-        };
-        let (a, b, c, d) = (h(i, j)?, h(i + 1, j)?, h(i + 1, j + 1)?, h(i, j + 1)?);
+        let (u, v, [a, b, c, d]) = self.shaped_quad(x, z)?;
         Some(if v >= u {
             (a * (1. - v) + d * (v - u) + c * u, [(c - d) / STEP, (d - a) / STEP])
         } else {
@@ -127,7 +165,73 @@ impl TerrainSurface {
         (depth > 0.015).then(|| self.bed_height(a, b).unwrap_or(0.) + depth)
     }
 }
+
+pub(crate) struct BrushStroke {
+    pub(crate) tool: Brush,
+    pub(crate) radius: f32,
+    pub(crate) strength: f32,
+    pub(crate) softness: f32,
+}
+
+pub(crate) fn paint_samples(center: [f32; 2], radius: f32, target: f32) -> impl Iterator<Item = (u32, f32, f32)> {
+    disk(center, radius).map(move |(k, d)| (k, d, target))
+}
+
+pub(crate) fn ramp_samples(
+    terrain: &WorldTerrain,
+    water: &mut Water,
+    start: [f32; 2],
+    end: [f32; 2],
+    radius: f32,
+) -> Result<impl Iterator<Item = (u32, f32, f32)>, &'static str> {
+    bail_if!(start == end, "Choose a different ramp end");
+    let (a, b) = if start < end { (start, end) } else { (end, start) };
+    let h0 = terrain.surface().bed_height(a[0], a[1]).ok_or("Outside island")?;
+    let h1 = terrain.surface().bed_height(b[0], b[1]).ok_or("Outside island")?;
+    let samples = segment_samples(a, b, radius + WATER_MARGIN);
+    water.open_cells(terrain, samples.iter().map(|&(k, _, _)| k));
+    Ok(samples.into_iter().filter(move |&(_, d, _)| d < radius).map(move |(k, d, t)| (k, d, h0 + (h1 - h0) * t)))
+}
+
+fn project(u: f64, v: f64, du: f64, dv: f64) -> (f64, f64) {
+    let t = ((u * du + v * dv) / (du * du + dv * dv)).clamp(0., 1.);
+    ((u - t * du).hypot(v - t * dv), t)
+}
+
+pub(crate) fn segment_distance(a: [f32; 2], b: [f32; 2], x: f32, z: f32) -> f32 {
+    if a == b {
+        return (x - a[0]).hypot(z - a[1]);
+    }
+    let ([ax, az], [bx, bz]) = (a.map(f64::from), b.map(f64::from));
+    project(f64::from(x) - ax, f64::from(z) - az, bx - ax, bz - az).0 as f32
+}
+
+pub(crate) fn segment_samples(a: [f32; 2], b: [f32; 2], radius: f32) -> Vec<(u32, f32, f32)> {
+    if a == b {
+        return paint_samples(a, radius, 0.).collect();
+    }
+    let (a, b) = (a.map(f64::from), b.map(f64::from));
+    let major = usize::from((b[1] - a[1]).abs() > (b[0] - a[0]).abs());
+    let minor = 1 - major;
+    let (du, dv, reach, step) = (b[major] - a[major], b[minor] - a[minor], f64::from(radius), f64::from(STEP));
+    let range =
+        |lo: f64, hi: f64| ((lo / step).ceil() as i32).max(1 - EDGE)..=((hi / step).floor() as i32).min(EDGE - 1);
+    let mut samples = Vec::new();
+    for i in range(a[major].min(b[major]) - reach, a[major].max(b[major]) + reach) {
+        let u = f64::from(i) * step - a[major];
+        let center = a[minor] + (u / du).clamp(0., 1.) * dv;
+        for j in range(center - 2. * reach, center + 2. * reach) {
+            let (d, t) = project(u, f64::from(j) * step - a[minor], du, dv);
+            if d <= reach {
+                samples.push((if major == 0 { cell(i, j) } else { cell(j, i) }, d as f32, t as f32));
+            }
+        }
+    }
+    samples
+}
+
 impl Relief {
+    #[expect(clippy::too_many_arguments, reason = "Assemble the brush and samples from separate inputs")]
     pub fn sculpt(
         &mut self,
         s: &TerrainSurface,
@@ -140,22 +244,20 @@ impl Relief {
         clay: &mut f32,
         water: &mut Water,
     ) {
-        self.sculpt_masked(s, tool, p, r, amount, soft, target, clay, water, |_, _| false);
+        let stroke = BrushStroke { tool, radius: r, strength: amount, softness: soft };
+        self.sculpt_masked(s, stroke, paint_samples(p, r, target), clay, water, |_, _| false);
     }
 
     pub(crate) fn sculpt_masked(
         &mut self,
         s: &TerrainSurface,
-        tool: Brush,
-        p: [f32; 2],
-        r: f32,
-        amount: f32,
-        soft: f32,
-        target: f32,
+        stroke: BrushStroke,
+        samples: impl Iterator<Item = (u32, f32, f32)>,
         clay: &mut f32,
         water: &mut Water,
         mut protected: impl FnMut(u32, [f32; 2]) -> bool,
-    ) {
+    ) -> f64 {
+        let BrushStroke { tool, radius: r, strength: amount, softness: soft } = stroke;
         let height_tool = matches!(
             tool,
             Brush::Raise
@@ -169,15 +271,12 @@ impl Relief {
                 | Brush::Pour
         );
         let mut changes = Vec::new();
-        for (k, d) in disk(p, r) {
+        for (k, d, target) in samples {
             let [x, z] = point(k);
             let Some(old) = s.bed_height(x, z) else { continue };
             let u = ((1. - d / r) / soft.max(0.001)).clamp(0., 1.);
             let weight = u * u * (3. - 2. * u);
-            if weight <= 0. {
-                continue;
-            }
-            if height_tool && protected(k, [x, z]) {
+            if weight <= 0. || (height_tool && protected(k, [x, z])) {
                 continue;
             }
             let blend = |h: f32| old + (h - old) * (amount * weight).min(1.);
@@ -196,9 +295,8 @@ impl Relief {
                     s.base_height(x, z).unwrap_or(old)
                 }
                 Brush::Smooth => {
-                    let mut sum = 0.0_f32;
-                    let mut count = 0_u32;
-                    for neighbor in [
+                    let (mut sum, mut count) = (0.0_f32, 0_u32);
+                    for n in [
                         s.bed_height(x - STEP, z),
                         s.bed_height(x + STEP, z),
                         s.bed_height(x, z - STEP),
@@ -207,7 +305,7 @@ impl Relief {
                     .into_iter()
                     .flatten()
                     {
-                        sum += neighbor;
+                        sum += n;
                         count += 1;
                     }
                     if count == 0 {
@@ -232,16 +330,8 @@ impl Relief {
                     water.revision = water.revision.wrapping_add(1);
                     continue;
                 }
-                _ => {
-                    self.finish.insert(
-                        k,
-                        match tool {
-                            Brush::Soil => 1,
-                            Brush::Stone => 2,
-                            Brush::Sand => 3,
-                            _ => 4,
-                        },
-                    );
+                Brush::Soil | Brush::Stone | Brush::Sand | Brush::Grass => {
+                    self.finish.insert(k, tool.finish().expect("finish brush"));
                     continue;
                 }
             };
@@ -253,8 +343,7 @@ impl Relief {
         let cell_area = f64::from(STEP) * f64::from(STEP);
         let volume: f64 = changes.iter().map(|(_, _, dh)| f64::from(dh.abs()) * cell_area).sum();
         let fraction = if tool == Brush::Pour && volume > 0. { (f64::from(*clay) / volume).min(1.) } else { 1. };
-        let mut moved_volume = 0.0_f64;
-        let mut water_changed = false;
+        let (mut moved_volume, mut water_changed) = (0.0_f64, false);
         for (k, h, dh) in changes {
             if tool == Brush::Restore {
                 self.heights.remove(&k);
@@ -282,19 +371,24 @@ impl Relief {
         } else if tool == Brush::Pour {
             *clay = (f64::from(*clay) - moved_volume).max(0.) as f32;
         }
+        moved_volume
     }
 }
+
 impl Water {
     const MAX_CELLS: usize = 16_384;
     const SPRING_HEAD: f32 = 1.2;
 
     pub fn open(&mut self, terrain: &WorldTerrain, p: [f32; 2], radius: f32) {
+        self.open_cells(terrain, disk(p, radius + WATER_MARGIN).map(|(k, _)| k));
+    }
+    fn open_cells(&mut self, terrain: &WorldTerrain, cells: impl Iterator<Item = u32>) {
         if !terrain.surface().has_sanctuary_bridge() {
             return;
         }
         let original = crate::island_v2_terrain();
         let mut changed = false;
-        for (k, _) in disk(p, radius + STEP * 3.) {
+        for k in cells {
             let [x, z] = point(k);
             if let Some(stage) = crate::island_climate::fresh_stage(&original, x, z) {
                 self.depth.entry(k).or_insert_with(|| {
@@ -307,15 +401,12 @@ impl Water {
             self.revision = self.revision.wrapping_add(1);
         }
     }
-    /// Four-way conservative flux. Outflow is limited by the donor's volume.
-    /// Outside the active reach the existing river acts as an open boundary.
     pub fn step(&mut self, s: &TerrainSurface) -> bool {
         if self.depth.is_empty() && s.relief.springs.is_empty() {
             return false;
         }
         let mut delta = BTreeMap::<u32, f32>::new();
-        let is_island_v2 = s.has_sanctuary_bridge();
-        let base = is_island_v2.then(crate::island_v2_terrain);
+        let base = s.has_sanctuary_bridge().then(crate::island_v2_terrain);
         let sea = s.water_level.unwrap_or(0.);
         for (&k, &depth) in &self.depth {
             let [x, z] = point(k);
@@ -328,12 +419,9 @@ impl Water {
             for n in [k - 1, k + 1, k - 1281, k + 1281] {
                 let [nx, nz] = point(n);
                 let nb = s.bed_height(nx, nz).unwrap_or(bed);
-                let bound = self.depth.get(&n).is_none();
-                let natural = if bound {
-                    base.as_ref().and_then(|b| crate::island_climate::fresh_stage(b, nx, nz))
-                } else {
-                    None
-                };
+                let bound = !self.depth.contains_key(&n);
+                let natural =
+                    bound.then(|| base.as_ref().and_then(|b| crate::island_climate::fresh_stage(b, nx, nz))).flatten();
                 let stage = natural.unwrap_or_else(|| {
                     if bound && nb <= sea {
                         sea
@@ -361,13 +449,11 @@ impl Water {
             }
         }
         for &k in &s.relief.springs {
-            if s.relief.drains.contains(&k) {
-                continue;
-            }
-            let current = self.depth.get(&k).copied().unwrap_or(0.);
-            let add = (Self::SPRING_HEAD - current).clamp(0., 0.12);
-            if add > 0. {
-                *delta.entry(k).or_default() += add;
+            if !s.relief.drains.contains(&k) {
+                let add = (Self::SPRING_HEAD - self.depth.get(&k).copied().unwrap_or(0.)).clamp(0., 0.12);
+                if add > 0. {
+                    *delta.entry(k).or_default() += add;
+                }
             }
         }
         let mut changed = false;
@@ -378,10 +464,7 @@ impl Water {
             }
             let old = existing.unwrap_or(0.);
             let new = if s.relief.drains.contains(&k) { 0. } else { (old + d).clamp(0., 128.) };
-            if existing.is_none() && new <= 0. {
-                continue;
-            }
-            if old != new {
+            if (existing.is_some() || new > 0.) && old != new {
                 self.depth.insert(k, new);
                 changed = true;
             }

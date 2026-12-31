@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{BrainGenome, DevelopmentState, LobeKind, LobeLayout, LobeRatioPlan, LobeRegion, ScaffoldContractError};
+use crate::{BrainGenome, ContractError, DevelopmentState, LobeKind, LobeLayout, LobeRatioPlan, LobeRegion};
 
 pub(super) fn compile_layout(
     genome: &BrainGenome,
     development: &DevelopmentState,
     neurons: u32,
-) -> Result<LobeLayout, ScaffoldContractError> {
+) -> crate::ContractResult<LobeLayout> {
     const ESSENTIAL: [LobeKind; 4] = [
         LobeKind::PerceptualIntegration,
         LobeKind::InteroceptiveMotivational,
@@ -29,9 +29,7 @@ pub(super) fn compile_layout(
         LobeRatioPlan::InlineOverrides(rows) => {
             let mut seen = BTreeSet::new();
             for row in rows {
-                if !seen.insert(row.lobe.raw()) {
-                    return Err(compile_error());
-                }
+                bail_if!(!seen.insert(row.lobe.raw()), compile_error());
                 weights.insert(row.lobe.raw(), f64::from(row.ratio.raw()));
             }
         }
@@ -44,21 +42,15 @@ pub(super) fn compile_layout(
             weights.insert(kind.raw(), 0.0);
         }
     }
-    if ESSENTIAL.iter().any(|kind| weights.get(&kind.raw()).copied().unwrap_or(0.0) <= 0.0) {
-        return Err(compile_error());
-    }
+    bail_if!(ESSENTIAL.iter().any(|kind| weights.get(&kind.raw()).copied().unwrap_or(0.0) <= 0.0), compile_error());
     let block_count = neurons / 16;
     let sum = weights.values().sum::<f64>();
-    if sum <= 0.0 {
-        return Err(compile_error());
-    }
+    bail_if!(sum <= 0.0, compile_error());
     let enabled = LobeKind::ALL
         .into_iter()
         .filter(|kind| weights.get(&kind.raw()).copied().unwrap_or(0.0) > 0.0)
         .collect::<Vec<_>>();
-    if enabled.len() as u32 > block_count {
-        return Err(compile_error());
-    }
+    bail_if!(enabled.len() as u32 > block_count, compile_error());
     let mut blocks = BTreeMap::new();
     let mut remainders = Vec::new();
     let mut used = 0_u32;
@@ -69,9 +61,7 @@ pub(super) fn compile_layout(
         used = used.checked_add(allocated).ok_or_else(compile_error)?;
         remainders.push((exact - exact.floor(), kind.raw()));
     }
-    if used > block_count {
-        return Err(compile_error());
-    }
+    bail_if!(used > block_count, compile_error());
     remainders.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     for index in 0..(block_count - used) {
         let key = remainders[index as usize % remainders.len()].1;
@@ -94,6 +84,6 @@ pub(super) fn compile_layout(
     Ok(layout)
 }
 
-const fn compile_error() -> ScaffoldContractError {
-    ScaffoldContractError::PhenotypeCompile
+const fn compile_error() -> ContractError {
+    ContractError::PhenotypeCompile
 }

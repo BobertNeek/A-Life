@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use alife_core::{FoundationId, OrganismId, PolicyBackend, Tick};
 use serde::{Deserialize, Serialize};
+use HabitatAuthorityError as E;
 
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -64,12 +65,8 @@ impl Habitat {
         Ok(habitat)
     }
     fn validate(&self) -> Result<(), HabitatAuthorityError> {
-        if !self.id.is_valid() {
-            return Err(HabitatAuthorityError::InvalidHabitatId(self.id.raw()));
-        }
-        if self.label.trim().is_empty() {
-            return Err(HabitatAuthorityError::MalformedHabitat("habitat label is required"));
-        }
+        bail_if!(!self.id.is_valid(), E::InvalidHabitatId(self.id.raw()));
+        bail_if!(self.label.trim().is_empty(), E::MalformedHabitat("habitat label is required"));
         Ok(())
     }
 }
@@ -137,59 +134,41 @@ pub struct HabitatTransferProvenance {
 
 impl HabitatTransferProvenance {
     fn validate(&self, transfer_tick: Tick) -> Result<(), HabitatAuthorityError> {
-        let actor = self.actor.ok_or(HabitatAuthorityError::MissingProvenance("actor"))?;
-        self.authority.ok_or(HabitatAuthorityError::MissingProvenance("authority"))?;
-        let quarantine = self.quarantine.ok_or(HabitatAuthorityError::MissingProvenance("quarantine"))?;
-        let assistance = self.assistance.ok_or(HabitatAuthorityError::MissingProvenance("assistance"))?;
-        let foundation = self.foundation.ok_or(HabitatAuthorityError::MissingProvenance("foundation"))?;
-        let possession = self.possession.ok_or(HabitatAuthorityError::MissingProvenance("possession"))?;
-        let selection_exposure =
-            self.selection_exposure.as_ref().ok_or(HabitatAuthorityError::MissingProvenance("selection_exposure"))?;
-        if let HabitatActor::Organism(organism_id) = actor {
-            if !organism_id.is_valid() {
-                return Err(HabitatAuthorityError::MissingProvenance("actor"));
-            }
-        }
-        if let QuarantineProvenance::RequiredUntil(until) = quarantine {
-            if until.raw() <= transfer_tick.raw() {
-                return Err(HabitatAuthorityError::MalformedProvenance(
-                    "quarantine release must follow the transfer tick",
-                ));
-            }
-        }
-        if let FoundationProvenance::Known(foundation_id) = foundation {
-            if foundation_id.raw() == 0 {
-                return Err(HabitatAuthorityError::MalformedProvenance("foundation id must be nonzero"));
-            }
-        }
-        if let PossessionProvenance::Assisted { started_tick } = possession {
-            if started_tick.raw() > transfer_tick.raw() {
-                return Err(HabitatAuthorityError::MalformedProvenance("possession cannot start after the transfer"));
-            }
-        }
-        match selection_exposure {
-            SelectionExposureProvenance::Exposed { evaluation_id, exposure_tick } => {
-                if evaluation_id.trim().is_empty() || exposure_tick.raw() > transfer_tick.raw() {
-                    return Err(HabitatAuthorityError::MalformedProvenance(
-                        "selection exposure requires an id at or before transfer",
-                    ));
-                }
-            }
-            SelectionExposureProvenance::Unknown | SelectionExposureProvenance::Unexposed => {}
-        }
-        if matches!(assistance, AssistanceProvenance::PlayerPossession)
-            != matches!(possession, PossessionProvenance::Assisted { .. })
-        {
-            return Err(HabitatAuthorityError::MalformedProvenance(
-                "possession assistance and possession state must agree",
-            ));
-        }
+        let actor = self.actor.ok_or(E::MissingProvenance("actor"))?;
+        self.authority.ok_or(E::MissingProvenance("authority"))?;
+        let quarantine = self.quarantine.ok_or(E::MissingProvenance("quarantine"))?;
+        let assistance = self.assistance.ok_or(E::MissingProvenance("assistance"))?;
+        let foundation = self.foundation.ok_or(E::MissingProvenance("foundation"))?;
+        let possession = self.possession.ok_or(E::MissingProvenance("possession"))?;
+        let selection_exposure = self.selection_exposure.as_ref().ok_or(E::MissingProvenance("selection_exposure"))?;
+        bail_if!(matches!(actor, HabitatActor::Organism(id) if !id.is_valid()), E::MissingProvenance("actor"));
+        bail_if!(
+            matches!(quarantine, QuarantineProvenance::RequiredUntil(u) if u.raw() <= transfer_tick.raw()),
+            E::MalformedProvenance("quarantine release must follow the transfer tick"),
+        );
+        bail_if!(
+            matches!(foundation, FoundationProvenance::Known(id) if id.raw() == 0),
+            E::MalformedProvenance("foundation id must be nonzero"),
+        );
+        bail_if!(
+            matches!(possession, PossessionProvenance::Assisted { started_tick } if started_tick.raw() > transfer_tick.raw()),
+            E::MalformedProvenance("possession cannot start after the transfer"),
+        );
+        bail_if!(
+            matches!(selection_exposure, SelectionExposureProvenance::Exposed { evaluation_id, exposure_tick } if evaluation_id.trim().is_empty() || exposure_tick.raw() > transfer_tick.raw()),
+            E::MalformedProvenance("selection exposure requires an id at or before transfer"),
+        );
+        bail_if!(
+            matches!(assistance, AssistanceProvenance::PlayerPossession)
+                != matches!(possession, PossessionProvenance::Assisted { .. }),
+            E::MalformedProvenance("possession assistance and possession state must agree"),
+        );
         Ok(())
     }
     fn quarantine_until(&self) -> Option<Tick> {
         match self.quarantine {
             Some(QuarantineProvenance::RequiredUntil(until)) => Some(until),
-            Some(QuarantineProvenance::NotRequired) | None => None,
+            _ => None,
         }
     }
 }
@@ -300,12 +279,19 @@ impl Default for HabitatAuthority {
         Self {
             next_transfer_sequence: 1,
             next_tag_sequence: 1,
-            habitats: vec![Habitat { id: HabitatId::DEFAULT_WILD, label: "Wild".to_string(), mode: HabitatMode::Wild }],
+            habitats: vec![Habitat { id: HabitatId::DEFAULT_WILD, label: "Wild".into(), mode: HabitatMode::Wild }],
             memberships: Vec::new(),
             tags: Vec::new(),
             transfers: Vec::new(),
         }
     }
+}
+
+fn is_keeper_actor(actor: HabitatActor) -> bool {
+    matches!(actor, HabitatActor::Player | HabitatActor::WorldAuthority)
+}
+fn is_educator_actor(actor: HabitatActor) -> bool {
+    matches!(actor, HabitatActor::Player | HabitatActor::Teacher | HabitatActor::WorldAuthority)
 }
 
 impl HabitatAuthority {
@@ -326,8 +312,8 @@ impl HabitatAuthority {
         mut snapshot: HabitatAuthoritySnapshot,
         known_creatures: &[OrganismId],
     ) -> Result<Self, HabitatAuthorityError> {
-        snapshot.habitats.sort_by_key(|habitat| habitat.id.raw());
-        snapshot.memberships.sort_by_key(|membership| membership.organism_id.raw());
+        snapshot.habitats.sort_by_key(|h| h.id.raw());
+        snapshot.memberships.sort_by_key(|m| m.organism_id.raw());
         let authority = Self {
             next_transfer_sequence: snapshot.next_transfer_sequence,
             next_tag_sequence: snapshot.next_tag_sequence,
@@ -339,28 +325,16 @@ impl HabitatAuthority {
         authority.validate(known_creatures)?;
         Ok(authority)
     }
-    pub fn habitats(&self) -> &[Habitat] {
-        &self.habitats
-    }
-    pub fn register_habitat(&mut self, habitat: Habitat) -> Result<(), HabitatAuthorityError> {
-        habitat.validate()?;
-        match self.habitats.binary_search_by_key(&habitat.id.raw(), |item| item.id.raw()) {
-            Ok(_) => Err(HabitatAuthorityError::DuplicateHabitat(habitat.id)),
-            Err(index) => {
-                self.habitats.insert(index, habitat);
-                Ok(())
-            }
-        }
-    }
-    pub fn memberships(&self) -> &[HabitatMembership] {
-        &self.memberships
+    slice_getters! {
+        habitats: &[Habitat],
+        memberships: &[HabitatMembership],
+        transfers: &[HabitatTransferRecord],
+        tags: &[HabitatTagRecord],
     }
     pub(crate) fn retire_creature(&mut self, organism_id: OrganismId) {
         self.memberships.retain(|row| row.organism_id != organism_id);
         self.tags.retain(|row| row.organism_id != organism_id);
         self.transfers.retain(|row| row.organism_id != organism_id);
-        // Keep surviving receipt IDs and the next IDs unchanged. Retirement
-        // leaves gaps in these ledgers, never reuses or renumbers their IDs.
     }
     pub(crate) fn is_unassigned_default(&self) -> bool {
         self.habitats.len() == 1
@@ -371,25 +345,16 @@ impl HabitatAuthority {
             && self.transfers.is_empty()
     }
     pub fn habitat(&self, habitat_id: HabitatId) -> Option<&Habitat> {
-        self.habitats
-            .binary_search_by_key(&habitat_id.raw(), |habitat| habitat.id.raw())
-            .ok()
-            .map(|index| &self.habitats[index])
+        self.habitats.binary_search_by_key(&habitat_id.raw(), |h| h.id.raw()).ok().map(|i| &self.habitats[i])
     }
     pub fn membership(&self, organism_id: OrganismId) -> Option<&HabitatMembership> {
         self.memberships
-            .binary_search_by_key(&organism_id.raw(), |membership| membership.organism_id.raw())
+            .binary_search_by_key(&organism_id.raw(), |m| m.organism_id.raw())
             .ok()
-            .map(|index| &self.memberships[index])
-    }
-    pub fn transfers(&self) -> &[HabitatTransferRecord] {
-        &self.transfers
-    }
-    pub fn tags(&self) -> &[HabitatTagRecord] {
-        &self.tags
+            .map(|i| &self.memberships[i])
     }
     pub fn cognition_policy(&self, habitat_id: HabitatId) -> Result<PolicyBackend, HabitatAuthorityError> {
-        self.habitat(habitat_id).ok_or(HabitatAuthorityError::UnknownHabitat(habitat_id))?;
+        self.habitat(habitat_id).ok_or(E::UnknownHabitat(habitat_id))?;
         Ok(PolicyBackend::NeuralClosedLoopGpu)
     }
     pub fn tag_creature(
@@ -399,218 +364,158 @@ impl HabitatAuthority {
         tick: Tick,
         actor: HabitatActor,
     ) -> Result<HabitatTagRecord, HabitatAuthorityError> {
-        let reserve = self.habitat(reserve_id).ok_or(HabitatAuthorityError::UnknownHabitat(reserve_id))?;
-        if reserve.mode != HabitatMode::Reserve {
-            return Err(HabitatAuthorityError::IllegalModeOperation {
-                mode: reserve.mode,
-                operation: HabitatOperation::Tag,
-            });
-        }
-        let membership = self.membership(organism_id).ok_or(HabitatAuthorityError::UnknownCreature(organism_id))?;
-        if tick.raw() < membership.origin_tick.raw() {
-            return Err(HabitatAuthorityError::StaleTag { sequence: self.next_tag_sequence, organism_id });
-        }
+        let reserve = self.habitat(reserve_id).ok_or(E::UnknownHabitat(reserve_id))?;
+        bail_if!(
+            reserve.mode != HabitatMode::Reserve,
+            E::IllegalModeOperation { mode: reserve.mode, operation: HabitatOperation::Tag }
+        );
+        let membership = self.membership(organism_id).ok_or(E::UnknownCreature(organism_id))?;
+        bail_if!(
+            tick.raw() < membership.origin_tick.raw(),
+            E::StaleTag { sequence: self.next_tag_sequence, organism_id }
+        );
         self.validate_actor_known(actor)?;
-        if !matches!(actor, HabitatActor::Player | HabitatActor::WorldAuthority) {
-            return Err(HabitatAuthorityError::InvalidActor { actor, context: "reserve tag" });
-        }
-        if self.is_tagged(reserve_id, organism_id) {
-            return Err(HabitatAuthorityError::DuplicateTag { organism_id, reserve_id });
-        }
+        bail_if!(!is_keeper_actor(actor), E::InvalidActor { actor, context: "reserve tag" });
+        bail_if!(self.is_tagged(reserve_id, organism_id), E::DuplicateTag { organism_id, reserve_id });
         let sequence = self.next_tag_sequence;
-        self.next_tag_sequence =
-            sequence.checked_add(1).ok_or(HabitatAuthorityError::MalformedTag("tag sequence exhausted"))?;
+        self.next_tag_sequence = sequence.checked_add(1).ok_or(E::MalformedTag("tag sequence exhausted"))?;
         let record = HabitatTagRecord { sequence, reserve_id, organism_id, tick, actor };
         self.tags.push(record.clone());
         Ok(record)
     }
     pub fn authorize_operation(
         &self,
-        request: HabitatOperationRequest,
+        req: HabitatOperationRequest,
     ) -> Result<HabitatPermissionReceipt, HabitatAuthorityError> {
-        let habitat =
-            self.habitat(request.habitat_id).ok_or(HabitatAuthorityError::UnknownHabitat(request.habitat_id))?;
-        let membership =
-            self.membership(request.organism_id).ok_or(HabitatAuthorityError::UnknownCreature(request.organism_id))?;
-        self.validate_actor_known(request.actor)?;
-        if request.tick.raw() < membership.entered_tick.raw() {
-            return Err(HabitatAuthorityError::MalformedOperation("operation tick precedes current membership"));
-        }
-        if matches!(request.operation, HabitatOperation::Test | HabitatOperation::StructuredEducation) {
-            if let Some(until) = membership.quarantine_until {
-                if request.tick.raw() < until.raw() {
-                    return Err(HabitatAuthorityError::QuarantinedUntil { organism_id: request.organism_id, until });
-                }
+        use HabitatMode::*;
+        use HabitatOperation::*;
+        let habitat = self.habitat(req.habitat_id).ok_or(E::UnknownHabitat(req.habitat_id))?;
+        let membership = self.membership(req.organism_id).ok_or(E::UnknownCreature(req.organism_id))?;
+        self.validate_actor_known(req.actor)?;
+        bail_if!(
+            req.tick.raw() < membership.entered_tick.raw(),
+            E::MalformedOperation("operation tick precedes current membership")
+        );
+        if matches!(req.operation, Test | StructuredEducation) {
+            if let Some(until) = membership.quarantine_until.filter(|u| req.tick.raw() < u.raw()) {
+                return Err(E::QuarantinedUntil { organism_id: req.organism_id, until });
             }
         }
-        let actor_allowed = match habitat.mode {
-            HabitatMode::Wild => false,
-            HabitatMode::Reserve => {
-                matches!(request.actor, HabitatActor::Player | HabitatActor::WorldAuthority)
-            }
-            HabitatMode::Managed => match request.operation {
-                HabitatOperation::StructuredEducation => {
-                    matches!(request.actor, HabitatActor::Player | HabitatActor::Teacher | HabitatActor::WorldAuthority)
-                }
-                _ => matches!(request.actor, HabitatActor::Player | HabitatActor::WorldAuthority),
-            },
-            HabitatMode::School => {
-                matches!(request.actor, HabitatActor::Player | HabitatActor::Teacher | HabitatActor::WorldAuthority)
-            }
-        };
-        if !actor_allowed {
-            let context = match habitat.mode {
-                HabitatMode::Wild => "wild operation",
-                HabitatMode::Reserve => "reserve operation",
-                HabitatMode::Managed => "managed operation",
-                HabitatMode::School => "school operation",
-            };
-            return Err(HabitatAuthorityError::InvalidActor { actor: request.actor, context });
-        }
-        let allowed = match habitat.mode {
-            HabitatMode::Wild => false,
-            HabitatMode::Reserve => matches!(
-                request.operation,
-                HabitatOperation::Capture | HabitatOperation::Test | HabitatOperation::Reintroduce
+        let (actor_ok, ctx) = match habitat.mode {
+            Wild => (false, "wild operation"),
+            Reserve => (is_keeper_actor(req.actor), "reserve operation"),
+            Managed => (
+                if req.operation == StructuredEducation {
+                    is_educator_actor(req.actor)
+                } else {
+                    is_keeper_actor(req.actor)
+                },
+                "managed operation",
             ),
-            HabitatMode::Managed => matches!(
-                request.operation,
-                HabitatOperation::Test | HabitatOperation::MembershipControl | HabitatOperation::StructuredEducation
-            ),
-            HabitatMode::School => {
-                matches!(request.operation, HabitatOperation::MembershipControl | HabitatOperation::StructuredEducation)
-            }
+            School => (is_educator_actor(req.actor), "school operation"),
         };
-        if !allowed {
-            return Err(HabitatAuthorityError::IllegalModeOperation {
-                mode: habitat.mode,
-                operation: request.operation,
-            });
-        }
-        if habitat.mode == HabitatMode::Reserve {
-            if !self.is_tagged(request.habitat_id, request.organism_id) {
-                return Err(HabitatAuthorityError::CreatureNotTagged {
-                    organism_id: request.organism_id,
-                    reserve_id: request.habitat_id,
-                });
-            }
-            if request.operation != HabitatOperation::Capture && membership.habitat_id != request.habitat_id {
-                return Err(HabitatAuthorityError::IllegalModeOperation {
-                    mode: habitat.mode,
-                    operation: request.operation,
-                });
-            }
-        } else if request.operation != HabitatOperation::MembershipControl
-            && membership.habitat_id != request.habitat_id
-        {
-            return Err(HabitatAuthorityError::IllegalModeOperation {
-                mode: habitat.mode,
-                operation: request.operation,
-            });
+        bail_if!(!actor_ok, E::InvalidActor { actor: req.actor, context: ctx });
+        let op_ok = match habitat.mode {
+            Wild => false,
+            Reserve => matches!(req.operation, Capture | Test | Reintroduce),
+            Managed => matches!(req.operation, Test | MembershipControl | StructuredEducation),
+            School => matches!(req.operation, MembershipControl | StructuredEducation),
+        };
+        bail_if!(!op_ok, E::IllegalModeOperation { mode: habitat.mode, operation: req.operation });
+        if habitat.mode == Reserve {
+            bail_if!(
+                !self.is_tagged(req.habitat_id, req.organism_id),
+                E::CreatureNotTagged { organism_id: req.organism_id, reserve_id: req.habitat_id }
+            );
+            bail_if!(
+                req.operation != Capture && membership.habitat_id != req.habitat_id,
+                E::IllegalModeOperation { mode: habitat.mode, operation: req.operation }
+            );
+        } else {
+            bail_if!(
+                req.operation != MembershipControl && membership.habitat_id != req.habitat_id,
+                E::IllegalModeOperation { mode: habitat.mode, operation: req.operation }
+            );
         }
         Ok(HabitatPermissionReceipt {
-            habitat_id: request.habitat_id,
-            organism_id: request.organism_id,
+            habitat_id: req.habitat_id,
+            organism_id: req.organism_id,
             mode: habitat.mode,
-            operation: request.operation,
-            actor: request.actor,
-            tick: request.tick,
+            operation: req.operation,
+            actor: req.actor,
+            tick: req.tick,
             cognition_policy: PolicyBackend::NeuralClosedLoopGpu,
         })
     }
     pub fn authorize_breeding(
         &self,
-        request: HabitatBreedingRequest,
+        req: HabitatBreedingRequest,
     ) -> Result<HabitatBreedingReceipt, HabitatAuthorityError> {
-        if request.first_parent == request.second_parent {
-            return Err(HabitatAuthorityError::MalformedOperation("breeding requires two distinct parents"));
-        }
-        let habitat =
-            self.habitat(request.habitat_id).ok_or(HabitatAuthorityError::UnknownHabitat(request.habitat_id))?;
-        let first = self
-            .membership(request.first_parent)
-            .ok_or(HabitatAuthorityError::UnknownCreature(request.first_parent))?;
-        let second = self
-            .membership(request.second_parent)
-            .ok_or(HabitatAuthorityError::UnknownCreature(request.second_parent))?;
-        self.validate_actor_known(request.actor)?;
-        if first.habitat_id != request.habitat_id
-            || second.habitat_id != request.habitat_id
-            || request.tick.raw() < first.entered_tick.raw()
-            || request.tick.raw() < second.entered_tick.raw()
-        {
-            return Err(HabitatAuthorityError::IllegalBreeding { mode: habitat.mode, kind: request.kind });
-        }
-        for membership in [first, second] {
-            if let Some(until) = membership.quarantine_until {
-                if request.tick.raw() < until.raw() {
-                    return Err(HabitatAuthorityError::QuarantinedUntil { organism_id: membership.organism_id, until });
-                }
+        use HabitatBreedingKind::*;
+        use HabitatMode::*;
+        bail_if!(
+            req.first_parent == req.second_parent,
+            E::MalformedOperation("breeding requires two distinct parents")
+        );
+        let habitat = self.habitat(req.habitat_id).ok_or(E::UnknownHabitat(req.habitat_id))?;
+        let first = self.membership(req.first_parent).ok_or(E::UnknownCreature(req.first_parent))?;
+        let second = self.membership(req.second_parent).ok_or(E::UnknownCreature(req.second_parent))?;
+        self.validate_actor_known(req.actor)?;
+        bail_if!(
+            first.habitat_id != req.habitat_id
+                || second.habitat_id != req.habitat_id
+                || req.tick.raw() < first.entered_tick.raw()
+                || req.tick.raw() < second.entered_tick.raw(),
+            E::IllegalBreeding { mode: habitat.mode, kind: req.kind },
+        );
+        for m in [first, second] {
+            if let Some(until) = m.quarantine_until.filter(|u| req.tick.raw() < u.raw()) {
+                return Err(E::QuarantinedUntil { organism_id: m.organism_id, until });
             }
         }
-        let allowed = match (habitat.mode, request.kind) {
-            (HabitatMode::Wild, HabitatBreedingKind::CreatureChosen)
-            | (HabitatMode::Reserve, HabitatBreedingKind::CreatureChosen) => {
-                matches!(
-                    request.actor,
-                    HabitatActor::Organism(id)
-                        if id == request.first_parent || id == request.second_parent
-                )
+        let allowed = match (habitat.mode, req.kind) {
+            (Wild | Reserve, CreatureChosen) => {
+                matches!(req.actor, HabitatActor::Organism(id) if id == req.first_parent || id == req.second_parent)
             }
-            (HabitatMode::Reserve, HabitatBreedingKind::Explicit) => {
-                matches!(request.actor, HabitatActor::Player | HabitatActor::WorldAuthority)
-                    && self.is_tagged(request.habitat_id, request.first_parent)
-                    && self.is_tagged(request.habitat_id, request.second_parent)
+            (Reserve, Explicit) => {
+                is_keeper_actor(req.actor)
+                    && self.is_tagged(req.habitat_id, req.first_parent)
+                    && self.is_tagged(req.habitat_id, req.second_parent)
             }
-            (HabitatMode::Managed, HabitatBreedingKind::Explicit) => {
-                matches!(request.actor, HabitatActor::Player | HabitatActor::WorldAuthority)
-            }
+            (Managed, Explicit) => is_keeper_actor(req.actor),
             _ => false,
         };
         if !allowed {
-            if matches!(
-                (habitat.mode, request.kind),
-                (HabitatMode::Wild, HabitatBreedingKind::CreatureChosen)
-                    | (HabitatMode::Reserve, HabitatBreedingKind::CreatureChosen)
-                    | (HabitatMode::Reserve, HabitatBreedingKind::Explicit)
-                    | (HabitatMode::Managed, HabitatBreedingKind::Explicit)
-            ) {
-                if habitat.mode == HabitatMode::Reserve && request.kind == HabitatBreedingKind::Explicit {
-                    for organism_id in [request.first_parent, request.second_parent] {
-                        if !self.is_tagged(request.habitat_id, organism_id) {
-                            return Err(HabitatAuthorityError::CreatureNotTagged {
-                                organism_id,
-                                reserve_id: request.habitat_id,
-                            });
-                        }
+            if matches!((habitat.mode, req.kind), (Wild | Reserve, CreatureChosen) | (Reserve | Managed, Explicit)) {
+                if habitat.mode == Reserve && req.kind == Explicit {
+                    for organism_id in [req.first_parent, req.second_parent] {
+                        bail_if!(
+                            !self.is_tagged(req.habitat_id, organism_id),
+                            E::CreatureNotTagged { organism_id, reserve_id: req.habitat_id }
+                        );
                     }
                 }
-                return Err(HabitatAuthorityError::InvalidActor {
-                    actor: request.actor,
-                    context: "breeding permission",
-                });
+                return Err(E::InvalidActor { actor: req.actor, context: "breeding permission" });
             }
-            return Err(HabitatAuthorityError::IllegalBreeding { mode: habitat.mode, kind: request.kind });
+            return Err(E::IllegalBreeding { mode: habitat.mode, kind: req.kind });
         }
         Ok(HabitatBreedingReceipt {
-            habitat_id: request.habitat_id,
-            first_parent: request.first_parent,
-            second_parent: request.second_parent,
+            habitat_id: req.habitat_id,
+            first_parent: req.first_parent,
+            second_parent: req.second_parent,
             mode: habitat.mode,
-            kind: request.kind,
-            actor: request.actor,
-            tick: request.tick,
+            kind: req.kind,
+            actor: req.actor,
+            tick: req.tick,
             cognition_policy: PolicyBackend::NeuralClosedLoopGpu,
         })
     }
     fn is_tagged(&self, reserve_id: HabitatId, organism_id: OrganismId) -> bool {
-        self.tags.iter().any(|tag| tag.reserve_id == reserve_id && tag.organism_id == organism_id)
+        self.tags.iter().any(|t| t.reserve_id == reserve_id && t.organism_id == organism_id)
     }
     fn validate_actor_known(&self, actor: HabitatActor) -> Result<(), HabitatAuthorityError> {
-        if let HabitatActor::Organism(organism_id) = actor {
-            if self.membership(organism_id).is_none() {
-                return Err(HabitatAuthorityError::UnknownCreature(organism_id));
-            }
+        if let HabitatActor::Organism(id) = actor {
+            bail_if!(self.membership(id).is_none(), E::UnknownCreature(id));
         }
         Ok(())
     }
@@ -620,14 +525,10 @@ impl HabitatAuthority {
         habitat_id: HabitatId,
         tick: Tick,
     ) -> Result<(), HabitatAuthorityError> {
-        if !organism_id.is_valid() {
-            return Err(HabitatAuthorityError::UnknownCreature(organism_id));
-        }
-        if self.habitat(habitat_id).is_none() {
-            return Err(HabitatAuthorityError::UnknownHabitat(habitat_id));
-        }
-        match self.memberships.binary_search_by_key(&organism_id.raw(), |membership| membership.organism_id.raw()) {
-            Ok(_) => Err(HabitatAuthorityError::DuplicateMembership(organism_id)),
+        bail_if!(!organism_id.is_valid(), E::UnknownCreature(organism_id));
+        bail_if!(self.habitat(habitat_id).is_none(), E::UnknownHabitat(habitat_id));
+        match self.memberships.binary_search_by_key(&organism_id.raw(), |m| m.organism_id.raw()) {
+            Ok(_) => Err(E::DuplicateMembership(organism_id)),
             Err(index) => {
                 self.memberships.insert(
                     index,
@@ -645,269 +546,190 @@ impl HabitatAuthority {
             }
         }
     }
-    pub fn transfer(
-        &mut self,
-        request: HabitatTransferRequest,
-    ) -> Result<HabitatTransferRecord, HabitatAuthorityError> {
-        if !request.organism_id.is_valid() {
-            return Err(HabitatAuthorityError::UnknownCreature(request.organism_id));
-        }
-        if self.habitat(request.new_habitat_id).is_none() {
-            return Err(HabitatAuthorityError::UnknownHabitat(request.new_habitat_id));
-        }
-        if request.expected_prior_habitat_id == request.new_habitat_id {
-            return Err(HabitatAuthorityError::MalformedTransfer("prior and new habitat must differ"));
-        }
-        request.provenance.validate(request.tick)?;
-        let membership_index = self
+    pub fn transfer(&mut self, req: HabitatTransferRequest) -> Result<HabitatTransferRecord, HabitatAuthorityError> {
+        bail_if!(!req.organism_id.is_valid(), E::UnknownCreature(req.organism_id));
+        bail_if!(self.habitat(req.new_habitat_id).is_none(), E::UnknownHabitat(req.new_habitat_id));
+        bail_if!(
+            req.expected_prior_habitat_id == req.new_habitat_id,
+            E::MalformedTransfer("prior and new habitat must differ")
+        );
+        req.provenance.validate(req.tick)?;
+        let idx = self
             .memberships
-            .binary_search_by_key(&request.organism_id.raw(), |membership| membership.organism_id.raw())
-            .map_err(|_| HabitatAuthorityError::UnknownCreature(request.organism_id))?;
-        let current_habitat_id = self.memberships[membership_index].habitat_id;
-        let entered_tick = self.memberships[membership_index].entered_tick;
-        if current_habitat_id != request.expected_prior_habitat_id {
-            return Err(HabitatAuthorityError::StalePriorHabitat {
-                organism_id: request.organism_id,
-                expected: request.expected_prior_habitat_id,
-                actual: current_habitat_id,
-            });
-        }
-        if request.tick.raw() < entered_tick.raw() {
-            return Err(HabitatAuthorityError::StaleTransfer {
-                sequence: self.next_transfer_sequence,
-                organism_id: request.organism_id,
-            });
-        }
+            .binary_search_by_key(&req.organism_id.raw(), |m| m.organism_id.raw())
+            .map_err(|_| E::UnknownCreature(req.organism_id))?;
+        let current = self.memberships[idx].habitat_id;
+        bail_if!(
+            current != req.expected_prior_habitat_id,
+            E::StalePriorHabitat {
+                organism_id: req.organism_id,
+                expected: req.expected_prior_habitat_id,
+                actual: current,
+            }
+        );
+        bail_if!(
+            req.tick.raw() < self.memberships[idx].entered_tick.raw(),
+            E::StaleTransfer { sequence: self.next_transfer_sequence, organism_id: req.organism_id }
+        );
         self.validate_transfer_authority(
-            request.organism_id,
-            request.expected_prior_habitat_id,
-            request.new_habitat_id,
-            &request.provenance,
+            req.organism_id,
+            req.expected_prior_habitat_id,
+            req.new_habitat_id,
+            &req.provenance,
         )?;
         let sequence = self.next_transfer_sequence;
-        let next_sequence =
-            sequence.checked_add(1).ok_or(HabitatAuthorityError::MalformedTransfer("transfer sequence exhausted"))?;
+        let next_seq = sequence.checked_add(1).ok_or(E::MalformedTransfer("transfer sequence exhausted"))?;
         let record = HabitatTransferRecord {
             sequence,
-            organism_id: request.organism_id,
-            prior_habitat_id: request.expected_prior_habitat_id,
-            new_habitat_id: request.new_habitat_id,
-            tick: request.tick,
-            provenance: request.provenance,
+            organism_id: req.organism_id,
+            prior_habitat_id: req.expected_prior_habitat_id,
+            new_habitat_id: req.new_habitat_id,
+            tick: req.tick,
+            provenance: req.provenance,
         };
         self.transfers.push(record.clone());
-        self.next_transfer_sequence = next_sequence;
-        let membership = &mut self.memberships[membership_index];
-        membership.habitat_id = record.new_habitat_id;
-        membership.entered_tick = record.tick;
-        membership.last_transfer_sequence = Some(record.sequence);
-        membership.quarantine_until = record.provenance.quarantine_until();
+        self.next_transfer_sequence = next_seq;
+        let m = &mut self.memberships[idx];
+        m.habitat_id = record.new_habitat_id;
+        m.entered_tick = record.tick;
+        m.last_transfer_sequence = Some(record.sequence);
+        m.quarantine_until = record.provenance.quarantine_until();
         Ok(record)
     }
     fn validate_transfer_authority(
         &self,
         organism_id: OrganismId,
-        prior_habitat_id: HabitatId,
-        new_habitat_id: HabitatId,
+        prior_id: HabitatId,
+        new_id: HabitatId,
         provenance: &HabitatTransferProvenance,
     ) -> Result<(), HabitatAuthorityError> {
-        let prior_mode =
-            self.habitat(prior_habitat_id).ok_or(HabitatAuthorityError::UnknownHabitat(prior_habitat_id))?.mode;
-        let new_mode = self.habitat(new_habitat_id).ok_or(HabitatAuthorityError::UnknownHabitat(new_habitat_id))?.mode;
-        let actor = provenance.actor.ok_or(HabitatAuthorityError::MissingProvenance("actor"))?;
-        let authority = provenance.authority.ok_or(HabitatAuthorityError::MissingProvenance("authority"))?;
+        use HabitatAuthorityKind::*;
+        use HabitatMode::*;
+        let prior_mode = self.habitat(prior_id).ok_or(E::UnknownHabitat(prior_id))?.mode;
+        let new_mode = self.habitat(new_id).ok_or(E::UnknownHabitat(new_id))?.mode;
+        let actor = provenance.actor.ok_or(E::MissingProvenance("actor"))?;
+        let authority = provenance.authority.ok_or(E::MissingProvenance("authority"))?;
         self.validate_actor_known(actor)?;
-        let invalid_authority = || HabitatAuthorityError::IllegalTransferAuthority { prior_mode, new_mode, authority };
-        match authority {
-            HabitatAuthorityKind::CreatureChoice => {
-                if prior_mode != HabitatMode::Wild || new_mode != HabitatMode::Wild {
-                    return Err(invalid_authority());
-                }
-                if actor != HabitatActor::Organism(organism_id) {
-                    return Err(HabitatAuthorityError::InvalidActor { actor, context: "wild transfer" });
-                }
+        let (mode_ok, actor_ok, ctx) = match authority {
+            CreatureChoice => {
+                (prior_mode == Wild && new_mode == Wild, actor == HabitatActor::Organism(organism_id), "wild transfer")
             }
-            HabitatAuthorityKind::ReserveKeeper => {
-                if prior_mode != HabitatMode::Reserve && new_mode != HabitatMode::Reserve {
-                    return Err(invalid_authority());
-                }
-                if !matches!(actor, HabitatActor::Player | HabitatActor::WorldAuthority) {
-                    return Err(HabitatAuthorityError::InvalidActor { actor, context: "reserve transfer" });
-                }
-                let reserve_id = if new_mode == HabitatMode::Reserve { new_habitat_id } else { prior_habitat_id };
-                if !self.is_tagged(reserve_id, organism_id) {
-                    return Err(HabitatAuthorityError::CreatureNotTagged { organism_id, reserve_id });
-                }
+            ReserveKeeper => (prior_mode == Reserve || new_mode == Reserve, is_keeper_actor(actor), "reserve transfer"),
+            ManagedController => {
+                (prior_mode == Managed || new_mode == Managed, is_keeper_actor(actor), "managed transfer")
             }
-            HabitatAuthorityKind::ManagedController => {
-                if prior_mode != HabitatMode::Managed && new_mode != HabitatMode::Managed {
-                    return Err(invalid_authority());
-                }
-                if !matches!(actor, HabitatActor::Player | HabitatActor::WorldAuthority) {
-                    return Err(HabitatAuthorityError::InvalidActor { actor, context: "managed transfer" });
-                }
+            SchoolAdministrator => {
+                (prior_mode == School || new_mode == School, is_educator_actor(actor), "school transfer")
             }
-            HabitatAuthorityKind::SchoolAdministrator => {
-                if prior_mode != HabitatMode::School && new_mode != HabitatMode::School {
-                    return Err(invalid_authority());
-                }
-                if !matches!(actor, HabitatActor::Player | HabitatActor::Teacher | HabitatActor::WorldAuthority) {
-                    return Err(HabitatAuthorityError::InvalidActor { actor, context: "school transfer" });
-                }
-            }
-            HabitatAuthorityKind::WorldSystem => {
-                if actor != HabitatActor::WorldAuthority {
-                    return Err(HabitatAuthorityError::InvalidActor { actor, context: "world transfer" });
-                }
-            }
+            WorldSystem => (true, actor == HabitatActor::WorldAuthority, "world transfer"),
+        };
+        bail_if!(!mode_ok, E::IllegalTransferAuthority { prior_mode, new_mode, authority });
+        bail_if!(!actor_ok, E::InvalidActor { actor, context: ctx });
+        if authority == ReserveKeeper {
+            let reserve_id = if new_mode == Reserve { new_id } else { prior_id };
+            bail_if!(!self.is_tagged(reserve_id, organism_id), E::CreatureNotTagged { organism_id, reserve_id });
         }
         Ok(())
     }
     pub fn validate(&self, known_creatures: &[OrganismId]) -> Result<(), HabitatAuthorityError> {
-        if self.habitats.is_empty() {
-            return Err(HabitatAuthorityError::MalformedHabitat("at least one habitat is required"));
-        }
+        bail_if!(self.habitats.is_empty(), E::MalformedHabitat("at least one habitat is required"));
         let mut habitat_ids = BTreeSet::new();
-        for habitat in &self.habitats {
-            habitat.validate()?;
-            if !habitat_ids.insert(habitat.id.raw()) {
-                return Err(HabitatAuthorityError::DuplicateHabitat(habitat.id));
-            }
+        for h in &self.habitats {
+            h.validate()?;
+            bail_if!(!habitat_ids.insert(h.id.raw()), E::DuplicateHabitat(h.id));
         }
-        let known = known_creatures.iter().map(|organism_id| organism_id.raw()).collect::<BTreeSet<_>>();
+        let known: BTreeSet<_> = known_creatures.iter().map(|id| id.raw()).collect();
         let mut membership_ids = BTreeSet::new();
-        for membership in &self.memberships {
-            if !membership_ids.insert(membership.organism_id.raw()) {
-                return Err(HabitatAuthorityError::DuplicateMembership(membership.organism_id));
-            }
-            if !membership.organism_id.is_valid() || !known.contains(&membership.organism_id.raw()) {
-                return Err(HabitatAuthorityError::UnknownCreature(membership.organism_id));
-            }
-            for habitat_id in [membership.habitat_id, membership.origin_habitat_id] {
-                if !habitat_ids.contains(&habitat_id.raw()) {
-                    return Err(HabitatAuthorityError::UnknownHabitat(habitat_id));
-                }
+        for m in &self.memberships {
+            bail_if!(!membership_ids.insert(m.organism_id.raw()), E::DuplicateMembership(m.organism_id));
+            bail_if!(
+                !m.organism_id.is_valid() || !known.contains(&m.organism_id.raw()),
+                E::UnknownCreature(m.organism_id)
+            );
+            for hid in [m.habitat_id, m.origin_habitat_id] {
+                bail_if!(!habitat_ids.contains(&hid.raw()), E::UnknownHabitat(hid));
             }
         }
-        for organism_id in known_creatures {
-            if !organism_id.is_valid() {
-                return Err(HabitatAuthorityError::UnknownCreature(*organism_id));
-            }
-            if !membership_ids.contains(&organism_id.raw()) {
-                return Err(HabitatAuthorityError::MissingMembership(*organism_id));
-            }
+        for &id in known_creatures {
+            bail_if!(!id.is_valid(), E::UnknownCreature(id));
+            bail_if!(!membership_ids.contains(&id.raw()), E::MissingMembership(id));
         }
-        if self.next_tag_sequence == 0 {
-            return Err(HabitatAuthorityError::MalformedTag("next tag sequence must be nonzero"));
-        }
-        let mut tagged_creatures = BTreeSet::new();
-        let mut previous_tag_sequence = 0;
+        bail_if!(self.next_tag_sequence == 0, E::MalformedTag("next tag sequence must be nonzero"));
+        let (mut tagged, mut prev_tag) = (BTreeSet::new(), 0);
         for tag in &self.tags {
-            if tag.sequence <= previous_tag_sequence || tag.sequence >= self.next_tag_sequence {
-                return Err(HabitatAuthorityError::MalformedTag("tag sequences must increase below the next sequence"));
-            }
-            previous_tag_sequence = tag.sequence;
-            let reserve = self.habitat(tag.reserve_id).ok_or(HabitatAuthorityError::UnknownHabitat(tag.reserve_id))?;
-            if reserve.mode != HabitatMode::Reserve {
-                return Err(HabitatAuthorityError::IllegalModeOperation {
-                    mode: reserve.mode,
-                    operation: HabitatOperation::Tag,
-                });
-            }
-            let membership =
-                self.membership(tag.organism_id).ok_or(HabitatAuthorityError::UnknownCreature(tag.organism_id))?;
+            bail_if!(
+                tag.sequence <= prev_tag || tag.sequence >= self.next_tag_sequence,
+                E::MalformedTag("tag sequences must increase below the next sequence")
+            );
+            prev_tag = tag.sequence;
+            let reserve = self.habitat(tag.reserve_id).ok_or(E::UnknownHabitat(tag.reserve_id))?;
+            bail_if!(
+                reserve.mode != HabitatMode::Reserve,
+                E::IllegalModeOperation { mode: reserve.mode, operation: HabitatOperation::Tag }
+            );
+            let m = self.membership(tag.organism_id).ok_or(E::UnknownCreature(tag.organism_id))?;
             self.validate_actor_known(tag.actor)?;
-            if !matches!(tag.actor, HabitatActor::Player | HabitatActor::WorldAuthority) {
-                return Err(HabitatAuthorityError::InvalidActor { actor: tag.actor, context: "reserve tag" });
-            }
-            if tag.tick.raw() < membership.origin_tick.raw() {
-                return Err(HabitatAuthorityError::StaleTag { sequence: tag.sequence, organism_id: tag.organism_id });
-            }
-            if !tagged_creatures.insert((tag.reserve_id.raw(), tag.organism_id.raw())) {
-                return Err(HabitatAuthorityError::DuplicateTag {
-                    organism_id: tag.organism_id,
-                    reserve_id: tag.reserve_id,
-                });
-            }
-        }
-        if self.next_transfer_sequence == 0 {
-            return Err(HabitatAuthorityError::MalformedTransfer("next transfer sequence must be nonzero"));
-        }
-        let mut chains: BTreeMap<u64, (HabitatId, Tick, u64, Option<Tick>)> = BTreeMap::new();
-        let mut previous_transfer_sequence = 0;
-        for transfer in &self.transfers {
-            if transfer.sequence <= previous_transfer_sequence
-                || transfer.sequence >= self.next_transfer_sequence
-                || transfer.prior_habitat_id == transfer.new_habitat_id
-            {
-                return Err(HabitatAuthorityError::MalformedTransfer(
-                    "transfer sequences must increase below the next sequence and change habitat",
-                ));
-            }
-            previous_transfer_sequence = transfer.sequence;
-            if !known.contains(&transfer.organism_id.raw()) {
-                return Err(HabitatAuthorityError::UnknownCreature(transfer.organism_id));
-            }
-            for habitat_id in [transfer.prior_habitat_id, transfer.new_habitat_id] {
-                if !habitat_ids.contains(&habitat_id.raw()) {
-                    return Err(HabitatAuthorityError::UnknownHabitat(habitat_id));
-                }
-            }
-            transfer.provenance.validate(transfer.tick)?;
-            if let Some(HabitatActor::Organism(actor_id)) = transfer.provenance.actor {
-                if !known.contains(&actor_id.raw()) {
-                    return Err(HabitatAuthorityError::UnknownCreature(actor_id));
-                }
-            }
-            self.validate_transfer_authority(
-                transfer.organism_id,
-                transfer.prior_habitat_id,
-                transfer.new_habitat_id,
-                &transfer.provenance,
-            )?;
-            let membership = self
-                .membership(transfer.organism_id)
-                .ok_or(HabitatAuthorityError::UnknownCreature(transfer.organism_id))?;
-            let (expected_prior, earliest_tick) = chains
-                .get(&transfer.organism_id.raw())
-                .map(|(habitat_id, tick, _, _)| (*habitat_id, *tick))
-                .unwrap_or((membership.origin_habitat_id, membership.origin_tick));
-            if transfer.prior_habitat_id != expected_prior || transfer.tick.raw() < earliest_tick.raw() {
-                return Err(HabitatAuthorityError::StaleTransfer {
-                    sequence: transfer.sequence,
-                    organism_id: transfer.organism_id,
-                });
-            }
-            chains.insert(
-                transfer.organism_id.raw(),
-                (transfer.new_habitat_id, transfer.tick, transfer.sequence, transfer.provenance.quarantine_until()),
+            bail_if!(!is_keeper_actor(tag.actor), E::InvalidActor { actor: tag.actor, context: "reserve tag" });
+            bail_if!(
+                tag.tick.raw() < m.origin_tick.raw(),
+                E::StaleTag { sequence: tag.sequence, organism_id: tag.organism_id }
+            );
+            bail_if!(
+                !tagged.insert((tag.reserve_id.raw(), tag.organism_id.raw())),
+                E::DuplicateTag { organism_id: tag.organism_id, reserve_id: tag.reserve_id }
             );
         }
-        for membership in &self.memberships {
-            match chains.get(&membership.organism_id.raw()) {
-                Some((habitat_id, tick, sequence, quarantine_until)) => {
-                    if membership.habitat_id != *habitat_id
-                        || membership.entered_tick != *tick
-                        || membership.last_transfer_sequence != Some(*sequence)
-                        || membership.quarantine_until != *quarantine_until
-                    {
-                        return Err(HabitatAuthorityError::StaleTransfer {
-                            sequence: *sequence,
-                            organism_id: membership.organism_id,
-                        });
-                    }
-                }
-                None => {
-                    if membership.habitat_id != membership.origin_habitat_id
-                        || membership.entered_tick != membership.origin_tick
-                        || membership.last_transfer_sequence.is_some()
-                        || membership.quarantine_until.is_some()
-                    {
-                        return Err(HabitatAuthorityError::MalformedTransfer(
-                            "untransferred membership must match its origin",
-                        ));
-                    }
-                }
+        bail_if!(self.next_transfer_sequence == 0, E::MalformedTransfer("next transfer sequence must be nonzero"));
+        let mut chains = BTreeMap::<u64, (HabitatId, Tick, u64, Option<Tick>)>::new();
+        let mut prev_xfer = 0;
+        for xfer in &self.transfers {
+            bail_if!(
+                xfer.sequence <= prev_xfer
+                    || xfer.sequence >= self.next_transfer_sequence
+                    || xfer.prior_habitat_id == xfer.new_habitat_id,
+                E::MalformedTransfer("transfer sequences must increase below the next sequence and change habitat"),
+            );
+            prev_xfer = xfer.sequence;
+            bail_if!(!known.contains(&xfer.organism_id.raw()), E::UnknownCreature(xfer.organism_id));
+            for hid in [xfer.prior_habitat_id, xfer.new_habitat_id] {
+                bail_if!(!habitat_ids.contains(&hid.raw()), E::UnknownHabitat(hid));
+            }
+            xfer.provenance.validate(xfer.tick)?;
+            if let Some(HabitatActor::Organism(actor_id)) = xfer.provenance.actor {
+                bail_if!(!known.contains(&actor_id.raw()), E::UnknownCreature(actor_id));
+            }
+            self.validate_transfer_authority(
+                xfer.organism_id,
+                xfer.prior_habitat_id,
+                xfer.new_habitat_id,
+                &xfer.provenance,
+            )?;
+            let m = self.membership(xfer.organism_id).ok_or(E::UnknownCreature(xfer.organism_id))?;
+            let (exp_prior, min_tick) = chains
+                .get(&xfer.organism_id.raw())
+                .map(|&(h, t, _, _)| (h, t))
+                .unwrap_or((m.origin_habitat_id, m.origin_tick));
+            bail_if!(
+                xfer.prior_habitat_id != exp_prior || xfer.tick.raw() < min_tick.raw(),
+                E::StaleTransfer { sequence: xfer.sequence, organism_id: xfer.organism_id }
+            );
+            chains.insert(
+                xfer.organism_id.raw(),
+                (xfer.new_habitat_id, xfer.tick, xfer.sequence, xfer.provenance.quarantine_until()),
+            );
+        }
+        for m in &self.memberships {
+            match chains.get(&m.organism_id.raw()) {
+                Some(&(hid, tick, seq, q)) => bail_if!(
+                    (m.habitat_id, m.entered_tick, m.last_transfer_sequence, m.quarantine_until)
+                        != (hid, tick, Some(seq), q),
+                    E::StaleTransfer { sequence: seq, organism_id: m.organism_id }
+                ),
+                None => bail_if!(
+                    (m.habitat_id, m.entered_tick, m.last_transfer_sequence, m.quarantine_until)
+                        != (m.origin_habitat_id, m.origin_tick, None, None),
+                    E::MalformedTransfer("untransferred membership must match its origin")
+                ),
             }
         }
         Ok(())
@@ -918,23 +740,23 @@ impl HabitatAuthority {
         world_tick: Tick,
     ) -> Result<(), HabitatAuthorityError> {
         self.validate(known_creatures)?;
-        for membership in &self.memberships {
-            if membership.origin_tick.raw() > world_tick.raw() || membership.entered_tick.raw() > world_tick.raw() {
-                return Err(HabitatAuthorityError::MalformedTransfer("membership tick cannot exceed the world tick"));
-            }
-        }
+        bail_if!(
+            self.memberships
+                .iter()
+                .any(|m| m.origin_tick.raw() > world_tick.raw() || m.entered_tick.raw() > world_tick.raw()),
+            E::MalformedTransfer("membership tick cannot exceed the world tick"),
+        );
         for tag in &self.tags {
-            if tag.tick.raw() > world_tick.raw() {
-                return Err(HabitatAuthorityError::StaleTag { sequence: tag.sequence, organism_id: tag.organism_id });
-            }
+            bail_if!(
+                tag.tick.raw() > world_tick.raw(),
+                E::StaleTag { sequence: tag.sequence, organism_id: tag.organism_id }
+            );
         }
-        for transfer in &self.transfers {
-            if transfer.tick.raw() > world_tick.raw() {
-                return Err(HabitatAuthorityError::StaleTransfer {
-                    sequence: transfer.sequence,
-                    organism_id: transfer.organism_id,
-                });
-            }
+        for xfer in &self.transfers {
+            bail_if!(
+                xfer.tick.raw() > world_tick.raw(),
+                E::StaleTransfer { sequence: xfer.sequence, organism_id: xfer.organism_id }
+            );
         }
         Ok(())
     }

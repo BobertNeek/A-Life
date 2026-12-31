@@ -1,4 +1,4 @@
-"""Render the care bar's fired-clay relief tiles with Blender 5.2.
+"""Render the care bar's fired-clay reliefs on transparent backgrounds with Blender 5.2.
 
 blender -b --factory-startup --python-exit-code 1 -P scripts/build_care_keys.py
 Optional -- food toy ... restricts renders to the named keys.
@@ -65,9 +65,6 @@ celadon = clay("Celadon", "8cb499", .4)
 leaf = clay("Leaf", "91b635", .48)
 lime = clay("Willow", "c7d660")
 gold = clay("Gilt", "efb65d", .29, .42)
-soot = clay("Cinder", "1b1216", .45)
-rim = clay("Rubbed copper", "9c6042", .34, .29)
-tile = clay("Glazed iron", "3f2b2b", .42, 0., .21)
 tan = clay("Saddle", "b95d2f", .56, 0., .22)
 blue = clay("Lagoon", "5ab8d5", .25)
 objects = []
@@ -289,32 +286,6 @@ def tool():
         block(.326+cos(.72)*x,.312-sin(.72)*x,.229,.078,.526,.45,gold,.033,-.72)
 
 
-def base():
-    # Rounded square built in courses. Bronze edge visible along the
-    # polished ridge alone, with a second shadow line behind the bevel.
-    rings = [(.96,-.45),(.996,-.35),(.999,-.18),(.978,-.115),(.948,-.074),
-             (.921,-.059),(.893,-.053),(.863,-.06),(.834,-.086),(.792,-.101),
-             (.691,-.097),(.42,-.087),(.01,-.08)]
-    verts, faces = [], []
-    for j, (r, h) in enumerate(rings):
-        for k in range(96):
-            t = TAU*k/96
-            x,y = cos(t),sin(t)
-            s = (abs(x)**6+abs(y)**6)**(-1/6)
-            verts.append((r*x*s, r*y*s, h))
-            if j:
-                i = j*96+k
-                n = j*96+(k+1)%96
-                faces.append((i-96, n-96, n, i))
-    o = mesh("Cushion key", verts, faces, tile)
-    o.data.materials.append(rim)
-    o.data.materials.append(soot)
-    for face in o.data.polygons:
-        layer = face.index//96
-        face.material_index = 2 if layer < 3 else (1 if layer == 4 else 0)
-    o.modifiers.new("Burnish", "SUBSURF").render_levels = 2
-
-
 def setup():
     bpy.ops.object.camera_add(location=(0.,0.,7.))
     cam = scene.camera = bpy.context.object
@@ -332,8 +303,6 @@ def setup():
 
 
 setup()
-base()
-objects.clear()
 keys = {"food": apple, "touch": pet, "toy": ball, "praise": lambda: approve(True),
         "scold": lambda: approve(False), "slap": tap, "speech": speak, "satchel": satchel,
         "roll": lambda: ball(True), "clay": lambda: ball(clay_ball=True), "tool": tool}

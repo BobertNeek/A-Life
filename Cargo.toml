@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_training", "crates/alife_archive", "crates/alife_semantic", "crates/alife_tools", "crates/alife_game_app", "crates/ferracotta_core", "crates/bevy_ferracotta", "crates/ferracotta"]
+members = ["crates/alife_storage", "crates/alife_core", "crates/alife_world", "crates/alife_gpu_backend", "crates/alife_runtime", "crates/alife_archive", "crates/alife_semantic", "crates/alife_tools", "crates/alife_live_runtime", "crates/alife_game_app", "crates/ferracotta_core", "crates/bevy_ferracotta", "crates/ferracotta"]
 resolver = "2"
 
 [workspace.package]
@@ -14,9 +14,9 @@ alife_core = { path = "crates/alife_core" }
 bevy_ferracotta = { path = "crates/bevy_ferracotta", default-features = false }
 bevy = { version = "=0.20.1", default-features = false }
 rfd = "0.18"
-bincode = { version = "2.0.1", default-features = false, features = ["std", "serde"] }
 blake3 = "1.8.2"
 bytemuck = { version = "1.25.0", features = ["derive"] }
+flate2 = "1.1"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 pollster = "1.0.3"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -28,8 +28,6 @@ thiserror = "2.0.18"
 # renderer and neural checkpoints do not use OpenGL ES.
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl", "webgpu"] }
 naga = { version = "30", features = ["wgsl-in"] }
-rusqlite = { version = "0.41.0", features = ["bundled", "fallible_uint"] }
-zstd = "0.13.5"
 
 # Tests inherit dev so builds and tests can reuse the same compiled dependencies.
 # Keep assertions and overflow checks on. Optimize the simulation and codecs
@@ -46,6 +44,9 @@ opt-level = 1
 [profile.dev.package.alife_runtime]
 opt-level = 1
 
+[profile.dev.package.alife_live_runtime]
+debug = 0
+
 [profile.dev.package.alife_game_app]
 debug = 0
 
@@ -59,24 +60,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.blake3]
-opt-level = 2
-
-[profile.dev.package.bincode]
-opt-level = 2
-
-[profile.dev.package.zstd]
-opt-level = 2
-
-[profile.dev.package.zstd-safe]
-opt-level = 2
-
-[profile.dev.package.zstd-sys]
-opt-level = 2
-
-[profile.dev.package.rusqlite]
-opt-level = 2
-
-[profile.dev.package.libsqlite3-sys]
 opt-level = 2
 
 [profile.dev.package.image]
@@ -106,3 +89,70 @@ opt-level = 2
 
 [profile.dev.package.ferracotta_core]
 opt-level = 2
+
+# Reuse unchanged renderer units between release builds of the app.
+[profile.release.package.alife_game_app]
+incremental = true
+codegen-units = 32
+
+# Keep the workspace, frame loop and GPU runtime at full optimization.
+# Spend less compile time on cold third-party dependencies.
+[profile.release.package."*"]
+opt-level = 1
+
+[profile.release.package.bevy_ecs]
+opt-level = 3
+[profile.release.package.bevy_render]
+opt-level = 3
+[profile.release.package.bevy_pbr]
+opt-level = 3
+[profile.release.package.bevy_core_pipeline]
+opt-level = 3
+[profile.release.package.bevy_mesh]
+opt-level = 3
+[profile.release.package.bevy_camera]
+opt-level = 3
+[profile.release.package.bevy_light]
+opt-level = 3
+[profile.release.package.bevy_transform]
+opt-level = 3
+[profile.release.package.bevy_math]
+opt-level = 3
+[profile.release.package.bevy_post_process]
+opt-level = 3
+[profile.release.package.bevy_anti_alias]
+opt-level = 3
+[profile.release.package.bevy_extract]
+opt-level = 3
+[profile.release.package.bevy_shader]
+opt-level = 3
+[profile.release.package.bevy_material]
+opt-level = 3
+[profile.release.package.bevy_tasks]
+opt-level = 3
+[profile.release.package.wgpu]
+opt-level = 3
+[profile.release.package.wgpu-core]
+opt-level = 3
+[profile.release.package.wgpu-hal]
+opt-level = 3
+[profile.release.package.wgpu-types]
+opt-level = 3
+[profile.release.package.glam]
+opt-level = 3
+[profile.release.package.hashbrown]
+opt-level = 3
+[profile.release.package.smallvec]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.bytemuck]
+opt-level = 3
+[profile.release.package.fixedbitset]
+opt-level = 3
+[profile.release.package.slotmap]
+opt-level = 3
+[profile.release.package.rayon]
+opt-level = 3
+[profile.release.package.crossbeam-deque]
+opt-level = 3

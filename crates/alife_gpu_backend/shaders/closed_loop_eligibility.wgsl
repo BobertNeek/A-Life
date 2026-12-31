@@ -148,32 +148,67 @@ fn prevalidate_eligibility(@builtin(global_invocation_id) gid:vec3<u32>) {
   store_state_u32(header.selection_offset + 5u, 2u);
 }
 
+var<workgroup> wg_rec_header: GpuLearningHeader;
+var<workgroup> wg_rec_brain: GpuBrainSlotRecord;
+var<workgroup> wg_rec_bank_pair: GpuEligibilityBankPair;
+var<workgroup> wg_rec_elapsed: vec2<u32>;
+var<workgroup> wg_rec_has_anchor: u32;
+var<workgroup> wg_rec_meta_base: u32;
+var<workgroup> wg_rec_receptor_base: u32;
+var<workgroup> wg_rec_route_mask: array<u32, 8>;
+var<workgroup> wg_rec_valid: u32;
+
 @compute @workgroup_size(64)
-fn accumulate_recurrent_eligibility(@builtin(global_invocation_id) gid:vec3<u32>) {
-  let learning_base = gid.y * ACTIVE_DISPATCH_ROW_WORDS + LEARNING_HEADER_WORD_OFFSET;
-  let header = load_learning_header(learning_base);
-  if (header.brain_slot_index >= arrayLength(&brain_slots)) { return; }
-  let brain = brain_slots[header.brain_slot_index];
-  let selection = load_selection_record(header.selection_offset);
-  if (selection.status != 2u) { return; }
+fn accumulate_recurrent_eligibility(
+  @builtin(global_invocation_id) gid:vec3<u32>,
+  @builtin(local_invocation_id) lid:vec3<u32>,
+) {
+  if (lid.x == 0u) {
+    wg_rec_valid = 0u;
+    let row_base = gid.y * ACTIVE_DISPATCH_ROW_WORDS;
+    let header = load_learning_header(row_base + LEARNING_HEADER_WORD_OFFSET);
+    if (header.brain_slot_index < arrayLength(&brain_slots)) {
+      let brain = brain_slots[header.brain_slot_index];
+      let status = load_state_u32(header.selection_offset + 5u);
+      if (status == 2u) {
+        wg_rec_header = header;
+        wg_rec_brain = brain;
+        wg_rec_bank_pair = load_eligibility_bank_pair_direct(brain);
+        wg_rec_elapsed = trace_elapsed_ticks(brain, header);
+        wg_rec_has_anchor = select(0u, 1u, trace_has_anchor(brain));
+        let ext = brain.extension_record_offset;
+        wg_rec_meta_base = load_state_u32(ext + 7u);
+        wg_rec_receptor_base = load_state_u32(ext + 4u);
+        let mask_base = row_base + ACTIVITY_HEADER_OFFSET + 8u;
+        for (var i = 0u; i < 8u; i++) {
+          wg_rec_route_mask[i] = dispatch_header_words[mask_base + i];
+        }
+        wg_rec_valid = 1u;
+      }
+    }
+  }
+  workgroupBarrier();
+  if (wg_rec_valid == 0u) { return; }
+  let header = wg_rec_header;
   let local_synapse = gid.x;
   if (local_synapse >= header.recurrent_synapse_count) { return; }
-  let bank_pair = load_eligibility_bank_pair_direct(brain);
-  let active_bases = bank_pair.active_bases;
-  let staging_bases = bank_pair.staging_bases;
+  let brain = wg_rec_brain;
+  let active_bases = wg_rec_bank_pair.active_bases;
+  let staging_bases = wg_rec_bank_pair.staging_bases;
+  let has_anchor = wg_rec_has_anchor != 0u;
   let route_index = immutable_plan_words[brain.route_indices_offset + local_synapse];
-  let route_mask_base = gid.y * ACTIVE_DISPATCH_ROW_WORDS + ACTIVITY_HEADER_OFFSET + 8u;
-  let extension_base = brain.extension_record_offset;
-  let metadata_base = load_state_u32(extension_base + 7u) + local_synapse * 8u;
-  let metadata = load_synapse_learning_metadata(metadata_base);
-  let receptor_base = load_state_u32(extension_base + 4u) + metadata.receptor_index * 16u;
-  let reference_decay = bitcast<f32>(immutable_plan_words[receptor_base]);
-  let eligibility_decay = eligibility_decay_for_ticks(reference_decay, trace_elapsed_ticks(brain, header));
-  if (metadata.reserved != 0u || !route_enabled_at(route_mask_base, route_index)) {
+  let route_on = route_index < 256u
+    && (wg_rec_route_mask[route_index >> 5u] & (1u << (route_index & 31u))) != 0u;
+  let mbase = wg_rec_meta_base + local_synapse * 8u;
+  let receptor_index = immutable_plan_words[mbase + 4u];
+  let meta_reserved = immutable_plan_words[mbase + 7u];
+  let reference_decay = bitcast<f32>(immutable_plan_words[wg_rec_receptor_base + receptor_index * 16u]);
+  let eligibility_decay = eligibility_decay_for_ticks(reference_decay, wg_rec_elapsed);
+  if (meta_reserved != 0u || !route_on) {
     let previous = load_state_f32(active_bases.recurrent + local_synapse);
     let next = eligibility_decay * previous;
     if (!finite_eligibility(previous) || !finite_eligibility(next)
-        || (!trace_has_anchor(brain) && previous != 0.0)) {
+        || (!has_anchor && previous != 0.0)) {
       atomicOr(
         &mutable_state_words[brain.diagnostic_offset + ELIGIBILITY_DIAGNOSTIC_LANE],
         ELIGIBILITY_DIAGNOSTIC_INVALID_VALUE
@@ -193,15 +228,16 @@ fn accumulate_recurrent_eligibility(@builtin(global_invocation_id) gid:vec3<u32>
     brain.activation_a_offset,
     header.active_activation_side == 1u
   );
-  let source = pre_activation_offset + metadata.source_neuron;
-  let target_index = post_activation_offset + metadata.target_neuron;
-  let active_index = active_bases.recurrent + metadata.eligibility_local_index;
-  let staging_index = staging_bases.recurrent + metadata.eligibility_local_index;
+  let source = pre_activation_offset + immutable_plan_words[mbase + 2u];
+  let target_index = post_activation_offset + immutable_plan_words[mbase + 3u];
+  let elig_local = immutable_plan_words[mbase + 5u];
+  let active_index = active_bases.recurrent + elig_local;
+  let staging_index = staging_bases.recurrent + elig_local;
   let local = load_state_f32(source) * load_state_f32(target_index);
   let previous = load_state_f32(active_index);
   let next = eligibility_decay * previous + local;
   if (!finite_eligibility(local) || !finite_eligibility(previous) || !finite_eligibility(next)
-      || (!trace_has_anchor(brain) && previous != 0.0)) {
+      || (!has_anchor && previous != 0.0)) {
     atomicOr(
       &mutable_state_words[brain.diagnostic_offset + ELIGIBILITY_DIAGNOSTIC_LANE],
       ELIGIBILITY_DIAGNOSTIC_INVALID_VALUE
@@ -211,40 +247,76 @@ fn accumulate_recurrent_eligibility(@builtin(global_invocation_id) gid:vec3<u32>
   store_state_f32(staging_index, canonicalize_state_zero(clamp(next, -1.0, 1.0)));
 }
 
+var<workgroup> wg_dec_header: GpuLearningHeader;
+var<workgroup> wg_dec_brain: GpuBrainSlotRecord;
+var<workgroup> wg_dec_selection: GpuSelectionRecord;
+var<workgroup> wg_dec_bank_pair: GpuEligibilityBankPair;
+var<workgroup> wg_dec_elapsed: vec2<u32>;
+var<workgroup> wg_dec_has_anchor: u32;
+var<workgroup> wg_dec_meta_base: u32;
+var<workgroup> wg_dec_receptor_base: u32;
+var<workgroup> wg_dec_syn_base: u32;
+var<workgroup> wg_dec_packed: vec2<u32>;
+var<workgroup> wg_dec_speech_flags: u32;
+var<workgroup> wg_dec_selected_kind: u32;
+var<workgroup> wg_dec_valid: u32;
+
 @compute @workgroup_size(64)
-fn accumulate_decoder_eligibility(@builtin(global_invocation_id) gid:vec3<u32>) {
-  let learning_base = gid.y * ACTIVE_DISPATCH_ROW_WORDS + LEARNING_HEADER_WORD_OFFSET;
-  let header = load_learning_header(learning_base);
-  if (header.brain_slot_index >= arrayLength(&brain_slots)) { return; }
-  let brain = brain_slots[header.brain_slot_index];
-  let selection = load_selection_record(header.selection_offset);
-  if (selection.status != 2u) { return; }
+fn accumulate_decoder_eligibility(
+  @builtin(global_invocation_id) gid:vec3<u32>,
+  @builtin(local_invocation_id) lid:vec3<u32>,
+) {
+  if (lid.x == 0u) {
+    wg_dec_valid = 0u;
+    let learning_base = gid.y * ACTIVE_DISPATCH_ROW_WORDS + LEARNING_HEADER_WORD_OFFSET;
+    let header = load_learning_header(learning_base);
+    if (header.brain_slot_index < arrayLength(&brain_slots)) {
+      let brain = brain_slots[header.brain_slot_index];
+      let selection = load_selection_record(header.selection_offset);
+      if (selection.status == 2u
+          && selection.candidate_index < header.candidate_count
+          && selection.active_activation_side == header.active_activation_side) {
+        let ext = brain.extension_record_offset;
+        let reserved0 = load_state_u32(ext + 18u);
+        wg_dec_header = header;
+        wg_dec_brain = brain;
+        wg_dec_selection = selection;
+        wg_dec_bank_pair = load_eligibility_bank_pair_direct(brain);
+        wg_dec_elapsed = trace_elapsed_ticks(brain, header);
+        wg_dec_has_anchor = select(0u, 1u, trace_has_anchor(brain));
+        wg_dec_meta_base = load_state_u32(ext + 6u);
+        wg_dec_receptor_base = load_state_u32(ext + 4u);
+        wg_dec_syn_base = load_state_u32(ext + 7u);
+        wg_dec_packed = vec2<u32>(load_state_u32(reserved0 + 2u), load_state_u32(reserved0 + 3u));
+        wg_dec_speech_flags = load_state_u32(reserved0);
+        wg_dec_selected_kind = dispatch_header_words[header.candidate_offset + selection.candidate_index * 8u + 1u];
+        wg_dec_valid = 1u;
+      }
+    }
+  }
+  workgroupBarrier();
+  if (wg_dec_valid == 0u) { return; }
+  let header = wg_dec_header;
   let local_synapse = gid.x;
   if (local_synapse >= header.decoder_synapse_count) { return; }
-  let extension_base = brain.extension_record_offset;
-  let metadata_base = load_state_u32(extension_base + 6u) + local_synapse * 8u;
-  let metadata = load_decoder_eligibility_metadata(metadata_base);
-  let receptor_base = load_state_u32(extension_base + 4u) + metadata.receptor_index * 16u;
-  let reference_decay = bitcast<f32>(immutable_plan_words[receptor_base]);
-  let eligibility_decay = eligibility_decay_for_ticks(reference_decay, trace_elapsed_ticks(brain, header));
-  if (selection.status != 2u || selection.candidate_index >= header.candidate_count
-      || selection.active_activation_side != header.active_activation_side) { return; }
-  let selected = load_candidate(header.candidate_offset + selection.candidate_index * 8u);
-  let bank_pair = load_eligibility_bank_pair_direct(brain);
-  let active_bases = bank_pair.active_bases;
-  let staging_bases = bank_pair.staging_bases;
+  let brain = wg_dec_brain;
+  let selection = wg_dec_selection;
+  let metadata = load_decoder_eligibility_metadata(wg_dec_meta_base + local_synapse * 8u);
+  let reference_decay = bitcast<f32>(immutable_plan_words[wg_dec_receptor_base + metadata.receptor_index * 16u]);
+  let eligibility_decay = eligibility_decay_for_ticks(reference_decay, wg_dec_elapsed);
+  let active_bases = wg_dec_bank_pair.active_bases;
+  let staging_bases = wg_dec_bank_pair.staging_bases;
   let active_index = active_bases.decoder + metadata.eligibility_local_index;
   let staging_index = staging_bases.decoder + metadata.eligibility_local_index;
+  let packed = wg_dec_packed;
+  let joint_mode = (packed.y & 0xffff0000u) == JOINT_SELECTION_V1_MARKER;
+  let activation_offset = select(brain.activation_a_offset, brain.activation_b_offset,
+    header.active_activation_side == 1u);
   var local = 0.0;
   if (metadata.decoder_head == DECODER_HEAD_ACTION_CANDIDATE
       || metadata.decoder_head == DECODER_HEAD_MEMORY_CONTEXT
       || metadata.decoder_head == DECODER_HEAD_COGNITIVE_CONTEXT) {
-    let extension = load_slot_extension(brain);
-    let packed = vec2<u32>(load_state_u32(extension.reserved0 + 2u), load_state_u32(extension.reserved0 + 3u));
-    let joint_mode = (packed.y & 0xffff0000u) == JOINT_SELECTION_V1_MARKER;
     let count = select(1u, 6u, joint_mode);
-    let activation_offset = select(brain.activation_a_offset, brain.activation_b_offset,
-      header.active_activation_side == 1u);
     for (var slot = 0u; slot < count; slot++) {
       var candidate_index = selection.candidate_index;
       if (joint_mode) {
@@ -259,8 +331,8 @@ fn accumulate_decoder_eligibility(@builtin(global_invocation_id) gid:vec3<u32>) 
         if (duplicate) { continue; }
       }
       if (candidate_index >= header.candidate_count) { return; }
-      let candidate = load_candidate(header.candidate_offset + candidate_index * 8u);
-      if (metadata.family != candidate.family) { continue; }
+      let cand_family = dispatch_header_words[header.candidate_offset + candidate_index * 8u + 2u];
+      if (metadata.family != cand_family) { continue; }
       let feature_index = header.decoder_learning_input_offset
         + candidate_index * header.decoder_input_stride + metadata.input_lane;
       if (metadata.decoder_head == DECODER_HEAD_ACTION_CANDIDATE) {
@@ -274,20 +346,10 @@ fn accumulate_decoder_eligibility(@builtin(global_invocation_id) gid:vec3<u32>) 
       }
     }
   } else if (metadata.decoder_head == DECODER_HEAD_SPEECH_PAYLOAD) {
-    let extension = load_slot_extension(brain);
-    let packed = vec2<u32>(load_state_u32(extension.reserved0 + 2u), load_state_u32(extension.reserved0 + 3u));
-    let joint_mode = (packed.y & 0xffff0000u) == JOINT_SELECTION_V1_MARKER;
-    let vocal_selected = select(selected.kind == 6u, (packed.x >> 24u) != 0u, joint_mode);
+    let vocal_selected = select(wg_dec_selected_kind == 6u, (packed.x >> 24u) != 0u, joint_mode);
     // An absent speech receipt does not authorize speech-specific credit.
-    if (vocal_selected && (load_state_u32(extension.reserved0) & 1u) != 0u) {
-      let activation_offset = select(
-        brain.activation_a_offset,
-        brain.activation_b_offset,
-        header.active_activation_side == 1u
-      );
-      let synapse = load_synapse_learning_metadata(
-        load_state_u32(extension_base + 7u) + metadata.global_synapse_id * 8u
-      );
+    if (vocal_selected && (wg_dec_speech_flags & 1u) != 0u) {
+      let synapse = load_synapse_learning_metadata(wg_dec_syn_base + metadata.global_synapse_id * 8u);
       if (synapse.global_synapse_id != metadata.global_synapse_id
           || synapse.source_neuron != metadata.motor_index
           || synapse.target_neuron >= brain.neuron_count) { return; }
@@ -304,7 +366,7 @@ fn accumulate_decoder_eligibility(@builtin(global_invocation_id) gid:vec3<u32>) 
   let previous = load_state_f32(active_index);
   let next = eligibility_decay * previous + local;
   if (!finite_eligibility(local) || !finite_eligibility(previous) || !finite_eligibility(next)
-      || (!trace_has_anchor(brain) && previous != 0.0)) {
+      || (wg_dec_has_anchor == 0u && previous != 0.0)) {
     atomicOr(
       &mutable_state_words[brain.diagnostic_offset + ELIGIBILITY_DIAGNOSTIC_LANE],
       ELIGIBILITY_DIAGNOSTIC_INVALID_VALUE

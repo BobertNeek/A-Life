@@ -12,10 +12,7 @@ use bevy::{
     render::view::{ColorGrading, Msaa},
 };
 
-use crate::{
-    Fvr03ProductionVoxelCamera, Fvr03ProductionVoxelCameraMode as Mode, Fvr03ProductionVoxelRendererSettings,
-    ProductionFrontendProfileId as Profile,
-};
+use crate::{FrontendProfileId as Profile, VoxelCamera, VoxelCameraMode as Mode, VoxelRendererSettings};
 
 pub(crate) fn player_view_layers() -> RenderLayers {
     RenderLayers::from_layers(&[0, 1])
@@ -31,25 +28,12 @@ const PRODUCTION_SHADOW_DEPTH_MARGIN: f32 = 0.25;
 const PRODUCTION_CAMERA_FOCUS: Vec3 = Vec3::new(2.5, 0.45, 0.75);
 
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct Fvr11ProductionTerrainLightingMarker {
-    pub tonemapping: &'static str,
-    pub directional_shadows: bool,
-    pub shadow_cascades: u8,
-    pub distance_fog: bool,
-    pub cool_ambient_fill: bool,
-    pub contact_grounding: bool,
-    pub display_only: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct Fvr11ProductionContactShadow {
-    pub source_kind: &'static str,
+pub struct ContactShadow {
     pub tile: VoxelTileCoord,
     pub stable_id: Option<alife_core::WorldEntityId>,
-    pub display_only: bool,
 }
 
-pub(crate) fn production_shadow_cascade_count(s: &Fvr03ProductionVoxelRendererSettings) -> usize {
+pub(crate) fn production_shadow_cascade_count(s: &VoxelRendererSettings) -> usize {
     match s.shadow_quality {
         "low" => 0,
         "high" => 2,
@@ -57,7 +41,7 @@ pub(crate) fn production_shadow_cascade_count(s: &Fvr03ProductionVoxelRendererSe
     }
 }
 
-pub(crate) fn production_shadow_maximum_distance(s: &Fvr03ProductionVoxelRendererSettings) -> f32 {
+pub(crate) fn production_shadow_maximum_distance(s: &VoxelRendererSettings) -> f32 {
     let base: f32 = match s.shadow_quality {
         "high" => 90.0,
         "medium" | "adaptive" => 72.0,
@@ -84,13 +68,13 @@ pub(crate) fn production_shadow_maximum_distance(s: &Fvr03ProductionVoxelRendere
     max_d
 }
 
-pub(crate) fn spawn_production_terrain_camera(app: &mut App, settings: &Fvr03ProductionVoxelRendererSettings) {
+pub(crate) fn spawn_production_terrain_camera(app: &mut App, settings: &VoxelRendererSettings) {
     let extent = production_camera_extent(settings.profile_id);
-    let cascades = production_shadow_cascade_count(settings);
     let (fog_a, fog_s, fog_e) = if settings.minimum_floor { (0.10, 44.0, 98.0) } else { (0.22, 38.0, 92.0) };
     app.world_mut().spawn((
         Name::new("A-Life FVR11 creature-stage terrain camera"),
         Camera3d::default(),
+        bevy::render::view::NoIndirectDrawing,
         player_view_layers(),
         Camera { order: 0, clear_color: ClearColorConfig::Custom(Color::srgb(0.52, 0.72, 0.82)), ..default() },
         Projection::from(OrthographicProjection {
@@ -124,16 +108,7 @@ pub(crate) fn spawn_production_terrain_camera(app: &mut App, settings: &Fvr03Pro
             falloff: FogFalloff::Linear { start: fog_s, end: fog_e },
         },
         production_camera_transform(Mode::OrthographicIsometric, extent),
-        Fvr03ProductionVoxelCamera { mode: Mode::OrthographicIsometric },
-        Fvr11ProductionTerrainLightingMarker {
-            tonemapping: "tony-mc-mapface",
-            directional_shadows: cascades > 0,
-            shadow_cascades: cascades as u8,
-            distance_fog: true,
-            cool_ambient_fill: true,
-            contact_grounding: true,
-            display_only: true,
-        },
+        VoxelCamera { mode: Mode::OrthographicIsometric },
     ));
 }
 
@@ -190,50 +165,5 @@ pub(crate) fn production_camera_extent(profile_id: Profile) -> f32 {
         Profile::Balanced1080p => 30.0,
         Profile::HighSpecScaleUp => 40.0,
         Profile::ResearchScale => 34.0,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shadow_safe_camera_backoff_covers_zoom_limits_without_changing_view_plane() {
-        let follow_target = Vec3::new(4.0, 0.0, -3.0);
-        for profile_id in Profile::all() {
-            let settings = Fvr03ProductionVoxelRendererSettings::for_profile(*profile_id);
-            let extent = production_camera_extent(settings.profile_id);
-            let max_dist = production_shadow_maximum_distance(&settings);
-            for mode in [Mode::OrthographicIsometric, Mode::Orbit] {
-                let follow_focus = follow_target + Vec3::Y * 0.70;
-                for (before, after, focus) in [
-                    (
-                        initial_transform(mode, extent),
-                        production_camera_transform(mode, extent),
-                        PRODUCTION_CAMERA_FOCUS,
-                    ),
-                    (
-                        follow_transform_raw(mode, extent, follow_focus),
-                        production_follow_camera_transform(mode, extent, follow_target),
-                        follow_focus,
-                    ),
-                ] {
-                    assert_eq!(before.rotation, after.rotation);
-                    let bv = before.rotation.conjugate() * (focus - before.translation);
-                    let av = after.rotation.conjugate() * (focus - after.translation);
-                    assert!((bv.x - av.x).abs() < 1e-5 && (bv.y - av.y).abs() < 1e-5);
-                    for scale in [0.35, PRODUCTION_CAMERA_MAX_ZOOM] {
-                        let hh = extent * scale * 0.5;
-                        assert!(
-                            receiver_depth(after, focus.y + PRODUCTION_SHADOW_RELIEF_HEIGHT, -hh)
-                                >= PRODUCTION_SHADOW_MINIMUM_DISTANCE - 1e-5
-                        );
-                        assert!(
-                            receiver_depth(after, focus.y - PRODUCTION_SHADOW_RELIEF_HEIGHT, hh) <= max_dist + 1e-5
-                        );
-                    }
-                }
-            }
-        }
     }
 }

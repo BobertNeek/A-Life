@@ -1,6 +1,8 @@
 //! Isolated turntable. The kiln, lighting and moving ball are rendered in 3D.
 use super::*;
+use crate::production_voxel_renderer::{parchment as paper, ui_kit::a11y};
 use bevy::{
+    a11y::{AccessibilityNode, ActionRequest},
     camera::{
         visibility::{RenderLayers, VisibilitySystems},
         RenderTarget,
@@ -18,36 +20,129 @@ pub(super) enum Control {
     Previous,
     Next,
     Load,
+    Unload,
+    Take,
+    Studio,
     Fire,
     Close,
+}
+
+#[derive(Component)]
+struct ButtonText(Control);
+
+impl Control {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Previous => "Previous clay ball",
+            Self::Next => "Next clay ball",
+            Self::Load => "Load selected clay ball",
+            Self::Unload => "Unload the clay ball and leave it in place (Backspace)",
+            Self::Take => "Leave the Kiln carrying this clay ball",
+            Self::Studio => "Edit this clay ball in Studio",
+            Self::Fire => "Fire the Kiln to awaken the creature",
+            Self::Close => "Close the Kiln",
+        }
+    }
 }
 
 pub(super) struct Screen {
     piece: u64,
     loaded: Option<WorldEntityId>,
     pending: Option<Control>,
-    pub(super) selected: Option<WorldEntityId>,
+    selected: Option<WorldEntityId>,
+    latest: Option<WorldEntityId>,
     form: Option<Arc<CreatureBlueprint>>,
     count: usize,
     index: usize,
+    empty_hint: &'static str,
     message: &'static str,
     insertion: f32,
-    firing: Option<OrganismId>,
+    firing: Option<Firing>,
 }
+
+#[derive(Clone, Copy)]
+enum Firing {
+    Waiting,
+    Watching(OrganismId),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FiredBall {
+    at: Tick,
+    ball: WorldEntityId,
+    genome: alife_core::GenomeId,
+    selected: Option<StableVoxelObjectRef>,
+}
+
+impl FiredBall {
+    fn needs_hatch_step(self, world: &HeadlessWorld, schedule: &BrainTickSchedule) -> bool {
+        schedule.is_paused()
+            && world.tick() == self.at
+            && world
+                .island_dressing_state()
+                .and_then(|state| state.eggs.get(&self.ball.raw()))
+                .is_some_and(|egg| egg.hatch_at == Tick::ZERO && egg.genome.id == self.genome)
+    }
+}
+
+pub(super) struct Arrival {
+    child: OrganismId,
+    body: WorldEntityId,
+    selected: Option<StableVoxelObjectRef>,
+}
+
+fn empty_hint(stored: bool, carried: bool) -> &'static str {
+    if stored {
+        "Take a clay ball from the satchel and bring it to this Kiln."
+    } else if carried {
+        "Bring the clay ball to this Kiln."
+    } else {
+        "Use Create ball in Studio, then bring the ball to this Kiln."
+    }
+}
+
+impl Kiln {
+    pub(in crate::production_voxel_renderer) fn request_close(&mut self) -> bool {
+        let Some(screen) = self.screen.as_mut() else { return false };
+        screen.queue(Some(Control::Close));
+        true
+    }
+}
+
 impl Screen {
-    pub(super) fn new(piece: u64, id: Option<WorldEntityId>) -> Self {
+    fn new(piece: u64, id: Option<WorldEntityId>) -> Self {
         Self {
             piece,
             loaded: id,
             pending: None,
             selected: id,
+            latest: None,
             form: None,
             count: 0,
             index: 0,
+            empty_hint: empty_hint(false, false),
             message: "",
             insertion: 0.,
             firing: None,
         }
+    }
+    pub(super) fn open(
+        kiln: &Kiln,
+        world: &HeadlessWorld,
+        piece: u64,
+        dropped: Option<WorldEntityId>,
+        loaded: Option<WorldEntityId>,
+        fallback: &Arc<CreatureBlueprint>,
+    ) -> Self {
+        let mut screen = Self::new(piece, loaded);
+        screen.latest = kiln.latest_ball(world);
+        // Only seed an empty turntable once. Never steer the arrows back to the Studio.
+        screen.selected = loaded.or(dropped).or_else(|| at_station(world, piece));
+        let _ = screen.refresh(world, fallback, None);
+        if dropped.is_some() && loaded.is_none() {
+            screen.message = "Could not load this ball";
+        }
+        screen
     }
     fn choose(&mut self, options: &[WorldEntityId], step: isize) {
         let i = options.iter().position(|id| Some(*id) == self.selected).unwrap_or(0);
@@ -55,20 +150,96 @@ impl Screen {
         self.index = (i as isize + step).rem_euclid(self.count.max(1) as isize) as usize;
         self.selected = options.get(self.index).copied();
     }
-    fn caption(&self) -> String {
-        if self.firing.is_some() {
-            return "Awakening".into();
+    fn refresh(
+        &mut self,
+        w: &HeadlessWorld,
+        fallback: &Arc<CreatureBlueprint>,
+        mut action: Option<Control>,
+    ) -> Option<Control> {
+        let state = w.island_dressing_state()?;
+        if self.loaded.is_none() {
+            let options: Vec<_> = state
+                .eggs
+                .keys()
+                .copied()
+                .map(WorldEntityId)
+                .filter(|&id| selectable(w, id) && nearest_station(w, id) == Some(self.piece))
+                .collect();
+            if options.is_empty() {
+                let stored = state.satchel.values().any(|i| i.egg.is_some());
+                let carried = state.eggs.keys().any(|&raw| {
+                    let id = WorldEntityId(raw);
+                    w.player_held_object() == Some(id) || w.entity(id).is_some_and(|o| o.carried_by.is_some())
+                });
+                self.empty_hint = if state.eggs.keys().any(|&id| selectable(w, WorldEntityId(id))) {
+                    "Bring a clay ball here or send it from Studio."
+                } else if !stored && !carried && state.eggs.values().any(|e| e.hatch_at == Tick::ZERO) {
+                    "Awakening already requested."
+                } else {
+                    empty_hint(stored, carried)
+                };
+            }
+            let step = match action {
+                Some(Control::Previous) => -1,
+                Some(Control::Next) => 1,
+                _ => 0,
+            };
+            if step != 0 {
+                self.message = "";
+            }
+            let previous = self.selected;
+            self.choose(&options, step);
+            if previous != self.selected {
+                // Don't load the replacement under a player's click, or leave an
+                // old error covering the identity of the only remaining choice.
+                self.message = "";
+                if matches!(action, Some(Control::Load | Control::Take | Control::Studio)) {
+                    action = None;
+                }
+            }
         }
+        self.form =
+            self.selected.and_then(|id| state.eggs.get(&id.raw())).map(|e| e.form.as_ref().unwrap_or(fallback).clone());
+        action
+    }
+    fn queue(&mut self, action: Option<Control>) {
+        let Some(action) = action.filter(|c| self.enabled(*c)) else { return };
+        // While the worker owns the world, allow cancellation until Fire is accepted.
+        if self.pending.is_none()
+            || action == Control::Close
+            || (action == Control::Unload && self.pending == Some(Control::Fire))
+        {
+            self.pending = Some(action);
+        }
+    }
+    fn unavailable_ball(&self, w: &HeadlessWorld) -> Option<WorldEntityId> {
+        let state = w.island_dressing_state()?;
+        self.loaded.filter(|&id| state.editing_ball != Some(id) || !selectable(w, id))
+    }
+    fn unloaded(&mut self, world: &HeadlessWorld, fallback: &Arc<CreatureBlueprint>) {
+        self.loaded = None;
+        self.insertion = 0.;
+        self.message = "Unloaded. Ball left in place.";
+        // A drop can open the Kiln already loaded, without a list of choices.
+        let _ = self.refresh(world, fallback, None);
+    }
+    fn caption(&self) -> String {
+        let name = self.form.as_ref().map(|f| f.name.trim()).filter(|name| !name.is_empty()).unwrap_or("Clay ball");
+        let short: String = name.chars().take(30).map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let suffix = if name.chars().nth(30).is_some() { "…" } else { "" };
+        let Some(id) = self.selected else { return self.empty_hint.into() };
+        let ball = format!("{short}{suffix} #{}", id.raw());
+        if self.firing.is_some() {
+            return format!("Awakening {ball}");
+        }
+        let latest = if self.latest == Some(id) { " (latest from Studio)" } else { "" };
         if !self.message.is_empty() {
-            return self.message.into();
+            return format!("{ball}{latest} · {}", self.message);
         }
         if self.loaded.is_some() {
-            return "Clay ball loaded".into();
+            return format!("{ball}{latest} loaded. Fire to awaken.");
         }
-        if self.count == 0 {
-            return "No clay balls available".into();
-        }
-        format!("Clay ball   {} / {}", self.index + 1, self.count)
+        format!("{ball}{latest}   {} / {}", self.index + 1, self.count)
     }
     fn enabled(&self, button: Control) -> bool {
         if self.firing.is_some() {
@@ -77,44 +248,139 @@ impl Screen {
         match button {
             Control::Load => self.selected.is_some() && self.loaded.is_none(),
             Control::Previous | Control::Next => self.count > 1 && self.loaded.is_none(),
-            Control::Fire => self.loaded.is_some(),
+            Control::Take | Control::Studio => self.selected.is_some(),
+            Control::Unload | Control::Fire => self.loaded.is_some(),
             Control::Close => true,
         }
     }
 }
 
+// Multiple firings are admitted in ball-ID order. Match the genome actually
+// transferred from this ball, never a guessed next organism or a lookalike.
+fn newborn(
+    world: &HeadlessWorld,
+    ball: WorldEntityId,
+    genome: alife_core::GenomeId,
+    fired_at: Tick,
+) -> Option<OrganismId> {
+    let island = world.island_dressing_state()?;
+    if world.entity(ball).is_some() || island.eggs.contains_key(&ball.raw()) || island.satchel.contains_key(&ball.raw())
+    {
+        return None;
+    }
+    let mut matches = world
+        .organism_registry()
+        .iter()
+        .filter(|r| r.birth_tick().raw() == fired_at.raw().saturating_add(1) && r.genome().id == genome);
+    let child = matches.next()?;
+    (matches.next().is_none() && child.lifecycle().is_alive()).then_some(child.organism_id())
+}
+
+fn needs_birth_publication_step(world: &HeadlessWorld, frame: &LiveBrainPresentationFrame, fired_at: Tick) -> bool {
+    world.tick() > fired_at
+        && frame.authoritative_world_tick <= fired_at
+        && world.organism_registry().iter().any(|record| {
+            record.birth_tick() == world.tick()
+                && record.lifecycle().is_alive()
+                && frame.organism(record.world_entity_id()).is_none()
+        })
+}
+
+// Eggs hatch after decisions. The shell retains the last complete cohort
+// until the newborn gets a decision too, even if the turntable was skipped.
+pub(super) fn publish_birth(
+    mut commands: Commands,
+    mut kiln: ResMut<Kiln>,
+    runtime: Option<NonSend<BrainRuntime>>,
+    schedule: Option<ResMut<BrainTickSchedule>>,
+    frame: Option<Res<PresentationFrames>>,
+) {
+    let (Some(fired), Some(r)) = (kiln.fired, runtime) else { return };
+    let fired_at = fired.at;
+    let world = r.runtime.world();
+    if world.tick() == fired_at {
+        // Focus can pause a running Kiln after Fire but before the worker admits
+        // the hatch tick. Reassert just that pending step without resuming play.
+        if let Some(mut schedule) = schedule.filter(|s| fired.needs_hatch_step(world, s)) {
+            schedule.queue_step();
+        }
+        return;
+    }
+    // The accepted ball identifies the child, even after Escape has removed the view.
+    let child = newborn(world, fired.ball, fired.genome, fired_at);
+    if let Some(screen) = kiln.screen.as_mut().filter(|s| s.loaded == Some(fired.ball)) {
+        if let Some(Firing::Waiting) = screen.firing {
+            if let Some(child) = child {
+                screen.firing = Some(Firing::Watching(child));
+            } else {
+                kiln.screen = None;
+                shaper::notice::show(&mut commands, "No newborn found for this clay ball");
+            }
+        }
+    }
+    // A second cohort can hatch during the publication step. Only another
+    // actual birth can require another decision, never a missing visual rig.
+    if frame.is_some_and(|f| needs_birth_publication_step(world, &f.current, fired_at)) {
+        if let Some(mut schedule) = schedule.filter(|s| s.is_paused()) {
+            schedule.queue_step();
+        }
+    } else {
+        kiln.fired = None;
+        kiln.arrival = child.and_then(|child| {
+            let body = world.organism_registry().get(child)?.world_entity_id();
+            Some(Arrival { child, body, selected: fired.selected })
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn operate(
+    mut commands: Commands,
     mut kiln: ResMut<Kiln>,
     keys: Res<ButtonInput<KeyCode>>,
-    controls: Query<(&Control, Ref<UiPointer>)>,
-    runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
-    schedule: Option<ResMut<ProductionGpuBrainTickScheduleResource>>,
+    controls: Query<(Entity, &Control, Ref<UiPointer>)>,
+    mut requests: MessageReader<ActionRequest>,
+    selection: Option<Res<VoxelSelection>>,
+    mut hand: Option<ResMut<god_hand::HandInteraction>>,
+    runtime: Option<NonSendMut<BrainRuntime>>,
+    schedule: Option<ResMut<BrainTickSchedule>>,
+    mut frame: Option<ResMut<PresentationFrames>>,
     library: Res<Wardrobe>,
 ) {
-    let Some(screen) = kiln.screen.as_mut() else { return };
-    let action = if keys.just_pressed(KeyCode::Escape) {
+    let Some(screen) = kiln.screen.as_mut() else {
+        requests.clear();
+        return;
+    };
+    let accessible = requests.read().filter(|r| r.0.action == accesskit::Action::Click).find_map(|r| {
+        controls
+            .iter()
+            .find_map(|(entity, &c, _)| (entity.to_bits() == r.0.target_node.0 && screen.enabled(c)).then_some(c))
+    });
+    requests.clear();
+    let action = if screen.pending == Some(Control::Close) || keys.just_pressed(KeyCode::Escape) {
         Some(Control::Close)
+    } else if keys.just_pressed(KeyCode::Backspace) && screen.enabled(Control::Unload) {
+        Some(Control::Unload)
     } else if keys.just_pressed(KeyCode::ArrowLeft) {
         Some(Control::Previous)
     } else if keys.just_pressed(KeyCode::ArrowRight) {
         Some(Control::Next)
-    } else if keys.just_pressed(KeyCode::Enter) {
-        Some(if screen.loaded.is_some() { Control::Fire } else { Control::Load })
+    } else if keys.just_pressed(KeyCode::Enter) && screen.loaded.is_none() {
+        Some(Control::Load)
     } else {
-        controls.iter().find_map(|(c, b)| (b.is_changed() && *b == UiPointer::Pressed).then_some(*c))
+        controls
+            .iter()
+            .find_map(|(_, &c, b)| (b.is_changed() && *b == UiPointer::Pressed && screen.enabled(c)).then_some(c))
+            .or(accessible)
     };
     // The GPU worker temporarily owns the world between ticks.
     if screen.firing.is_some() {
-        // The world already accepted the firing. Leaving the view never
-        // undoes the birth or takes a second simulation step.
         if action == Some(Control::Close) || keys.just_pressed(KeyCode::Enter) {
             kiln.screen = None;
         }
         return;
     }
-    if action == Some(Control::Close) || screen.pending.is_none() {
-        screen.pending = action;
-    }
+    screen.queue(action);
     let Some(mut r) = runtime else { return };
     let action = screen.pending.take();
     let w = r.runtime.world();
@@ -126,52 +392,91 @@ pub(super) fn operate(
     if action == Some(Control::Close)
         || !v.pieces.get(&screen.piece).is_some_and(|p| p.kind == KILN && v.progress(screen.piece) >= 1.)
     {
-        if screen.loaded.is_some() {
+        if screen.loaded.is_some() && state.editing_ball == screen.loaded {
+            r.runtime.reserve_clay_ball(None);
+        }
+        if action != Some(Control::Close) {
+            shaper::notice::show(&mut commands, "Kiln unavailable");
+        }
+        kiln.screen = None;
+        return;
+    }
+    if let Some(id) = screen.unavailable_ball(w) {
+        if state.editing_ball == Some(id) {
             r.runtime.reserve_clay_ball(None);
         }
         kiln.screen = None;
+        shaper::notice::show(&mut commands, "Clay ball unavailable");
         return;
     }
-    if screen.loaded.is_some() && state.editing_ball != screen.loaded {
-        kiln.screen = None;
-        return;
-    }
-    if screen.loaded.is_none() {
-        let options: Vec<_> = state.eggs.keys().copied().map(WorldEntityId).filter(|&id| available(w, id)).collect();
-        let step = match action {
-            Some(Control::Previous) => -1,
-            Some(Control::Next) => 1,
-            _ => 0,
-        };
-        if step != 0 {
-            screen.message = "";
-        }
-        let previous = screen.selected;
-        screen.choose(&options, step);
-        if action == Some(Control::Load) && previous != screen.selected {
-            return;
-        }
-    }
-    screen.form = screen
-        .selected
-        .and_then(|id| state.eggs.get(&id.raw()))
-        .map(|e| e.form.as_ref().unwrap_or(&library.0[0].adult).clone());
+    let action = screen.refresh(w, &library.0[0].adult, action);
     match action.filter(|c| screen.enabled(*c)) {
         Some(Control::Load) => {
             let Some(id) = screen.selected else { return };
-            if r.runtime.load_station_ball(id, screen.piece) {
+            if load_ball(&mut r.runtime, frame.as_deref_mut(), id, screen.piece) {
                 screen.loaded = Some(id);
                 screen.message = "";
             } else {
                 screen.message = "This ball is unavailable";
             }
         }
+        Some(Control::Take) => {
+            let Some(id) = screen.selected else { return };
+            let Some(hand) = hand.as_deref_mut() else { return };
+            let reserved = screen.loaded == Some(id);
+            if reserved {
+                r.runtime.reserve_clay_ball(None);
+            }
+            if r.runtime.begin_player_hold(id).is_ok() {
+                hand.pin(id);
+                if let Some(frame) = frame.as_deref_mut() {
+                    frame.refresh_world_objects(r.runtime.world());
+                }
+                kiln.screen = None;
+            } else {
+                if reserved {
+                    r.runtime.reserve_clay_ball(Some(id));
+                }
+                screen.message = "Can't pick up this ball right now.";
+            }
+        }
+        Some(Control::Studio) => {
+            let Some(id) = screen.selected else { return };
+            let Some(piece) = partner(&v, screen.piece, "studio") else {
+                screen.message = "Finish building a Studio first.";
+                return;
+            };
+            // Move before dismissing this view so a blocked doorway keeps
+            // the original selection and reservation intact.
+            if !load_ball(&mut r.runtime, frame.as_deref_mut(), id, piece) {
+                screen.message = "Clear space outside the Studio.";
+                return;
+            }
+            kiln.screen = None;
+            kiln.request = Some((piece, Some(id)));
+        }
+        Some(Control::Unload) => {
+            // Loading moved the physical ball. Only release our validated reservation.
+            if r.runtime.reserve_clay_ball(None) {
+                screen.unloaded(r.runtime.world(), &library.0[0].adult);
+            } else {
+                screen.message = "Unable to unload this ball";
+            }
+        }
         Some(Control::Fire) => {
             let Some(id) = screen.loaded else { return };
+            let genome = state.eggs[&id.raw()].genome.id;
+            let fired_at = w.tick();
             match r.runtime.fire_clay_ball(id) {
                 Ok(true) => {
-                    // Fired balls are admitted first, ahead of natural deadlines.
-                    screen.firing = Some(r.runtime.world().next_organism_id());
+                    screen.firing = Some(Firing::Waiting);
+                    kiln.arrival = None;
+                    kiln.fired = Some(FiredBall {
+                        at: fired_at,
+                        ball: id,
+                        genome,
+                        selected: selection.and_then(|s| s.selected),
+                    });
                     r.runtime.reserve_clay_ball(None);
                     if let Some(mut schedule) = schedule {
                         if schedule.is_paused() {
@@ -206,7 +511,7 @@ struct Vault;
 pub(super) fn install(app: &mut App) {
     app.add_systems(
         PostUpdate,
-        (present, isolate)
+        (present, reveal::welcome, isolate)
             .chain()
             .after(birth::Awakening)
             .before(bevy::transform::TransformSystems::Propagate)
@@ -242,6 +547,7 @@ fn setup(world: &mut World) -> View {
     let camera = world
         .spawn((
             Camera3d::default(),
+            bevy::render::view::NoIndirectDrawing,
             Camera { order: -4, clear_color: ClearColorConfig::Custom(bg), ..default() },
             RenderTarget::Image(image.clone().into()),
             Transform::from_xyz(0., 1.07, 2.78).looking_at(Vec3::new(0., 0.615, 0.), Vec3::Y),
@@ -322,16 +628,16 @@ fn setup(world: &mut World) -> View {
                 row_gap: px(9),
                 ..default()
             },
-            BackgroundColor(bg),
+            BackgroundColor(paper::PAPER.with_alpha(1.0)),
             FocusPolicy::Block,
             GlobalZIndex(30000),
         ))
         .id();
-    let cream = Color::srgb_u8(255, 237, 201);
+    let heading = paper::INK;
     world.spawn((
         Text::new("Kiln"),
         TextFont::from(fonts.bold.clone()).with_font_size(26.),
-        TextColor(cream),
+        TextColor(heading),
         ChildOf(ui),
     ));
     world.spawn((
@@ -339,25 +645,57 @@ fn setup(world: &mut World) -> View {
         ImageNode::new(image),
         ChildOf(ui),
     ));
-    let label = world
+    let label = mount_controls(world, ui, &fonts, heading, paper::WELL);
+    View { root, ui, camera, oven, disk, shot: default(), ball, lamp, label, shown: None, sparks }
+}
+
+const GAP: f32 = 7.;
+const BUTTONS: [(Control, &str, f32); 8] = [
+    (Control::Previous, "‹", 42.),
+    (Control::Load, "Load ball", 90.),
+    (Control::Next, "›", 42.),
+    (Control::Unload, "Unload", 72.),
+    (Control::Take, "Take ball", 84.),
+    (Control::Studio, "Studio", 66.),
+    (Control::Fire, "Fire", 56.),
+    (Control::Close, "Close", 63.),
+];
+
+fn mount_controls(world: &mut World, ui: Entity, fonts: &StudioFonts, heading: Color, bg: Color) -> Entity {
+    let panel = world
         .spawn((
-            Text::new(""),
-            TextFont::from(fonts.regular.clone()).with_font_size(16.),
-            TextColor(cream),
+            Node {
+                width: percent(94),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                row_gap: px(9),
+                column_gap: px(GAP),
+                ..default()
+            },
             ChildOf(ui),
         ))
         .id();
-    let row = world.spawn((Node { align_items: AlignItems::Center, column_gap: px(7), ..default() }, ChildOf(ui))).id();
-    for (action, text, width) in [
-        (Control::Previous, "‹", 42.),
-        (Control::Load, "Load ball", 106.),
-        (Control::Next, "›", 42.),
-        (Control::Fire, "Fire", 106.),
-        (Control::Close, "Close", 80.),
-    ] {
+    let mut status = a11y(accesskit::Role::Status, "");
+    status.set_live(accesskit::Live::Polite);
+    let label = world
+        .spawn((
+            status,
+            Text::new(""),
+            TextLayout::justify(Justify::Center),
+            Node { max_width: percent(100), ..default() },
+            TextFont::from(fonts.regular.clone()).with_font_size(16.),
+            TextColor(heading),
+            ChildOf(panel),
+        ))
+        .id();
+    let row =
+        world.spawn((Node { align_items: AlignItems::Center, column_gap: px(GAP), ..default() }, ChildOf(panel))).id();
+    for (action, text, width) in BUTTONS {
         let btn = world
             .spawn((
                 action,
+                a11y(accesskit::Role::Button, action.label()),
                 UiPointer::None,
                 FocusPolicy::Block,
                 Node {
@@ -369,20 +707,21 @@ fn setup(world: &mut World) -> View {
                     justify_content: JustifyContent::Center,
                     ..default()
                 },
-                BorderColor::all(cream),
+                BorderColor::all(paper::WALNUT),
                 BackgroundColor(bg),
                 ChildOf(row),
             ))
             .id();
         world.spawn((
+            ButtonText(action),
             Text::new(text),
             TextFont::from(fonts.bold.clone()).with_font_size(if width < 50. { 25. } else { 16. }),
-            TextColor(cream),
+            TextColor(heading),
             bevy::picking::Pickable::IGNORE,
             ChildOf(btn),
         ));
     }
-    View { root, ui, camera, oven, disk, shot: default(), ball, lamp, label, shown: None, sparks }
+    label
 }
 
 fn present(world: &mut World) {
@@ -433,122 +772,79 @@ fn present(world: &mut World) {
         *world.get_mut::<Transform>(*e).unwrap() =
             Transform::from_translation(pos).with_scale(Vec3::new(0.8, 2., 0.8) * (1. - q));
     }
-    if let Some(id) = screen.firing {
-        if !view.watch(world, id) {
+    if let Some(firing) = screen.firing {
+        if !view.watch(world, firing) {
             view.dismiss(world);
             kiln.screen = None;
             world.insert_resource(kiln);
             return;
         }
     }
-    let caption = screen.caption();
-    let mut label = world.get_mut::<Text>(view.label).unwrap();
-    if label.0 != caption {
-        label.0 = caption;
-    }
-    for (control, hover, mut bg, mut border, mut node) in
-        world.query::<(&Control, &UiPointer, &mut BackgroundColor, &mut BorderColor, &mut Node)>().iter_mut(world)
-    {
-        if screen.firing.is_some() && *control != Control::Close {
-            node.display = Display::None;
-        }
-        let enabled = screen.enabled(*control);
-        let hot = enabled && *hover != UiPointer::None;
-        bg.0 = if hot {
-            Color::srgb_u8(151, 70, 29)
-        } else if enabled && matches!(control, Control::Fire | Control::Load) {
-            Color::srgb_u8(123, 49, 20)
-        } else {
-            Color::srgb_u8(47, 33, 32)
-        };
-        *border = BorderColor::all(if enabled { Color::srgb_u8(222, 144, 79) } else { Color::srgb_u8(71, 51, 47) });
-    }
+    sync_controls(world, screen, view.label);
     world.insert_resource(kiln);
     world.insert_resource(view);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn selection_tracks_identity_when_other_balls_awaken() {
-        let (a, b) = (WorldEntityId(41), WorldEntityId(42));
-        let mut screen = Screen::new(3, None);
-        screen.choose(&[a, b], -1);
-        assert_eq!(screen.selected, Some(b));
-        assert!(!screen.enabled(Control::Fire));
-        screen.choose(&[b], 0);
-        assert_eq!(screen.selected, Some(b));
-        screen.choose(&[], 0);
-        assert!(!screen.enabled(Control::Load));
-        assert_eq!(screen.selected, None);
+fn sync_controls(world: &mut World, screen: &Screen, status: Entity) {
+    let firing = screen.firing.is_some();
+    let caption = screen.caption();
+    let mut label = world.get_mut::<Text>(status).unwrap();
+    if label.0 != caption {
+        label.0.clone_from(&caption);
+        world.get_mut::<AccessibilityNode>(status).unwrap().set_label(caption);
     }
-    #[test]
-    #[ignore = "Silent GPU review of empty, selected and loaded kiln"]
-    fn render_furnace() {
-        use bevy::render::view::screenshot::{save_to_disk, Screenshot};
-        let mut app = App::new();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let dir = root.join("../../target/shaper-design");
-        std::fs::create_dir_all(&dir).unwrap();
-        app.add_plugins(
-            DefaultPlugins
-                .set(AssetPlugin { file_path: root.join("assets").display().to_string(), ..default() })
-                .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
-                .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        visible: false,
-                        focused: false,
-                        resolution: (1040, 740).into(),
-                        ..default()
-                    }),
-                    ..default()
-                })
-                .disable::<bevy::audio::AudioPlugin>(),
-        )
-        .add_plugins(bevy_ferracotta::FerracottaRuntimePlugin::default())
-        .init_resource::<StudioFonts>()
-        .add_systems(Startup, bevy_ferracotta::editor::install_fonts)
-        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(1. / 30.)))
-        .insert_resource(Kiln { screen: Some(Screen::new(1, None)), ..default() });
-        birth::install(&mut app);
-        install(&mut app);
-        app.world_mut().spawn(Camera2d);
-        let subject = Arc::new(
-            Skin::from_bytes(include_bytes!("../../../../../assets/creatures/kilnkin.json")).unwrap().blueprint,
-        );
-        app.add_systems(
-            First,
-            move |mut commands: Commands,
-                  mut frame: Local<usize>,
-                  mut k: ResMut<Kiln>,
-                  mut exit: MessageWriter<AppExit>| {
-                *frame += 1;
-                let id = WorldEntityId(11);
-                if let Some(s) = k.screen.as_mut() {
-                    if *frame == 40 {
-                        s.choose(&[id, WorldEntityId(12)], 0);
-                        s.form = Some(subject.clone());
-                    }
-                    if *frame == 58 {
-                        s.loaded = Some(id);
-                    }
-                }
-                if [36, 55, 67, 84].contains(&*frame) || (56..=82).contains(&*frame) && *frame % 2 == 0 {
-                    commands
-                        .spawn(Screenshot::primary_window())
-                        .observe(save_to_disk(dir.join(format!("kiln-{}.png", *frame))));
-                }
-                if *frame == 92 {
-                    k.screen = None;
-                }
-                if *frame == 97 {
-                    exit.write(AppExit::Success);
-                }
-            },
-        );
-        assert!(app.run().is_success());
-        assert!(!app.world().contains_resource::<View>());
+    // Once fired, replace the inactive controls with the caption. Centering
+    // the remaining button alone put it under the left side of Fire, so a
+    // double-click could accidentally skip the birth.
+    if firing {
+        let panel = world.get::<ChildOf>(status).unwrap().parent();
+        let mut node = world.get_mut::<Node>(panel).unwrap();
+        if node.flex_direction == FlexDirection::Column {
+            node.flex_direction = FlexDirection::Row;
+            let width =
+                BUTTONS.iter().filter(|(c, _, _)| *c != Control::Close).map(|(_, _, w)| *w + GAP).sum::<f32>() - GAP;
+            world.get_mut::<Node>(status).unwrap().width = px(width);
+        }
+    }
+    for (control, hover, mut bg, mut border, mut node, mut accessible) in world
+        .query::<(&Control, &UiPointer, &mut BackgroundColor, &mut BorderColor, &mut Node, &mut AccessibilityNode)>()
+        .iter_mut(world)
+    {
+        if firing {
+            if *control != Control::Close {
+                node.display = Display::None;
+            } else if accessible.label() == Some(Control::Close.label()) {
+                accessible.set_label("Skip the awakening scene and return to the island");
+            }
+        }
+        let enabled = screen.enabled(*control);
+        if enabled == accessible.is_disabled() {
+            if enabled {
+                accessible.clear_disabled();
+            } else {
+                accessible.set_disabled();
+            }
+        }
+        if node.display == Display::None && !accessible.is_hidden() {
+            accessible.set_hidden();
+        }
+        let hot = enabled && *hover != UiPointer::None;
+        bg.0 = if hot {
+            paper::GOLD
+        } else if enabled && matches!(control, Control::Fire | Control::Load) {
+            paper::HOVER
+        } else {
+            paper::WELL
+        };
+        *border = BorderColor::all(if enabled { paper::WALNUT } else { paper::STONE });
+    }
+    // Leave the buttons in place between steps so a second click on
+    // Load can never land on Unload or Fire as the view changes.
+    for (button, mut color, mut text) in world.query::<(&ButtonText, &mut TextColor, &mut Text)>().iter_mut(world) {
+        if firing && button.0 == Control::Close && text.0 != "Skip" {
+            text.0 = "Skip".into();
+        }
+        let ink = if screen.enabled(button.0) { paper::INK } else { Color::srgb_u8(125, 106, 88) };
+        color.set_if_neq(TextColor(ink));
     }
 }

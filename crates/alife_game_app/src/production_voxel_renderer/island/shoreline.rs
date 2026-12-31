@@ -217,7 +217,7 @@ pub(super) fn spawn(world: &mut World) {
             MeshMaterial3d(material.clone()),
             VisibilityRange { start_margin: 0.0..0.0, end_margin: 57.0..75.0, use_aabb: false },
             bevy::picking::Pickable::IGNORE,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
         ));
     }
 }

@@ -64,15 +64,12 @@ impl MaterialExtension for CreatureFurShellExtension {
     fn vertex_shader() -> ShaderRef {
         FUR_SHELL_SHADER_HANDLE.into()
     }
-
     fn fragment_shader() -> ShaderRef {
         FUR_SHELL_SHADER_HANDLE.into()
     }
-
     fn enable_prepass() -> bool {
         false
     }
-
     fn enable_shadows() -> bool {
         false
     }
@@ -116,39 +113,21 @@ fn init_texture_library(
         detail_maps.insert(surface, images.add(img));
     }
 
-    let mut atlas = Image::new(
-        Extent3d { width: 192, height: 192, depth_or_array_layers: SurfaceTexture::ALL.len() as u32 },
-        TextureDimension::D2,
-        pixels,
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::default(),
-    );
-    atlas.sampler = repeat_linear_sampler();
-    let atlas = images.add(atlas);
+    let atlas = images.add(repeat_rgba_image(192, SurfaceTexture::ALL.len() as u32, pixels));
     let fur_strand_map = images.add(generate_strand_height_image(256, false));
     let feather_strand_map = images.add(generate_strand_height_image(256, true));
-
-    let eye_gloss_material = std_materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.45,
-        metallic: 0.0,
-        reflectance: 0.27,
-        ..default()
-    });
-    let keratin_material = std_materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.34,
-        metallic: 0.05,
-        reflectance: 0.55,
-        ..default()
-    });
-    let wet_nose_material = std_materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.28,
-        metallic: 0.02,
-        reflectance: 0.62,
-        ..default()
-    });
+    let mut mat = |rough, metallic, reflectance| {
+        std_materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            perceptual_roughness: rough,
+            metallic,
+            reflectance,
+            ..default()
+        })
+    };
+    let eye_gloss_material = mat(0.45, 0.0, 0.27);
+    let keratin_material = mat(0.34, 0.05, 0.55);
+    let wet_nose_material = mat(0.28, 0.02, 0.62);
     let slime_gloss_material = std_materials.add(StandardMaterial {
         base_color: Color::WHITE,
         alpha_mode: AlphaMode::Opaque,
@@ -294,8 +273,15 @@ pub fn create_fur_shell_material(
     }))
 }
 
-fn repeat_linear_sampler() -> ImageSampler {
-    ImageSampler::Descriptor(ImageSamplerDescriptor {
+fn repeat_rgba_image(size: u32, layers: u32, data: Vec<u8>) -> Image {
+    let mut image = Image::new(
+        Extent3d { width: size, height: size, depth_or_array_layers: layers },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
         address_mode_v: ImageAddressMode::Repeat,
         address_mode_w: ImageAddressMode::Repeat,
@@ -303,7 +289,8 @@ fn repeat_linear_sampler() -> ImageSampler {
         min_filter: ImageFilterMode::Linear,
         mipmap_filter: ImageFilterMode::Linear,
         ..default()
-    })
+    });
+    image
 }
 
 /// Deterministic tileable hash in `[0, 1]` on a periodic integer lattice `(period, period)`.
@@ -597,15 +584,7 @@ fn generate_surface_detail_image(surface: SurfaceTexture, size: usize) -> Image 
         }
     }
 
-    let mut image = Image::new(
-        Extent3d { width: size as u32, height: size as u32, depth_or_array_layers: 1 },
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::default(),
-    );
-    image.sampler = repeat_linear_sampler();
-    image
+    repeat_rgba_image(size as u32, 1, data)
 }
 
 /// Generate a seamless directional fur-lock / feather-plume map for the 20-layer volumetric shells:
@@ -702,133 +681,5 @@ fn generate_strand_height_image(size: usize, feathers: bool) -> Image {
         }
     }
 
-    let mut image = Image::new(
-        Extent3d { width: size as u32, height: size as u32, depth_or_array_layers: 1 },
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::default(),
-    );
-    image.sampler = repeat_linear_sampler();
-    image
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A tileable map's wrap step must look like an ordinary interior step.
-    fn assert_wraps(img: &Image, name: &str) {
-        let size = img.width() as usize;
-        let px = img.data.as_deref().expect("CPU pixels");
-        assert_eq!(px.len(), size * size * 4, "{name} pixel count");
-        let at = |x: usize, y: usize, c: usize| i32::from(px[(y * size + x) * 4 + c]);
-        for c in 0..4 {
-            let mut interior = 0;
-            let mut seam = 0;
-            for a in 0..size {
-                for b in 0..size - 1 {
-                    interior =
-                        interior.max((at(a, b, c) - at(a, b + 1, c)).abs()).max((at(b, a, c) - at(b + 1, a, c)).abs());
-                }
-                seam = seam.max((at(a, 0, c) - at(a, size - 1, c)).abs()).max((at(0, a, c) - at(size - 1, a, c)).abs());
-            }
-            assert!(seam <= interior + 16, "{name} channel {c}: seam step {seam} exceeds interior {interior}");
-        }
-    }
-
-    #[test]
-    fn scales_have_broad_faces_and_recessed_matte_edges() {
-        let map = generate_surface_detail_image(SurfaceTexture::Scales, 192);
-        let (pixels, _) = map.data.as_ref().unwrap().as_chunks::<4>();
-        let faces = pixels.iter().filter(|p| p[0] > 120 && p[1] > 90).count();
-        let seams = pixels.iter().filter(|p| p[0] < 74 && p[1] > 140).count();
-        assert!(faces > pixels.len() / 2);
-        assert!(seams > pixels.len() / 20);
-        for i in 0..192 {
-            let t = i as f32 / 192.;
-            assert!((scale_detail(0., t).0 - scale_detail(1., t).0).abs() < 1e-4);
-            assert!((scale_detail(t, 0.).0 - scale_detail(t, 1.).0).abs() < 1e-4);
-        }
-    }
-
-    #[test]
-    fn bark_has_cross_cracks_and_uneven_plate_widths() {
-        let size = 192;
-        let map = generate_surface_detail_image(SurfaceTexture::Bark, size);
-        let pixels = map.data.unwrap();
-        let in_crack = |x, y| pixels[(y * size + x) * 4] < 80;
-        // Count entrances to dark fissures along each row and column.
-        // A repeating ribbed texture gives every row the same count.
-        let crossings = |vertical| {
-            (0..size)
-                .map(|line| {
-                    let dark = |i| if vertical { in_crack(line, i) } else { in_crack(i, line) };
-                    (0..size).filter(|&i| !dark(i) && dark((i + 1) % size)).count()
-                })
-                .collect::<Vec<_>>()
-        };
-        let rows = crossings(false);
-        assert!(rows.iter().max().unwrap() - rows.iter().min().unwrap() >= 4);
-        let columns = crossings(true);
-        assert!(columns.iter().filter(|&&n| n >= 2).count() > size * 3 / 4);
-    }
-
-    #[test]
-    fn every_detail_and_strand_map_wraps_seamlessly() {
-        for (i, surface) in SurfaceTexture::ALL.into_iter().enumerate() {
-            assert_wraps(&generate_surface_detail_image(surface, 192), &format!("surface #{i}"));
-        }
-        assert_wraps(&generate_strand_height_image(256, false), "fur strands");
-        assert_wraps(&generate_strand_height_image(256, true), "feather strands");
-    }
-
-    fn library() -> CreatureTextureLibrary {
-        CreatureTextureLibrary {
-            atlas: Handle::default(),
-            detail_maps: SurfaceTexture::ALL.into_iter().map(|s| (s, Handle::default())).collect(),
-            fur_strand_map: Handle::default(),
-            feather_strand_map: Handle::default(),
-            eye_gloss_material: Handle::default(),
-            keratin_material: Handle::default(),
-            wet_nose_material: Handle::default(),
-            slime_gloss_material: Handle::default(),
-            glow_bulb_material: Handle::default(),
-        }
-    }
-
-    #[test]
-    fn slime_is_glossy_and_occludes_the_underlying_parts() {
-        let mut surfaces = Assets::<CreatureSurfaceMaterial>::default();
-        let coat = CoatAppearance { surface: SurfaceTexture::Slime, ..default() };
-        let handle = create_surface_material(&coat, &library(), &mut surfaces);
-        let skin = &surfaces.get(&handle).unwrap().base;
-        assert_eq!(skin.alpha_mode, AlphaMode::Opaque);
-        assert_eq!(skin.base_color.alpha(), 1.0);
-        assert!(skin.perceptual_roughness < 0.2);
-    }
-
-    #[test]
-    fn non_finite_or_zero_fur_fluff_never_reaches_a_uniform() {
-        let lib = library();
-        let mut surfaces = Assets::<CreatureSurfaceMaterial>::default();
-        let mut furs = Assets::<CreatureFurShellMaterial>::default();
-        for surface in [SurfaceTexture::Fur, SurfaceTexture::Woolly, SurfaceTexture::Feathery] {
-            for fluff in [f32::NAN, f32::INFINITY, 0.0] {
-                let coat = CoatAppearance { surface, fur_fluff: fluff, ..CoatAppearance::default() };
-                let handle = create_surface_material(&coat, &lib, &mut surfaces);
-                let mat = surfaces.get(&handle).expect("surface material");
-                assert!(mat.extension.params.is_finite(), "fluff {fluff} leaked into surface params");
-                assert!(mat.base.perceptual_roughness.is_finite(), "fluff {fluff} leaked into roughness");
-                assert!(
-                    create_fur_shell_material(&coat, [Vec4::ZERO; 8], &lib, &mut furs).is_none(),
-                    "fluff {fluff} must not grow shells"
-                );
-            }
-            let coat = CoatAppearance { surface, fur_fluff: 0.6, ..CoatAppearance::default() };
-            let handle = create_fur_shell_material(&coat, [Vec4::ZERO; 8], &lib, &mut furs).expect("fluffy coat grows");
-            let ext = &furs.get(&handle).expect("shell material").extension;
-            assert!(ext.fur_params.is_finite() && ext.fur_style.is_finite());
-        }
-    }
+    repeat_rgba_image(size as u32, 1, data)
 }

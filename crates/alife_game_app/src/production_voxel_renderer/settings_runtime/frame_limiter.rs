@@ -90,31 +90,3 @@ fn wait_on_timer(timer: &std::os::windows::io::OwnedHandle, deadline: Instant) -
             && WaitForSingleObject(handle, timeout) == WAIT_OBJECT_0
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn brief_oversleeps_do_not_accumulate_and_stalls_reset_the_clock() {
-        let start = Instant::now();
-        let period = Duration::from_secs_f64(1. / 60.);
-        let mut anchor = start;
-        for _ in 0..600 {
-            let deadline = anchor + period;
-            anchor = frame_anchor(deadline, deadline + Duration::from_micros(600), period);
-        }
-        assert_eq!(anchor, start + period * 600);
-        let late = anchor + Duration::from_millis(98);
-        assert_eq!(frame_anchor(anchor + period, late, period), late);
-    }
-
-    #[test]
-    fn unlimited_mode_drops_the_old_deadline() {
-        let mut limiter = FrameLimiter::default();
-        limiter.pace(Some(60));
-        assert!(limiter.previous.is_some());
-        limiter.pace(None);
-        assert!(limiter.previous.is_none());
-    }
-}

@@ -2,27 +2,41 @@
 //! torso still. A wrist joint is not a fingertip. Test the actual surface,
 //! rejecting spans wholly above the floor with cached bind-space bounds.
 use super::*;
-use bevy::mesh::{skinning::SkinnedMesh, VertexAttributeValues};
+use bevy::mesh::{skinning::SkinnedMesh, Indices, VertexAttributeValues};
 use std::collections::HashMap;
 
 const SPAN: usize = 96;
+const _: () = assert!(SPAN <= u128::BITS as usize);
 
 struct Span {
     lo: Vec3,
     hi: Vec3,
     bones: Vec<u16>,
+    used: u128,
 }
 
 type Weights<'a> = (&'a [[u16; 4]], &'a [[f32; 4]]);
 
 impl Span {
-    fn build(points: &[[f32; 3]], skin: Option<Weights>) -> Vec<Self> {
+    fn build(points: &[[f32; 3]], skin: Option<Weights>, indices: Option<&Indices>) -> Vec<Self> {
+        let mut masks = vec![u128::MAX; points.len().div_ceil(SPAN)];
+        if let Some(indices) = indices {
+            masks.fill(0);
+            for i in indices.iter() {
+                if let Some(mask) = masks.get_mut(i / SPAN) {
+                    *mask |= 1 << (i % SPAN);
+                }
+            }
+        }
         points
             .chunks(SPAN)
             .enumerate()
             .map(|(k, chunk)| {
-                let mut span = Self { lo: Vec3::INFINITY, hi: Vec3::NEG_INFINITY, bones: Vec::new() };
+                let mut span = Self { lo: Vec3::INFINITY, hi: Vec3::NEG_INFINITY, bones: Vec::new(), used: masks[k] };
                 for (j, &point) in chunk.iter().enumerate() {
+                    if !span.contains(j) {
+                        continue;
+                    }
                     let p = Vec3::from_array(point);
                     span.lo = span.lo.min(p);
                     span.hi = span.hi.max(p);
@@ -40,14 +54,21 @@ impl Span {
             .collect()
     }
 
+    fn contains(&self, j: usize) -> bool {
+        self.used & (1 << j) != 0
+    }
+
     fn below(&self, row: Vec4, floor: f32) -> bool {
+        if self.used == 0 {
+            return false;
+        }
         let min = Vec3::select(row.truncate().cmplt(Vec3::ZERO), self.hi, self.lo);
         row.dot(min.extend(1.)) < floor
     }
 }
 
-// Ferracotta uses identity inverse binds. We only need the vertical row
-// of each bone transform, and never copy or modify a mesh on animation.
+// Ferracotta uses identity inverse binds. Reject distant spans using only
+// the vertical rows, without copying or modifying a mesh on animation.
 fn lowest(spans: &[Span], points: &[[f32; 3]], skin: Option<Weights>, rows: &[Vec4], mut floor: f32) -> f32 {
     for (k, (span, chunk)) in spans.iter().zip(points.chunks(SPAN)).enumerate() {
         if let Some((ids, weights)) = skin {
@@ -56,6 +77,9 @@ fn lowest(spans: &[Span], points: &[[f32; 3]], skin: Option<Weights>, rows: &[Ve
                 continue;
             }
             for (j, &point) in chunk.iter().enumerate() {
+                if !span.contains(j) {
+                    continue;
+                }
                 let p = Vec3::from_array(point).extend(1.);
                 let i = k * SPAN + j;
                 let mut y = 0.;
@@ -67,12 +91,52 @@ fn lowest(spans: &[Span], points: &[[f32; 3]], skin: Option<Weights>, rows: &[Ve
                 floor = floor.min(y);
             }
         } else if span.below(rows[0], floor) {
-            for &point in chunk {
-                floor = floor.min(rows[0].dot(Vec3::from_array(point).extend(1.)));
+            for (j, &point) in chunk.iter().enumerate() {
+                if span.contains(j) {
+                    floor = floor.min(rows[0].dot(Vec3::from_array(point).extend(1.)));
+                }
             }
         }
     }
     floor
+}
+
+fn footprints(
+    patches: &mut Vec<contact::Footprint>,
+    spans: &[Span],
+    points: &[[f32; 3]],
+    (ids, weights): Weights,
+    rows: &[Vec4],
+    matrices: &[Mat4],
+    floor: f32,
+) {
+    patches.resize_with(matrices.len(), Default::default);
+    let cutoff = floor + contact::Footprint::REACH;
+    for (k, (span, chunk)) in spans.iter().zip(points.chunks(SPAN)).enumerate() {
+        if !span.bones.iter().any(|&id| span.below(rows[id as usize], cutoff)) {
+            continue;
+        }
+        for (j, &point) in chunk.iter().enumerate() {
+            if !span.contains(j) {
+                continue;
+            }
+            let p = Vec3::from_array(point);
+            let i = k * SPAN + j;
+            let mut at = Vec3::ZERO;
+            let mut strongest = (0, 0.);
+            for (&id, w) in ids[i].iter().zip(weights[i]) {
+                if w > 0. {
+                    at += matrices[id as usize].transform_point3(p) * w;
+                    if w > strongest.1 {
+                        strongest = (id as usize, w);
+                    }
+                }
+            }
+            if at.y < cutoff && strongest.1 > 0. {
+                patches[strongest.0].sample(at, floor);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -80,7 +144,7 @@ pub(in crate::editor) struct Bounds(HashMap<AssetId<Mesh>, Vec<Span>>);
 
 type SubjectFilter = (With<StudioCreatureRoot>, Without<Stage>);
 type SurfaceFilter = (Or<(With<CreatureBodyMesh>, With<CreatureAttachmentMesh>)>, Without<Stage>);
-type Surface<'a> = (&'a Mesh3d, &'a ChildOf, &'a Transform, Option<&'a SkinnedMesh>);
+type Surface<'a> = (Entity, &'a Mesh3d, &'a ChildOf, &'a Transform, Option<&'a SkinnedMesh>);
 
 /// Keep a legless spine lifted at its authored height while sculpting or
 /// painting so players can orbit underneath and attach legs cleanly.
@@ -94,7 +158,9 @@ pub(in crate::editor) fn sync_spine_lift(
     let Ok((bp, mut driver, preview)) = subject.single_mut() else { return };
     let active = preview.map_or(&bp.blueprint, |p| p.0.as_ref());
     let legless = !active.attachments.iter().any(|a| a.role == ferracotta_core::PartRole::LocomotionLimb);
-    let lift = if state.active_tab != StudioTab::TestDrive && legless {
+    // A bound mesh can contain all four legs. The old construction spine no
+    // longer describes its underside once the pieces have been captured.
+    let lift = if state.active_tab != StudioTab::TestDrive && legless && active.design.source.is_none() {
         match &active.core {
             ferracotta_core::BodyCore::SdfSpine { nodes, .. } => nodes
                 .iter()
@@ -113,13 +179,21 @@ pub(in crate::editor) fn sync_spine_lift(
 
 pub(in crate::editor) fn seat(
     mut cache: Local<Bounds>,
-    subject: Query<(&crate::CreatureVisualRig, &Transform, &CreatureAnimationDriver), SubjectFilter>,
+    subject: Query<
+        (&crate::CreatureVisualRig, &Transform, &CreatureAnimationDriver, &CreatureBlueprintComponent),
+        SubjectFilter,
+    >,
     pieces: Query<Surface, SurfaceFilter>,
     transforms: Query<&Transform, Without<Stage>>,
     meshes: Res<Assets<Mesh>>,
     mut stage: Query<(&Stage, &mut Transform, &Visibility)>,
+    mut contacts: Query<&mut contact::Contacts>,
 ) {
-    let Ok((rig, parent, driver)) = subject.single() else { return };
+    let Ok((rig, parent, driver, bp)) = subject.single() else { return };
+    let mut pool = contacts.single_mut().ok();
+    if let Some(pool) = &mut pool {
+        pool.skin.clear();
+    }
     if stage.iter().all(|(_, _, v)| *v == Visibility::Hidden) {
         return;
     }
@@ -129,16 +203,19 @@ pub(in crate::editor) fn seat(
     // and lifted legless spines airborne instead of carrying the plinth up.
     let mut floor = if parent.translation.y > 0. || driver.ground_y > 0.005 { 0. } else { f32::INFINITY };
     let mut rows = Vec::new();
+    let mut matrices = Vec::new();
     if cache.0.len() > 128 {
         cache.0.retain(|id, _| meshes.contains(*id));
     }
-    'meshes: for (handle, owner, tf, skin) in &pieces {
+    'meshes: for (entity, handle, owner, tf, skin) in &pieces {
         if owner.parent() != rig.root {
             continue;
         }
         let Some(mesh) = meshes.get(handle) else { continue };
         let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { continue };
         rows.clear();
+        matrices.clear();
+        let capture = entity == rig.body_entity && bp.blueprint.design.rig.is_some() && pool.is_some();
         let weights = if let (
             Some(skin),
             Some(VertexAttributeValues::Uint16x4(ids)),
@@ -146,17 +223,25 @@ pub(in crate::editor) fn seat(
         ) =
             (skin, mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX), mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT))
         {
+            let basis = model * tf.to_matrix();
             for joint in &skin.joints {
                 let Ok(bone) = transforms.get(*joint) else { continue 'meshes };
-                rows.push((model * tf.to_matrix() * bone.to_matrix()).row(1));
+                let matrix = basis * bone.to_matrix();
+                rows.push(matrix.row(1));
+                if capture {
+                    matrices.push(matrix);
+                }
             }
             Some((ids.as_slice(), weights.as_slice()))
         } else {
             rows.push((model * tf.to_matrix()).row(1));
             None
         };
-        let spans = cache.0.entry(handle.id()).or_insert_with(|| Span::build(points, weights));
+        let spans = cache.0.entry(handle.id()).or_insert_with(|| Span::build(points, weights, mesh.indices()));
         floor = lowest(spans, points, weights, &rows, floor);
+        if let (true, Some(pool), Some(skin)) = (capture, &mut pool, weights) {
+            footprints(&mut pool.skin, spans, points, skin, &rows, &matrices, floor);
+        }
     }
     if !floor.is_finite() {
         return;
@@ -173,18 +258,23 @@ pub(in crate::editor) fn seat(
 fn rigid_and_weighted_extremities_set_the_stand_height() {
     let mut points = vec![[0., 0.1, 0.]; SPAN + 1];
     points[SPAN] = [0.4, -0.2, 0.];
-    let rigid = Span::build(&points, None);
+    let rigid = Span::build(&points, None, None);
     assert!((lowest(&rigid, &points, None, &[Vec4::Y], 0.) + 0.2).abs() < 1e-5);
     let mut ids = vec![[0; 4]; points.len()];
     ids[SPAN] = [1, 0, 0, 0];
     let mut weights = vec![[1., 0., 0., 0.]; points.len()];
     weights[SPAN] = [0.75, 0.25, 0., 0.];
     let skin = Some((ids.as_slice(), weights.as_slice()));
-    let spans = Span::build(&points, skin);
+    let spans = Span::build(&points, skin, None);
     let rows = [Vec4::Y, Vec4::new(-1., 0., 0., -0.2)];
     assert!((lowest(&spans, &points, skin, &rows, 0.) + 0.5).abs() < 1e-5);
     assert_eq!(lowest(&spans, &points, skin, &rows, -0.7), -0.7);
     assert_eq!(lowest(&rigid, &points, None, &[Vec4::Y + Vec4::W], 0.), 0.);
+    let only_face = Indices::U16(vec![0, 1, 2]);
+    for weights in [None, skin] {
+        let visible = Span::build(&points, weights, Some(&only_face));
+        assert_eq!(lowest(&visible, &points, weights, &rows, 1.), 0.1);
+    }
 }
 
 #[test]
@@ -296,7 +386,7 @@ fn lifting_a_legless_spine_floats_the_torso_above_a_stationary_stand() {
         .world_mut()
         .spawn((
             StudioCreatureRoot,
-            CreatureBlueprintComponent::new(bp),
+            CreatureBlueprintComponent::new(bp.clone()),
             CreatureAnimationDriver { paused: true, ..default() },
             crate::RenderTier::Near,
         ))
@@ -309,8 +399,19 @@ fn lifting_a_legless_spine_floats_the_torso_above_a_stationary_stand() {
     assert_eq!(w.get::<Transform>(top).unwrap().translation.y, 0.0, "stand should stay at y = 0");
 
     // Switching to Test Drive grounds the legless creature back onto the arena floor.
+    let tab = app.world().resource::<StudioState>().active_tab;
     app.world_mut().resource_mut::<StudioState>().active_tab = StudioTab::TestDrive;
     app.update();
     let driver = app.world().get::<CreatureAnimationDriver>(actor).unwrap();
     assert_eq!(driver.ground_y, 0.0);
+
+    // Binding preserves the construction spine, but the actual clay now sets
+    // the floor. Return to the original tab to exercise this independently.
+    ferracotta_core::rig::apply(&mut bp, &ferracotta_core::rig::Change::Bind { body_only: false }).unwrap();
+    assert!(bp.attachments.is_empty());
+    app.world_mut().resource_mut::<StudioState>().active_tab = tab;
+    app.world_mut().entity_mut(actor).insert(CreatureBlueprintComponent::new(bp));
+    app.update();
+    let driver = app.world().get::<CreatureAnimationDriver>(actor).unwrap();
+    assert_eq!(driver.ground_y, 0.0, "the bound clay should sit on the stand");
 }

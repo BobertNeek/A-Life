@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ensure_current_version, CandidateFeatureVector, Confidence, ScaffoldContractError, SchemaKind, SensorProfile,
-    SensoryAbiVersion, Tick, TrackedObjectId, Validate,
+    ensure_current_version, CandidateFeatureVector, Confidence, ContractError, ContractResult, SchemaKind,
+    SensorProfile, SensoryAbiVersion, Tick, TrackedObjectId, Validate,
 };
 
 pub const MAX_GROUNDED_OBJECT_SLOTS: usize = 16;
@@ -27,7 +27,7 @@ impl From<SensorProfile> for SensorProfileId {
 }
 
 impl TryFrom<SensorProfileId> for SensorProfile {
-    type Error = ScaffoldContractError;
+    type Error = ContractError;
     fn try_from(value: SensorProfileId) -> Result<Self, Self::Error> {
         Self::try_from_raw(value.raw())
     }
@@ -41,19 +41,19 @@ pub struct SensorProfileIdentity {
 }
 
 impl SensorProfileIdentity {
-    pub fn profile(self) -> Result<SensorProfile, ScaffoldContractError> {
+    pub fn profile(self) -> ContractResult<SensorProfile> {
         self.validate_contract()?;
         SensorProfile::try_from(self.profile_id)
     }
 }
 
 impl Validate for SensorProfileIdentity {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         ensure_current_version(SchemaKind::SensorProfile, self.profile_schema_version)
-            .map_err(|_| ScaffoldContractError::SensorProfileMismatch)?;
+            .map_err(|_| ContractError::SensorProfileMismatch)?;
         SensorProfile::try_from(self.profile_id)?;
         ensure_current_version(SchemaKind::SensoryAbi, self.sensory_abi_version)
-            .map_err(|_| ScaffoldContractError::SensorProfileMismatch)?;
+            .map_err(|_| ContractError::SensorProfileMismatch)?;
         Ok(())
     }
 }
@@ -71,11 +71,9 @@ impl SensorProfileProvenance {
         profile: SensorProfile,
         sensory_abi_version: SensoryAbiVersion,
         source_tick: Tick,
-    ) -> Result<Self, ScaffoldContractError> {
-        let provenance =
-            Self { schema_version: GROUNDED_OBJECT_SLOT_SCHEMA_VERSION, profile, sensory_abi_version, source_tick };
-        provenance.validate_contract()?;
-        Ok(provenance)
+    ) -> ContractResult<Self> {
+        Self { schema_version: GROUNDED_OBJECT_SLOT_SCHEMA_VERSION, profile, sensory_abi_version, source_tick }
+            .validated()
     }
     pub fn identity(self) -> SensorProfileIdentity {
         SensorProfileIdentity {
@@ -87,7 +85,7 @@ impl SensorProfileProvenance {
 }
 
 impl Validate for SensorProfileProvenance {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.identity().validate_contract()
     }
 }
@@ -111,7 +109,7 @@ pub struct GroundedObjectSlotV1 {
 }
 
 impl GroundedObjectSlotV1 {
-    pub fn candidate_features(self) -> Result<CandidateFeatureVector, ScaffoldContractError> {
+    pub fn candidate_features(self) -> ContractResult<CandidateFeatureVector> {
         self.validate_contract()?;
         let features = CandidateFeatureVector([
             self.bearing[0],
@@ -145,24 +143,24 @@ impl GroundedObjectSlotV1 {
 }
 
 impl Validate for GroundedObjectSlotV1 {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        self.tracked_object_id.validate().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
-        if usize::from(self.slot_index) >= MAX_GROUNDED_OBJECT_SLOTS
-            || !signed_values_valid(&self.bearing)
-            || !signed_values_valid(&self.relative_velocity)
-            || !unit_values_valid(&self.color)
-            || !unit_values_valid(&self.material)
-            || !unit_values_valid(&self.shape)
-            || !signed_values_valid(&self.chemical)
-            || !unit_value_valid(self.contact)
-            || !signed_values_valid(&self.proprioception)
-            || !signed_value_valid(self.temperature)
-            || !unit_values_valid(&self.terrain)
-            || !unit_value_valid(self.distance)
-        {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
-        }
-        Confidence::new(self.confidence.raw()).map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
+    fn validate_contract(&self) -> ContractResult<()> {
+        self.tracked_object_id.validate().map_err(|_| ContractError::InvalidPerceptionFrame)?;
+        bail_if!(
+            usize::from(self.slot_index) >= MAX_GROUNDED_OBJECT_SLOTS
+                || !signed_values_valid(&self.bearing)
+                || !signed_values_valid(&self.relative_velocity)
+                || !unit_values_valid(&self.color)
+                || !unit_values_valid(&self.material)
+                || !unit_values_valid(&self.shape)
+                || !signed_values_valid(&self.chemical)
+                || !unit_value_valid(self.contact)
+                || !signed_values_valid(&self.proprioception)
+                || !signed_value_valid(self.temperature)
+                || !unit_values_valid(&self.terrain)
+                || !unit_value_valid(self.distance),
+            ContractError::InvalidPerceptionFrame
+        );
+        Confidence::new(self.confidence.raw()).map_err(|_| ContractError::InvalidPerceptionFrame)?;
         Ok(())
     }
 }

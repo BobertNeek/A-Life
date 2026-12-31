@@ -79,7 +79,7 @@ impl Track {
     }
 }
 
-fn stride(kind: WildlifeKind) -> f32 {
+pub(super) fn stride(kind: WildlifeKind) -> f32 {
     match kind {
         BristleBoar => 0.54,
         RiverOtter => 0.56,
@@ -114,69 +114,4 @@ impl Sample {
         }
         Transform::from_translation(offset)
     }
-}
-
-#[cfg(test)]
-#[test]
-fn wildlife_gait_cancels_travel_turns_short_way_and_bounds_hopper_carry() {
-    let target = |kind| Target { tick: 1, kind, pose: Transform::IDENTITY, swim: 0., leap: 0., carried: false };
-    let step = |changed, fraction| MotionStep {
-        frame_seconds: 1. / 60.,
-        changed,
-        reset: false,
-        fraction,
-        tick: fraction,
-        committed_seconds: 0.05,
-        stalled: false,
-    };
-    for kind in [BristleBoar, RiverOtter, MeadowBunny, MossTortoise, PondFrog, TideCrab, DewBeetle] {
-        let mut obs = target(kind);
-        let mut track = Track::new(obs);
-        let fwd = if kind == TideCrab { Vec3::Z } else { Vec3::NEG_X };
-        obs.pose.translation = fwd * stride(kind) * 0.1;
-        let a = track.advance(obs, step(true, 1.));
-        obs.pose.translation *= 3.;
-        let b = track.advance(obs, step(true, 1.));
-        let foot = |s: Sample, leg| s.pose.translation + s.foot(kind, leg).translation;
-        for leg in [1, 2] {
-            assert!(foot(a, leg).distance(foot(b, leg)) < 1e-6 && foot(b, leg).y == 0.);
-        }
-        assert!(foot(b, 0).y > 0. && foot(b, 3).y > 0.);
-        let still = track.advance(obs, step(true, 1.));
-        for leg in 0..4 {
-            assert_eq!(still.foot(kind, leg), Transform::IDENTITY);
-        }
-    }
-    let mut bird = target(CoastalGull);
-    bird.pose.rotation = Quat::from_rotation_y(3.);
-    let mut track = Track::new(bird);
-    bird.pose.rotation = Quat::from_rotation_y(-3.);
-    bird.pose.translation.x = 0.2;
-    let half = track.advance(bird, step(true, 0.5));
-    let travel = half.pose.rotation.angle_between(Quat::from_rotation_y(3.));
-    assert!(
-        travel > 0.
-            && travel < 0.053
-            && (half.pose.rotation * Vec3::X).distance(Vec3::NEG_X) < 0.14
-            && half.pose.translation.x == 0.1
-    );
-    assert_eq!(track.advance(bird, MotionStep { frame_seconds: 0., ..step(false, 0.5) }).pose, half.pose);
-    for _ in 0..60 {
-        track.advance(bird, step(false, 1.));
-    }
-    assert_eq!(track.current.pose, bird.pose);
-
-    let mut hopper = target(MeadowHopper);
-    let mut track = Track::new(hopper);
-    hopper.pose.translation.x = 0.24;
-    assert!(track.advance(hopper, step(true, 1.)).pose.translation.y > 0.15);
-    hopper.pose.translation.x = 0.48;
-    assert_eq!(track.advance(hopper, step(true, 1.)).pose, hopper.pose);
-    hopper.carried = true;
-    hopper.pose.translation.y = 0.65;
-    let held = track.advance(hopper, step(true, 0.1));
-    assert!(held.pose == hopper.pose && held.foot(MeadowHopper, 2) == Transform::IDENTITY);
-    hopper.carried = false;
-    hopper.pose.translation.y = 0.;
-    assert_eq!(track.advance(hopper, step(true, 0.1)).pose, hopper.pose);
 }

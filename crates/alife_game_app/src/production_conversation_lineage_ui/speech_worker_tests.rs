@@ -1,11 +1,8 @@
 //! CPU integration of the worker lifecycle, unaided translation, and world speech.
 use super::*;
-use alife_world::{HeadlessScenarioBuilder, StableVoxelObjectRef, VoxelChunkCoord, VoxelTileCoord};
-use bevy::{
-    ecs::message::{MessageCursor, Messages},
-    input::keyboard::Key,
-    prelude::Entity,
-};
+use alife_core::Validate;
+use alife_world::HeadlessScenarioBuilder;
+use bevy::ecs::message::{MessageCursor, Messages};
 use std::{
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
@@ -40,7 +37,7 @@ fn install_synthetic(
             // Exercise unwinding without timing the host panic hook and symbol loader.
             std::panic::resume_unwind(Box::new("synthetic translation panic"));
         }
-        translate_speech_unaided(request).map(|r| (r, None)).map_err(|e| format!("{e}"))
+        translate_speech_unaided(request).map_err(|e| format!("{e}"))
     }));
     (SyntheticCompletionGate(Some(release)), snapshot)
 }
@@ -57,7 +54,7 @@ fn synthetic_context(
             authority: crate::gpu_live_runtime::LiveRuntimeSaveAuthorityView {
                 save_id: save_id.into(),
                 deterministic_seed: 20_261_013,
-                sensor_profile: SensorProfile::PrivilegedAffordanceV1,
+                sensor_profile: alife_core::SensorProfile::PrivilegedAffordanceV1,
                 organism_ids: vec![OrganismId(1), OrganismId(2), OrganismId(3)],
             },
             started_at_tick: Tick::new(0),
@@ -87,18 +84,7 @@ fn wait_completion(worker: &mut ProductionSpeechTranslationWorker) -> SpeechTran
 }
 
 fn key(key_code: KeyCode, text: Option<&str>) -> KeyboardInput {
-    KeyboardInput {
-        key_code,
-        logical_key: if key_code == KeyCode::Enter {
-            Key::Enter
-        } else {
-            Key::Character(text.unwrap_or_default().into())
-        },
-        state: ButtonState::Pressed,
-        text: text.map(Into::into),
-        repeat: false,
-        window: Entity::PLACEHOLDER,
-    }
+    crate::tests::key_msg(key_code, ButtonState::Pressed, text, false)
 }
 
 fn submitted_text(text: &str) -> String {
@@ -136,15 +122,8 @@ fn assert_spatial_hearing(text: &str, addressed: Option<OrganismId>) {
         .agent("far", OrganismId(3), Vec3f::new(20.5, 0.5, 0.0))
         .build()
         .unwrap();
-    let sel = Fvr03ProductionVoxelSelectionResource {
-        hovered: None,
-        selected: Some(StableVoxelObjectRef {
-            kind: StableVoxelRefKind::Tile,
-            stable_id: None,
-            chunk: VoxelChunkCoord::new(0, 0),
-            tile: Some(VoxelTileCoord::new(0, 0)),
-        }),
-    };
+    let sel =
+        VoxelSelection { hovered: None, selected: Some(crate::tests::obj_ref(StableVoxelRefKind::Tile, None, 0, 0)) };
     let source = player_speech_position(&sel, &world).unwrap();
     assert_eq!(source, Vec3f::new(0.5, 0.5, 0.0));
     let input = submitted_text(text);
@@ -160,9 +139,9 @@ fn assert_spatial_hearing(text: &str, addressed: Option<OrganismId>) {
     );
     gate.release();
     let completion = wait_completion(&mut worker);
-    let (receipt, warning) = completion.result.unwrap();
+    let receipt = completion.result.unwrap();
     assert_eq!(receipt.literal_text, translate_speech_unaided(&request).unwrap().literal_text);
-    assert!(!receipt.assisted && receipt.model_identity == "alife-bounded-unaided-v1" && warning.is_none());
+    assert!(!receipt.assisted && receipt.model_identity == "alife-bounded-unaided-v1");
     receipt.validate_contract().unwrap();
     let SpeechTranslationJobContext::Player { addressee, source_position, .. } = completion.context else {
         panic!("context changed")
@@ -210,6 +189,64 @@ fn worker_panic_is_reported_as_failure_without_losing_its_context() {
 }
 
 #[test]
+fn a_delayed_gloss_cannot_borrow_another_speakers_word_or_reappear_after_reload() {
+    let alias = LanguageTokenId::new(181).unwrap();
+    let mut bindings = alife_core::creature_english_vocabulary_bindings();
+    bindings.push(SurfaceTokenBinding::try_new("glimmer", alias).unwrap());
+    let speaker = OrganismId(2);
+    let utterance = alife_world::AudibleUtterance::from_creature(
+        UtteranceId::new(11).unwrap(),
+        speaker,
+        None,
+        Vec3f::ZERO,
+        alife_core::SpeechMotorPayload::try_new(
+            alife_core::SpeechActKind::Declare,
+            vec![alias],
+            alife_core::Confidence::new(0.9).unwrap(),
+        )
+        .unwrap(),
+        Tick::new(10),
+    )
+    .unwrap();
+    let request = creature_speech_request(&utterance, &bindings, Some(&Default::default())).unwrap();
+    assert!(request.known_bindings.is_empty());
+    let SpeechTranslationJobContext::Player { runtime_identity, .. } = synthetic_context("personal", None, Vec3f::ZERO)
+    else {
+        unreachable!()
+    };
+    let context = SpeechTranslationJobContext::Creature {
+        speaker_id: Some(speaker),
+        emitted_tick: utterance.emitted_tick,
+        request: request.clone(),
+        runtime_identity,
+    };
+    let mut worker = ProductionSpeechTranslationWorker::default();
+    let (mut gate, observed) = install_synthetic(&mut worker, false);
+    assert!(worker.start(&request, context).unwrap());
+    assert_eq!(observed.recv_timeout(WAIT_LIMIT).unwrap(), request);
+    let mut buffer = CreatureSpeechPresentationBuffer::default();
+    buffer.reset_for_reload(std::slice::from_ref(&utterance));
+    gate.release();
+    let completion = wait_completion(&mut worker);
+    let SpeechTranslationJobContext::Creature { request, .. } = completion.context else { unreachable!() };
+    let receipt = completion.result.unwrap();
+    assert!(receipt.uncertain);
+    assert!(!receipt.rendered_text.contains("glimmer"));
+    validate_creature_receipt(&receipt, request.utterance_id, &utterance.tokens, &request.known_bindings).unwrap();
+    assert!(!buffer.attach_receipt(
+        speaker,
+        request.utterance_id,
+        utterance.emitted_tick,
+        utterance.tokens,
+        receipt,
+        1.0,
+        true,
+        true,
+    ));
+    assert!(buffer.active_bubbles().is_empty());
+}
+
+#[test]
 fn busy_creature_translation_never_blocks_player_speech_and_unaided_normalizes_english() {
     let creature_req = SpeechTranslationRequest::try_new(
         UtteranceId::new(9).unwrap(),
@@ -224,10 +261,9 @@ fn busy_creature_translation_never_blocks_player_speech_and_unaided_normalizes_e
         unreachable!()
     };
     let creature_ctx = SpeechTranslationJobContext::Creature {
-        utterance_id: UtteranceId::new(9).unwrap(),
         speaker_id: Some(OrganismId(1)),
         emitted_tick: Tick::new(1),
-        tokens: vec![LanguageTokenId::new(1).unwrap()],
+        request: creature_req.clone(),
         runtime_identity,
     };
     let mut worker = ProductionSpeechTranslationWorker::default();
@@ -250,7 +286,7 @@ fn busy_creature_translation_never_blocks_player_speech_and_unaided_normalizes_e
     player_gate.release();
     let player_done = wait_completion(&mut worker);
     assert!(matches!(player_done.context, SpeechTranslationJobContext::Player { .. }));
-    let (player_receipt, _) = player_done.result.unwrap();
+    let player_receipt = player_done.result.unwrap();
     assert_eq!(
         player_receipt.literal_tokens,
         vec![

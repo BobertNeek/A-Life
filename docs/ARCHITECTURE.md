@@ -48,7 +48,7 @@ Per admitted organism, the live runtime:
 6. Seals the physical/biological outcome, commits GPU learning/memory/topology updates, and advances the world.
 
 - **Cadences:** Senses, selection, and outcome plasticity run every tick; focused episodic recall (≤16 records/channel) runs every 4 ticks or on major change; concept summaries and quiet topology updates run every 10 ticks. Each candidate gets a fresh decision key. Candidate memory admits consequences, surprises, manipulation, blocked attempts, and first novel inspection. Foundation training uses batched GPU mutable-state capture (`capture_training_states`).
-- **Action & sign policy:** `ActionCandidate` and `SpeechPayload` decoders are signed. Dedicated motor populations cover `Ingest`, `Contact` (`Grab`), `Other` (`Play`), `Manipulate`, `Locomote`, and `Avoid` (valence-aware `Approach` via feature 15; non-contact spatial retreat fallback for `Avoid`). Legacy/V2 recurrent `MotorProposal` genetic weights stay nonnegative; opt-in fresh `N2048ExperimentalGraphV3` permits signed recurrent `MotorProposal` weights (new compatibility family, incompatible with V2 saves/checkpoints).
+- **Action & sign policy:** `ActionCandidate` and `SpeechPayload` decoders are signed. Dedicated motor populations cover `Ingest`, `Contact` (`Grab`), `Other` (`Play`), `Manipulate`, `Locomote`, and `Avoid` (valence-aware `Approach` via feature 15; non-contact spatial retreat fallback for `Avoid`). The default `MotorProposal` recurrent genetic weights are nonnegative. The opt-in `N2048ExperimentalGraphV3` permits signed recurrent `MotorProposal` weights.
 
 ## Opt-in independent orientation (schema 2)
 
@@ -66,9 +66,9 @@ Fresh-genome opt-in (`CognitiveArchitectureGenomeParameters::with_independent_or
 
 ## Entity locomotion clearance
 
-- **Swept sphere:** Entity obstacles block body motion with a closed 3D swept sphere of `obstacle_radius + LocomotionLimits.body_radius` (default `0.2` without terrain), isotropic in 3D, with stable entity-ID tie-breaking. Local steering uses the same expanded radius (or the larger conservative carrying envelope) and projects candidate endpoint heights via terrain height queries before classifying overlap escape; only the winning candidate runs full terrain/slope/water/swept validation. Terrain-AABB footprints and legacy reach/contact/carry checks remain separate.
-- **Legacy overlap escape:** Moves starting inside an expanded obstacle sphere may escape only if squared center distance increases throughout the segment (strictly outward at exact boundary; stationary/inward/tangent blocked), checked per obstacle.
-- **Player placement:** New agent placements cannot create new expanded obstacle overlap (existing overlap may be kept or improved); air-carry stays endpoint-only and legacy pickup/release recovery stays available.
+- **Swept sphere:** Entity obstacles block body motion with a closed 3D swept sphere of `obstacle_radius + LocomotionLimits.body_radius` (default `0.2` without terrain), isotropic in 3D, with stable entity-ID tie-breaking. Local steering uses the same expanded radius (or the larger conservative carrying envelope) and projects candidate endpoint heights via terrain height queries before classifying overlap escape; only the winning candidate runs full terrain/slope/water/swept validation. Terrain-AABB footprints and reach/contact/carry checks remain separate.
+- **Escaping an existing overlap:** Moves starting inside an expanded obstacle sphere may escape only if squared center distance increases throughout the segment (strictly outward at exact boundary; stationary/inward/tangent blocked), checked per obstacle.
+- **Player placement:** New agent placements cannot create new expanded obstacle overlap (existing overlap may be kept or improved); air-carry stays endpoint-only and pickup/release recovery stays available.
 
 ## Production voxel startup & Lantern Garden presentation
 

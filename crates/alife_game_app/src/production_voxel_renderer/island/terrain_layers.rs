@@ -36,6 +36,8 @@ struct Geography {
     garden_cover: Handle<Image>,
     #[uniform(116)]
     meadow: foliage::MeadowCover,
+    #[texture(117)]
+    edit_mask: Handle<Image>,
 }
 
 impl MaterialExtension for Geography {
@@ -68,7 +70,7 @@ fn bind_layers(
     mut commands: Commands,
     chunks: Query<Entity, (Or<(With<TerrainLod>, With<portrait::Boulder>)>, With<MeshMaterial3d<StandardMaterial>>)>,
 ) {
-    let Some(island) = island.filter(|i| i.v2) else {
+    let Some(island) = island else {
         *cached = None;
         return;
     };
@@ -103,6 +105,7 @@ fn bind_layers(
                 relief: relief.clone(),
                 root_map: wind.root_map.clone(),
                 meadow: wind.cover,
+                edit_mask: wind.edit_mask.clone(),
                 contact_normal,
                 contact_roughness,
                 garden_cover: garden.image.clone(),
@@ -118,12 +121,14 @@ fn bind_layers(
             || m.extension.tuning != tuning
             || m.extension.garden_cover != garden.image
             || m.extension.meadow != wind.cover
+            || m.extension.edit_mask != wind.edit_mask
     }) {
         let mut m = materials.get_mut(handle).expect("cached terrain material");
         m.base.perceptual_roughness = contact.perceptual_roughness;
         m.extension.tuning = tuning;
         m.extension.garden_cover = garden.image.clone();
         m.extension.meadow = wind.cover;
+        m.extension.edit_mask = wind.edit_mask.clone();
     }
     for entity in &chunks {
         commands.entity(entity).remove::<MeshMaterial3d<StandardMaterial>>().insert(MeshMaterial3d(handle.clone()));

@@ -36,8 +36,8 @@ pub(in crate::production_voxel_renderer) fn project(
     mut commands: Commands,
     mut cache: Local<Art>,
     mut dock: ResMut<care_dock::State>,
-    selection: Res<Fvr03ProductionVoxelSelectionResource>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    selection: Res<VoxelSelection>,
+    runtime: Option<NonSend<BrainRuntime>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -45,8 +45,9 @@ pub(in crate::production_voxel_renderer) fn project(
     mut preview: Query<(Entity, &mut Transform), With<SoilPreview>>,
 ) {
     let target = if dock.garden_armed {
-        (if dock.garden_pointer { soil_tile(selection.hovered) } else { dock.garden_cursor })
-            .filter(|t| runtime.as_ref().is_some_and(|r| r.runtime.world().orchard_gesture(*t).is_some()))
+        runtime
+            .as_ref()
+            .and_then(|r| marker_tile(r.runtime.world(), dock.garden_pointer, selection.hovered, dock.garden_cursor))
     } else {
         None
     };
@@ -147,28 +148,103 @@ pub(in crate::production_voxel_renderer) fn drift(
     }
 }
 
+// The overhead view uses a distant eye and an orthographic zoom. Reusing
+// that eye under perspective shrinks the bed to a speck. Keep the player's
+// bearing and fit the same patch of ground at the current field of view.
+const PATCH_HEIGHT: f32 = 5.6;
+const PATCH_DROP: f32 = 0.265;
+
+fn perspective_patch(pose: &Transform, fov: f32, at: Vec3) -> Transform {
+    let back = pose.rotation * Vec3::Z;
+    let horizontal = back.with_y(0.).try_normalize().unwrap_or(Vec3::Z);
+    let direction = (horizontal + Vec3::Y * 0.90).normalize();
+    let distance = (PATCH_HEIGHT * 0.5 / (0.5 * fov).tan()).clamp(3.8, 18.);
+    let target = at + Vec3::Y * 0.70;
+    Transform::from_translation(target + direction * distance).looking_at(target, Vec3::Y)
+}
+
+// Probe the body of a small fruit, lower than the camera pivot. A clear
+// centre alone can leave almost the whole fruit behind the edge of a bench.
+fn gift_obstructions(
+    pose: &Transform,
+    center: Vec3,
+    perspective: bool,
+    mut clear: impl FnMut(Ray3d, f32) -> bool,
+) -> usize {
+    let mut visible = |side: f32| {
+        let point = center + pose.right() * side;
+        let to_eye = pose.translation - point;
+        let origin = if perspective { pose.translation } else { point + pose.back() * to_eye.dot(*pose.back()) };
+        Dir3::new_and_length(point - origin).is_ok_and(|(dir, depth)| clear(Ray3d::new(origin, dir), depth))
+    };
+    // A blocked centre loses to any view showing the centre.
+    if !visible(0.) {
+        return 3;
+    }
+    usize::from(!visible(-0.09)) + usize::from(!visible(0.09))
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(in crate::production_voxel_renderer) struct GiftView<'w, 's> {
+    offset: Local<'s, Option<Transform>>,
+    rays: Option<bevy::picking::mesh_picking::ray_cast::MeshRayCast<'w, 's>>,
+    obstacles: Query<'w, 's, (), With<PortraitObstacle>>,
+}
+
+impl GiftView<'_, '_> {
+    fn frame(
+        &mut self,
+        mut pose: Transform,
+        at: Vec3,
+        perspective: bool,
+        village: Option<&alife_world::Village>,
+    ) -> Transform {
+        use bevy::picking::mesh_picking::ray_cast::{MeshRayCastSettings, RayCastVisibility};
+        // Solve once per Find, after the live world becomes available. Keep
+        // tracking the gift without feeding a partially eased turn back in.
+        if let Some(offset) = *self.offset {
+            return Transform { translation: at + offset.translation, ..offset };
+        }
+        let obstacles = &self.obstacles;
+        let filter = |e| obstacles.contains(e);
+        let settings = MeshRayCastSettings::default()
+            .with_visibility(RayCastVisibility::Visible)
+            .with_filter(&filter)
+            .always_early_exit();
+        let focus = at + Vec3::Y * 0.70;
+        let center = at + Vec3::Y * (PATCH_DROP + 0.16);
+        camera_navigation::choose_bearing(&mut pose, focus, village, |candidate| {
+            let Some(rays) = self.rays.as_mut().filter(|_| !obstacles.is_empty()) else { return 0 };
+            gift_obstructions(candidate, center, perspective, |ray, depth| {
+                rays.cast_ray(ray, &settings).first().is_none_or(|(_, hit)| hit.distance >= depth)
+            })
+        });
+        *self.offset = Some(Transform { translation: pose.translation - at, ..pose });
+        pose
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::production_voxel_renderer) fn frame_hand_focus(
     mut dock: ResMut<care_dock::State>,
-    selection: Res<Fvr03ProductionVoxelSelectionResource>,
-    follow: Res<Fvr04ProductionCreatureFollowResource>,
+    selection: Res<VoxelSelection>,
+    follow: Res<CreatureFollow>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut scroll: MessageReader<bevy::input::mouse::MouseWheel>,
     time: Res<Time>,
     menu: Option<Res<menu::MenuState>>,
-    conversation: Option<Res<ProductionConversationLineageUiState>>,
+    conversation: Option<Res<ConversationLineageUi>>,
     settings: Option<Res<crate::production_voxel_renderer::settings_runtime::PlayerSettingsState>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
-    scene: Res<Fvr03ProductionVoxelSceneResource>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    scene: Res<VoxelScene>,
+    runtime: Option<NonSend<BrainRuntime>>,
     committed_climate: Option<Res<crate::bevy_shell::LastCommittedIslandClimate>>,
-    mut camera: Query<(&Fvr03ProductionVoxelCamera, &mut Transform, &mut Projection)>,
+    mut camera: Query<(&VoxelCamera, &mut Transform, &mut Projection)>,
+    mut gift_view: GiftView,
 ) {
-    if runtime.is_none() && committed_climate.is_some() {
-        return;
-    }
     if let Some(tile) = dock.hand_focus.take() {
+        *gift_view.offset = None;
         dock.framing = Some((tile, 0.));
     }
     let wheel = scroll.read().count() > 0;
@@ -188,6 +264,11 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
         || conversation.as_deref().is_some_and(|s| s.blocks_world_shortcuts())
     {
         dock.framing = None;
+        return;
+    }
+    // A bed is stationary. Only tracking a particular gift needs the live
+    // world. Camera input above must always cancel travel, even between ticks.
+    if focus.gift.is_some() && runtime.is_none() && committed_climate.is_some() {
         return;
     }
     let dt = time.delta_secs().min(0.1);
@@ -212,15 +293,23 @@ pub(in crate::production_voxel_renderer) fn frame_hand_focus(
         focus.point
     };
     let mut position = Vec3::new(point.x, 0., point.y);
-    position.y = surface.height(position).unwrap_or(0.) - 0.265;
+    position.y = surface.height(position).unwrap_or(0.) - PATCH_DROP;
     for (mode, mut transform, mut projection) in &mut camera {
-        let target =
-            production_follow_camera_transform(mode.mode, production_camera_extent(scene.profile_id), position);
+        let target = match &*projection {
+            Projection::Perspective(p) => perspective_patch(&transform, p.fov, position),
+            _ => production_follow_camera_transform(mode.mode, production_camera_extent(scene.profile_id), position),
+        };
+        let target = if focus.gift.is_some() {
+            let village = runtime.as_ref().and_then(|r| r.runtime.world().island_dressing_state()?.village.as_deref());
+            gift_view.frame(target, position, matches!(&*projection, Projection::Perspective(_)), village)
+        } else {
+            target
+        };
         transform.translation = transform.translation.lerp(target.translation, blend);
         transform.rotation = transform.rotation.slerp(target.rotation, blend);
         if let Projection::Orthographic(p) = projection.as_mut() {
             if let bevy::camera::ScalingMode::FixedVertical { viewport_height } = p.scaling_mode {
-                let wanted = (5.6 / viewport_height).min(p.scale);
+                let wanted = (PATCH_HEIGHT / viewport_height).min(p.scale);
                 p.scale += (wanted - p.scale) * blend;
             }
         }

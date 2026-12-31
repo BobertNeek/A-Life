@@ -16,9 +16,7 @@ fn cubic<const N: usize>(p: [[f32; N]; 4], t: f32) -> [f32; N] {
     })
 }
 
-// Sweep a tapered elliptical section along a cubic, keeping the wide axis
-// aligned to the supplied reference. The fourth and fifth coordinates are
-// the two radii. A slight longitudinal ridge breaks up the highlight.
+// Sweep a tapered elliptical section along a cubic (coords 3..5 = radii).
 fn lock(path: [[f32; 5]; 4], axis: V, root: V, end: V) -> BakedMesh {
     let point = |u: f32| {
         let [x, y, z, ..] = cubic(path, u);
@@ -38,8 +36,7 @@ fn lock(path: [[f32; 5]; 4], axis: V, root: V, end: V) -> BakedMesh {
     m
 }
 
-// The shell shader reads a negative second UV as a local trim mask.
-// A short nap keeps the silhouette of overlapping locks visible.
+// Negative second UV acts as a local fur trim mask in the shell shader.
 fn trim(m: &mut BakedMesh, length: f32) {
     for uv in &mut m.uvs {
         uv[1] = length - 1.;
@@ -109,37 +106,29 @@ fn lips(profile: Smile, t: f32) -> V {
 }
 
 fn pad(profile: Smile, lower: bool, coat: V, dark: V, bridge: V) -> BakedMesh {
+    const H: [f32; 16] = [
+        0.000, 0.001, 0.000, -0.003, -0.005, -0.010, -0.020, -0.035, -0.048, -0.059, -0.071, -0.086, -0.095, -0.083,
+        -0.048, -0.001,
+    ];
+    const D: [f32; 16] = [
+        -0.096, -0.043, -0.014, -0.007, -0.003, 0., 0.001, -0.003, -0.011, -0.024, -0.042, -0.073, -0.106, -0.143,
+        -0.158, -0.149,
+    ];
     let kit = profile != Smile::Skipper;
-    // Walk a section around the lip. The upper and lower strips meet at
-    // the same recessed crease and roll outwards on either side of it.
-    // Both ends are buried in the cheeks.
     let mut mesh = rings(16, 65, |angle, i| {
         let t = i as f32 / 32. - 1.;
         let w = t.abs();
         let [x, y, z] = lips(profile, t);
         let rim = 1. - smoothstep(0.414, 0.573, w);
-        let line = lerp3(coat, dark, rim);
-        let inside = lerp3(coat, dark, rim * 0.54);
         let row = (angle * 16. / TAU).round() as usize;
         let k = if lower { row } else { (16 - row) % 16 };
-        let (h, d, c) = [
-            (0.000, -0.096, dark),
-            (0.001, -0.043, dark),
-            (0.000, -0.014, line),
-            (-0.003, -0.007, line),
-            (-0.005, -0.003, inside),
-            (-0.010, 0., coat),
-            (-0.020, 0.001, coat),
-            (-0.035, -0.003, coat),
-            (-0.048, -0.011, coat),
-            (-0.059, -0.024, coat),
-            (-0.071, -0.042, coat),
-            (-0.086, -0.073, coat),
-            (-0.095, -0.106, coat),
-            (-0.083, -0.143, coat),
-            (-0.048, -0.158, coat),
-            (-0.001, -0.149, coat),
-        ][k];
+        let (h, d) = (H[k], D[k]);
+        let c = match k {
+            0 | 1 => dark,
+            2 | 3 => lerp3(coat, dark, rim),
+            4 => lerp3(coat, dark, rim * 0.54),
+            _ => coat,
+        };
         let width = 1. - smoothstep(0.57, 1.01, w);
         let (rise, cheek_height) = match (lower, profile) {
             (false, _) => (-1.428 + 0.962 * smoothstep(0.05, 0.45, w), y),
@@ -148,9 +137,7 @@ fn pad(profile: Smile, lower: bool, coat: V, dark: V, bridge: V) -> BakedMesh {
         };
         let height = lerp(cheek_height, cheek_height * rim, smoothstep(0.6, 1., w)) + h * rise * width;
         let dip = if !lower && !kit && k >= 5 {
-            // A pair of tapered depressions under the nostril rims.
-            let u = (x.abs() - 0.041) / 0.022;
-            let v = (height - 0.055) / 0.019;
+            let (u, v) = ((x.abs() - 0.041) / 0.022, (height - 0.055) / 0.019);
             (1. - u * u - v * v).max(0.) * 0.008
         } else {
             0.
@@ -159,8 +146,7 @@ fn pad(profile: Smile, lower: bool, coat: V, dark: V, bridge: V) -> BakedMesh {
         let c = if !lower && k > 5 { lerp3(c, bridge, smoothstep(0.038, 0.093, height)) } else { c };
         ([x, height, depth], c)
     });
-    // Match the soft cheek at the ends of the crease and under the chin.
-    // Only the exposed pad faces blend. The inside remains a dark recess.
+    // Blend exposed pad normals into the cheek while keeping the inner recess dark.
     for (i, (&[x, y, z], n)) in mesh.positions.iter().zip(&mut mesh.normals).enumerate() {
         let k = if lower { i % 16 } else { (16 - i % 16) % 16 };
         if (5..=13).contains(&k) {
@@ -206,86 +192,75 @@ pub(super) fn smile(profile: Smile, primary: V, secondary: V, accent: V) -> Bake
         close_tip(&mut nose, 36);
         m.append(&nose);
         mirrored(&mut m, bake_ellipsoid([0.02, 0.041, 0.204], [0.0085, 0.0055, 0.0035], scale(dark, 0.41), 16, 8));
-        m.append(&bake_ellipsoid([0., 0.01, 0.181], [0.0027, 0.015, 0.0029], dark, 12, 6));
+        m.ell([0., 0.01, 0.181], [0.0027, 0.015, 0.0029], dark, 12, 6);
         mark_fur_free(&mut m);
         let warm = lerp3(accent, primary, 0.14);
-        let locks = if profile == Smile::Whisker {
+        let whisker = profile == Smile::Whisker;
+        let paths: [[[f32; 5]; 4]; 4] = if whisker {
             [
-                (
+                [
                     [0.096, 0.018, -0.018, 0.021, 0.016],
                     [0.172, 0.035, 0.046, 0.048, 0.057],
                     [0.269, 0.021, -0.046, 0.031, 0.058],
                     [0.36, 0.064, -0.158, 0.001, 0.001],
-                    primary,
-                    lerp3(primary, accent, 0.51),
-                ),
-                (
+                ],
+                [
                     [0.095, -0.023, 0.012, 0.036, 0.021],
                     [0.148, 0.029, 0.072, 0.055, 0.064],
                     [0.258, -0.011, -0.002, 0.045, 0.067],
                     [0.365, 0.008, -0.164, 0.001, 0.001],
-                    accent,
-                    warm,
-                ),
-                (
+                ],
+                [
                     [0.079, -0.049, 0.013, 0.026, 0.019],
                     [0.158, -0.011, 0.06, 0.064, 0.074],
                     [0.244, -0.071, -0.018, 0.042, 0.062],
                     [0.313, -0.071, -0.138, 0.001, 0.001],
-                    accent,
-                    warm,
-                ),
-                (
+                ],
+                [
                     [0.084, -0.059, -0.028, 0.019, 0.015],
                     [0.128, -0.052, 0.026, 0.052, 0.063],
                     [0.201, -0.061, -0.021, 0.032, 0.041],
                     [0.227, -0.121, -0.10, 0.001, 0.001],
-                    accent,
-                    warm,
-                ),
+                ],
             ]
         } else {
             [
-                (
+                [
                     [0.095, 0.009, -0.011, 0.038, 0.028],
                     [0.159, 0.035, 0.054, 0.048, 0.064],
                     [0.261, 0.015, -0.022, 0.037, 0.083],
                     [0.351, 0.085, -0.174, 0.001, 0.001],
-                    primary,
-                    lerp3(primary, accent, 0.61),
-                ),
-                (
+                ],
+                [
                     [0.074, -0.018, 0.009, 0.031, 0.034],
                     [0.15, 0.031, 0.081, 0.057, 0.071],
                     [0.246, 0.034, -0.046, 0.046, 0.083],
                     [0.36, 0.004, -0.199, 0.001, 0.001],
-                    accent,
-                    warm,
-                ),
-                (
+                ],
+                [
                     [0.057, -0.05, -0.009, 0.046, 0.036],
                     [0.123, -0.042, 0.096, 0.072, 0.078],
                     [0.253, 0.019, -0.03, 0.047, 0.079],
                     [0.319, -0.073, -0.178, 0.001, 0.001],
-                    accent,
-                    warm,
-                ),
-                (
+                ],
+                [
                     [0.052, -0.055, -0.028, 0.032, 0.022],
                     [0.113, -0.073, 0.059, 0.044, 0.088],
                     [0.204, -0.017, -0.052, 0.038, 0.074],
                     [0.27, -0.114, -0.132, 0.001, 0.001],
-                    accent,
-                    warm,
-                ),
+                ],
             ]
         };
-        for (base, first, middle, end, root, tip) in locks {
-            let mut cheek = lock([base, first, middle, end], UP, root, tip);
-            if profile == Smile::Whisker {
+        for (i, path) in paths.into_iter().enumerate() {
+            let (root, tip) = if i == 0 {
+                (primary, lerp3(primary, accent, if whisker { 0.51 } else { 0.61 }))
+            } else {
+                (accent, warm)
+            };
+            let mut cheek = lock(path, UP, root, tip);
+            if whisker {
                 trim(&mut cheek, 0.24);
             } else {
-                // Keep the short hairs directed away from the smile.
                 for (uv, p) in cheek.uvs.iter_mut().zip(&cheek.positions) {
                     uv[1] = -1. + 0.52 * smoothstep(0.067, 0.287, p[0]);
                 }
@@ -321,15 +296,10 @@ pub(super) fn forelock(primary: V, secondary: V) -> BakedMesh {
         ));
     }
     trim(&mut m, 0.55);
-    // Re-orient into dorsal_frame_quat / TopCrown space: root sits at z = 0,
-    // locks rise along +Z and sweep rearward along -Y (det = +1).
-    for p in &mut m.positions {
-        let [x, y, z] = *p;
-        *p = [-x, z, y + 0.052];
-    }
-    for n in &mut m.normals {
-        let [x, y, z] = *n;
-        *n = [-x, z, y];
+    // Re-orient into dorsal_frame_quat / TopCrown space (det = +1).
+    for (p, n) in m.positions.iter_mut().zip(&mut m.normals) {
+        let ([px, py, pz], [nx, ny, nz]) = (*p, *n);
+        (*p, *n) = ([-px, pz, py + 0.052], [-nx, nz, ny]);
     }
     m.recompute_bounds();
     m
@@ -374,36 +344,18 @@ pub(super) fn bib(primary: V, accent: V) -> BakedMesh {
     m
 }
 
-pub(super) fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0., 1.);
-    t * t * (3. - 2. * t)
-}
-
 pub(super) fn ear(primary: V, secondary: V, accent: V) -> BakedMesh {
-    // A triangular silhouette with a curled lip, a deep, warm inner ear
-    // and a soft layer growing from the inner corner.
+    const T: [f32; 18] = [
+        0.003, 0.35, 0.6, 0.84, 0.94, 0.985, 1., 0.989, 0.95, 0.878, 0.799, 0.762, 0.724, 0.692, 0.607, 0.475, 0.227,
+        0.002,
+    ];
+    const D: [f32; 18] = [
+        -0.098, -0.093, -0.082, -0.055, -0.026, 0.001, 0.022, 0.04, 0.054, 0.058, 0.053, 0.04, 0.013, -0.007, -0.018,
+        -0.029, -0.041, -0.043,
+    ];
     let mut m = rings(64, 18, |a, i| {
         let (s, c) = a.sin_cos();
-        let [t, d] = [
-            [0.003, -0.098],
-            [0.35, -0.093],
-            [0.6, -0.082],
-            [0.84, -0.055],
-            [0.94, -0.026],
-            [0.985, 0.001],
-            [1., 0.022],
-            [0.989, 0.04],
-            [0.95, 0.054],
-            [0.878, 0.058],
-            [0.799, 0.053],
-            [0.762, 0.04],
-            [0.724, 0.013],
-            [0.692, -0.007],
-            [0.607, -0.018],
-            [0.475, -0.029],
-            [0.227, -0.041],
-            [0.002, -0.043],
-        ][i];
+        let (t, d) = (T[i], D[i]);
         let r = (s + 1.) * 0.5;
         let y = 0.112 + 0.204 * t * (s + 0.19 * s * s);
         let z = 0.103 + t * (0.106 * s - 0.142 * c * (1.39 - 0.92 * r));
@@ -442,30 +394,20 @@ pub(super) fn ear(primary: V, secondary: V, accent: V) -> BakedMesh {
         trim(&mut tuft, 0.24);
         m.append(&tuft);
     }
-    // Rotate around local +X by +60° so the ear extends outward along local +Z
-    // (matching ear-pointed/ear-fennec/ear-imp) while keeping the inner cup facing +X (creature FRONT).
+    // Rotate +60° about local +X so the ear extends along +Z with inner cup facing +X.
     let (s, c) = std::f32::consts::FRAC_PI_3.sin_cos();
-    for p in &mut m.positions {
-        let [x, y, z] = *p;
-        *p = [x, y * c - z * s, y * s + z * c];
-    }
-    for n in &mut m.normals {
-        let [x, y, z] = *n;
-        *n = [x, y * c - z * s, y * s + z * c];
+    for (p, n) in m.positions.iter_mut().zip(&mut m.normals) {
+        let ([px, py, pz], [nx, ny, nz]) = (*p, *n);
+        (*p, *n) = ([px, py * c - pz * s, py * s + pz * c], [nx, ny * c - nz * s, ny * s + nz * c]);
     }
     m.recompute_bounds();
     m
 }
 
-// Webbed fins use the same set of curved rays for the ridges and the
-// membrane. The scallop between two tips pulls back towards the root.
 fn web(rays: &[[V; 4]], primary: V, secondary: V, iris: V) -> BakedMesh {
     let mut m = BakedMesh::empty();
     let gold = lerp3(iris, [1., 0.56, 0.15], 0.6);
     let rim = lerp3(gold, [1., 1., 0.75], 0.81);
-    // A folded membrane has a sharp edge where the two skins meet.
-    // Generate the two faces separately so normals never interpolate
-    // from the front to the back across that edge.
     const N: usize = 20;
     for pair in rays.windows(2) {
         let vertex = |u: f32, t: f32, side: f32| {
@@ -475,8 +417,7 @@ fn web(rays: &[[V; 4]], primary: V, secondary: V, iris: V) -> BakedMesh {
             p[0] += arch * ((0.009 * side - 0.016) * (PI * t).sin());
             let stripe = (4. * PI * u + 1.75 * f).cos().powi(20) * 0.35;
             let tint = lerp3(lerp3(primary, rim, 0.24), gold, smoothstep(0.03, 0.602, f));
-            let col = lerp3(tint, rim, (0.79 * smoothstep(0.87, 1., t) + stripe * f).min(1.));
-            (p, col)
+            (p, lerp3(tint, rim, (0.79 * smoothstep(0.87, 1., t) + stripe * f).min(1.)))
         };
         for side in [-1., 1.] {
             let start = m.positions.len();
@@ -487,19 +428,14 @@ fn web(rays: &[[V; 4]], primary: V, secondary: V, iris: V) -> BakedMesh {
                     let du = sub(vertex(u + 0.002, t, side).0, vertex(u - 0.002, t, side).0);
                     let dt = sub(vertex(u, t + 0.002, side).0, vertex(u, t - 0.002, side).0);
                     let n = cross(normalize_or(du, UP), normalize_or(dt, FRONT));
-                    let sign = if n[0] < 0. { -side } else { side };
-                    let n = normalize_or(add(scale(n, sign), scale(RIGHT, 0.37 * side)), scale(RIGHT, side));
-                    m.positions.push(p);
-                    m.normals.push(n);
-                    m.colors.push([r, g, b, 1.]);
-                    m.uvs.push([u, t]);
-                    m.joint_indices.push([0; 4]);
-                    m.joint_weights.push([1., 0., 0., 0.]);
+                    let n = normalize_or(
+                        add(scale(n, if n[0] < 0. { -side } else { side }), scale(RIGHT, 0.37 * side)),
+                        scale(RIGHT, side),
+                    );
+                    m.push_vertex(p, n, [u, t], [r, g, b, 1.]);
                     if i > 0 && j > 0 {
                         let a = start + (i - 1) * (N + 1) + j - 1;
-                        let b = a + 1;
-                        let c = b + N + 1;
-                        let d = c - 1;
+                        let (b, c, d) = (a + 1, a + N + 2, a + N + 1);
                         for [a, b, c] in [[a, b, c], [a, c, d]] {
                             let face = cross(sub(m.positions[b], m.positions[a]), sub(m.positions[c], m.positions[a]));
                             let v = add(m.normals[a], add(m.normals[b], m.normals[c]));
@@ -523,8 +459,6 @@ fn web(rays: &[[V; 4]], primary: V, secondary: V, iris: V) -> BakedMesh {
             let tone = lerp3(secondary, primary, 0.56 + 0.41 * s);
             (add(p, add(scale(n, w * c), scale(cross(f, n), w * s))), lerp3(tone, rim, smoothstep(0.53, 1., t)))
         });
-        // Give the last ring a forward component so its small, planar
-        // end cap shades consistently even at a tightly curled tip.
         let axis = normalize_or(sub(ray[3], ray[2]), FRONT);
         for n in rib.normals.iter_mut().rev().take(14) {
             *n = normalize_or(add(*n, scale(axis, 0.34)), axis);
@@ -593,19 +527,12 @@ pub(super) fn paw(id: &str, tip: V, r: f32, primary: V, secondary: V) -> BakedMe
     let tide = id == "leg-tide";
     let base = if tide { lerp3(secondary, primary, 0.3) } else { secondary };
     let mut m = bake_ellipsoid(add(tip, [0., -0.06 * r, -0.52 * r]), scale([1.37, 1.02, 1.74], r), base, 24, 13);
+    let glow = lerp3(primary, [0.55, 1., 0.872], 0.64);
     for i in [-1_f32, 0., 1.] {
         let p = add(tip, scale([i * 0.887, -0.379, -1.75 + 0.254 * i * i], r));
-        let col = lerp3(base, primary, 0.052);
-        m.append(&bake_ellipsoid(p, scale([0.605, 0.705, 0.943], r), col, 18, 11));
+        m.ell(p, scale([0.605, 0.705, 0.943], r), lerp3(base, primary, 0.052), 18, 11);
         if tide {
-            let start = add(p, scale([0., -0.175, -0.641], r));
-            m.append(&bake_ellipsoid(
-                start,
-                scale([0.392, 0.451, 0.51], r),
-                lerp3(primary, [0.55, 1., 0.872], 0.64),
-                18,
-                11,
-            ));
+            m.ell(add(p, scale([0., -0.175, -0.641], r)), scale([0.392, 0.451, 0.51], r), glow, 18, 11);
         }
     }
     for p in &mut m.positions {
@@ -632,7 +559,7 @@ pub(super) fn mitten(tip: V, dir: V, r: f32, secondary: V) -> BakedMesh {
             scale(secondary, 1.22),
         ));
     }
-    m.append(&bake_ellipsoid([1.029, 0.6, 0.948], [0.56, 0.54, 0.89], secondary, 20, 10));
+    m.ell([1.029, 0.6, 0.948], [0.56, 0.54, 0.89], secondary, 20, 10);
     for (p, n) in m.positions.iter_mut().zip(&mut m.normals) {
         *p = add(tip, scale(local(*p), r));
         *n = local(*n);
@@ -662,7 +589,7 @@ pub(super) fn pearls(primary: V, accent: V) -> BakedMesh {
     ] {
         let color = if y < 0. { lerp3(bead, accent, 0.47) } else { bead };
         let depth = 0.002 - 1.66 * x * x - 2.17 * y * y;
-        m.append(&bake_ellipsoid([x, y, depth], [r, 1.07 * r, r * 0.27], color, 14, 9));
+        m.ell([x, y, depth], [r, 1.07 * r, r * 0.27], color, 14, 9);
     }
     m
 }

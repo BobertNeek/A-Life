@@ -1,13 +1,20 @@
 //! Finish the pavilion's existing timber and close-range thatch once, before extraction.
 use super::*;
 use bevy::{
-    camera::visibility::VisibilityRange,
+    camera::visibility::{VisibilityClass, VisibilityRange},
     mesh::{
         Indices,
         VertexAttributeValues::{Float32x2, Float32x3, Float32x4},
     },
 };
 use foliage::scatter;
+use std::any::TypeId;
+
+const EAVES_Y: f32 = 2.65;
+const BEAM: usize = 8 * 4 + 2 * 8;
+
+#[derive(Component)]
+pub(super) struct Rafters(pub Entity);
 
 #[derive(Component)]
 pub(super) struct Thatch(pub Entity);
@@ -17,16 +24,45 @@ fn obscures(pose: &Transform, point: Vec3, margin: f32) -> bool {
     local.x.abs() < 3.8 + margin && local.z.abs() < 3.1 + margin
 }
 
-/// Remove just the eaves and reeds of the pavilion under inspection. Test the
-/// floor and the sloping roof so both high and grazing camera angles work.
+fn crosses_eaves(pose: &Transform, camera: &Transform, lens: &Projection, point: Vec3, margin: f32) -> bool {
+    let ray = if matches!(lens, Projection::Perspective(_)) {
+        (camera.translation - point).normalize_or_zero()
+    } else {
+        -*camera.forward()
+    };
+    let roof_y = pose.translation.y + EAVES_Y * pose.scale.y;
+    ray.y > 0.08 && point.y < roof_y && obscures(pose, point + ray * ((roof_y - point.y) / ray.y), margin)
+}
+
+fn cut_rafters(
+    pose: &Transform,
+    camera: &Transform,
+    lens: &Projection,
+    focus: Vec3,
+    targets: impl IntoIterator<Item = Vec3>,
+    close: f32,
+    shown: bool,
+) -> bool {
+    // Keep the open frame in the island overview and when looking in
+    // through the sides. Only cut it for close views through the roof.
+    let margin = if shown { 0. } else { 0.5 };
+    let crosses = |point| crosses_eaves(pose, camera, lens, point, margin);
+    close < 10. + margin * 3.
+        && camera.translation.y > pose.translation.y + 2.9 * pose.scale.y
+        && (crosses(focus) || targets.into_iter().any(crosses))
+}
+
+/// Test the floor and the sloping roof so both high and grazing camera angles work.
 pub(super) fn cutaway(
-    cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
+    cameras: Query<(&Transform, &Projection), With<VoxelCamera>>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
-    hand: Option<Res<god_hand::HandInteraction>>,
-    roots: Query<&Transform>,
+    (hand, dock): (Option<Res<god_hand::HandInteraction>>, Option<Res<care_dock::State>>),
+    (follow, entities): (Option<Res<CreatureFollow>>, Option<Res<BevyEntityMap>>),
+    roots: Query<(&Transform, Option<&CreatureAssemblyRoot>)>,
     mut roofs: Query<(&Thatch, &mut Visibility)>,
+    mut frames: Query<(&Rafters, &mut VisibilityClass)>,
 ) {
-    if roofs.is_empty() {
+    if roofs.is_empty() && frames.is_empty() {
         return;
     }
     let (Ok((camera, lens)), Some(terrain)) = (cameras.single(), terrain) else { return };
@@ -35,33 +71,95 @@ pub(super) fn cutaway(
         Projection::Perspective(p) => camera.translation.distance(focus) * (0.5 * p.fov).tan() * 2.,
         _ => super::super::view_height(lens),
     };
+    let ground = hand.as_deref().and_then(|h| care_dock::hovered_ground(dock.as_deref(), h));
+    // During the Follow glide the resident can be in view before the centre
+    // ray reaches the building. Match sync_camera_follow's live field aim.
+    let followed = follow.as_deref().filter(|f| f.enabled).and_then(|f| {
+        let id = f.target_stable_id?;
+        let (pose, root) = roots.get(entities.as_ref()?.bevy_entity(id)?).ok()?;
+        if root?.stable_id != id {
+            return None;
+        }
+        let point = pose.translation + Vec3::Y * 0.70;
+        let view = camera.rotation.inverse() * (point - camera.translation);
+        let clip = lens.get_clip_from_view() * view.extend(1.);
+        (clip.x.abs() <= clip.w && clip.y.abs() <= clip.w && clip.z >= 0. && clip.z <= clip.w).then_some(point)
+    });
     for (roof, mut visibility) in &mut roofs {
-        let Ok(pose) = roots.get(roof.0) else { continue };
+        let Ok((pose, _)) = roots.get(roof.0) else { continue };
         let was_hidden = *visibility == Visibility::Hidden;
         let margin = if was_hidden { 0.5 } else { 0. };
-        let inside = |point: Vec3| {
-            if obscures(pose, point, margin) {
-                return true;
-            }
-            let ray = if matches!(lens, Projection::Perspective(_)) {
-                (camera.translation - point).normalize_or_zero()
-            } else {
-                -*camera.forward()
-            };
-            let roof_y = pose.translation.y + 2.65 * pose.scale.y;
-            ray.y > 0.08 && point.y < roof_y && obscures(pose, point + ray * ((roof_y - point.y) / ray.y), margin)
-        };
-        let see_in = close < 20. + margin * 3. && inside(focus)
-            || close < 42. && hand.as_ref().and_then(|h| h.ground).is_some_and(inside);
+        let inside = |point| obscures(pose, point, margin) || crosses_eaves(pose, camera, lens, point, margin);
+        let see_in = close < 20. + margin * 3.
+            && (inside(focus)
+                || followed.is_some_and(|p| {
+                    camera.translation.y > pose.translation.y + EAVES_Y * pose.scale.y
+                        && crosses_eaves(pose, camera, lens, p, margin)
+                }))
+            || close < 42. && ground.is_some_and(inside);
         visibility.set_if_neq(if see_in { Visibility::Hidden } else { Visibility::Inherited });
     }
+    // Bevy queues Mesh3d for cameras by visibility class. Lights collect shadow
+    // casters separately by inherited visibility, which stays intact here.
+    let mesh = TypeId::of::<Mesh3d>();
+    for (frame, mut classes) in &mut frames {
+        let Ok((pose, _)) = roots.get(frame.0) else { continue };
+        let shown = classes.contains(&mesh);
+        let cut = cut_rafters(pose, camera, lens, focus, ground.into_iter().chain(followed), close, shown);
+        if cut && shown {
+            classes.retain(|id| *id != mesh);
+        } else if !cut && !shown {
+            classes.push(mesh);
+        }
+    }
+}
+
+// The GLB batches posts, trim, benches and rafters in one timber primitive.
+// Partition whole timbers after UV dressing, retaining every vertex attribute
+// and the original triangle winding. Leave unfamiliar layouts intact.
+pub(super) fn split_rafters(frame: &mut Mesh) -> Option<Mesh> {
+    let Float32x3(pts) = frame.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()? else { return None };
+    let (beams, tail) = pts.as_chunks::<BEAM>();
+    if !tail.is_empty() || frame.primitive_topology() != bevy::mesh::PrimitiveTopology::TriangleList {
+        return None;
+    }
+    let overhead: Vec<_> = beams
+        .iter()
+        .map(|beam| {
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            for &p in beam {
+                min = min.min(Vec3::from_array(p));
+                max = max.max(Vec3::from_array(p));
+            }
+            min.y > 2.9 && (max - min).xz().max_element() > 1.
+        })
+        .collect();
+    let mut lower = Indices::U16(Vec::new());
+    let mut upper = Indices::U16(Vec::new());
+    {
+        let mut indices = frame.try_indices().ok()?.iter();
+        while let Some(a) = indices.next() {
+            let (b, c) = (indices.next()?, indices.next()?);
+            if a / BEAM != b / BEAM || a / BEAM != c / BEAM {
+                return None;
+            }
+            let target = if *overhead.get(a / BEAM)? { &mut upper } else { &mut lower };
+            target.extend([a as u32, b as u32, c as u32]);
+        }
+    }
+    if lower.is_empty() || upper.is_empty() {
+        return None;
+    }
+    let rafters = frame.clone().with_inserted_indices(upper);
+    frame.insert_indices(lower);
+    Some(rafters)
 }
 
 pub(super) fn grain(source: &Mesh) -> Option<Mesh> {
     let Float32x3(pts) = source.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()? else { return None };
     let mut mesh = source.clone();
     let Float32x2(uv) = mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0)? else { return None };
-    const BEAM: usize = 8 * 4 + 2 * 8;
     if pts.len() != uv.len() || !pts.len().is_multiple_of(BEAM) {
         return None;
     }

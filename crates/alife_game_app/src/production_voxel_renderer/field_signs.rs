@@ -173,9 +173,9 @@ fn pose(foot: Print, surface: &creature_grounding::RenderedTerrainSurface) -> Op
 
 pub(super) fn sample(
     mut trail: ResMut<Trail>,
-    frame: Res<LiveBrainPresentationFrameResource>,
-    selection: Res<Fvr03ProductionVoxelSelectionResource>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    frame: Res<PresentationFrames>,
+    selection: Res<VoxelSelection>,
+    runtime: Option<NonSend<BrainRuntime>>,
 ) {
     let Some(runtime) = runtime else {
         trail.clear();
@@ -206,7 +206,7 @@ pub(super) fn sample(
 pub(super) fn draw(
     mut commands: Commands,
     trail: Res<Trail>,
-    frame: Res<LiveBrainPresentationFrameResource>,
+    frame: Res<PresentationFrames>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
     mut ink: Local<Ink>,

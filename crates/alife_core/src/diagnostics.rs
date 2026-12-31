@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ScaffoldContractError, SchemaKind};
+use crate::{ContractError, SchemaKind};
 
 pub use crate::error::DiagnosticCode;
 
@@ -20,22 +20,20 @@ impl ContractDiagnostic {
     }
 }
 
-impl From<&ScaffoldContractError> for ContractDiagnostic {
-    fn from(error: &ScaffoldContractError) -> Self {
+impl From<&ContractError> for ContractDiagnostic {
+    fn from(error: &ContractError) -> Self {
         let code = error.diagnostic_code();
         let (schema, expected, actual) = match *error {
-            ScaffoldContractError::IncompatibleAbi { kind, expected, actual } => (kind, expected, actual),
-            ScaffoldContractError::PackedLogSchemaMismatch { expected, actual } => {
-                (SchemaKind::PackedLog, expected, actual)
-            }
+            ContractError::IncompatibleAbi { kind, expected, actual } => (kind, expected, actual),
+            ContractError::PackedLogSchemaMismatch { expected, actual } => (SchemaKind::PackedLog, expected, actual),
             _ => return Self::new(code),
         };
         Self { code, schema: Some(schema), expected: Some(expected), actual: Some(actual) }
     }
 }
 
-impl From<ScaffoldContractError> for ContractDiagnostic {
-    fn from(error: ScaffoldContractError) -> Self {
+impl From<ContractError> for ContractDiagnostic {
+    fn from(error: ContractError) -> Self {
         Self::from(&error)
     }
 }

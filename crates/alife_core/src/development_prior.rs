@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ExperiencePatch, OrganismId, PhysicalContactKind, ScaffoldContractError, Validate};
+use crate::{ContractError, ExperiencePatch, OrganismId, PhysicalContactKind, Validate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,7 +21,7 @@ impl CompactDevelopmentPriorV1 {
     pub fn derive<'a>(
         owner: OrganismId,
         patches: impl IntoIterator<Item = &'a ExperiencePatch>,
-    ) -> Result<Option<Self>, ScaffoldContractError> {
+    ) -> crate::ContractResult<Option<Self>> {
         let mut examples = BTreeSet::new();
         for patch in patches.into_iter().filter(|p| p.header().organism_id == owner) {
             let Some(joint) = patch.outcome().joint.as_ref() else {
@@ -61,9 +61,9 @@ impl CompactDevelopmentPriorV1 {
 }
 
 impl Validate for CompactDevelopmentPriorV1 {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> crate::ContractResult<()> {
         if self.schema_version != 1 || !(1..=Self::MAX_FORAGING_Q8).contains(&self.foraging_q8) {
-            return Err(ScaffoldContractError::InvalidGeneticBounds);
+            return Err(ContractError::InvalidGeneticBounds);
         }
         Ok(())
     }

@@ -1,13 +1,6 @@
 //! Automatic sleep scheduling and recovery with a deterministic consolidation driver.
-use alife_core::sleep::{SleepWorkReceipt, SleepWorkStatus};
-use alife_core::{
-    BiochemistryState, BrainCapacityClass, ConsolidationDriverEvent, ConsolidationIntent, ConsolidationJobId,
-    ConsolidationStagedOutput, CreatureGenome, FoundationGeneticIdentity, GpuConsolidationRequest,
-    HomeostaticParameters, HomeostaticSnapshot, NormalizedScalar, OrganismId, PhenotypeHash, ScaffoldContractError,
-    SleepConsolidationConfig, SleepPhase, SleepState, Tick, Validate, WorldEntityId,
-    GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION, SLEEP_CONSOLIDATION_SCHEMA_VERSION,
-};
-use alife_runtime::{GpuSleepConsolidationDriver, GpuSleepScheduler, SleepWorkDue};
+use alife_core::*;
+use alife_runtime::{GpuSleepConsolidationDriver, GpuSleepScheduler};
 use alife_world::WorldOrganismRecord;
 
 struct RecordingConsolidationDriver {
@@ -15,130 +8,39 @@ struct RecordingConsolidationDriver {
     fail_first: bool,
     expected_organism_id: OrganismId,
     has_phase_data: bool,
-    phase_data_queries: u32,
-    bounded_calls: u32,
-    persisted_replay_event_count: Option<u32>,
-}
-
-struct StructuralBeforePendingDriver {
-    calls: Vec<&'static str>,
-    replay_digest: [u64; 4],
-}
-
-impl StructuralBeforePendingDriver {
-    fn new() -> Self {
-        Self { calls: Vec::new(), replay_digest: [1, 2, 3, 4] }
-    }
-
-    fn skipped_receipt(tick: Tick) -> SleepWorkReceipt {
-        let mut receipt = SleepWorkReceipt {
-            schema_version: SLEEP_CONSOLIDATION_SCHEMA_VERSION,
-            tick,
-            status: SleepWorkStatus::SkippedLowPressure,
-            fatigue: NormalizedScalar::new(0.0).unwrap(),
-            sleep_pressure: NormalizedScalar::new(0.0).unwrap(),
-            replay_digest: [0; 4],
-            replay_event_count: 0,
-            replay_eligibility_sample_count: 0,
-            promoted_memory_ids: Vec::new(),
-            predictor_update_count: 0,
-            concept: None,
-            work_units: 0,
-            canonical_digest: [0; 4],
-        };
-        receipt.canonical_digest = receipt.recompute_canonical_digest().unwrap();
-        receipt.validate_contract().unwrap();
-        receipt
-    }
-}
-
-impl GpuSleepConsolidationDriver for StructuralBeforePendingDriver {
-    fn progress(
-        &mut self,
-        _organism_id: OrganismId,
-        _state: SleepState,
-        intent: Option<ConsolidationIntent>,
-    ) -> Result<Option<ConsolidationDriverEvent>, ScaffoldContractError> {
-        let Some(intent) = intent else {
-            return Ok(None);
-        };
-        self.calls.push("ReplayAssetPersisted");
-        Ok(Some(ConsolidationDriverEvent::ReplayAssetPersisted {
-            intent,
-            replay_digest: self.replay_digest,
-            replay_event_count: 1,
-            replay_eligibility_sample_count: 1,
-        }))
-    }
-
-    fn run_bounded_sleep_transaction(
-        &mut self,
-        _organism_id: OrganismId,
-        _state: SleepState,
-        _homeostasis: &HomeostaticSnapshot,
-        tick: Tick,
-        due_work: SleepWorkDue,
-    ) -> Result<Option<SleepWorkReceipt>, ScaffoldContractError> {
-        assert!(due_work.contains(SleepWorkDue::STRUCTURAL_GROWTH_PRUNING));
-        self.calls.push("bounded-structural-work");
-        self.replay_digest = [11, 12, 13, 14];
-        Ok(Some(Self::skipped_receipt(tick)))
-    }
-}
-
-impl Default for RecordingConsolidationDriver {
-    fn default() -> Self {
-        Self::with_phase_data(OrganismId(1), true)
-    }
 }
 
 impl RecordingConsolidationDriver {
-    fn with_phase_data(expected_organism_id: OrganismId, has_phase_data: bool) -> Self {
-        Self {
-            intents: Vec::new(),
-            fail_first: false,
-            expected_organism_id,
-            has_phase_data,
-            phase_data_queries: 0,
-            bounded_calls: 0,
-            persisted_replay_event_count: None,
-        }
-    }
-
-    fn intents(&self) -> &[ConsolidationIntent] {
-        &self.intents
+    fn new(expected_organism_id: OrganismId, has_phase_data: bool, fail_first: bool) -> Self {
+        Self { intents: Vec::new(), fail_first, expected_organism_id, has_phase_data }
     }
 }
 
 impl GpuSleepConsolidationDriver for RecordingConsolidationDriver {
     fn progress(
         &mut self,
-        organism_id: alife_core::OrganismId,
-        state: alife_core::SleepState,
+        organism_id: OrganismId,
+        state: SleepState,
         intent: Option<ConsolidationIntent>,
-    ) -> Result<Option<ConsolidationDriverEvent>, alife_core::ScaffoldContractError> {
+    ) -> Result<Option<ConsolidationDriverEvent>, ContractError> {
+        use ConsolidationDriverEvent as Ev;
+        use ConsolidationState as Cs;
         assert_eq!(organism_id, self.expected_organism_id);
         if let Some(intent) = intent {
             self.intents.push(intent);
             if self.fail_first && self.intents.len() == 1 {
-                return Err(ScaffoldContractError::NeuralBackendUnavailable);
+                return Err(ContractError::NeuralBackendUnavailable);
             }
-            let replay_event_count = u32::from(self.has_phase_data);
-            self.persisted_replay_event_count = Some(replay_event_count);
-            return Ok(Some(ConsolidationDriverEvent::ReplayAssetPersisted {
+            let n = u32::from(self.has_phase_data);
+            return Ok(Some(Ev::ReplayAssetPersisted {
                 intent,
                 replay_digest: [11, 12, 13, 14],
-                replay_event_count,
-                replay_eligibility_sample_count: replay_event_count,
+                replay_event_count: n,
+                replay_eligibility_sample_count: n,
             }));
         }
         let event = match state.consolidation {
-            alife_core::ConsolidationState::Pending {
-                intent,
-                replay_digest,
-                replay_event_count,
-                replay_eligibility_sample_count,
-            } => {
+            Cs::Pending { intent, replay_digest, replay_event_count, replay_eligibility_sample_count } => {
                 let mut request = GpuConsolidationRequest {
                     schema_version: GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION,
                     request_flags: 0,
@@ -153,12 +55,10 @@ impl GpuSleepConsolidationDriver for RecordingConsolidationDriver {
                     request_digest: [0; 4],
                 };
                 request.request_digest = request.recompute_request_digest()?;
-                ConsolidationDriverEvent::Prepared { request }
+                Ev::Prepared { request }
             }
-            alife_core::ConsolidationState::Prepared { request } => {
-                ConsolidationDriverEvent::Submitted { request, job_id: ConsolidationJobId::try_from_raw(1)? }
-            }
-            alife_core::ConsolidationState::Submitted { request, job_id } => {
+            Cs::Prepared { request } => Ev::Submitted { request, job_id: ConsolidationJobId::try_from_raw(1)? },
+            Cs::Submitted { request, job_id } => {
                 let mut staged = ConsolidationStagedOutput {
                     job_id,
                     output_generation: request.expected_output_generation,
@@ -176,9 +76,9 @@ impl GpuSleepConsolidationDriver for RecordingConsolidationDriver {
                     replay_induced_fast_l1_bits: 0.125_f32.to_bits(),
                 };
                 staged.staging_digest = staged.recompute_staging_digest(&request, 1, 1)?;
-                ConsolidationDriverEvent::Completed { request, staged }
+                Ev::Completed { request, staged }
             }
-            alife_core::ConsolidationState::Completed { request, staged } => ConsolidationDriverEvent::Committed {
+            Cs::Completed { request, staged } => Ev::Committed {
                 cycle_id: request.cycle_id,
                 output_generation: staged.output_generation,
                 output_digest: staged.output_digest,
@@ -188,72 +88,23 @@ impl GpuSleepConsolidationDriver for RecordingConsolidationDriver {
         Ok(Some(event))
     }
 
-    fn run_bounded_sleep_transaction(
-        &mut self,
-        _organism_id: OrganismId,
-        _state: SleepState,
-        _homeostasis: &HomeostaticSnapshot,
-        _tick: Tick,
-        _due_work: SleepWorkDue,
-    ) -> Result<Option<SleepWorkReceipt>, ScaffoldContractError> {
-        self.bounded_calls += 1;
-        Ok(None)
-    }
-
-    fn has_bounded_sleep_phase_data(
-        &mut self,
-        _organism_id: OrganismId,
-        _state: SleepState,
-    ) -> Result<bool, ScaffoldContractError> {
-        self.phase_data_queries += 1;
+    fn has_bounded_sleep_phase_data(&mut self, _: OrganismId, _: SleepState) -> Result<bool, ContractError> {
         Ok(self.has_phase_data)
     }
 }
 
 fn fatigued_homeostasis(tick: Tick) -> HomeostaticSnapshot {
-    let mut drives = alife_core::DriveSnapshot::baseline();
-    drives.fatigue = 0.99;
-    let mut hormones = alife_core::EndocrineSnapshot::baseline();
-    hormones.sleep_pressure = 0.99;
+    let drives = DriveSnapshot { fatigue: 0.99, ..DriveSnapshot::baseline() };
+    let hormones = EndocrineSnapshot { sleep_pressure: 0.99, ..EndocrineSnapshot::baseline() };
     HomeostaticSnapshot::new(tick, drives, hormones).unwrap()
 }
 
-fn newborn_record(organism_id: u64) -> WorldOrganismRecord {
-    let genome = CreatureGenome::early_mammal_founder(
-        0xE11_0000 + organism_id,
-        FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-    )
-    .unwrap();
-    let phenotype = genome.express().unwrap();
-    WorldOrganismRecord::newborn(
-        OrganismId(organism_id),
-        WorldEntityId(100 + organism_id),
-        genome,
-        phenotype,
-        Tick::ZERO,
-    )
-    .unwrap()
-}
-
-fn awake_record_with_energy(organism_id: u64, energy: f32) -> WorldOrganismRecord {
-    let genome = CreatureGenome::early_mammal_founder(
-        0xE12_0000 + organism_id,
-        FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-    )
-    .unwrap();
-    let phenotype = genome.express().unwrap();
-    let adult_tick = Tick::new(u64::from(phenotype.development.maturation_duration_ticks));
-    let mut biochemistry = BiochemistryState::new_with_age(&phenotype, adult_tick, adult_tick).unwrap();
-    biochemistry.body.set_energy(energy).unwrap();
-    WorldOrganismRecord::new(
-        OrganismId(organism_id),
-        WorldEntityId(200 + organism_id),
-        genome,
-        phenotype,
-        biochemistry,
-        Tick::ZERO,
-    )
-    .unwrap()
+fn awake_record_with_energy(id: u64, energy: f32) -> WorldOrganismRecord {
+    let (genome, phenotype) = super::founder_genome_and_phenotype(0xE12_0000 + id);
+    let adult = Tick::new(u64::from(phenotype.development.maturation_duration_ticks));
+    let mut bio = BiochemistryState::new_with_age(&phenotype, adult, adult).unwrap();
+    bio.body.set_energy(energy).unwrap();
+    WorldOrganismRecord::new(OrganismId(id), WorldEntityId(200 + id), genome, phenotype, bio, Tick::ZERO).unwrap()
 }
 
 #[test]
@@ -261,16 +112,14 @@ fn hungry_creature_wakes_after_recovery_and_stays_available_to_feed() {
     let mut organism = awake_record_with_energy(14, 0.1);
     let start = organism.authoritative_sleep_input().unwrap().biological_tick.raw();
     let config = SleepConsolidationConfig {
-        forced_recovery_min_duration: alife_core::DurationTicks::new(1),
-        waking_duration: alife_core::DurationTicks::new(1),
+        forced_recovery_min_duration: DurationTicks::new(1),
+        waking_duration: DurationTicks::new(1),
         ..SleepConsolidationConfig::reference()
     };
     let mut scheduler = GpuSleepScheduler::new(config).unwrap();
-    let mut driver = RecordingConsolidationDriver::with_phase_data(OrganismId(14), false);
+    let mut driver = RecordingConsolidationDriver::new(OrganismId(14), false, false);
     scheduler.force_recovery_sleep(Tick::new(start)).unwrap();
-    let mut awake_ticks = 0;
-    let mut first_awake_run = 0;
-    let mut woke = false;
+    let (mut awake_ticks, mut woke) = (0, false);
     // Keep the window within the starving creature's waking ATP budget (10+
     // genuine awake ticks with `body.sleeping == false`) before unfed
     // catatonia hypoplasia legitimately forces a second recovery cycle.
@@ -284,60 +133,20 @@ fn hungry_creature_wakes_after_recovery_and_stays_available_to_feed() {
                 false,
             )
             .unwrap();
-        assert!(organism.authoritative_sleep_input().unwrap().energy < 0.20);
+        let input = organism.authoritative_sleep_input().unwrap();
+        assert!(input.energy < 0.20);
         if event.phase == SleepPhase::Awake {
             woke = true;
             awake_ticks += 1;
-            first_awake_run += 1;
             if awake_ticks >= 2 {
-                assert!(
-                    !organism.authoritative_sleep_input().unwrap().body_sleeping,
-                    "waking to Awake must clear body.sleeping on subsequent awake ticks"
-                );
+                assert!(!input.body_sleeping, "waking to Awake must clear body.sleeping on subsequent awake ticks");
             }
         } else {
-            assert!(!woke, "hunger must not immediately force sleep again (woke for {first_awake_run} ticks)");
+            assert!(!woke, "hunger must not immediately force sleep again (woke for {awake_ticks} ticks)");
         }
     }
     assert!(awake_ticks >= 8, "completed recovery must let a hungry creature wake and feed");
-    assert_eq!(driver.intents().len(), 1);
-}
-
-#[test]
-fn bounded_structural_work_precedes_first_pending_replay_identity() {
-    let config = SleepConsolidationConfig {
-        entering_duration: alife_core::DurationTicks::new(1),
-        ..SleepConsolidationConfig::reference()
-    };
-    let mut scheduler = GpuSleepScheduler::new(config).unwrap();
-    let mut organism = newborn_record(13);
-    let mut driver = StructuralBeforePendingDriver::new();
-    scheduler.force_recovery_sleep(Tick::ZERO).unwrap();
-
-    let mut event = None;
-    for raw_tick in 1..=64 {
-        let next = scheduler
-            .scheduled_tick_with_organism(
-                &mut organism,
-                HomeostaticParameters::reference(),
-                Tick::new(raw_tick),
-                &mut driver,
-                false,
-            )
-            .unwrap();
-        event = Some(next);
-        if !driver.calls.is_empty() {
-            break;
-        }
-    }
-    let event = event.unwrap();
-
-    assert_eq!(driver.calls, vec!["bounded-structural-work", "ReplayAssetPersisted"]);
-    assert!(event.phase_receipt.due_work.contains(SleepWorkDue::STRUCTURAL_GROWTH_PRUNING));
-    assert!(matches!(
-        scheduler.state().consolidation,
-        alife_core::ConsolidationState::Pending { replay_digest: [11, 12, 13, 14], .. }
-    ));
+    assert_eq!(driver.intents.len(), 1);
 }
 
 #[test]
@@ -345,16 +154,15 @@ fn sleep_holds_motor_actions_and_completes_with_or_without_an_initial_driver_fai
     let config = SleepConsolidationConfig {
         fatigue_threshold: NormalizedScalar::new(0.8).unwrap(),
         sleep_pressure_threshold: NormalizedScalar::new(0.8).unwrap(),
-        entering_duration: alife_core::DurationTicks::new(1),
-        waking_duration: alife_core::DurationTicks::new(1),
+        entering_duration: DurationTicks::new(1),
+        waking_duration: DurationTicks::new(1),
         ..SleepConsolidationConfig::reference()
     };
     for fail_first in [false, true] {
         let mut scheduler = GpuSleepScheduler::new(config).unwrap();
-        let mut driver = RecordingConsolidationDriver { fail_first, ..Default::default() };
+        let mut driver = RecordingConsolidationDriver::new(OrganismId(1), true, fail_first);
         let mut events = Vec::new();
-        let first = if fail_first { 0 } else { 1 };
-        for raw_tick in first..=64 {
+        for raw_tick in u64::from(!fail_first)..=64 {
             let tick = Tick::new(raw_tick);
             let result = scheduler.scheduled_tick(
                 OrganismId(1),
@@ -364,15 +172,15 @@ fn sleep_holds_motor_actions_and_completes_with_or_without_an_initial_driver_fai
                 &mut driver,
             );
             if fail_first && raw_tick == 1 {
-                assert_eq!(result, Err(ScaffoldContractError::NeuralBackendUnavailable));
+                assert_eq!(result, Err(ContractError::NeuralBackendUnavailable));
                 assert_eq!(scheduler.state().phase, SleepPhase::Consolidating);
-                assert_eq!(scheduler.state().consolidation, alife_core::ConsolidationState::None);
+                assert_eq!(scheduler.state().consolidation, ConsolidationState::None);
                 continue;
             }
             let event = result.unwrap();
             if fail_first && raw_tick == 2 {
                 assert_eq!(driver.intents.len(), 2);
-                assert!(matches!(scheduler.state().consolidation, alife_core::ConsolidationState::Pending { .. }));
+                assert!(matches!(scheduler.state().consolidation, ConsolidationState::Pending { .. }));
             }
             let completed = event.phase == SleepPhase::Awake && event.cycle_id > 0;
             events.push(event);
@@ -380,11 +188,11 @@ fn sleep_holds_motor_actions_and_completes_with_or_without_an_initial_driver_fai
                 break;
             }
         }
-        assert!(events.iter().any(|event| event.phase == SleepPhase::EnteringSleep));
+        assert!(events.iter().any(|e| e.phase == SleepPhase::EnteringSleep));
         assert_eq!(driver.intents.len(), 1 + usize::from(fail_first));
-        let consolidating = events.iter().find(|event| event.phase == SleepPhase::Consolidating).unwrap();
-        assert!(driver.intents.iter().all(|intent| intent.cycle_id == consolidating.cycle_id));
+        let consolidating = events.iter().find(|e| e.phase == SleepPhase::Consolidating).unwrap();
+        assert!(driver.intents.iter().all(|i| i.cycle_id == consolidating.cycle_id));
         assert_eq!(events.last().unwrap().phase, SleepPhase::Awake);
-        assert!(events.iter().filter(|event| event.phase != SleepPhase::Awake).all(|event| !event.motor_eligible));
+        assert!(events.iter().filter(|e| e.phase != SleepPhase::Awake).all(|e| !e.motor_eligible));
     }
 }

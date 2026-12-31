@@ -1,13 +1,15 @@
 use super::candidate_index::has_category_cues;
 use super::candidate_index::RecallBucket;
 use super::*;
+use crate::ContractError::InvalidMemoryQuery;
+use crate::ContractResult;
 
 use std::collections::BTreeSet;
 
 pub(super) fn candidate_record_from_patch(
     memory_id: MemoryId,
     patch: &ExperiencePatch,
-) -> Result<CandidateMemoryRecordV2, ScaffoldContractError> {
+) -> ContractResult<CandidateMemoryRecordV2> {
     patch.validate_contract()?;
     candidate_record_from_patch_runtime(memory_id, patch)
 }
@@ -15,9 +17,9 @@ pub(super) fn candidate_record_from_patch(
 pub(super) fn candidate_record_from_patch_runtime(
     memory_id: MemoryId,
     patch: &ExperiencePatch,
-) -> Result<CandidateMemoryRecordV2, ScaffoldContractError> {
+) -> ContractResult<CandidateMemoryRecordV2> {
     let decision = patch.decision();
-    let key = decision.episodic_key().ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
+    let key = decision.episodic_key().ok_or(InvalidMemoryQuery)?;
     let query = key.query();
     let outcome = patch.outcome();
     let (mut valence, pain, disappointment) = memory_consequence(outcome);
@@ -69,7 +71,6 @@ pub(super) fn candidate_record_from_patch_runtime(
         observation_count: 1,
         outcome_contact: representative_outcome_contact(patch),
         executed_actions_json: executed_action::from_patch(patch)?,
-        joint_event: None,
     };
     record.validate_contract()?;
     Ok(record)
@@ -122,15 +123,15 @@ fn matched_outcome_contact(
 pub(super) fn merge_candidate_records(
     retained: &CandidateMemoryRecordV2,
     observation: &CandidateMemoryRecordV2,
-) -> Result<CandidateMemoryRecordV2, ScaffoldContractError> {
+) -> ContractResult<CandidateMemoryRecordV2> {
     retained.validate_contract()?;
     observation.validate_contract()?;
-    if retained.identity() != observation.identity() || !compatible_memory_outcomes(retained, observation) {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
+    bail_if!(
+        retained.identity() != observation.identity() || !compatible_memory_outcomes(retained, observation),
+        InvalidMemoryQuery,
+    );
     let old_count = retained.observation_count;
-    let new_count =
-        old_count.checked_add(observation.observation_count).ok_or(ScaffoldContractError::ScalarOutOfRange)?;
+    let new_count = old_count.checked_add(observation.observation_count).ok_or(ContractError::ScalarOutOfRange)?;
     let old_weight = old_count as f32 / new_count as f32;
     let new_weight = observation.observation_count as f32 / new_count as f32;
     let mut merged = retained.clone();
@@ -165,13 +166,7 @@ pub(super) fn merge_candidate_records(
     if observation_event > retained_event {
         merged.executed_actions_json = observation.executed_actions_json.clone();
     }
-    if observation.joint_event.as_ref().map_or(0, |e| e.sequence())
-        > retained.joint_event.as_ref().map_or(0, |e| e.sequence())
-    {
-        merged.joint_event = observation.joint_event.clone();
-    }
-    merged.schema_version =
-        if merged.joint_event.is_some() { joint_membership::RECORD_SCHEMA } else { MEMORY_RECALL_SCHEMA_VERSION };
+    merged.schema_version = MEMORY_RECALL_SCHEMA_VERSION;
     merged.observation_count = new_count;
     merged.validate_contract()?;
     Ok(merged)
@@ -192,7 +187,6 @@ pub(super) struct TargetRecallResult {
 
 #[derive(Clone)]
 pub(super) struct FamilyRecallResult {
-    pub(super) provenance: Option<Box<MemoryFamilySourcesV1>>,
     pub(super) values: [f32; MEMORY_VALUE_V1_COUNT],
     pub(super) confidence: Confidence,
     pub(super) source_count: u16,
@@ -207,7 +201,7 @@ pub(super) fn recall_target_channel(
     store: &CandidateMemoryStoreV2,
     query: &CandidateMemoryQueryV2,
     exact_key: &TargetMemoryBucketKey,
-) -> Result<TargetRecallResult, ScaffoldContractError> {
+) -> ContractResult<TargetRecallResult> {
     recall_target_channel_with_budget(store, query, exact_key, MEMORY_TARGET_SEARCH_CAP)
 }
 
@@ -216,7 +210,7 @@ pub(super) fn recall_target_channel_with_budget(
     query: &CandidateMemoryQueryV2,
     exact_key: &TargetMemoryBucketKey,
     search_cap: usize,
-) -> Result<TargetRecallResult, ScaffoldContractError> {
+) -> ContractResult<TargetRecallResult> {
     if query.tracked_object_id().is_none() {
         return Ok(TargetRecallResult {
             values: [0.0; MEMORY_LATENT_V1_COUNT],
@@ -284,20 +278,20 @@ pub(super) fn recall_target_channel_with_budget(
     // individual may borrow evidence from equivalent observable properties.
     let generalized = eligible == 0 && has_category_cues(query.features());
     if generalized {
-        let key = exact_key.category_key(query.features());
-        let category_ids = store.lookup(RecallBucket::Target(key));
+        let category_ids = store.lookup(RecallBucket::Target(exact_key.category_key(query.features())));
         eligible = eligible.saturating_add(category_ids.len() as u32);
         for &id in category_ids.iter().take(search_cap.saturating_sub(searched as usize)) {
             searched += 1;
-            let record = &store.records[&id.raw()];
-            let score = target_similarity(query.features(), &record.query_features);
-            if score >= MEMORY_MIN_SIMILARITY && equivalent_category_cues(query.features(), &record.query_features) {
+            let r = &store.records[&id.raw()];
+            let score = target_similarity(query.features(), &r.query_features);
+            if score >= MEMORY_MIN_SIMILARITY && equivalent_category_cues(query.features(), &r.query_features) {
                 matches.push((id, score));
             }
         }
     }
     sort_and_truncate_matches(&mut matches);
-    let (values, confidence, source_count, best_source) = aggregate_target_matches(store, &matches, query.tick())?;
+    let (values, confidence, source_count, best_source) =
+        aggregate_matches(store, &matches, query.tick(), |r| r.target_latent)?;
     let confidence = Confidence::new(confidence.raw() * if generalized { 0.75 } else { 1.0 })?;
     Ok(TargetRecallResult {
         values,
@@ -306,7 +300,7 @@ pub(super) fn recall_target_channel_with_budget(
         best_source,
         eligible,
         searched,
-        matches: u16::try_from(matches.len()).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
+        matches: u16::try_from(matches.len()).map_err(|_| InvalidMemoryQuery)?,
         category_read: generalized,
         social_emission,
     })
@@ -316,7 +310,7 @@ pub(super) fn recall_family_channel(
     store: &CandidateMemoryStoreV2,
     query: &CandidateMemoryQueryV2,
     exact_key: &MemoryBucketKey,
-) -> Result<FamilyRecallResult, ScaffoldContractError> {
+) -> ContractResult<FamilyRecallResult> {
     recall_family_channel_with_budget(store, query, exact_key, MEMORY_FAMILY_SEARCH_CAP)
 }
 
@@ -325,17 +319,7 @@ pub(super) fn recall_family_channel_with_budget(
     query: &CandidateMemoryQueryV2,
     exact_key: &MemoryBucketKey,
     search_cap: usize,
-) -> Result<FamilyRecallResult, ScaffoldContractError> {
-    recall_family_channel_with_provenance(store, query, exact_key, search_cap, false)
-}
-
-pub(super) fn recall_family_channel_with_provenance(
-    store: &CandidateMemoryStoreV2,
-    query: &CandidateMemoryQueryV2,
-    exact_key: &MemoryBucketKey,
-    search_cap: usize,
-    collect_provenance: bool,
-) -> Result<FamilyRecallResult, ScaffoldContractError> {
+) -> ContractResult<FamilyRecallResult> {
     let ids = collect_shortlist(
         &neighbor_family_keys(exact_key),
         |key| {
@@ -380,34 +364,29 @@ pub(super) fn recall_family_channel_with_provenance(
     select_current_individual_outcome(store, &mut matches);
     let generalized = eligible == 0 && query.tracked_object_id().is_some() && has_category_cues(query.features());
     if generalized {
-        let key = exact_key.category_key(query.features());
-        let category_ids = store.lookup(RecallBucket::Family(key));
+        let category_ids = store.lookup(RecallBucket::Family(exact_key.category_key(query.features())));
         eligible = eligible.saturating_add(category_ids.len() as u32);
         for &id in category_ids.iter().take(search_cap.saturating_sub(searched as usize)) {
             searched += 1;
-            let record = &store.records[&id.raw()];
-            let score = family_similarity(query.features(), &record.query_features);
-            if score >= MEMORY_MIN_SIMILARITY && equivalent_category_cues(query.features(), &record.query_features) {
+            let r = &store.records[&id.raw()];
+            let score = family_similarity(query.features(), &r.query_features);
+            if score >= MEMORY_MIN_SIMILARITY && equivalent_category_cues(query.features(), &r.query_features) {
                 matches.push((id, score));
             }
         }
     }
     sort_and_truncate_matches(&mut matches);
-    let (values, confidence, source_count, best_source, mut provenance) =
-        aggregate_family_matches_with_provenance(store, &matches, query.tick(), collect_provenance)?;
-    if let Some(provenance) = &mut provenance {
-        provenance.category_generalized = generalized;
-    }
+    let (values, confidence, source_count, best_source) =
+        aggregate_matches(store, &matches, query.tick(), |r| r.family_value)?;
     let confidence = Confidence::new(confidence.raw() * if generalized { 0.75 } else { 1.0 })?;
     Ok(FamilyRecallResult {
-        provenance,
         values,
         confidence,
         source_count,
         best_source,
         eligible,
         searched,
-        matches: u16::try_from(matches.len()).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
+        matches: u16::try_from(matches.len()).map_err(|_| InvalidMemoryQuery)?,
         category_read: generalized,
     })
 }
@@ -448,7 +427,7 @@ fn collect_shortlist<'a, K: Ord>(
         let distance = store
             .records
             .get(&id.raw())
-            .map_or(u32::MAX, |record| target_bin_distance(query_bins, record.identity().exact_target_bins));
+            .map_or(u32::MAX, |record| target_bin_distance(query_bins, record.identity().target_bins));
         (distance, id.raw())
     });
     ids.truncate(cap);
@@ -540,12 +519,13 @@ fn sort_and_truncate_matches(matches: &mut Vec<(MemoryId, f32)>) {
     matches.truncate(MEMORY_RECALL_TOP_K);
 }
 
-fn aggregate_target_matches(
+fn aggregate_matches<const N: usize>(
     store: &CandidateMemoryStoreV2,
     matches: &[(MemoryId, f32)],
     tick: Tick,
-) -> Result<([f32; MEMORY_LATENT_V1_COUNT], Confidence, u16, Option<MemoryId>), ScaffoldContractError> {
-    let mut output = [0.0; MEMORY_LATENT_V1_COUNT];
+    extract: fn(&CandidateMemoryRecordV2) -> [f32; N],
+) -> ContractResult<([f32; N], Confidence, u16, Option<MemoryId>)> {
+    let mut output = [0.0; N];
     let total = matches.iter().map(|(_, score)| *score).sum::<f32>();
     if total <= 0.0 {
         return Ok((output, Confidence::new(0.0)?, 0, None));
@@ -554,7 +534,7 @@ fn aggregate_target_matches(
     for (memory_id, score) in matches {
         let record = &store.records[&memory_id.raw()];
         let weight = *score / total;
-        for (value, source) in output.iter_mut().zip(record.target_latent) {
+        for (value, source) in output.iter_mut().zip(extract(record)) {
             *value += source * weight;
         }
         weighted_confidence += record.confidence * weight * retention_factor(record, tick);
@@ -563,7 +543,7 @@ fn aggregate_target_matches(
     Ok((
         output.map(|value| value.clamp(-1.0, 1.0)),
         Confidence::new((weighted_confidence * average_similarity).clamp(0.0, 1.0))?,
-        u16::try_from(matches.len()).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
+        u16::try_from(matches.len()).map_err(|_| InvalidMemoryQuery)?,
         matches.first().map(|(id, _)| *id),
     ))
 }
@@ -572,66 +552,8 @@ fn aggregate_family_matches(
     store: &CandidateMemoryStoreV2,
     matches: &[(MemoryId, f32)],
     tick: Tick,
-) -> Result<([f32; MEMORY_VALUE_V1_COUNT], Confidence, u16, Option<MemoryId>), ScaffoldContractError> {
-    let (values, confidence, count, best, _) = aggregate_family_matches_with_provenance(store, matches, tick, false)?;
-    Ok((values, confidence, count, best))
-}
-
-#[allow(clippy::type_complexity)]
-fn aggregate_family_matches_with_provenance(
-    store: &CandidateMemoryStoreV2,
-    matches: &[(MemoryId, f32)],
-    tick: Tick,
-    collect_provenance: bool,
-) -> Result<
-    ([f32; MEMORY_VALUE_V1_COUNT], Confidence, u16, Option<MemoryId>, Option<Box<MemoryFamilySourcesV1>>),
-    ScaffoldContractError,
-> {
-    let mut provenance = collect_provenance.then(|| Box::new(MemoryFamilySourcesV1::empty()));
-    let mut output = [0.0; MEMORY_VALUE_V1_COUNT];
-    let total = matches.iter().map(|(_, score)| *score).sum::<f32>();
-    if total <= 0.0 {
-        return Ok((output, Confidence::new(0.0)?, 0, None, provenance));
-    }
-    let mut weighted_confidence = 0.0;
-    for (index, (memory_id, score)) in matches.iter().enumerate() {
-        let record = &store.records[&memory_id.raw()];
-        let weight = *score / total;
-        if let Some(provenance) = &mut provenance {
-            provenance.sources[index] = Some(MemoryFamilySourceV1 {
-                memory_id: *memory_id,
-                organism_id: OrganismId(record.organism_id_raw),
-                profile: crate::SensorProfileIdentity {
-                    profile_id: crate::SensorProfileId(record.profile_id_raw),
-                    profile_schema_version: record.profile_schema_version,
-                    sensory_abi_version: record.sensory_abi_version_raw,
-                },
-                family: CandidateActionFamily::try_from_raw(record.family_raw as u8)?,
-                prior_tracked_target: (record.tracked_object_id_raw != 0)
-                    .then_some(crate::TrackedObjectId(record.tracked_object_id_raw)),
-                sequence_id: record.source_sequence_id,
-                first_tick: record.first_tick,
-                last_tick: record.last_tick,
-                observation_count: record.observation_count,
-                episode_confidence: record.confidence,
-                similarity: *score,
-                aggregate_weight: weight,
-                outcome_contact: record.outcome_contact,
-            });
-        }
-        for (value, source) in output.iter_mut().zip(record.family_value) {
-            *value += source * weight;
-        }
-        weighted_confidence += record.confidence * weight * retention_factor(record, tick);
-    }
-    let average_similarity = total / matches.len() as f32;
-    Ok((
-        output.map(|value| value.clamp(-1.0, 1.0)),
-        Confidence::new((weighted_confidence * average_similarity).clamp(0.0, 1.0))?,
-        u16::try_from(matches.len()).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
-        matches.first().map(|(id, _)| *id),
-        provenance,
-    ))
+) -> ContractResult<([f32; MEMORY_VALUE_V1_COUNT], Confidence, u16, Option<MemoryId>)> {
+    aggregate_matches(store, matches, tick, |r| r.family_value)
 }
 
 // The target channel ignores action lanes, while family recall includes them.
@@ -713,20 +635,21 @@ pub(super) fn retention_priority(record: &CandidateMemoryRecordV2, tick: Tick) -
     }
 }
 
-pub(super) fn corroborated_retrieval(patch: &ExperiencePatch, observation: &CandidateMemoryRecordV2) -> bool {
+pub(super) fn corroborated_retrieval(
+    patch: &ExperiencePatch,
+    observation: &CandidateMemoryRecordV2,
+) -> ContractResult<bool> {
     let frame = patch.pre_action().perception();
-    let offset = usize::from(patch.decision().episodic_key().unwrap().query().candidate_index())
-        * crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE;
+    let key = patch.decision().episodic_key().ok_or(InvalidMemoryQuery)?;
+    let offset = usize::from(key.query().candidate_index()) * crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE;
     let Some(lanes) = frame.context().values().get(offset..offset + crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE)
     else {
-        return false;
+        return Ok(false);
     };
-    lanes[15] > 0.0
-        && lanes[13] > 0.0
-        && lanes[8..12]
-            .iter()
-            .zip(observation.family_value)
-            .all(|(expected, measured)| (*expected - measured).abs() <= 0.2)
+    let family = (lanes[15] > 0.0 && lanes[13] > 0.0).then_some(&lanes[8..12]);
+    Ok(family.is_some_and(|values| {
+        values.iter().zip(observation.family_value).all(|(expected, measured)| (*expected - measured).abs() <= 0.2)
+    }))
 }
 
 // Conflicting individual events remain stored, but a newer measured outcome

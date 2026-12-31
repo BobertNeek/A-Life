@@ -61,9 +61,38 @@ The kiln theme and Kilnivore icons are independent. Try `ferracotta --theme neut
 
 The five bottom icons switch between baby, adult female, adult male, pregnant and elder. Each form has its own editable geometry and coat. The DNA tool regenerates the other four forms from whichever form is currently open, after a confirmation prompt. Undo recovers overrides replaced by regeneration.
 
-Open **Sculptiary** with the framed face (**G**). Click the pencil (**F2**) to change the name on all five forms. The check mark keeps the name in the editor. The disk saves an editable PNG card in `Sculptiary/`. Previous cards keep their original names. Existing cards in the older `creature_gallery/` directory remain readable. The two parent buttons and heart also work inside the Sculptiary. The host game controls health, intelligence, movement speed, perception and action outcomes.
+Open **Sculptiary** with the framed face (**G**). Click the pencil (**F2**) to change the name on all five forms. The check mark keeps the name in the editor. The disk saves an editable PNG card in `Sculptiary/`. Previous cards keep their original names. The two parent buttons and heart also work inside the Sculptiary. The host game controls health, intelligence, movement speed, perception and action outcomes.
 
 A JSON blueprint or **original PNG card** preserves all five forms and embedded converted meshes. Resizing or recompressing a card in an image editor can remove the embedded data. A photo is a picture only. Keep the original JSON for further work.
+
+## Grow and bend a finger
+
+Open **Build → Rig** on a copy of a creature. Start with **Ball** for a simple palm. On an existing creature, **Bind body only** keeps accessories editable. **Bind whole form** turns the visible pieces into one editable mesh and replaces their separate controls.
+
+1. In **Joints**, choose **Grow clay** and **Weld**. Set **Thickness** and drag from the wrist past the edge of the palm. Drag from the new tip to add a knuckle. Start again at the wrist for the next finger.
+2. Choose **Pick joint** and point at the finger. The readout tells you which joint moves the most clay there. Click to select it, then choose **Focus** to work close up. **Frame** brings the whole model back.
+3. In **Pose**, drag the ring or scroll over the knuckle. Scroll away from a joint to zoom. If the next finger bends too, open **Weights**. Warm colors show where the selected joint pulls hardest. Hover before painting. An amber ring means the brush reaches points controlled by different joints. The panel shows how many points it touches and names the main joints. Reduce **Radius** until the brush stays on the finger you want to fix. Set **Weight** to zero and brush over the clay that should stay still.
+
+   If the knuckle pinches, choose **Soften** and brush along the crease. Try the bend again. More passes spread the bend farther. **Whole piece** softens all the clay connected to the spot you click. Undo to compare.
+
+4. Use **Mesh** to shape the tip and **Finish** to color it. A connected piece can be the entire welded hand. Choose a joint or use the brush to paint just one finger.
+5. In **Clips**, save the first key, choose **Extend by 1 s** and bend the finger in **Pose**. Save the second key. Click either key to check it. **Replace key** updates the pose at that time.
+
+To add a nail, place a small flattened ball over the fingertip. Choose **Mesh → Reshape**, click the nail, turn on **Fit to clay** and inspect the preview from both sides. **Apply** makes it follow the finger as it bends. **Cancel** leaves it as it was.
+
+For a creature with its own eyelid joints, save an open pose at zero and a closed pose at the end of a separate clip. Keep the body still between those keys. Click **Use to blink** to blink during movement and close the eyes for sleep. Click **Drives blink** again to switch this off. Previewing a saved clip plays its own poses exactly.
+
+For a custom walk, start with a planted foot, key the stride and finish on the first pose. In **Clips**, click **Use to walk** and try moving the creature. Click **Drives walk** again to bring back the original gait.
+
+If a captured wave clips through a reshaped limb, record a gesture that fits. Choose **Use to greet** to play it when the creature signals. Click **Drives greeting** to bring back the original wave. Use separate clips for walking, blinking and greeting. Changing a clip’s role keeps the keys.
+
+To keep a finger still while the others curl, click an open key and choose **Edit pose**. Select its first joint and click **Hold in clip**. Choose **Branch** to include the knuckles. Compare **Original** and **With hold** at the same time. **Apply hold** updates all affected keys in one undoable edit. **Cancel** restores the working pose.
+
+In Studio, use **Rebuild** to fuse overlapping clay or simplify a detailed model. The current form stays in place while the edit runs. **Cancel** discards the pending result. After it finishes, **Undo** restores the entire previous shape in one step.
+
+Save an editable card or family JSON. **Apply to all ages** replaces the other forms. Keep a copy before using it if you shaped any ages separately.
+
+See [the rig controls and script examples](CLI.md#edit-a-skeleton-and-its-mesh) for joining pieces, setting joint axes and simplifying a mesh.
 
 ## Blender and glTF
 

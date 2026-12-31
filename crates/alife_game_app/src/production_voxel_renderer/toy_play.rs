@@ -1,7 +1,6 @@
 //! A rattle can be pointed and rolled like a marble. Pearls show intention;
 //! a ripple at the instrument means its physical body was actually struck.
 use super::*;
-#[cfg(feature = "gpu-runtime")]
 use bevy::prelude::*;
 
 pub(super) fn default_aim(world: &alife_world::HeadlessWorld, ball: &alife_world::WorldObject) -> Vec2 {
@@ -15,11 +14,29 @@ pub(super) fn default_aim(world: &alife_world::HeadlessWorld, ball: &alife_world
         .clamp_length_max(6.)
 }
 
-#[cfg(feature = "gpu-runtime")]
 mod articulation;
-#[cfg(feature = "gpu-runtime")]
-pub(super) use live::install;
-#[cfg(feature = "gpu-runtime")]
+
+pub(super) fn claim_roll(
+    hand: &mut god_hand::HandInteraction,
+    world: &alife_world::HeadlessWorld,
+    target: StableVoxelObjectRef,
+    press: RightPress,
+) {
+    if press.lift
+        && target.kind == StableVoxelRefKind::Resource
+        && target.stable_id.is_some_and(|id| world.can_roll_toy(id))
+        && hand.held.is_none()
+        && hand.leading.is_none()
+        && world.led_creature().is_none()
+    {
+        // Keep even a complete click. The picker projects the endpoint
+        // through the same camera while retaining the pressed subject.
+        hand.right_claimed = true;
+        hand.right_press = Some(press);
+    }
+}
+
+pub(super) use live::{install, roll_caption};
 mod live {
     use super::*;
 
@@ -27,7 +44,52 @@ mod live {
     struct Gesture {
         anchor: Option<(WorldEntityId, Vec2)>,
         preview: Option<(Vec3, Vec2)>,
+        notice: Option<(RollNotice, f32)>,
     }
+
+    enum RollNotice {
+        Queued(&'static str),
+        Rejected,
+    }
+
+    impl Gesture {
+        fn report(&mut self, world: &alife_world::HeadlessWorld, id: WorldEntityId, accepted: bool, paused: bool) {
+            self.notice = if !accepted {
+                Some((RollNotice::Rejected, 3.))
+            } else if paused {
+                let subject = if world.entity(id).is_some_and(|o| o.kind == WorldObjectKind::Food) {
+                    world.island_food(id).map_or("Food", |food| care_dock::food_name(food.visible_variety()))
+                } else {
+                    "Toy"
+                };
+                Some((RollNotice::Queued(subject), 3.))
+            } else {
+                None
+            };
+        }
+    }
+
+    pub(in crate::production_voxel_renderer) fn roll_caption(
+        world: &mut World,
+        paused: bool,
+        hidden: bool,
+        current: &str,
+    ) -> Option<String> {
+        let dt = world.get_resource::<Time<Real>>().map_or(0., |time| time.delta_secs().min(0.25));
+        let mut gesture = world.get_resource_mut::<Gesture>()?;
+        let (notice, seconds) = gesture.notice.as_mut()?;
+        *seconds -= dt;
+        if hidden || *seconds <= 0. || (!paused && matches!(notice, RollNotice::Queued(_))) {
+            gesture.notice = None;
+            return None;
+        }
+        let line = match notice {
+            RollNotice::Queued(subject) => format!("{subject} roll queued. Resume time."),
+            RollNotice::Rejected => "Roll rejected. Try aiming farther away.".to_owned(),
+        };
+        Some(if current.is_empty() { line } else { format!("{current}\n{line}") })
+    }
+
     #[derive(Component)]
     enum Sign {
         Pearl(u8),
@@ -87,7 +149,7 @@ mod live {
     }
 
     fn roll_art(
-        frame: Option<Res<LiveBrainPresentationFrameResource>>,
+        frame: Option<Res<PresentationFrames>>,
         hand: Option<Res<god_hand::HandInteraction>>,
         roots: Query<(&live_food_projection::LiveCareObject, &Transform), Without<Roll>>,
         mut art: Query<(&ChildOf, &mut Transform, &mut Roll)>,
@@ -118,26 +180,26 @@ mod live {
 
     pub(in crate::production_voxel_renderer) fn install(app: &mut App) {
         articulation::install(app);
-        app.add_systems(
-            Update,
-            (register_rolls, roll_art).chain().in_set(ProductionVoxelPresentationSet::ProceduralAnimation),
-        );
+        app.add_systems(Update, (register_rolls, roll_art).chain().in_set(PresentationSet::ProceduralAnimation));
         app.init_resource::<Gesture>().add_systems(
             Update,
-            (gesture.run_if(allowed), cancel.run_if(not(allowed)))
-                .after(handle_fvr03_mouse_selection)
+            (
+                gesture.run_if(allowed.and_then(ordinary_world_input)),
+                cancel.run_if(not(allowed.and_then(ordinary_world_input))),
+            )
+                .after(handle_mouse_selection)
                 .after(care_dock::collect_input)
                 .after(menu::handle_input)
                 .before(god_hand::input)
-                .in_set(ProductionVoxelPresentationSet::Input),
+                .in_set(PresentationSet::Input),
         );
-        app.add_systems(Update, draw.in_set(ProductionVoxelPresentationSet::AuthoritativeProjection));
+        app.add_systems(Update, draw.in_set(PresentationSet::AuthoritativeProjection));
     }
     fn allowed(
         menu: Option<Res<menu::MenuState>>,
         dock: Option<Res<care_dock::State>>,
-        conversation: Option<Res<ProductionConversationLineageUiState>>,
-        ux: Option<Res<Fvr05ProductionUxStateResource>>,
+        conversation: Option<Res<ConversationLineageUi>>,
+        ux: Option<Res<PlayState>>,
     ) -> bool {
         menu::world_input_allowed(menu)
             && orchard::ordinary_hand(dock.as_ref().map(Res::clone))
@@ -150,6 +212,107 @@ mod live {
         state.preview = None;
     }
 
+    // The picker already resolves the down batch, including a same-batch
+    // release. Later batches can also contain motion *after* button-up.
+    fn drag_cursor<'a>(
+        events: impl Iterator<Item = &'a bevy::window::WindowEvent>,
+        window: Entity,
+        cursor: Vec2,
+        press: Option<RightPress>,
+        released: bool,
+        admitted: impl Fn(Vec2) -> bool,
+    ) -> Option<Vec2> {
+        use bevy::window::WindowEvent;
+        let mut active = press.is_none();
+        let mut position = None;
+        let mut up = false;
+        for event in events {
+            match event {
+                WindowEvent::CursorLeft(e) if e.window == window => return None,
+                WindowEvent::WindowFocused(e) if e.window == window && !e.focused => return None,
+                WindowEvent::MouseButtonInput(b) if b.window == window && b.button == MouseButton::Right => {
+                    if b.state.is_pressed() {
+                        active = true;
+                        up = false;
+                    } else if active {
+                        up = true;
+                    }
+                }
+                WindowEvent::CursorMoved(m) if m.window == window => {
+                    if active && !up && !admitted(m.position) {
+                        return None;
+                    }
+                    if up {
+                        // No preceding move in this batch. Rewind only the first
+                        // subsequent delta, or reject an unknown release point.
+                        if position.is_none() {
+                            position = Some(m.position - m.delta?);
+                        }
+                    } else {
+                        position = Some(m.position);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !active || up != released {
+            return None;
+        }
+        let at = press.map_or_else(|| position.unwrap_or(cursor), |p| p.at);
+        admitted(at).then_some(at)
+    }
+
+    impl Gesture {
+        fn advance(
+            &mut self,
+            world: &alife_world::HeadlessWorld,
+            hand: &god_hand::HandInteraction,
+            hovered: StableVoxelObjectRef,
+            mouse: &ButtonInput<MouseButton>,
+            cursor: Vec2,
+            ground: Option<Vec3>,
+        ) -> Option<(WorldEntityId, Vec2)> {
+            let previous = self.anchor.take();
+            self.preview = None;
+            let ground = ground?;
+            if hand.held.is_some()
+                || hand.leading.is_some()
+                || world.led_creature().is_some()
+                || mouse.pressed(MouseButton::Left)
+                || mouse.just_pressed(MouseButton::Left)
+                || !cursor.is_finite()
+                || !ground.is_finite()
+            {
+                return None;
+            }
+            let pointed = hovered.stable_id.filter(|id| world.can_roll_toy(*id));
+            let held = mouse.pressed(MouseButton::Right);
+            let released = !held && mouse.just_released(MouseButton::Right);
+            let anchor = if mouse.just_pressed(MouseButton::Right) {
+                let press = hand.right_press.filter(|p| p.lift && p.origin.is_finite())?;
+                Some((pointed?, press.origin))
+            } else if held || released {
+                previous
+            } else {
+                None
+            };
+            let id = anchor.map(|p| p.0).or(pointed).filter(|id| world.can_roll_toy(*id))?;
+            let ball = world.entity(id)?;
+            let start = Vec3::new(ball.position.x, ball.position.y, ball.position.z);
+            let aim = if anchor.is_some_and(|(_, p)| cursor.distance(p) > 7.) {
+                (ground - start).xz().clamp_length_max(6.)
+            } else {
+                default_aim(world, ball)
+            };
+            if released && anchor.is_some() {
+                return Some((id, aim));
+            }
+            self.anchor = anchor;
+            self.preview = Some((start, aim));
+            None
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "Optical picking, physical world and window input are independent Bevy resources."
@@ -158,51 +321,55 @@ mod live {
         mut state: ResMut<Gesture>,
         mouse: Res<ButtonInput<MouseButton>>,
         keys: Res<ButtonInput<KeyCode>>,
-        windows: Query<&Window, With<PrimaryWindow>>,
-        selection: Res<Fvr03ProductionVoxelSelectionResource>,
+        windows: Query<(Entity, &Window), With<PrimaryWindow>>,
+        selection: Res<VoxelSelection>,
+        ux: Option<Res<PlayState>>,
         hand: Res<god_hand::HandInteraction>,
-        runtime: Option<NonSendMut<ProductionGpuBrainRuntimeResource>>,
+        runtime: Option<NonSendMut<BrainRuntime>>,
+        mut events: MessageReader<bevy::window::WindowEvent>,
+        cameras: Query<(&Camera, &GlobalTransform), With<VoxelCamera>>,
+        highland: Option<Res<creature_grounding::SelectedTerrain>>,
+        controls: PointerControls,
+        review: Option<Res<graphics_capture::ReviewPointer>>,
     ) {
-        state.preview = None;
-        let Some(mut runtime) = runtime else {
-            state.anchor = None;
+        let sample = (|| {
+            let hovered = selection.hovered?;
+            let (window, win) = windows.single().ok()?;
+            if !win.focused || keys.just_pressed(KeyCode::Escape) || review.is_some() {
+                return None;
+            }
+            let cursor = win.cursor_position()?;
+            if !mouse.just_pressed(MouseButton::Right) && state.anchor.is_none() {
+                return Some((hovered, cursor, hand.ground));
+            }
+            let (camera, pose) = cameras.single().ok()?;
+            if !camera.is_active {
+                return None;
+            }
+            let viewport = camera_navigation::game_viewport(win, Some(camera));
+            let press = if mouse.just_pressed(MouseButton::Right) { Some(hand.right_press?) } else { None };
+            let released = !mouse.pressed(MouseButton::Right) && mouse.just_released(MouseButton::Right);
+            let at = drag_cursor(events.read(), window, cursor, press, released, |p| {
+                p.cmpge(viewport.min).all()
+                    && p.cmplt(viewport.max).all()
+                    && !over_pointer_control(&controls, camera, p)
+            })?;
+            let ground = if press.is_some() || at == cursor {
+                hand.ground
+            } else {
+                let ray = camera.viewport_to_world(pose, at).ok()?;
+                pointer_ground(&ray, highland.as_ref().map(|t| &t.0))
+            };
+            Some((hovered, at, ground))
+        })();
+        events.clear();
+        let (Some(mut runtime), Some((hovered, cursor, ground))) = (runtime, sample) else {
+            cancel(state);
             return;
         };
-        let Some((cursor, ground)) =
-            windows.single().ok().filter(|w| w.focused).and_then(Window::cursor_position).zip(hand.ground).filter(
-                |_| {
-                    selection.hovered.is_some()
-                        && !keys.just_pressed(KeyCode::Escape)
-                        && !mouse.pressed(MouseButton::Left)
-                },
-            )
-        else {
-            state.anchor = None;
-            return;
-        };
-        let world = runtime.runtime.world();
-        let pointed = selection.hovered.and_then(|s| s.stable_id).filter(|id| world.can_roll_toy(*id));
-        if mouse.just_pressed(MouseButton::Right) {
-            state.anchor = pointed.map(|id| (id, cursor));
-        }
-        if !mouse.pressed(MouseButton::Right) && !mouse.just_released(MouseButton::Right) {
-            state.anchor = None;
-        }
-        let Some(id) = state.anchor.map(|p| p.0).or(pointed).filter(|id| world.can_roll_toy(*id)) else {
-            state.anchor = None;
-            return;
-        };
-        let ball = world.entity(id).expect("loose ball was validated");
-        let start = Vec3::new(ball.position.x, ball.position.y, ball.position.z);
-        let aim = if state.anchor.is_some_and(|(_, p)| cursor.distance(p) > 7.) {
-            (ground - start).xz().clamp_length_max(6.)
-        } else {
-            default_aim(world, ball)
-        };
-        state.preview = Some((start, aim));
-        if mouse.just_released(MouseButton::Right) && state.anchor.take().is_some() {
-            let _ = runtime.runtime.roll_player_toy(id, aim.to_array());
-            state.preview = None;
+        if let Some((id, aim)) = state.advance(runtime.runtime.world(), &hand, hovered, &mouse, cursor, ground) {
+            let accepted = runtime.runtime.roll_player_toy(id, aim.to_array()).is_ok();
+            state.report(runtime.runtime.world(), id, accepted, ux.is_some_and(|ux| ux.settings.paused));
         }
     }
 
@@ -211,7 +378,7 @@ mod live {
         mut commands: Commands,
         mut art: Local<Art>,
         state: Res<Gesture>,
-        runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+        runtime: Option<NonSend<BrainRuntime>>,
         surface: Res<creature_grounding::RenderedTerrainSurface>,
         mut meshes: ResMut<Assets<Mesh>>,
         mut materials: ResMut<Assets<StandardMaterial>>,

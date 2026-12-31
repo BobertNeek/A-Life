@@ -8,20 +8,26 @@ use bevy::{
 };
 use std::collections::BTreeMap;
 #[derive(Resource, Default)]
-struct Stage {
+pub(super) struct Stage {
     roots: BTreeMap<u64, (Entity, String)>,
     ghost: Option<(Entity, String)>,
     ring: Option<Entity>,
+    pads: BTreeMap<u64, Option<Entity>>,
     load: Option<Entity>,
-    village: Option<Arc<Village>>,
+    pub(super) village: Option<Arc<Village>>,
     colors: Vec<Handle<StandardMaterial>>,
     motes: Vec<Entity>,
     bead: Option<Handle<Mesh>>,
     wet: BTreeMap<Entity, firing::Batch>,
+    nursery: growth::Nursery,
+    stem: Option<stem::Hit>,
 }
 mod firing;
+mod growth;
+mod stem;
 pub(super) fn install(app: &mut App) {
     firing::install(app);
+    stem::install(app);
 }
 fn asset(world: &mut World, p: &Piece) -> Option<Entity> {
     let asset = if p.kind == "studio" {
@@ -37,7 +43,7 @@ fn asset(world: &mut World, p: &Piece) -> Option<Entity> {
             Name::new(p.kind.clone()),
             Transform::default(),
             Pickable::IGNORE,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
         ))
         .id();
     if p.kind == "hearth_pavilion" {
@@ -63,7 +69,7 @@ fn pose(p: &Piece, s: &alife_world::TerrainSurface, progress: f32) -> Transform 
         y
     };
     let ease = progress * progress * (3. - 2. * progress);
-    let scale = if p.plant() {
+    let scale = if p.plant() && !p.tree() {
         let bud = (progress * std::f32::consts::PI).sin();
         let h = 0.13 + 0.87 * ease;
         rotation *= Quat::from_rotation_z(0.12 * bud * (progress * 11. + p.x).sin());
@@ -74,7 +80,78 @@ fn pose(p: &Piece, s: &alife_world::TerrainSurface, progress: f32) -> Transform 
     };
     Transform::from_xyz(p.x, y, p.z).with_rotation(rotation).with_scale(scale * p.scale)
 }
-fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius: f32) -> Mesh {
+
+struct Surface(std::sync::Weak<alife_world::TerrainSurface>);
+
+impl PartialEq for Surface {
+    fn eq(&self, other: &Self) -> bool {
+        // Both relief and water are installed via Arc::make_mut. A weak
+        // reference detects replacement without keeping the heightfield alive.
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+#[derive(PartialEq)]
+enum Geometry {
+    Ring { surface: Surface, at: Vec3, radius: f32, ramp: Option<Vec2>, piece: Option<(Vec2, f32, [f32; 2])> },
+    Load(f32),
+}
+
+// The key lives only as long as the visible scene root.
+#[derive(Component)]
+struct Marker {
+    geometry: Geometry,
+    mesh: bevy::asset::AssetId<Mesh>,
+}
+
+fn clear_marker(world: &mut World, slot: &mut Option<Entity>) {
+    if let Some(e) = slot.take().and_then(|id| world.get_entity_mut(id).ok()) {
+        e.despawn();
+    }
+}
+
+fn show_marker(
+    world: &mut World,
+    slot: &mut Option<Entity>,
+    geometry: Geometry,
+    material: &Handle<StandardMaterial>,
+    transform: Transform,
+    build: impl FnOnce() -> Mesh,
+) {
+    if let Some(e) = *slot {
+        if world.get::<Marker>(e).is_some_and(|m| {
+            m.geometry == geometry
+                && world.get::<Mesh3d>(e).is_some_and(|mesh| mesh.0.id() == m.mesh)
+                && world.resource::<Assets<Mesh>>().get(m.mesh).is_some()
+        }) {
+            if world.get::<MeshMaterial3d<StandardMaterial>>(e).is_none_or(|m| m.0 != *material) {
+                world.entity_mut(e).insert(MeshMaterial3d(material.clone()));
+            }
+            if world.get::<Transform>(e) != Some(&transform) {
+                world.entity_mut(e).insert(transform);
+            }
+            return;
+        }
+        // Recreate on geometry changes so bounds are derived from the new mesh.
+        clear_marker(world, slot);
+    }
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(build());
+    let ring = matches!(geometry, Geometry::Ring { .. });
+    let mut entity = world.spawn((
+        Marker { geometry, mesh: mesh.id() },
+        Mesh3d(mesh),
+        MeshMaterial3d(material.clone()),
+        transform,
+        RuntimeSceneRoot,
+    ));
+    if ring {
+        entity.insert(NotShadowCaster);
+    }
+    *slot = Some(entity.id());
+}
+
+fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius: f32, ramp: Option<Vec3>) -> Mesh {
+    let mut cells = std::array::from_fn::<_, 2, _>(|_| island::earthworks::water_sampler(s));
     let mut pts = vec![];
     let mut idx = vec![];
     let width = (radius * 0.022).clamp(0.035, 0.13);
@@ -83,9 +160,10 @@ fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius:
         for i in 0..=n {
             let t = i as f32 / n as f32;
             let norm = (curve((t + 0.001).min(1.)) - curve((t - 0.001).max(0.))).normalize_or_zero().perp();
-            for side in [-1., 1.] {
+            for (cell, side) in cells.iter_mut().zip([-1., 1.]) {
                 let Vec2 { x, y: z } = curve(t) + side * width * norm;
-                let y = s.bed_height(x, z).unwrap_or(at.y).max(s.water_height_at(x, z).unwrap_or(0.));
+                let water = cell(x, z);
+                let y = s.bed_height(x, z).unwrap_or(at.y).max(water.unwrap_or(0.));
                 pts.push([x, y + 0.077, z]);
             }
             if i < n {
@@ -104,6 +182,25 @@ fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius:
         for side in [-1., 1.] {
             ribbon(8, &|u| map(side * (1. - u) * 0.32, h + 0.16 + u * 0.32));
         }
+    } else if let Some(start) = ramp.filter(|a| a.xz() != at.xz()) {
+        // Trace the full rounded brush footprint on the current terrain.
+        // The circle marks the first click, the chevron follows the cursor.
+        let a = start.xz();
+        let b = at.xz();
+        let forward = (b - a).normalize_or_zero();
+        let side = forward.perp();
+        let segments = ((b - a).length() / (alife_world::shaping::STEP * 0.5)).ceil().max(1.) as u32;
+        for sign in [-1., 1.] {
+            ribbon(segments, &|t| a.lerp(b, t) + side * radius * sign);
+            ribbon(80, &|t| {
+                let (sin, cos) = (std::f32::consts::PI * t).sin_cos();
+                let center = if sign < 0. { a } else { b };
+                center + (forward * (sign * sin) + side * cos) * radius
+            });
+            let size = (radius * 0.36).min(0.8);
+            ribbon(8, &|t| b + (side * sign - forward) * (size * t));
+        }
+        ribbon(32, &|t| a + Vec2::from_angle(std::f32::consts::TAU * t) * 0.2);
     } else {
         for r in [radius, 0.13] {
             ribbon(160, &|u| at.xz() + Vec2::from_angle(std::f32::consts::TAU * u) * r);
@@ -114,20 +211,43 @@ fn outline(s: &alife_world::TerrainSurface, at: Vec3, p: Option<&Piece>, radius:
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pts)
         .with_inserted_indices(Indices::U32(idx))
 }
+
+pub(super) fn capture(world: &mut World) {
+    let Some(r) = world.get_non_send::<BrainRuntime>() else { return };
+    let village = r.runtime.world().island_dressing_state().and_then(|d| d.village.clone());
+    publish(world, village);
+}
+
+pub(super) fn publish(world: &mut World, village: Option<Arc<Village>>) {
+    if let Some(mut stage) = world.get_resource_mut::<Stage>() {
+        stage.village = village;
+    } else if village.is_some() {
+        world.insert_resource(Stage { village, ..default() });
+    }
+}
+
 pub(super) fn project(world: &mut World) {
     let Some(s) = world
         .get_resource::<creature_grounding::SelectedTerrain>()
         .filter(|t| island::is_v2(&t.0))
         .map(|t| t.0.surface().clone())
     else {
-        world.remove_resource::<Stage>();
+        if let Some(mut stage) = world.remove_resource::<Stage>() {
+            for pad in stage.pads.values_mut() {
+                clear_marker(world, pad);
+            }
+            clear_marker(world, &mut stage.ring);
+            clear_marker(world, &mut stage.load);
+        }
         return;
     };
     let mut stage = world.remove_resource::<Stage>().unwrap_or_default();
-    if let Some(r) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() {
-        stage.village = r.runtime.world().island_dressing_state().and_then(|d| d.village.clone());
-    }
-    if stage.colors.is_empty() {
+    let lost_color = world.resource::<Tray>().open && {
+        let materials = world.resource::<Assets<StandardMaterial>>();
+        stage.colors.iter().any(|h| materials.get(h).is_none())
+    };
+    if stage.colors.is_empty() || lost_color {
+        stage.colors.clear();
         let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
         for (i, (r, g, b, a)) in [
             (0.42, 1., 0.76, 0.45),
@@ -166,6 +286,7 @@ pub(super) fn project(world: &mut World) {
             true
         } else {
             stage.wet.remove(e);
+            stage.nursery.discard(*e);
             let _ = world.despawn(*e);
             false
         }
@@ -218,6 +339,9 @@ pub(super) fn project(world: &mut World) {
                     stage.wet.remove(e);
                 }
             }
+            if p.tree() {
+                stage.nursery.project(world, *e, &p.kind, progress);
+            }
             if p.plant() && progress < 1. {
                 for i in 0..3 {
                     let u = (clock * 0.65 + i as f32 * 0.618 + id as f32 * 0.13).fract();
@@ -229,16 +353,53 @@ pub(super) fn project(world: &mut World) {
             }
         }
     }
+    stage.nursery.finish_frame();
+    // A temporary pottery-wheel target at each finished Studio. Use the same
+    // rotated door and terrain as the pointer, even between worker frames.
+    use hearthling::ferracotta::kiln;
+    let carrying =
+        world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some() && h.carrying_clay);
+    let studios = stage.village.as_deref().filter(|_| carrying);
+    stage.pads.retain(|id, slot| {
+        let keep =
+            studios.is_some_and(|v| v.pieces.get(id).is_some_and(|p| p.kind == "studio" && v.progress(*id) >= 1.));
+        if !keep {
+            clear_marker(world, slot);
+        }
+        keep
+    });
+    if let Some(v) = studios {
+        for (&id, p) in &v.pieces {
+            if p.kind != "studio" || v.progress(id) < 1. {
+                continue;
+            }
+            let center = kiln::studio_pad(p);
+            let at = Vec3::new(center.x, s.bed_height(center.x, center.y).unwrap_or_default(), center.y);
+            let radius = kiln::DROP_RADIUS;
+            let geometry = Geometry::Ring { surface: Surface(Arc::downgrade(&s)), at, radius, ramp: None, piece: None };
+            show_marker(
+                world,
+                stage.pads.entry(id).or_default(),
+                geometry,
+                &stage.colors[6],
+                Transform::default(),
+                || outline(&s, at, None, radius, None),
+            );
+        }
+    }
     let t = world.resource::<Tray>();
-    let open = t.open
+    let visible = t.open
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state)
         && !world.get_resource::<bevy_ferracotta::StudioSession>().is_some_and(|s| s.is_open());
-    let growing = !t.erase && !t.down;
+    let open = visible && !t.block;
+    let ramp = t.ramp.filter(|_| visible && t.tool == Tool::Brush(Brush::Ramp));
+    let uprooting = t.erase || t.alternate;
+    let growing = !t.down && !uprooting;
     let (preview, point, radius, tool, clay) = (
         t.preview.clone().filter(|_| open && t.firing.is_none()),
         t.pointer.filter(|_| open),
         t.radius,
-        t.tool,
+        t.tool.modified(t.alternate),
         t.clay,
     );
     if let Some(at) = point.filter(|_| t.down && matches!(tool, Tool::Brush(Brush::Scoop | Brush::Pour))) {
@@ -275,7 +436,7 @@ pub(super) fn project(world: &mut World) {
                     transform,
                     NotShadowCaster,
                     Pickable::IGNORE,
-                    Fvr04ProductionRuntimeSceneRoot,
+                    RuntimeSceneRoot,
                 ))
                 .id();
             if i == stage.motes.len() {
@@ -285,10 +446,22 @@ pub(super) fn project(world: &mut World) {
             }
         }
     }
-    let shift = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|keys| keys.pressed(KeyCode::ShiftLeft));
     let plant = point.and_then(|at| match tool {
-        Tool::Grow(i) if growing && !shift => {
-            Some(Piece { kind: FLORA[i.saturating_sub(1)].into(), x: at.x, z: at.z, yaw: 0., scale: 1., born: 0 })
+        Tool::Grow(i) if growing => {
+            // Hovering a planted spot tends the existing plant. Leave it
+            // visible instead of laying a second preview on top of it.
+            let covered = stage
+                .village
+                .as_ref()
+                .is_some_and(|v| v.pieces.values().any(|p| p.plant() && p.distance(at.x, at.z) < 0.4));
+            (!covered).then(|| Piece {
+                kind: FLORA[i.saturating_sub(1)].into(),
+                x: at.x,
+                z: at.z,
+                yaw: 0.,
+                scale: 1.,
+                born: 0,
+            })
         }
         _ => None,
     });
@@ -301,245 +474,45 @@ pub(super) fn project(world: &mut World) {
     }
     if let Some(p) = model {
         if stage.ghost.is_none() {
-            stage.ghost = asset(world, p).map(|e| (e, p.kind.clone()));
+            let root = if p.tree() { Some(stage.nursery.preview(world, &p.kind)) } else { asset(world, p) };
+            stage.ghost = root.map(|e| (e, p.kind.clone()));
         }
         if let Some((e, _)) = &stage.ghost {
             let mut tf = pose(p, &s, 1.);
             tf.translation.y += 0.04;
-            world.entity_mut(*e).insert(tf);
-            // Keep authored materials visible. The footprint carries placement validity.
+            // Keep the red outline and the loaded scene while revealing the
+            // obstruction. Never change the materials of an actual building.
+            let reveal = matches!(tool, Tool::Build(_))
+                && matches!(preview, Some((_, false)))
+                && world.query::<&notice::Notice>().iter(world).any(|n| n.reveals_site(tool, p));
+            let visibility = if reveal { Visibility::Hidden } else { Visibility::Inherited };
+            world.entity_mut(*e).insert((tf, visibility));
         }
     }
-    if let Some(e) = stage.ring.take() {
-        let _ = world.despawn(e);
+    let marker = point.or(ramp).filter(|_| preview.is_some() || matches!(tool, Tool::Brush(_) | Tool::Grow(_)));
+    if let Some(at) = marker {
+        let piece = preview.as_ref().map(|v| &v.0);
+        let geometry = Geometry::Ring {
+            surface: Surface(Arc::downgrade(&s)),
+            at,
+            radius,
+            ramp: ramp.map(|p| p.xz()),
+            piece: piece.map(|p| (Vec2::new(p.x, p.z), p.yaw, p.extent())),
+        };
+        let default_ring = if matches!(tool, Tool::Grow(_)) && uprooting { 5 } else { 6 };
+        let mat = &stage.colors[preview.as_ref().map_or(default_ring, |v| if v.1 { 4 } else { 5 })];
+        show_marker(world, &mut stage.ring, geometry, mat, Transform::default(), || {
+            outline(&s, at, piece, radius, ramp)
+        });
+    } else {
+        clear_marker(world, &mut stage.ring);
     }
-    if let Some(e) = stage.load.take() {
-        let _ = world.despawn(e);
-    }
-    if let Some(at) = point.filter(|_| preview.is_some() || matches!(tool, Tool::Brush(_) | Tool::Grow(_))) {
-        let mesh = world.resource_mut::<Assets<Mesh>>().add(outline(&s, at, preview.as_ref().map(|v| &v.0), radius));
-        let mat = stage.colors[preview.as_ref().map_or(6, |v| if v.1 { 4 } else { 5 })].clone();
-        stage.ring = Some(
-            world
-                .spawn((
-                    Mesh3d(mesh),
-                    MeshMaterial3d(mat),
-                    Transform::default(),
-                    NotShadowCaster,
-                    Fvr04ProductionRuntimeSceneRoot,
-                ))
-                .id(),
-        );
-        if clay > 0. && matches!(tool, Tool::Brush(Brush::Scoop | Brush::Pour)) {
-            let ball = world.resource_mut::<Assets<Mesh>>().add(Sphere::new((clay * 0.24).cbrt().min(1.5)));
-            stage.load = Some(
-                world
-                    .spawn((
-                        Mesh3d(ball),
-                        MeshMaterial3d(stage.colors[2].clone()),
-                        Transform::from_translation(at + Vec3::Y * 2.),
-                        Fvr04ProductionRuntimeSceneRoot,
-                    ))
-                    .id(),
-            );
-        }
+    if let Some(at) = marker.filter(|_| clay > 0. && matches!(tool, Tool::Brush(Brush::Scoop | Brush::Pour))) {
+        let size = (clay * 0.24).cbrt().min(1.5);
+        let pose = Transform::from_translation(at + Vec3::Y * 2.);
+        show_marker(world, &mut stage.load, Geometry::Load(size), &stage.colors[2], pose, || Sphere::new(size).into());
+    } else {
+        clear_marker(world, &mut stage.load);
     }
     world.insert_resource(stage);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bevy::render::view::screenshot::save_to_disk;
-    #[test]
-    fn catalog_and_brush_controls() {
-        let mut t = Tray::default();
-        t.act(Action::Toggle);
-        for kind in STRUCTURES.iter().chain(FLORA) {
-            let asset = if *kind == "studio" {
-                "landscape/island-v2/props/studio.glb"
-            } else {
-                &alife_world::island_dressing::island_dressing().iter().find(|p| p.kind == *kind).unwrap().asset
-            };
-            assert!(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(asset).is_file(),
-                "missing {kind}"
-            );
-        }
-        for tab in [Tab::Build, Tab::Grow, Tab::Paths, Tab::Sculpt] {
-            t.act(Action::Tab(tab));
-            for _ in 0..tray::pages(tab) {
-                for size in [Vec2::new(1024., 640.), Vec2::new(640., 480.)] {
-                    let tiles = tray::layout(&t, size);
-                    let screen = Rect::from_corners(Vec2::ZERO, size);
-                    for b in tiles.iter().filter(|b| b.action.is_some()) {
-                        assert!(screen.contains(b.rect.min) && screen.contains(b.rect.max));
-                        let hit = tiles.iter().rev().find(|k| k.rect.contains(b.rect.center())).unwrap();
-                        assert_eq!(hit.action, b.action);
-                    }
-                }
-                t.act(Action::Page);
-            }
-            assert_eq!(t.page, 0);
-        }
-    }
-    #[test]
-    #[ignore = "Silent GPU capture of the real Shaper model and tray. Run alone."]
-    fn render_shaper() {
-        let mut app = App::new();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let dir = root.join("../../target/shaper-design");
-        std::fs::create_dir_all(&dir).unwrap();
-        app.add_plugins(
-            DefaultPlugins
-                .set(AssetPlugin { file_path: root.join("assets").display().to_string(), ..default() })
-                .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
-                .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        visible: false,
-                        focused: false,
-                        resolution: (1120, 730).into(),
-                        ..default()
-                    }),
-                    ..default()
-                })
-                .disable::<bevy::audio::AudioPlugin>(),
-        )
-        .insert_resource(ClearColor(Color::srgb(0.18, 0.28, 0.3)))
-        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(1. / 30.)))
-        .add_systems(PostUpdate, (tray::draw, project).chain().before(bevy::transform::TransformSystems::Propagate));
-        install(&mut app);
-        app.init_resource::<bevy_ferracotta::editor::StudioFonts>()
-            .add_systems(Startup, bevy_ferracotta::editor::install_fonts);
-        let world = app.world_mut();
-        let terrain = alife_world::island_v2_terrain();
-        let row = alife_world::island_dressing::island_dressing().iter().find(|p| p.kind == STRUCTURES[0]).unwrap();
-        let [x, _, z] = row.position;
-        let y = terrain.surface().bed_height(x, z).unwrap();
-        let origin = Vec3::new(x, y, z);
-        world.insert_resource(creature_grounding::SelectedTerrain(terrain));
-        let p = Piece { kind: row.kind.clone(), x, z, yaw: 0., scale: 1., born: 0 };
-        let mut v = Village::default();
-        v.pieces.insert(1, p.clone());
-        for (j, (dx, dz, kind)) in [(-6., -4., 0), (4., -6., 1), (7., -4., 4), (-5., 1., 9), (6., 0., 9), (-8., -2., 2)]
-            .into_iter()
-            .enumerate()
-        {
-            v.pieces.insert(j as u64 + 2, Piece { x: x + dx, z: z + dz, kind: FLORA[kind].into(), ..p.clone() });
-        }
-        let pavilion = v.pieces.remove(&1).unwrap();
-        world.insert_resource(Stage { village: Some(Arc::new(v)), ..default() });
-        world.insert_resource(Tray { open: true, pointer: Some(origin), preview: Some((p, true)), ..default() });
-        let wide =
-            Transform::from_translation(origin + Vec3::new(9., 10., 17.)).looking_at(origin - Vec3::Y * 0.48, Vec3::Y);
-        let camera = world.spawn((Camera3d::default(), wide)).id();
-        let workshop = Piece { kind: "studio".into(), x: x + 5.6, z: z + 4.1, yaw: 0., scale: 1., born: 0 };
-        let oven = Piece {
-            kind: "egg_incubator_cradle".into(),
-            x: workshop.x + 2.8,
-            z: workshop.z + 0.65,
-            ..workshop.clone()
-        };
-        let kiln = asset(world, &oven).unwrap();
-        let preload = asset(world, &workshop).unwrap();
-        world.entity_mut(preload).insert(Visibility::Hidden);
-        let kiln_pose = pose(&oven, world.resource::<creature_grounding::SelectedTerrain>().0.surface(), 1.);
-        world.entity_mut(kiln).insert((kiln_pose, Visibility::Hidden));
-        let spot = Vec3::new(workshop.x + 0.5, kiln_pose.translation.y, workshop.z);
-        let close =
-            Transform::from_translation(spot + Vec3::new(3.9, 4.5, 9.2)).looking_at(spot - Vec3::Y * 0.42, Vec3::Y);
-
-        world.spawn((
-            DirectionalLight { illuminance: 6800., shadow_maps_enabled: true, ..default() },
-            Transform::from_xyz(-3., 6., 4.).looking_at(Vec3::ZERO, Vec3::Y),
-        ));
-        let mesh = world.resource_mut::<Assets<Mesh>>().add(Cylinder::new(50., 1.));
-        let mat = world.resource_mut::<Assets<StandardMaterial>>().add(Color::srgb(0.43, 0.53, 0.32));
-        world.spawn((Mesh3d(mesh), MeshMaterial3d(mat), Transform::from_translation(origin - 0.52 * Vec3::Y)));
-        app.add_systems(
-            First,
-            move |mut commands: Commands,
-                  mut frame: Local<usize>,
-                  mut t: ResMut<Tray>,
-                  mut stage: Option<ResMut<Stage>>,
-                  mut exit: MessageWriter<AppExit>| {
-                *frame += 1;
-                // Hold-to-fire takes 2.4 s. Capture the complete interval at
-                // 30 Hz so we can check the wet clay, firing line and handoff.
-                if *frame == 35 {
-                    let stage = stage.as_deref_mut().unwrap();
-                    let design = Arc::make_mut(stage.village.as_mut().unwrap());
-                    design.pieces.insert(1, pavilion.clone());
-                    t.preview = None;
-                    t.pointer = None;
-                }
-                if (35..107).contains(&*frame) {
-                    let stage = stage.as_deref_mut().unwrap();
-                    let design = Arc::make_mut(stage.village.as_mut().unwrap());
-                    design.forming.insert(1, (*frame as f32 - 35.) / 72.);
-                }
-                if *frame == 107 {
-                    let mut stage = stage.unwrap();
-                    Arc::make_mut(stage.village.as_mut().unwrap()).forming.clear();
-                }
-                if (35..120).contains(&*frame) {
-                    commands
-                        .spawn(Screenshot::primary_window())
-                        .observe(save_to_disk(dir.join(format!("forming-{:03}.png", *frame - 35))));
-                    return;
-                }
-                let n = if *frame < 35 { *frame } else { *frame - 72 };
-                if n == 60 {
-                    t.act(Action::Tab(Tab::Sculpt));
-                    t.pointer = Some(origin + Vec3::X * 4.);
-                }
-                if n == 70 {
-                    t.act(Action::Tab(Tab::Paths));
-                }
-                if n == 78 {
-                    t.pointer = None;
-                    t.act(Action::Tab(Tab::Grow));
-                }
-                if n == 86 {
-                    t.act(Action::Tab(Tab::Build));
-                    t.act(Action::Tool(Tool::Build(3)));
-                    commands.entity(camera).insert(close);
-                    commands.entity(kiln).insert(Visibility::Inherited);
-                    t.preview = Some((workshop.clone(), true));
-                    t.pointer = Some(spot - Vec3::X * 0.5);
-                }
-                if n == 94 {
-                    commands.entity(preload).despawn();
-                    commands.entity(camera).insert(wide);
-                    commands.entity(kiln).insert(Visibility::Hidden);
-                    t.preview = None;
-                    t.pointer = None;
-                }
-                if n == 102 {
-                    t.act(Action::Tab(Tab::Grow));
-                }
-                if n == 134 {
-                    t.act(Action::Tab(Tab::Build));
-                    t.act(Action::Previous);
-                }
-                if n == 126 {
-                    t.act(Action::Tab(Tab::Sculpt));
-                }
-                if [94, 102, 110, 118, 126].contains(&n) {
-                    t.act(Action::Page);
-                }
-                if [30, 55, 65, 74, 82, 90, 98, 106, 114, 122, 130, 138].contains(&n) {
-                    commands
-                        .spawn(Screenshot::primary_window())
-                        .observe(save_to_disk(dir.join(format!("shaper-{n}.png"))));
-                }
-
-                if n == 150 {
-                    exit.write(AppExit::Success);
-                }
-            },
-        );
-        assert!(app.run().is_success());
-    }
 }

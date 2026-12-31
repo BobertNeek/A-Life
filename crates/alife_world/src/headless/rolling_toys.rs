@@ -21,14 +21,69 @@ impl HeadlessWorld {
     }
 
     /// X/Z offset in ground metres, not an absolute destination and not a command to an animal.
-    pub fn roll_player_toy(&mut self, id: WorldEntityId, offset: [f32; 2]) -> Result<(), ScaffoldContractError> {
+    pub fn roll_player_toy(&mut self, id: WorldEntityId, offset: [f32; 2]) -> alife_core::ContractResult<()> {
         let distance = offset[0].hypot(offset[1]);
         if !self.can_roll_toy(id) || !distance.is_finite() || distance < SETTLE {
-            return Err(ScaffoldContractError::InvalidActionDecision);
+            return Err(ContractError::InvalidActionDecision);
         }
         let scale = (MAX_TRAVEL / distance).min(1.0);
         self.toy_rolls.insert(id.raw(), offset.map(|v| v * scale));
         Ok(())
+    }
+
+    /// Care Dock `J` ball nudge: rolls an explicit loose ball and records it as
+    /// the player's last gift without attributing Hand flicks or wild-food rolls.
+    pub fn nudge_player_ball(&mut self, id: WorldEntityId, offset: [f32; 2]) -> alife_core::ContractResult<()> {
+        if !self.entity(id).is_some_and(|o| o.kind == WorldObjectKind::Ball) {
+            return Err(ContractError::InvalidActionDecision);
+        }
+        self.roll_player_toy(id, offset)?;
+        self.record_last_player_gift(id);
+        Ok(())
+    }
+
+    /// Test a physical landing, not whether the player will get a chime.
+    /// Keep the intended direction first, then look to either side at the
+    /// same distance. Another creature can still intercept a subsequent roll.
+    pub(crate) fn plaything_site(
+        &self,
+        origin: Vec3f,
+        offset: [f32; 2],
+        radius: f32,
+        moving: Option<WorldEntityId>,
+    ) -> Option<Vec3f> {
+        let ground = |mut p: Vec3f| {
+            if let Some(terrain) = self.terrain() {
+                let mut limits = terrain.limits();
+                limits.body_radius = radius;
+                let surface = terrain.surface();
+                if !surface.walkable_with(p.x, p.z, limits) {
+                    return None;
+                }
+                p.y = surface.height(p.x, p.z)?;
+            }
+            if self.first_motion_blocker_with_radius(p, p, radius).is_some()
+                || self.first_motion_blocker_with_radius(origin, p, radius).is_some()
+                || !self.offer_clears_fixtures(origin, p, radius)
+                || self.objects.values().any(|o| {
+                    Some(o.id) != moving
+                        && !o.consumed
+                        && matches!(
+                            o.kind,
+                            WorldObjectKind::Agent | WorldObjectKind::ActivityToy | WorldObjectKind::Ball
+                        )
+                        && distance(o.position, p) <= o.radius + radius
+                })
+            {
+                return None;
+            }
+            Some(p)
+        };
+        let [x, z] = offset;
+        [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6].into_iter().find_map(|turn| {
+            let (s, c) = (turn as f32 * std::f32::consts::FRAC_PI_6).sin_cos();
+            ground(add(origin, Vec3f::new(c * x - s * z, 0., s * x + c * z)))
+        })
     }
 
     /// Presentation may witness the latest table struck by a rolling object. This ephemeral
@@ -36,12 +91,14 @@ impl HeadlessWorld {
     pub fn last_chime_strike(&self) -> Option<(Tick, WorldEntityId)> {
         self.last_chime_strike
     }
-    // Collision is the first sphere entry on the actual ground triangles, not the
-    // straight chord joining their endpoints. Moving out of an existing overlap is legal.
+    // Rank sphere and masonry contacts on each grounded segment.
+    // Both allow motion out of an existing overlap.
     fn roll_step(&self, ball: &WorldObject, offset: [f32; 2]) -> Option<(Vec3f, Option<WorldEntityId>)> {
         let start = ball.position;
         let requested = add(start, Vec3f::new(offset[0], 0., offset[1]));
         let sweep = |a: Vec3f, b: Vec3f| {
+            let masonry =
+                self.masonry_hit(a, b, ball.radius, |from, to| motion_sphere_entry(from, to, Vec3f::ZERO, 1.));
             self.objects
                 .values()
                 .filter(|other| {
@@ -61,6 +118,7 @@ impl HeadlessWorld {
                 .filter_map(|other| {
                     motion_sphere_entry(a, b, other.position, ball.radius + other.radius).map(|t| (t, other.id))
                 })
+                .chain(masonry)
                 .min_by(|(at, ai), (bt, bi)| at.total_cmp(bt).then_with(|| ai.raw().cmp(&bi.raw())))
                 .map(|(t, id)| (add(a, scale(subtract(b, a), t as f32)), Some(id)))
         };
@@ -114,6 +172,10 @@ impl HeadlessWorld {
             ball.position = end;
             let rolling = motion.is_some() && hit.is_none() && !finishing;
             ball.grounded_physical.velocity = if rolling { subtract(end, start) } else { Vec3f::ZERO };
+            // A rejected step or contact at the starting point leaves the drop with its plant.
+            if ball.kind == WorldObjectKind::Food && (end.x, end.z) != (start.x, start.z) {
+                self.claim_village_produce(id, true);
+            }
             remaining[0] -= step[0];
             remaining[1] -= step[1];
             rolling
@@ -123,7 +185,7 @@ impl HeadlessWorld {
 }
 
 impl crate::WorldSaveState {
-    pub(crate) fn validate_toy_rolls(&self) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn validate_toy_rolls(&self) -> alife_core::ContractResult<()> {
         if self.toy_rolls.is_empty() {
             return Ok(());
         }
@@ -144,7 +206,7 @@ impl crate::WorldSaveState {
         if eligible == self.toy_rolls.len() && speeds_valid {
             Ok(())
         } else {
-            Err(ScaffoldContractError::InvalidActionDecision)
+            Err(ContractError::InvalidActionDecision)
         }
     }
 }

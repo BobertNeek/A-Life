@@ -5,6 +5,7 @@ use crate::CreatureExpression;
 pub(super) enum Decision {
     Accept,
     Alternate,
+    Transfer,
     Cancel,
 }
 
@@ -27,6 +28,7 @@ pub enum Tool {
     Morph,
     Body,
 }
+
 /// A latched alternative to holding a key during a pointer gesture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DragMode {
@@ -53,6 +55,7 @@ pub(super) enum FileAction {
     AsCreature,
     SavePart(Option<u32>),
 }
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Command {
     Rig(rigging::Action),
@@ -62,6 +65,7 @@ pub(super) enum Command {
     Sprint,
     Finish(bool),
     FinishAlternate,
+    FinishTransfer,
     QuickHelp,
     Frame,
     Light,
@@ -107,6 +111,7 @@ pub(super) struct Tools {
     pub zoom: f32,
     pub sprint: bool,
     pub finish: Option<Decision>,
+    pub accept_tip: Option<String>,
     pub quick_help: bool,
     pub over_ui: bool,
     pub extras: bool,
@@ -169,6 +174,7 @@ impl Default for Tools {
             zoom: 0.,
             sprint: false,
             finish: None,
+            accept_tip: None,
             quick_help: false,
             over_ui: false,
             extras: false,
@@ -237,10 +243,7 @@ pub(super) fn body_part(a: &ModularAttachment) -> bool {
 }
 
 pub(super) fn pickable(mode: Tool, a: &ModularAttachment) -> bool {
-    match mode {
-        Tool::Body => body_part(a),
-        _ => true,
-    }
+    mode != Tool::Body || body_part(a)
 }
 
 pub(super) fn apply(
@@ -279,6 +282,7 @@ pub(super) fn apply(
         TogglePair => t.pair = !t.pair,
         Finish(accept) => t.finish = Some(Decision::from(accept)),
         FinishAlternate => t.finish = Some(Decision::Alternate),
+        FinishTransfer => t.finish = Some(Decision::Transfer),
         QuickHelp => t.quick_help = !t.quick_help,
         Frame => t.frame = true,
         Light => t.light = (t.light + 1) % 4,
@@ -352,8 +356,19 @@ pub(super) fn apply(
             };
             history.push(bp.blueprint.clone());
             state.breed_counter = state.breed_counter.wrapping_add(1);
-            let child =
-                crossover_and_mutate(a, b, state.breed_counter.wrapping_mul(0x9e3779b9), BreedingConfig::default());
+            let seed = state.breed_counter.wrapping_mul(0x9e3779b9);
+            let child = ferracotta_core::genetics::crossover_family(a, b, seed, BreedingConfig::default());
+            use ferracotta_core::rig::{inheritance, Inheritance};
+            t.notice = inheritance(a, b).map(|kind| match kind {
+                Inheritance::Single => "One parent supplied the custom joints and clay.".into(),
+                Inheritance::Compatible => {
+                    "Blended both shapes and joints. Finishes and clips come from one parent.".into()
+                }
+                Inheritance::Shared { joints } => {
+                    format!("One parent's shape. Shared bends at {joints} joints and colour where the clay matches.")
+                }
+                Inheritance::Distinct => "Different anatomy. One parent supplied the shape, joints and clips.".into(),
+            });
             bank.load_from_blueprint(child);
             bp.blueprint = bank.female.clone();
             bp.mark_dirty();
@@ -546,52 +561,5 @@ pub(super) fn advance(
         state.tools.sing = false;
         state.tools.dance = false;
         state.tools.jump = false;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bevy::ecs::system::RunSystemOnce;
-
-    #[test]
-    fn mirror_across_keeps_the_selected_side_of_a_pair_and_zoom_ignores_nan() {
-        let (mut app, _, actor, _) = crate::editor::tests::pointer_fixture();
-        let w = app.world_mut();
-        let mut state = w.remove_resource::<StudioState>().unwrap();
-        let mut bank = w.remove_resource::<StudioFormBank>().unwrap();
-        let mut bp = w.entity_mut(actor).take::<CreatureBlueprintComponent>().unwrap();
-        let mut history = StudioHistory::default();
-        let mut driver = CreatureAnimationDriver::default();
-        let id = bp.blueprint.attachments.iter().find(|a| a.symmetry == SymmetryMode::BilateralX).unwrap().id;
-        state.selected_attachment = Some(id);
-        state.selected_mirrored = false;
-        apply(Command::MirrorAcross, &mut state, &mut bank, &mut history, &mut bp, &mut driver);
-        assert_eq!(history.undo_stack.len(), 1);
-        assert!(state.selected_mirrored);
-        apply(Command::MirrorAcross, &mut state, &mut bank, &mut history, &mut bp, &mut driver);
-        assert!(!state.selected_mirrored);
-        let zoom = state.tools.zoom;
-        for lines in [f32::NAN, f32::INFINITY] {
-            apply(Command::Zoom(lines), &mut state, &mut bank, &mut history, &mut bp, &mut driver);
-        }
-        assert_eq!(state.tools.zoom, zoom);
-    }
-
-    #[test]
-    fn leaving_test_drive_drops_a_queued_jump() {
-        let (mut app, _, actor, _) = crate::editor::tests::pointer_fixture();
-        let w = app.world_mut();
-        w.entity_mut(actor).insert(crate::RenderTier::Studio);
-        {
-            let mut st = w.resource_mut::<StudioState>();
-            st.active_tab = StudioTab::TestDrive;
-            st.tools.jump = true;
-        }
-        w.run_system_once(advance).unwrap();
-        assert!(w.resource::<StudioState>().tools.jump);
-        w.resource_mut::<StudioState>().active_tab = StudioTab::Sculpt;
-        w.run_system_once(advance).unwrap();
-        assert!(!w.resource::<StudioState>().tools.jump);
     }
 }

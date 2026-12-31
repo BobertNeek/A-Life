@@ -3,13 +3,20 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Blake3Digest, BrainClassId, ExperienceSequenceId, FoundationCompatibilityFamilyId, FoundationId, FoundationVersion,
-    GenomeId, LanguageCodebookId, LineageId, OrganismId, PhenotypeHash, ScaffoldContractError, SensorProfile, Tick,
-    Validate,
+    reject_if, Blake3Digest, BrainClassId, ContractError, ContractError::InvalidId, ContractResult,
+    ExperienceSequenceId, FoundationCompatibilityFamilyId, FoundationId, FoundationVersion, GenomeId,
+    LanguageCodebookId, LineageId, OrganismId, PhenotypeHash, SensorProfile, Tick, Validate,
 };
 
 pub const CREATURE_ARCHIVE_SCHEMA_VERSION: u16 = 1;
 pub const FOUNDER_COHORT_SCHEMA_VERSION: u16 = 1;
+
+fn is_zero_digest(d: Blake3Digest) -> bool {
+    d.bytes().iter().all(|&b| b == 0)
+}
+fn is_invalid_label(s: &str, max_chars: usize) -> bool {
+    s.trim().is_empty() || s.chars().count() > max_chars
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -28,11 +35,8 @@ pub struct ArchiveAssetRef {
 }
 
 impl Validate for ArchiveAssetRef {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.digest.bytes().iter().all(|byte| *byte == 0) || self.size_bytes == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        reject_if(is_zero_digest(self.digest) || self.size_bytes == 0, InvalidId)
     }
 }
 
@@ -72,15 +76,14 @@ pub struct ArchivePageRef {
 }
 
 impl Validate for ArchivePageRef {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.digest.bytes().iter().all(|byte| *byte == 0)
-            || self.compressed_bytes == 0
-            || self.uncompressed_bytes == 0
-            || self.uncompressed_bytes > 65_536
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        reject_if(
+            is_zero_digest(self.digest)
+                || self.compressed_bytes == 0
+                || self.uncompressed_bytes == 0
+                || self.uncompressed_bytes > 65_536,
+            InvalidId,
+        )
     }
 }
 
@@ -94,24 +97,19 @@ pub struct ArchiveCheckpointRef {
 }
 
 impl Validate for ArchiveCheckpointRef {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.digest.bytes().iter().all(|byte| *byte == 0)
-            || self.total_uncompressed_bytes == 0
-            || self.total_compressed_bytes == 0
-            || self.pages.is_empty()
-            || self.pages.len() > 65_536
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        for page in &self.pages {
-            page.validate_contract()?;
-        }
-        let uncompressed = self.pages.iter().map(|page| u64::from(page.uncompressed_bytes)).sum::<u64>();
-        let compressed = self.pages.iter().map(|page| u64::from(page.compressed_bytes)).sum::<u64>();
-        if uncompressed != self.total_uncompressed_bytes || compressed != self.total_compressed_bytes {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            is_zero_digest(self.digest)
+                || self.total_uncompressed_bytes == 0
+                || self.total_compressed_bytes == 0
+                || self.pages.is_empty()
+                || self.pages.len() > 65_536,
+            InvalidId,
+        );
+        self.pages.iter().try_for_each(Validate::validate_contract)?;
+        let uncompressed: u64 = self.pages.iter().map(|p| u64::from(p.uncompressed_bytes)).sum();
+        let compressed: u64 = self.pages.iter().map(|p| u64::from(p.compressed_bytes)).sum();
+        reject_if(uncompressed != self.total_uncompressed_bytes || compressed != self.total_compressed_bytes, InvalidId)
     }
 }
 
@@ -124,14 +122,12 @@ pub enum ArchiveCheckpointDisposition {
 }
 
 impl Validate for ArchiveCheckpointDisposition {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         match self {
             Self::NotSelected => Ok(()),
             Self::Stored(checkpoint) => checkpoint.validate_contract(),
-            Self::DowngradedToGeneticOnly { reason } if !reason.trim().is_empty() && reason.chars().count() <= 160 => {
-                Ok(())
-            }
-            Self::DowngradedToGeneticOnly { .. } => Err(ScaffoldContractError::InvalidId),
+            Self::DowngradedToGeneticOnly { reason } if !is_invalid_label(reason, 160) => Ok(()),
+            Self::DowngradedToGeneticOnly { .. } => Err(InvalidId),
         }
     }
 }
@@ -160,7 +156,7 @@ pub struct GeneticArchiveRecord {
 }
 
 impl Validate for GeneticArchiveRecord {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.organism_id.validate()?;
         self.genome_id.validate()?;
         self.brain_class_id.validate()?;
@@ -168,20 +164,17 @@ impl Validate for GeneticArchiveRecord {
             lineage.validate()?;
         }
         self.genome_asset.validate_contract()?;
-        if self.genome_asset.kind != ArchiveAssetKind::Genome
-            || self.source_run_id.trim().is_empty()
-            || self.source_run_id.chars().count() > 96
-            || self.phenotype_hash.0 == [0; 4]
-            || self.persistent_address_map_digest.bytes().iter().all(|byte| *byte == 0)
-            || self.language_codebook_digest.bytes().iter().all(|byte| *byte == 0)
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(
+            self.genome_asset.kind != ArchiveAssetKind::Genome
+                || is_invalid_label(&self.source_run_id, 96)
+                || self.phenotype_hash.0 == [0; 4]
+                || is_zero_digest(self.persistent_address_map_digest)
+                || is_zero_digest(self.language_codebook_digest),
+            InvalidId,
+        );
         if let Some(asset) = &self.composite_genome_asset {
             asset.validate_contract()?;
-            if asset.kind != ArchiveAssetKind::CompositeGenome {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            bail_if!(asset.kind != ArchiveAssetKind::CompositeGenome, InvalidId);
         }
         let foundation_identity = (
             self.foundation_id,
@@ -190,17 +183,16 @@ impl Validate for GeneticArchiveRecord {
             self.foundation_payload_digest,
             self.foundation_asset.as_ref(),
         );
-        if !matches!(
-            foundation_identity,
-            (Some(_), Some(_), Some(_), Some(_), Some(_)) | (None, None, None, None, None)
-        ) {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(
+            !matches!(
+                foundation_identity,
+                (Some(_), Some(_), Some(_), Some(_), Some(_)) | (None, None, None, None, None)
+            ),
+            ContractError::PhenotypeCompile,
+        );
         if let Some(asset) = &self.foundation_asset {
             asset.validate_contract()?;
-            if asset.kind != ArchiveAssetKind::Foundation {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
+            bail_if!(asset.kind != ArchiveAssetKind::Foundation, ContractError::PhenotypeCompile);
         }
         Ok(())
     }
@@ -215,16 +207,13 @@ pub struct CreatureLifeArchiveRecord {
 }
 
 impl Validate for CreatureLifeArchiveRecord {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         if let Some(sequence) = self.final_experience_sequence {
             sequence.validate()?;
         }
         self.statistics_asset.validate_contract()?;
         self.checkpoint.validate_contract()?;
-        if self.statistics_asset.kind != ArchiveAssetKind::LifeStatistics {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+        reject_if(self.statistics_asset.kind != ArchiveAssetKind::LifeStatistics, InvalidId)
     }
 }
 
@@ -237,23 +226,17 @@ pub struct CreatureArchiveManifest {
 }
 
 impl Validate for CreatureArchiveManifest {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != CREATURE_ARCHIVE_SCHEMA_VERSION
-            || self.life.is_some() != self.previous_manifest_digest.is_some()
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.schema_version != CREATURE_ARCHIVE_SCHEMA_VERSION
+                || self.life.is_some() != self.previous_manifest_digest.is_some(),
+            InvalidId,
+        );
         self.genetic.validate_contract()?;
-        if let Some(previous) = self.previous_manifest_digest {
-            if previous.bytes().iter().all(|byte| *byte == 0) {
-                return Err(ScaffoldContractError::InvalidId);
-            }
-        }
+        bail_if!(self.previous_manifest_digest.is_some_and(is_zero_digest), InvalidId);
         if let Some(life) = &self.life {
             life.validate_contract()?;
-            if life.death_tick.raw() < self.genetic.birth_tick.raw() {
-                return Err(ScaffoldContractError::NonMonotonicTick);
-            }
+            bail_if!(life.death_tick.raw() < self.genetic.birth_tick.raw(), ContractError::NonMonotonicTick);
         }
         Ok(())
     }
@@ -265,6 +248,17 @@ pub struct ArchiveRetirementReceipt {
     pub committed_manifest_digest: Blake3Digest,
     pub learned_checkpoint_digest: Option<Blake3Digest>,
     pub death_tick: Tick,
+}
+
+impl Validate for ArchiveRetirementReceipt {
+    fn validate_contract(&self) -> ContractResult<()> {
+        self.organism_id.validate()?;
+        reject_if(
+            is_zero_digest(self.committed_manifest_digest)
+                || self.learned_checkpoint_digest.is_some_and(is_zero_digest),
+            InvalidId,
+        )
+    }
 }
 
 /// Cross-save founder intent. Genetic rebuild is deliberately the default so
@@ -283,14 +277,12 @@ pub enum FounderMode {
 }
 
 impl Validate for FounderMode {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        match self {
+    fn validate_contract(&self) -> ContractResult<()> {
+        match *self {
             Self::GeneticFounder => Ok(()),
-            Self::MindStateClone { checkpoint_digest } if checkpoint_digest.bytes().iter().any(|byte| *byte != 0) => {
-                Ok(())
-            }
-            Self::GeneticOffspring { mutation_seed } if *mutation_seed != 0 => Ok(()),
-            _ => Err(ScaffoldContractError::InvalidId),
+            Self::MindStateClone { checkpoint_digest } if !is_zero_digest(checkpoint_digest) => Ok(()),
+            Self::GeneticOffspring { mutation_seed } if mutation_seed != 0 => Ok(()),
+            _ => Err(InvalidId),
         }
     }
 }
@@ -303,10 +295,8 @@ pub struct FounderSelection {
 }
 
 impl Validate for FounderSelection {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.source_manifest_digest.bytes().iter().all(|byte| *byte == 0) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(is_zero_digest(self.source_manifest_digest), InvalidId);
         self.mode.validate_contract()
     }
 }
@@ -324,7 +314,7 @@ pub struct FounderIdentityRemap {
 }
 
 impl Validate for FounderIdentityRemap {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.source_organism_id.validate()?;
         self.source_genome_id.validate()?;
         if let Some(lineage) = self.source_lineage_id {
@@ -333,10 +323,7 @@ impl Validate for FounderIdentityRemap {
         self.target_organism_id.validate()?;
         self.target_genome_id.validate()?;
         self.target_lineage_id.validate()?;
-        if self.target_name_id == 0 || self.target_social_id == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+        reject_if(self.target_name_id == 0 || self.target_social_id == 0, InvalidId)
     }
 }
 
@@ -350,22 +337,18 @@ pub struct FounderProvenance {
 }
 
 impl Validate for FounderProvenance {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.source_run_id.trim().is_empty() || self.source_run_id.chars().count() > 96 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(is_invalid_label(&self.source_run_id, 96), InvalidId);
         self.mode.validate_contract()?;
         self.remap.validate_contract()?;
-        if self.source_manifest_digest.bytes().iter().all(|byte| *byte == 0)
-            || self.source_checkpoint_digest.is_some_and(|digest| digest.bytes().iter().all(|byte| *byte == 0))
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(
+            is_zero_digest(self.source_manifest_digest) || self.source_checkpoint_digest.is_some_and(is_zero_digest),
+            InvalidId,
+        );
         match (self.mode, self.source_checkpoint_digest) {
             (FounderMode::MindStateClone { checkpoint_digest }, Some(actual)) if checkpoint_digest == actual => Ok(()),
-            (FounderMode::MindStateClone { .. }, _) => Err(ScaffoldContractError::InvalidId),
+            (FounderMode::MindStateClone { .. }, _) | (_, Some(_)) => Err(InvalidId),
             (_, None) => Ok(()),
-            (_, Some(_)) => Err(ScaffoldContractError::InvalidId),
         }
     }
 }
@@ -379,37 +362,23 @@ pub struct FounderCohortManifest {
 }
 
 impl Validate for FounderCohortManifest {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != FOUNDER_COHORT_SCHEMA_VERSION
-            || self.target_save_id.trim().is_empty()
-            || self.target_save_id.chars().count() > 128
-            || self.deterministic_seed == 0
-            || self.founders.is_empty()
-            || self.founders.len() > 256
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        let mut organism_ids = std::collections::BTreeSet::new();
-        let mut genome_ids = std::collections::BTreeSet::new();
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.schema_version != FOUNDER_COHORT_SCHEMA_VERSION
+                || is_invalid_label(&self.target_save_id, 128)
+                || self.deterministic_seed == 0
+                || self.founders.is_empty()
+                || self.founders.len() > 256,
+            InvalidId,
+        );
+        let (mut organism_ids, mut genome_ids) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
         for founder in &self.founders {
             founder.validate_contract()?;
-            if !organism_ids.insert(founder.remap.target_organism_id.raw())
-                || !genome_ids.insert(founder.remap.target_genome_id.raw())
-            {
-                return Err(ScaffoldContractError::InvalidId);
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Validate for ArchiveRetirementReceipt {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        self.organism_id.validate()?;
-        if self.committed_manifest_digest.bytes().iter().all(|byte| *byte == 0)
-            || self.learned_checkpoint_digest.is_some_and(|digest| digest.bytes().iter().all(|byte| *byte == 0))
-        {
-            return Err(ScaffoldContractError::InvalidId);
+            bail_if!(
+                !organism_ids.insert(founder.remap.target_organism_id.raw())
+                    || !genome_ids.insert(founder.remap.target_genome_id.raw()),
+                InvalidId,
+            );
         }
         Ok(())
     }

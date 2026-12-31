@@ -194,13 +194,15 @@ def grade_rooms(rows):
 
 
 def grade_island(report, digest, seed, ticks):
-    """Reject incompatible evidence. Extinction is a measured failure, not a missing run."""
+    """Reject evidence from a different setup. Extinction is a measured failure, not a missing run."""
     expected = dict(schema="alife.generational_survivor_graduation.v1", checkpoint_sha256=digest,
                     seed=seed, habitat="island", founders_requested=4, adult_founders=False,
                     natural_supplies=True, mutations_disabled=True, ticks_requested=ticks,
                     execution_backend="gpu_authoritative")
     if any(report.get(k) != v for k, v in expected.items()) or report["runtime_errors"]:
         raise ValueError("Invalid Island run, backend, provenance or runtime errors")
+    if report.get("guided_evolution_v1") is not None:
+        raise ValueError("Guided evolution cannot be used for the standard Island score")
     # Pre-override reports always used the original Island limit of 24.
     if report.get("effective_hatch_limit", 24) != 24 or report.get("requested_hatch_limit") not in (None, 24):
         raise ValueError("Experimental hatch limit cannot be used for the standard Island score")

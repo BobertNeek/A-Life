@@ -3,9 +3,8 @@ use alife_core::{
     Vec3f,
 };
 use alife_world::{
-    AssetManifest, CreatureAppearanceGenome, CreatureMindSaveSummary, CreatureSaveState, HeadlessScenarioBuilder,
-    LearningTraceSaveSummary, PortableAssetDigest, PortableSaveFile, RuntimeConfig, WeightLayerSaveSummary,
-    WorldObjectKind, WorldOrganismRecord,
+    AssetManifest, CreatureAppearanceGenome, CreatureSaveState, HeadlessScenarioBuilder, PortableSaveFile,
+    RuntimeConfig, WorldObjectKind, WorldOrganismRecord,
 };
 
 /// Construct a test population through individual birth validation.
@@ -43,46 +42,10 @@ pub fn untrained_population_save(config: RuntimeConfig, population: u16) -> Port
         let genome = CreatureGenome::early_mammal_founder(founder_seed, identity).unwrap();
         let phenotype = genome.express().unwrap();
         let record = WorldOrganismRecord::newborn(organism_id, object.id, genome, phenotype, Tick::ZERO).unwrap();
-        let biology = record.biochemistry();
-        creatures.push(CreatureSaveState {
-            organism_id,
-            genome_id: record.genome().id,
-            brain_class: config.brain_class,
-            development_tick: biology.development.last_update_tick,
-            appearance: CreatureAppearanceGenome::founder_for_species(
-                u8::try_from(organism_id.raw() - 1).unwrap(),
-                founder_seed,
-            )
-            .with_body_phenotype(&record.phenotype().body),
-            mind: CreatureMindSaveSummary {
-                tick: biology.tick,
-                homeostasis: biology.homeostasis,
-                memory_record_count: 0,
-                memory_source_ids: Vec::new(),
-                concept_count: 0,
-                edge_count: 0,
-                simplex_count: 0,
-                unresolved_gap_count: 0,
-                sleep_state_label: "awake".to_string(),
-                diagnostics: vec!["test founder awaiting GPU admission".to_string()],
-            },
-            weights: WeightLayerSaveSummary {
-                generated_weight_asset_id: None,
-                genetic_fixed_digest: PortableAssetDigest::for_bytes(&serde_json::to_vec(record.genome()).unwrap()).0,
-                genetic_layer_mutable: false,
-                lifetime_consolidated_entries: 0,
-                h_operational_entries: 0,
-                h_shadow_entries: 0,
-            },
-            learning: LearningTraceSaveSummary {
-                lifetime_learning_enabled: true,
-                lamarckian_mode_enabled: false,
-                last_consolidated_tick: None,
-            },
-            composite_genetics: None,
-            lifetime_state_asset: None,
-            gpu_brain: None,
-        });
+        let appearance =
+            CreatureAppearanceGenome::founder_for_species(u8::try_from(organism_id.raw() - 1).unwrap(), founder_seed)
+                .with_body_phenotype(&record.phenotype().body);
+        creatures.push(CreatureSaveState::from_record(&record, config.brain_class, appearance));
         world.register_organism_record(record).unwrap();
     }
     world.validate_organism_bindings().unwrap();

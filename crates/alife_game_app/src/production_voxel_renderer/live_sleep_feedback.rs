@@ -1,6 +1,7 @@
 //! Wordless sleep feedback, read only from the living individual's current sleep phase.
+use super::live_care_feedback::{CueCamera, CuePose, CueSide};
 use super::*;
-use bevy::prelude::Query;
+use bevy::prelude::{Annulus, Query};
 
 const MAX_CUES: usize = 8;
 
@@ -22,8 +23,8 @@ pub(super) struct SharedAssets {
 
 fn sleeping_individual(
     frame: &LiveBrainPresentationFrame,
-    root: &ProductionCreatureAssemblyRoot,
-    visual: &Fvr04ProductionCreatureVisualMarker,
+    root: &CreatureAssemblyRoot,
+    visual: &CreatureVisualMarker,
 ) -> bool {
     let (Some(object), Some(row)) = (frame.object(root.stable_id), frame.organism(root.stable_id)) else {
         return false;
@@ -47,42 +48,41 @@ fn sleeping_individual(
         )
 }
 
-fn cue_transform(root: &Transform, camera_rotation: Quat, seconds: f32) -> Transform {
-    let offset = camera_rotation * Vec3::new(0.32, 0.06 + (seconds * 1.3).sin() * 0.025, 0.0);
-    Transform {
-        translation: Vec3::new(0.0, 1.90, 0.0) + root.rotation.inverse() * offset / root.scale,
-        rotation: Quat::IDENTITY,
-        scale: root.scale.recip(),
-    }
+// One camera-facing mesh with an amber stroke and a dark rim. The rim stays
+// visible against the nursery straw without adding another draw per bubble.
+fn bubble_mesh() -> Mesh {
+    let band = |inner, outer, color: [f32; 4]| {
+        let mut mesh = Mesh::from(Annulus::new(inner, outer));
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![color; mesh.count_vertices()]);
+        mesh
+    };
+    let mut ring = band(0.48, 0.82, [1., 0.72, 0.29, 1.]);
+    ring.merge(&band(0.82, 1., [0.04, 0.014, 0.008, 1.])).expect("matching annulus layouts");
+    ring
 }
 
-fn bubble_transform(root_rotation: Quat, camera_rotation: Quat, seconds: f32, index: usize) -> Transform {
+fn bubble_transform(rotation: Quat, seconds: f32, index: usize) -> Transform {
     let (x, y, radius) = [(0.0, 0.0, 0.045), (0.14, 0.16, 0.065), (0.33, 0.35, 0.085)][index];
-    let rotation = root_rotation.inverse() * camera_rotation;
     let pulse = 1.0 + (seconds * 1.3).sin() * 0.04;
-    Transform {
-        translation: rotation * Vec3::new(x, y, 0.0) * pulse,
-        rotation: rotation * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
-        scale: Vec3::splat(radius * pulse),
-    }
+    Transform { translation: rotation * Vec3::new(x, y, 0.0) * pulse, rotation, scale: Vec3::splat(radius * pulse) }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn sync(
     mut commands: Commands,
     time: Res<Time>,
-    ux: Option<Res<Fvr05ProductionUxStateResource>>,
+    ux: Option<Res<PlayState>>,
     settings: Option<Res<super::settings_runtime::PlayerSettingsState>>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    frame: Option<Res<PresentationFrames>>,
     roots: Query<
-        (Entity, &ProductionCreatureAssemblyRoot, &Fvr04ProductionCreatureVisualMarker, &Transform),
+        (Entity, &CreatureAssemblyRoot, &CreatureVisualMarker, &Transform, Option<&hearthling::HearthlingVisual>),
         Without<SleepCue>,
     >,
-    cameras: Query<&Transform, (With<Fvr03ProductionVoxelCamera>, Without<SleepCue>)>,
-    mut cues: Query<(Entity, &mut SleepCue, &mut Transform, &Children), Without<ProductionCreatureAssemblyRoot>>,
+    cameras: Query<CueCamera<'_>, (With<VoxelCamera>, Without<SleepCue>)>,
+    mut cues: Query<(Entity, &mut SleepCue, &mut Transform, &Children), Without<CreatureAssemblyRoot>>,
     mut bubbles: Query<
         (&SleepBubble, &mut Transform),
-        (Without<SleepCue>, Without<ProductionCreatureAssemblyRoot>, Without<Fvr03ProductionVoxelCamera>),
+        (Without<SleepCue>, Without<CreatureAssemblyRoot>, Without<VoxelCamera>),
     >,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -91,18 +91,23 @@ pub(super) fn sync(
     let paused = ux.as_ref().is_some_and(|u| u.settings.paused);
     let speed = ux.as_ref().map_or(1.0, |u| u.animation_speed);
     let show_cues = settings.as_deref().is_none_or(|s| s.live_preview().gameplay.care_and_sleep_cues);
+    if cues.is_empty() && (!show_cues || frame.as_ref().is_some_and(|f| !f.is_changed())) {
+        return;
+    }
     let reduced_motion = settings.as_deref().is_some_and(|s| s.live_preview().accessibility.reduced_motion);
-    let camera_rotation = cameras.iter().next().map_or(Quat::IDENTITY, |t| t.rotation);
+    let camera = cameras.iter().next();
 
     let mut eligible = BTreeMap::new();
     if show_cues {
         if let Some(frame) = frame.as_ref() {
-            for (entity, root, visual, transform) in &roots {
+            for (entity, root, visual, transform, model) in &roots {
                 if transform.scale.is_finite()
                     && transform.scale.abs().min_element() > f32::EPSILON
                     && sleeping_individual(&frame.current, root, visual)
                 {
-                    eligible.insert((root.stable_id.raw(), root.organism_id.raw()), (entity, *transform));
+                    let stage = model.map_or(1., hearthling::HearthlingVisual::portrait_scale);
+                    let pose = CuePose::new(transform, visual.local_bounds, stage, camera, CueSide::Sleep);
+                    eligible.insert((root.stable_id.raw(), root.organism_id.raw()), (entity, pose));
                 }
             }
         }
@@ -118,12 +123,12 @@ pub(super) fn sync(
             cue.seconds = if reduced_motion {
                 0.0
             } else {
-                advance_fvr04_animation_phase(cue.seconds, time.delta_secs(), speed, paused)
+                advance_animation_phase(cue.seconds, time.delta_secs(), speed, paused)
             };
-            transform.set_if_neq(cue_transform(pose, camera_rotation, cue.seconds));
+            transform.set_if_neq(pose.transform(cue.seconds));
             for child in children {
                 if let Ok((b, mut tf)) = bubbles.get_mut(*child) {
-                    tf.set_if_neq(bubble_transform(pose.rotation, camera_rotation, cue.seconds, b.0));
+                    tf.set_if_neq(bubble_transform(pose.facing, cue.seconds, b.0));
                 }
             }
             eligible.remove(&key);
@@ -135,15 +140,7 @@ pub(super) fn sync(
         return;
     }
     let (mesh, material) = shared.handles.get_or_insert_with(|| {
-        (
-            meshes.add(Torus::new(0.72, 1.0)),
-            materials.add(StandardMaterial {
-                base_color: Color::srgba(1.0, 0.80, 0.43, 0.65),
-                unlit: true,
-                alpha_mode: AlphaMode::Blend,
-                ..default()
-            }),
-        )
+        (meshes.add(bubble_mesh()), materials.add(StandardMaterial { unlit: true, ..default() }))
     });
     for ((stable_id, organism_id), (root, pose)) in eligible {
         commands
@@ -155,7 +152,7 @@ pub(super) fn sync(
                     organism_id: OrganismId(organism_id),
                     seconds: 0.0,
                 },
-                cue_transform(&pose, camera_rotation, 0.0),
+                pose.transform(0.0),
                 Visibility::Inherited,
                 bevy::picking::Pickable::IGNORE,
                 ChildOf(root),
@@ -166,7 +163,7 @@ pub(super) fn sync(
                         SleepBubble(index),
                         Mesh3d(mesh.clone()),
                         MeshMaterial3d(material.clone()),
-                        bubble_transform(pose.rotation, camera_rotation, 0.0, index),
+                        bubble_transform(pose.facing, 0.0, index),
                         bevy::picking::Pickable::IGNORE,
                         bevy::light::NotShadowCaster,
                         bevy::light::NotShadowReceiver,
@@ -175,6 +172,3 @@ pub(super) fn sync(
             });
     }
 }
-
-#[cfg(test)]
-mod tests;

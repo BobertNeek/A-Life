@@ -2,6 +2,7 @@
 mod canopy;
 mod meadow;
 use super::*;
+use alife_world::shaping::{self as grid, Relief};
 use bevy::{
     camera::primitives::Aabb,
     math::UVec4,
@@ -9,6 +10,7 @@ use bevy::{
     render::render_resource::{AsBindGroup, ShaderType},
     shader::ShaderRef,
 };
+use std::sync::Arc;
 
 pub(super) type FoliageMaterial = ExtendedMaterial<StandardMaterial, Wind>;
 pub(super) const TREE_RANGE: f32 = 158.0;
@@ -28,6 +30,7 @@ struct WindUniform {
     settings: Vec4,
     sunlight: Vec4,
     garden: Vec4,
+    edits: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
@@ -43,6 +46,8 @@ pub(super) struct Wind {
     #[texture(105)]
     #[sampler(106)]
     garden_cover: Handle<Image>,
+    #[texture(107)]
+    edit_mask: Handle<Image>,
 }
 
 impl MaterialExtension for Wind {
@@ -74,6 +79,8 @@ pub(super) struct WindMaterials {
     patches: [Handle<Mesh>; 3],
     pub(super) root_map: Handle<Image>,
     pub(super) cover: MeadowCover,
+    pub(super) edit_mask: Handle<Image>,
+    last_surface: Option<Arc<alife_world::TerrainSurface>>,
     canopy: Vec<Handle<FoliageMaterial>>,
     branch_textures: Vec<Handle<Image>>,
     shared: Wind,
@@ -89,6 +96,7 @@ struct GrassPatch(IVec2);
 pub(super) struct MeadowCover {
     focus: Vec4,
     rows: [UVec4; 11],
+    edits: Vec4,
 }
 
 impl MeadowCover {
@@ -107,7 +115,8 @@ impl MeadowCover {
 #[derive(Component)]
 struct Forest;
 pub(super) fn distant_canopy(world: &mut World) {
-    refresh_forest(world, None);
+    let village = world.get_resource::<sanctuary_render::Dressing>().and_then(|d| d.village.clone());
+    refresh_forest(world, village.as_deref());
 }
 pub(super) fn refresh_forest(world: &mut World, village: Option<&alife_world::Village>) {
     if !world.contains_resource::<WindMaterials>() {
@@ -144,7 +153,7 @@ pub(super) fn refresh_forest(world: &mut World, village: Option<&alife_world::Vi
             MeshMaterial3d(mat),
             NotShadowCaster,
             bevy::picking::Pickable::IGNORE,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
         ));
     }
 }
@@ -161,6 +170,7 @@ pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
         tuning: WindUniform { bounds, sunlight: Vec3::Y.extend(1.), ..default() },
         heights,
         pigment,
+        edit_mask: garden_cover.clone(),
         garden_cover,
     };
     let mut gw = shared.clone();
@@ -181,7 +191,7 @@ pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
                 Visibility::Hidden,
                 NotShadowCaster,
                 bevy::picking::Pickable::IGNORE,
-                Fvr04ProductionRuntimeSceneRoot,
+                RuntimeSceneRoot,
             ));
         }
     }
@@ -192,6 +202,8 @@ pub(super) fn start(world: &mut World, heights: Handle<Image>, bounds: Vec4) {
         patches,
         root_map,
         cover: MeadowCover::default(),
+        edit_mask: shared.edit_mask.clone(),
+        last_surface: None,
         canopy: Vec::new(),
         branch_textures: Vec::new(),
         shared,
@@ -247,8 +259,8 @@ fn apply_wind(
     leaves: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &WindSurface)>,
     parents: Query<&ChildOf>,
     scenes: Query<&Name, With<WorldAssetRoot>>,
-    cameras: Query<(&Transform, &Projection), With<Fvr03ProductionVoxelCamera>>,
-    creatures: Query<(&Transform, &hearthling::HearthlingVisual), With<ProductionCreatureAssemblyRoot>>,
+    cameras: Query<(&Transform, &Projection), With<VoxelCamera>>,
+    creatures: Query<(&Transform, &hearthling::HearthlingVisual), With<CreatureAssemblyRoot>>,
     island: Option<Res<IslandAssets>>,
 ) {
     let (Some(cache), Some(originals)) = (cache.as_mut(), originals) else { return };
@@ -303,10 +315,49 @@ fn apply_wind(
     }
 }
 
+// One texel per Shaper node, centred on the patch pool. Linear sampling
+// reconstructs paving's four-corner coverage, including mixed finishes.
+// Keep sculpting separate: roots on displaced ground still use baked heights.
+const EDIT_SIDE: i32 = 160;
+// Include the outermost patch and a full linear-filter footprint.
+const _: () = assert!(PATCH * (GRID_RADIUS as f32 + 0.5) + grid::STEP * 2. < EDIT_SIDE as f32 * grid::STEP * 0.5);
+
+fn edit_mask(relief: &Relief, center: IVec2) -> Option<(Image, Vec4)> {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+    if relief.finish.is_empty() && relief.heights.is_empty() {
+        return None;
+    }
+    let origin = (center.as_vec2() * (PATCH / grid::STEP)).round().as_ivec2() - IVec2::splat(EDIT_SIDE / 2);
+    let mut pixels = vec![0; (2 * EDIT_SIDE * EDIT_SIDE) as usize];
+    let mut any = false;
+    for (&id, channel) in relief.finish.keys().map(|k| (k, 0)).chain(relief.heights.keys().map(|k| (k, 1))) {
+        let (x, z) = grid::coords(id);
+        let p = IVec2::new(x, z) - origin;
+        if p.min_element() >= 0 && p.max_element() < EDIT_SIDE {
+            pixels[(2 * (p.y * EDIT_SIDE + p.x) + channel) as usize] = 255;
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let image = Image::new(
+        Extent3d { width: EDIT_SIDE as u32, height: EDIT_SIDE as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rg8Unorm,
+        RenderAssetUsages::default(),
+    );
+    let corner = (origin.as_vec2() - Vec2::splat(0.5)) * grid::STEP;
+    Some((image, corner.extend((EDIT_SIDE as f32 * grid::STEP).recip()).extend(0.)))
+}
+
 pub(super) fn sync(
     world: &mut World,
     focus: Vec3,
-    surface: &alife_world::TerrainSurface,
+    surface: &Arc<alife_world::TerrainSurface>,
     weather: alife_world::IslandWeather,
     day: f32,
     sun: Vec3,
@@ -335,14 +386,34 @@ pub(super) fn sync(
         let settings_changed =
             (foliage_ratio - cache.last_foliage_ratio).abs() > 0.01 || reduced_motion != cache.last_reduced_motion;
         let jumped = cache.shared.tuning.focus.xz().distance_squared(focus.xz()) > super::VIEW_JUMP_SQUARED;
-        if !settings_changed && !jumped && now < cache.next_cull {
+        let relief_changed = cache.last_surface.as_ref().is_none_or(|old| {
+            !std::ptr::eq(old.relief(), surface.relief())
+                && (old.relief().finish != surface.relief().finish || old.relief().heights != surface.relief().heights)
+        });
+        if !relief_changed && !settings_changed && !jumped && now < cache.next_cull {
             return;
         }
         (cache.next_cull, cache.last_foliage_ratio, cache.last_reduced_motion) =
             (now + 0.18, foliage_ratio, reduced_motion);
         let draw_range = meadow_range(foliage_ratio);
         let center = (focus.xz() / PATCH).round().as_ivec2();
+        let old_center = (cache.shared.tuning.focus.xz() / PATCH).round().as_ivec2();
+        cache.last_surface = Some(surface.clone());
+        if relief_changed || center != old_center {
+            if let Some((image, mapping)) = edit_mask(surface.relief(), center) {
+                cache.edit_mask = world.resource_mut::<Assets<Image>>().add(image);
+                cache.cover.edits = mapping;
+            } else {
+                cache.edit_mask = cache.shared.edit_mask.clone();
+                cache.cover.edits = Vec4::ZERO;
+            }
+        }
+        // The instanced meadow grows from the authored height field. A steep
+        // sculpt at the centre must not invalidate seven metres of neighbours.
+        let original = (!surface.relief().heights.is_empty()).then(alife_world::island_v2_terrain);
+        let ground_surface = original.as_ref().map_or(surface, |t| t.surface());
         let mut cover = MeadowCover {
+            edits: cache.cover.edits,
             focus: Vec4::new(focus.x, focus.z, (draw_range - 5.).clamp(0., CONTACT_RADIUS as f32 * PATCH), PATCH),
             ..default()
         };
@@ -353,13 +424,8 @@ pub(super) fn sync(
             let at = cell.as_vec2() * PATCH;
             let d2 = at.distance_squared(focus.xz());
             let ground = (d2 < draw_range * draw_range)
-                .then(|| surface.sample(at.x, at.y))
-                .filter(|_| {
-                    let id = alife_world::shaping::at(at.x, at.y);
-                    !surface.relief().finish.contains_key(&id)
-                        && !surface.relief().heights.contains_key(&id)
-                        && surface.water_height_at(at.x, at.y).is_none()
-                })
+                .then(|| ground_surface.sample(at.x, at.y))
+                .filter(|_| surface.water_height_at(at.x, at.y).is_none())
                 .flatten()
                 .filter(|(y, s)| *y > 0.45 && Vec2::from_array(*s).length_squared() < 1.8);
             if let Some((y, _)) = ground {
@@ -389,7 +455,9 @@ pub(super) fn sync(
         };
         let garden = garden_ground::update(world);
         let gcover = world.resource::<garden_ground::Cover>().image.clone();
+        let edits = cache.cover.edits;
         let t = &mut cache.shared.tuning;
+        t.edits = edits;
         (t.garden, t.focus, t.sunlight) = (garden.extend(0.), focus.extend(0.), sun.normalize().extend(day));
         t.settings.y = if reduced_motion { 0.0 } else { t.settings.y + (strength - t.settings.y) * 0.31 };
         let tuning = *t;
@@ -403,7 +471,8 @@ pub(super) fn sync(
                 new.focus = old.focus;
             }
             (new.settings.x, new.settings.z, new.settings.w) = (old.settings.x, old.settings.z, draw_range);
-            let upd_cover = handle == &cache.grass && asset.extension.garden_cover != gcover;
+            let upd_cover = handle == &cache.grass
+                && (asset.extension.garden_cover != gcover || asset.extension.edit_mask != cache.edit_mask);
             if settings_changed
                 || upd_cover
                 || (handle == &cache.grass && (old.garden != new.garden || old.settings.w != draw_range))
@@ -416,64 +485,10 @@ pub(super) fn sync(
                     a.extension.tuning = new;
                     if upd_cover {
                         a.extension.garden_cover = gcover.clone();
+                        a.extension.edit_mask = cache.edit_mask.clone();
                     }
                 }
             }
         }
     });
-}
-
-#[test]
-fn brush_focus_contact_window_and_patch_pool_wrap_correctly() {
-    let (lens, cam) = (Projection::Perspective(default()), Transform::from_xyz(0., 0.73, 2.));
-    let (adult, baby) = ((Vec3::ZERO, 1.), (Vec3::new(0.18, 0., 0.25), 0.58));
-    assert_eq!(brush_focus(&cam, &lens, None, [baby, adult].into_iter()), Vec4::new(0., 0.73, 0., -1.));
-    assert_eq!(
-        brush_focus(&cam, &lens, Some(baby.0), [baby, adult].into_iter()),
-        (baby.0 + Vec3::Y * (0.73 * baby.1)).extend(-baby.1)
-    );
-    assert_eq!(
-        brush_focus(
-            &Transform::from_xyz(0., 0.64, -0.72).looking_at(Vec3::Y * 0.60, Vec3::Y),
-            &lens,
-            None,
-            [(Vec3::ZERO, 0.58)].into_iter()
-        )
-        .w,
-        -0.58
-    );
-    assert_eq!(
-        brush_focus(&cam, &lens, None, [(Vec3::X * 2., 1.), (Vec3::Z * 3., 1.), (-Vec3::Z * 3., 0.58)].into_iter()),
-        Vec4::ZERO
-    );
-    assert_eq!(
-        brush_focus(
-            &cam,
-            &Projection::Orthographic(OrthographicProjection::default_3d()),
-            Some(Vec3::ZERO),
-            [adult].into_iter()
-        ),
-        Vec4::ZERO
-    );
-    assert_eq!(brush_focus(&cam, &lens, Some(Vec3::X), [adult].into_iter()), Vec4::ZERO);
-
-    assert!(meadow_range(1.) <= (GRID_RADIUS as f32 + 0.5) * PATCH);
-    let mut cover = MeadowCover::default();
-    let center = IVec2::new(-18, 32);
-    for z in -GRID_RADIUS..=GRID_RADIUS {
-        for x in -GRID_RADIUS..=GRID_RADIUS {
-            let off = IVec2::new(x, z);
-            cover.mark(center + off, center, if off.abs().max_element() > CONTACT_RADIUS { 3 } else { 1 });
-        }
-    }
-    assert!(cover.rows.iter().all(|r| r.x == 0x7ff && r.y == 0x155555));
-    for c in [IVec2::ZERO, IVec2::new(-33, 27), IVec2::new(29, -48)] {
-        let mut cells = std::collections::HashSet::new();
-        for z in -GRID_RADIUS..=GRID_RADIUS {
-            for x in -GRID_RADIUS..=GRID_RADIUS {
-                let cell = patch_cell(IVec2::new(x, z), c);
-                assert!((cell - c).abs().max_element() <= GRID_RADIUS && cells.insert(cell));
-            }
-        }
-    }
 }

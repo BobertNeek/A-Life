@@ -1,4 +1,4 @@
-use alife_core::{ScaffoldContractError, Tick};
+use alife_core::{ContractError, Tick};
 use alife_runtime::{DurableGpuCheckpointRef, GpuSessionAuthority, GpuSessionConsumerKind, GpuSessionFailStopCause};
 
 #[test]
@@ -11,5 +11,5 @@ fn device_loss_fail_stops_actions_and_retains_latest_durable_checkpoint() {
     authority.fail_stop(GpuSessionFailStopCause::DeviceLost);
 
     assert_eq!(authority.latest_durable_checkpoint(), Some(&durable));
-    assert_eq!(authority.ensure_neural_actions_available(), Err(ScaffoldContractError::NeuralBackendUnavailable));
+    assert_eq!(authority.ensure_neural_actions_available(), Err(ContractError::NeuralBackendUnavailable));
 }

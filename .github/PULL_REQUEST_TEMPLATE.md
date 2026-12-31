@@ -12,4 +12,4 @@ List the checks actually run and their results, plus material unverified behavio
 
 ## Risks
 
-Note compatibility changes or follow-up work, if any.
+Note any remaining risks or follow-up work.

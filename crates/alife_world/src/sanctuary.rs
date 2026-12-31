@@ -91,6 +91,10 @@ pub const RAIN_PUDDLES: [([f32; 2], f32); 6] = [
     ([245., 97.], 1.35),
 ];
 
+pub(crate) fn rain_puddle(x: f32, z: f32) -> bool {
+    RAIN_PUDDLES.iter().any(|(center, radius)| within(Vec3f::new(x, 0., z), *center, *radius))
+}
+
 pub fn sanctuary_placements(terrain: &WorldTerrain) -> Vec<SanctuaryPlacement> {
     use SanctuaryModel::*;
     let surface = terrain.surface();

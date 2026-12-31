@@ -3,6 +3,12 @@
 
 use std::{collections::HashMap, sync::Arc};
 mod animation;
+/// Sample an authored clip at a specific time. Remove to restore activity motion.
+#[derive(Component, Clone, PartialEq, Debug)]
+pub struct RigPlayback {
+    pub name: String,
+    pub seconds: f32,
+}
 mod ground;
 pub use ground::{CreatureGround, GroundHit};
 mod rebuild;
@@ -10,8 +16,6 @@ mod shells;
 mod skin;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, feature = "editor"))]
-pub(crate) use tests::app as runtime_test_app;
 
 use bevy::{gltf::GltfAssetLabel, light::NotShadowCaster, mesh::MeshTag, prelude::*};
 use ferracotta_core::{
@@ -104,7 +108,6 @@ impl CreatureBlueprintComponent {
     pub fn new(blueprint: CreatureBlueprint) -> Self {
         Self { blueprint, dirty: true }
     }
-
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
@@ -231,17 +234,41 @@ fn drowsy_lid_step(driver: &CreatureAnimationDriver) -> u8 {
 #[derive(Component)]
 pub(crate) struct PlacementPreview(pub std::sync::Arc<CreatureBlueprint>);
 
+type EyeAnimationRoot<'a> = (
+    &'a CreatureBlueprintComponent,
+    &'a CreatureAnimationDriver,
+    &'a CreatureVisualRig,
+    Option<&'a PlacementPreview>,
+    Option<&'a EyelidClosure>,
+);
+
+// Bound lids and catalog eyes take the same expression cues. An imported
+// pupil can only be replaced by a fully closed eye.
+fn eye_step(driver: &CreatureAnimationDriver, tier: RenderTier, imported: bool, closure: Option<&EyelidClosure>) -> u8 {
+    let mood = match driver.expression {
+        CreatureExpression::Pained => 4,
+        CreatureExpression::Tired => 3,
+        CreatureExpression::Happy => 2,
+        _ => 0,
+    };
+    if let Some(closure) = closure {
+        let amount = closure.0.clamp(0., 1.);
+        if imported {
+            10 * u8::from(amount >= 0.5)
+        } else {
+            (10. * amount).round() as u8
+        }
+    } else if imported {
+        10 * u8::from(driver.activity == AnimationActivity::Sleeping)
+    } else if tier == RenderTier::Far && driver.activity != AnimationActivity::Sleeping {
+        0
+    } else {
+        lid_step(driver.activity, driver.time_sec).max(mood).max(drowsy_lid_step(driver))
+    }
+}
+
 fn animate_eyes(
-    roots: Query<
-        (
-            &CreatureBlueprintComponent,
-            &CreatureAnimationDriver,
-            &CreatureVisualRig,
-            Option<&PlacementPreview>,
-            Option<&EyelidClosure>,
-        ),
-        Without<CreatureBuildError>,
-    >,
+    roots: Query<EyeAnimationRoot<'_>, Without<CreatureBuildError>>,
     mut cache: ResMut<CreatureMeshCache>,
     mut eyes: Query<(&CreatureAttachmentMesh, &mut Eyelids, &mut Mesh3d)>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -251,32 +278,7 @@ fn animate_eyes(
         if bp.dirty {
             continue;
         }
-        let mood = match driver.expression {
-            CreatureExpression::Pained => 4,
-            CreatureExpression::Tired => 3,
-            CreatureExpression::Happy => 2,
-            _ => 0,
-        };
-        // Imported eyes have their own iris and pupil. Only substitute
-        // a fully closed lid, never a partially open catalog eye.
-        let step = if let Some(closure) = closure {
-            let amount = closure.0.clamp(0., 1.);
-            if lids.imported {
-                10 * u8::from(amount >= 0.5)
-            } else {
-                (10. * amount).round() as u8
-            }
-        } else if lids.imported {
-            if driver.activity == AnimationActivity::Sleeping {
-                10
-            } else {
-                0
-            }
-        } else if rig.tier == RenderTier::Far && driver.activity != AnimationActivity::Sleeping {
-            0
-        } else {
-            lid_step(driver.activity, driver.time_sec).max(mood).max(drowsy_lid_step(driver))
-        };
+        let step = eye_step(driver, rig.tier, lids.imported, closure);
         if step == lids.step {
             continue;
         }
@@ -297,7 +299,7 @@ fn animate_eyes(
 /// Pin a visual to a budget or use distance from the closest 3D camera.
 /// Studio and Interactive keep full motion. Interactive uses a coarser
 /// surface during sculpting and both editor tiers bake edits in the background.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum RenderTier {
     #[default]
     Auto,
@@ -318,7 +320,7 @@ impl RenderTier {
             Self::Far
         }
     }
-    fn config(self, base: MeshConfig) -> MeshConfig {
+    pub fn mesh_config(self, base: MeshConfig) -> MeshConfig {
         match self {
             Self::Studio => MeshConfig::HIGH_QUALITY,
             Self::Interactive => MeshConfig::INTERACTIVE,
@@ -326,6 +328,9 @@ impl RenderTier {
             Self::Far => MeshConfig { resolution: base.resolution.min(18), project_steps: 1, ..base },
             _ => base,
         }
+    }
+    fn config(self, base: MeshConfig) -> MeshConfig {
+        self.mesh_config(base)
     }
     pub fn layers(self) -> u32 {
         match self {
@@ -358,6 +363,7 @@ pub struct CreatureVisualRig {
     instanced: bool,
     previewing: bool,
     last_driver: Option<CreatureAnimationDriver>,
+    last_eye_override: Option<f32>,
     had_ground: bool,
     since_pose: f32,
     sleep: f32,

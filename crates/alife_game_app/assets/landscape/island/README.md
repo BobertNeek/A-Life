@@ -13,7 +13,7 @@ Fern from `scripts/build_fern_fronds.py`, CoastalShrub from
 `scripts/build_conifer_leader.py`. The Fern and CoastalShrub exporters target
 different species; older shrub exports must precede the CoastalShrub override.
 The Conifer exporter reuses the retained NumPy geometric derivation with exact
-input/output hashes. Use the compatible Blender version recorded in each exporter.
+input/output hashes. Use the Blender version recorded in each exporter.
 
 Refresh registrations with `python scripts/register_approved_art.py`, then run
 the game app's `validate-production-assets` command. Historical audits and render

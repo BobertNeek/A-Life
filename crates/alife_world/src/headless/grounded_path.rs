@@ -8,15 +8,14 @@ impl HeadlessWorld {
         start: Vec3f,
         end: Vec3f,
         motor_cache: Option<&HeadlessMotorCache>,
-    ) -> Result<Option<Vec<WorldEntityId>>, ScaffoldContractError> {
+    ) -> alife_core::ContractResult<Option<Vec<WorldEntityId>>> {
         let Some(terrain) = &self.terrain else {
             return Ok(None);
         };
         if terrain.surface().height(start.x, start.z) != Some(start.y) {
             return Ok(None); // Exact legacy chord for non-grounded old/editor poses.
         }
-        let segments =
-            terrain.grounded_move_segments(start, end).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+        let segments = terrain.grounded_move_segments(start, end).ok_or(ContractError::InvalidDecisionEvidence)?;
         if segments.iter().all(|segment| segment.start[1] == f64::from(start.y) && segment.end[1] == f64::from(start.y))
         {
             return Ok(None); // Flat route is the exact legacy chord.

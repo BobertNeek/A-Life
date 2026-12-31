@@ -1,6 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use super::GpuClosedLoopError;
+use crate::read_pod_words;
 
 pub const GPU_PERCEPTION_HEADER_BYTES: usize = 64;
 pub const GPU_BRAIN_SLOT_RECORD_BYTES: usize = 144;
@@ -11,8 +12,6 @@ pub const GPU_SPEECH_PAYLOAD_RECORD_BYTES: usize = 16;
 /// closed-loop readback size. Slots 1 and 5 are reserved by the current world
 /// adapter for orientation and species-specific channels.
 pub const GPU_MOTOR_CHANNEL_SLOT_COUNT: usize = 6;
-/// Exact number of storage-buffer bindings shared by every production neural pass.
-pub const GPU_CLOSED_LOOP_STORAGE_BINDINGS: u32 = 7;
 /// Exact executable ordering/layout ABI understood by the current closed-loop shaders.
 pub const GPU_CLOSED_LOOP_LAYOUT_VERSION: u32 = 4;
 pub const GPU_SLEEP_PARAMETER_SCHEMA_VERSION: u32 = 1;
@@ -22,26 +21,29 @@ pub const GPU_DENDRITIC_INPUT_RECORD_WORDS: u32 = 4;
 pub const GPU_VNEXT_MAGIC_V1: u32 = 0x564e_0001;
 pub const GPU_VNEXT_CONFIG_WORDS: u32 = 16;
 pub const GPU_VNEXT_SPARSE_EDGE_WORDS: u32 = 4;
-pub const GPU_VNEXT_MAX_SPARSE_EDGES: u32 = alife_core::MAX_VNEXT_SPARSE_EDGES as u32;
 pub const GPU_VNEXT_KV_WORDS: u32 = alife_core::VNEXT_KV_LEN as u32;
 pub const GPU_VNEXT_SCRATCH_WORDS: u32 = 16;
 pub const GPU_VNEXT_STATE_WORDS: u32 = GPU_VNEXT_KV_WORDS + GPU_VNEXT_SCRATCH_WORDS;
 pub const CLOSED_LOOP_ABI_WGSL: &str = include_str!("../../shaders/closed_loop_abi.wgsl");
 
 macro_rules! gpu_record {
+    ($(#[$meta:meta])* float $name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
+        $(#[$meta])*
+        #[repr(C, align(16))]
+        #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+        pub struct $name { $(pub $field: $ty),+ }
+        impl $name {
+            pub fn from_words(words: &[u32]) -> Result<Self, GpuClosedLoopError> { read_pod_words(words) }
+            pub fn words(&self) -> &[u32] { bytemuck::cast_slice(std::slice::from_ref(self)) }
+        }
+    };
     ($(#[$meta:meta])* $name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
         $(#[$meta])*
         #[repr(C, align(16))]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
         pub struct $name { $(pub $field: $ty),+ }
-
         impl $name {
-            pub fn from_words(words: &[u32]) -> Result<Self, GpuClosedLoopError> {
-                let expected = std::mem::size_of::<Self>() / 4;
-                if words.len() != expected { return Err(GpuClosedLoopError::MalformedUpload); }
-                Ok(bytemuck::pod_read_unaligned(bytemuck::cast_slice(words)))
-            }
-
+            pub fn from_words(words: &[u32]) -> Result<Self, GpuClosedLoopError> { read_pod_words(words) }
             pub fn words(&self) -> &[u32] { bytemuck::cast_slice(std::slice::from_ref(self)) }
         }
     };
@@ -138,15 +140,10 @@ gpu_record!(GpuSpeechPayloadRecord {
 
 impl GpuSpeechPayloadRecord {
     pub fn factorized_motor_candidates(&self) -> [u16; GPU_MOTOR_CHANNEL_SLOT_COUNT] {
-        let words = self.reserved;
-        let mut candidates = [0_u16; GPU_MOTOR_CHANNEL_SLOT_COUNT];
-        for (index, candidate) in candidates.iter_mut().enumerate() {
-            let word = words[index / 4];
-            *candidate = ((word >> ((index % 4) * 8)) & 0xff) as u16;
-        }
-        candidates
+        std::array::from_fn(|i| ((self.reserved[i / 4] >> ((i % 4) * 8)) & 0xff) as u16)
     }
 }
+
 gpu_record!(GpuEncoderPlanRecord {
     schema_version: u32,
     sensor_profile_raw: u32,
@@ -244,9 +241,7 @@ gpu_record!(GpuBrainSlotExtensionRecord {
     reserved0: u32,
     reserved1: u32
 });
-// Slot-local bounded dendritic descriptor. The descriptor and its inputs live
-// in the immutable target-major plan heap so a normal recurrent dispatch can
-// evaluate them without a CPU neural shadow.
+// Slot-local bounded dendritic descriptor in the immutable target-major plan heap.
 gpu_record!(GpuDendriticBranchRecord {
     target: u32,
     threshold_bits: u32,
@@ -296,109 +291,66 @@ gpu_record!(GpuDecoderEligibilityMetadata {
     eligibility_local_index: u32,
     reserved: u32
 });
-
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-pub struct GpuPlasticityReceptorRecord {
-    pub eligibility_decay: f32,
-    pub learning_rate: f32,
-    pub sleep_replay_rate: f32,
-    pub normalization_rate: f32,
-    pub receptor_weights: [f32; 8],
-    pub fast_min: f32,
-    pub fast_max: f32,
-    pub reserved: [f32; 2],
-}
-
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-pub struct GpuSleepParameterRecord {
-    pub schema_version: u32,
-    pub staging_rate: f32,
-    pub weight_limit: f32,
-    pub fast_decay_rate: f32,
-    pub eligibility_reset_policy: u32,
-    pub replay_consume_policy: u32,
-    pub reserved: [u32; 2],
-}
-
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, serde::Serialize, serde::Deserialize)]
-pub struct GpuReplayEventRecord {
-    pub sequence_id: [u32; 2],
-    pub originating_tick: [u32; 2],
-    pub frame_digest: [u32; 8],
-    pub candidate_feature_digest: [u32; 4],
-    pub action_id: u32,
-    pub family: u32,
-    pub prediction_residual: f32,
-    pub pain: f32,
-    pub homeostatic_improvement: f32,
-    pub frustration: f32,
-    pub novelty: f32,
-    pub social_consequence: f32,
-    pub biochemical_appetitive: f32,
-    pub biochemical_aversive: f32,
-    pub reserved: [u32; 2],
-}
-
-impl GpuReplayEventRecord {
-    pub fn from_words(words: &[u32]) -> Result<Self, GpuClosedLoopError> {
-        if words.len() != std::mem::size_of::<Self>() / 4 {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        Ok(bytemuck::pod_read_unaligned(bytemuck::cast_slice(words)))
+gpu_record!(float GpuPlasticityReceptorRecord {
+    eligibility_decay: f32, learning_rate: f32, sleep_replay_rate: f32, normalization_rate: f32,
+    receptor_weights: [f32; 8], fast_min: f32, fast_max: f32, reserved: [f32; 2]
+});
+gpu_record!(float GpuSleepParameterRecord {
+    schema_version: u32, staging_rate: f32, weight_limit: f32, fast_decay_rate: f32,
+    eligibility_reset_policy: u32, replay_consume_policy: u32, reserved: [u32; 2]
+});
+gpu_record!(
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[derive(Default)]
+    float GpuReplayEventRecord {
+        sequence_id: [u32; 2], originating_tick: [u32; 2], frame_digest: [u32; 8], candidate_feature_digest: [u32; 4],
+        action_id: u32, family: u32, prediction_residual: f32, pain: f32, homeostatic_improvement: f32,
+        frustration: f32, novelty: f32, social_consequence: f32, biochemical_appetitive: f32, biochemical_aversive: f32,
+        reserved: [u32; 2]
     }
-}
-
-/// Sleep-dispatch row stored in binding 4. Offsets address binding 5 except
-/// `completion_offset`, which addresses the slot-local mutable-state heap.
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
-pub struct GpuSleepHeader {
-    pub schema_version: u32,
-    pub class_id: u32,
-    pub slot: u32,
-    pub slot_generation: u32,
-    pub brain_slot_index: u32,
-    pub request_offset: u32,
-    pub replay_event_offset: u32,
-    pub replay_event_count: u32,
-    pub replay_span_offset: u32,
-    pub replay_span_count: u32,
-    pub replay_sample_offset: u32,
-    pub replay_sample_count: u32,
-    pub synapse_count: u32,
-    pub completion_offset: u32,
-    pub job_id_lo: u32,
-    pub job_id_hi: u32,
-    pub cycle_id_lo: u32,
-    pub cycle_id_hi: u32,
-    pub flags: u32,
-    pub reserved: u32,
-}
-
-/// Portable consolidation request mirrored into binding 5 for GPU guards.
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
-pub struct GpuConsolidationRequestRecord {
-    pub schema_version: u32,
-    pub request_flags: u32,
-    pub cycle_id_lo: u32,
-    pub cycle_id_hi: u32,
-    pub phenotype_hash: [u32; 8],
-    pub input_generation_lo: u32,
-    pub input_generation_hi: u32,
-    pub expected_output_generation_lo: u32,
-    pub expected_output_generation_hi: u32,
-    pub input_digest: [u32; 8],
-    pub replay_digest: [u32; 8],
-    pub max_replay_events: u32,
-    pub max_replay_eligibility_samples: u32,
-    pub request_digest: [u32; 8],
-    pub reserved_tail: [u32; 2],
-}
-
+);
+// Sleep-dispatch row stored in binding 4. Offsets address binding 5 except
+// `completion_offset`, which addresses the slot-local mutable-state heap.
+gpu_record!(GpuSleepHeader {
+    schema_version: u32,
+    class_id: u32,
+    slot: u32,
+    slot_generation: u32,
+    brain_slot_index: u32,
+    request_offset: u32,
+    replay_event_offset: u32,
+    replay_event_count: u32,
+    replay_span_offset: u32,
+    replay_span_count: u32,
+    replay_sample_offset: u32,
+    replay_sample_count: u32,
+    synapse_count: u32,
+    completion_offset: u32,
+    job_id_lo: u32,
+    job_id_hi: u32,
+    cycle_id_lo: u32,
+    cycle_id_hi: u32,
+    flags: u32,
+    reserved: u32
+});
+// Portable consolidation request mirrored into binding 5 for GPU guards.
+gpu_record!(GpuConsolidationRequestRecord {
+    schema_version: u32,
+    request_flags: u32,
+    cycle_id_lo: u32,
+    cycle_id_hi: u32,
+    phenotype_hash: [u32; 8],
+    input_generation_lo: u32,
+    input_generation_hi: u32,
+    expected_output_generation_lo: u32,
+    expected_output_generation_hi: u32,
+    input_digest: [u32; 8],
+    replay_digest: [u32; 8],
+    max_replay_events: u32,
+    max_replay_eligibility_samples: u32,
+    request_digest: [u32; 8],
+    reserved_tail: [u32; 2]
+});
 gpu_record!(
     #[derive(serde::Serialize, serde::Deserialize)]
     GpuReplaySynapseSpanRecord { local_synapse_id: u32, sample_start: u32, sample_count: u32, reserved: u32 }
@@ -440,16 +392,15 @@ pub const fn unpack_replay_eligibility_sample(word: u32) -> (u16, i16) {
 }
 
 impl GpuBrainSlotRecord {
-    pub fn validate_slice_a(&self) -> Result<(), GpuClosedLoopError> {
-        if self.schema_version != GPU_CLOSED_LOOP_LAYOUT_VERSION
-            || !valid_joint_motor_mode(self.reserved[0])
-            || self.extension_record_offset == GPU_NO_EXTENSION_SENTINEL
-            || self.slot_generation == 0
-            || self.microstep_count == 0
-        {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        Ok(())
+    pub fn validate_slice_a(&self) -> crate::GpuResult<()> {
+        alife_core::reject_if(
+            self.schema_version != GPU_CLOSED_LOOP_LAYOUT_VERSION
+                || !valid_joint_motor_mode(self.reserved[0])
+                || self.extension_record_offset == GPU_NO_EXTENSION_SENTINEL
+                || self.slot_generation == 0
+                || self.microstep_count == 0,
+            GpuClosedLoopError::MalformedUpload,
+        )
     }
 }
 

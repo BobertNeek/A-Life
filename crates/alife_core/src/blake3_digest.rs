@@ -10,6 +10,14 @@ impl Blake3Digest {
     pub(crate) fn from_hasher(hasher: blake3::Hasher) -> Self {
         Self(*hasher.finalize().as_bytes())
     }
+    pub fn for_bytes(bytes: &[u8]) -> Self {
+        Self(*blake3::hash(bytes).as_bytes())
+    }
+    pub fn for_reader(reader: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(reader)?;
+        Ok(Self::from_hasher(hasher))
+    }
     pub const fn bytes(&self) -> &[u8; 32] {
         &self.0
     }

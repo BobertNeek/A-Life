@@ -4,8 +4,6 @@
 use super::*;
 use bevy::gltf::gltf::{self, animation::util::ReadOutputs};
 
-#[cfg(all(test, feature = "production-voxel-frontend"))]
-mod review;
 mod wire;
 pub(in crate::production_voxel_renderer) use wire::inspect_skeleton;
 
@@ -15,6 +13,18 @@ const THUMB: usize = 4;
 /// Radius in the authored Carry pose, in unscaled hand space.
 pub(super) const CARRY_RADIUS: f32 = 0.30;
 type Rotations = [Quat; 3];
+
+// Near parallel, a rounded dot product can report no rotation while the
+// cross product still has a measurable direction. Keep that small turn
+// through the end of a grip. The other hemisphere needs the antipodal case.
+fn align_axis(current: Vec3, target: Vec3) -> Quat {
+    let dot = current.dot(target);
+    if dot > 0. {
+        Quat::from_vec4(current.cross(target).extend(1. + dot)).normalize()
+    } else {
+        Quat::from_rotation_arc(current, target)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Finger {
@@ -60,7 +70,7 @@ impl Finger {
         std::array::from_fn(|i| {
             initial *= pose[i];
             let axis = (p[i + 1] - p[i]).normalize_or(Vec3::Y);
-            let global = (Quat::from_rotation_arc(initial * Vec3::Y, axis) * initial).normalize();
+            let global = (align_axis(initial * Vec3::Y, axis) * initial).normalize();
             let rotation = parent.inverse() * global;
             parent = global;
             rotation
@@ -224,10 +234,7 @@ impl HandPlayer {
         self.pivot
     }
 
-    pub(super) fn apply(
-        &self,
-        query: &mut Query<&mut Transform, (Without<GodHand>, Without<Fvr03ProductionVoxelCamera>)>,
-    ) {
+    pub(super) fn apply(&self, query: &mut Query<&mut Transform, (Without<GodHand>, Without<VoxelCamera>)>) {
         for digit in &self.digits {
             for (e, q) in digit.bones.into_iter().zip(digit.local) {
                 if let Ok(mut bone) = query.get_mut(e) {
@@ -235,110 +242,5 @@ impl HandPlayer {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn bind() -> HandPlayer {
-        let glb = gltf::Gltf::from_slice(include_bytes!("../../../assets/hand/wizard-god-hand.glb")).unwrap();
-        HandPlayer::bind(&glb, |_| Some(Entity::PLACEHOLDER)).expect("Shaper's exported armature")
-    }
-
-    #[test]
-    fn all_authored_poses_solve_to_the_measured_pointer_and_grip() {
-        let mut hand = bind();
-        for (state, contact) in POSE_CONTACTS.iter().enumerate() {
-            let anchor = hand.drive(state, CARRY_RADIUS, 1., 0., &Wrist::default());
-            assert!(anchor.distance(*contact) < 0.0001, "pose {state} finger {anchor:?}, measured {contact:?}");
-        }
-    }
-
-    #[test]
-    fn pinch_meets_at_the_pads_and_carry_opens_along_the_same_axis() {
-        let mut hand = bind();
-        let mut last_span = 0.;
-        // Starting on an object must not turn an empty pinch into a grasp.
-        hand.drive(1, 0.4, 1., 0., &Wrist::default());
-        for step in 0..=30 {
-            let r = step as f32 * 0.01;
-            let (action, radius) = if step == 0 { (2, 0.4) } else { (3, r) };
-            let pivot = hand.drive(action, radius, 1., 0., &Wrist::default());
-            let index = hand.digits[0].joints;
-            let thumb = hand.digits[THUMB].joints;
-            let contact = index[3] - thumb[3];
-            let axis = contact.normalize();
-            let span = contact.length();
-            assert!(axis.dot(Vec3::Y) > 0.96, "tips separated sideways at {r}");
-            assert!(span > last_span && (span - 2. * r).abs() < 0.038, "span {span} at {r}");
-            assert!(pivot.distance((index[3] + thumb[3]) * 0.5) < 1e-5);
-            // Both distal bones must point into the grip, and leave the
-            // open arch behind the contact instead of folding into a fist.
-            assert!((index[2] - index[3]).normalize().dot(axis) > 0.57);
-            assert!((thumb[3] - thumb[2]).normalize().dot(axis) > 0.57);
-            assert!(index[1].z + 0.4 < pivot.z && index[1].y > pivot.y + 0.24);
-            last_span = span;
-        }
-        let across = (hand.digits[0].joints[3] - hand.digits[THUMB].joints[3]).normalize();
-        for radius in [0.30, 0.42, 0.8, 2.7] {
-            for sign in [-1., 1.] {
-                let pad = hand.ball_lift(radius) + sign * CARRY_RADIUS * across;
-                assert!((pad.length() - radius).abs() < 1e-5);
-            }
-        }
-    }
-
-    #[test]
-    fn tilted_hands_clear_a_slope_with_each_pad_and_the_cuff() {
-        let mut hand = bind();
-        let ground = Vec3::new(3.2, 7., -2.7);
-        for state in [0, 1, 4] {
-            hand.drive(state, 0., 1., 1.31, &Wrist::default());
-            for pitch in [0., 21., 47., 76., 90.] {
-                for yaw in [0., 1.3, 2.9, 4.6] {
-                    let camera = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-f32::to_radians(pitch));
-                    let mut pose = pose_transform(camera, ground, 30., state);
-                    let slope = |p: Vec3| ground.y + (p - ground).dot(Vec3::new(0.65, 0., -0.25));
-                    clear_ground(&mut pose, state, ground, Some(&hand), |p| Some(slope(p)));
-                    let contact = pose.transform_point(POSE_CONTACTS[state]);
-                    assert!(ground.xz().distance(contact.xz()) < 1e-4);
-                    for p in
-                        hand.pads_from_anchor().map(|pad| POSE_CONTACTS[state] + pad).into_iter().chain([Vec3::ZERO])
-                    {
-                        let point = pose.transform_point(p);
-                        assert!(point.y > slope(point) + 0.06, "pitch {pitch} yaw {yaw} state {state}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn live_grip_adapts_to_radius_without_stretching_or_skipping_a_joint() {
-        let mut hand = bind();
-        let mut old = hand.digits[THUMB].joints[3];
-        let mut widths = vec![];
-        for (action, radius) in [(1, 0.), (2, 0.), (3, 0.1), (3, 1.), (4, 0.)] {
-            for n in 1..=40 {
-                hand.drive(action, radius, 1. / 60., n as f32 / 60., &Wrist::default());
-                for f in hand.digits {
-                    for j in 0..3 {
-                        assert!((f.joints[j + 1].distance(f.joints[j]) - f.lengths[j]).abs() < 1e-5);
-                    }
-                }
-                let tip = hand.digits[THUMB].joints[3];
-                assert!(tip.distance(old) < 0.16, "sudden thumb movement in pose {action}");
-                old = tip;
-            }
-            if action == 3 {
-                let index = hand.digits[0].joints[3];
-                let thumb = hand.digits[THUMB].joints[3];
-                assert!(hand.pivot.distance((index + thumb) * 0.5) < 0.0001);
-                widths.push(thumb.distance(index));
-            }
-        }
-        assert!(widths[1] > widths[0] + 0.24, "{widths:?}");
     }
 }

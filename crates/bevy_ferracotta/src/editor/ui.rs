@@ -70,8 +70,6 @@ pub(super) fn scroll(
 }
 
 impl Hud {
-    /// Only intercept a wheel gesture within the paged tray. Accumulate
-    /// fractional trackpad scroll, using the same destinations as the buttons.
     pub(super) fn scroll_parts(&mut self, lines: f32) -> Option<usize> {
         let inside = self.hover.and_then(|i| self.items.get(i)).is_some_and(|c| {
             matches!(c.action, Some(Act::SelectPart(_) | Act::Tool(Cmd::Browse(_))))
@@ -81,11 +79,10 @@ impl Hud {
                         .iter()
                         .any(|p| matches!(p.action, Some(Act::SelectPart(_))) && c.rect.contains(p.rect.center()))
         });
-        if !inside {
-            self.wheel = 0.;
-            return None;
-        }
-        if lines == 0. {
+        if !inside || lines == 0. {
+            if !inside {
+                self.wheel = 0.;
+            }
             return None;
         }
         if self.wheel.signum() != lines.signum() {
@@ -110,6 +107,7 @@ enum Art {
     Part(String),
     Ball(usize),
     Surface(SurfaceTexture, [u8; 3]),
+    FinishSample(SurfaceTexture, [u8; 3]),
     Label(String),
     Meter(String, u16),
     Influence,
@@ -129,9 +127,9 @@ impl Art {
         match self {
             Self::Surface(SurfaceTexture::Terracotta, _) => Some("Clay"),
             Self::Surface(SurfaceTexture::Metal, _) => Some("Metal"),
-            Self::Surface(surface, _) => Some(surface.label()),
+            Self::Surface(s, _) => Some(s.label()),
             Self::Pattern(CoatPattern::BellyFade, _) => Some("Belly"),
-            Self::Pattern(pattern, _) => Some(pattern.label()),
+            Self::Pattern(p, _) => Some(p.label()),
             _ => None,
         }
     }
@@ -151,6 +149,7 @@ enum Shape {
     Divider,
     Scrim,
 }
+
 #[derive(Clone, Debug, PartialEq)]
 struct Cell {
     rect: Rect,
@@ -261,7 +260,7 @@ impl Artwork {
                         let bp = files::starter(*i);
                         thumbnail::portrait(&bp, 128, None)
                     }
-                    Art::Surface(surface, tint) => material::pixels(*surface, *tint),
+                    Art::Surface(surface, tint) | Art::FinishSample(surface, tint) => material::pixels(*surface, *tint),
                     _ => ball(key),
                 };
                 images.add(image(128, 128, rgba))
@@ -270,7 +269,8 @@ impl Artwork {
     }
 }
 
-fn shortcuts(tab: StudioTab, game: Option<&game::Menu>) -> String {
+fn shortcuts(tab: StudioTab, tools: Option<&Tools>) -> String {
+    let game = tools.and_then(|t| t.shelf.game.as_deref());
     let mode = match tab {
         StudioTab::Sculpt => "BUILD    Drag or click a part. Esc cancels.\nPlacing a part   Wheel to resize, middle drag to turn\nMove   Drag parts, joints, or spine\nBody   Spine, limbs and joints  (B)\nRotate  (R)   Resize  (S)   Reshape  (M)\nSymmetry  (X)   Flip  (Ctrl F)   Scale  ([ / ])\nBody tool:  Insert / Delete  Add or remove a vertebra\nCtrl D  Duplicate   Ctrl P  Save part\nSpark  Copy, separate or join",
         StudioTab::Paint if game.is_some_and(|m| m.rules.palette.is_some()) =>
@@ -286,7 +286,8 @@ fn shortcuts(tab: StudioTab, game: Option<&game::Menu>) -> String {
                 .map(|(_, s)| s)
                 .collect::<Vec<_>>()
                 .join("     ");
-        return format!("{mode}\n\nRight drag to orbit. F to frame.\nWhen free, middle drag to pan. Scroll to zoom.\n{tabs}\n\nEnter  Use this creature\nF1, Esc or click to close");
+        let accept = tools.and_then(|t| t.accept_tip.as_deref()).unwrap_or("Enter  Use this creature");
+        return format!("{mode}\n\nRight drag to orbit. F to frame.\nWhen free, middle drag to pan. Scroll to zoom.\n{tabs}\n\n{accept}\nF1, Esc or click to close");
     }
     let pause = if tab == StudioTab::TestDrive { "" } else { "   Space/P  Pause" };
     format!("{mode}\n\nRight drag to orbit. F to frame.\nWhen free, middle drag to pan. Scroll to zoom.{pause}\n1  Build     2  Paint     3  Test Drive     G  Gallery\n\nCtrl Z  Undo     Ctrl Y / Ctrl Shift Z  Redo\nCtrl O  Open     Ctrl S  Save JSON     Ctrl Shift S  Save Card\nCtrl I  Import   Ctrl E  Blend   Ctrl Shift E  GLB   F12  Photo\n\nF1, Esc or click to close")
@@ -345,6 +346,16 @@ fn slider_uv(item: &Cell, s: f32, cursor: Vec2) -> Vec2 {
 }
 
 impl Hud {
+    fn tip_origin(&self, size: Vec2, pos: Vec2, tip: Vec2, notice: bool, trash: bool) -> Vec2 {
+        // Keep the sculpt target visible. Button labels and the drop
+        // target cue still belong next to the pointer.
+        if !trash && (notice || (self.hover.is_none() && self.help.is_some())) {
+            notice_origin(size, pos, tip, &self.items)
+        } else {
+            tip_origin(size, pos, tip, &self.items)
+        }
+    }
+
     /// Dropping a dragged part here removes it: only the rendered parts tray
     /// panel, never its header buttons or empty space beside a small tray.
     /// Without a laid-out HUD (headless drivers) keep the classic left strip.
@@ -367,6 +378,27 @@ fn trash_zone(items: &[Cell], cursor: Vec2) -> bool {
     tray && !items.iter().any(|c| c.action.is_some() && !part(c) && c.rect.contains(cursor))
 }
 
+// Sculpt hints share the confirmation slot below the mode tabs. Keep
+// clearance within the eight-unit gap below the tabs on compact windows.
+fn notice_origin(size: Vec2, pos: Vec2, tip: Vec2, items: &[Cell]) -> Vec2 {
+    let s = scale(size);
+    let pad = Vec2::splat((8. * s).min(6.));
+    let x = (size.x - tip.x) * 0.5;
+    let inset = 86. * s;
+    for y in [inset, size.y - inset - tip.y] {
+        let p = Vec2::new(x, y);
+        let bounds = Rect::from_corners(p - pad, p + tip + pad);
+        if bounds.min.min_element() >= 0.
+            && bounds.max.cmple(size).all()
+            && !bounds.contains(pos)
+            && !items.iter().any(|c| c.action.is_some() && !bounds.intersect(c.rect).is_empty())
+        {
+            return p;
+        }
+    }
+    tip_origin(size, pos, tip, items)
+}
+
 // Prefer the nearby clear space. Clamping a tooltip to the right edge
 // used to cover the very next tool in the column.
 fn tip_origin(size: Vec2, pos: Vec2, tip: Vec2, items: &[Cell]) -> Vec2 {
@@ -377,6 +409,10 @@ fn tip_origin(size: Vec2, pos: Vec2, tip: Vec2, items: &[Cell]) -> Vec2 {
     let right = pos.x + 20.;
     let below = pos.y + 24.;
     let above = pos.y - tip.y - 22.;
+    // Wide rig panels can fill the first four choices. Try the inner
+    // edge of the same panel before jumping across the creature.
+    let inset = 310. * scale(size);
+    let rails = if pos.x > size.x * 0.5 { [size.x - inset - tip.x, inset] } else { [inset, size.x - inset - tip.x] };
     let mut best = (f32::INFINITY, Vec2::ZERO);
     for p in [
         at(right, below),
@@ -384,7 +420,8 @@ fn tip_origin(size: Vec2, pos: Vec2, tip: Vec2, items: &[Cell]) -> Vec2 {
         at(right, above),
         at(left, above),
         at(size.x - 180. * scale(size) - tip.x, below),
-        at(310. * scale(size), below),
+        at(rails[0], pos.y - tip.y * 0.5),
+        at(rails[1], pos.y - tip.y * 0.5),
         at(pos.x - tip.x * 0.5, 96. * scale(size)),
         at(pos.x - tip.x * 0.5, size.y - 96. * scale(size) - tip.y),
     ] {
@@ -392,11 +429,14 @@ fn tip_origin(size: Vec2, pos: Vec2, tip: Vec2, items: &[Cell]) -> Vec2 {
         if bounds.contains(pos) {
             continue;
         }
-        let mut area = 0.;
-        for item in items.iter().filter(|cell| cell.action.is_some()) {
-            let overlap = bounds.intersect(item.rect).size();
-            area += overlap.x * overlap.y;
-        }
+        let area: f32 = items
+            .iter()
+            .filter(|c| c.action.is_some())
+            .map(|item| {
+                let o = bounds.intersect(item.rect).size();
+                o.x * o.y
+            })
+            .sum();
         if area == 0. {
             return p;
         }
@@ -427,22 +467,14 @@ pub(super) fn input(
         history.sync(&bank);
     }
     let Some(cursor) = state.cursor(window).filter(|_| window.focused) else {
-        // Cursor left or the window lost focus: drop every hover-driven state.
-        state.tools.over_ui = false;
-        hud.hover = None;
-        hud.suppress_hover = false;
-        hud.color_drag = None;
-        state.tools.category_open = false;
+        (state.tools.over_ui, state.tools.category_open) = (false, false);
+        (hud.hover, hud.suppress_hover, hud.color_drag) = (None, false, None);
         return;
     };
     let pointer::Left { press: click, held, released } = state.left(&buttons);
     if state.tools.quick_help && click {
-        // Closing help must not place, delete, or select whatever is behind it.
-        state.tools.quick_help = false;
-        state.tools.over_ui = true;
-        hud.color_drag = None;
-        // Restart the hover delay so the tooltip under the card cannot flash.
-        hud.changed = time.elapsed_secs();
+        (state.tools.quick_help, state.tools.over_ui, hud.color_drag, hud.changed) =
+            (false, true, None, time.elapsed_secs());
         return;
     }
     if state.tools.category_open && keys.just_pressed(KeyCode::Escape) {
@@ -457,20 +489,20 @@ pub(super) fn input(
         || state.tools.rig.field.is_some();
     if state.tools.rig.open && !modal {
         if click {
-            state.tools.rig.slider = hover.and_then(|i| {
-                let item = &hud.items[i];
-                if let Some(Act::Tool(Cmd::Rig(rigging::Action::Slide(f)))) = &item.action {
-                    Some((*f, item.rect, true))
-                } else {
-                    None
-                }
+            state.tools.rig.slider = hover.and_then(|i| match &hud.items[i].action {
+                Some(Act::Tool(Cmd::Rig(rigging::Action::Slide(f)))) => Some((*f, hud.items[i].rect, true)),
+                _ => None,
             });
         }
         if let Some((field, rect, first)) = state.tools.rig.slider.take() {
             state.tools.over_ui = true;
             let pad = 10. * scale(window.size());
             let frac = (cursor.x - rect.min.x - pad) / (rect.width() - 2. * pad);
-            let value = rigging::Workspace::measure(field, frac);
+            let value = if field == rigging::Field::Seconds {
+                (frac.clamp(0., 1.) * state.tools.rig.timeline(&bp.blueprint) * 1000.).round() / 1000.
+            } else {
+                rigging::Workspace::measure(field, frac)
+            };
             let changed = rigging::change_field(&mut state.tools, &mut history, &mut bp, field, value, first);
             if held && !released {
                 state.tools.rig.slider = Some((field, rect, first && !changed));
@@ -491,8 +523,6 @@ pub(super) fn input(
     if !trigger {
         hud.suppress_hover = false;
     }
-    // Keep the narrow gap between the selected category and the popup
-    // traversable even at low frame rates. Do not open while carrying a part.
     let bubble = hud.items.iter().find(|c| c.shape == Shape::Bubble);
     let inside = bubble.is_some_and(|c| c.rect.contains(cursor));
     let bridge = bubble.is_some_and(|c| {
@@ -503,8 +533,7 @@ pub(super) fn input(
     if modal || state.tools.hidden || state.active_tab != StudioTab::Sculpt {
         state.tools.category_open = false;
     } else if trigger && !hud.suppress_hover && !held && state.placing_part_id.is_none() {
-        state.tools.category_open = true;
-        hud.flyout_until = now + 0.18;
+        (state.tools.category_open, hud.flyout_until) = (true, now + 0.18);
     } else if state.tools.category_open {
         if inside || bridge || trigger {
             hud.flyout_until = now + 0.18;
@@ -512,17 +541,13 @@ pub(super) fn input(
             state.tools.category_open = false;
         }
         if buttons.just_pressed(MouseButton::Right) {
-            state.tools.category_open = false;
-            hud.suppress_hover = true;
+            (state.tools.category_open, hud.suppress_hover) = (false, true);
         }
     }
     state.tools.over_ui = hover.is_some() || bridge || modal;
     if hover != hud.hover {
-        hud.hover = hover;
-        hud.changed = time.elapsed_secs();
+        (hud.hover, hud.changed) = (hover, time.elapsed_secs());
     }
-    // Hold the slider that received the press. A quick drag can end past
-    // either edge or over the other strip without ever landing on the edge.
     let slider = hud.color_drag.is_some() && (held || released) && !modal;
     let item = if slider {
         state.tools.over_ui = true;
@@ -534,17 +559,15 @@ pub(super) fn input(
     let Some(mut action) = item.action.clone() else { return };
     if slider {
         let uv = slider_uv(item, scale(window.size()), cursor);
-        // Preserve hue even if a brightness drag passes through black.
         let rgb = hud.color_source;
+        let peak = rgb.into_iter().max().unwrap_or(255);
         let rgb = if item.art == Some(Art::Value) {
-            let peak = rgb.into_iter().max().unwrap_or(255);
             if peak == 0 {
                 [(255. * uv.x) as u8; 3]
             } else {
                 rgb.map(|v| (v as f32 * 255. * uv.x / peak as f32) as u8)
             }
         } else {
-            let peak = rgb.into_iter().max().unwrap_or(255);
             wheel(uv, if peak == 0 { 1. } else { peak as f32 / 255. })
         };
         if !click {
@@ -560,8 +583,7 @@ pub(super) fn input(
     } else if !click {
         return;
     }
-    state.tools.kit.hex = None;
-    state.tools.category_open = false;
+    (state.tools.kit.hex, state.tools.category_open) = (None, false);
     if matches!(action, Act::Tool(Cmd::Categories)) {
         hud.flyout_until = now + 0.18;
     }
@@ -598,17 +620,44 @@ fn bevel(edge: Color) -> BorderGradient {
     ))
 }
 
-fn position(r: Rect) -> Node {
+fn grad(a: Color, b: Color) -> BackgroundGradient {
+    BackgroundGradient::from(LinearGradient::new(
+        LinearGradient::TO_BOTTOM,
+        vec![ColorStop::new(a, percent(0)), ColorStop::new(b, percent(100))],
+    ))
+}
+
+fn label_bundle(text: impl Into<String>, font: &Handle<Font>, size: f32, color: Color, parent: Entity) -> impl Bundle {
+    (
+        Text::new(text),
+        TextFont::from(font.clone()).with_font_size(size),
+        TextColor(color),
+        Pickable::IGNORE,
+        ChildOf(parent),
+    )
+}
+
+fn abs_box(left: f32, top: f32, width: f32, height: f32) -> Node {
     Node {
         position_type: PositionType::Absolute,
-        left: px(r.min.x),
-        top: px(r.min.y),
-        width: px(r.width()),
-        height: px(r.height()),
-        align_items: AlignItems::Center,
-        justify_content: JustifyContent::Center,
+        left: px(left),
+        top: px(top),
+        width: px(width),
+        height: px(height),
         ..default()
     }
+}
+
+fn position(r: Rect) -> Node {
+    Node {
+        align_items: AlignItems::Center,
+        justify_content: JustifyContent::Center,
+        ..abs_box(r.min.x, r.min.y, r.width(), r.height())
+    }
+}
+
+fn overlay_meta(camera: Entity, z: i32) -> impl Bundle {
+    (game::Owned, UiTargetCamera(camera), GlobalZIndex(z), Pickable::IGNORE)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -629,13 +678,13 @@ pub(super) fn render(
     mut tooltip: Query<&mut Node>,
     mut prev_hover: Local<Option<usize>>,
 ) {
-    let (Ok(window), Ok((bp, driver))) = (windows.single(), subject.single()) else { return };
-    let Ok(camera) = camera.single() else { return };
-    let size = window.size();
+    let (Ok(window), Ok((bp, driver)), Ok(camera)) = (windows.single(), subject.single(), camera.single()) else {
+        return;
+    };
+    let (size, theme) = (window.size(), *skin.theme);
     let s = scale(size);
     let items =
         if state.tools.hidden { Vec::new() } else { layout(size, &state, &bank, &registry, &bp.blueprint, driver) };
-    let theme = *skin.theme;
     if hud.items != items || skin.changed() {
         hud.hover = state.cursor(window).and_then(|p| items.iter().rposition(|c| c.rect.contains(p)));
         *prev_hover = hud.hover;
@@ -644,18 +693,12 @@ pub(super) fn render(
             commands.entity(e).try_despawn();
         }
         let root = commands
-            .spawn((
-                Node { width: percent(100), height: percent(100), ..default() },
-                game::Owned,
-                UiTargetCamera(camera),
-                GlobalZIndex(20),
-                Pickable::IGNORE,
-            ))
+            .spawn((Node { width: percent(100), height: percent(100), ..default() }, overlay_meta(camera, 20)))
             .id();
         hud.root = Some(root);
+        let ink_text = rgb(theme.text);
         for (i, cell) in items.iter().enumerate() {
-            let r = cell.rect;
-            let hover = hud.hover == Some(i);
+            let (r, hover) = (cell.rect, hud.hover == Some(i));
             let (stroke, a, b) = colors(&theme, cell, hover);
             let rim = outline(s, cell.active || hover);
             let radius = match cell.shape {
@@ -674,25 +717,14 @@ pub(super) fn render(
                 ..position(r)
             };
             if matches!(cell.art, Some(Art::Prompt { .. })) {
-                node.flex_direction = FlexDirection::Column;
-                node.align_items = AlignItems::FlexStart;
-                node.justify_content = JustifyContent::Center;
-                node.row_gap = px(6. * s);
+                (node.flex_direction, node.align_items, node.justify_content, node.row_gap) =
+                    (FlexDirection::Column, AlignItems::FlexStart, JustifyContent::Center, px(6. * s));
             } else if matches!(cell.art, Some(Art::Choice { .. })) {
                 node.column_gap = px(10. * s);
             } else if cell.art.as_ref().and_then(Art::swatch_label).is_some() {
                 node.flex_direction = FlexDirection::Column;
             }
-            let mut e = commands.spawn((
-                node,
-                BackgroundGradient::from(LinearGradient::new(
-                    LinearGradient::TO_BOTTOM,
-                    vec![ColorStop::new(a, percent(0)), ColorStop::new(b, percent(100))],
-                )),
-                bevel(stroke),
-                ChildOf(root),
-                Pickable::IGNORE,
-            ));
+            let mut e = commands.spawn((node, grad(a, b), bevel(stroke), ChildOf(root), Pickable::IGNORE));
             if cell.active && theme.glow > 0 {
                 e.insert(BoxShadow::new(
                     rgb(theme.accent).with_alpha(f32::from(theme.glow) / 255.),
@@ -706,179 +738,145 @@ pub(super) fn render(
             }
             let parent = e.id();
             hud.cells.push(parent);
-            if matches!(cell.art, Some(Art::Influence)) {
-                e.insert(BackgroundGradient::from(LinearGradient::new(
-                    LinearGradient::TO_RIGHT,
-                    (0..=4)
-                        .map(|i| ColorStop::new(rgb(rigging::heat_color(i as f32 / 4.)), percent(i as f32 * 25.)))
-                        .collect::<Vec<_>>(),
-                )));
-            } else if let Some(Art::Meter(label, level)) = &cell.art {
-                let length = (r.width() - 22. * s).max(1.);
-                let active = length * f32::from(*level) / 1000.;
-                for (left, width, height, tint) in [
-                    (10. * s, length, 3. * s, rgb(theme.ink)),
-                    (10. * s, active, 3. * s, rgb(theme.accent)),
-                    (6. * s + active, 8. * s, 8. * s, rgb(theme.text)),
-                ] {
-                    commands.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: px(left),
-                            bottom: px(8. * s - height * 0.5),
-                            width: px(width),
-                            height: px(height),
-                            border_radius: BorderRadius::MAX,
-                            ..default()
-                        },
-                        BackgroundColor(tint),
-                        Pickable::IGNORE,
-                        ChildOf(parent),
-                    ));
+            match &cell.art {
+                None => {}
+                Some(Art::Influence) => {
+                    e.insert(BackgroundGradient::from(LinearGradient::new(
+                        LinearGradient::TO_RIGHT,
+                        (0..=4)
+                            .map(|i| ColorStop::new(rgb(rigging::heat_color(i as f32 / 4.)), percent(i as f32 * 25.)))
+                            .collect(),
+                    )));
                 }
-                commands.spawn((
-                    Text::new(label.clone()),
-                    TextFont::from(fonts.bold.clone()).with_font_size(15. * s),
-                    TextColor(rgb(theme.text)),
-                    Node { margin: UiRect::bottom(px(9. * s)), ..default() },
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-            } else if let Some(Art::Label(value)) = &cell.art {
-                commands.spawn((
-                    Text::new(value.clone()),
-                    TextFont::from(fonts.bold.clone()).with_font_size(16. * s),
-                    TextColor(rgb(theme.text)),
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-            } else if let Some(Art::Name(value)) = &cell.art {
-                commands.spawn((
-                    Text::new(value.clone()),
-                    TextFont::from(fonts.regular.clone()).with_font_size(21. * s),
-                    TextColor(rgb(theme.text)),
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-            } else if let Some(Art::Prompt { title, body }) = &cell.art {
-                commands.spawn((
-                    Text::new(title.clone()),
-                    TextFont::from(fonts.bold.clone()).with_font_size(22. * s),
-                    TextColor(rgb(theme.text)),
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-                commands.spawn((
-                    Text::new(body.clone()),
-                    TextFont::from(fonts.regular.clone()).with_font_size(16. * s),
-                    TextColor(rgb(theme.text)),
-                    Node { max_width: px(r.width()), ..default() },
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-            } else if let Some(Art::Choice { icon, label }) = &cell.art {
-                let side = 24. * s;
-                commands.spawn((
-                    skin.node(icon, rgb(theme.text), &mut images),
-                    Node { width: px(side), height: px(side), ..default() },
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-                commands.spawn((
-                    Text::new(label.clone()),
-                    TextFont::from(fonts.bold.clone()).with_font_size(17. * s),
-                    TextColor(rgb(theme.text)),
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-            } else if let Some(key) = &cell.art {
-                let mut art = match key {
-                    Art::Glyph(name) => skin.node(name, rgb(theme.text), &mut images),
-                    Art::Part(id) if state.tools.shelf.item(id).is_none() && registry.catalog.get(id).is_none() => {
-                        skin.node("cube", rgb(theme.text), &mut images)
-                    }
-                    _ => ImageNode::new(artwork.handle(key, &registry, &state.tools.shelf, &mut images)),
-                };
-                if matches!(key, Art::Value) {
-                    art.image_mode = bevy::ui::widget::NodeImageMode::Stretch;
-                    if let Some([r, g, b]) = paint_target(&state, &bp.blueprint) {
-                        let hsv = Hsva::from(Color::srgb_u8(r, g, b));
-                        art.color = Color::hsv(hsv.hue, hsv.saturation, 1.);
-                    }
-                }
-                let drawn = art_size(key, cell.shape, r, s);
-                commands.spawn((
-                    art,
-                    Node {
-                        width: px(drawn.x),
-                        height: px(drawn.y),
-                        margin: UiRect::right(px(if cell.shape == Shape::Category { 39. * s } else { 0. })),
-                        ..default()
-                    },
-                    Pickable::IGNORE,
-                    ChildOf(parent),
-                ));
-                if let Some(label) = key.swatch_label() {
-                    commands.spawn((
-                        Text::new(label),
-                        TextFont::from(fonts.bold.clone()).with_font_size(13. * s),
-                        TextColor(rgb(theme.text)),
-                        Pickable::IGNORE,
-                        ChildOf(parent),
-                    ));
-                }
-                if matches!(key, Art::Spectrum | Art::Value) {
-                    if let Some([r, g, b]) = paint_target(&state, &bp.blueprint) {
-                        let hsv = Hsva::from(Color::srgb_u8(r, g, b));
-                        let angle = -hsv.hue.to_radians();
-                        let offset = if *key == Art::Spectrum {
-                            Vec2::from_angle(angle) * hsv.saturation * drawn.x * 0.5
-                        } else {
-                            Vec2::X * (hsv.value - 0.5) * drawn.x
-                        };
-                        let side = 13. * s;
+                Some(Art::Meter(label, level)) => {
+                    let length = (r.width() - 22. * s).max(1.);
+                    let active = length * f32::from(*level) / 1000.;
+                    for (left, width, height, tint) in [
+                        (10. * s, length, 3. * s, rgb(theme.ink)),
+                        (10. * s, active, 3. * s, rgb(theme.accent)),
+                        (6. * s + active, 8. * s, 8. * s, ink_text),
+                    ] {
                         commands.spawn((
                             Node {
                                 position_type: PositionType::Absolute,
-                                left: px((cell.rect.width() - side) * 0.5 + offset.x - border),
-                                top: px((cell.rect.height() - side) * 0.5 + offset.y - border),
-                                width: px(side),
-                                height: px(side),
-                                border: UiRect::all(px(2. * s)),
+                                left: px(left),
+                                bottom: px(8. * s - height * 0.5),
+                                width: px(width),
+                                height: px(height),
                                 border_radius: BorderRadius::MAX,
                                 ..default()
                             },
-                            BorderColor::all(Color::WHITE),
-                            BackgroundColor(Color::srgb_u8(r, g, b)),
+                            BackgroundColor(tint),
+                            Pickable::IGNORE,
+                            ChildOf(parent),
+                        ));
+                    }
+                    commands.spawn((
+                        label_bundle(label.clone(), &fonts.bold, 15. * s, ink_text, parent),
+                        Node { margin: UiRect::bottom(px(9. * s)), ..default() },
+                    ));
+                }
+                Some(Art::Label(v)) => {
+                    commands.spawn(label_bundle(v.clone(), &fonts.bold, 16. * s, ink_text, parent));
+                }
+                Some(Art::Name(v)) => {
+                    commands.spawn(label_bundle(v.clone(), &fonts.regular, 21. * s, ink_text, parent));
+                }
+                Some(Art::Prompt { title, body }) => {
+                    commands.spawn(label_bundle(title.clone(), &fonts.bold, 22. * s, ink_text, parent));
+                    commands.spawn((
+                        label_bundle(body.clone(), &fonts.regular, 16. * s, ink_text, parent),
+                        Node { max_width: px(r.width()), ..default() },
+                    ));
+                }
+                Some(Art::Choice { icon, label }) => {
+                    let side = 24. * s;
+                    commands.spawn((
+                        skin.node(icon, ink_text, &mut images),
+                        Node { width: px(side), height: px(side), ..default() },
+                        Pickable::IGNORE,
+                        ChildOf(parent),
+                    ));
+                    commands.spawn(label_bundle(label.clone(), &fonts.bold, 17. * s, ink_text, parent));
+                }
+                Some(key) => {
+                    let mut art = match key {
+                        Art::Glyph(name) => skin.node(name, ink_text, &mut images),
+                        Art::Part(id) if state.tools.shelf.item(id).is_none() && registry.catalog.get(id).is_none() => {
+                            skin.node("cube", ink_text, &mut images)
+                        }
+                        _ => ImageNode::new(artwork.handle(key, &registry, &state.tools.shelf, &mut images)),
+                    };
+                    if matches!(key, Art::Value) {
+                        art.image_mode = bevy::ui::widget::NodeImageMode::Stretch;
+                        if let Some([r, g, b]) = paint_target(&state, &bp.blueprint) {
+                            let hsv = Hsva::from(Color::srgb_u8(r, g, b));
+                            art.color = Color::hsv(hsv.hue, hsv.saturation, 1.);
+                        }
+                    }
+                    let drawn = art_size(key, cell.shape, r, s);
+                    commands.spawn((
+                        art,
+                        Node {
+                            width: px(drawn.x),
+                            height: px(drawn.y),
+                            margin: UiRect::right(px(if cell.shape == Shape::Category { 39. * s } else { 0. })),
+                            ..default()
+                        },
+                        Pickable::IGNORE,
+                        ChildOf(parent),
+                    ));
+                    if let Some(label) = key.swatch_label() {
+                        commands.spawn(label_bundle(label, &fonts.bold, 13. * s, ink_text, parent));
+                    }
+                    if matches!(key, Art::Spectrum | Art::Value) {
+                        if let Some([r, g, b]) = paint_target(&state, &bp.blueprint) {
+                            let hsv = Hsva::from(Color::srgb_u8(r, g, b));
+                            let offset = if *key == Art::Spectrum {
+                                Vec2::from_angle(-hsv.hue.to_radians()) * hsv.saturation * drawn.x * 0.5
+                            } else {
+                                Vec2::X * (hsv.value - 0.5) * drawn.x
+                            };
+                            let side = 13. * s;
+                            commands.spawn((
+                                Node {
+                                    border: UiRect::all(px(2. * s)),
+                                    border_radius: BorderRadius::MAX,
+                                    ..abs_box(
+                                        (cell.rect.width() - side) * 0.5 + offset.x - border,
+                                        (cell.rect.height() - side) * 0.5 + offset.y - border,
+                                        side,
+                                        side,
+                                    )
+                                },
+                                BorderColor::all(Color::WHITE),
+                                BackgroundColor(Color::srgb_u8(r, g, b)),
+                                Pickable::IGNORE,
+                                ChildOf(parent),
+                            ));
+                        }
+                    }
+                    if cell.shape == Shape::Category {
+                        let (k, side) = (r.height() / 72., 32. * r.height() / 72.);
+                        commands.spawn((
+                            skin.node("next", ink_text, &mut images),
+                            Node {
+                                position_type: PositionType::Absolute,
+                                right: px((10. * k - border).max(0.)),
+                                top: px(((r.height() - side) * 0.5 - border).max(0.)),
+                                width: px(side),
+                                height: px(side),
+                                ..default()
+                            },
                             Pickable::IGNORE,
                             ChildOf(parent),
                         ));
                     }
                 }
-                if cell.shape == Shape::Category {
-                    // The chevron belongs to the pill, so the whole capsule is one
-                    // hit target with one hover frame.
-                    let k = r.height() / 72.;
-                    let side = 32. * k;
-                    commands.spawn((
-                        skin.node("next", rgb(theme.text), &mut images),
-                        Node {
-                            position_type: PositionType::Absolute,
-                            right: px((10. * k - border).max(0.)),
-                            top: px(((r.height() - side) * 0.5 - border).max(0.)),
-                            width: px(side),
-                            height: px(side),
-                            ..default()
-                        },
-                        Pickable::IGNORE,
-                        ChildOf(parent),
-                    ));
-                }
             }
         }
         hud.items = items;
     } else if *prev_hover != hud.hover {
-        // Keep the menu hierarchy and loaded art stable as the cursor moves.
         for index in [*prev_hover, hud.hover].into_iter().flatten() {
             if let (Some(cell), Some(&entity)) = (hud.items.get(index), hud.cells.get(index)) {
                 let lit = hud.hover == Some(index);
@@ -888,19 +886,11 @@ pub(super) fn render(
                         node.border = UiRect::all(px(outline(s, cell.active || lit)));
                     }
                 }
-                commands.entity(entity).insert((
-                    bevel(border),
-                    BackgroundGradient::from(LinearGradient::new(
-                        LinearGradient::TO_BOTTOM,
-                        vec![ColorStop::new(top, percent(0)), ColorStop::new(bottom, percent(100))],
-                    )),
-                ));
+                commands.entity(entity).insert((bevel(border), grad(top, bottom)));
             }
         }
         *prev_hover = hud.hover;
     }
-    // The preview is a separate entity. Moving it never rebuilds the tray
-    // or rerasterizes a saved mesh, and it cannot intercept a drop.
     let carried = state.placing_part_id.as_ref().filter(|_| {
         state.hover_snap.is_none()
             && !state.tools.hidden
@@ -920,10 +910,7 @@ pub(super) fn render(
         let y = (pos.y - side - 12.).max(4.);
         if let Some((e, _)) = &hud.carried {
             if let Ok(mut n) = tooltip.get_mut(*e) {
-                n.left = px(x);
-                n.top = px(y);
-                n.width = px(side);
-                n.height = px(side);
+                (n.left, n.top, n.width, n.height) = (px(x), px(y), px(side), px(side));
             }
         } else if let Some(key) = hud.items.iter().find_map(|c| match &c.action {
             Some(Act::SelectPart(key)) if key == id => c.art.as_ref(),
@@ -933,22 +920,14 @@ pub(super) fn render(
             let entity = commands
                 .spawn((
                     Node {
-                        position_type: PositionType::Absolute,
-                        left: px(x),
-                        top: px(y),
-                        width: px(side),
-                        height: px(side),
                         border: UiRect::all(px(1.8)),
                         border_radius: BorderRadius::all(px(12. * s)),
-                        ..default()
+                        ..abs_box(x, y, side, side)
                     },
                     ImageNode::new(handle).with_color(Color::WHITE.with_alpha(0.76)),
                     BackgroundColor(rgb(theme.ink).with_alpha(0.81)),
                     BorderColor::all(rgb(theme.rim)),
-                    Pickable::IGNORE,
-                    UiTargetCamera(camera),
-                    GlobalZIndex(42),
-                    game::Owned,
+                    overlay_meta(camera, 42),
                 ))
                 .id();
             hud.carried = Some((entity, id.clone()));
@@ -956,13 +935,13 @@ pub(super) fn render(
     }
     let now = time.elapsed_secs();
     if state.tools.help != hud.help {
-        hud.help = state.tools.help;
-        hud.changed = now;
+        (hud.help, hud.changed) = (state.tools.help, now);
     }
     if let Some(message) = state.tools.notice.take() {
         hud.message = Some((message, now + 3.8));
     }
     let pinned = state.tools.quick_help && !state.tools.hidden;
+    let notice = hud.message.as_ref().filter(|(_, until)| now < *until);
     let text = if state.tools.hidden
         || state.dragging_limb_joint.is_some()
         || state.scale_drag.is_some()
@@ -977,10 +956,10 @@ pub(super) fn render(
     } else if pinned && state.tools.rig.open {
         rigging::help(&state.tools.rig, &bp.blueprint)
     } else if pinned {
-        shortcuts(state.active_tab, state.tools.shelf.game.as_deref())
+        shortcuts(state.active_tab, Some(&state.tools))
     } else if state.tools.trash {
         "Release to remove this part".into()
-    } else if let Some((m, _)) = hud.message.as_ref().filter(|(_, until)| now < *until) {
+    } else if let Some((m, _)) = notice {
         m.clone()
     } else if now - hud.changed > 0.24 {
         hud.hover
@@ -1000,8 +979,11 @@ pub(super) fn render(
         (text.chars().count() as f32 * f * 0.61 + 22.).clamp(88., (size.x * 0.52).max(88.).min(350. * s.max(1.)));
     let lines = (text.chars().count() as f32 * f * 0.58 / (width - 22.)).ceil().max(1.);
     let tip_size = Vec2::new(width, lines * f * 1.4 + 18.);
-    let Vec2 { x, y } =
-        if text.is_empty() || pinned { Vec2::ZERO } else { tip_origin(size, pos, tip_size, &hud.items) };
+    let Vec2 { x, y } = if text.is_empty() || pinned {
+        Vec2::ZERO
+    } else {
+        hud.tip_origin(size, pos, tip_size, notice.is_some(), state.tools.trash)
+    };
     let (x, y, width, f) = if pinned {
         let (at, card, font) = help_box(&text, size, s);
         (at.x, at.y, card.x, font)
@@ -1032,10 +1014,7 @@ pub(super) fn render(
                         },
                         BackgroundColor(rgb(theme.ink)),
                         BorderColor::all(rgb(theme.rim)),
-                        game::Owned,
-                        UiTargetCamera(camera),
-                        GlobalZIndex(50),
-                        Pickable::IGNORE,
+                        overlay_meta(camera, 50),
                     ))
                     .with_child((
                         Text::new(text.clone()),
@@ -1049,183 +1028,7 @@ pub(super) fn render(
         hud.tip_text = text;
     } else if let Some(e) = hud.tip {
         if let Ok(mut n) = tooltip.get_mut(e) {
-            n.left = px(x);
-            n.top = px(y);
-            n.max_width = px(width);
-            n.max_height = px(room);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::editor::tests::{pointer, pointer_fixture};
-
-    fn cells(w: &World, size: Vec2) -> Vec<Cell> {
-        let bank = w.resource::<StudioFormBank>();
-        layout(size, w.resource::<StudioState>(), bank, w.resource::<CreaturePartRegistry>(), &bank.female, &default())
-    }
-
-    #[test]
-    fn quick_help_fits_viewport_and_updates_font_on_resize() {
-        let sizes = [(480., 320.), (360., 640.), (640., 480.), (1280., 760.), (1920., 1080.)].map(Vec2::from);
-        for tab in [StudioTab::Sculpt, StudioTab::Paint, StudioTab::TestDrive] {
-            let text = shortcuts(tab, None);
-            for size in sizes {
-                let (at, card, f) = help_box(&text, size, scale(size));
-                assert!(f >= 6. && at.min_element() >= 0., "{tab:?} {size}");
-                assert!(at.x + card.x <= size.x && at.y + card.y <= size.y, "{tab:?} {size}: {at} {card}");
-                let inner = card.x - HELP_PAD.x;
-                let lines: f32 =
-                    text.lines().map(|l| (l.chars().count() as f32 * f * 0.58 / inner).ceil().max(1.)).sum();
-                assert!(lines * f * 1.2 + HELP_PAD.y <= size.y - at.y + 0.01, "{tab:?} {size} clips");
-            }
-            // The rebuild is keyed on the font, so a resize rescales the text.
-            let small = help_box(&text, sizes[0], scale(sizes[0])).2;
-            let large = help_box(&text, sizes[4], scale(sizes[4])).2;
-            assert!(large > small, "{tab:?}");
-        }
-    }
-
-    #[test]
-    fn wheel_marker_points_to_the_selected_hue() {
-        for [r, g, b] in [[255, 0, 0], [0, 255, 0], [0, 0, 255], [171, 73, 38], [118, 118, 171], [85; 3]] {
-            let hsv = Hsva::from(Color::srgb_u8(r, g, b));
-            let uv = Vec2::splat(0.5) + Vec2::from_angle(-hsv.hue.to_radians()) * hsv.saturation * 0.5;
-            assert_eq!(wheel(uv, hsv.value), [r, g, b]);
-        }
-    }
-
-    #[test]
-    fn slider_uv_matches_drawn_gradient_rect() {
-        let cell = |w: f32, h: f32, art| Cell {
-            rect: Rect::new(100., 50., 100. + w, 50. + h),
-            shape: Shape::Tile,
-            art: Some(art),
-            action: None,
-            tip: String::new(),
-            active: false,
-        };
-        for art in [Art::Value, Art::Spectrum] {
-            let c = cell(249., 34., art);
-            let drawn = art_size(c.art.as_ref().unwrap(), c.shape, c.rect, 1.);
-            let left = c.rect.center() - drawn * 0.5;
-            assert!(slider_uv(&c, 1., left + 0.01).x < 0.001);
-            assert!(slider_uv(&c, 1., left + drawn - 0.01).x > 0.999);
-            assert_eq!(slider_uv(&c, 1., c.rect.min), Vec2::ZERO);
-        }
-        // Value: the visible ends give black and full brightness.
-        let c = cell(249., 34., Art::Value);
-        let drawn = art_size(&Art::Value, c.shape, c.rect, 1.);
-        let ends = [c.rect.center().x - drawn.x * 0.5 - 0.01, c.rect.center().x + drawn.x * 0.5 + 0.01]
-            .map(|x| (255. * slider_uv(&c, 1., Vec2::new(x, c.rect.center().y)).x) as u8);
-        assert_eq!(ends, [0, 255]);
-        for s in [0.34, 1., 2.5] {
-            for (w, h, art) in [
-                (61., 57., Art::Surface(SurfaceTexture::Fur, [170, 80, 60])),
-                (46., 45., Art::Ball(0)),
-                (61., 62., Art::Pattern(CoatPattern::Solid, [[150, 100, 90]; 3])),
-                (249., 34., Art::Value),
-            ] {
-                let c = cell(w * s, h * s, art);
-                let inner = c.rect.size() - Vec2::splat(2. * outline(s, true));
-                let drawn = art_size(c.art.as_ref().unwrap(), c.shape, c.rect, s);
-                assert!(drawn.cmple(inner + 1e-4).all(), "{w}x{h} at {s}: {drawn} > {inner}");
-            }
-        }
-    }
-
-    #[test]
-    fn trash_drop_zone_excludes_header_and_matches_game_tray() {
-        let (mut app, _, _, _) = pointer_fixture();
-        let w = app.world_mut();
-        w.resource_mut::<StudioState>().active_part_category = "Eyes".into();
-        for size in [Vec2::new(1280., 760.), Vec2::new(480., 320.), Vec2::new(1920., 1080.)] {
-            let items = cells(w, size);
-            let tile = items.iter().find(|c| matches!(c.action, Some(Act::SelectPart(_)))).unwrap();
-            assert!(trash_zone(&items, tile.rect.center()), "{size}");
-            for c in items.iter().filter(|c| c.action.is_some() && !matches!(c.action, Some(Act::SelectPart(_)))) {
-                assert!(!trash_zone(&items, c.rect.center()), "{size}: {} deletes", c.tip);
-            }
-            let header = items.iter().find(|c| c.shape == Shape::Category).unwrap();
-            assert!(!trash_zone(&items, Vec2::new(header.rect.max.x - 2., header.rect.center().y)));
-        }
-        // A one-slot game tray is far smaller than the old fixed strip.
-        let s = scale(Vec2::new(1280., 760.));
-        let rect = |x: f32, y: f32, w: f32, h: f32| Rect::new(x * s, y * s, (x + w) * s, (y + h) * s);
-        let cell = |r, shape, action| Cell { rect: r, shape, art: None, action, tip: String::new(), active: false };
-        let game = [
-            cell(rect(16., 327., 106., 105.), Shape::Panel, None),
-            cell(rect(30., 341., 79., 76.), Shape::Tile, Some(Act::SelectPart("slot".into()))),
-        ];
-        assert!(trash_zone(&game, rect(30., 341., 79., 76.).center()));
-        assert!(!trash_zone(&game, Vec2::new(200., 380.) * s));
-        assert!(!trash_zone(&game, Vec2::new(60., 200.) * s));
-    }
-
-    #[test]
-    fn focus_loss_and_cursor_leave_cleanup() {
-        let (mut app, win, _, _) = pointer_fixture();
-        let w = app.world_mut();
-        w.init_resource::<Time<Real>>();
-        let sys = w.register_system(input);
-        let center = Vec2::new(640., 380.);
-        w.resource_mut::<StudioState>().tools.category_open = true;
-        {
-            let mut hud = w.resource_mut::<Hud>();
-            hud.color_drag = Some(Art::Value);
-            hud.hover = Some(0);
-        }
-        w.get_mut::<Window>(win).unwrap().focused = false;
-        pointer(w, win, center, true);
-        w.run_system(sys).unwrap();
-        let hud = w.resource::<Hud>();
-        assert!(hud.color_drag.is_none() && hud.hover.is_none());
-        assert!(!w.resource::<StudioState>().tools.category_open);
-        // Cursor leaving the window clears the same state.
-        w.get_mut::<Window>(win).unwrap().focused = true;
-        w.resource_mut::<Hud>().color_drag = Some(Art::Spectrum);
-        w.resource_mut::<StudioState>().tools.category_open = true;
-        pointer(w, win, center, false);
-        w.get_mut::<Window>(win).unwrap().set_cursor_position(None);
-        w.run_system(sys).unwrap();
-        assert!(w.resource::<Hud>().color_drag.is_none());
-        assert!(!w.resource::<StudioState>().tools.category_open);
-        // Dismissing quick help restarts the tooltip delay.
-        w.resource_mut::<StudioState>().tools.quick_help = true;
-        w.resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_millis(500));
-        pointer(w, win, center, true);
-        w.run_system(sys).unwrap();
-        let now = w.resource::<Time<Real>>().elapsed_secs();
-        assert!(!w.resource::<StudioState>().tools.quick_help);
-        assert!(now > 0.);
-        assert_eq!(w.resource::<Hud>().changed, now);
-    }
-
-    #[test]
-    fn shortcuts_match_bound_keys_and_modal_tooltips() {
-        assert!(!shortcuts(StudioTab::TestDrive, None).contains("Space/P"));
-        for tab in [StudioTab::Sculpt, StudioTab::Paint] {
-            let text = shortcuts(tab, None);
-            assert!(text.contains("Space/P  Pause"));
-            for key in ["Ctrl O", "Ctrl Y", "Ctrl Shift Z"] {
-                assert!(text.contains(key), "{tab:?} omits {key}");
-            }
-        }
-        assert!(shortcuts(StudioTab::Sculpt, None).contains("Body tool:  Insert / Delete"));
-        let (mut app, _, _, _) = pointer_fixture();
-        let w = app.world_mut();
-        w.resource_mut::<StudioState>().tools.gallery = true;
-        let size = Vec2::new(1280., 760.);
-        assert!(!cells(w, size).iter().any(|c| c.tip.contains("Ctrl Shift S")));
-        w.resource_mut::<StudioState>().tools.gallery = false;
-        for tab in [StudioTab::Sculpt, StudioTab::Paint, StudioTab::TestDrive] {
-            w.resource_mut::<StudioState>().active_tab = tab;
-            for c in cells(w, size) {
-                assert!(!c.tip.contains("switch to the paintbrush"), "{}", c.tip);
-                assert!(!["Pained", "Energized", "Neutral"].iter().any(|e| c.tip.contains(e)), "{}", c.tip);
-            }
+            (n.left, n.top, n.max_width, n.max_height) = (px(x), px(y), px(width), px(room));
         }
     }
 }

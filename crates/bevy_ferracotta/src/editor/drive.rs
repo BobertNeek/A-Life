@@ -73,8 +73,7 @@ pub(super) fn setup(mut cmd: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
         add(Torus::new(radius - 0.009, radius + 0.009).into(), Vec3::ZERO, straight, color, false);
     }
     let span = RAMP_HIGH - RAMP_LOW;
-    let angle = HEIGHT.atan2(span);
-    let rot = Quat::from_rotation_z(angle);
+    let rot = Quat::from_rotation_z(HEIGHT.atan2(span));
     add(
         Cuboid::new(span.hypot(HEIGHT), 0.1, 1.48).into(),
         Vec3::new(RAMP_LOW + span * 0.5, HEIGHT * 0.5, RAMP_Z) - rot * Vec3::Y * 0.05,
@@ -123,13 +122,8 @@ pub(super) fn setup(mut cmd: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
         let t = i as f32 * std::f32::consts::TAU / 27.;
         let p = Vec3::new(5.20 * t.sin(), 0., 5.20 * t.cos());
         let h = 0.07 + 0.075 * (i as f32 * 0.8).sin().abs();
-        add(
-            Sphere::new(h).mesh().ico(1).unwrap(),
-            p,
-            straight,
-            if i % 3 == 0 { Tint(|t| mix(t.rim, t.muted, 0.38)) } else { Tint(|t| mix(t.arena, t.ink, 0.25)) },
-            false,
-        );
+        let tint = if i % 3 == 0 { Tint(|t| mix(t.rim, t.muted, 0.38)) } else { Tint(|t| mix(t.arena, t.ink, 0.25)) };
+        add(Sphere::new(h).mesh().ico(1).unwrap(), p, straight, tint, false);
     }
 }
 
@@ -216,6 +210,14 @@ impl Drive {
         let turn = to - self.facing;
         self.facing += turn.sin().atan2(turn.cos()) * (1. - (-16. * dt).exp());
         true
+    }
+}
+
+fn set_ground(commands: &mut Commands, entity: Entity, grounded: bool, needs: bool) {
+    if needs && !grounded {
+        commands.entity(entity).insert(CreatureGround::new(|p| Some(terrain(p.xz()))));
+    } else if !needs && grounded {
+        commands.entity(entity).remove::<CreatureGround>();
     }
 }
 
@@ -323,7 +325,6 @@ pub(super) fn update(
             driver.expression =
                 if drive.response > 0. { CreatureExpression::Curious } else { CreatureExpression::Neutral };
             let k = (drive.response * std::f32::consts::PI / 0.36).sin().max(0.) * 0.045;
-            // A released hold or tilt must not float through the bounce.
             tf.translation = Vec3::ZERO;
             tf.rotation = Quat::IDENTITY;
             tf.scale = Vec3::new(1. - k * 0.42, 1. + k, 1. - k * 0.42);
@@ -346,8 +347,7 @@ pub(super) fn update(
         let moving = arena && dt > 0. && drive.walk(&mut pos, axis2, orbit.yaw, run, dt);
         let animate = state.tools.dance || state.tools.sing;
         let t = driver.time_sec;
-        let jump_clicked = dt > 0. && std::mem::take(&mut state.tools.jump);
-        drive.jump(jump_clicked, dt);
+        drive.jump(dt > 0. && std::mem::take(&mut state.tools.jump), dt);
         let water = arena && pos.distance(POOL) < 1.15;
         let mut height = if arena { terrain(pos).height } else { 0. } + drive.airborne;
         let mut lean = 0.;
@@ -389,30 +389,18 @@ pub(super) fn update(
         if arena {
             let target = Vec3::new(pos.x, terrain(pos).height + 0.56, pos.y);
             orbit.target = if reset { target } else { orbit.target.lerp(target, 1. - (-8. * dt).exp()) };
-            driver.target = if driver.activity == AnimationActivity::Interacting && pos.distance(DUMMY) < 0.96 {
-                Some(tf.rotation.inverse() * (Vec3::new(DUMMY.x, 0.77, DUMMY.y) - tf.translation))
-            } else {
-                None
-            };
+            driver.target = (driver.activity == AnimationActivity::Interacting && pos.distance(DUMMY) < 0.96)
+                .then(|| tf.rotation.inverse() * (Vec3::new(DUMMY.x, 0.77, DUMMY.y) - tf.translation));
         }
     }
-    let needs_ground = arena && drive.airborne <= 0. && !state.tools.dance;
-    if needs_ground && !grounded {
-        commands.entity(id).insert(CreatureGround::new(|p| Some(terrain(p.xz()))));
-    } else if !needs_ground && grounded {
-        commands.entity(id).remove::<CreatureGround>();
-    }
+    set_ground(&mut commands, id, grounded, arena && drive.airborne <= 0. && !state.tools.dance);
     if test && state.tools.companion {
         let side = Vec3::new(orbit.yaw.cos(), 0., -orbit.yaw.sin());
         let mut dst = tf.translation + 0.58 * side + tf.rotation * Vec3::Z * 0.26;
         dst.y = if arena { terrain(dst.xz()).height } else { 0. };
         let source = if bank.active_form == CreatureFormId::Baby { &bp.blueprint } else { &bank.baby };
         if let Ok((fe, mut child, mut child_driver, mut mesh, f_grounded)) = follower.single_mut() {
-            if arena && !f_grounded {
-                commands.entity(fe).insert(CreatureGround::new(|p| Some(terrain(p.xz()))));
-            } else if !arena && f_grounded {
-                commands.entity(fe).remove::<CreatureGround>();
-            }
+            set_ground(&mut commands, fe, f_grounded, arena);
             if (bank.is_changed() || bp.is_changed()) && mesh.blueprint != *source {
                 mesh.blueprint = source.clone();
                 mesh.mark_dirty();

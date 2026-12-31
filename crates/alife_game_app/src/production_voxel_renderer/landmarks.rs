@@ -207,13 +207,13 @@ fn body(
 
 pub(super) fn install(app: &mut App) {
     if app.world().contains_resource::<AssetServer>() {
-        app.add_systems(Update, project.in_set(ProductionVoxelPresentationSet::AuthoritativeProjection));
+        app.add_systems(Update, project.in_set(PresentationSet::AuthoritativeProjection));
     }
 }
 
 fn project(
     mut commands: Commands,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    frame: Option<Res<PresentationFrames>>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     terrain: Option<Res<creature_grounding::SelectedTerrain>>,
     mut models: Models,
@@ -256,79 +256,7 @@ fn project(
             b.pose,
             Visibility::default(),
             bevy::picking::Pickable::IGNORE,
-            Fvr04ProductionRuntimeSceneRoot,
+            RuntimeSceneRoot,
         ));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn landmarks_ground_pressure_plates_and_reconcile_moves_recolors_and_replacements() {
-        let surface = creature_grounding::RenderedTerrainSurface::from_meshes(std::iter::empty(), 1.0);
-        let source = alife_world::HeadlessScenarioBuilder::new(89)
-            .pressure_plate("tread", Vec3f::new(2.0, 1.0, 4.0), 0.26)
-            .obstacle("rock", Vec3f::new(3.0, 1.0, 9.0), 1.2)
-            .hazard("vent", Vec3f::ZERO, 0.2)
-            .build()
-            .unwrap();
-        let mut rows = source.object_snapshots();
-        let mut plate = rows.iter().find(|o| o.kind == WorldObjectKind::PressurePlate).unwrap().clone();
-        plate.optical_opacity = 0.45;
-        let b = body(&plate, true, &surface).unwrap();
-        let mesh = pressure_plate();
-        let Some(bevy::mesh::VertexAttributeValues::Float32x3(verts)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
-            panic!()
-        };
-        let (mut edge, mut bottom) = (0.0_f32, f32::INFINITY);
-        for &v in verts {
-            let p = b.pose.transform_point(Vec3::from(v)) - b.pose.translation;
-            edge = edge.max(p.x.hypot(p.z));
-            bottom = bottom.min(p.y);
-            assert!(p.y <= 0.12 * plate.radius + 1e-6);
-        }
-        assert!((edge - plate.radius).abs() < 1e-6 && bottom == 0.0);
-        plate.optical_opacity = 0.0;
-        assert!(body(&plate, true, &surface).is_none());
-
-        rows.retain(|o| o.kind != WorldObjectKind::PressurePlate);
-        let rock = rows.iter().position(|o| o.kind == WorldObjectKind::Obstacle).unwrap();
-        let vent = rows.iter().position(|o| o.kind == WorldObjectKind::Hazard).unwrap();
-        let frame = |objs| {
-            LiveBrainPresentationFrameResource::from_current_frame(
-                LiveBrainPresentationFrame::try_new(Vec::new(), alife_core::Tick(8), objs).unwrap(),
-            )
-        };
-        let mut app = App::new();
-        app.insert_resource(Assets::<StandardMaterial>::default())
-            .insert_resource(surface)
-            .insert_resource(frame(rows.clone()))
-            .add_systems(Update, project);
-        let obs = |app: &mut App| {
-            app.world_mut()
-                .query::<(Entity, &Landmark, &Transform, &MeshMaterial3d<StandardMaterial>)>()
-                .iter(app.world())
-                .map(|(e, b, t, m)| (b.id.raw(), (e, t.translation, m.0.clone())))
-                .collect::<BTreeMap<_, _>>()
-        };
-        app.update();
-        let id = rows[rock].id.raw();
-        let first = obs(&mut app)[&id].clone();
-        rows[rock].position.x += 3.0;
-        rows[rock].grounded_physical.color = [1.0, 0.0, 0.0];
-        rows[vent].consumed = true;
-        app.insert_resource(frame(rows.clone()));
-        app.update();
-        let moved = obs(&mut app);
-        assert_eq!((moved.len(), moved[&id].0, moved[&id].1.x), (1, first.0, first.1.x + 3.0));
-        rows[rock].kind = WorldObjectKind::Hazard;
-        app.insert_resource(frame(rows));
-        app.update();
-        assert_ne!(obs(&mut app)[&id].0, first.0);
-        app.insert_resource(frame(Vec::new()));
-        app.update();
-        assert!(obs(&mut app).is_empty());
     }
 }

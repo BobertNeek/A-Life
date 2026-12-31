@@ -1,4 +1,5 @@
 use super::*;
+use crate::ContractResult;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::cmp::Reverse;
@@ -28,18 +29,7 @@ pub(super) struct TargetMemoryBucketKey {
     pub(super) target_bins: [i8; CANDIDATE_FEATURE_COUNT],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct MemoryRecordIdentity {
-    pub(super) organism_id_raw: u64,
-    pub(super) profile_id_raw: u16,
-    pub(super) profile_schema_version: u16,
-    pub(super) sensory_abi_version_raw: u16,
-    pub(super) query_version_raw: u16,
-    pub(super) tracked_object_id_raw: u64,
-    pub(super) family_raw: u16,
-    pub(super) other_action_id_raw: u32,
-    pub(super) exact_target_bins: [i8; CANDIDATE_FEATURE_COUNT],
-}
+pub(super) type MemoryRecordIdentity = MemoryBucketKey;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct CandidateMemoryRecordV2 {
@@ -66,8 +56,6 @@ pub(super) struct CandidateMemoryRecordV2 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) outcome_contact: Option<PhysicalContactKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) joint_event: Option<joint_membership::CheckedJointEvent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) executed_actions_json: Option<executed_action::CheckedExecutionFacts>,
 }
 
@@ -84,15 +72,7 @@ impl CandidateMemoryRecordV2 {
             && !super::candidate_recall::compatible_memory_consequences(self, older)
     }
     pub(super) fn outcome_scope_key(&self) -> u8 {
-        match self.outcome_contact {
-            None => 0,
-            Some(PhysicalContactKind::None) => 1,
-            Some(PhysicalContactKind::Touch) => 2,
-            Some(PhysicalContactKind::Collision) => 3,
-            Some(PhysicalContactKind::Blocked) => 4,
-            Some(PhysicalContactKind::Consumed) => 5,
-            Some(PhysicalContactKind::Moved) => 6,
-        }
+        self.outcome_contact.map_or(0, |c| contact_code(c) + 1)
     }
     fn ingest_recall_priority(&self) -> u8 {
         if self.family_raw != u16::from(CandidateActionFamily::Ingest.raw()) || self.tracked_object_id_raw == 0 {
@@ -113,59 +93,50 @@ impl CandidateMemoryRecordV2 {
             self.memory_id.raw(),
         )
     }
-    pub(super) fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        let expected_schema =
-            if self.joint_event.is_some() { joint_membership::RECORD_SCHEMA } else { MEMORY_RECALL_SCHEMA_VERSION };
-        if self.schema_version != expected_schema
-            || self.organism_id_raw == 0
-            || self.query_version_raw != crate::MemoryQueryVersion::StateActionTargetV2.raw()
-            || self.query_features.len() != crate::MEMORY_QUERY_V2_FEATURE_COUNT
-            || self
-                .query_features
-                .iter()
-                .chain(self.target_latent.iter())
-                .chain(self.family_value.iter())
-                .any(|v| !v.is_finite() || !(-1.0..=1.0).contains(v))
-            || !self.confidence.is_finite()
-            || !(0.0..=1.0).contains(&self.confidence)
-            || self.observation_count == 0
-            || self.first_tick.raw() > self.last_tick.raw()
-            || (self.outcome_contact.is_some()
-                && (self.tracked_object_id_raw == 0
-                    || self.family_raw != u16::from(CandidateActionFamily::Ingest.raw())))
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+    pub(super) fn validate_contract(&self) -> ContractResult<()> {
+        let bad = ContractError::InvalidMemoryQuery;
+        bail_if!(
+            self.schema_version != MEMORY_RECALL_SCHEMA_VERSION
+                || self.organism_id_raw == 0
+                || self.query_version_raw != crate::MemoryQueryVersion::StateActionTargetV2.raw()
+                || self.query_features.len() != crate::MEMORY_QUERY_V2_FEATURE_COUNT
+                || self
+                    .query_features
+                    .iter()
+                    .chain(self.target_latent.iter())
+                    .chain(self.family_value.iter())
+                    .any(|v| !v.is_finite() || !(-1.0..=1.0).contains(v))
+                || !self.confidence.is_finite()
+                || !(0.0..=1.0).contains(&self.confidence)
+                || self.observation_count == 0
+                || self.first_tick.raw() > self.last_tick.raw()
+                || (self.outcome_contact.is_some()
+                    && (self.tracked_object_id_raw == 0
+                        || self.family_raw != u16::from(CandidateActionFamily::Ingest.raw()))),
+            bad,
+        );
         for fact in executed_action::cached(&self.executed_actions_json) {
-            if fact.query.version().raw() != self.query_version_raw
-                || fact.query.organism_id().raw() != self.organism_id_raw
-                || fact.source_sequence_id.raw() > self.source_sequence_id.raw()
-                || fact.query.tick().raw() < self.first_tick.raw()
-                || fact.query.tick().raw() > self.last_tick.raw()
-                || fact.query.profile().profile_id.raw() != self.profile_id_raw
-                || fact.query.profile().profile_schema_version != self.profile_schema_version
-                || fact.query.profile().sensory_abi_version != self.sensory_abi_version_raw
-            {
-                return Err(ScaffoldContractError::InvalidMemoryQuery);
-            }
-        }
-        if let Some(event) = &self.joint_event {
-            event.validate_owner(self)?;
+            bail_if!(
+                fact.query.version().raw() != self.query_version_raw
+                    || fact.query.organism_id().raw() != self.organism_id_raw
+                    || fact.source_sequence_id.raw() > self.source_sequence_id.raw()
+                    || fact.query.tick().raw() < self.first_tick.raw()
+                    || fact.query.tick().raw() > self.last_tick.raw()
+                    || fact.query.profile().profile_id.raw() != self.profile_id_raw
+                    || fact.query.profile().profile_schema_version != self.profile_schema_version
+                    || fact.query.profile().sensory_abi_version != self.sensory_abi_version_raw,
+                bad,
+            );
         }
         self.memory_id.validate()?;
         self.source_sequence_id.validate()?;
         ActionId(self.action_id_raw).validate()?;
         let action_kind = ActionKind::try_from_raw(self.action_kind_raw)?;
-        let family = CandidateActionFamily::try_from_raw(
-            u8::try_from(self.family_raw).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
-        )?;
-        if !family.is_compatible_with(action_kind) {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        Ok(())
+        let family = CandidateActionFamily::try_from_raw(u8::try_from(self.family_raw).map_err(|_| bad)?)?;
+        crate::reject_if(!family.is_compatible_with(action_kind), bad)
     }
-    pub(super) fn identity(&self) -> MemoryRecordIdentity {
-        MemoryRecordIdentity {
+    pub(super) fn identity(&self) -> MemoryBucketKey {
+        MemoryBucketKey {
             organism_id_raw: self.organism_id_raw,
             profile_id_raw: self.profile_id_raw,
             profile_schema_version: self.profile_schema_version,
@@ -178,22 +149,11 @@ impl CandidateMemoryRecordV2 {
             } else {
                 0
             },
-            exact_target_bins: target_bins(&self.query_features),
+            target_bins: target_bins(&self.query_features),
         }
     }
     pub(super) fn family_key(&self) -> MemoryBucketKey {
-        let id = self.identity();
-        MemoryBucketKey {
-            organism_id_raw: id.organism_id_raw,
-            profile_id_raw: id.profile_id_raw,
-            profile_schema_version: id.profile_schema_version,
-            sensory_abi_version_raw: id.sensory_abi_version_raw,
-            query_version_raw: id.query_version_raw,
-            tracked_object_id_raw: id.tracked_object_id_raw,
-            family_raw: id.family_raw,
-            other_action_id_raw: id.other_action_id_raw,
-            target_bins: id.exact_target_bins,
-        }
+        self.identity()
     }
 }
 
@@ -283,8 +243,6 @@ pub(super) struct CandidateMemoryStoreV2 {
     #[serde(skip, default)]
     pub(super) digest_cache: DigestCache,
     #[serde(skip, default)]
-    pub(super) joint_membership_index: Vec<(executed_action::ExecutionKey, u64, MemoryId)>,
-    #[serde(skip, default)]
     pub(super) execution_index: Vec<(executed_action::ExecutionKey, u64, MemoryId)>,
     pub(super) last_sequence_by_organism: BTreeMap<u64, u64>,
     #[serde(skip, default)]
@@ -301,7 +259,6 @@ impl Default for CandidateMemoryStoreV2 {
             records: BTreeMap::new(),
             digest_cache: DigestCache::default(),
             last_sequence_by_organism: BTreeMap::new(),
-            joint_membership_index: Vec::new(),
             execution_index: Vec::new(),
             buckets: BTreeMap::new(),
         }
@@ -309,10 +266,7 @@ impl Default for CandidateMemoryStoreV2 {
 }
 
 impl<'de> Deserialize<'de> for CandidateMemoryStoreV2 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Wire {
             generation: u64,
@@ -322,81 +276,49 @@ impl<'de> Deserialize<'de> for CandidateMemoryStoreV2 {
             records: BTreeMap<u64, CandidateMemoryRecordV2>,
             last_sequence_by_organism: BTreeMap<u64, u64>,
         }
-        let wire = Wire::deserialize(deserializer)?;
-        let highest_id = wire.records.keys().next_back().copied().unwrap_or(0);
-        if wire.next_memory_id == 0
-            || wire.next_memory_id <= highest_id
-            || (wire.generation == 0 && !wire.records.is_empty())
-            || wire.records.iter().any(|(raw_id, record)| *raw_id != record.memory_id.raw())
-            || wire.last_sequence_by_organism.iter().any(|(organism, sequence)| *organism == 0 || *sequence == 0)
-        {
-            return Err(D::Error::custom("invalid candidate memory store identity"));
-        }
-        for record in wire.records.values() {
-            record.validate_contract().map_err(D::Error::custom)?;
-            let last_sequence = wire
-                .last_sequence_by_organism
-                .get(&record.organism_id_raw)
-                .copied()
-                .ok_or_else(|| D::Error::custom("candidate memory sequence guard missing"))?;
-            if record.source_sequence_id.raw() > last_sequence {
-                return Err(D::Error::custom("candidate memory sequence guard predates record"));
-            }
-        }
+        let w = Wire::deserialize(deserializer)?;
         let mut store = Self {
-            generation: wire.generation,
-            next_memory_id: wire.next_memory_id,
-            merge_count: wire.merge_count,
-            eviction_count: wire.eviction_count,
-            records: wire.records,
-            digest_cache: DigestCache::default(),
-            last_sequence_by_organism: wire.last_sequence_by_organism,
-            joint_membership_index: Vec::new(),
-            execution_index: Vec::new(),
-            buckets: BTreeMap::new(),
+            generation: w.generation,
+            next_memory_id: w.next_memory_id,
+            merge_count: w.merge_count,
+            eviction_count: w.eviction_count,
+            records: w.records,
+            last_sequence_by_organism: w.last_sequence_by_organism,
+            ..Self::default()
         };
+        store.validate_invariants(None).map_err(D::Error::custom)?;
         store.rebuild_indices();
         Ok(store)
     }
 }
 
 impl CandidateMemoryStoreV2 {
-    pub(super) fn validate_for_capacity(&self, capacity: usize) -> Result<(), ScaffoldContractError> {
+    fn validate_invariants(&self, capacity: Option<usize>) -> ContractResult<()> {
+        let bad = ContractError::InvalidMemoryQuery;
         let highest_id = self.records.keys().next_back().copied().unwrap_or(0);
-        if capacity == 0
-            || capacity > MEMORY_BANK_MAX_CAPACITY
-            || self.records.len() > capacity
-            || self.next_memory_id == 0
-            || self.next_memory_id <= highest_id
-            || (self.generation == 0 && !self.records.is_empty())
-            || self.records.iter().any(|(raw_id, record)| *raw_id != record.memory_id.raw())
-            || self.last_sequence_by_organism.iter().any(|(organism, sequence)| *organism == 0 || *sequence == 0)
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
-        let mut joint_events = std::collections::BTreeSet::new();
+        bail_if!(
+            capacity.is_some_and(|c| c == 0 || c > MEMORY_BANK_MAX_CAPACITY || self.records.len() > c)
+                || self.next_memory_id == 0
+                || self.next_memory_id <= highest_id
+                || (self.generation == 0 && !self.records.is_empty())
+                || self.records.iter().any(|(raw_id, record)| *raw_id != record.memory_id.raw())
+                || self.last_sequence_by_organism.iter().any(|(organism, sequence)| *organism == 0 || *sequence == 0),
+            bad,
+        );
         for record in self.records.values() {
             record.validate_contract()?;
-            if let Some(event) = &record.joint_event {
-                if !joint_events.insert((record.organism_id_raw, event.sequence())) {
-                    return Err(ScaffoldContractError::InvalidMemoryQuery);
-                }
-            }
-            let last_sequence = self
-                .last_sequence_by_organism
-                .get(&record.organism_id_raw)
-                .copied()
-                .ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
-            if record.source_sequence_id.raw() > last_sequence {
-                return Err(ScaffoldContractError::InvalidMemoryQuery);
-            }
+            let last_sequence = self.last_sequence_by_organism.get(&record.organism_id_raw).copied().ok_or(bad)?;
+            bail_if!(record.source_sequence_id.raw() > last_sequence, bad);
         }
         Ok(())
+    }
+    pub(super) fn validate_for_capacity(&self, capacity: usize) -> ContractResult<()> {
+        self.validate_invariants(Some(capacity))
     }
     pub(super) fn invalidate_digest_cache(&mut self) {
         self.digest_cache.clear();
     }
-    pub(super) fn digest_cached(&self, capacity: usize) -> Result<[u64; 4], ScaffoldContractError> {
+    pub(super) fn digest_cached(&self, capacity: usize) -> ContractResult<[u64; 4]> {
         let key = DigestCacheKey {
             capacity,
             generation: self.generation,
@@ -414,62 +336,45 @@ impl CandidateMemoryStoreV2 {
         let _ = self.digest_cache.0.set((key, digest));
         Ok(digest)
     }
-    pub(super) fn digest(&self, capacity: usize) -> Result<[u64; 4], ScaffoldContractError> {
+    pub(super) fn digest(&self, capacity: usize) -> ContractResult<[u64; 4]> {
         self.validate_for_capacity(capacity)?;
-        let mut digest = CanonicalDigestBuilder::new(CANDIDATE_MEMORY_BANK_DOMAIN);
-        digest.write_u16(MEMORY_RECALL_SCHEMA_VERSION);
-        digest.write_u64(capacity as u64);
-        digest.write_u64(self.generation);
-        digest.write_u64(self.next_memory_id);
-        digest.write_u64(self.merge_count);
-        digest.write_u64(self.eviction_count);
-        digest.write_sequence_len(self.records.len());
-        for (raw_id, record) in &self.records {
-            digest.write_u64(*raw_id);
-            digest.write_u16(record.schema_version);
-            digest.write_u64(record.memory_id.raw());
-            digest.write_u64(record.organism_id_raw);
-            digest.write_u64(record.source_sequence_id.raw());
-            digest.write_u64(record.first_tick.raw());
-            digest.write_u64(record.last_tick.raw());
-            digest.write_u16(record.profile_id_raw);
-            digest.write_u16(record.profile_schema_version);
-            digest.write_u16(record.sensory_abi_version_raw);
-            digest.write_u16(record.query_version_raw);
-            digest.write_u32(record.action_id_raw);
-            digest.write_u8(record.action_kind_raw);
-            digest.write_u16(record.family_raw);
-            digest.write_u64(record.tracked_object_id_raw);
-            digest.write_sequence_len(record.query_features.len());
-            for value in &record.query_features {
-                digest.write_f32(*value)?;
-            }
-            digest.write_sequence_len(record.target_latent.len());
-            for value in record.target_latent {
-                digest.write_f32(value)?;
-            }
-            digest.write_sequence_len(record.family_value.len());
-            for value in record.family_value {
-                digest.write_f32(value)?;
-            }
-            digest.write_f32(record.confidence)?;
-            digest.write_u16(record.salience_q16);
-            digest.write_u32(record.observation_count);
-            write_outcome_provenance(&mut digest, record.outcome_contact);
-            executed_action::write_cached_digest(&mut digest, &record.executed_actions_json);
-            joint_membership::digest(&mut digest, &record.joint_event);
+        let mut d = CanonicalDigestBuilder::new(CANDIDATE_MEMORY_BANK_DOMAIN);
+        d.write_u16(MEMORY_RECALL_SCHEMA_VERSION);
+        d.write_u64s(&[capacity as u64, self.generation, self.next_memory_id, self.merge_count, self.eviction_count]);
+        d.write_sequence_len(self.records.len());
+        for (&raw_id, r) in &self.records {
+            d.write_u64(raw_id);
+            d.write_u16(r.schema_version);
+            d.write_u64s(&[
+                r.memory_id.raw(),
+                r.organism_id_raw,
+                r.source_sequence_id.raw(),
+                r.first_tick.raw(),
+                r.last_tick.raw(),
+            ]);
+            d.write_u16s(&[r.profile_id_raw, r.profile_schema_version, r.sensory_abi_version_raw, r.query_version_raw]);
+            d.write_u32(r.action_id_raw);
+            d.write_u8(r.action_kind_raw);
+            d.write_u16(r.family_raw);
+            d.write_u64(r.tracked_object_id_raw);
+            d.write_f32_seq(&r.query_features)?;
+            d.write_f32_seq(&r.target_latent)?;
+            d.write_f32_seq(&r.family_value)?;
+            d.write_f32(r.confidence)?;
+            d.write_u16(r.salience_q16);
+            d.write_u32(r.observation_count);
+            write_outcome_provenance(&mut d, r.outcome_contact);
+            executed_action::write_cached_digest(&mut d, &r.executed_actions_json);
         }
-        digest.write_sequence_len(self.last_sequence_by_organism.len());
-        for (organism, sequence) in &self.last_sequence_by_organism {
-            digest.write_u64(*organism);
-            digest.write_u64(*sequence);
+        d.write_sequence_len(self.last_sequence_by_organism.len());
+        for (&organism, &sequence) in &self.last_sequence_by_organism {
+            d.write_u64s(&[organism, sequence]);
         }
-        Ok(digest.finish256())
+        Ok(d.finish256())
     }
-    pub(super) fn insert_record_into_indices(&mut self, memory_id: MemoryId) -> u64 {
+    pub(super) fn insert_record_into_indices(&mut self, memory_id: MemoryId) {
         let record = self.records.get(&memory_id.raw()).expect("validated candidate memory record exists");
         executed_action::index_insert(&mut self.execution_index, record);
-        let joint_work = joint_membership::index_insert(&mut self.joint_membership_index, record);
         for key in RecallBucket::for_record(record) {
             let prefer = key.prefers_consumption();
             let rank =
@@ -479,12 +384,10 @@ impl CandidateMemoryStoreV2 {
                 ids.insert(i, memory_id);
             }
         }
-        joint_work
     }
 
-    pub(super) fn remove_record_from_indices(&mut self, record: &CandidateMemoryRecordV2) -> u64 {
+    pub(super) fn remove_record_from_indices(&mut self, record: &CandidateMemoryRecordV2) {
         executed_action::index_remove(&mut self.execution_index, record);
-        let joint_work = joint_membership::index_remove(&mut self.joint_membership_index, record);
         for key in RecallBucket::for_record(record) {
             if let std::collections::btree_map::Entry::Occupied(mut bucket) = self.buckets.entry(key) {
                 bucket.get_mut().retain(|id| *id != record.memory_id);
@@ -493,16 +396,13 @@ impl CandidateMemoryStoreV2 {
                 }
             }
         }
-        joint_work
     }
 
     pub(super) fn rebuild_indices(&mut self) {
         self.execution_index.clear();
-        self.joint_membership_index.clear();
         self.buckets.clear();
         for record in self.records.values() {
             executed_action::index_insert(&mut self.execution_index, record);
-            joint_membership::index_insert(&mut self.joint_membership_index, record);
             for key in RecallBucket::for_record(record) {
                 self.buckets.entry(key).or_default().push(record.memory_id);
             }
@@ -642,17 +542,21 @@ pub(super) fn has_category_cues(features: &[f32]) -> bool {
         >= 2
 }
 
+fn contact_code(contact: PhysicalContactKind) -> u8 {
+    match contact {
+        PhysicalContactKind::None => 0,
+        PhysicalContactKind::Touch => 1,
+        PhysicalContactKind::Collision => 2,
+        PhysicalContactKind::Blocked => 3,
+        PhysicalContactKind::Consumed => 4,
+        PhysicalContactKind::Moved => 5,
+    }
+}
+
 pub(super) fn write_outcome_provenance(digest: &mut CanonicalDigestBuilder, contact: Option<PhysicalContactKind>) {
     if let Some(contact) = contact {
         digest.write_bytes(b"ALIFE-MEMORY-OUTCOME-PROVENANCE-V1");
         digest.write_u16(1);
-        digest.write_u8(match contact {
-            PhysicalContactKind::None => 0,
-            PhysicalContactKind::Touch => 1,
-            PhysicalContactKind::Collision => 2,
-            PhysicalContactKind::Blocked => 3,
-            PhysicalContactKind::Consumed => 4,
-            PhysicalContactKind::Moved => 5,
-        });
+        digest.write_u8(contact_code(contact));
     }
 }

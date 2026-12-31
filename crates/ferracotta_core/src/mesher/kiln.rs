@@ -92,21 +92,19 @@ pub(super) fn furnace(clay: V, soot: V, slip: V) -> BakedMesh {
     }
 
     let iron = lerp3(soot, [0.078, 0.062, 0.062], 0.57);
+    let grate_rows =
+        [(0.014, -0.15), (0.016, -0.128), (0.012, -0.083), (0.011, -0.081), (0.009, -0.080), (0.001, -0.079)];
     for x in [-0.091, -0.031, 0.031, 0.091] {
         let mut grate = rings(16, 6, |a, row| {
             let (s, c) = a.sin_cos();
-            let (r, y) =
-                [(0.014, -0.15), (0.016, -0.128), (0.012, -0.083), (0.011, -0.081), (0.009, -0.080), (0.001, -0.079)]
-                    [row];
+            let (r, y) = grate_rows[row];
             let color = lerp3(iron, [0.79, 0.26, 0.05], (0.74 * s + 0.032 * row as f32).max(0.));
             ([x + c * r, y + 0.021, 0.046 - s * r], color)
         });
         close_tip(&mut grate, 16);
         m.append(&grate);
     }
-    // Keep the entire inner wall ahead of the skin even on a flat host.
-    // The skirt still extends well past the socket. Offset the mesh here
-    // so previously saved inserts also keep the chamber free of coat color.
+    // Offset forward so the inner wall stays ahead of flat hosts and keeps the chamber free of coat color.
     for p in &mut m.positions {
         p[2] += 0.026;
     }

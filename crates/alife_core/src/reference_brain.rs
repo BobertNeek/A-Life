@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    HomeostaticDelta, NormalizedScalar, PhysicalActionOutcome, ScaffoldContractError, SignedValence, Validate,
+    ContractError, ContractResult, HomeostaticDelta, NormalizedScalar, PhysicalActionOutcome, SignedValence, Validate,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,27 +30,20 @@ pub struct ReferenceActionExecution {
 }
 
 impl ReferenceActionExecution {
-    pub fn succeeded(physical: PhysicalActionOutcome) -> Result<Self, ScaffoldContractError> {
-        let value = Self { succeeded: true, failure: None, physical };
-        value.validate_contract()?;
-        Ok(value)
+    pub fn succeeded(physical: PhysicalActionOutcome) -> ContractResult<Self> {
+        Self { succeeded: true, failure: None, physical }.validated()
     }
-    pub fn failed(
-        failure: ReferenceActionFailure,
-        physical: PhysicalActionOutcome,
-    ) -> Result<Self, ScaffoldContractError> {
-        let value = Self { succeeded: false, failure: Some(failure), physical };
-        value.validate_contract()?;
-        Ok(value)
+    pub fn failed(failure: ReferenceActionFailure, physical: PhysicalActionOutcome) -> ContractResult<Self> {
+        Self { succeeded: false, failure: Some(failure), physical }.validated()
     }
 }
 
 impl Validate for ReferenceActionExecution {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.physical.validate_contract()?;
         match (self.succeeded, self.failure) {
             (true, None) | (false, Some(_)) => Ok(()),
-            _ => Err(ScaffoldContractError::InvalidActionDecision),
+            _ => Err(ContractError::InvalidActionDecision),
         }
     }
 }
@@ -77,8 +70,8 @@ impl ReferenceOutcomeObservation {
         pain_delta: NormalizedScalar,
         energy_delta: SignedValence,
         prediction_error: NormalizedScalar,
-    ) -> Result<Self, ScaffoldContractError> {
-        let value = Self {
+    ) -> ContractResult<Self> {
+        Self {
             success,
             homeostatic_delta,
             reward_valence,
@@ -87,14 +80,13 @@ impl ReferenceOutcomeObservation {
             energy_delta,
             prediction_error,
             contradiction_observed: false,
-        };
-        value.validate_contract()?;
-        Ok(value)
+        }
+        .validated()
     }
 }
 
 impl Validate for ReferenceOutcomeObservation {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.homeostatic_delta.validate_contract()?;
         SignedValence::new(self.reward_valence.raw())?;
         NormalizedScalar::new(self.frustration_delta.raw())?;

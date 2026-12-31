@@ -838,6 +838,7 @@ fn consequence_rollout_top2(@builtin(global_invocation_id) gid:vec3<u32>) {
   let act_base = select(brain.activation_a_offset, brain.activation_b_offset, final_side == 1u);
   let frame_words = arrayLength(&frame_payload_words);
 
+  let predictive_start = select(896u, 1792u, brain.neuron_count == 4096u);
   var probe_indices = array<u32, 2>(top0, top1);
   for (var k = 0u; k < 2u; k++) {
     let cand = probe_indices[k];
@@ -850,9 +851,9 @@ fn consequence_rollout_top2(@builtin(global_invocation_id) gid:vec3<u32>) {
     for (var lane = 0u; lane < 24u; lane++) {
       let f = bitcast<f32>(frame_payload_words[rec.feature_offset + lane]);
       if (!finite_decode(f)) { continue; }
-      dot_blocked += load_state_f32(act_base + 896u + lane) * f;
-      dot_pain    += load_state_f32(act_base + 920u + lane) * f;
-      dot_valence += load_state_f32(act_base + 944u + lane) * f;
+      dot_blocked += load_state_f32(act_base + predictive_start + lane) * f;
+      dot_pain    += load_state_f32(act_base + predictive_start + 24u + lane) * f;
+      dot_valence += load_state_f32(act_base + predictive_start + 48u + lane) * f;
     }
     let pred_blocked = tanh(dot_blocked * 0.25);
     let pred_pain = tanh(dot_pain * 0.25);

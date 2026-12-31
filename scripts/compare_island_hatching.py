@@ -13,6 +13,8 @@ def digest(path):
 
 
 def summarize(report, seed, ticks, limit, checkpoint_hash, *, founders, no_mutations):
+    if report.get("guided_evolution_v1") is not None:
+        raise ValueError("Guided evolution changes the Island hatch comparison")
     expected = dict(checkpoint_sha256=checkpoint_hash, habitat="island", seed=seed,
                     founders_requested=founders, adult_founders=False, natural_supplies=True,
                     mutations_disabled=no_mutations, execution_backend="gpu_authoritative",

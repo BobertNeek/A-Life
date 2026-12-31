@@ -1,6 +1,8 @@
 //! Separate factual execution recall. Never relabels scalar bundle consequences.
 use super::*;
 use crate::experience::ChannelPhysicalOutcome;
+use crate::ContractError::InvalidMemoryQuery;
+use crate::ContractResult;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,16 +49,14 @@ pub(super) struct CheckedExecutionFacts {
     facts: Vec<ExecutedActionMemoryV1>,
 }
 impl CheckedExecutionFacts {
-    pub(super) fn from_bytes(bytes: Vec<u8>) -> Result<Self, ScaffoldContractError> {
+    pub(super) fn from_bytes(bytes: Vec<u8>) -> ContractResult<Self> {
         let facts = decode_bytes(&bytes)?;
         Ok(Self { bytes, facts })
     }
-    fn from_facts(facts: Vec<ExecutedActionMemoryV1>) -> Result<Self, ScaffoldContractError> {
+    fn from_facts(facts: Vec<ExecutedActionMemoryV1>) -> ContractResult<Self> {
         validate_facts(&facts)?;
-        let bytes = serde_json::to_vec(&facts).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
-        if bytes.len() > 65_536 {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+        let bytes = serde_json::to_vec(&facts).map_err(|_| InvalidMemoryQuery)?;
+        bail_if!(bytes.len() > 65_536, InvalidMemoryQuery);
         Ok(Self { bytes, facts })
     }
     pub(super) fn bytes(&self) -> &[u8] {
@@ -73,42 +73,37 @@ impl Serialize for CheckedExecutionFacts {
 }
 impl<'de> Deserialize<'de> for CheckedExecutionFacts {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
-        Self::from_bytes(bytes).map_err(serde::de::Error::custom)
+        Self::from_bytes(Vec::<u8>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
-fn decode_bytes(bytes: &[u8]) -> Result<Vec<ExecutedActionMemoryV1>, ScaffoldContractError> {
-    if bytes.len() > 65_536 {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
-    let facts: Vec<ExecutedActionMemoryV1> =
-        serde_json::from_slice(bytes).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?;
+fn decode_bytes(bytes: &[u8]) -> ContractResult<Vec<ExecutedActionMemoryV1>> {
+    bail_if!(bytes.len() > 65_536, InvalidMemoryQuery);
+    let facts: Vec<ExecutedActionMemoryV1> = serde_json::from_slice(bytes).map_err(|_| InvalidMemoryQuery)?;
     validate_facts(&facts)?;
     Ok(facts)
 }
-fn validate_facts(facts: &[ExecutedActionMemoryV1]) -> Result<(), ScaffoldContractError> {
-    if facts.is_empty() || facts.len() > crate::MAX_MOTOR_CHANNELS {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
+fn validate_facts(facts: &[ExecutedActionMemoryV1]) -> ContractResult<()> {
+    let bad = InvalidMemoryQuery;
+    bail_if!(facts.is_empty() || facts.len() > crate::MAX_MOTOR_CHANNELS, bad);
     for (i, fact) in facts.iter().enumerate() {
         fact.query.validate_contract()?;
         fact.source_sequence_id.validate()?;
         fact.receipt.validate_contract()?;
-        let evidence = fact.receipt.execution_evidence.as_ref().ok_or(ScaffoldContractError::InvalidMemoryQuery)?;
-        if fact.bundle_digest == [0; 4]
-            || evidence.primitive != fact.query.action_id()
-            || fact.event_tick.raw() < fact.query.tick().raw()
-            || facts[..i].iter().any(|other| other.receipt.channel == fact.receipt.channel)
-        {
-            return Err(ScaffoldContractError::InvalidMemoryQuery);
-        }
+        let evidence = fact.receipt.execution_evidence.as_ref().ok_or(bad)?;
+        bail_if!(
+            fact.bundle_digest == [0; 4]
+                || evidence.primitive != fact.query.action_id()
+                || fact.event_tick.raw() < fact.query.tick().raw()
+                || facts[..i].iter().any(|other| other.receipt.channel == fact.receipt.channel),
+            bad,
+        );
     }
     Ok(())
 }
 pub(super) fn cached(value: &Option<CheckedExecutionFacts>) -> &[ExecutedActionMemoryV1] {
     value.as_ref().map_or(&[], CheckedExecutionFacts::facts)
 }
-pub(super) fn from_patch(patch: &ExperiencePatch) -> Result<Option<CheckedExecutionFacts>, ScaffoldContractError> {
+pub(super) fn from_patch(patch: &ExperiencePatch) -> ContractResult<Option<CheckedExecutionFacts>> {
     let Some(bundle) = patch.selected_bundle() else {
         return Ok(None);
     };
@@ -130,7 +125,7 @@ pub(super) fn from_execution(
     joint: &crate::JointPhysicalOutcome,
     sequence: ExperienceSequenceId,
     event_tick: Tick,
-) -> Result<Option<CheckedExecutionFacts>, ScaffoldContractError> {
+) -> ContractResult<Option<CheckedExecutionFacts>> {
     let mut facts = Vec::new();
     for receipt in &joint.channel_outcomes {
         let Some(evidence) = receipt.execution_evidence.as_ref() else {
@@ -140,10 +135,11 @@ pub(super) fn from_execution(
             .channels
             .iter()
             .find(|c| c.channel == receipt.channel)
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-        if command.primitive != evidence.primitive || command.target.and_then(|t| t.entity) != evidence.command_target {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+            .ok_or(ContractError::InvalidDecisionEvidence)?;
+        bail_if!(
+            command.primitive != evidence.primitive || command.target.and_then(|t| t.entity) != evidence.command_target,
+            ContractError::InvalidDecisionEvidence,
+        );
         let mut matches = frame.candidates().iter().filter(|candidate| {
             candidate.action_id == command.primitive
                 && candidate.target.entity == evidence.command_target
@@ -153,10 +149,8 @@ pub(super) fn from_execution(
                     .and_then(|action| crate::channel_command_for_action(receipt.channel, &action).ok())
                     .is_some_and(|expected| expected.target == command.target)
         });
-        let candidate = matches.next().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-        if matches.next().is_some() {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+        let candidate = matches.next().ok_or(ContractError::InvalidDecisionEvidence)?;
+        bail_if!(matches.next().is_some(), ContractError::InvalidDecisionEvidence);
         let query = MemoryQueryEncoderV2::encode_from_frame(frame, candidate)?;
         facts.push(ExecutedActionMemoryV1 {
             query,
@@ -171,10 +165,7 @@ pub(super) fn from_execution(
     }
     Ok(Some(CheckedExecutionFacts::from_facts(facts)?))
 }
-pub(super) fn write_digest(
-    digest: &mut CanonicalDigestBuilder,
-    bytes: &Option<Vec<u8>>,
-) -> Result<(), ScaffoldContractError> {
+pub(super) fn write_digest(digest: &mut CanonicalDigestBuilder, bytes: &Option<Vec<u8>>) -> ContractResult<()> {
     if let Some(bytes) = bytes {
         decode_bytes(bytes)?;
         digest.write_bytes(b"ALIFE-MEMORY-EXECUTED-ACTIONS-V1");
@@ -212,7 +203,7 @@ pub(super) fn index_remove(index: &mut Vec<(ExecutionKey, u64, MemoryId)>, recor
 pub(super) fn recall(
     store: &CandidateMemoryStoreV2,
     queries: &[CandidateMemoryQueryV2],
-) -> Result<(Vec<Option<ExecutedActionRecallV1>>, u64), ScaffoldContractError> {
+) -> ContractResult<(Vec<Option<ExecutedActionRecallV1>>, u64)> {
     if store.execution_index.is_empty() {
         return Ok((vec![None; queries.len()], 0));
     }
@@ -226,7 +217,7 @@ pub(super) fn recall(
                 ExecutedActionRecallV1 { candidate_index: query.candidate_index(), memory_id, evidence: fact.clone() }
             }))
         })
-        .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
+        .collect::<Result<Vec<_>, ContractError>>()?;
     Ok((rows, work))
 }
 
@@ -243,27 +234,24 @@ fn unchanged_position_context(query: &CandidateMemoryQueryV2) -> Option<[i8; 3]>
     (context[0] != 0 || context[1] != 0).then_some(context)
 }
 
-fn latest<'a>(
+fn search_facts<'a>(
     store: &'a CandidateMemoryStoreV2,
     query: &CandidateMemoryQueryV2,
     context: Option<[i8; 3]>,
     work: &mut u64,
-) -> Option<(MemoryId, &'a ExecutedActionMemoryV1)> {
+) -> Option<(MemoryId, &'a ExecutedActionMemoryV1, u32)> {
     let lookup = key(query)?;
     *work += 1; // Exact execution-index lookup.
     let mut best: Option<(MemoryId, &ExecutedActionMemoryV1)> = None;
     let mut ambiguous = false;
+    let mut blocked_count: u32 = 0;
     for (_, _, id) in
         candidate_index::key_slice(&store.execution_index, &lookup).iter().rev().take(MEMORY_FAMILY_SEARCH_CAP)
     {
-        let stored = &store.records[&id.raw()].executed_actions_json;
-        // Checked immutable facts are decoded only at admission/cold load.
-        // Explicit lookup charges record access and factual comparisons;
-        // offboard callers report these units without a biological debit.
         *work += 1;
-        for fact in cached(stored) {
+        for fact in cached(&store.records[&id.raw()].executed_actions_json) {
             *work += 1;
-            if key(&fact.query) != Some(lookup.clone())
+            let skip = key(&fact.query) != Some(lookup.clone())
                 || match context {
                     Some(bins) => {
                         unchanged_position_context(&fact.query) != Some(bins)
@@ -271,8 +259,8 @@ fn latest<'a>(
                                 < MEMORY_MIN_SIMILARITY
                     }
                     None => fact.event_tick.raw() > query.tick().raw(),
-                }
-            {
+                };
+            if skip {
                 continue;
             }
             if best.as_ref().is_none_or(|b| fact.source_sequence_id.raw() > b.1.source_sequence_id.raw()) {
@@ -286,13 +274,21 @@ fn latest<'a>(
                     ambiguous = true;
                 }
             }
+            if context.is_some() && fact.event_tick.raw() <= query.tick().raw() && blocked(fact) {
+                blocked_count = blocked_count.saturating_add(1);
+            }
         }
     }
-    if ambiguous {
-        None
-    } else {
-        best
-    }
+    (!ambiguous).then_some(best?).map(|(id, fact)| (id, fact, blocked_count))
+}
+
+fn latest<'a>(
+    store: &'a CandidateMemoryStoreV2,
+    query: &CandidateMemoryQueryV2,
+    context: Option<[i8; 3]>,
+    work: &mut u64,
+) -> Option<(MemoryId, &'a ExecutedActionMemoryV1)> {
+    search_facts(store, query, context, work).map(|(id, fact, _)| (id, fact))
 }
 
 fn blocked(fact: &ExecutedActionMemoryV1) -> bool {
@@ -319,49 +315,8 @@ fn latest_block<'a>(
     work: &mut u64,
 ) -> Option<(MemoryId, &'a ExecutedActionMemoryV1, u32)> {
     let bins = unchanged_position_context(query)?;
-    let lookup = key(query)?;
-    *work += 1;
-    let mut best: Option<(MemoryId, &ExecutedActionMemoryV1)> = None;
-    let mut ambiguous = false;
-    let mut matching_blocked_count: u32 = 0;
-    for (_, _, id) in
-        candidate_index::key_slice(&store.execution_index, &lookup).iter().rev().take(MEMORY_FAMILY_SEARCH_CAP)
-    {
-        let stored = &store.records[&id.raw()].executed_actions_json;
-        *work += 1;
-        for fact in cached(stored) {
-            *work += 1;
-            if key(&fact.query) != Some(lookup.clone())
-                || unchanged_position_context(&fact.query) != Some(bins)
-                || candidate_recall::family_similarity(query.features(), fact.query.features()) < MEMORY_MIN_SIMILARITY
-            {
-                continue;
-            }
-            if best.as_ref().is_none_or(|b| fact.source_sequence_id.raw() > b.1.source_sequence_id.raw()) {
-                best = Some((*id, fact));
-                ambiguous = false;
-            } else if let Some(previous) = &best {
-                if fact.source_sequence_id == previous.1.source_sequence_id
-                    && (fact.receipt.physical != previous.1.receipt.physical
-                        || fact.receipt.execution_evidence != previous.1.receipt.execution_evidence)
-                {
-                    ambiguous = true;
-                }
-            }
-            if fact.event_tick.raw() <= query.tick().raw() && blocked(fact) {
-                matching_blocked_count = matching_blocked_count.saturating_add(1);
-            }
-        }
-    }
-    if ambiguous {
-        return None;
-    }
-    let hit = best?;
-    (hit.1.event_tick.raw() <= query.tick().raw() && blocked(hit.1)).then_some((
-        hit.0,
-        hit.1,
-        matching_blocked_count.max(1),
-    ))
+    let (id, fact, count) = search_facts(store, query, Some(bins), work)?;
+    (fact.event_tick.raw() <= query.tick().raw() && blocked(fact)).then_some((id, fact, count.max(1)))
 }
 
 pub(super) fn blockage_support(store: &CandidateMemoryStoreV2, queries: &[CandidateMemoryQueryV2]) -> (Vec<f32>, u64) {
@@ -418,29 +373,28 @@ pub(super) fn reversed_block(
     (blocked.source_sequence_id.raw() < succeeded.source_sequence_id.raw()).then_some(id)
 }
 
-pub(super) fn validate_blockage_support(rows: Option<&[f32]>, count: usize) -> Result<(), ScaffoldContractError> {
-    if rows.is_some_and(|rows| rows.len() != count || rows.iter().any(|p| !(0.0..=1.0).contains(p))) {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
-    Ok(())
+pub(super) fn validate_blockage_support(rows: Option<&[f32]>, count: usize) -> ContractResult<()> {
+    crate::reject_if(
+        rows.is_some_and(|rows| rows.len() != count || rows.iter().any(|p| !(0.0..=1.0).contains(p))),
+        InvalidMemoryQuery,
+    )
 }
 
 pub(super) fn validate_projection(
     rows: &[Option<ExecutedActionRecallV1>],
     queries: &[&CandidateMemoryQueryV2],
-) -> Result<(), ScaffoldContractError> {
-    if rows.len() != queries.len() {
-        return Err(ScaffoldContractError::InvalidMemoryQuery);
-    }
+) -> ContractResult<()> {
+    let bad = InvalidMemoryQuery;
+    bail_if!(rows.len() != queries.len(), bad);
     for (row, query) in rows.iter().zip(queries) {
         if let Some(row) = row {
-            if row.candidate_index != query.candidate_index()
-                || key(&row.evidence.query) != key(query)
-                || key(query).is_none()
-                || row.evidence.event_tick.raw() > query.tick().raw()
-            {
-                return Err(ScaffoldContractError::InvalidMemoryQuery);
-            }
+            bail_if!(
+                row.candidate_index != query.candidate_index()
+                    || key(&row.evidence.query) != key(query)
+                    || key(query).is_none()
+                    || row.evidence.event_tick.raw() > query.tick().raw(),
+                bad,
+            );
         }
     }
     Ok(())

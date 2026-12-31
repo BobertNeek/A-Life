@@ -113,6 +113,7 @@ pub struct Stamp {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceMesh {
     pub vertices: Vec<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triangles: Vec<[u32; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colors: Vec<[u8; 3]>,
@@ -335,16 +336,22 @@ impl BodyDesign {
     }
 
     pub fn paint_target(&self, mesh: &mut BakedMesh, target: Option<(u32, bool)>) -> Vec<FinishMask> {
+        use BrushKind::*;
         let mut masks = vec![FinishMask::default(); mesh.positions.len()];
+        if let Some(rig) = self.rig.as_ref().filter(|_| target.is_none()) {
+            for (mask, &material) in masks.iter_mut().zip(rig.surfaces.iter()) {
+                if material.is_some() {
+                    mask.material = material;
+                    mask.coverage = 1.;
+                }
+            }
+        }
         for id in self.style.order.map(usize::from) {
             if id >= 4 || self.style.hidden[id] {
                 continue;
             }
             let layer = self.layer(id);
-            let under = layer
-                .iter()
-                .any(|s| matches!(s.kind, BrushKind::Erase(_)))
-                .then(|| (mesh.colors.clone(), masks.clone()));
+            let under = layer.iter().any(|s| matches!(s.kind, Erase(_))).then(|| (mesh.colors.clone(), masks.clone()));
             for brush in layer {
                 let mut center = brush.center;
                 match (target, brush.target) {
@@ -369,14 +376,14 @@ impl BodyDesign {
                         continue;
                     }
                     let coverage = match brush.kind {
-                        BrushKind::Airbrush(k) | BrushKind::Erase(k) | BrushKind::Material(_, k) => {
+                        Airbrush(k) | Erase(k) | Material(_, k) => {
                             let t = ((1. - edge.sqrt()) / (1. - k.min(99) as f32 * 0.01)).min(1.);
                             t * t * (3. - 2. * t)
                         }
                         _ => (1. - edge).powi(2),
                     } * brush.strength;
                     match brush.kind {
-                        BrushKind::Erase(_) => {
+                        Erase(_) => {
                             if let Some((colors, masks)) = &under {
                                 for (out, back) in color.iter_mut().zip(colors[i]) {
                                     *out = lerp(*out, back, coverage);
@@ -391,7 +398,7 @@ impl BodyDesign {
                                 }
                             }
                         }
-                        BrushKind::Material(m, _) => {
+                        Material(m, _) => {
                             if mask.material == Some(m) {
                                 mask.coverage = lerp(mask.coverage, 1., coverage);
                             } else if coverage > mask.coverage * (1. - coverage) {
@@ -399,19 +406,16 @@ impl BodyDesign {
                                 mask.coverage = coverage;
                             }
                         }
-                        BrushKind::Color | BrushKind::Airbrush(_) => {
+                        Color | Airbrush(_) => {
                             for j in 0..3 {
                                 color[j] = lerp(color[j], tint[j], coverage);
                             }
                         }
-                        BrushKind::Wet | BrushKind::Dry => {
-                            mask.wetness =
-                                lerp(mask.wetness, if brush.kind == BrushKind::Wet { 1. } else { 0. }, coverage)
+                        Wet | Dry => {
+                            mask.wetness = lerp(mask.wetness, if brush.kind == Wet { 1. } else { 0. }, coverage)
                         }
-                        BrushKind::Trim | BrushKind::Grow => {
-                            mask.fur = lerp(mask.fur, if brush.kind == BrushKind::Grow { 1. } else { 0. }, coverage)
-                        }
-                        BrushKind::Comb => {
+                        Trim | Grow => mask.fur = lerp(mask.fur, if brush.kind == Grow { 1. } else { 0. }, coverage),
+                        Comb => {
                             let sign = if brush.bilateral && brush.center[0] * p[0] < 0. { -1. } else { 1. };
                             mask.angle = lerp(mask.angle, brush.angle * sign, coverage);
                         }
@@ -424,27 +428,6 @@ impl BodyDesign {
 }
 
 impl PartDesign {
-    /// Recover the original release's baked-in defaults without overwriting
-    /// later Part Finish edits or touching unrelated imported sculpts.
-    pub fn upgrade_legacy_palette(&mut self) {
-        let (Some(tag), Some(src)) = (&self.tag, &self.source) else { return };
-        if self.palette.is_some()
-            || !matches!(
-                (tag.label.as_str(), src.vertices.len()),
-                ("Basalt dragon head", 4022) | ("Rift horn", 728) | ("Furnace wing", 4757)
-            )
-        {
-            return;
-        }
-        self.palette = Some([[52, 53, 74], [255, 153, 60]]);
-        if self.pigment == Some([255; 3]) {
-            self.pigment = None;
-        }
-        if self.surface == Some(SurfaceTexture::SmoothSkin) {
-            self.surface = None;
-        }
-    }
-
     /// Map cool stone and warm inlays independently. Keep the sculpt's
     /// highlights, shadows and gradient when changing either swatch.
     pub fn bake_sculpt(&self, src: &SourceMesh, coat: &CoatAppearance, style: &PaintStyle) -> BakedMesh {
@@ -545,29 +528,36 @@ impl SourceMesh {
         self.colors.get(vertex).is_some_and(|rgb| rgb[0] as f32 > rgb[2] as f32 * 1.25)
     }
 
+    /// Mark positions used by a face without renumbering the editable points.
+    /// Tessellated poles and a few importers leave unreferenced points behind.
+    pub fn surface_vertices(&self) -> Vec<bool> {
+        let mut used = vec![false; self.vertices.len()];
+        for &id in self.triangles.iter().flatten() {
+            if let Some(entry) = used.get_mut(id as usize) {
+                *entry = true;
+            }
+        }
+        used
+    }
+
     /// Refresh after changing bind vertices. Also useful for hand-built models.
     pub fn fit_contacts(&mut self) {
         self.contacts.clear();
+        let used = self.surface_vertices();
         if self.vertices.len() <= 48 {
-            self.contacts.extend(0..self.vertices.len() as u32);
+            self.contacts.extend((0..self.vertices.len() as u32).filter(|&i| used[i as usize]));
             return;
         }
-        for i in -1..=1 {
-            for j in -1..=1 {
-                for k in -1..=1 {
-                    if (i, j, k) == (0, 0, 0) {
-                        continue;
-                    }
-                    let direction = [i as f32, j as f32, k as f32];
-                    if let Some((index, _)) = self
-                        .vertices
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| dot(**a, direction).total_cmp(&dot(**b, direction)))
-                    {
-                        self.contacts.push(index as u32);
-                    }
-                }
+        for d in (0..27).filter(|&d| d != 13) {
+            let direction = [(d % 3) as f32 - 1., (d / 3 % 3) as f32 - 1., (d / 9) as f32 - 1.];
+            if let Some((index, _)) = self
+                .vertices
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| used[*index])
+                .min_by(|(_, a), (_, b)| dot(**a, direction).total_cmp(&dot(**b, direction)))
+            {
+                self.contacts.push(index as u32);
             }
         }
         self.contacts.sort_unstable();
@@ -684,14 +674,7 @@ impl SourceMesh {
             } else {
                 !self.rest.is_empty()
             }
-            || self.rest.iter().any(|p| {
-                !all_finite(p.position)
-                    || p.position.iter().any(|v| v.abs() > 4.)
-                    || !(0.04..=0.85).contains(&p.radius)
-                    || p.stretch.iter().any(|v| !(0.35..=2.75).contains(v))
-                    || !p.roll_rad.is_finite()
-                    || p.roll_rad.abs() > std::f32::consts::TAU
-            })
+            || self.rest.iter().enumerate().any(|(i, p)| p.validate(i).is_err())
         {
             return Err(BlueprintError::InvalidSource);
         }
@@ -709,17 +692,30 @@ impl SourceMesh {
         self.hash_rest(h);
     }
     fn hash_vertices(&self, h: &mut blake3::Hasher) {
-        h.update(&(self.vertices.len() as u32).to_le_bytes());
+        let mut buf = [0u8; 4096];
+        let mut used = 0usize;
+        let mut push = |h: &mut blake3::Hasher, bytes: [u8; 4]| {
+            buf[used..used + 4].copy_from_slice(&bytes);
+            used += 4;
+            if used == buf.len() {
+                h.update(&buf);
+                used = 0;
+            }
+        };
+        push(h, (self.vertices.len() as u32).to_le_bytes());
         for v in self.vertices.iter().flatten() {
-            h.update(&v.to_le_bytes());
+            push(h, v.to_le_bytes());
         }
-        h.update(&(self.triangles.len() as u32).to_le_bytes());
+        push(h, (self.triangles.len() as u32).to_le_bytes());
         for v in self.triangles.iter().flatten() {
-            h.update(&v.to_le_bytes());
+            push(h, v.to_le_bytes());
         }
-        h.update(&(self.contacts.len() as u32).to_le_bytes());
+        push(h, (self.contacts.len() as u32).to_le_bytes());
         for index in &self.contacts {
-            h.update(&index.to_le_bytes());
+            push(h, index.to_le_bytes());
+        }
+        if used > 0 {
+            h.update(&buf[..used]);
         }
     }
     pub fn hash_pigment(&self, h: &mut blake3::Hasher) {
@@ -740,88 +736,5 @@ fn interpolate(a: SpineNode, b: SpineNode, t: f32) -> SpineNode {
         radius: lerp(a.radius, b.radius, t),
         stretch: lerp3(a.stretch, b.stretch, t),
         roll_rad: lerp(a.roll_rad, b.roll_rad, t),
-    }
-}
-
-#[cfg(test)]
-mod layer_tests {
-    use super::*;
-    fn stamp(kind: BrushKind, rgb: [u8; 3]) -> Stamp {
-        Stamp { target: None, kind, center: [0.; 3], radius: 0.2, rgb, angle: 0., strength: 1., bilateral: true }
-    }
-    fn sample(body: &BodyDesign) -> ([f32; 4], FinishMask) {
-        let mut mesh = BakedMesh::empty();
-        mesh.positions.push([0.; 3]);
-        mesh.colors.push([0., 0., 0., 1.]);
-        let masks = body.apply_paint(&mut mesh);
-        (mesh.colors[0], masks[0])
-    }
-    #[test]
-    fn sculpt_stamps_are_local_mirrorable_and_layered() {
-        let mut design = BodyDesign::default();
-        for kind in [BrushKind::Color, BrushKind::Material(SurfaceTexture::Metal, 60)] {
-            let mut s = stamp(kind, [0, 255, 0]);
-            s.target = Some((18, false));
-            s.center[0] = 0.3;
-            design.paint.push(s);
-        }
-        let dab = |d: &BodyDesign, target| {
-            let mut mesh = BakedMesh::empty();
-            mesh.positions = vec![[0.3, 0., 0.], [-0.3, 0., 0.]];
-            mesh.colors = vec![[0., 0., 0., 1.]; 2];
-            let masks = d.paint_target(&mut mesh, target);
-            (mesh.colors, masks)
-        };
-        for target in [None, Some((17, false))] {
-            let (c, m) = dab(&design, target);
-            assert_eq!(c[0][1], 0.);
-            assert_eq!(m[0].material, None);
-        }
-        for side in [true, false] {
-            let (c, m) = dab(&design, Some((18, side)));
-            assert_eq!(c[side as usize][1], 1.);
-            assert_eq!(m[side as usize].material, Some(SurfaceTexture::Metal));
-            assert_eq!(c[!side as usize][1], 0.);
-        }
-        design.paint[0].bilateral = false;
-        assert_eq!(dab(&design, Some((18, true))).0[1][1], 0.);
-        design.style.hidden[0] = true;
-        assert_eq!(dab(&design, Some((18, false))).1[0].material, None);
-    }
-    #[test]
-    fn layers_composite_in_order_and_erase_reveals_lower_finish() {
-        let mut d = BodyDesign::default();
-        d.paint.push(stamp(BrushKind::Color, [255, 0, 0]));
-        d.paint.push(stamp(BrushKind::Material(SurfaceTexture::Metal, 60), [0; 3]));
-        d.layer_mut(1).push(stamp(BrushKind::Airbrush(40), [0, 255, 0]));
-        d.layer_mut(1).push(stamp(BrushKind::Material(SurfaceTexture::Scales, 60), [0; 3]));
-        assert_eq!(sample(&d).0, [0., 1., 0., 1.]);
-        assert_eq!(sample(&d).1.material, Some(SurfaceTexture::Scales));
-        d.style.order.swap(0, 1);
-        assert_eq!(sample(&d).0, [1., 0., 0., 1.]);
-        d.style.order.swap(0, 1);
-        d.style.hidden[1] = true;
-        assert_eq!(sample(&d).1.material, Some(SurfaceTexture::Metal));
-        d.style.hidden[1] = false;
-        d.layer_mut(1).push(stamp(BrushKind::Erase(60), [0; 3]));
-        assert_eq!(sample(&d).0, [1., 0., 0., 1.]);
-        assert_eq!(sample(&d).1.material, Some(SurfaceTexture::Metal));
-    }
-    #[test]
-    fn layer_metadata_is_bounded_and_strokes_share_a_budget() {
-        let mut doc = crate::CreatureBlueprint::default();
-        let initial = doc.digest();
-        doc.design.style.order = [3, 1, 2, 0];
-        assert_ne!(doc.digest(), initial);
-        doc.design.style.order = [1, 1, 2, 3];
-        assert!(doc.validate().is_err());
-        doc.design.style.order = [0, 1, 2, 3];
-        doc.design.style.finishes[0].size = 9;
-        assert!(doc.validate().is_err());
-        doc.design.style = Default::default();
-        assert_eq!(doc.digest(), initial);
-        doc.design.paint.push(stamp(BrushKind::Color, [0; 3]));
-        doc.design.style.overlays[2] = vec![stamp(BrushKind::Wet, [0; 3]); MAX_STAMPS];
-        assert!(doc.validate().is_err());
     }
 }

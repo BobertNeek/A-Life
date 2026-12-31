@@ -18,9 +18,8 @@ digests when registered outputs change.
 ## Persistence validation
 
 [`p34_persistence`](src/bin/p34_persistence.rs) validates portable save, runtime
-configuration, and asset-manifest files. The committed P34 save predates the current biochemical graph.
-The following test creates a current save in a disposable workspace, validates
-it with the CLI and confirms that the legacy save is rejected.
+configuration, and asset-manifest files. The following test creates a save in a
+disposable workspace and validates it with the CLI.
 
 ```text
 cargo test --locked -p alife_tools --test save_load_configs_assets

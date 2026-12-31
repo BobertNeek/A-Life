@@ -1,5 +1,8 @@
 use super::*;
-use bevy_ferracotta::{StudioSession, StudioTheme};
+use bevy_ferracotta::{
+    editor::{IconSet, StudioIconPen, StudioIcons},
+    StudioSession, StudioTheme,
+};
 
 const EARTH: &[Brush] = &[
     Brush::Raise,
@@ -16,6 +19,44 @@ const EARTH: &[Brush] = &[
     Brush::Restore,
 ];
 const PATHS: &[Brush] = &[Brush::Soil, Brush::Stone, Brush::Sand, Brush::Grass, Brush::Restore];
+const WIDTH: f32 = 720.;
+const HEIGHT: f32 = 231.;
+const PORTRAIT_SIZE: Vec2 = Vec2::new(95., 76.);
+const MIXED: [(&str, f32, f32, f32); 3] =
+    [("highland_pine", 28., 0., 70.), ("autumn_maple", 66., 11., 56.), ("wildflower_patch", 47.5, 40., 36.)];
+const WIDTH_TIP: &str = "Brush width   [  ]";
+
+fn icon_image(key: &str) -> Image {
+    let mut p = StudioIconPen::default();
+    match key {
+        "hearth_pavilion" => {
+            p.fill("M 3 29 L 17 20 L 28 7 L 36 7 L 47 20 L 61 29 L 61 32 L 3 32 Z M 20 26 L 30 14 L 26 26 Z M 44 26 L 34 14 L 38 26 Z");
+            p.line("M 12 37 L 12 54 M 52 37 L 52 54 M 5 56 L 59 56", 5.);
+            p.line("M 22 49 L 22 39 L 42 39 L 42 49", 4.);
+        }
+        "Brick" => p.fill("M 5 10 L 30 10 L 30 22 L 5 22 Z M 34 10 L 59 10 L 59 22 L 34 22 Z M 5 26 L 15 26 L 15 38 L 5 38 Z M 19 26 L 45 26 L 45 38 L 19 38 Z M 49 26 L 59 26 L 59 38 L 49 38 Z M 5 42 L 30 42 L 30 54 L 5 54 Z M 34 42 L 59 42 L 59 54 L 34 54 Z"),
+        "Stone" => p.fill("M 5 24 L 13 11 L 31 7 L 29 26 L 16 32 Z M 36 7 L 57 13 L 59 28 L 49 35 L 34 26 Z M 5 29 L 16 37 L 25 57 L 6 53 Z M 20 36 L 31 30 L 46 39 L 43 56 L 30 57 Z M 50 39 L 59 33 L 58 54 L 47 56 Z"),
+        "Sand" => {
+            p.line("M 4 39 Q 20 20 42 36 M 24 46 Q 43 27 60 38 M 6 53 L 58 53", 5.);
+            for (x, y) in [(22., 15.), (32., 22.), (42., 12.), (51., 23.)] { p.dot(x, y, 2.8); }
+        }
+        "Raise" | "Lower" => {
+            p.line("M 4 47 Q 32 21 60 47 M 5 55 L 59 55", 5.);
+            p.line(if key == "Raise" { "M 20 19 L 32 7 L 44 19 M 32 8 L 32 28" } else { "M 20 17 L 32 29 L 44 17 M 32 7 L 32 28" }, 5.);
+        }
+        "Level" => p.line("M 5 34 L 59 34 M 12 45 L 52 45 M 32 7 L 32 24 M 23 16 L 32 25 L 41 16", 5.),
+        "Smooth" => p.line("M 4 45 Q 22 25 33 36 Q 49 47 60 33 M 5 55 L 59 55 M 7 21 L 17 11 L 47 11 L 57 21 Z", 5.),
+        "Ramp" => p.line("M 6 50 L 55 12 L 55 50 Z", 5.),
+        "Terrace" => p.line("M 5 51 L 19 51 L 19 38 L 32 38 L 32 25 L 45 25 L 45 12 L 59 12", 6.),
+        "Spring" => { p.line("M 6 50 Q 32 60 58 50 M 32 42 L 32 9 M 25 39 Q 14 13 5 29 M 39 39 Q 50 13 59 29", 5.); p.dot(32., 9., 4.); }
+        "Drain" => p.line("M 6 12 Q 32 20 58 12 M 12 23 Q 32 30 52 23 M 32 35 L 32 57 M 20 45 L 32 57 L 44 45", 5.),
+        "Grass" => p.fill("M 11 56 Q 13 31 3 19 Q 21 24 24 43 Q 24 15 39 6 Q 33 21 36 44 Q 44 21 61 19 Q 49 33 49 56 Z"),
+        "sprout" => { p.fill("M 30 39 Q 5 38 5 16 Q 28 16 30 39 Z M 33 32 Q 33 5 59 5 Q 59 31 33 32 Z"); p.line("M 32 36 L 32 54 M 14 55 L 50 55", 5.); }
+        _ => return StudioIcons::image(IconSet::Neutral, key).expect("registered Studio control"),
+    }
+    p.image()
+}
+
 pub(super) fn pages(tab: Tab) -> usize {
     match tab {
         Tab::Build => STRUCTURES.len(),
@@ -25,6 +66,7 @@ pub(super) fn pages(tab: Tab) -> usize {
     }
     .div_ceil(6)
 }
+
 pub(super) fn name(kind: &str) -> String {
     let title = match kind {
         "hearth_pavilion" => "Pavilion",
@@ -56,9 +98,11 @@ pub(super) fn name(kind: &str) -> String {
     s[0..1].make_ascii_uppercase();
     s
 }
+
 #[derive(Clone, Copy, PartialEq)]
 enum Style {
     Panel,
+    CardRow,
     Mode,
     Item,
     Button,
@@ -66,6 +110,7 @@ enum Style {
     Caption,
     Hint,
 }
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Tile {
     pub rect: Rect,
@@ -76,6 +121,7 @@ pub(super) struct Tile {
     lit: bool,
     tip: &'static str,
 }
+
 fn brush(b: Brush) -> (&'static str, &'static str) {
     match b {
         Brush::Soil => ("Brick", "Brick"),
@@ -97,50 +143,314 @@ fn brush(b: Brush) -> (&'static str, &'static str) {
     }
 }
 
-const WIDTH: f32 = 720.;
-fn portrait(action: Option<Action>) -> Option<&'static str> {
-    match action? {
-        Action::Tool(Tool::Build(i)) => Some(STRUCTURES[i]),
-        Action::Tool(Tool::Grow(0)) => Some("hearth_oak"),
-        Action::Tool(Tool::Grow(i)) => Some(FLORA[i - 1]),
+fn selection(t: &Tray) -> String {
+    let label = match t.tool {
+        Tool::Build(i) if t.picked.is_some() => return format!("Moving {}", name(STRUCTURES[i])),
+        Tool::Build(i) => name(STRUCTURES[i]),
+        Tool::Grow(i) => {
+            let plant = if i == 0 { "Mixed".into() } else { name(FLORA[i - 1]) };
+            if t.erase || t.alternate {
+                return if i == 0 { "Uproot all plants".into() } else { format!("Uproot {plant}") };
+            }
+            plant
+        }
+        Tool::Brush(Brush::Restore) if t.tab == Tab::Paths => "Erase".into(),
+        Tool::Brush(b) => brush(b).0.into(),
+        Tool::Move => "Move".into(),
+        Tool::Copy => "Copy".into(),
+        Tool::Remove => "Remove".into(),
+    };
+    format!("{label} selected")
+}
+
+fn build_hint(t: &Tray) -> String {
+    let action = match t.tool {
+        Tool::Move => "Click a building to move it.",
+        Tool::Remove => "Click a building to remove it.",
+        Tool::Copy => "Click a building to copy it.",
+        _ if t.picked.is_some() => "Click ground to set. Esc cancels.",
+        _ => "Click ground to place. Hold to build faster.",
+    };
+    format!("{}\n{action}", selection(t))
+}
+
+fn hover_hint(t: &Tray, tile: &Tile) -> Option<String> {
+    if tile.tip.is_empty() && t.tending.is_some() {
+        return None;
+    }
+    match tile.action? {
+        Action::Page | Action::Previous => Some(format!("{} / {}", selection(t), tile.tip)),
+        Action::Tool(_) if tile.style == Style::Item && !tile.lit => Some(if tile.tip.is_empty() {
+            format!("{}\nClick to select {}", selection(t), tile.label)
+        } else {
+            format!("{} / Click for {}\n{}", selection(t), tile.label, tile.tip)
+        }),
+        Action::Tool(_) if tile.lit && tile.style == Style::Item && t.tab == Tab::Build => Some(build_hint(t)),
+        Action::Tool(_) if tile.style == Style::Item && !tile.tip.is_empty() => {
+            Some(format!("{}\n{}", selection(t), tile.tip))
+        }
+        _ if !tile.tip.is_empty() => Some(tile.tip.into()),
         _ => None,
     }
 }
-const HEIGHT: f32 = 231.;
+
+fn sculpt_hint(t: &Tray, active: Brush) -> String {
+    let action = match active {
+        Brush::Raise => "Drag to raise the ground.".into(),
+        Brush::Lower => "Drag to lower the ground.".into(),
+        Brush::Level => "Drag to match the starting height.".into(),
+        Brush::Smooth => "Drag to soften bumps.".into(),
+        Brush::Terrace => "Drag to form 2 m steps.".into(),
+        Brush::Pour if t.clay <= 0. => "Pour needs clay.".into(),
+        Brush::Scoop | Brush::Pour => {
+            let load = if t.clay > 0. && t.clay < 0.1 { "<0.1".into() } else { format!("{:.1}", t.clay) };
+            format!(
+                "{} / {load} m³ held",
+                if active == Brush::Scoop { "Scoop digs up clay" } else { "Pour raises ground" }
+            )
+        }
+        Brush::Water => "Drag to add water.".into(),
+        Brush::Spring => "Spring keeps adding water.".into(),
+        Brush::Drain => "Drain clears water and springs.".into(),
+        Brush::Restore => return "Reset ground, paths and water.".into(),
+        _ => return "Drag to sculpt. [ and ] resize.".into(),
+    };
+    match t.tool.modified(!t.alternate) {
+        Tool::Brush(other) if other != active => {
+            format!("{action}\n{} for {}", if t.alternate { "Release Shift" } else { "Shift" }, brush(other).0)
+        }
+        _ => format!("{action}\n[ and ] resize."),
+    }
+}
+
+fn single_portrait(action: Option<Action>) -> Option<&'static str> {
+    match action? {
+        Action::Tool(Tool::Build(i)) => Some(STRUCTURES[i]),
+        Action::Tool(Tool::Grow(i)) if i > 0 => Some(FLORA[i - 1]),
+        _ => None,
+    }
+}
+
 fn factor(size: Vec2) -> f32 {
     ((size.x - 12.) / WIDTH).min((size.y - 10.) / HEIGHT).clamp(0.3, 1.)
 }
+
+impl Tending {
+    fn caption(&self, held: bool) -> Option<String> {
+        if self.plants.is_empty() {
+            return None;
+        }
+        if self.dry {
+            let status = self.root.as_ref().map_or_else(
+                || "Pond plants need water".to_owned(),
+                |r| format!("{} / Dry at {}%", r.name, self.percent),
+            );
+            return Some(format!("{status}\nSculpt / Water or Spring"));
+        }
+        if let Some(drop) = self.dropped {
+            use FoodVariety::*;
+            let outcome = match drop.variety {
+                HearthAcorn => "Acorn dropped",
+                LanternPear | GoldenPeach | SunFig | Sunberry | HoneyMelon => "Fruit dropped",
+                _ => "Food dropped",
+            };
+            return Some(if self.percent == 100 {
+                format!("{outcome} / {}", if held { "Release" } else { "Esc then drag" })
+            } else {
+                format!("{outcome} / {}% / {}", self.percent, if held { "Keep holding" } else { "Hold to speed up" })
+            });
+        }
+        if let Some(root) = &self.root {
+            return Some(if self.percent < 100 {
+                format!(
+                    "{} / {}% grown\n{}",
+                    root.name,
+                    self.percent,
+                    if held { "Keep holding" } else { "Hold to tend" }
+                )
+            } else if let Some(l) = root.loose {
+                format!(
+                    "{} / Fully grown\n{} / {}",
+                    root.name,
+                    care_dock::food_name(l.variety),
+                    if held { "Release" } else { "Esc then drag" }
+                )
+            } else {
+                format!("{} / Fully grown", root.name)
+            });
+        }
+        let prefix = if self.planted == 0 { String::new() } else { format!("Planted {} / ", self.planted) };
+        Some(if self.percent == 100 {
+            format!("{prefix}{}", if held { "Grown here / Release" } else { "Fully grown here" })
+        } else {
+            format!("{prefix}{}% grown here / {}", self.percent, if held { "Keep holding" } else { "Hold to speed up" })
+        })
+    }
+}
+
+pub(super) fn interactive_layout(t: &Tray, size: Vec2, dock: Option<&care_dock::State>) -> Vec<Tile> {
+    if !t.open && dock.is_some_and(care_dock::State::picker_open) {
+        return Vec::new();
+    }
+    layout(t, size)
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(in crate::production_voxel_renderer) struct WheelInput<'w, 's> {
+    tray: Option<ResMut<'w, Tray>>,
+    ui: Option<Res<'w, bevy::ui::UiScale>>,
+    hand: Option<Res<'w, god_hand::HandInteraction>>,
+    kiln: Option<Res<'w, hearthling::ferracotta::kiln::Kiln>>,
+    studio: Option<Res<'w, StudioSession>>,
+    scroll: Local<'s, Option<(Tab, f64, f32)>>,
+}
+
+impl WheelInput<'_, '_> {
+    pub(in crate::production_voxel_renderer) fn capture(
+        &mut self,
+        window: &Window,
+        dock: Option<&care_dock::State>,
+        lines: f32,
+        pixel: bool,
+    ) -> bool {
+        let (Some(t), Some(at)) = (self.tray.as_deref_mut(), window.cursor_position()) else { return false };
+        if self.hand.as_ref().is_some_and(|h| h.held.is_some())
+            || self.kiln.as_ref().is_some_and(|k| k.active())
+            || self.studio.as_deref().is_some_and(StudioSession::is_open)
+        {
+            return false;
+        }
+        let scale = self.ui.as_ref().map_or(1., |s| s.0);
+        let layout = interactive_layout(t, window.size() / scale, dock);
+        let hit = |b: &Tile| b.rect.contains(at / scale);
+        let previous = self.scroll.take();
+        if !layout.iter().any(|b| b.style == Style::CardRow && hit(b))
+            || pages(t.tab) == 1
+            || !lines.is_finite()
+            || !t.wheel_idle
+        {
+            return layout.iter().any(hit);
+        }
+        if pixel || lines.abs() < 1. {
+            let now = t.last_update.unwrap_or_default();
+            let prior = previous
+                .filter(|&(tab, last, sum)| tab == t.tab && now - last < 0.2 && sum.signum() == lines.signum())
+                .map_or(0., |(_, _, s)| s);
+            let sum = (prior + lines).clamp(-1., 1.);
+            *self.scroll = Some((t.tab, now, sum));
+            if prior.abs() == 1. || sum.abs() < 1. {
+                return true;
+            }
+        }
+        t.act(if lines > 0. { Action::Previous } else { Action::Page });
+        true
+    }
+}
+
+impl Tray {
+    fn picture_extension(&self) -> f32 {
+        if matches!(self.tab, Tab::Build | Tab::Grow) {
+            44.
+        } else {
+            0.
+        }
+    }
+    pub(in crate::production_voxel_renderer) fn open_origin(&self, size: Vec2) -> Option<Vec2> {
+        self.open.then(|| {
+            let s = factor(size);
+            Vec2::new((size.x - WIDTH * s) * 0.5, size.y - (187. + self.picture_extension()) * s - 12.)
+        })
+    }
+}
+
+fn card_tip(icon: &str, tab: Tab) -> &'static str {
+    match icon {
+        "hearth_pavilion" => "Shelter with a warm hearth.",
+        "studio" => "Place a Studio to shape clay balls",
+        "wind_chime_arch" => "Roll a ball into the arch to ring it.",
+        "wooden_bridge" => "For a crossing, set both ends on land.",
+        "woven_nest_bed" => "A warm nest shelters a clay ball.",
+        "camp_lantern" => "Warms nearby creatures at dusk and night.",
+        "singing_stone_plate" => "Lead a creature onto it to play a note.",
+        "rope_swing" => "Roll a ball into the swing.",
+        "egg_incubator_cradle" => "Place a Kiln to awaken a creature",
+        "mixed" => "Picks a random plant for each spot.",
+        "Ramp" => "Click two ends to grade the ground between them.",
+        "erase" if tab == Tab::Paths => "Remove only the path. Keep slopes and water.",
+        "erase" => "Reset the ground, paths and water here.",
+        "Brick" | "Stone" => "Laying this path clears plants and small rocks.",
+        "hearth_oak" => "Mature oaks can drop hearth acorns.",
+        "highland_pine" => "Mature pines can drop pine nuts.",
+        "lantern_pear_tree" => "Mature trees can drop lantern pears.",
+        "golden_peach_tree" => "Mature trees can drop golden peaches.",
+        "sun_fig_tree" => "Mature trees can drop sun figs.",
+        "sunberry_bush" => "Grown bushes can drop sunberries.",
+        "honey_melon_vine" => "Grown vines can drop honey melons.",
+        "sweet_root_tuft" => "Grown tufts can drop sweet roots.",
+        "salve_moss_cushion" => "Grown cushions can drop salve moss.",
+        "meadow_seed_grass" => "Grown grass can drop meadow seeds.",
+        "lotus_pad_bloom" => "Plant in water for lotus bulbs.",
+        "marsh_reeds" => "Plant in water.",
+        _ => "",
+    }
+}
+
 pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     use Style::*;
-    if !t.open {
+    let Some(origin) = t.open_origin(size) else {
+        let (mut label, extra) = match t.toggle_key {
+            "Unbound" => ("Shaper".to_owned(), 0.),
+            key => (format!("Shaper    {key}"), 8. * key.len().saturating_sub(2) as f32),
+        };
+        let mut rect = Rect::new(size.x - 146. - extra, size.y - 141., size.x - 20., size.y - 105.);
+        for panel in t.readings.into_iter().flatten() {
+            if rect.intersect(panel).is_empty() {
+                continue;
+            }
+            rect.min.x = panel.max.x + 8.;
+            if rect.width() < 36. {
+                let y = t.readings.into_iter().flatten().map(|r| r.min.y).fold(rect.min.y, f32::min) - 8.;
+                if y < 104. {
+                    return Vec::new();
+                }
+                rect = Rect::new(size.x - 146. - extra, y - 36., size.x - 20., y);
+                break;
+            }
+            label = if rect.width() >= 94. {
+                "Shaper".to_owned()
+            } else if t.toggle_key != "Unbound" && rect.width() >= 44. + t.toggle_key.len() as f32 * 8. {
+                t.toggle_key.to_owned()
+            } else {
+                rect.min.x = rect.max.x - 36.;
+                String::new()
+            };
+        }
         return vec![Tile {
-            rect: Rect::new(size.x - 146., size.y - 141., size.x - 20., size.y - 105.),
+            rect,
             action: Some(Action::Toggle),
             style: Round,
-            label: "Shaper    F9".into(),
+            label,
             icon: "mountain",
             lit: false,
             tip: "",
         }];
-    }
-    let scale = factor(size);
-    let extra = if matches!(t.tab, Tab::Build | Tab::Grow) { 44. } else { 0. };
-    let origin = Vec2::new((size.x - WIDTH * scale) * 0.5, size.y - (187. + extra) * scale - 12.);
+    };
+    let (scale, extra) = (factor(size), t.picture_extension());
     let mut tiles = vec![];
     let mut add = |x, y, w, h, style, label: &str, icon, action, lit, tip| {
+        let (top, height) = (if y >= 138. { y + extra } else { y }, if y == 53. || y == 60. { h + extra } else { h });
         tiles.push(Tile {
-            rect: {
-                let top = if y >= 138. { y + extra } else { y };
-                let height = if y == 53. || y == 60. { h + extra } else { h };
-                Rect::from_corners(origin + Vec2::new(x, top) * scale, origin + Vec2::new(x + w, top + height) * scale)
-            },
+            rect: Rect::from_corners(
+                origin + Vec2::new(x, top) * scale,
+                origin + Vec2::new(x + w, top + height) * scale,
+            ),
             action,
             style,
             label: label.into(),
             lit,
             icon,
             tip,
-        })
+        });
     };
     add(0., 0., 46., 46., Round, "", "undo", Some(Action::Undo), false, "Undo   Ctrl+Z");
     add(54., 0., 46., 46., Round, "", "redo", Some(Action::Redo), false, "Redo   Ctrl+Y");
@@ -156,7 +466,7 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     {
         add(128. + 117. * i as f32, 5., 113., 36., Mode, label, icon, Some(Action::Tab(tab)), t.tab == tab, "");
     }
-    add(674., 0., 46., 46., Round, "", "close", Some(Action::Toggle), false, "Close Shaper   F9");
+    add(674., 0., 46., 46., Round, "", "close", Some(Action::Toggle), false, "Close Shaper");
     let page_count = pages(t.tab);
     let mut items = vec![];
     for i in t.page * 6..t.page * 6 + 6 {
@@ -172,15 +482,15 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             }
             Tab::Paths | Tab::Sculpt => {
                 let Some(&b) = (if t.tab == Tab::Paths { PATHS } else { EARTH }).get(i) else { break };
-                let (label, icon) = brush(b);
+                let (label, icon) =
+                    if t.tab == Tab::Paths && b == Brush::Restore { ("Erase", "erase") } else { brush(b) };
                 (label.into(), icon, Tool::Brush(b))
             }
         };
         items.push(item);
     }
     let width = if page_count > 1 { 720. } else { 564. };
-    let x = (WIDTH - width) * 0.5;
-    add(x, 53., width, 78., Panel, "", "", None, false, "");
+    add((WIDTH - width) * 0.5, 53., width, 78., CardRow, "", "", None, false, "");
     if page_count > 1 {
         add(6., 60., 40., 64., Button, "", "back", Some(Action::Previous), false, "Previous page");
         add(674., 60., 40., 64., Button, "", "next", Some(Action::Page), false, "Next page");
@@ -188,11 +498,6 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
     }
     let start = (WIDTH - items.len() as f32 * 104.) * 0.5;
     for (i, (label, icon, tool)) in items.into_iter().enumerate() {
-        let tip = match icon {
-            "studio" => "Open Ferracotta or edit a clay ball",
-            "egg_incubator_cradle" => "Load a clay ball and fire it",
-            _ => "",
-        };
         add(
             start + i as f32 * 104. + 2.,
             60.,
@@ -203,16 +508,44 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             icon,
             Some(Action::Tool(tool)),
             tool == t.tool,
-            tip,
+            card_tip(icon, t.tab),
         );
     }
     let hint = match t.tab {
-        Tab::Build => "Click to place. Hold to fire.".into(),
-        Tab::Paths => "Drag to lay a path. Shift to restore.".into(),
-        Tab::Grow => "Hold to grow. Shift to uproot.".into(),
-        Tab::Sculpt => match t.tool {
-            Tool::Brush(Brush::Scoop | Brush::Pour) => format!("Clay in hand   {:.1} m³", t.clay),
-            Tool::Brush(Brush::Ramp) => "Select both ends of the ramp.".into(),
+        Tab::Build => build_hint(t),
+        Tab::Paths if t.tool == Tool::Brush(Brush::Restore) => "Erase paths. Slopes and water stay.".into(),
+        Tab::Paths if t.alternate => "Erase paths. Release Shift to lay a path.".into(),
+        Tab::Paths => "Drag to lay a path. Shift erases paths.".into(),
+        Tab::Grow => {
+            let kind = match t.tool {
+                Tool::Grow(i) if i > 0 => FLORA[i - 1],
+                _ => "mixed",
+            };
+            if t.erase || t.alternate {
+                format!(
+                    "Uproot {}   /   Drag to remove",
+                    if kind == "mixed" { "all plants".into() } else { name(kind) }
+                )
+            } else {
+                let site = if matches!(kind, "marsh_reeds" | "lotus_pad_bloom") { " in water" } else { "" };
+                format!("Click to plant{site}. Hold to speed growth.\n{}   /   Shift to uproot", name(kind))
+            }
+        }
+        Tab::Sculpt => match t.tool.modified(t.alternate) {
+            Tool::Brush(Brush::Ramp) => match (t.ramp, t.pointer) {
+                (None, _) => "Click where the ramp starts.".into(),
+                (Some(start), Some(end)) if start.xz() != end.xz() => {
+                    let change = end.y - start.y;
+                    let grade = if change.abs() < 0.05 {
+                        "Level".to_owned()
+                    } else {
+                        format!("{} {:.1} m", if change < 0. { "Down" } else { "Up" }, change.abs())
+                    };
+                    format!("{grade}   /   Click to finish\nEsc cancels the ramp")
+                }
+                _ => "Click the other end. Esc cancels.".into(),
+            },
+            Tool::Brush(b) => sculpt_hint(t, b),
             _ => "Drag to sculpt. [ and ] resize.".into(),
         },
     };
@@ -233,14 +566,28 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
         {
             add(7. + i as f32 * 43., 144., if i == 7 { 65. } else { 39. }, 37., Button, label, icon, Some(a), lit, tip);
         }
+    } else if t.tab == Tab::Paths || t.tool == Tool::Brush(Brush::Restore) {
+        add(8., 146., 76., 33., Caption, "Width", "", None, false, "");
+        add(84., 146., 33., 33., Button, "", "minus", Some(Action::Radius(-1.)), false, WIDTH_TIP);
+        add(117., 146., 76., 33., Caption, &format!("{:.1} m", 2. * t.radius), "", None, false, "");
+        add(193., 146., 33., 33., Button, "", "plus", Some(Action::Radius(1.)), false, WIDTH_TIP);
+        add(246., 144., 148., 37., Button, "Snap to grid", "all_parts", Some(Action::Grid), t.grid, "Snap to grid   G");
     } else {
         let grow = t.tab == Tab::Grow;
         for (x, caption, down, up) in [
-            (7., format!("{:.1} m", t.radius), Action::Radius(-1.), Action::Radius(1.)),
+            (7., format!("{:.1} m", 2. * t.radius), Action::Radius(-1.), Action::Radius(1.)),
             (139., format!("{:.0}%", 100. * t.power), Action::Power(-1.), Action::Power(1.)),
         ] {
+            if matches!(down, Action::Power(_)) && t.tool == Tool::Brush(Brush::Ramp) {
+                let span = t
+                    .ramp
+                    .zip(t.pointer)
+                    .map_or_else(|| "Two clicks".to_owned(), |(a, b)| format!("Span {:.1} m", a.xz().distance(b.xz())));
+                add(x, 146., 122., 33., Caption, &span, "", None, false, "");
+                continue;
+            }
             let tip = if x < 10. {
-                "Brush radius   [  ]"
+                WIDTH_TIP
             } else if grow {
                 "Plant density"
             } else {
@@ -251,7 +598,18 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
             add(x + 91., 146., 31., 33., Button, "", "plus", Some(up), false, tip);
         }
         if grow {
-            add(266., 144., 87., 37., Button, "Uproot", "", Some(Action::Erase), t.erase, "Remove plants");
+            add(
+                266.,
+                144.,
+                87.,
+                37.,
+                Button,
+                "Uproot",
+                "",
+                Some(Action::Erase),
+                t.erase || t.alternate,
+                "Toggle uprooting or hold Shift.",
+            );
         } else {
             add(
                 266.,
@@ -268,45 +626,83 @@ pub(super) fn layout(t: &Tray, size: Vec2) -> Vec<Tile> {
         }
         add(358., 144., 39., 37., Button, "", "all_parts", Some(Action::Grid), t.grid, "Snap to grid   G");
     }
-    let message = if t.status.is_empty() { hint } else { t.status.clone() };
-    add(404., 143., 306., 39., Hint, &message, "", None, false, "");
+    let message = t.tending.as_ref().and_then(|g| g.caption(t.down)).unwrap_or_else(|| {
+        let pending_path = (t.down || t.release.is_some()) && path_noop(&t.status);
+        if t.picked.is_some()
+            && matches!(t.tool, Tool::Build(_))
+            && matches!(t.preview, Some((_, false)))
+            && !t.status.is_empty()
+        {
+            format!("{}\n{}", selection(t), t.status)
+        } else if !t.status.is_empty() && !pending_path {
+            t.status.clone()
+        } else if t.down && t.tend_only {
+            "Release to finish tending".into()
+        } else {
+            hint
+        }
+    });
+    let dropped = t.tending.as_ref().and_then(Tending::landing).is_some();
+    add(404., 143., 306., 39., Hint, &message, "", None, dropped, "");
     tiles
 }
 
 #[derive(Resource, Default)]
-struct Display {
-    portraits: std::collections::BTreeMap<&'static str, Handle<Image>>,
+pub(super) struct Display {
+    pub(super) portraits: std::collections::BTreeMap<&'static str, Handle<Image>>,
     icons: std::collections::BTreeMap<&'static str, Handle<Image>>,
     root: Option<Entity>,
-    tiles: Vec<Tile>,
+    landing: Option<Landing>,
+    pub(super) tiles: Vec<Tile>,
+    pub(super) dock_top: Option<f32>,
     hover: Option<usize>,
 }
+
 pub(super) fn draw(world: &mut World) {
     let Some(win) = world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next() else { return };
     let visible = world.get_resource::<creature_grounding::SelectedTerrain>().is_some_and(|t| island::is_v2(&t.0))
         && !world.get_resource::<hearthling::ferracotta::kiln::Kiln>().is_some_and(|w| w.active())
         && !world.get_resource::<StudioSession>().is_some_and(StudioSession::is_open)
+        && !world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some())
         && !world.get_resource::<menu::MenuState>().is_some_and(menu::captures_input_state);
     let ui = world.get_resource::<bevy::ui::UiScale>().map_or(1., |s| s.0);
-    let size = win.size() / ui;
-    let t = world.resource::<Tray>();
-    let scale = if t.open { factor(size) } else { 1. };
-    let mut tiles = if visible { layout(t, size) } else { vec![] };
-    let hover =
-        win.cursor_position().and_then(|p| tiles.iter().rposition(|b| b.rect.contains(p / ui) && b.action.is_some()));
-    if let Some(tip) = hover.map(|i| tiles[i].tip).filter(|tip| !tip.is_empty()) {
-        if let Some(h) = tiles.iter_mut().find(|b| b.style == Style::Hint) {
-            h.label = tip.into();
+    let (size, cursor) = (win.size() / ui, win.cursor_position());
+    if world.resource::<Tray>().landing().is_some_and(|drop| !visible || !landing::available(world, drop)) {
+        let mut t = world.resource_mut::<Tray>();
+        t.handoff = None;
+        if let Some(g) = &mut t.tending {
+            g.dropped = None;
+            if let Some(root) = &mut g.root {
+                root.loose = None;
+            }
         }
     }
-    if world.get_resource::<Display>().is_some_and(|d| d.tiles == tiles && d.hover == hover)
+    let t = world.resource::<Tray>();
+    let scale = if t.open { factor(size) } else { 1. };
+    let mut tiles = if visible { interactive_layout(t, size, world.get_resource()) } else { vec![] };
+    let hover = cursor.and_then(|p| tiles.iter().rposition(|b| b.rect.contains(p / ui) && b.action.is_some()));
+    if let Some(tip) = hover.and_then(|i| hover_hint(t, &tiles[i])) {
+        if let Some(h) = tiles.iter_mut().find(|b| b.style == Style::Hint) {
+            (h.label, h.lit) = (tip, false);
+        }
+    }
+    let landing = if t.open {
+        t.tending
+            .as_ref()
+            .and_then(Tending::landing)
+            .filter(|_| t.tab == Tab::Grow && !t.block && tiles.iter().any(|b| b.style == Style::Hint && b.lit))
+    } else {
+        t.landing()
+    };
+    let dock_top = (!t.open && landing.is_some()).then(|| care_dock::occupied_top(world, size));
+    if world
+        .get_resource::<Display>()
+        .is_some_and(|d| d.tiles == tiles && d.hover == hover && d.landing == landing && d.dock_top == dock_top)
         || (!visible && !world.contains_resource::<Display>())
     {
         return;
     }
     let mut d = world.remove_resource::<Display>().unwrap_or_default();
-    // Hold the catalog while the island is open. Loading on page changes
-    // could leave empty cards and the Pavilion shares a name with a tab icon.
     if d.portraits.is_empty() {
         let server = world.resource::<AssetServer>();
         for &kind in STRUCTURES.iter().chain(FLORA) {
@@ -328,14 +724,16 @@ pub(super) fn draw(world: &mut World) {
             ))
             .id();
         d.root = Some(root);
+        if let Some(drop) = landing {
+            landing::spawn(world, root, drop);
+        }
         for (i, b) in tiles.iter().enumerate() {
             use Style::*;
-            let hot = hover == Some(i);
-            let raised = matches!(b.style, Panel | Round);
-            let flat = matches!(b.style, Caption | Hint);
-            let edge = if b.lit || hot {
+            let (hot, raised, flat) =
+                (hover == Some(i), matches!(b.style, Panel | CardRow | Round), matches!(b.style, Caption | Hint));
+            let edge = if b.lit || (hot && b.style != Item) {
                 p.accent
-            } else if raised {
+            } else if raised || hot {
                 p.rim
             } else {
                 p.border
@@ -358,7 +756,7 @@ pub(super) fn draw(world: &mut World) {
             });
             let radius = match b.style {
                 Round => 24.,
-                Panel => 16.,
+                Panel | CardRow => 16.,
                 _ => 7.,
             };
             let mut entity = world.spawn((
@@ -389,7 +787,7 @@ pub(super) fn draw(world: &mut World) {
                     )),
                 ));
             }
-            if b.lit {
+            if b.lit && !flat {
                 entity.insert(BoxShadow::new(
                     rgb(p.accent).with_alpha(f32::from(p.glow) / 255.),
                     px(0),
@@ -407,29 +805,61 @@ pub(super) fn draw(world: &mut World) {
                 ));
             }
             let node = entity.id();
-            if !b.icon.is_empty() {
-                let model = portrait(b.action);
+            if b.action == Some(Action::Tool(Tool::Grow(0))) {
+                let frame = world
+                    .spawn((
+                        Node {
+                            width: px(PORTRAIT_SIZE.x * scale),
+                            height: px(PORTRAIT_SIZE.y * scale),
+                            overflow: Overflow::clip(),
+                            ..default()
+                        },
+                        Pickable::IGNORE,
+                        ChildOf(node),
+                    ))
+                    .id();
+                for (kind, center, top, height) in MIXED {
+                    let w = height * PORTRAIT_SIZE.x / PORTRAIT_SIZE.y;
+                    world.spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px((center - w * 0.5) * scale),
+                            top: px(top * scale),
+                            width: px(w * scale),
+                            height: px(height * scale),
+                            ..default()
+                        },
+                        ImageNode::new(d.portraits[kind].clone()),
+                        Pickable::IGNORE,
+                        ChildOf(frame),
+                    ));
+                }
+            } else if !b.icon.is_empty() {
+                let model = single_portrait(b.action);
                 let handle = if let Some(kind) = model {
                     &d.portraits[kind]
                 } else {
                     d.icons
                         .entry(b.icon)
-                        .or_insert_with(|| world.resource_mut::<Assets<Image>>().add(icons::image(b.icon)))
+                        .or_insert_with(|| world.resource_mut::<Assets<Image>>().add(icon_image(b.icon)))
                 };
                 let h = scale
                     * match b.style {
-                        Item if model.is_some() => 76.,
+                        Item if model.is_some() => PORTRAIT_SIZE.y,
                         Item => 33.,
                         Round if b.label.is_empty() => 23.,
                         Button => 19.,
                         _ => 21.,
                     };
-                let flip_x = matches!(b.action,Some(Action::Turn(d))if d<0.);
                 world.spawn((
-                    Node { width: px(if model.is_some() { 1.25 * h } else { h }), height: px(h), ..default() },
+                    Node {
+                        width: px(if model.is_some() { PORTRAIT_SIZE.x * scale } else { h }),
+                        height: px(h),
+                        ..default()
+                    },
                     ImageNode {
                         color: if model.is_some() { Color::WHITE } else { color },
-                        flip_x,
+                        flip_x: matches!(b.action, Some(Action::Turn(d)) if d < 0.),
                         ..ImageNode::new(handle.clone())
                     },
                     Pickable::IGNORE,
@@ -455,39 +885,6 @@ pub(super) fn draw(world: &mut World) {
             }
         }
     }
-    d.tiles = tiles;
-    d.hover = hover;
+    (d.landing, d.dock_top, d.tiles, d.hover) = (landing, dock_top, tiles, hover);
     world.insert_resource(d);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn menu_names_and_icons_match_each_tool() {
-        let mut t = Tray::default();
-        t.act(Action::Toggle);
-        assert_eq!(name("egg_incubator_cradle"), "Kiln");
-        assert_eq!(name("studio"), "Studio");
-        assert_eq!(brush(Brush::Soil).0, "Brick");
-        for tab in [Tab::Build, Tab::Paths, Tab::Sculpt, Tab::Grow] {
-            t.act(Action::Tab(tab));
-            t.act(Action::Previous);
-            assert_eq!(t.page, pages(tab) - 1);
-            for _ in 0..pages(tab) {
-                let list = layout(&t, Vec2::new(1024., 720.));
-                for b in list.iter().filter(|b| !b.icon.is_empty()) {
-                    if let Some(kind) = portrait(b.action) {
-                        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                            .join(format!("assets/care/shaper/{kind}.png"));
-                        assert!(path.is_file(), "{}", path.display());
-                        continue;
-                    }
-                    let img = icons::image(b.icon);
-                    assert!(img.data.unwrap().chunks_exact(4).any(|c| c[3] > 0), "{}", b.icon);
-                }
-                t.act(Action::Page);
-            }
-        }
-    }
 }

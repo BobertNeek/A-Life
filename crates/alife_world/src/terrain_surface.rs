@@ -1,8 +1,8 @@
 //! Immutable Y-up terrain shared by physical movement and graphical presentation.
 //! The baked samples come from the same vertices as the visible near terrain.
-use alife_core::{ScaffoldContractError, Vec3f};
+use alife_core::{ContractError, Vec3f};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) const CELL: f32 = 10.0;
 
@@ -64,14 +64,17 @@ mod tests {
             flood: Default::default(),
             digest: 0,
             water_level: Some(0.0),
-            heights: vec![0.0, 2.0, 4.0, 10.0],
-            obstacles: vec![],
-            cells: HashMap::new(),
+            heights: Arc::new(vec![0.0, 2.0, 4.0, 10.0]),
+            obstacles: Arc::new(vec![]),
+            cells: Arc::new(HashMap::new()),
         };
         assert_eq!(fixture.height(0.75, 0.25), Some(3.5));
         assert_eq!(fixture.height(0.25, 0.75), Some(4.5));
+        assert_eq!(fixture.height_only(0.75, 0.25), Some(3.5));
+        assert_eq!(fixture.height_only(0.25, 0.75), Some(4.5));
         for (x, z) in [(32.0, 70.0), (-200.3, -301.7), (190.8, -410.1)] {
-            let h = s.height(x, z).unwrap();
+            let h = s.height_only(x, z).unwrap();
+            assert_eq!(Some(h), s.sample(x, z).map(|p| p.0));
             let hit = s.ray_hit(Vec3f::new(x, 200.0, z), Vec3f::new(0.0, -1.0, 0.0), 300.0).unwrap();
             assert!((hit.y - h).abs() < 0.001);
         }
@@ -112,28 +115,25 @@ mod tests {
             flood: Default::default(),
             digest: 0,
             water_level: Some(0.0),
-            heights: vec![1.0; 4],
-            obstacles: vec![[4.95, 0.0, 5.05, 10.0, 1.0, 4.0]],
-            cells: HashMap::from([((0, 0), vec![0])]),
+            heights: Arc::new(vec![1.0; 4]),
+            obstacles: Arc::new(vec![[4.95, 0.0, 5.05, 10.0, 1.0, 4.0]]),
+            cells: Arc::new(HashMap::from([((0, 0), vec![0])])),
         };
         assert!(s.walkable(1.0, 1.0) && s.walkable(9.0, 1.0));
         assert!(s.resolve_move(Vec3f::new(1.0, 1.0, 1.0), Vec3f::new(9.0, 1.0, 1.0)).is_none());
-        s.obstacles.clear();
-        s.cells.clear();
-        s.heights.fill(-1.0);
+        s.obstacles = Default::default();
+        s.cells = Default::default();
+        s.heights = Arc::new(vec![-1.0; 4]);
         assert!(!s.walkable(1.0, 1.0));
-        s.heights = vec![1.0, 15.0, 1.0, 15.0];
+        s.heights = Arc::new(vec![1.0, 15.0, 1.0, 15.0]);
         assert!(!s.walkable(1.0, 1.0));
     }
 }
 
 impl TerrainBinding {
     /// Check the identity format. `WorldTerrain::restore` also verifies its data.
-    pub fn validate(self) -> Result<(), ScaffoldContractError> {
-        if self.version != 2 || self.digest == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+    pub fn validate(self) -> alife_core::ContractResult<()> {
+        alife_core::reject_if(self.version != 2 || self.digest == 0, ContractError::InvalidId)
     }
 }
 
@@ -145,32 +145,36 @@ pub struct TerrainSurface {
     pub origin_z: f32,
     pub spacing: f32,
     pub digest: u64,
-    pub(crate) relief: std::sync::Arc<crate::shaping::Relief>,
-    pub(crate) flood: std::sync::Arc<crate::shaping::Water>,
-    pub(crate) heights: Vec<f32>,
-    pub(crate) obstacles: Vec<[f32; 6]>,
-    pub(crate) cells: HashMap<(i32, i32), Vec<usize>>,
+    pub(crate) relief: Arc<crate::shaping::Relief>,
+    pub(crate) flood: Arc<crate::shaping::Water>,
+    // Installing relief or water may fork the surface while an older frame still owns it.
+    // Share the immutable bake across those versions, keeping snapshots independently owned.
+    pub(crate) heights: Arc<Vec<f32>>,
+    pub(crate) obstacles: Arc<Vec<[f32; 6]>>,
+    pub(crate) cells: Arc<HashMap<(i32, i32), Vec<usize>>>,
     pub(crate) water_level: Option<f32>,
 }
 
 impl TerrainSurface {
+    /// Fast height-only query matching `sample(x, z).map(|p| p.0)` bit-for-bit
+    /// without computing surface normal/gradient divisions.
+    pub fn height_only(&self, x: f32, z: f32) -> Option<f32> {
+        let ground = self.shaped_height_only(x, z)?;
+        Some(self.bridge_deck_height(x, z).filter(|&y| y > ground).unwrap_or(ground))
+    }
     pub fn height(&self, x: f32, z: f32) -> Option<f32> {
-        self.sample(x, z).map(|p| p.0)
+        self.height_only(x, z)
     }
     /// Height and surface gradient on the exact near-mesh triangle diagonal.
     pub fn sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
-        let ground = self.bed_sample(x, z)?;
+        let ground = self.shaped_sample(x, z)?;
         Some(self.bridge_deck(x, z).filter(|(y, _)| *y > ground.0).unwrap_or(ground))
     }
-
     /// Bare heightfield, including the river bed under the authored deck.
     pub fn bed_height(&self, x: f32, z: f32) -> Option<f32> {
-        self.bed_sample(x, z).map(|p| p.0)
+        self.shaped_height_only(x, z)
     }
-    fn bed_sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
-        self.shaped_sample(x, z)
-    }
-    pub(crate) fn base_sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
+    fn grid_uv(&self, x: f32, z: f32) -> Option<(f32, f32)> {
         let max_u = (self.width - 1) as f32;
         let max_v = (self.depth - 1) as f32;
         if !x.is_finite()
@@ -182,13 +186,34 @@ impl TerrainSurface {
         {
             return None;
         }
-        // A real mesh edge can normalize slightly beyond its last grid index.
-        let u = ((x - self.origin_x) / self.spacing).clamp(0.0, max_u);
-        let v = ((z - self.origin_z) / self.spacing).clamp(0.0, max_v);
+        Some((
+            ((x - self.origin_x) / self.spacing).clamp(0.0, max_u),
+            ((z - self.origin_z) / self.spacing).clamp(0.0, max_v),
+        ))
+    }
+    pub(crate) fn base_height_only(&self, x: f32, z: f32) -> Option<f32> {
+        let (u, v) = self.grid_uv(x, z)?;
+        Some(self.sample_grid_height(u, v))
+    }
+    pub(crate) fn base_sample(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
+        let (u, v) = self.grid_uv(x, z)?;
         Some(self.sample_grid(u, v))
     }
     pub(crate) fn has_sanctuary_bridge(&self) -> bool {
         self.digest == crate::island::ISLAND_V2_DIGEST
+    }
+    fn bridge_deck_height(&self, x: f32, z: f32) -> Option<f32> {
+        if self.relief.replace_bridge {
+            return self.relief.bridges.iter().filter_map(|span| span.deck_height(self, x, z)).max_by(f32::total_cmp);
+        }
+        let [cx, cz] = crate::sanctuary::BRIDGE_XZ;
+        if !self.has_sanctuary_bridge() || (x - cx).abs() > 11.0001 || (z - cz).abs() > 1.1501 {
+            return None;
+        }
+        let west = self.bed_height(cx - 11., z)?;
+        let east = self.bed_height(cx + 11., z)?;
+        let t = ((x - cx + 11.) / 22.).clamp(0., 1.);
+        Some((1. - t) * west + t * east + 0.055 + 2.78 * t * (1. - t))
     }
     fn bridge_deck(&self, x: f32, z: f32) -> Option<(f32, [f32; 2])> {
         if self.relief.replace_bridge {
@@ -203,14 +228,27 @@ impl TerrainSurface {
         if !self.has_sanctuary_bridge() || (x - cx).abs() > 11.0001 || (z - cz).abs() > 1.1501 {
             return None;
         }
-        let (west, gw) = self.bed_sample(cx - 11., z)?;
-        let (east, ge) = self.bed_sample(cx + 11., z)?;
+        let (west, gw) = self.shaped_sample(cx - 11., z)?;
+        let (east, ge) = self.shaped_sample(cx + 11., z)?;
         let t = ((x - cx + 11.) / 22.).clamp(0., 1.);
-        // The GLB deck is pegged to both banks and rises along this same arch.
         Some((
             (1. - t) * west + t * east + 0.055 + 2.78 * t * (1. - t),
             [(east - west + 2.78 * (1. - 2. * t)) / 22., (1. - t) * gw[1] + t * ge[1]],
         ))
+    }
+    #[inline]
+    fn sample_grid_height(&self, u: f32, v: f32) -> f32 {
+        let i = (u.floor() as usize).min(self.width - 2);
+        let j = (v.floor() as usize).min(self.depth - 2);
+        let (u, v) = (u - i as f32, v - j as f32);
+        let k = j * self.width + i;
+        let (a, b, c, d) =
+            (self.heights[k], self.heights[k + 1], self.heights[k + self.width + 1], self.heights[k + self.width]);
+        if v >= u {
+            a * (1.0 - v) + d * (v - u) + c * u
+        } else {
+            a * (1.0 - u) + b * (u - v) + c * v
+        }
     }
     fn sample_grid(&self, u: f32, v: f32) -> (f32, [f32; 2]) {
         let i = (u.floor() as usize).min(self.width - 2);
@@ -224,6 +262,16 @@ impl TerrainSurface {
         } else {
             (a * (1.0 - u) + b * (u - v) + c * v, [(b - a) / self.spacing, (c - b) / self.spacing])
         }
+    }
+    fn obstacle_cell_range(&self, min_x: f32, max_x: f32, min_z: f32, max_z: f32) -> Option<(i32, i32, i32, i32, i64)> {
+        if !min_x.is_finite() || !max_x.is_finite() || !min_z.is_finite() || !max_z.is_finite() || self.cells.is_empty()
+        {
+            return None;
+        }
+        let (cx0, cx1) = ((min_x / CELL).floor() as i32, (max_x / CELL).floor() as i32);
+        let (cz0, cz1) = ((min_z / CELL).floor() as i32, (max_z / CELL).floor() as i32);
+        let span = (i64::from(cx1) - i64::from(cx0) + 1).saturating_mul(i64::from(cz1) - i64::from(cz0) + 1);
+        (span > 0 && span <= 64).then_some((cx0, cx1, cz0, cz1, span))
     }
     pub fn obstacle_at(&self, x: f32, z: f32, radius: f32) -> bool {
         // Search every cell touched by this body's clearance, not a baked radius.
@@ -256,36 +304,14 @@ impl TerrainSurface {
         if self.obstacles.is_empty() {
             return;
         }
-        if !min_x.is_finite() || !max_x.is_finite() || !min_z.is_finite() || !max_z.is_finite() || self.cells.is_empty()
-        {
-            for &b in &self.obstacles {
-                if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z {
-                    out.push(b);
-                }
-            }
+        let overlaps = |b: [f32; 6]| b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z;
+        let Some((cx0, cx1, cz0, cz1, span)) = self.obstacle_cell_range(min_x, max_x, min_z, max_z) else {
+            out.extend(self.obstacles.iter().copied().filter(|&b| overlaps(b)));
             return;
-        }
-        let cx0 = (min_x / CELL).floor() as i32;
-        let cx1 = (max_x / CELL).floor() as i32;
-        let cz0 = (min_z / CELL).floor() as i32;
-        let cz1 = (max_z / CELL).floor() as i32;
-        let span = (i64::from(cx1) - i64::from(cx0) + 1).saturating_mul(i64::from(cz1) - i64::from(cz0) + 1);
-        if span <= 0 || span > 64 {
-            for &b in &self.obstacles {
-                if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z {
-                    out.push(b);
-                }
-            }
-            return;
-        }
+        };
         if span == 1 {
             if let Some(rows) = self.cells.get(&(cx0, cz0)) {
-                for &i in rows {
-                    let b = self.obstacles[i];
-                    if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z {
-                        out.push(b);
-                    }
-                }
+                out.extend(rows.iter().map(|&i| self.obstacles[i]).filter(|&b| overlaps(b)));
             }
             return;
         }
@@ -299,12 +325,7 @@ impl TerrainSurface {
         }
         indices.sort_unstable();
         indices.dedup();
-        for i in indices {
-            let b = self.obstacles[i];
-            if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z {
-                out.push(b);
-            }
-        }
+        out.extend(indices.into_iter().map(|i| self.obstacles[i]).filter(|&b| overlaps(b)));
     }
     pub(crate) fn any_obstacle_in_aabb_matching(
         &self,
@@ -317,34 +338,15 @@ impl TerrainSurface {
         if self.obstacles.is_empty() {
             return false;
         }
-        if !min_x.is_finite() || !max_x.is_finite() || !min_z.is_finite() || !max_z.is_finite() || self.cells.is_empty()
-        {
-            return self
-                .obstacles
-                .iter()
-                .copied()
-                .any(|b| b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z && predicate(b));
-        }
-        let cx0 = (min_x / CELL).floor() as i32;
-        let cx1 = (max_x / CELL).floor() as i32;
-        let cz0 = (min_z / CELL).floor() as i32;
-        let cz1 = (max_z / CELL).floor() as i32;
-        let span = (i64::from(cx1) - i64::from(cx0) + 1).saturating_mul(i64::from(cz1) - i64::from(cz0) + 1);
-        if span <= 0 || span > 64 {
-            return self
-                .obstacles
-                .iter()
-                .copied()
-                .any(|b| b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z && predicate(b));
-        }
+        let overlaps = |b: [f32; 6]| b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z;
+        let Some((cx0, cx1, cz0, cz1, _)) = self.obstacle_cell_range(min_x, max_x, min_z, max_z) else {
+            return self.obstacles.iter().copied().any(|b| overlaps(b) && predicate(b));
+        };
         for cz in cz0..=cz1 {
             for cx in cx0..=cx1 {
                 if let Some(rows) = self.cells.get(&(cx, cz)) {
-                    for &i in rows {
-                        let b = self.obstacles[i];
-                        if b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z && predicate(b) {
-                            return true;
-                        }
+                    if rows.iter().map(|&i| self.obstacles[i]).any(|b| overlaps(b) && predicate(b)) {
+                        return true;
                     }
                 }
             }
@@ -560,7 +562,7 @@ impl TerrainSurface {
             let mid = position(middle);
             if !self.relief.heights.is_empty() || self.relief.replace_bridge {
                 for endpoint in [&mut from, &mut to] {
-                    endpoint[1] = self.height(endpoint[0] as f32, endpoint[2] as f32)? as f64;
+                    endpoint[1] = self.height_only(endpoint[0] as f32, endpoint[2] as f32)? as f64;
                 }
                 let gradient = self.sample(mid[0] as f32, mid[2] as f32)?.1;
                 segments.push(GroundedSweepSegment {
@@ -576,7 +578,7 @@ impl TerrainSurface {
                 self.bridge_deck(mid[0] as f32, mid[2] as f32).filter(|(y, _)| f64::from(*y) > mid[1])
             {
                 for endpoint in [&mut from, &mut to] {
-                    if let Some((height, _)) = self.bridge_deck(endpoint[0] as f32, endpoint[2] as f32) {
+                    if let Some(height) = self.bridge_deck_height(endpoint[0] as f32, endpoint[2] as f32) {
                         endpoint[1] = endpoint[1].max(f64::from(height));
                     }
                 }
@@ -676,9 +678,9 @@ impl TerrainSurface {
             let u = ((p.x - self.origin_x) / self.spacing).clamp(0.0, (self.width - 1) as f32);
             let v = ((p.z - self.origin_z) / self.spacing).clamp(0.0, (self.depth - 1) as f32);
             let h = if self.relief.heights.is_empty() && !self.relief.replace_bridge {
-                self.sample_grid(u, v).0
+                self.sample_grid_height(u, v)
             } else {
-                self.height(p.x, p.z)?
+                self.height_only(p.x, p.z)?
             };
             let gap = f64::from(p.y) - f64::from(h);
             if gap <= 0.0 {

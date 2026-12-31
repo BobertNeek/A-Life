@@ -89,13 +89,15 @@ impl RecurrentExpression {
         synapses: &[CompiledSynapse],
     ) -> Self {
         use LobeKind::*;
-        if class != BrainCapacityClass::N2048_ID
-            || (width >= 8
-                && allocation.sensory >= 0
-                && allocation.association >= 0
-                && allocation.working_context >= 0
-                && allocation.recurrent_edges >= 0)
+        if width >= 8
+            && allocation.sensory >= 0
+            && allocation.association >= 0
+            && allocation.working_context >= 0
+            && allocation.recurrent_edges >= 0
         {
+            return Self::default();
+        }
+        if class != BrainCapacityClass::N2048_ID {
             return Self::default();
         }
         let mut returning = vec![false; 2048];

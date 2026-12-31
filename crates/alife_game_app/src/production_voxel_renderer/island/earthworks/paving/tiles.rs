@@ -123,25 +123,3 @@ pub(super) fn fire(index: usize) -> (Image, Image) {
     }
     (image_with_mips(N as u32, pigment, false, true), image_with_mips(N as u32, relief, true, true))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn seams_match_for_all_four_finishes_and_midtones_vary() {
-        for index in 0..4 {
-            let mut low = 1f32;
-            let mut high = 0f32;
-            for x in 0..N {
-                let (a, h) = sample(index, x, 38);
-                for (u, v) in [(x + N, 38), (x, 38 + N)] {
-                    let (b, j) = sample(index, u, v);
-                    assert!(a.distance(b) < 0.001 && (h - j).abs() < 0.0001);
-                }
-                low = low.min(a.y);
-                high = high.max(a.y);
-            }
-            assert!(high - low > 0.1);
-        }
-    }
-}

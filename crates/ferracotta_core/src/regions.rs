@@ -3,7 +3,8 @@
 //! the renderer needs two drawables for picking or different materials.
 use crate::{math::*, *};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 /// A contiguous run of the fitted surface's triangles. The importer
 /// groups the faces without moving, resampling or cutting any vertices.
@@ -42,13 +43,10 @@ impl BodyDesign {
         }
         let body = self.source.as_ref().ok_or(BlueprintError::InvalidSource)?;
         let mut end = self.regions[0].first as usize;
-        if end == 0 {
+        if end == 0 || self.regions.len() > blueprint::MAX_ATTACHMENTS {
             return Err(BlueprintError::InvalidSource);
         }
-        let mut ids = std::collections::BTreeSet::new();
-        if self.regions.len() > blueprint::MAX_ATTACHMENTS {
-            return Err(BlueprintError::InvalidSource);
-        }
+        let mut ids = BTreeSet::new();
         for r in &self.regions {
             if !r.part_id.starts_with("region-")
                 || !blueprint::is_valid_identifier(&r.part_id)
@@ -109,7 +107,7 @@ impl BodyDesign {
         }
         mesh.fit_contacts();
         a.part_id = a.part_id.replacen("region-", "model-", 1);
-        a.design.source = Some(std::sync::Arc::new(mesh));
+        a.design.source = Some(Arc::new(mesh));
         Ok(())
     }
 }
@@ -226,12 +224,9 @@ fn evaluate(bp: &CreatureBlueprint) -> Option<Surface> {
             }
         }
     }
-    // Use graph distance from the shared seam so a dense sculpt does not
-    // put the entire flex in a two-triangle strip. Never cross a narrow
-    // air gap between neighboring fingers.
     let mut depth = vec![32u8; n];
     let mut adjacent = vec![Vec::new(); n];
-    let mut queue = std::collections::VecDeque::new();
+    let mut queue = VecDeque::new();
     for &tri in &src.triangles {
         let [a, b, c] = tri.map(|i| ids[i as usize]);
         for (i, j) in [(a, b), (b, c), (c, a)] {
@@ -269,17 +264,12 @@ fn evaluate(bp: &CreatureBlueprint) -> Option<Surface> {
     let rest = SpineSdf::new(src.rest.clone(), 0.04);
     for (g, r) in regions.iter().enumerate() {
         let Some(a) = membership[g] else {
-            // Collapse the cut to a cap on deletion. Never stretch the
-            // deleted geometry across what remains of the body.
-            let mut center = [0.; 3];
-            let mut count = 0;
-            for &tri in &src.triangles[r.faces()] {
-                for index in tri {
-                    let i = index as usize;
-                    if owner[ids[i]] == 0 {
-                        center = add(center, mesh.positions[i]);
-                        count += 1
-                    }
+            let (mut center, mut count) = ([0.; 3], 0);
+            for &index in src.triangles[r.faces()].iter().flatten() {
+                let i = index as usize;
+                if owner[ids[i]] == 0 {
+                    center = add(center, mesh.positions[i]);
+                    count += 1;
                 }
             }
             if count != 0 {

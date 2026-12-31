@@ -1,46 +1,21 @@
-//! Shared validation traits, helpers, and boilerplate macros.
+//! Shared validation traits and ID boilerplate macro.
 
-use crate::{require_current_version, validate_finite, ScaffoldContractError, SchemaKind};
+use crate::{require_current_version, SchemaKind};
 
 pub trait Validate {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError>;
+    fn validate_contract(&self) -> crate::ContractResult<()>;
+
+    fn validated(self) -> crate::ContractResult<Self>
+    where
+        Self: Sized,
+    {
+        self.validate_contract()?;
+        Ok(self)
+    }
 }
 
-pub fn ensure_current_version(kind: SchemaKind, actual: u16) -> Result<(), ScaffoldContractError> {
+pub fn ensure_current_version(kind: SchemaKind, actual: u16) -> crate::ContractResult<()> {
     require_current_version(kind, actual)
-}
-
-#[inline]
-pub fn validate_finite_all(values: &[f32]) -> Result<(), ScaffoldContractError> {
-    for &value in values {
-        validate_finite(value)?;
-    }
-    Ok(())
-}
-
-#[inline]
-pub fn validate_range_f32(
-    value: f32,
-    min: f32,
-    max: f32,
-    err: ScaffoldContractError,
-) -> Result<f32, ScaffoldContractError> {
-    validate_finite(value)?;
-    if (min..=max).contains(&value) {
-        Ok(value)
-    } else {
-        Err(err)
-    }
-}
-
-#[macro_export]
-#[doc(hidden)]
-macro_rules! ensure {
-    ($cond:expr, $err:expr $(,)?) => {
-        if !($cond) {
-            return Err($err);
-        }
-    };
 }
 
 #[macro_export]
@@ -56,9 +31,18 @@ macro_rules! define_nonzero_u64_id {
             pub const fn new(raw: u64) -> Option<Self> { if raw == 0 { None } else { Some(Self(raw)) } }
             pub const fn raw(self) -> u64 { self.0 }
             pub const fn is_valid(self) -> bool { self.0 != 0 }
-            pub fn validate(self) -> Result<Self, $crate::ScaffoldContractError> {
-                if self.is_valid() { Ok(self) } else { Err($crate::ScaffoldContractError::InvalidId) }
+            pub fn validate(self) -> Result<Self, $crate::ContractError> {
+                if self.is_valid() { Ok(self) } else { Err($crate::ContractError::InvalidId) }
             }
         }
     };
+}
+
+/// Return the specified error when the final validation condition fails.
+pub fn reject_if<E>(invalid: bool, error: E) -> Result<(), E> {
+    if invalid {
+        Err(error)
+    } else {
+        Ok(())
+    }
 }

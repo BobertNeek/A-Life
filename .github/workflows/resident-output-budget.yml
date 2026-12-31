@@ -5,8 +5,6 @@ on:
       - 'crates/alife_storage/**'
       - 'crates/alife_archive/**'
       - 'crates/alife_runtime/src/checkpoint_assets/**'
-      - 'crates/alife_game_app/src/foundation_training*'
-      - 'crates/alife_game_app/src/foundation_training*/**'
       - '.github/workflows/resident-output-budget.yml'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
@@ -52,6 +50,3 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev
       - run: cargo test --locked -p alife_archive --test lineage_library -- --test-threads=1
       - run: cargo test --locked -p alife_runtime --lib -- --test-threads=1
-      - name: Live-policy biological restore and legacy identity CPU contracts
-        run: cargo test --locked -p alife_game_app --features foundation-training --lib gpu_live_runtime::live_policy::tests -- --test-threads=1
-      - run: cargo clippy --locked -p alife_game_app --features foundation-training --all-targets -- -D warnings

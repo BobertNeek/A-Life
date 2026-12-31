@@ -2,33 +2,27 @@
 use super::*;
 use alife_core::Validate;
 
-pub(crate) fn project_live_world_to_fvr04_creature_roots(world: &mut World) {
-    if !world.contains_resource::<LiveBrainPresentationFrameResource>() {
+pub(crate) fn project_live_world_to_creature_roots(world: &mut World) {
+    if !world.contains_resource::<PresentationFrames>() {
         return;
     }
-    world.resource_scope(|world, frame: bevy::prelude::Mut<LiveBrainPresentationFrameResource>| {
+    world.resource_scope(|world, frame: bevy::prelude::Mut<PresentationFrames>| {
         if !frame.is_changed() {
             return;
         }
-        world.resource_scope(|world, mut scene: bevy::prelude::Mut<Fvr03ProductionVoxelSceneResource>| {
+        world.resource_scope(|world, mut scene: bevy::prelude::Mut<VoxelScene>| {
             project_roots(world, &frame.current, &mut scene);
         });
-        #[cfg(feature = "gpu-runtime")]
         spawn_newborns(world, &frame.current);
     });
 }
 
-fn project_roots(world: &mut World, frame: &LiveBrainPresentationFrame, scene: &mut Fvr03ProductionVoxelSceneResource) {
+fn project_roots(world: &mut World, frame: &LiveBrainPresentationFrame, scene: &mut VoxelScene) {
     let highlands = world.contains_resource::<creature_grounding::SelectedTerrain>();
     scene.creature_refs_by_tile.clear();
-    scene.selection_positions_by_raw_id.clear();
     let mut rendered_count = 0_usize;
-    let mut roots = world.query::<(
-        &ProductionCreatureAssemblyRoot,
-        &mut Fvr03ProductionVoxelCreatureMarker,
-        &mut Fvr04ProductionCreatureVisualMarker,
-        &mut Transform,
-    )>();
+    let mut roots =
+        world.query::<(&CreatureAssemblyRoot, &mut VoxelCreatureMarker, &mut CreatureVisualMarker, &mut Transform)>();
     for (root, mut creature, mut visual, mut transform) in roots.iter_mut(world) {
         let mut projected = *transform;
         let Some(object) =
@@ -37,9 +31,11 @@ fn project_roots(world: &mut World, frame: &LiveBrainPresentationFrame, scene: &
             continue;
         };
         let tile = VoxelTileCoord::new(object.position.x.floor() as i32, object.position.z.floor() as i32);
-        let summary = scene.tile_summaries_by_tile.get(&tile);
-        let surface_height =
-            if highlands { object.position.y } else { summary.map_or(visual.surface_height, |s| s.height_units) };
+        let surface_height = if highlands {
+            object.position.y
+        } else {
+            scene.tile_heights.get(&tile).copied().unwrap_or(visual.surface_height)
+        };
         projected.translation.y = grounded_root_height(
             surface_height,
             0.04,
@@ -81,7 +77,7 @@ fn project_roots(world: &mut World, frame: &LiveBrainPresentationFrame, scene: &
                 }
             }
         }
-        let chunk = summary.map_or_else(|| VoxelChunkCoord::for_tile(16, tile), |s| s.chunk);
+        let chunk = VoxelChunkCoord::for_tile(16, tile);
         scene.creature_refs_by_tile.insert(
             tile,
             StableVoxelObjectRef {
@@ -91,24 +87,21 @@ fn project_roots(world: &mut World, frame: &LiveBrainPresentationFrame, scene: &
                 tile: Some(tile),
             },
         );
-        scene.selection_positions_by_raw_id.insert(root.stable_id.raw(), projected.translation);
         rendered_count = rendered_count.saturating_add(1);
     }
     scene.creature_render_count = rendered_count;
-    scene.creature_root_count = rendered_count;
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn spawn_newborns(world: &mut World, frame: &LiveBrainPresentationFrame) {
-    let Some(context) = world.get_resource::<Fvr04CreatureSpawnContext>() else { return };
-    let scene = world.resource::<Fvr03ProductionVoxelSceneResource>();
+    let Some(context) = world.get_resource::<CreatureSpawnContext>() else { return };
+    let scene = world.resource::<VoxelScene>();
     let slots = usize::from(context.settings.max_visible_creatures).saturating_sub(scene.creature_render_count);
     if slots == 0 {
         return;
     }
     let Some(entity_map) = world.get_resource::<BevyEntityMap>() else { return };
-    let Some(runtime) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() else { return };
-    let tile_summaries = &scene.tile_summaries_by_tile;
+    let Some(runtime) = world.get_non_send::<BrainRuntime>() else { return };
+    let tile_heights = &scene.tile_heights;
     let mut newborns = Vec::new();
     for row in frame.organisms() {
         let Some(object) = frame.object(row.world_entity_id) else { continue };
@@ -116,8 +109,8 @@ fn spawn_newborns(world: &mut World, frame: &LiveBrainPresentationFrame) {
             continue;
         }
         if let Some(entity) = entity_map.bevy_entity(object.id) {
-            let root = world.get::<ProductionCreatureAssemblyRoot>(entity);
-            let visual = world.get::<Fvr04ProductionCreatureVisualMarker>(entity);
+            let root = world.get::<CreatureAssemblyRoot>(entity);
+            let visual = world.get::<CreatureVisualMarker>(entity);
             if root.is_some_and(|r| r.stable_id == object.id && r.organism_id == row.organism_id)
                 && visual.is_some_and(|v| v.stable_id == object.id && v.organism_id == row.organism_id)
             {
@@ -129,8 +122,12 @@ fn spawn_newborns(world: &mut World, frame: &LiveBrainPresentationFrame) {
             continue;
         };
         let tile = VoxelTileCoord::new(object.position.x.floor() as i32, object.position.z.floor() as i32);
-        let chunk = tile_summaries.get(&tile).map_or_else(|| VoxelChunkCoord::new(0, 0), |s| s.chunk);
-        if let Some(rec) = fvr04_live_creature_visual_record(frame, appearance, object, tile, chunk) {
+        let chunk = if tile_heights.contains_key(&tile) {
+            VoxelChunkCoord::for_tile(16, tile)
+        } else {
+            VoxelChunkCoord::new(0, 0)
+        };
+        if let Some(rec) = live_creature_visual_record(frame, appearance, object, tile, chunk) {
             newborns.push(rec);
             if newborns.len() == slots {
                 break;
@@ -140,13 +137,13 @@ fn spawn_newborns(world: &mut World, frame: &LiveBrainPresentationFrame) {
     if newborns.is_empty() {
         return;
     }
-    let Ok(prepared) = prepare_fvr04_creature_batch(&newborns, tile_summaries, context) else { return };
-    let added = spawn_fvr04_prepared_creature_batch(world, prepared);
+    let Ok(prepared) = prepare_creature_batch(&newborns, tile_heights, context) else { return };
+    let added = spawn_prepared_creature_batch(world, prepared);
     let added_count = added.rendered_creature_count;
     #[cfg(feature = "production-voxel-frontend")]
     for n in newborns.iter().take(added_count) {
         let id = n.visual.organism_id;
-        let just_born = world.get_non_send::<ProductionGpuBrainRuntimeResource>().is_some_and(|r| {
+        let just_born = world.get_non_send::<BrainRuntime>().is_some_and(|r| {
             let w = r.runtime.world();
             w.island_dressing_state().is_some()
                 && w.organism_registry().get(id).is_some_and(|o| {
@@ -159,16 +156,13 @@ fn spawn_newborns(world: &mut World, frame: &LiveBrainPresentationFrame) {
             }
         }
     }
-    if let Some(mut s) = world.get_resource_mut::<Fvr04ProductionCreatureSceneResource>() {
-        append_fvr04_creature_scene_resource(&mut s, added);
+    if let Some(mut s) = world.get_resource_mut::<CreatureScene>() {
+        append_creature_scene_resource(&mut s, added);
     }
-    if let Some(mut s) = world.get_resource_mut::<Fvr03ProductionVoxelSceneResource>() {
+    if let Some(mut s) = world.get_resource_mut::<VoxelScene>() {
         s.creature_render_count = s.creature_render_count.saturating_add(added_count);
-        s.creature_root_count = s.creature_root_count.saturating_add(added_count);
         for n in newborns.into_iter().take(added_count) {
             s.creature_refs_by_tile.insert(n.tile, n.stable_ref);
-            s.selection_positions_by_raw_id
-                .insert(n.visual.stable_id.raw(), Vec3::new(n.tile.x as f32 + 0.5, 1.52, n.tile.z as f32 + 0.5));
         }
     }
 }

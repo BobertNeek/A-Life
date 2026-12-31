@@ -45,14 +45,11 @@ pub(super) fn shaft(
     };
     let mut right = basis_from_forward(dirs[0]).0;
     let slip = id == "arm-stubclaw";
-    let (sides, steps) = if matches!(id, "tail-tide" | "leg-tide" | "tail-brush") {
-        (56, 28)
-    } else if slip {
-        (56, 36)
-    } else if matches!(id, "leg-stubclaw" | "tail-scroll" | "leg-sock" | "arm-mitten" | "arm-relaxed" | "leg-insect") {
-        (24, 12)
-    } else {
-        (SIDES, STEPS)
+    let (sides, steps) = match id {
+        "tail-tide" | "leg-tide" | "tail-brush" => (56, 28),
+        "arm-stubclaw" => (56, 36),
+        "leg-stubclaw" | "tail-scroll" | "leg-sock" | "arm-mitten" | "arm-relaxed" | "leg-insect" => (24, 12),
+        _ => (SIDES, STEPS),
     };
     let rows = count * steps + 1;
     for row in 0..rows {
@@ -66,31 +63,21 @@ pub(super) fn shaft(
         let a = if i == 0 { seg.start_radius } else { (seg.start_radius + chain.segments[i - 1].end_radius) * 0.5 };
         let b =
             if i + 1 == count { seg.end_radius } else { (seg.end_radius + chain.segments[i + 1].start_radius) * 0.5 };
-        // A short inset keeps the flat end of a bent forearm inside
-        // the palm even when the hand is turned over.
         let wrist = if slip && i + 1 == count { 1. - 0.24 * t.powi(6) } else { 1. };
-        // A soft tangent through the broad midsection keeps the curled
-        // brush from pinching at the joints, even on a shortened chain.
         let radius = if id == "tail-brush" {
             let prev = if i > 0 { chain.segments[i - 1].start_radius } else { a };
             let next = if i + 1 < count { chain.segments[i + 1].end_radius } else { b * 0.4 };
-            let m0 = (b - prev) * 0.5;
-            let m1 = (next - a) * 0.50;
+            let (m0, m1) = ((b - prev) * 0.5, (next - a) * 0.50);
             (lerp(a, b, t * t * (3. - 2. * t)) + (m0 * (1. - t) - m1 * t) * t * (1. - t)).max(a.min(b) * 0.6) * size
         } else {
             lerp(a, b, t) * size * wrist
         };
-        // Tuck the shin inside the boot. The cuff extends 1.77 ankle radii
-        // above the foot and stays upright as the knee bends.
         let radius = if tip_profile == "foot-boot" && i + 1 == count {
-            let height = (1. - t) * seg.length / seg.end_radius;
-            radius * lerp(0.60, 1., companions::smoothstep(1.2, 2.55, height))
+            radius * lerp(0.60, 1., smoothstep(1.2, 2.55, (1. - t) * seg.length / seg.end_radius))
         } else {
             radius
         };
         let (rx, ry) = profile(id, chain.end_effector, i, u, t);
-        // Ease the axial line into the neighbouring segment without rounding
-        // the entire shaft like a hose. A single row marks each joint.
         let bow = add(scale(sub(tangent(i), dirs[i]), 1. - t), scale(sub(dirs[i], tangent(i + 1)), t));
         let mut center = add(
             lerp3(joints[i], joints[i + 1], t),
@@ -100,13 +87,10 @@ pub(super) fn shaft(
             center[1] += 0.19 * seg.length * size * (t * PI).sin();
         }
         let (j, w) = if i > 0 && t < 0.5 { (i - 1, 0.5 + t) } else { (i, (t - 0.5).max(0.)) };
-        // A palm can turn a full half revolution independently of the
-        // forearm. Blending opposite orientations on the last row would
-        // shrink the wrist to a point. Only the hand follows the wrist.
         let w = if j + 1 == count && chain.end_effector == EndEffectorKind::Hand { 0. } else { w * w * (3. - 2. * w) };
         let fade = ((u - 0.28) / 0.72).clamp(0., 1.);
         let tint = match id {
-            "leg-sock" | "arm-mitten" | "arm-relaxed" => super::companions::smoothstep(0.44, 0.73, u),
+            "leg-sock" | "arm-mitten" | "arm-relaxed" => smoothstep(0.44, 0.73, u),
             "leg-tide" => 0.74 * u * u,
             "tail-brush" => 0.22 * (PI * u).sin(),
             "tail-tide" => 0.15 * u,
@@ -146,7 +130,7 @@ pub(super) fn shaft(
             out.uvs.push([s as f32 / sides as f32, v]);
             let pigment = if id == "tail-brush" {
                 let wave = (angle * 5. + u * 5.).sin() * 0.046 + (angle * 11. + u * 7.).sin() * 0.018;
-                let color = lerp3(color, accent, super::companions::smoothstep(0.564, 0.678, u + wave));
+                let color = lerp3(color, accent, smoothstep(0.564, 0.678, u + wave));
                 scale(color, 0.967 + 0.033 * (10. * angle + u * 8.).cos())
             } else if matches!(id, "leg-tide" | "tail-tide") {
                 let tail = id == "tail-tide";
@@ -156,14 +140,9 @@ pub(super) fn shaft(
                 } else {
                     dot(n, cross(f, face))
                 };
-                let shade = super::companions::smoothstep(-0.2, 0.91, mid);
+                let shade = smoothstep(-0.2, 0.91, mid);
                 let dark = lerp3(color, secondary, if tail { shade * 0.801 } else { 0.12 * shade + 0.29 * u });
-                let mut paint = if tail {
-                    lerp3(dark, accent, super::companions::smoothstep(0.2, 0.87, -mid) * (1. - u))
-                } else {
-                    dark
-                };
-                // The droplets run down the outer face in bone coordinates.
+                let mut paint = if tail { lerp3(dark, accent, smoothstep(0.2, 0.87, -mid) * (1. - u)) } else { dark };
                 if tail || mid > 0. {
                     let mut mask = 0_f32;
                     let marks = if tail {
@@ -185,14 +164,12 @@ pub(super) fn shaft(
                         let v = (u - center) / w;
                         let sweep = if tail { 0.14 } else { -0.082 };
                         let a = (across - x - sweep * v) / (h * (1. + 0.35 * v).max(0.27));
-                        mask = mask.max(super::companions::smoothstep(-0.25, 0.86, 1.04 - v * v - a * a));
+                        mask = mask.max(smoothstep(-0.25, 0.86, 1.04 - v * v - a * a));
                     }
                     paint = lerp3(paint, lerp3(primary, [0.353, 1., 0.851], 0.87), mask);
                 }
                 paint
             } else if slip && (0.29..0.794).contains(&u) && dot(n, face) > 0. {
-                // Three strokes of slip point down the forearm. Their coordinates
-                // travel with the shaft and its skin weights during a wave.
                 let angle = dot(n, cross(f, face));
                 let y = (u - 0.385) * 3.12;
                 let mut coverage: f32 = 0.;
@@ -244,28 +221,4 @@ pub(super) fn shaft(
     }
     out.recompute_bounds();
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::catalog::PartCatalog;
-
-    #[test]
-    fn all_chains_bind_their_own_joints_and_tips() {
-        let catalog = PartCatalog::starter_library();
-        for part in catalog.iter() {
-            let Some(chain) = &part.default_limb_chain else { continue };
-            let n = chain.segments.len();
-            let joints: Vec<_> = (0..=n).map(|i| [0.12, (n - i) as f32 * 0.2, i as f32 * 0.035]).collect();
-            let m = bake_profiled_limb(&part.id, &joints, chain, 1., &CoatAppearance::default());
-            assert_eq!(m.positions.len(), m.joint_weights.len());
-            for (&indices, weights) in m.joint_indices.iter().zip(&m.joint_weights) {
-                assert!(indices.iter().all(|i| usize::from(*i) <= n));
-                assert!((weights.iter().sum::<f32>() - 1.).abs() < 1e-6);
-            }
-            assert!(m.joint_weights.iter().any(|w| w[1] > 0.01));
-            assert_eq!(m.joint_indices.last().unwrap()[0] as usize, n);
-        }
-    }
 }

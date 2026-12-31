@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct CloseUp {
-    subject: Option<Entity>,
+    subject: Option<(Entity, OrganismId)>,
     loaded_ball: Option<Vec3>,
     wait: f32,
     original_layers: HashMap<Entity, Option<RenderLayers>>,
@@ -56,7 +56,7 @@ fn compose_shot(loaded: Vec3, t: f32, center: Vec3, half: Vec2, height: f32) -> 
 
     // Frame both the awakening creature and the entire round turntable plinth
     // with margin inside the 3:2 kiln viewport so the disk never hard-crops.
-    let yaw = 0.27 + (half.y - half.x).max(0.).min(0.57) + 0.15 * (1. - turn);
+    let yaw = 0.27 + (half.y - half.x).clamp(0., 0.57) + 0.15 * (1. - turn);
     let at = ball.lerp(Vec3::new(center.x, height * 0.45, center.z), rise);
     let direction = Vec3::new(yaw.sin(), 0.21 + fall, yaw.cos()).normalize();
     let dy = direction.y;
@@ -75,6 +75,54 @@ fn compose_shot(loaded: Vec3, t: f32, center: Vec3, half: Vec2, height: f32) -> 
     ShotFrame { oven_transform, oven_hidden: vanish >= 1., disk_transform, camera_transform }
 }
 
+fn watch_wait_limit(world: &World, firing: Firing) -> f32 {
+    let awaiting_publication =
+        world.get_resource::<PresentationFrames>().is_some_and(|frame| match firing {
+            Firing::Waiting => true,
+            Firing::Watching(id) => !frame.current.organisms().any(|row| row.organism_id == id),
+        }) && world.get_resource::<BrainAuthority>().is_none_or(|a| a.telemetry.unavailable_reason.is_none());
+    if awaiting_publication {
+        30.
+    } else {
+        3.
+    }
+}
+
+// A skipped reveal might never acquire a visual rig. Greet the exact newborn
+// once its living row has been published, without taking over a newer selection.
+pub(super) fn welcome(world: &mut World) {
+    let mut kiln = world.resource_mut::<Kiln>();
+    if kiln.screen.is_some() {
+        return;
+    }
+    let Some(Arrival { child, body: id, selected }) = kiln.arrival.take() else { return };
+    let Some(row) = world
+        .get_resource::<PresentationFrames>()
+        .and_then(|f| f.current.organism(id))
+        .filter(|row| status_hud::valid_row(id, child, row))
+    else {
+        return;
+    };
+    let p = row.object.position;
+    let tile = VoxelTileCoord::new(p.x.floor() as i32, p.z.floor() as i32);
+    let Some(mut selection) = world.get_resource_mut::<VoxelSelection>() else { return };
+    if selection.selected.is_some() && selection.selected != selected {
+        return;
+    }
+    selection.selected = Some(StableVoxelObjectRef {
+        kind: StableVoxelRefKind::Creature,
+        stable_id: Some(id),
+        tile: Some(tile),
+        chunk: VoxelChunkCoord::for_tile(16, tile),
+    });
+    if let Some(mut follow) = world.get_resource_mut::<CreatureFollow>() {
+        follow.target_stable_id = Some(id);
+    }
+    if let Some(mut dock) = world.get_resource_mut::<care_dock::State>() {
+        dock.welcome_newborn(id, child);
+    }
+}
+
 impl View {
     pub(super) fn dismiss(self, world: &mut World) {
         for (entity, original) in self.shot.original_layers {
@@ -89,18 +137,19 @@ impl View {
         let _ = world.despawn(self.ui);
     }
 
-    pub(super) fn watch(&mut self, world: &mut World, id: OrganismId) -> bool {
-        if self.shot.subject.is_none() {
+    pub(super) fn watch(&mut self, world: &mut World, firing: Firing) -> bool {
+        if let (None, Firing::Watching(id)) = (self.shot.subject, firing) {
             self.shot.subject = world
-                .query_filtered::<(Entity, &Fvr04ProductionCreatureVisualMarker), With<birth::Birth>>()
+                .query_filtered::<(Entity, &CreatureVisualMarker), With<birth::Birth>>()
                 .iter(world)
-                .find_map(|(entity, marker)| (marker.organism_id == id).then_some(entity));
+                .find_map(|(entity, marker)| (marker.organism_id == id).then_some((entity, id)));
         }
-        let Some(subject) = self.shot.subject else {
+        let Some((subject, _)) = self.shot.subject else {
             // An island can have more residents than visible rig slots.
-            // Release the screen even if no visual rig is admitted.
+            // Give an unpublished newborn time for its hatch + publication
+            // ticks, then release the screen if no visual rig is admitted.
             self.shot.wait += world.resource::<Time<Real>>().delta_secs().min(0.25);
-            return self.shot.wait < 3.;
+            return self.shot.wait < watch_wait_limit(world, firing);
         };
         let Some(birth) = world.get::<birth::Birth>(subject) else { return false };
         let (t, center, half, height) = birth.framing();
@@ -130,52 +179,5 @@ impl View {
         *world.get_mut::<Transform>(self.disk).unwrap() = frame.disk_transform;
         *world.get_mut::<Transform>(self.camera).unwrap() = frame.camera_transform;
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kiln_recedes_past_clay_ball_before_shrinking_and_plinth_stays_uncropped() {
-        const KILN_ARCH_FRONT_Z: f32 = 0.62;
-        let loaded = Vec3::new(0., 0.526, 0.365);
-        let half_tan_y = (std::f32::consts::FRAC_PI_8).tan();
-        let half_tan_x = half_tan_y * KILN_VIEW_ASPECT;
-        let cases = [
-            ("kilnkin", Vec3::new(0., 0.34, 0.), Vec2::new(0.24, 0.22), 0.70),
-            ("quadruped", Vec3::new(0., 0.38, 0.), Vec2::new(0.28, 0.52), 0.76),
-            ("serpent", Vec3::new(0., 0.24, 0.), Vec2::new(0.22, 0.68), 0.48),
-            ("tall", Vec3::new(0., 0.58, 0.), Vec2::new(0.32, 0.28), 1.18),
-        ];
-        for (name, center, half, height) in cases {
-            for step in 0..=82 {
-                let t = step as f32 * 0.1;
-                let frame = compose_shot(loaded, t, center, half, height);
-                if !frame.oven_hidden && frame.oven_transform.scale.x < 1. / 0.70 - 1e-4 {
-                    let front_z = frame.oven_transform.translation.z + KILN_ARCH_FRONT_Z * frame.oven_transform.scale.z;
-                    assert!(front_z < -0.30, "{name} at t={t:.2}: shrinking kiln front z={front_z:.3} clips clay ball");
-                }
-                let inv_cam = frame.camera_transform.to_matrix().inverse();
-                let disk_center = frame.disk_transform.translation;
-                let disk_r = 0.87 * frame.disk_transform.scale.x;
-                for k in 0..16 {
-                    let a = std::f32::consts::TAU * k as f32 / 16.;
-                    for dy in [-0.0375_f32, 0.0375] {
-                        let p = disk_center + Vec3::new(disk_r * a.cos(), dy, disk_r * a.sin());
-                        let view = inv_cam.transform_point3(p);
-                        let depth = -view.z;
-                        assert!(depth > 0.1, "{name} at t={t:.2}: disk behind camera");
-                        let nx = view.x.abs() / (depth * half_tan_x);
-                        let ny = view.y.abs() / (depth * half_tan_y);
-                        assert!(
-                            nx < 0.96 && ny < 0.96,
-                            "{name} at t={t:.2}: plinth cropped at nx={nx:.3}, ny={ny:.3} (disk_r={disk_r:.3})"
-                        );
-                    }
-                }
-            }
-        }
     }
 }

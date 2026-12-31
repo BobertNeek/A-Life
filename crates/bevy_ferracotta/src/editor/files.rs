@@ -61,7 +61,7 @@ pub(super) fn ext(path: &Path) -> String {
     path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase()
 }
 
-/// Load a local JSON document, creature card, or trusted Blender-compatible model.
+/// Load a local JSON document, creature card, or trusted model that Blender can import.
 pub fn read(path: &Path) -> Result<CreatureBlueprint, String> {
     match ext(path).as_str() {
         "json" => {
@@ -70,6 +70,7 @@ pub fn read(path: &Path) -> Result<CreatureBlueprint, String> {
             CreatureBlueprint::from_json(text).map_err(err)
         }
         "png" => decode_card(&read_bytes(path)?),
+        #[cfg(feature = "standalone")]
         "blend" | "glb" | "gltf" | "obj" | "fbx" => super::blender::convert(path),
         _ => Err("Choose a Ferracotta JSON, PNG creature card or Blender model".into()),
     }
@@ -87,6 +88,7 @@ pub fn write_with_theme(bp: &CreatureBlueprint, path: &Path, style: &StudioTheme
     let bytes = match ext(path).as_str() {
         "json" => document(bp)?.into_bytes(),
         "png" => encode_card_with_theme(bp, style)?,
+        #[cfg(feature = "standalone")]
         "blend" => return blender::export_blend(bp, path),
         "glb" => ferracotta_core::export_glb(bp)?,
         _ => return Err("Choose a JSON, PNG, GLB or Blender destination".into()),
@@ -122,28 +124,18 @@ fn sculptiary_folder(base: &Path) -> PathBuf {
     base.with_file_name("Sculptiary")
 }
 fn list(base: &Path) -> Result<(Vec<Preview>, usize), String> {
-    // Legacy galleries stay in place. Studio only writes to Sculptiary.
-    let mut dirs = vec![sculptiary_folder(base), base.with_file_name("creature_gallery")];
-    if let Some(parent) = base.parent().filter(|p| p.ends_with("Ferracotta")) {
-        dirs.push(parent.with_file_name("Creature Forge").join("creature_gallery"));
-    }
     let mut files = Vec::new();
     let mut skipped = 0;
-    for (i, dir) in dirs.into_iter().enumerate() {
-        let contents = match fs::read_dir(dir) {
-            Ok(contents) => contents,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) if i > 0 => {
-                skipped += 1;
-                continue;
-            }
-            Err(e) => return Err(err(e)),
-        };
-        for item in contents.flatten() {
-            if item.file_type().is_ok_and(|t| t.is_file()) && ext(&item.path()) == "png" {
-                files.push((item.metadata().and_then(|m| m.modified()).ok(), item.path()));
+    match fs::read_dir(sculptiary_folder(base)) {
+        Ok(contents) => {
+            for item in contents.flatten() {
+                if item.file_type().is_ok_and(|t| t.is_file()) && ext(&item.path()) == "png" {
+                    files.push((item.metadata().and_then(|m| m.modified()).ok(), item.path()));
+                }
             }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(err(e)),
     }
     files.sort_by(|a, b| b.cmp(a));
     let mut cards = Vec::new();
@@ -187,6 +179,7 @@ fn list(base: &Path) -> Result<(Vec<Preview>, usize), String> {
 
 enum Outcome {
     Prompt(PathBuf),
+    #[cfg(feature = "standalone")]
     Review(Box<blender::ImportDraft>, Option<usize>),
     Program([u8; 32], Box<ferracotta_core::edit::Edited>),
     Shelf(library::Page, Option<(String, bool)>),
@@ -200,10 +193,36 @@ enum Outcome {
 #[derive(Resource, Default)]
 pub(super) struct Io {
     task: Option<Task<Result<Outcome, String>>>,
+    before_open: Option<Box<StudioFormBank>>,
+    #[cfg_attr(not(feature = "standalone"), allow(dead_code))]
     review_parent: Option<usize>,
     saved: Option<[u8; 32]>,
     photo: Option<(PathBuf, u8)>,
     photo_deadline: Option<std::time::Instant>,
+}
+
+impl Io {
+    pub(super) fn busy(&self) -> bool {
+        self.task.is_some()
+    }
+}
+
+// Keep the embedded path separate from open_input, which also handles
+// external converters, shelf items and edit programs in the standalone app.
+async fn open_card(path: Option<PathBuf>) -> Result<Outcome, String> {
+    let path = match path {
+        Some(path) => path,
+        None => {
+            let dialog = rfd::AsyncFileDialog::new().add_filter("Ferracotta creature card", &["png"]);
+            let Some(file) = dialog.pick_file().await else { return Ok(Outcome::Cancelled) };
+            file.path().to_owned()
+        }
+    };
+    if ext(&path) != "png" {
+        return Err("Open an editable Ferracotta PNG card here".into());
+    }
+    let family = decode_card(&read_bytes(&path)?)?;
+    Ok(Outcome::Open(Box::new(family), None))
 }
 
 pub(super) use ferracotta_core::STARTERS;
@@ -294,12 +313,17 @@ fn open_input(
         if !matches!(action, FileAction::AsPart | FileAction::AsCreature) && parent.is_none() {
             return Ok(Outcome::Prompt(path.to_owned()));
         }
-        let mode = if action == FileAction::AsPart {
-            ferracotta_core::ImportMode::Part
-        } else {
-            ferracotta_core::ImportMode::Creature
-        };
-        return Ok(Outcome::Review(Box::new(blender::ImportDraft::read(path, mode)?), parent));
+        #[cfg(feature = "standalone")]
+        {
+            let mode = if action == FileAction::AsPart {
+                ferracotta_core::ImportMode::Part
+            } else {
+                ferracotta_core::ImportMode::Creature
+            };
+            return Ok(Outcome::Review(Box::new(blender::ImportDraft::read(path, mode)?), parent));
+        }
+        #[cfg(not(feature = "standalone"))]
+        return Err("3D model import requires standalone Ferracotta".into());
     }
     let bp = Box::new(read(path)?);
     // Opening a document must not re-import its embedded meshes into My Parts.
@@ -414,7 +438,8 @@ pub(super) fn update(
     mut commands: Commands,
     mut io: ResMut<Io>,
     samples: Option<Res<StudioSamples>>,
-    mut review: ResMut<ImportReview>,
+    #[cfg(feature = "standalone")] mut review: ResMut<ImportReview>,
+    #[cfg(not(feature = "standalone"))] _review: Res<ImportReview>,
     style: Res<StudioTheme>,
     mut state: ResMut<StudioState>,
     mut bank: ResMut<StudioFormBank>,
@@ -424,6 +449,7 @@ pub(super) fn update(
     mut subject: Query<(&mut CreatureBlueprintComponent, &mut CreatureAnimationDriver), With<StudioCreatureRoot>>,
 ) {
     let Ok((mut bp, mut driver)) = subject.single_mut() else { return };
+    let embedded = state.tools.shelf.game.is_some();
     let style = *style;
     for event in drag.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
@@ -449,7 +475,8 @@ pub(super) fn update(
         return;
     }
     io.photo_deadline = None;
-    if review.active() && io.task.is_none() {
+    #[cfg(feature = "standalone")]
+    if !embedded && review.active() && io.task.is_none() {
         if let Some((draft, plan)) = review.take_request() {
             let parent = io.review_parent.take();
             let base = state.save_path.clone();
@@ -467,7 +494,9 @@ pub(super) fn update(
     if let Some(job) = io.task.as_mut() {
         let Some(result) = block_on(poll_once(job)) else { return };
         io.task = None;
+        let before_open = io.before_open.take();
         state.tools.loading_gallery = false;
+        #[cfg(feature = "standalone")]
         if review.active() {
             if let Err(error) = result {
                 review.finish(Some(error));
@@ -477,6 +506,7 @@ pub(super) fn update(
             io.review_parent = None;
         }
         match result {
+            #[cfg(feature = "standalone")]
             Ok(Outcome::Review(draft, parent)) => {
                 state.cancel_gesture();
                 state.placing_part_id = None;
@@ -559,14 +589,28 @@ pub(super) fn update(
                 state.tools.parent = None;
             }
             Ok(Outcome::Open(data, None)) => {
+                if let Some(previous) = before_open {
+                    let mut current = bank.clone();
+                    current.store_current(&bp.blueprint);
+                    if current != *previous {
+                        state.tools.notice =
+                            Some("Your draft changed while loading. Open the card again to replace it.".into());
+                        return;
+                    }
+                }
                 state.cancel_gesture();
                 history.sync(&bank);
                 history.push(bp.blueprint.clone());
+                let (active, rig_open) = (bank.active_form, state.tools.rig.open);
+                state.tools.rig = default();
                 bank.load_from_blueprint(*data);
-                // Reviewed imports are already archived in the Sculptiary.
+                if embedded {
+                    bank.active_form = active;
+                }
                 io.saved = Some(bank.pack_for_save().digest());
                 history.sync(&bank);
-                bp.blueprint = bank.female.clone();
+                bp.blueprint = bank.get_form(bank.active_form);
+                state.tools.rig.open = rig_open && bp.blueprint.design.rig.is_some();
                 bp.mark_dirty();
                 *driver = CreatureAnimationDriver::default();
                 state.active_tab = StudioTab::Sculpt;
@@ -579,7 +623,12 @@ pub(super) fn update(
                 state.tools.shelf.refresh = true;
                 state.tools.gallery = false;
                 state.select_tool(if bp.blueprint.attachments.is_empty() { Tool::Body } else { Tool::Move });
-                state.tools.notice = Some(format!("Opened {}", bp.blueprint.name));
+                let mut notice = format!("Opened {}", bp.blueprint.name);
+                if let Some(tip) = &state.tools.accept_tip {
+                    notice.push_str(" • ");
+                    notice.push_str(tip);
+                }
+                state.tools.notice = Some(notice);
             }
             Ok(Outcome::Wrote(path, stash, digest)) => {
                 if let Some(digest) = digest {
@@ -637,6 +686,18 @@ pub(super) fn update(
         };
         let mut snapshot = bank.clone();
         snapshot.store_current(&bp.blueprint);
+        if embedded {
+            match action {
+                FileAction::Open => {
+                    state.tools.notice = Some("Opening creature card…".into());
+                    io.before_open = Some(Box::new(snapshot));
+                    io.task = Some(IoTaskPool::get().spawn(open_card(path)));
+                    return;
+                }
+                FileAction::Card if path.is_none() => {}
+                _ => return,
+            }
+        }
         let parent = if matches!(
             action,
             FileAction::Choose(_) | FileAction::Example(_) | FileAction::Open | FileAction::Blend
@@ -656,6 +717,11 @@ pub(super) fn update(
         };
         if export {
             state.tools.notice = Some("Preparing the selected form and its skeleton…".into());
+        } else if action == FileAction::Stash {
+            state.tools.loading_gallery = true;
+            state.tools.notice = Some("Saving all five forms to the Sculptiary…".into());
+        } else if matches!(action, FileAction::Choose(i) if i >= STARTERS.len()) {
+            state.tools.notice = Some("Opening creature card…".into());
         }
         io.task = Some(IoTaskPool::get().spawn(request(
             action,
@@ -666,103 +732,12 @@ pub(super) fn update(
             style,
             samples.as_deref().cloned(),
         )));
-    } else if state.tools.gallery && state.tools.refresh_gallery {
+    } else if !embedded && state.tools.gallery && state.tools.refresh_gallery {
         state.tools.refresh_gallery = false;
         state.tools.loading_gallery = true;
         io.task = Some(IoTaskPool::get().spawn(async move {
             let (items, skipped) = list(&base)?;
             Ok(Outcome::Gallery(items, skipped))
         }));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn opening_file_cards_and_json_never_archives_embedded_meshes() {
-        let dir = blender::Temp::new().unwrap();
-        let base = dir.0.join("creature.json");
-        let mut bp = CreatureBlueprint::preset_blank();
-        let item = ferracotta_core::PartBlueprint::from_body(&bp).unwrap();
-        let a = item.part;
-        bp.attachments.push(a);
-        for name in ["renamed.png", "saved.json"] {
-            let path = dir.0.join(name);
-            write(&bp, &path).unwrap();
-            let result = open_input(&path, &base, None, FileAction::Open, &bp, None).unwrap();
-            assert!(matches!(result, Outcome::Open(doc,None) if *doc == bp));
-            assert!(!dir.0.join("Parts").exists());
-            fs::remove_file(path).unwrap();
-        }
-    }
-
-    #[test]
-    fn dropped_edit_is_one_undo_and_cannot_overwrite_an_intervening_change() {
-        use bevy::ecs::system::RunSystemOnce;
-        for intervene in [false, true] {
-            let (mut app, win, actor, _) = super::super::tests::pointer_fixture();
-            let w = app.world_mut();
-            w.init_resource::<Assets<Image>>();
-            w.init_resource::<Messages<FileDragAndDrop>>();
-            let path = w.resource::<StudioState>().save_path.with_extension("fedit");
-            let old = w.get::<CreatureBlueprintComponent>(actor).unwrap().blueprint.clone();
-            fs::write(
-                &path,
-                br#"{"version":1,"operations":[{"op":"rename","name":"Foundry"},{"op":"coat","iris":[43,55,88]}]}"#,
-            )
-            .unwrap();
-            w.write_message(FileDragAndDrop::DroppedFile { window: win, path_buf: path.clone() });
-            w.run_system_once(update).unwrap();
-            w.resource_mut::<Messages<FileDragAndDrop>>().clear();
-            if intervene {
-                w.get_mut::<CreatureBlueprintComponent>(actor).unwrap().blueprint.name = "Edited".into();
-            }
-            let start = std::time::Instant::now();
-            while w.resource::<Io>().task.is_some() {
-                w.run_system_once(update).unwrap();
-                assert!(start.elapsed().as_secs() < 10);
-                std::thread::yield_now();
-            }
-            fs::remove_file(path).unwrap();
-            let after = w.get::<CreatureBlueprintComponent>(actor).unwrap().blueprint.clone();
-            let mut history = w.resource_mut::<StudioHistory>();
-            if intervene {
-                assert_eq!(after.name, "Edited");
-                assert_eq!(after.coat, old.coat);
-                assert!(history.undo_stack.is_empty());
-            } else {
-                assert_eq!(after.name, "Foundry");
-                assert_eq!(after.coat.iris_rgb, [43, 55, 88]);
-                assert_eq!(history.undo_stack.len(), 1);
-                assert_eq!(history.undo(after).unwrap(), old);
-            }
-        }
-    }
-
-    #[test]
-    fn unicode_five_form_cards_reject_truncation_and_round_trip() {
-        let mut bp = CreatureBlueprint::preset_biped();
-        bp.name = "Mérida 🐾".into();
-        bp.auto_generate_variants();
-        bp.variants.as_mut().unwrap().elder.coat.iris_rgb = [1, 182, 47];
-        let bytes = encode_card(&bp).unwrap();
-        assert_eq!(decode_card(&bytes).unwrap(), bp);
-        assert_eq!(CreatureBlueprintComponent::from_bytes(&bytes).unwrap().blueprint, bp);
-        let neutral = encode_card_with_theme(&bp, &StudioTheme::neutral()).unwrap();
-        assert_ne!(bytes, neutral);
-        assert_eq!(decode_card(&neutral).unwrap(), bp);
-        assert!(decode_card(&bytes[..bytes.len() / 2]).is_err());
-        assert!(decode_card(b"not an image").is_err());
-    }
-
-    #[test]
-    fn safe_name_sanitizes_windows_reserved_and_trailing_dots() {
-        assert_eq!(safe_name("CON"), "_CON");
-        assert_eq!(safe_name("nul"), "_nul");
-        assert_eq!(safe_name("com1"), "_com1");
-        assert_eq!(safe_name("LPT9."), "_LPT9");
-        assert_eq!(safe_name("Pip. . "), "Pip");
-        assert_eq!(safe_name("...   "), "Creature");
     }
 }

@@ -2,7 +2,7 @@
 use crate::{
     production_terrain::{ProductionTerrainSample, ProductionTerrainSampleMap, TerrainAtlasLayout, TerrainAtlasUvRect},
     terrain_materials::production_terrain_material_spec,
-    Fvr03ProductionVoxelMaterialKind as M, Fvr11TerrainSurfaceRole as R,
+    TerrainSurfaceRole as R, VoxelMaterialKind as M,
 };
 use alife_world::VoxelTileCoord;
 use bevy::{
@@ -19,23 +19,9 @@ pub(crate) struct TerrainMeshLayer {
     pub mesh: Mesh,
     pub source_tile_count: usize,
 }
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TerrainMeshStats {
-    pub source_tiles: usize,
-    pub top_quads: usize,
-    pub cliff_quads: usize,
-    pub transition_edges: usize,
-    pub water_quads: usize,
-    pub confetti_detail_quads: usize,
-    pub max_vertices_per_source_tile: usize,
-}
-pub(crate) struct TerrainMeshBuild {
-    pub layers: Vec<TerrainMeshLayer>,
-    pub stats: TerrainMeshStats,
-}
 type BatchMap = BTreeMap<(R, M), MeshAccumulator>;
 
-pub(crate) fn build_heightfield_meshes(surface: &alife_world::TerrainSurface) -> TerrainMeshBuild {
+pub(crate) fn build_heightfield_meshes(surface: &alife_world::TerrainSurface) -> Vec<TerrainMeshLayer> {
     let data = surface.data();
     let (mut layers, uv) = (Vec::new(), [[0., 0.], [0., 1.], [1., 1.], [1., 0.]]);
     let push = |m: &mut MeshAccumulator, pts: [[f32; 3]; 4], tile| {
@@ -92,19 +78,7 @@ pub(crate) fn build_heightfield_meshes(surface: &alife_world::TerrainSurface) ->
         let (mesh, source_tile_count) = m.finish();
         layers.push(TerrainMeshLayer { role: R::Cliff, material: M::Stone, mesh, source_tile_count });
     }
-    let quads = (data.width - 1) * (data.depth - 1);
-    TerrainMeshBuild {
-        layers,
-        stats: TerrainMeshStats {
-            source_tiles: quads,
-            top_quads: quads,
-            cliff_quads: data.obstacles.len() * 6,
-            transition_edges: 0,
-            water_quads: usize::from(data.water_level.is_some()),
-            confetti_detail_quads: 0,
-            max_vertices_per_source_tile: 4,
-        },
-    }
+    layers
 }
 
 #[derive(Default)]
@@ -177,27 +151,13 @@ pub(crate) fn build_production_terrain_meshes(
     samples: &ProductionTerrainSampleMap,
     tile_stride: f32,
     atlas: TerrainAtlasLayout,
-) -> TerrainMeshBuild {
+) -> Vec<TerrainMeshLayer> {
     assert!(tile_stride > 0.0);
     let step = tile_stride.round().max(1.0) as i32;
     let surfaces: BTreeMap<_, _> = samples.iter().map(|(t, s)| (*t, smoothed_corners(samples, s, step))).collect();
-    let (mut batches, mut verts) = (BatchMap::new(), BTreeMap::<VoxelTileCoord, usize>::new());
-    let mut stats = TerrainMeshStats {
-        source_tiles: samples.len(),
-        top_quads: 0,
-        cliff_quads: 0,
-        transition_edges: 0,
-        water_quads: 0,
-        confetti_detail_quads: 0,
-        max_vertices_per_source_tile: 0,
-    };
+    let mut batches = BatchMap::new();
     for s in samples.values() {
-        append_top_surface(&mut batches, samples, s, surfaces[&s.tile], tile_stride, atlas, &mut verts);
-        if s.material == M::Water {
-            stats.water_quads += 1;
-        } else {
-            stats.top_quads += 1;
-        }
+        append_top_surface(&mut batches, samples, s, surfaces[&s.tile], tile_stride, atlas);
     }
     for s in samples.values() {
         for edge in [TerrainEdge::East, TerrainEdge::South] {
@@ -219,41 +179,26 @@ pub(crate) fn build_production_terrain_meshes(
                 } else {
                     hi.material
                 };
-                append_cliff_quad(&mut batches, hi, hs, e, display_h(lo), mat, tile_stride, atlas, &mut verts);
-                stats.cliff_quads += 1;
+                append_cliff_quad(&mut batches, hi, hs, e, display_h(lo), mat, tile_stride, atlas);
             }
-            append_transition_strip(&mut batches, s, nb, edge, tile_stride, atlas, &mut verts);
-            stats.transition_edges += 1;
+            append_transition_strip(&mut batches, s, nb, edge, tile_stride, atlas);
         }
     }
     for s in samples.values() {
         for edge in TerrainEdge::ALL {
             let (dx, dz) = edge.offset(step);
             if !samples.contains_key(&VoxelTileCoord::new(s.tile.x + dx, s.tile.z + dz)) {
-                append_cliff_quad(
-                    &mut batches,
-                    s,
-                    surfaces[&s.tile],
-                    edge,
-                    0.0,
-                    s.material,
-                    tile_stride,
-                    atlas,
-                    &mut verts,
-                );
-                stats.cliff_quads += 1;
+                append_cliff_quad(&mut batches, s, surfaces[&s.tile], edge, 0.0, s.material, tile_stride, atlas);
             }
         }
     }
-    stats.max_vertices_per_source_tile = verts.values().copied().max().unwrap_or_default();
-    let layers = batches
+    batches
         .into_iter()
         .map(|((role, material), b)| {
             let (mesh, source_tile_count) = b.finish();
             TerrainMeshLayer { role, material, mesh, source_tile_count }
         })
-        .collect();
-    TerrainMeshBuild { layers, stats }
+        .collect()
 }
 
 fn append_top_surface(
@@ -263,7 +208,6 @@ fn append_top_surface(
     c: [f32; 4],
     stride: f32,
     atlas: TerrainAtlasLayout,
-    verts: &mut BTreeMap<VoxelTileCoord, usize>,
 ) {
     let half = stride * 0.5;
     if s.material == M::Water {
@@ -317,7 +261,6 @@ fn append_top_surface(
             s.tile,
         );
     }
-    *verts.entry(s.tile).or_default() += 4;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -330,7 +273,6 @@ fn append_cliff_quad(
     mat: M,
     stride: f32,
     atlas: TerrainAtlasLayout,
-    verts: &mut BTreeMap<VoxelTileCoord, usize>,
 ) {
     let h = stride * 0.5;
     let pts = [
@@ -354,10 +296,8 @@ fn append_cliff_quad(
         terrain_vertex_colors(mat, R::Cliff, pos),
         s.tile,
     );
-    *verts.entry(s.tile).or_default() += 4;
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_transition_strip(
     batches: &mut BatchMap,
     a: &ProductionTerrainSample,
@@ -365,7 +305,6 @@ fn append_transition_strip(
     edge: TerrainEdge,
     stride: f32,
     atlas: TerrainAtlasLayout,
-    verts: &mut BTreeMap<VoxelTileCoord, usize>,
 ) {
     let pref = [M::Water, M::Hazard, M::Decay, M::Soil, M::Resource, M::SafeGrass, M::Sand, M::Stone]
         .into_iter()
@@ -431,7 +370,6 @@ fn append_transition_strip(
             terrain_vertex_colors(mat, R::Transition, pos),
             owner.tile,
         );
-        *verts.entry(owner.tile).or_default() += 4;
     }
 }
 
@@ -516,109 +454,4 @@ fn terrain_vertex_colors(mat: M, role: R, pos: [[f32; 3]; 4]) -> [[f32; 4]; 4] {
                 .clamp(0.92, 1.06);
         [(base[0] * f).clamp(0., 1.), (base[1] * f).clamp(0., 1.), (base[2] * f).clamp(0., 1.), 1.]
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_map() -> ProductionTerrainSampleMap {
-        [
-            (0, 0, M::SafeGrass, 1.),
-            (1, 0, M::Soil, 1.),
-            (2, 0, M::Stone, 1.5),
-            (0, 1, M::SafeGrass, 1.),
-            (1, 1, M::Water, 0.7),
-            (2, 1, M::Stone, 1.5),
-            (0, 2, M::Resource, 1.),
-            (1, 2, M::Hazard, 0.75),
-            (2, 2, M::Sand, 0.75),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, (x, z, m, h))| {
-            let tile = VoxelTileCoord::new(x, z);
-            (
-                tile,
-                ProductionTerrainSample {
-                    tile,
-                    material: m,
-                    center_x: x as f32 + 0.5,
-                    center_z: z as f32 + 0.5,
-                    height: h,
-                    resource_bias: usize::from(m == M::Resource) as f32,
-                    hazard_pressure: usize::from(m == M::Hazard) as f32,
-                    visual_bucket: i as u8 % 5,
-                },
-            )
-        })
-        .collect()
-    }
-
-    #[test]
-    fn heightfield_triangles_and_hillside_edges_match_seamlessly() {
-        let surf = alife_world::TerrainSurface::from_data(alife_world::TerrainData {
-            width: 2,
-            depth: 2,
-            origin_x: 1000.,
-            origin_z: 2000.,
-            spacing: 1.,
-            heights: vec![1., 3., 5., 11.],
-            obstacles: vec![],
-            water_level: None,
-        })
-        .unwrap();
-        let build = build_heightfield_meshes(&surf);
-        let bevy::mesh::VertexAttributeValues::Float32x3(p) =
-            build.layers[0].mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(build.layers[0].mesh.indices().unwrap().iter().collect::<Vec<_>>(), vec![0, 1, 2, 0, 2, 3]);
-        for (u, v) in [(0.75, 0.25), (0.25, 0.75)] {
-            let y = if v >= u {
-                p[0][1] * (1. - v) + p[1][1] * (v - u) + p[2][1] * u
-            } else {
-                p[0][1] * (1. - u) + p[2][1] * v + p[3][1] * (u - v)
-            };
-            assert_eq!(Some(y), surf.height(1000. + u, 2000. + v));
-        }
-        let mut samples = sample_map();
-        let (l, r) = (VoxelTileCoord::new(0, 0), VoxelTileCoord::new(1, 0));
-        (samples.get_mut(&l).unwrap().height, samples.get_mut(&r).unwrap().height) = (1., 2.);
-        let (a, b) = (smoothed_corners(&samples, &samples[&l], 1), smoothed_corners(&samples, &samples[&r], 1));
-        assert_eq!((a[3], a[2]), (b[0], b[1]));
-    }
-
-    #[test]
-    fn layered_mesh_build_is_deterministic_complete_and_pbr_ready() {
-        let samples = sample_map();
-        let (first, second) = (
-            build_production_terrain_meshes(&samples, 1.0, TerrainAtlasLayout::PRODUCTION),
-            build_production_terrain_meshes(&samples, 1.0, TerrainAtlasLayout::PRODUCTION),
-        );
-        let receipts = |b: &TerrainMeshBuild| {
-            b.layers.iter().map(|l| (l.role, l.material, l.source_tile_count)).collect::<Vec<_>>()
-        };
-        assert!(first.stats == second.stats && receipts(&first) == receipts(&second));
-        for role in [R::Top, R::Cliff, R::Transition, R::Water] {
-            assert!(first.layers.iter().any(|l| l.role == role));
-        }
-        assert!(
-            first.stats.confetti_detail_quads == 0
-                && first.stats.transition_edges > 0
-                && first.stats.max_vertices_per_source_tile <= 128
-        );
-        for l in &first.layers {
-            for attr in [
-                Mesh::ATTRIBUTE_POSITION,
-                Mesh::ATTRIBUTE_NORMAL,
-                Mesh::ATTRIBUTE_UV_0,
-                Mesh::ATTRIBUTE_TANGENT,
-                Mesh::ATTRIBUTE_COLOR,
-            ] {
-                assert!(l.mesh.attribute(attr).is_some());
-            }
-        }
-    }
 }

@@ -142,7 +142,7 @@ pub(super) fn draw(world: &mut World) {
     let can_promote = st.album.as_ref().is_some_and(|a| {
         st.archived.contains_key(&a.focus)
             || world
-                .get_non_send::<ProductionGpuBrainRuntimeResource>()
+                .get_non_send::<BrainRuntime>()
                 .is_some_and(|rt| menu::breed_eligible(&rt.runtime, a.focus).is_some())
     });
     let root = world
@@ -285,7 +285,7 @@ pub(super) fn draw(world: &mut World) {
             } else {
                 promotion_control(w, promote, Control::Promote, "Promote");
             }
-            if let Some(status) = state.promotion_status {
+            if let Some(status) = state.promotion_status.as_deref() {
                 w.spawn((paper::text(status, 13.), ChildOf(panel)));
             }
         }

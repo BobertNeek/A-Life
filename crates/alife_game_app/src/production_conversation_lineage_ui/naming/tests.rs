@@ -1,8 +1,6 @@
 //! CPU state, real raw input, world naming and addressing contracts.
 use super::*;
-use alife_core::{BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity};
-use alife_world::{HeadlessScenarioBuilder, StableVoxelObjectRef, WorldOrganismRecord};
-use bevy::input::keyboard::Key;
+use alife_world::HeadlessScenarioBuilder;
 
 fn world() -> HeadlessWorld {
     let mut w = HeadlessScenarioBuilder::new(21)
@@ -11,17 +9,7 @@ fn world() -> HeadlessWorld {
         .build()
         .unwrap();
     for (label, id) in [("founder", OrganismId(1)), ("Élodie", OrganismId(2))] {
-        let genome = CreatureGenome::early_mammal_founder(
-            21,
-            FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let pheno = genome.express().unwrap();
-        let chem = alife_core::BiochemistryState::new_with_age(&pheno, Tick::ZERO, Tick::ZERO).unwrap();
-        w.register_organism_record(
-            WorldOrganismRecord::new(id, w.entity_id(label).unwrap(), genome, pheno, chem, Tick::ZERO).unwrap(),
-        )
-        .unwrap();
+        crate::tests::register_founder(&mut w, id, label, 21);
     }
     w
 }
@@ -35,7 +23,7 @@ fn draft(w: &HeadlessWorld, opening: Option<bool>) -> Draft {
             authority: crate::gpu_live_runtime::LiveRuntimeSaveAuthorityView {
                 save_id: "synthetic-naming".into(),
                 deterministic_seed: 21,
-                sensor_profile: SensorProfile::GroundedObjectSlotsV1,
+                sensor_profile: alife_core::SensorProfile::GroundedObjectSlotsV1,
                 organism_ids: vec![OrganismId(1), OrganismId(2)],
             },
             started_at_tick: Tick::ZERO,
@@ -47,21 +35,14 @@ fn draft(w: &HeadlessWorld, opening: Option<bool>) -> Draft {
     }
 }
 
-fn open_state(w: &HeadlessWorld, opening: Option<bool>) -> ProductionConversationLineageUiState {
-    let mut s = super::super::speech_completion_state_tests::state();
+fn open_state(w: &HeadlessWorld, opening: Option<bool>) -> ConversationLineageUi {
+    let mut s = super::super::test_state();
     open(&mut s, draft(w, opening));
     s
 }
 
 fn key(code: KeyCode, text: Option<&str>, repeat: bool) -> KeyboardInput {
-    KeyboardInput {
-        key_code: code,
-        logical_key: if is_enter_key(code) { Key::Enter } else { Key::Character(text.unwrap_or_default().into()) },
-        state: ButtonState::Pressed,
-        text: text.map(Into::into),
-        repeat,
-        window: Entity::PLACEHOLDER,
-    }
+    crate::tests::key_msg(code, ButtonState::Pressed, text, repeat)
 }
 
 #[test]
@@ -137,14 +118,9 @@ fn naming_keyboard_pointer_validation_and_cancel_contracts() {
 fn naming_target_binding_and_unicode_addressee_resolution() {
     let mut w = world();
     let d = draft(&w, None);
-    let sel = |id| Fvr03ProductionVoxelSelectionResource {
+    let sel = |id| VoxelSelection {
         hovered: None,
-        selected: Some(StableVoxelObjectRef {
-            kind: StableVoxelRefKind::Creature,
-            stable_id: Some(id),
-            chunk: alife_world::VoxelChunkCoord::new(0, 0),
-            tile: None,
-        }),
+        selected: Some(crate::tests::obj_ref(StableVoxelRefKind::Creature, Some(id), 0, 0)),
     };
     assert!(target_matches(&d, &sel(d.stable_id), Some(OrganismId(1)), &w));
     assert!(!target_matches(&d, &sel(WorldEntityId(2)), Some(OrganismId(2)), &w));

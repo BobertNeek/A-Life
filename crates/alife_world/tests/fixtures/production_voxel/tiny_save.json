@@ -1580,7 +1580,7 @@
                     "target": 11,
                     "cadence_ticks": 1,
                     "threshold": 0.15,
-                    "gain": 0.000052392483,
+                    "gain": 5.2392483e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -1617,7 +1617,7 @@
                     "target": 2,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -1626,7 +1626,7 @@
                     "target": 18,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -1675,7 +1675,7 @@
                     "target": 22,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00006151481,
+                    "gain": 6.151481e-05,
                     "response": "Analogue",
                     "inverted": false,
                     "developmental_expression_floor": 1.0
@@ -1715,7 +1715,7 @@
                     "target": 1,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00009373686,
+                    "gain": 9.373686e-05,
                     "response": "Analogue",
                     "inverted": false
                   }
@@ -2453,7 +2453,7 @@
                     "target": 11,
                     "cadence_ticks": 1,
                     "threshold": 0.15,
-                    "gain": 0.000052392483,
+                    "gain": 5.2392483e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -2490,7 +2490,7 @@
                     "target": 2,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -2499,7 +2499,7 @@
                     "target": 18,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -2548,7 +2548,7 @@
                     "target": 22,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00006151481,
+                    "gain": 6.151481e-05,
                     "response": "Analogue",
                     "inverted": false,
                     "developmental_expression_floor": 1.0
@@ -2588,7 +2588,7 @@
                     "target": 1,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00009373686,
+                    "gain": 9.373686e-05,
                     "response": "Analogue",
                     "inverted": false
                   }
@@ -3924,7 +3924,7 @@
                   "target": 11,
                   "cadence_ticks": 1,
                   "threshold": 0.15,
-                  "gain": 0.000052392483,
+                  "gain": 5.2392483e-05,
                   "response": "Analogue",
                   "inverted": false
                 },
@@ -3961,7 +3961,7 @@
                   "target": 2,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.000056242112,
+                  "gain": 5.6242112e-05,
                   "response": "Analogue",
                   "inverted": false
                 },
@@ -3970,7 +3970,7 @@
                   "target": 18,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.000056242112,
+                  "gain": 5.6242112e-05,
                   "response": "Analogue",
                   "inverted": false
                 },
@@ -4019,7 +4019,7 @@
                   "target": 22,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.00006151481,
+                  "gain": 6.151481e-05,
                   "response": "Analogue",
                   "inverted": false,
                   "developmental_expression_floor": 1.0
@@ -4059,7 +4059,7 @@
                   "target": 1,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.00009373686,
+                  "gain": 9.373686e-05,
                   "response": "Analogue",
                   "inverted": false
                 }
@@ -5621,7 +5621,7 @@
                     "target": 11,
                     "cadence_ticks": 1,
                     "threshold": 0.15,
-                    "gain": 0.000052392483,
+                    "gain": 5.2392483e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -5658,7 +5658,7 @@
                     "target": 2,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -5667,7 +5667,7 @@
                     "target": 18,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -5716,7 +5716,7 @@
                     "target": 22,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00006151481,
+                    "gain": 6.151481e-05,
                     "response": "Analogue",
                     "inverted": false,
                     "developmental_expression_floor": 1.0
@@ -5756,7 +5756,7 @@
                     "target": 1,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00009373686,
+                    "gain": 9.373686e-05,
                     "response": "Analogue",
                     "inverted": false
                   }
@@ -6494,7 +6494,7 @@
                     "target": 11,
                     "cadence_ticks": 1,
                     "threshold": 0.15,
-                    "gain": 0.000052392483,
+                    "gain": 5.2392483e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -6531,7 +6531,7 @@
                     "target": 2,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -6540,7 +6540,7 @@
                     "target": 18,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -6589,7 +6589,7 @@
                     "target": 22,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00006151481,
+                    "gain": 6.151481e-05,
                     "response": "Analogue",
                     "inverted": false,
                     "developmental_expression_floor": 1.0
@@ -6629,7 +6629,7 @@
                     "target": 1,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00009373686,
+                    "gain": 9.373686e-05,
                     "response": "Analogue",
                     "inverted": false
                   }
@@ -7965,7 +7965,7 @@
                   "target": 11,
                   "cadence_ticks": 1,
                   "threshold": 0.15,
-                  "gain": 0.000052392483,
+                  "gain": 5.2392483e-05,
                   "response": "Analogue",
                   "inverted": false
                 },
@@ -8002,7 +8002,7 @@
                   "target": 2,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.000056242112,
+                  "gain": 5.6242112e-05,
                   "response": "Analogue",
                   "inverted": false
                 },
@@ -8011,7 +8011,7 @@
                   "target": 18,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.000056242112,
+                  "gain": 5.6242112e-05,
                   "response": "Analogue",
                   "inverted": false
                 },
@@ -8060,7 +8060,7 @@
                   "target": 22,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.00006151481,
+                  "gain": 6.151481e-05,
                   "response": "Analogue",
                   "inverted": false,
                   "developmental_expression_floor": 1.0
@@ -8100,7 +8100,7 @@
                   "target": 1,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.00009373686,
+                  "gain": 9.373686e-05,
                   "response": "Analogue",
                   "inverted": false
                 }
@@ -9662,7 +9662,7 @@
                     "target": 11,
                     "cadence_ticks": 1,
                     "threshold": 0.15,
-                    "gain": 0.000052392483,
+                    "gain": 5.2392483e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -9699,7 +9699,7 @@
                     "target": 2,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -9708,7 +9708,7 @@
                     "target": 18,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -9757,7 +9757,7 @@
                     "target": 22,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00006151481,
+                    "gain": 6.151481e-05,
                     "response": "Analogue",
                     "inverted": false,
                     "developmental_expression_floor": 1.0
@@ -9797,7 +9797,7 @@
                     "target": 1,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00009373686,
+                    "gain": 9.373686e-05,
                     "response": "Analogue",
                     "inverted": false
                   }
@@ -10535,7 +10535,7 @@
                     "target": 11,
                     "cadence_ticks": 1,
                     "threshold": 0.15,
-                    "gain": 0.000052392483,
+                    "gain": 5.2392483e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -10572,7 +10572,7 @@
                     "target": 2,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -10581,7 +10581,7 @@
                     "target": 18,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.000056242112,
+                    "gain": 5.6242112e-05,
                     "response": "Analogue",
                     "inverted": false
                   },
@@ -10630,7 +10630,7 @@
                     "target": 22,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00006151481,
+                    "gain": 6.151481e-05,
                     "response": "Analogue",
                     "inverted": false,
                     "developmental_expression_floor": 1.0
@@ -10670,7 +10670,7 @@
                     "target": 1,
                     "cadence_ticks": 1,
                     "threshold": 0.0,
-                    "gain": 0.00009373686,
+                    "gain": 9.373686e-05,
                     "response": "Analogue",
                     "inverted": false
                   }
@@ -12006,7 +12006,7 @@
                   "target": 11,
                   "cadence_ticks": 1,
                   "threshold": 0.15,
-                  "gain": 0.000052392483,
+                  "gain": 5.2392483e-05,
                   "response": "Analogue",
                   "inverted": false
                 },
@@ -12043,7 +12043,7 @@
                   "target": 2,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.000056242112,
+                  "gain": 5.6242112e-05,
                   "response": "Analogue",
                   "inverted": false
                 },
@@ -12052,7 +12052,7 @@
                   "target": 18,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.000056242112,
+                  "gain": 5.6242112e-05,
                   "response": "Analogue",
                   "inverted": false
                 },
@@ -12101,7 +12101,7 @@
                   "target": 22,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.00006151481,
+                  "gain": 6.151481e-05,
                   "response": "Analogue",
                   "inverted": false,
                   "developmental_expression_floor": 1.0
@@ -12141,7 +12141,7 @@
                   "target": 1,
                   "cadence_ticks": 1,
                   "threshold": 0.0,
-                  "gain": 0.00009373686,
+                  "gain": 9.373686e-05,
                   "response": "Analogue",
                   "inverted": false
                 }
@@ -14430,8 +14430,8 @@
         "bipedal_caveman_furry": true,
         "birth_sex": "male"
       },
+      "gpu_brain": null,
       "mind": {
-        "tick": 0,
         "homeostasis": {
           "schema_version": 3,
           "tick": 0,
@@ -14465,34 +14465,9 @@
               0.0
             ]
           }
-        },
-        "memory_record_count": 0,
-        "memory_source_ids": [],
-        "concept_count": 0,
-        "edge_count": 0,
-        "simplex_count": 0,
-        "unresolved_gap_count": 0,
-        "sleep_state_label": "awake",
-        "diagnostics": [
-          "new founder awaiting GPU admission"
-        ]
+        }
       },
-      "weights": {
-        "generated_weight_asset_id": null,
-        "genetic_fixed_digest": "fnv1a64:cc9d915b0925b34f",
-        "genetic_layer_mutable": false,
-        "lifetime_consolidated_entries": 0,
-        "h_operational_entries": 0,
-        "h_shadow_entries": 0
-      },
-      "learning": {
-        "lifetime_learning_enabled": true,
-        "lamarckian_mode_enabled": false,
-        "last_consolidated_tick": null
-      },
-      "composite_genetics": null,
-      "lifetime_state_asset": null,
-      "gpu_brain": null
+      "weights": {}
     },
     {
       "organism_id": 2,
@@ -14520,8 +14495,8 @@
         "bipedal_caveman_furry": true,
         "birth_sex": "female"
       },
+      "gpu_brain": null,
       "mind": {
-        "tick": 0,
         "homeostasis": {
           "schema_version": 3,
           "tick": 0,
@@ -14555,34 +14530,9 @@
               0.0
             ]
           }
-        },
-        "memory_record_count": 0,
-        "memory_source_ids": [],
-        "concept_count": 0,
-        "edge_count": 0,
-        "simplex_count": 0,
-        "unresolved_gap_count": 0,
-        "sleep_state_label": "awake",
-        "diagnostics": [
-          "new founder awaiting GPU admission"
-        ]
+        }
       },
-      "weights": {
-        "generated_weight_asset_id": null,
-        "genetic_fixed_digest": "fnv1a64:62fc0cd12170902b",
-        "genetic_layer_mutable": false,
-        "lifetime_consolidated_entries": 0,
-        "h_operational_entries": 0,
-        "h_shadow_entries": 0
-      },
-      "learning": {
-        "lifetime_learning_enabled": true,
-        "lamarckian_mode_enabled": false,
-        "last_consolidated_tick": null
-      },
-      "composite_genetics": null,
-      "lifetime_state_asset": null,
-      "gpu_brain": null
+      "weights": {}
     },
     {
       "organism_id": 3,
@@ -14610,8 +14560,8 @@
         "bipedal_caveman_furry": true,
         "birth_sex": "male"
       },
+      "gpu_brain": null,
       "mind": {
-        "tick": 0,
         "homeostasis": {
           "schema_version": 3,
           "tick": 0,
@@ -14645,34 +14595,9 @@
               0.0
             ]
           }
-        },
-        "memory_record_count": 0,
-        "memory_source_ids": [],
-        "concept_count": 0,
-        "edge_count": 0,
-        "simplex_count": 0,
-        "unresolved_gap_count": 0,
-        "sleep_state_label": "awake",
-        "diagnostics": [
-          "new founder awaiting GPU admission"
-        ]
+        }
       },
-      "weights": {
-        "generated_weight_asset_id": null,
-        "genetic_fixed_digest": "fnv1a64:7de4fe1da2399f3a",
-        "genetic_layer_mutable": false,
-        "lifetime_consolidated_entries": 0,
-        "h_operational_entries": 0,
-        "h_shadow_entries": 0
-      },
-      "learning": {
-        "lifetime_learning_enabled": true,
-        "lamarckian_mode_enabled": false,
-        "last_consolidated_tick": null
-      },
-      "composite_genetics": null,
-      "lifetime_state_asset": null,
-      "gpu_brain": null
+      "weights": {}
     }
   ],
   "school": {

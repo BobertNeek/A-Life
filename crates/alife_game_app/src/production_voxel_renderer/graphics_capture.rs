@@ -26,7 +26,7 @@ pub(super) fn frame_review_camera(world: &mut World) {
         return;
     }
     for (mut cam, mut proj, mut view) in
-        world.query::<(&mut Transform, &mut Projection, &mut Fvr03ProductionVoxelCamera)>().iter_mut(world)
+        world.query::<(&mut Transform, &mut Projection, &mut VoxelCamera)>().iter_mut(world)
     {
         *cam = Transform::from_translation(from).looking_at(target, Vec3::Y);
         *proj = Projection::Perspective(bevy::camera::PerspectiveProjection {
@@ -35,7 +35,7 @@ pub(super) fn frame_review_camera(world: &mut World) {
             far: 2600.0,
             ..default()
         });
-        view.mode = Fvr03ProductionVoxelCameraMode::Orbit;
+        view.mode = VoxelCameraMode::Orbit;
     }
 }
 
@@ -53,15 +53,15 @@ fn review_flight(
     time: Res<Time<bevy::time::Real>>,
     island: Option<Res<island::IslandAssets>>,
     mut track: ResMut<CameraTrack>,
-    follow: Option<ResMut<Fvr04ProductionCreatureFollowResource>>,
-    mut cameras: Query<(&mut Transform, &mut Projection, &mut Fvr03ProductionVoxelCamera)>,
+    follow: Option<ResMut<CreatureFollow>>,
+    mut cameras: Query<(&mut Transform, &mut Projection, &mut VoxelCamera)>,
 ) {
     if !island.is_some_and(|a| a.spawned) {
         return;
     }
     let now = time.elapsed_secs_f64();
     if let (Some(id), Some(mut state)) = (track.follow, follow) {
-        state.set_if_neq(Fvr04ProductionCreatureFollowResource { enabled: true, target_stable_id: Some(id) });
+        state.set_if_neq(CreatureFollow { enabled: true, target_stable_id: Some(id) });
     }
     let t = (now - *track.start.get_or_insert(now)) as f32;
     let i = track.keys.partition_point(|r| r[0] <= t).clamp(1, track.keys.len() - 1);
@@ -78,7 +78,7 @@ fn review_flight(
         }
         *proj =
             Projection::Perspective(bevy::camera::PerspectiveProjection { fov, near: 0.12, far: 2600.0, ..default() });
-        view.mode = Fvr03ProductionVoxelCameraMode::Orbit;
+        view.mode = VoxelCameraMode::Orbit;
     }
 }
 
@@ -176,6 +176,7 @@ pub(super) struct CaptureSession {
     initialized: bool,
     directory: Option<PathBuf>,
     next_at: f64,
+    after_opening: bool,
     count: u32,
     action_trace: Option<ActionTraceWriter>,
     traced_tick: Option<u64>,
@@ -185,17 +186,31 @@ pub(super) struct CaptureSession {
     motion: Option<motion::Motion>,
 }
 
+impl CaptureSession {
+    fn automatic_capture_due(&mut self, now: f64, opening: bool) -> bool {
+        if self.after_opening {
+            if opening {
+                return false;
+            }
+            // Start the requested delay once, when the island cover has gone.
+            self.next_at += now;
+            self.after_opening = false;
+        }
+        now >= self.next_at
+    }
+}
+
 #[derive(SystemParam)]
 pub(super) struct CaptureView<'w, 's> {
     island: Option<Res<'w, island::IslandAssets>>,
-    cameras: Query<'w, 's, (&'static Transform, &'static Projection), With<Fvr03ProductionVoxelCamera>>,
+    opening: Option<Res<'w, island::Opening>>,
+    cameras: Query<'w, 's, (&'static Transform, &'static Projection), With<VoxelCamera>>,
     hand: Option<Res<'w, god_hand::HandInteraction>>,
+    review_pointer: Option<Res<'w, ReviewPointer>>,
     hand_pose: Query<'w, 's, (&'static Transform, &'static Visibility), With<god_hand::GodHand>>,
     hand_player: Query<'w, 's, &'static god_hand::HandPlayer>,
-    selection: Res<'w, Fvr03ProductionVoxelSelectionResource>,
-    #[cfg(feature = "gpu-runtime")]
+    selection: Res<'w, VoxelSelection>,
     view_climate: Option<Res<'w, crate::bevy_shell::LastCommittedIslandClimate>>,
-    models: Query<'w, 's, (&'static ChildOf, &'static hearthling::HearthlingModel)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -203,37 +218,23 @@ pub(super) fn capture_player_view(
     keyboard: Res<ButtonInput<KeyCode>>,
     time: Res<Time<bevy::time::Real>>,
     mut session: Local<CaptureSession>,
-    ux: Res<Fvr05ProductionUxStateResource>,
-    roots: bevy::prelude::Query<(
-        Entity,
-        &Fvr04ProductionCreatureVisualMarker,
-        &Transform,
-        Option<&hearthling::HearthlingVisual>,
-    )>,
-    bones: Query<(&hearthling::HearthlingPoseBone, &Name, &Transform, &GlobalTransform)>,
+    ux: Res<PlayState>,
+    roots: bevy::prelude::Query<(&CreatureVisualMarker, &Transform, Option<&hearthling::HearthlingVisual>)>,
     players: bevy::prelude::Query<&bevy::prelude::AnimationPlayer>,
     surface: Res<creature_grounding::RenderedTerrainSurface>,
     highlands: Option<Res<creature_grounding::SelectedTerrain>>,
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
-    #[cfg(feature = "gpu-runtime")] runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    frame: Option<Res<PresentationFrames>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     meshes: Res<Assets<Mesh>>,
     visible_meshes: Query<(&Mesh3d, &ViewVisibility)>,
     view: CaptureView,
     mut screenshots: PrimaryWindowCapture,
 ) {
-    let CaptureView {
-        island,
-        cameras,
-        hand,
-        hand_pose,
-        hand_player,
-        selection,
-        models,
-        #[cfg(feature = "gpu-runtime")]
-        view_climate,
-    } = view;
+    let CaptureView { island, opening, cameras, hand, review_pointer, hand_pose, hand_player, selection, view_climate } =
+        view;
     if !session.initialized {
         session.directory = std::env::var_os("ALIFE_GRAPHICS_CAPTURE_DIR").map(PathBuf::from);
+        session.after_opening = std::env::var("ALIFE_GRAPHICS_CAPTURE_AFTER_OPENING").as_deref() == Ok("1");
         if let Some(path) = std::env::var_os("ALIFE_ACTION_TRACE_PATH") {
             match ActionTraceWriter::create(path) {
                 Ok(file) => session.action_trace = Some(file),
@@ -267,16 +268,7 @@ pub(super) fn capture_player_view(
         }
         session.initialized = true;
     }
-    let active_utterances = || {
-        #[cfg(feature = "gpu-runtime")]
-        {
-            runtime.as_ref().map_or_else(Vec::new, |r| r.runtime.active_utterances())
-        }
-        #[cfg(not(feature = "gpu-runtime"))]
-        {
-            Vec::<alife_world::AudibleUtterance>::new()
-        }
-    };
+    let active_utterances = || runtime.as_ref().map_or_else(Vec::new, |r| r.runtime.active_utterances());
     if session.action_trace.is_some() && session.traced_frames < 10_000 {
         if let Some(frame) = frame.as_ref() {
             let tick = frame.current.authoritative_world_tick.raw();
@@ -338,7 +330,8 @@ pub(super) fn capture_player_view(
     let now = time.elapsed_secs_f64();
     // Ferracotta and the Shaper pose their own joints. An island with only
     // those rigs can be fully animated without any Bevy clip players.
-    let capture_due = now >= session.next_at && (!hand_player.is_empty() || !players.is_empty());
+    let capture_due =
+        session.automatic_capture_due(now, opening.is_some()) && (!hand_player.is_empty() || !players.is_empty());
     if capture_due {
         if let Some(rec) = &mut session.motion {
             if let Some(obs) = rec.sample(now) {
@@ -362,12 +355,9 @@ pub(super) fn capture_player_view(
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
     let name = if automatic { format!("frame-{:04}", session.count) } else { format!("view-{stamp}") };
 
-    #[cfg(feature = "gpu-runtime")]
     let climate = runtime.as_ref().and_then(|r| r.runtime.world().island_climate())
         .or_else(|| view_climate.as_deref().and_then(|c| c.0))
         .map(|c| serde_json::json!({"day": c.day, "tick_of_day": c.tick_of_day, "phase": format!("{:?}", c.phase()), "weather": c.weather}));
-    #[cfg(not(feature = "gpu-runtime"))]
-    let climate: Option<serde_json::Value> = None;
 
     let (mut triangles, mut unavailable) = (0_usize, 0_usize);
     for (mesh, vis) in &visible_meshes {
@@ -399,8 +389,10 @@ pub(super) fn capture_player_view(
             "follow_focus": island.as_deref().and_then(|a| a.follow_focus).map(|v| v.to_array()),
         })),
         "selected_object": selection.selected.and_then(|s| s.stable_id).map(WorldEntityId::raw),
-        "hearthling_lod_counts": models.iter().fold([0_u32; 3], |mut c, (_, m)| { c[m.lod()] += 1; c }),
+        "hearthling_lod_counts": [0, 0, 0],
         "hand": hand.as_ref().map(|h| serde_json::json!({
+            "review_pointer": review_pointer.as_ref().map(|p| p.0.to_array()),
+            "ground": h.ground.map(|p| p.to_array()),
             "held": h.held.map(WorldEntityId::raw), "contact": h.position.map(|v| v.to_array()), "display_anchor": hand_anchor,
         })),
         "visible_mesh_primitives": visible_meshes.iter().filter(|(_, v)| v.get()).count(),
@@ -415,7 +407,7 @@ pub(super) fn capture_player_view(
         "hand_rigs": hand_player.iter().count(),
         "animation_players": players.iter().count(),
         "clip_times": players.iter().map(|p| p.playing_animations().map(|(_, a)| a.seek_time()).collect::<Vec<_>>()).collect::<Vec<_>>(),
-        "creatures": roots.iter().map(|(root, v, t, visual)| serde_json::json!({
+        "creatures": roots.iter().map(|(v, t, visual)| serde_json::json!({
             "stable_id": v.stable_id.raw(), "organism_id": v.organism_id.raw(),
             "state": format!("{:?}", v.animation), "expression": v.expression.label(),
             "physiology": frame.as_ref().and_then(|f| f.current.organism(v.stable_id)).filter(|o| o.organism_id == v.organism_id).map(|o| {
@@ -431,11 +423,6 @@ pub(super) fn capture_player_view(
             }),
             "outcome_feedback": visual.map(hearthling::HearthlingVisual::capture_feedback),
             "body_yaw": v.body_yaw, "head_yaw": v.head_yaw,
-            "articulated_pose": bones.iter().filter(|(b, _, _, _)| b.capture_root() == root).map(|(b, n, l, g)| serde_json::json!({
-                "name": n.as_str(), "bind_rotation": b.capture_bind_rotation(),
-                "local_translation": l.translation.to_array(), "local_rotation": l.rotation.to_array(),
-                "local_scale": l.scale.to_array(), "world_matrix": g.to_matrix().to_cols_array_2d(),
-            })).collect::<Vec<_>>(),
             "position": t.translation.to_array(), "rotation": t.rotation.to_array(),
             "authoritative_position": frame.as_ref().and_then(|f| f.current.object(v.stable_id)).map(|o| [o.position.x, o.position.y, o.position.z]),
             "ground_height": surface.height(t.translation),
@@ -446,7 +433,9 @@ pub(super) fn capture_player_view(
         eprintln!("Player capture metadata could not be written: {err}");
     }
     screenshots.request().observe(write_png(directory.join(format!("{name}.png"))));
-    if session.motion.is_none() {
+    // A manual F12 screenshot has its own timestamp and does not spend a
+    // numbered frame or push back the scheduled start of a recording.
+    if automatic {
         session.count += 1;
         session.next_at = now + session.interval;
     }

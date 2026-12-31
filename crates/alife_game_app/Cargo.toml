@@ -6,68 +6,13 @@ publish.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "train_cpu_care"
-path = "src/bin/train_cpu_care.rs"
-required-features = ["cpu-training"]
-
-[[bin]]
-name = "train_cpu_care_round"
-path = "src/bin/train_cpu_care_round.rs"
-required-features = ["cpu-training"]
-
-[[bin]]
-name = "export_native_training_handoff"
-path = "src/bin/export_native_training_handoff.rs"
-required-features = ["foundation-training"]
-
-[[bin]]
-name = "train_n2048_care"
-path = "src/bin/train_n2048_care.rs"
-required-features = ["foundation-training"]
-
-[[bin]]
-name = "rehearse_n2048_care"
-path = "src/bin/rehearse_n2048_care.rs"
-required-features = ["foundation-training"]
-
-[[bin]]
-name = "train_n2048_group50"
-path = "src/bin/train_n2048_group50.rs"
-required-features = ["foundation-training"]
-
-[[bin]]
-name = "inspect_archived_success"
-path = "src/bin/inspect_archived_success.rs"
-required-features = ["foundation-training"]
-
-[[bin]]
-name = "qualify_critic_residual"
-path = "src/bin/qualify_critic_residual.rs"
-required-features = ["foundation-training"]
-
-[[bin]]
-name = "evaluate_saved_life_retention"
-path = "src/bin/evaluate_saved_life_retention.rs"
-required-features = ["foundation-training"]
-
-[[bin]]
 name = "generational_survivor_eval"
 path = "src/bin/generational_survivor_eval.rs"
-required-features = ["foundation-training"]
-
-[[bin]]
-name = "qualia_v3_stage"
-path = "src/bin/qualia_v3_stage.rs"
 required-features = ["hot-weight-workbench"]
 
 [[bin]]
 name = "hot_weight_workbench"
 path = "src/bin/hot_weight_workbench.rs"
-required-features = ["hot-weight-workbench"]
-
-[[bin]]
-name = "r83_arch_experiment"
-path = "src/bin/r83_arch_experiment.rs"
 required-features = ["hot-weight-workbench"]
 
 [[test]]
@@ -80,6 +25,7 @@ required-features = ["gpu-tests"]
 
 [dependencies]
 alife_storage.workspace = true
+alife_live_runtime = { path = "../alife_live_runtime" }
 rayon = { version = "1.11", optional = true }
 accesskit = { version = "0.24", optional = true }
 alife_core = { path = "../alife_core" }
@@ -87,24 +33,22 @@ alife_archive = { path = "../alife_archive", optional = true }
 alife_gpu_backend = { path = "../alife_gpu_backend", optional = true }
 alife_runtime = { path = "../alife_runtime", optional = true }
 alife_semantic = { path = "../alife_semantic", features = ["local-llamacpp"], optional = true }
-alife_training = { path = "../alife_training", optional = true }
 alife_world = { path = "../alife_world" }
 blake3.workspace = true
-bincode = { workspace = true, optional = true }
-bytemuck = { workspace = true, optional = true }
 bevy = { workspace = true, optional = true }
 bevy_ferracotta = { workspace = true, optional = true }
-bevy_hanabi = { version = "=0.20.0", default-features = false, optional = true }
 image = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
-zstd = { workspace = true, optional = true }
 
 # The Windows overlay samples the process directly via windows-sys.
 [target.'cfg(not(windows))'.dependencies]
 bevy = { workspace = true, optional = true, features = ["sysinfo_plugin"] }
+
+[target.'cfg(unix)'.dependencies]
+bevy = { workspace = true, optional = true, features = ["x11"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", optional = true, features = [
@@ -115,17 +59,32 @@ windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_System_Threading",
 ] }
 
+[dev-dependencies]
+# Feed Bevy's players to the same in-memory mixer without opening an output device.
+rodio = { version = "0.22", default-features = false }
+# Run the actual speech parser and renderer with a headless world, without the GPU frontend.
+alife_semantic = { path = "../alife_semantic" }
+
 [features]
-hot-weight-workbench = ["foundation-training", "alife_gpu_backend/hot-weight-workbench", "alife_runtime/hot-weight-workbench", "serde_json/raw_value"]
 default = []
+hot-weight-workbench = [
+    "alife_live_runtime/hot-weight-workbench",
+    "gpu-runtime",
+    "alife_gpu_backend/hot-weight-workbench",
+    "alife_runtime/hot-weight-workbench",
+    "dep:sha2",
+    "serde_json/raw_value",
+]
 # Explicit engineering/review launch; not implied by production-voxel-frontend.
-qualia-village-review = ["alife_world/qualia-village-review"]
+qualia-village-review = ["alife_live_runtime/qualia-village-review", "alife_world/qualia-village-review"]
 bevy-app = [
+    "gpu-runtime",
+    "alife_live_runtime/bevy-app",
+    "alife_core/game-frontend",
     "dep:accesskit",
     "dep:bevy",
     "dep:image",
     "dep:windows-sys",
-    "bevy/bevy_world_serialization",
     "bevy/async_executor",
     "bevy/bevy_asset",
     "bevy/bevy_log",
@@ -134,10 +93,7 @@ bevy-app = [
     "bevy/bevy_gilrs",
     "bevy/bevy_winit",
     "bevy/default_font",
-    "bevy/system_font_discovery",
     "bevy/multi_threaded",
-    "bevy/x11",
-    "bevy/wayland",
     "bevy/bevy_audio",
     "bevy/bevy_core_pipeline",
     "bevy/bevy_anti_alias",
@@ -147,43 +103,34 @@ bevy-app = [
     "bevy/bevy_post_process",
     "bevy/bevy_gltf",
     "bevy/gltf_animation",
-    "bevy/morph_animation",
     "bevy/bevy_mikktspace",
     "bevy/bevy_picking",
-    "bevy/bevy_sprite",
-    "bevy/bevy_sprite_render",
     "bevy/bevy_text",
     "bevy/bevy_ui",
     "bevy/bevy_input_focus",
     "bevy/bevy_ui_render",
     "bevy/mesh_picking",
     "bevy/png",
+    "bevy/jpeg",
     "bevy/tonemapping_luts",
     "bevy/ui_picking",
-    # Keep zstd-compressed KTX2/tonemapping support on the existing C backend.
-    "bevy/zstd_c",
-    "dep:zstd", # Builds compressed fixtures for the KTX2 decoder test.
+    # Use Bevy's pure-Rust zstd decoder (shared with bevy_ferracotta, no C zstd-sys build).
+    "bevy/zstd_rust",
 ]
-gpu-runtime = ["dep:rayon", "dep:windows-sys", "dep:alife_archive", "dep:alife_gpu_backend", "dep:alife_runtime", "dep:alife_semantic"]
-foundation-training = ["gpu-runtime", "dep:alife_training", "alife_training/receipt-lineage", "alife_runtime/training-rollout", "dep:sha2", "dep:bincode", "dep:zstd", "dep:bytemuck"]
-cpu-training = ["foundation-training", "alife_training/cpu-backend"]
+gpu-runtime = ["alife_live_runtime/gpu-runtime", "dep:rayon", "dep:windows-sys", "dep:alife_archive", "dep:alife_gpu_backend", "dep:alife_runtime", "dep:alife_semantic"]
 gpu-tests = [
+    "alife_live_runtime/gpu-tests",
+    "alife_core/lab-gpu-tests",
     "gpu-runtime",
-    "dep:alife_training",
     "alife_gpu_backend/gpu-tests",
     "alife_runtime/gpu-tests",
 ]
-vfx-hanabi = ["bevy-app", "dep:bevy_hanabi", "bevy_hanabi/3d"]
-ferracotta-creatures = ["production-voxel-frontend"]
-forge-creatures = ["ferracotta-creatures"] # Existing local launch configurations
 production-voxel-frontend = [
+    "alife_live_runtime/production-voxel-frontend",
     "bevy_ferracotta/editor",
     "bevy-app",
-    "bevy/jpeg",
-    "gpu-runtime",
-    "vfx-hanabi",
 ]
-hot-reload = ["bevy/file_watcher", "bevy/embedded_watcher", "alife_gpu_backend/hot-shaders"]
+hot-reload = ["alife_live_runtime/hot-reload", "bevy/file_watcher", "bevy/embedded_watcher", "alife_gpu_backend/hot-shaders"]
 # Keep existing development commands working. Bevy's combined DLL exceeds
 # the Windows export limit, so the launcher opts into it only on other hosts.
 dev-fast = ["hot-reload"]

@@ -1,16 +1,11 @@
-//! A registry-owned record stays validated only until its next mutable borrow.
-//!
-//! Keep the fields private to this child module: even the registry and its tests
-//! must pass through `DerefMut` to modify the canonical record. Shared access can
-//! only fill existing derived caches; it cannot change organism state.
+//! Registry-owned record whose validation proof invalidates on any `&mut` access.
 
 use std::{
     ops::{Deref, DerefMut},
     sync::OnceLock,
 };
 
-use super::{ScaffoldContractError, WorldOrganismRecord};
-use serde::{Serialize, Serializer};
+use super::WorldOrganismRecord;
 
 #[derive(Debug, Clone)]
 pub(super) struct RegisteredRecord {
@@ -22,10 +17,9 @@ impl RegisteredRecord {
     pub(super) fn new(record: WorldOrganismRecord) -> Self {
         Self { record, validated: OnceLock::new() }
     }
-    pub(super) fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    pub(super) fn validate_contract(&self) -> alife_core::ContractResult<()> {
         if self.validated.get().is_none() {
             self.record.validate_contract()?;
-            // Concurrent readers validate the same immutable record.
             let _ = self.validated.set(());
         }
         Ok(())
@@ -46,11 +40,5 @@ impl DerefMut for RegisteredRecord {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.validated.take();
         &mut self.record
-    }
-}
-
-impl Serialize for RegisteredRecord {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.record.serialize(serializer)
     }
 }

@@ -33,13 +33,8 @@ impl FoundationAbiSelection {
         use GeneticWeightSignPolicy::*;
         match projection {
             ProjectionType::LateralInhibition => StrictNegative,
-            ProjectionType::Homeostatic if kind == CompiledSynapseKind::Recurrent => Nonnegative,
-            ProjectionType::MotorProposal if kind == CompiledSynapseKind::Recurrent => {
-                if matches!(self, Self::N2048ExperimentalGraphV3(_)) {
-                    Signed
-                } else {
-                    Nonnegative
-                }
+            ProjectionType::Homeostatic | ProjectionType::MotorProposal if kind == CompiledSynapseKind::Recurrent => {
+                Nonnegative
             }
             _ => Signed,
         }

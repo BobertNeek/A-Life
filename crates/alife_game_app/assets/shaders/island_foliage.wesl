@@ -15,6 +15,7 @@ struct WindUniform {
     settings: vec4<f32>,
     sunlight: vec4<f32>,
     garden: vec4<f32>,
+    edits: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> wind: WindUniform;
@@ -24,6 +25,7 @@ struct WindUniform {
 @group(constants::MATERIAL_BIND_GROUP) @binding(104) var pigment_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var garden_cover: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(106) var garden_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(107) var edit_mask: texture_2d<f32>;
 
 // Both representations use the planted root, even for an overhanging crown.
 // Finish before the 158 m scene cut so the two culling clocks can differ.
@@ -122,6 +124,13 @@ fn vertex(raw: Vertex) -> VertexOutput {
             let cover_uv = (root - wind.garden.xy) * wind.garden.z;
             let cover = textureSampleLevel(garden_cover, garden_sampler, cover_uv, 0.0).r;
             openness = min(openness, 1.0 - smoothstep(0.04,0.58,cover));
+        }
+        if wind.edits.z > 0.0 {
+            // Sample the shared root, never individual blades or flower parts.
+            // Taper the verge before the opaque part of the mottled paving.
+            let edit_uv = (root - wind.edits.xy) * wind.edits.z;
+            let edit = textureSampleLevel(edit_mask, garden_sampler, edit_uv, 0.0).rg;
+            openness *= (1.0 - smoothstep(0.12,0.39,edit.r)) * (1.0 - smoothstep(0.0,0.04,edit.g));
         }
         let tuft = sin(dot(root, vec2(1.68, 0.74))) * sin(dot(root, vec2(-0.54, 2.34)));
         let density = smoothstep(0.65, 0.98, bed.b) * growth * smoothstep(0.06, 0.64, openness);
@@ -382,50 +391,56 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 @if(VERTEX_UVS_B) {
         let disk_width = length(fwidth(in.uv_b));
 }
-        let axis = abs(in.uv.x);
         let organ = in.uv.y;
-        // Filter the midrib and translucent margins as the blade turns edge-on.
-        let visible = 1.0 - smoothstep(0.39,1.06,width);
-        let spine = 1.0 - smoothstep(0.04,0.14 + width,axis);
-        let rim = smoothstep(0.65,1.0,axis);
-        var finish = vec3(1.0);
         if organ >= 0.0 {
-            let striae = cos(23.0 * axis + 2.1*organ) * (1.0 - smoothstep(0.03,0.21,width));
-            // A raised midrib separates the lit and shaded halves of the fold.
-            finish = vec3(0.88 + 0.25*spine + 0.18*rim + 0.08*striae + 0.11*in.uv.x);
-            surface.material.perceptual_roughness = mix(0.82,0.58,organ);
+            surface.material.perceptual_roughness = mix(0.82, 0.58, organ);
         } else if organ >= -2.1 {
-            let lengthwise = organ + 2.0;
-            // Pale chevron across the fold of each clover leaflet.
-            let mottling = sky_noise(in.uv*vec2(6.5,14.0));
-            let band = abs(lengthwise - 0.67 + 0.26*axis + 0.045*(mottling-0.5));
-            let arch = 1.0 - smoothstep(0.024,0.072+width*0.28,band);
-            let vein = abs(fract((lengthwise + 0.36*axis)*5.0) - 0.5);
-            let ribs = 1.0 - smoothstep(0.025,0.10 + width,vein);
-            finish = vec3(0.32+0.42*lengthwise+0.34*spine+0.24*rim+0.21*ribs+0.37*mottling)
-                + vec3(1.38,0.86,1.02)*arch;
             surface.material.perceptual_roughness = 0.59;
         } else if organ >= -4.1 {
-            let y = organ + 4.0;
-            let fleck = sky_noise(in.uv*vec2(9.2,4.5));
-            let veins = sin((14.0+7.0*y)*axis + 0.95*fleck - 2.7*y) * (1.0 - smoothstep(0.04,0.24,width));
-            let throat = smoothstep(0.17,0.68,y+0.078*fleck);
-            let guide = (1.0-throat) * (0.35 + 0.65*spine);
-            finish = vec3(0.42+0.19*fleck+0.21*rim+0.26*spine+0.14*veins+0.23*y)
-                * mix(vec3(0.71,0.34,0.25),vec3(1.0),throat) + vec3(0.68,0.40,0.07)*guide;
             surface.material.perceptual_roughness = 0.71;
         }
+        // Filter the midrib and translucent margins as the blade turns edge-on.
+        let visible = 1.0 - smoothstep(0.39, 1.06, width);
+        if visible > 0.0 {
+            let axis = abs(in.uv.x);
+            let spine = 1.0 - smoothstep(0.04, 0.14 + width, axis);
+            let rim = smoothstep(0.65, 1.0, axis);
+            var finish = vec3(1.0);
+            if organ >= 0.0 {
+                let striae = cos(23.0 * axis + 2.1 * organ) * (1.0 - smoothstep(0.03, 0.21, width));
+                // A raised midrib separates the lit and shaded halves of the fold.
+                finish = vec3(0.88 + 0.25 * spine + 0.18 * rim + 0.08 * striae + 0.11 * in.uv.x);
+            } else if organ >= -2.1 {
+                let lengthwise = organ + 2.0;
+                // Pale chevron across the fold of each clover leaflet.
+                let mottling = sky_noise(in.uv * vec2(6.5, 14.0));
+                let band = abs(lengthwise - 0.67 + 0.26 * axis + 0.045 * (mottling - 0.5));
+                let arch = 1.0 - smoothstep(0.024, 0.072 + width * 0.28, band);
+                let vein = abs(fract((lengthwise + 0.36 * axis) * 5.0) - 0.5);
+                let ribs = 1.0 - smoothstep(0.025, 0.10 + width, vein);
+                finish = vec3(0.32 + 0.42 * lengthwise + 0.34 * spine + 0.24 * rim + 0.21 * ribs + 0.37 * mottling)
+                    + vec3(1.38, 0.86, 1.02) * arch;
+            } else if organ >= -4.1 {
+                let y = organ + 4.0;
+                let fleck = sky_noise(in.uv * vec2(9.2, 4.5));
+                let veins = sin((14.0 + 7.0 * y) * axis + 0.95 * fleck - 2.7 * y) * (1.0 - smoothstep(0.04, 0.24, width));
+                let throat = smoothstep(0.17, 0.68, y + 0.078 * fleck);
+                let guide = (1.0 - throat) * (0.35 + 0.65 * spine);
+                finish = vec3(0.42 + 0.19 * fleck + 0.21 * rim + 0.26 * spine + 0.14 * veins + 0.23 * y)
+                    * mix(vec3(0.71, 0.34, 0.25), vec3(1.0), throat) + vec3(0.68, 0.40, 0.07) * guide;
+            }
 @if(VERTEX_UVS_B) {
-        if organ < -5.5 {
-            let seed = sky_noise(in.uv_b*7.7);
-            let ring = 1.0 - smoothstep(0.08,0.27,abs(length(in.uv_b)-0.68));
-            let pollen = vec3(0.24,0.065,0.035) + vec3(0.88,0.49,0.23)*seed
-                + vec3(0.76,0.72,0.46)*ring;
-            finish = mix(vec3(0.91,0.63,0.48),pollen,1.0 - smoothstep(0.12,0.55,disk_width));
-        }
+            if organ < -5.5 {
+                let seed = sky_noise(in.uv_b * 7.7);
+                let ring = 1.0 - smoothstep(0.08, 0.27, abs(length(in.uv_b) - 0.68));
+                let pollen = vec3(0.24, 0.065, 0.035) + vec3(0.88, 0.49, 0.23) * seed
+                    + vec3(0.76, 0.72, 0.46) * ring;
+                finish = mix(vec3(0.91, 0.63, 0.48), pollen, 1.0 - smoothstep(0.12, 0.55, disk_width));
+            }
 }
-        surface.material.base_color = vec4(surface.material.base_color.rgb *
-            mix(vec3(1.0),finish,visible),1.0);
+            surface.material.base_color = vec4(surface.material.base_color.rgb *
+                mix(vec3(1.0), finish, visible), 1.0);
+        }
     }
 }
     let light = wind.sunlight.xyz;

@@ -1,16 +1,72 @@
 """Measure an N2048 checkpoint on the GPU, without changing or training it."""
 import argparse
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
 import subprocess
 import tempfile
+import time
 
 from n2048_rooms import EAT_INTERACTION_PROTOCOL, ROOM_REVISION, batches, suite
 from n2048_scoring import (DEV_SEEDS, PRIVATE_TRIALS, FULL_TICKS, SCREEN_TICKS,
                             grade_rooms, grade_island, score)
-from run_hot_weight_workbench_capacity import Client, daemon, sha256
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+@contextmanager
+def daemon(binary, run_dir, name):
+    with (run_dir / f"{name}.stderr.log").open("w", encoding="utf-8") as stderr:
+        with subprocess.Popen(
+            [str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=stderr, text=True, encoding="utf-8",
+        ) as process:
+            try:
+                yield process
+            finally:
+                if process.poll() is None:
+                    process.stdin.close()
+                    try:
+                        process.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+
+
+class Client:
+    def __init__(self, process, run_dir, name):
+        self.process = process
+        self.run_dir = run_dir
+        self.name = name
+        self.sequence = 0
+
+    def call(self, op, **args):
+        self.sequence += 1
+        request_id = f"{self.name}-{self.sequence:02d}-{op}"
+        print(f"{request_id} started", flush=True)
+        start = time.perf_counter()
+        request = dict(schema=1, id=request_id, op=op, args=args)
+        self.process.stdin.write(json.dumps(request) + "\n")
+        self.process.stdin.flush()
+        response_line = self.process.stdout.readline()
+        elapsed = time.perf_counter() - start
+        if not response_line:
+            raise RuntimeError(f"{request_id}: daemon closed stdout, see {self.name}.stderr.log")
+        response = json.loads(response_line)
+        evidence = dict(request=request, wall_seconds=elapsed, response=response)
+        (self.run_dir / f"{request_id}.json").write_text(
+            json.dumps(evidence, indent=2) + "\n", encoding="utf-8",
+        )
+        print(f"{request_id} finished in {elapsed:.3f}s", flush=True)
+        if response["id"] != request_id or not response["ok"]:
+            raise RuntimeError(f"{request_id}: {response}")
+        return response["result"]
 
 
 def measure_rooms(binary, checkpoint, digest, seed, folder):

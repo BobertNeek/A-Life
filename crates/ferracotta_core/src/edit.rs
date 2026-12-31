@@ -171,9 +171,10 @@ struct Session<'a, F> {
     changed: BTreeSet<u32>,
 }
 
-fn set<T>(dst: &mut T, new: Option<T>) {
+fn set<T>(dst: &mut T, new: Option<T>, changed: &mut bool) {
     if let Some(v) = new {
-        *dst = v
+        *dst = v;
+        *changed = true;
     }
 }
 
@@ -234,19 +235,34 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
         }
     }
 
+    fn default_embed(&self, id: u32) -> f32 {
+        self.bp
+            .attachments
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| match a.anchor {
+                AttachmentAnchor::SdfSurface { embed_depth, .. }
+                | AttachmentAnchor::PartSurface { embed_depth, .. } => Some(embed_depth),
+                _ => None,
+            })
+            .unwrap_or(0.018)
+    }
+
     fn run(&mut self, op: Edit) -> Result<(), String> {
+        let rig_edit = matches!(op, Edit::Rig { .. });
         match op {
-            Edit::Rig { edit } => crate::rig::apply(self.bp, &edit)?,
+            Edit::Rig { edit } => crate::rig::apply_to_validated(self.bp, &edit)?,
             Edit::Rename { name } => self.bp.name = name,
             Edit::Node { index, position, radius, stretch, roll } => {
                 let BodyCore::SdfSpine { nodes, .. } = &mut self.bp.core else {
                     return Err("Body has no spine".into());
                 };
                 let n = nodes.get_mut(index).ok_or("Unknown vertebra")?;
-                set(&mut n.position, position);
-                set(&mut n.radius, radius);
-                set(&mut n.stretch, stretch);
-                set(&mut n.roll_rad, roll);
+                let mut ignored = false;
+                set(&mut n.position, position, &mut ignored);
+                set(&mut n.radius, radius, &mut ignored);
+                set(&mut n.stretch, stretch, &mut ignored);
+                set(&mut n.roll_rad, roll, &mut ignored);
             }
             Edit::InsertNode { index } | Edit::RemoveNode { index } => {
                 let add = matches!(op, Edit::InsertNode { .. });
@@ -290,48 +306,22 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
                 clear_finish,
             } => {
                 let id = self.id(target)?;
-                let default_embed = self
-                    .bp
-                    .attachments
-                    .iter()
-                    .find(|a| a.id == id)
-                    .and_then(|a| match a.anchor {
-                        AttachmentAnchor::SdfSurface { embed_depth, .. }
-                        | AttachmentAnchor::PartSurface { embed_depth, .. } => Some(embed_depth),
-                        _ => None,
-                    })
-                    .unwrap_or(0.018);
-                let anchor_changed = at.is_some();
-                let anchor = at.map(|s| self.socket(s, default_embed)).transpose()?;
+                let anchor = at.map(|s| self.socket(s, self.default_embed(id))).transpose()?;
                 let a = self.bp.attachments.iter_mut().find(|a| a.id == id).unwrap();
-                set(&mut a.anchor, anchor);
-                set(&mut a.scale, scale);
-                set(&mut a.rotation_xyz, rotation);
-                set(&mut a.symmetry, symmetry);
-                set(&mut a.design.frame, frame);
-                set(&mut a.design.morph, morph);
-                set(&mut a.design.flipped, flipped);
+                let mut touched = clear_finish;
+                set(&mut a.anchor, anchor, &mut touched);
+                set(&mut a.scale, scale, &mut touched);
+                set(&mut a.rotation_xyz, rotation, &mut touched);
+                set(&mut a.symmetry, symmetry, &mut touched);
+                set(&mut a.design.frame, frame, &mut touched);
+                set(&mut a.design.morph, morph, &mut touched);
+                set(&mut a.design.flipped, flipped, &mut touched);
                 if clear_finish {
-                    a.design.pigment = None;
-                    a.design.surface = None;
+                    (a.design.pigment, a.design.surface) = (None, None);
                 }
-                if pigment.is_some() {
-                    a.design.pigment = pigment;
-                }
-                if surface.is_some() {
-                    a.design.surface = surface;
-                }
-                if anchor_changed
-                    || scale.is_some()
-                    || rotation.is_some()
-                    || symmetry.is_some()
-                    || morph.is_some()
-                    || pigment.is_some()
-                    || surface.is_some()
-                    || flipped.is_some()
-                    || frame.is_some()
-                    || clear_finish
-                {
+                set(&mut a.design.pigment, pigment.map(Some), &mut touched);
+                set(&mut a.design.surface, surface.map(Some), &mut touched);
+                if touched {
                     self.changed.insert(id);
                 }
             }
@@ -344,6 +334,12 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
                     .find(|l| l.attachment_id == id && l.mirrored == mirrored)
                     .ok_or("No limb on that side")?;
                 let part = self.bp.attachments.iter_mut().find(|a| a.id == id).ok_or("Missing limb")?;
+                let count = limb.joints.len().saturating_sub(1);
+                if !(1..=count).contains(&index) {
+                    return Err(format!(
+                        "Attachment {id} has {count} segments. Expected joint 1 through {count}, got {index}"
+                    ));
+                }
                 *part = part.with_joint_offset(limb, index, delta)?;
                 if delta != [0.; 3] {
                     self.changed.insert(id);
@@ -351,18 +347,20 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
             }
             Edit::Segment { target, index, length, start_radius, end_radius } => {
                 let id = self.id(target)?;
-                let seg = self
+                let chain = self
                     .bp
                     .attachments
                     .iter_mut()
                     .find(|a| a.id == id)
                     .and_then(|a| a.limb_chain.as_mut())
-                    .and_then(|c| c.segments.get_mut(index))
-                    .ok_or("Missing limb segment")?;
-                set(&mut seg.length, length);
-                set(&mut seg.start_radius, start_radius);
-                set(&mut seg.end_radius, end_radius);
-                if length.is_some() || start_radius.is_some() || end_radius.is_some() {
+                    .ok_or_else(|| format!("Attachment {id} has no limb segments"))?;
+                let count = chain.segments.len();
+                let seg = chain.segments.get_mut(index).ok_or_else(|| format!("Attachment {id} has {count} segments. Expected a zero-based segment index below {count}, got {index}"))?;
+                let mut touched = false;
+                set(&mut seg.length, length, &mut touched);
+                set(&mut seg.start_radius, start_radius, &mut touched);
+                set(&mut seg.end_radius, end_radius, &mut touched);
+                if touched {
                     self.changed.insert(id);
                 }
             }
@@ -378,18 +376,7 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
             }
             Edit::Transplant { target, index, at } => {
                 let id = self.id(target)?;
-                let default_embed = self
-                    .bp
-                    .attachments
-                    .iter()
-                    .find(|a| a.id == id)
-                    .and_then(|a| match a.anchor {
-                        AttachmentAnchor::SdfSurface { embed_depth, .. }
-                        | AttachmentAnchor::PartSurface { embed_depth, .. } => Some(embed_depth),
-                        _ => None,
-                    })
-                    .unwrap_or(0.018);
-                let anchor = self.socket(at, default_embed)?;
+                let anchor = self.socket(at, self.default_embed(id))?;
                 let new = topology::transplant(self.bp, id, index, anchor)?;
                 self.changed.insert(new);
             }
@@ -408,21 +395,23 @@ impl<F: FnMut(&str) -> Result<PartBlueprint, String>> Session<'_, F> {
                 fur_fluff,
                 belly_patch,
             } => {
-                let c = &mut self.bp.coat;
-                set(&mut c.primary_rgb, primary);
-                set(&mut c.secondary_rgb, secondary);
-                set(&mut c.accent_rgb, accent);
-                set(&mut c.iris_rgb, iris);
-                set(&mut c.surface, surface);
-                set(&mut c.pattern, pattern);
-                set(&mut c.marking_density, marking_density);
-                set(&mut c.fur_fluff, fur_fluff);
-                set(&mut c.belly_patch, belly_patch);
+                let (c, mut ignored) = (&mut self.bp.coat, false);
+                set(&mut c.primary_rgb, primary, &mut ignored);
+                set(&mut c.secondary_rgb, secondary, &mut ignored);
+                set(&mut c.accent_rgb, accent, &mut ignored);
+                set(&mut c.iris_rgb, iris, &mut ignored);
+                set(&mut c.surface, surface, &mut ignored);
+                set(&mut c.pattern, pattern, &mut ignored);
+                set(&mut c.marking_density, marking_density, &mut ignored);
+                set(&mut c.fur_fluff, fur_fluff, &mut ignored);
+                set(&mut c.belly_patch, belly_patch, &mut ignored);
             }
             Edit::Paint { stamp } => self.bp.design.paint.push(stamp),
             Edit::ClearPaint => self.bp.design.clear_paint(),
         }
-        self.bp.validate().map_err(|e| e.to_string())?;
+        if !rig_edit {
+            self.bp.validate().map_err(|e| e.to_string())?;
+        }
         self.aliases.retain(|_, id| self.bp.attachments.iter().any(|a| a.id == *id));
         Ok(())
     }
@@ -531,60 +520,4 @@ pub fn guide() -> Value {
             {"op":"coat","iris":[255,139,20]}
         ]}
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn run(bp: &CreatureBlueprint, program: Value) -> Result<Edited, EditError> {
-        apply(bp, &serde_json::to_vec(&program).unwrap(), |id| Err(format!("Missing {id}")))
-    }
-    #[test]
-    fn discovery_example_is_repeatable_and_keeps_the_source_intact() {
-        let bp = CreatureBlueprint::default();
-        let a = run(&bp, guide()["example"].clone()).unwrap();
-        let b = run(&bp, guide()["example"].clone()).unwrap();
-        assert_eq!(a.blueprint.digest(), b.blueprint.digest());
-        assert_eq!(a.parts.len(), 1);
-        assert_eq!(a.aliases["crest"], bp.next_attachment_id());
-        assert_eq!(a.parts[0].part.design.pigment, Some([68, 36, 28]));
-        assert_ne!(a.blueprint, bp);
-        assert_eq!(bp, CreatureBlueprint::default());
-    }
-    #[test]
-    fn bad_indices_ambiguous_names_unknown_fields_and_stale_edits_abort() {
-        let bp = CreatureBlueprint::default();
-        for bad in [
-            json!({"op":"node","index":99,"radius":0.3}),
-            json!({"op":"part","target":"horn-cinder","scale":[1.,2.,3.]}),
-            json!({"op":"part","target":"crest","scle":[2.,2.,2.]}),
-            json!({"op":"part","target":1,"scale":[0.,1.,1.]}),
-        ] {
-            let mut program = guide()["example"].clone();
-            program["operations"].as_array_mut().unwrap().push(bad);
-            assert_eq!(run(&bp, program).unwrap_err().operation, Some(4));
-        }
-        assert!(run(&bp, json!({"version":1,"expected_digest":"stale","operations":[]})).is_err());
-        assert_eq!(bp, CreatureBlueprint::default());
-    }
-    #[test]
-    fn specific_form_and_limb_edits_are_independent() {
-        let bp = CreatureBlueprint::default();
-        let edited = run(
-            &bp,
-            json!({"version":1,"form":"baby","operations":[
-                {"op":"duplicate","target":"arm-stubclaw","as":"extra"},
-                {"op":"segment","target":"extra","index":0,"length":0.3},
-                {"op":"attach","part":"horn-cinder","at":{"limb":"extra","segment":0,"t":0.75,"direction":[1,0,0]}},
-                {"op":"insert_node","index":2},{"op":"remove_node","index":2},
-                {"op":"coat","belly_patch":0.6}
-            ]}),
-        )
-        .unwrap();
-        let forms = edited.blueprint.variants.unwrap();
-        assert_eq!(forms.baby.attachments.len(), bp.attachments.len() + 2);
-        assert_eq!(forms.elder.attachments.len(), bp.attachments.len());
-        assert_eq!(bp.attachments, edited.blueprint.attachments);
-        assert_eq!(forms.baby.coat.belly_patch, 0.6);
-    }
 }

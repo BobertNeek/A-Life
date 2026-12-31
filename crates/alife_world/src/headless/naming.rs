@@ -32,38 +32,34 @@ impl HeadlessWorld {
     /// world interactions; registered organisms must still be alive.
     pub fn rename_agent(&mut self, id: WorldEntityId, name: &str) -> Result<(), RenameAgentError> {
         let object = self.entity(id).ok_or(RenameAgentError::InvalidTarget)?;
-        if !id.is_valid()
-            || object.kind != WorldObjectKind::Agent
-            || object.consumed
-            || object.organism_id.is_none_or(|organism| {
-                !organism.is_valid()
-                    || self.organism_registry.get(organism).is_some_and(|record| !record.lifecycle().is_alive())
-            })
-        {
-            return Err(RenameAgentError::InvalidTarget);
-        }
-        if name.chars().any(char::is_control) {
-            return Err(RenameAgentError::ControlCharacter);
-        }
+        bail_if!(
+            !id.is_valid()
+                || object.kind != WorldObjectKind::Agent
+                || object.consumed
+                || object.organism_id.is_none_or(|organism| {
+                    !organism.is_valid()
+                        || self.organism_registry.get(organism).is_some_and(|record| !record.lifecycle().is_alive())
+                }),
+            RenameAgentError::InvalidTarget
+        );
+        bail_if!(name.chars().any(char::is_control), RenameAgentError::ControlCharacter);
         let name = name.trim();
-        if name.is_empty() {
-            return Err(RenameAgentError::EmptyName);
-        }
+        bail_if!(name.is_empty(), RenameAgentError::EmptyName);
         if name.chars().count() > MAX_AGENT_NAME_CHARS {
             return Err(RenameAgentError::TooLong { max_chars: MAX_AGENT_NAME_CHARS });
         }
         let folded = name.to_lowercase();
-        if name != object.label.as_str()
-            && (folded.starts_with("voice-token-")
-                || folded.starts_with("organism-")
-                || self
-                    .ecology
-                    .spawn_policies
-                    .iter()
-                    .any(|policy| folded.starts_with(&format!("{}-", policy.label_prefix).to_lowercase())))
-        {
-            return Err(RenameAgentError::ReservedName);
-        }
+        bail_if!(
+            name != object.label.as_str()
+                && (folded.starts_with("voice-token-")
+                    || folded.starts_with("organism-")
+                    || self
+                        .ecology
+                        .spawn_policies
+                        .iter()
+                        .any(|policy| folded.starts_with(&format!("{}-", policy.label_prefix).to_lowercase()))),
+            RenameAgentError::ReservedName
+        );
         if self.objects.values().any(|other| other.id != id && other.label.to_lowercase() == folded) {
             return Err(RenameAgentError::NameInUse);
         }

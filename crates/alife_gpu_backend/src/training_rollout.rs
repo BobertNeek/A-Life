@@ -1,31 +1,25 @@
 //! Training-only behavior-policy evidence. Neural logits and samples originate on GPU.
-use alife_core::{ActionKind, PerceptionFrame, PerceptionFrameDigest, ScaffoldContractError};
+use alife_core::{ActionKind, ContractError, ContractResult, PerceptionFrame, PerceptionFrameDigest};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub(crate) const TRAINING_PAYLOAD_TAG: u32 = 0x8000_0000;
+const ERR_EVIDENCE: ContractError = ContractError::InvalidDecisionEvidence;
 
-/// Exact GPU state at an explicitly requested training boundary. Offsets in
-/// brain_slot.word_ranges() are absolute; subtract mutable_word_base to index words.
-/// Kept outside portable saves and obtained through the existing GPU readback.
+/// Exact GPU state at an explicitly requested training boundary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuTrainingStateSnapshot {
     pub handle: crate::GpuBrainHandle,
     pub tick: u64,
-    /// Admission uses the next nonzero dispatch label, so the first committed
-    /// dispatch can retain this value. Activity cursors/receipts establish work;
-    /// later dispatches advance the label. This is not a completed-work count.
     pub logical_dispatch_generation: u64,
     pub active_activation_side: u8,
     pub active_weight_generation: u64,
     pub active_weight_bank: u8,
-    /// Immutable compiled graph shared by captures from the same residency.
     pub phenotype: Arc<alife_core::BrainPhenotype>,
     pub brain_slot: crate::GpuBrainSlot,
     pub v11: crate::GpuV11Checkpoint,
     pub mutable_word_base: u32,
     pub mutable_words: Vec<u32>,
-    /// Exact production-only recurrent additions, indexed in the live slot.
     pub structural_synapses: Vec<GpuTrainingStructuralSynapse>,
 }
 
@@ -42,24 +36,21 @@ pub struct GpuTrainingStructuralSynapse {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GpuTrainingSamplingConfig {
     pub seed: u32,
-    /// Caller-owned counter, never inferred from wall time or frame ordering.
     pub counter: u32,
     pub temperature: f32,
     pub demonstrator: Option<GpuTrainingDemonstratorAction>,
 }
+
 impl GpuTrainingSamplingConfig {
-    pub fn validate(self) -> Result<(), ScaffoldContractError> {
-        if !self.temperature.is_finite() || self.temperature < 1.0e-4 {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        if let Some(action) = self.demonstrator {
-            if action.representative_index >= 32
-                || action.motor_indices.iter().any(|index| *index != u16::MAX && *index >= 32)
-            {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
-            }
-        }
-        Ok(())
+    pub fn validate(self) -> ContractResult<()> {
+        alife_core::reject_if(
+            !self.temperature.is_finite()
+                || self.temperature < 1.0e-4
+                || self.demonstrator.is_some_and(|a| {
+                    a.representative_index >= 32 || a.motor_indices.iter().any(|&i| i != u16::MAX && i >= 32)
+                }),
+            ERR_EVIDENCE,
+        )
     }
 }
 
@@ -67,35 +58,21 @@ impl GpuTrainingSamplingConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuTrainingDemonstratorAction {
     pub representative_index: u16,
-    /// Zero-based indexes; u16::MAX for an empty channel. Forced slot equals representative.
     pub motor_indices: [u16; 6],
 }
 
 impl GpuTrainingDemonstratorAction {
-    pub(crate) fn validate_for_frame(
-        self,
-        frame: &PerceptionFrame,
-        enabled_channels: u32,
-    ) -> Result<(), ScaffoldContractError> {
-        let representative = frame
-            .candidates()
-            .get(self.representative_index as usize)
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-        let forced = slot(representative.kind).unwrap_or(4);
-        for (channel, index) in self.motor_indices.iter().copied().enumerate() {
-            if channel == forced {
-                if index != self.representative_index {
-                    return Err(ScaffoldContractError::InvalidDecisionEvidence);
-                }
-            } else if index != u16::MAX {
-                let candidate =
-                    frame.candidates().get(index as usize).ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-                if slot(candidate.kind) != Some(channel) || enabled_channels & (1 << channel) == 0 {
-                    return Err(ScaffoldContractError::InvalidDecisionEvidence);
-                }
+    pub(crate) fn validate_for_frame(self, frame: &PerceptionFrame, enabled_channels: u32) -> ContractResult<()> {
+        let rep = frame.candidates().get(self.representative_index as usize).ok_or(ERR_EVIDENCE)?;
+        let forced = slot(rep.kind).unwrap_or(4);
+        for (ch, idx) in self.motor_indices.into_iter().enumerate() {
+            if ch == forced {
+                bail_if!(idx != self.representative_index, ERR_EVIDENCE);
+            } else if idx != u16::MAX {
+                let c = frame.candidates().get(idx as usize).ok_or(ERR_EVIDENCE)?;
+                bail_if!(slot(c.kind) != Some(ch) || enabled_channels & (1 << ch) == 0, ERR_EVIDENCE);
             }
         }
-        // Only GPU-produced logits can prove a requested empty channel is empty.
         Ok(())
     }
 }
@@ -115,49 +92,31 @@ pub struct GpuTrainingRolloutReceipt {
     pub active_weight_generation: u64,
     pub sampling: GpuTrainingSamplingConfig,
     pub logits: Vec<f32>,
-    /// Exact GPU-produced flattened candidate inputs, candidate-major.
     pub decoder_inputs: Vec<f32>,
     pub decoder_input_stride: usize,
     pub representative_mask: u32,
     pub motor_masks: [u32; 6],
     pub forced_motor_slots: Vec<u8>,
     pub representative_index: u16,
-    /// u16::MAX means an empty channel. The forced channel contains the representative.
     pub motor_indices: [u16; 6],
-    /// Representative then six channels; forced/empty channels contribute zero.
     pub factor_log_probabilities: [f32; 7],
     pub behavior: GpuTrainingBehaviorKind,
-    /// Behavior probability exists only for sampled on-policy actions. Never PPO-replay demonstrations.
     pub joint_log_probability: Option<f32>,
-    /// Current neural policy likelihood, including for supervised demonstration targets.
     pub policy_joint_log_probability: f32,
 }
 
 fn behavior_probability(
     demonstrator: Option<GpuTrainingDemonstratorAction>,
-    representative_index: u16,
-    motor_indices: [u16; 6],
-    policy_log_probability: f32,
-) -> Result<(GpuTrainingBehaviorKind, Option<f32>), ScaffoldContractError> {
-    if let Some(demonstrator) = demonstrator {
-        if demonstrator.representative_index != representative_index || demonstrator.motor_indices != motor_indices {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
+    rep: u16,
+    motor: [u16; 6],
+    policy_log_prob: f32,
+) -> ContractResult<(GpuTrainingBehaviorKind, Option<f32>)> {
+    match demonstrator {
+        Some(d) if d.representative_index == rep && d.motor_indices == motor => {
+            Ok((GpuTrainingBehaviorKind::Demonstrator, None))
         }
-        Ok((GpuTrainingBehaviorKind::Demonstrator, None))
-    } else {
-        Ok((GpuTrainingBehaviorKind::OnPolicy, Some(policy_log_probability)))
-    }
-}
-
-impl GpuTrainingRolloutReceipt {
-    /// PPO callers must use this gate; teacher likelihood is never behavior likelihood.
-    pub fn on_policy_log_probability(&self) -> Result<f32, ScaffoldContractError> {
-        if self.behavior != GpuTrainingBehaviorKind::OnPolicy || self.sampling.demonstrator.is_some() {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        self.joint_log_probability
-            .filter(|value| value.is_finite() && *value == self.policy_joint_log_probability)
-            .ok_or(ScaffoldContractError::InvalidDecisionEvidence)
+        Some(_) => Err(ERR_EVIDENCE),
+        None => Ok((GpuTrainingBehaviorKind::OnPolicy, Some(policy_log_prob))),
     }
 }
 
@@ -172,27 +131,14 @@ fn slot(kind: ActionKind) -> Option<usize> {
     }
 }
 
-fn log_probability(logits: &[f32], mask: u32, chosen: u16, temperature: f32) -> Result<f32, ScaffoldContractError> {
-    if chosen as usize >= logits.len() || mask & (1u32 << chosen) == 0 {
-        return Err(ScaffoldContractError::InvalidDecisionEvidence);
-    }
-    let maximum = logits
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| mask & (1u32 << i) != 0)
-        .map(|(_, v)| *v as f64)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let sum: f64 = logits
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| mask & (1u32 << i) != 0)
-        .map(|(_, v)| ((*v as f64 - maximum) / temperature as f64).exp())
-        .sum();
-    let result = ((logits[chosen as usize] as f64 - maximum) / temperature as f64 - sum.ln()) as f32;
-    if !result.is_finite() {
-        return Err(ScaffoldContractError::InvalidDecisionEvidence);
-    }
-    Ok(result)
+fn log_probability(logits: &[f32], mask: u32, chosen: u16, temperature: f32) -> ContractResult<f32> {
+    bail_if!(chosen as usize >= logits.len() || mask & (1u32 << chosen) == 0, ERR_EVIDENCE);
+    let active = || logits.iter().enumerate().filter(|(i, _)| mask & (1u32 << i) != 0).map(|(_, &v)| v as f64);
+    let max = active().fold(f64::NEG_INFINITY, f64::max);
+    let sum: f64 = active().map(|v| ((v - max) / temperature as f64).exp()).sum();
+    let res = ((logits[chosen as usize] as f64 - max) / temperature as f64 - sum.ln()) as f32;
+    bail_if!(!res.is_finite(), ERR_EVIDENCE);
+    Ok(res)
 }
 
 #[expect(
@@ -209,36 +155,32 @@ pub(crate) fn build_receipt(
     decoder_input_bits: &[u32],
     representative_index: u16,
     encoded_motor_indices: [u16; 6],
-) -> Result<GpuTrainingRolloutReceipt, ScaffoldContractError> {
+) -> ContractResult<GpuTrainingRolloutReceipt> {
     sampling.validate()?;
-    if bits.len() != frame.candidates().len() || bits.is_empty() || bits.len() > 32 || enabled_channels == 0 {
-        return Err(ScaffoldContractError::InvalidDecisionEvidence);
-    }
-    if !decoder_input_bits.len().is_multiple_of(bits.len())
-        || !(24..=64).contains(&(decoder_input_bits.len() / bits.len()))
-    {
-        return Err(ScaffoldContractError::InvalidDecisionEvidence);
-    }
-    let decoder_inputs: Vec<f32> = decoder_input_bits.iter().map(|v| f32::from_bits(*v)).collect();
-    if decoder_inputs.iter().any(|v| !v.is_finite()) {
-        return Err(ScaffoldContractError::InvalidDecisionEvidence);
-    }
+    bail_if!(
+        bits.len() != frame.candidates().len()
+            || bits.is_empty()
+            || bits.len() > 32
+            || enabled_channels == 0
+            || !decoder_input_bits.len().is_multiple_of(bits.len())
+            || !(24..=64).contains(&(decoder_input_bits.len() / bits.len())),
+        ERR_EVIDENCE
+    );
+    let decoder_inputs: Vec<f32> = decoder_input_bits.iter().map(|&v| f32::from_bits(v)).collect();
+    bail_if!(decoder_inputs.iter().any(|v| !v.is_finite()), ERR_EVIDENCE);
     let decoder_input_stride = decoder_inputs.len() / bits.len();
-    let logits: Vec<f32> = bits.iter().map(|bits| f32::from_bits(*bits)).collect();
-    let mut representative_mask = 0;
-    let mut motor_masks = [0; 6];
-    let mut forced_motor_slots = Vec::with_capacity(bits.len());
-    for (index, candidate) in frame.candidates().iter().enumerate() {
-        let motor = slot(candidate.kind);
-        forced_motor_slots.push(motor.unwrap_or(4) as u8);
-        if !logits[index].is_finite() {
+    let logits: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
+    let (mut representative_mask, mut motor_masks, mut forced_motor_slots) =
+        (0, [0; 6], Vec::with_capacity(bits.len()));
+    for (i, c) in frame.candidates().iter().enumerate() {
+        let m = slot(c.kind);
+        forced_motor_slots.push(m.unwrap_or(4) as u8);
+        if !logits[i].is_finite() {
             continue;
         }
-        representative_mask |= 1u32 << index;
-        if let Some(motor) = motor {
-            if enabled_channels & (1u32 << motor) != 0 {
-                motor_masks[motor] |= 1u32 << index;
-            }
+        representative_mask |= 1u32 << i;
+        if let Some(m) = m.filter(|&m| enabled_channels & (1u32 << m) != 0) {
+            motor_masks[m] |= 1u32 << i;
         }
     }
     let mut factor_log_probabilities = [0.0; 7];
@@ -250,13 +192,8 @@ pub(crate) fn build_receipt(
     for motor in 0..6 {
         motor_indices[motor] = encoded_motor_indices[motor].checked_sub(1).unwrap_or(u16::MAX);
         if motor == forced {
-            if motor_indices[motor] != representative_index {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
-            }
+            bail_if!(motor_indices[motor] != representative_index, ERR_EVIDENCE);
         } else if motor == 3 && motor_indices[motor] == u16::MAX && motor_masks[motor].count_ones() == 1 {
-            // Ancillary Vocal with zero emitted tokens is omitted by GPU decode.
-            // A singleton mask has log-probability 0.0, so clearing it preserves
-            // exact joint likelihood and matches CPU `omit_silent_ancillary_vocal`.
             let sole_vocal = motor_masks[motor].trailing_zeros() as u16;
             motor_masks[motor] = 0;
             if let Some(demo) = &mut demonstrator {
@@ -265,9 +202,7 @@ pub(crate) fn build_receipt(
                 }
             }
         } else if motor_masks[motor] == 0 {
-            if motor_indices[motor] != u16::MAX {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
-            }
+            bail_if!(motor_indices[motor] != u16::MAX, ERR_EVIDENCE);
         } else {
             factor_log_probabilities[motor + 1] =
                 log_probability(&logits, motor_masks[motor], motor_indices[motor], sampling.temperature)?;
@@ -300,28 +235,24 @@ pub(crate) fn build_receipt(
 
 const GAME_EXPLORATION_HOOK: &str = "fn game_exploration_enabled(header:GpuPerceptionHeader) -> bool {\n  // The feature-composed training shader replaces this single checked hook.\n  return true;\n}";
 
-/// Production source strings stay byte-for-byte unchanged without this feature.
 pub(crate) fn shader_source(source: &str) -> String {
     compose_training_source(source, include_str!("../shaders/training_rollout.wgsl"))
 }
 
 pub(crate) fn compose_training_source(source: &str, sampler: &str) -> String {
-    // Hook matching, module creation, and bundle identities use the same bytes
-    // even when a Windows checkout or supplied sampler has CRLF line endings.
     let source = source.replace("\r\n", "\n");
     assert_eq!(
         source.matches("fn sparse_selector_request_spans_valid(header:GpuPerceptionHeader) -> bool {").count(),
         1,
         "training source must retain the checked common ABI hook"
     );
-    let mut source = source.replace("fn sparse_selector_request_spans_valid(header:GpuPerceptionHeader) -> bool {",
-        "fn sparse_selector_request_spans_valid(header:GpuPerceptionHeader) -> bool {\n  if ((header.reserved & 0x80000000u) != 0u) {\n    let offset = header.reserved & 0x7fffffffu;\n    let count = arrayLength(&frame_payload_words);\n    if (offset >= count || count - offset < 11u || header.candidate_count > 32u) { return false; }\n    let temperature = bitcast<f32>(frame_payload_words[offset + 2u]);\n    return temperature >= 0.0001 && temperature <= 3.402823e38 && frame_payload_words[offset + 3u] <= 1u;\n  }");
+    let mut source = source.replace(
+        "fn sparse_selector_request_spans_valid(header:GpuPerceptionHeader) -> bool {",
+        "fn sparse_selector_request_spans_valid(header:GpuPerceptionHeader) -> bool {\n  if ((header.reserved & 0x80000000u) != 0u) {\n    let offset = header.reserved & 0x7fffffffu;\n    let count = arrayLength(&frame_payload_words);\n    if (offset >= count || count - offset < 11u || header.candidate_count > 32u) { return false; }\n    let temperature = bitcast<f32>(frame_payload_words[offset + 2u]);\n    return temperature >= 0.0001 && temperature <= 3.402823e38 && frame_payload_words[offset + 3u] <= 1u;\n  }",
+    );
     if source.contains("fn select_candidate(") {
-        // Explicit training requests retain their exact caller-temperature
-        // sampler and PPO likelihoods. Game perturbations are never evaluated.
         assert_eq!(source.matches(GAME_EXPLORATION_HOOK).count(), 1);
-        source = source.replace(GAME_EXPLORATION_HOOK,
-            "fn game_exploration_enabled(header:GpuPerceptionHeader) -> bool {\n  return (header.reserved & 0x80000000u) == 0u;\n}");
+        source = source.replace(GAME_EXPLORATION_HOOK, "fn game_exploration_enabled(header:GpuPerceptionHeader) -> bool {\n  return (header.reserved & 0x80000000u) == 0u;\n}");
         assert_eq!(source.matches("  let base = brain.selection_offset;").count(), 1);
         assert_eq!(source.matches("  let selection = load_speech_selection(brain.selection_offset);").count(), 1);
         source = source.replace(
@@ -339,8 +270,9 @@ pub(crate) fn compose_training_source(source: &str, sampler: &str) -> String {
 mod tests {
     use super::*;
 
-    fn shader_sources() -> [&'static str; 9] {
-        [
+    #[test]
+    fn training_policy_shader_and_probability_contract() {
+        for source in [
             crate::CLOSED_LOOP_ENCODE_WGSL,
             crate::CLOSED_LOOP_RECURRENT_WGSL,
             crate::CLOSED_LOOP_CLEAR_DIAGNOSTICS_WGSL,
@@ -350,16 +282,10 @@ mod tests {
             crate::CLOSED_LOOP_PLASTICITY_WGSL,
             crate::CLOSED_LOOP_CONSOLIDATE_WGSL,
             crate::CLOSED_LOOP_REPLAY_LEARNING_WGSL,
-        ]
-    }
-
-    #[test]
-    fn training_policy_shader_and_probability_contract() {
-        // Validate the actual feature-composed modules, not a disconnected sampler.
-        for source in shader_sources() {
+        ] {
             let source = shader_source(source);
-            let module = naga::front::wgsl::parse_str(&source)
-                .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+            let module =
+                naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
                 .validate(&module)
                 .unwrap();
@@ -383,12 +309,8 @@ mod tests {
         let logits = [1000.0, 1000.0, f32::NAN];
         assert!((log_probability(&logits, 3, 0, 1.0).unwrap() + 2.0_f32.ln()).abs() < 1.0e-6);
         assert_eq!(log_probability(&logits, 1, 0, 0.5).unwrap(), 0.0);
-        assert!(log_probability(&logits, 1, 1, 1.0).is_err());
-        assert!(log_probability(&logits, 1, u16::MAX, 1.0).is_err());
-        // Idle/Gesture force posture but do not enter its independent distribution.
-        assert_eq!(slot(ActionKind::Idle), None);
-        assert_eq!(slot(ActionKind::Gesture), None);
-        assert_eq!(slot(ActionKind::Rest), Some(4));
+        assert!(log_probability(&logits, 1, 1, 1.0).is_err() && log_probability(&logits, 1, u16::MAX, 1.0).is_err());
+        assert_eq!((slot(ActionKind::Idle), slot(ActionKind::Gesture), slot(ActionKind::Rest)), (None, None, Some(4)));
     }
 
     #[test]
@@ -399,37 +321,26 @@ mod tests {
             PerceptionContextBlock, PerceptionFrameDraft, Pose, SensorProfile, SensorProfileProvenance,
             SensoryAbiVersion, SensoryChannels, SensorySnapshot, Tick, Vec3f, Velocity,
         };
-        let organism = OrganismId(1);
-        let tick = Tick::new(1);
+        let (organism, tick) = (OrganismId(1), Tick::new(1));
+        let mk = |i, id, kind, fam, effort| {
+            ActionCandidate::new(
+                i,
+                id,
+                kind,
+                fam,
+                CandidateObservationRef::None,
+                ActionTarget::NONE,
+                CandidateFeatureVector::zero().with_intrinsic_action_basis(kind),
+                Confidence::new(1.0).unwrap(),
+                NormalizedScalar::new(effort).unwrap(),
+                DurationTicks::new(1),
+                DurationTicks::new(1),
+            )
+            .unwrap()
+        };
         let candidates = vec![
-            ActionCandidate::new(
-                0,
-                ActionId(201),
-                ActionKind::Move,
-                CandidateActionFamily::Approach,
-                CandidateObservationRef::None,
-                ActionTarget::NONE,
-                CandidateFeatureVector::zero().with_intrinsic_action_basis(ActionKind::Move),
-                Confidence::new(1.0).unwrap(),
-                NormalizedScalar::new(0.0).unwrap(),
-                DurationTicks::new(1),
-                DurationTicks::new(1),
-            )
-            .unwrap(),
-            ActionCandidate::new(
-                1,
-                ActionKind::Vocalize.canonical_id(),
-                ActionKind::Vocalize,
-                CandidateActionFamily::Other,
-                CandidateObservationRef::None,
-                ActionTarget::NONE,
-                CandidateFeatureVector::zero().with_intrinsic_action_basis(ActionKind::Vocalize),
-                Confidence::new(1.0).unwrap(),
-                NormalizedScalar::new(0.05).unwrap(),
-                DurationTicks::new(1),
-                DurationTicks::new(1),
-            )
-            .unwrap(),
+            mk(0, ActionId(201), ActionKind::Move, CandidateActionFamily::Approach, 0.0),
+            mk(1, ActionKind::Vocalize.canonical_id(), ActionKind::Vocalize, CandidateActionFamily::Other, 0.05),
         ];
         let frame = PerceptionFrameDraft::new(
             organism,
@@ -446,54 +357,35 @@ mod tests {
         .unwrap()
         .finalize(PerceptionContextBlock::empty())
         .unwrap();
-        let enabled_with_vocal = (1 << 0) | (1 << 3);
-        let logits = [1.5_f32.to_bits(), 0.25_f32.to_bits()];
-        let decoder_inputs = vec![0_u32; 2 * 24];
+        let (enabled, logits, dec) = ((1 << 0) | (1 << 3), [1.5_f32.to_bits(), 0.25_f32.to_bits()], vec![0_u32; 48]);
         let sampling = GpuTrainingSamplingConfig { seed: 7, counter: 1, temperature: 1.0, demonstrator: None };
-
-        // Ancillary silent vocal (slot 3 cleared to 0 by GPU decode) clears singleton motor_masks[3]
-        // and preserves the exact joint log-probability of an active singleton vocal slot.
-        let silent =
-            build_receipt(&frame, 1, 1, enabled_with_vocal, sampling, &logits, &decoder_inputs, 0, [1, 0, 0, 0, 0, 0])
-                .unwrap();
-        let active =
-            build_receipt(&frame, 1, 1, enabled_with_vocal, sampling, &logits, &decoder_inputs, 0, [1, 0, 0, 2, 0, 0])
-                .unwrap();
-        assert_eq!(silent.motor_indices[3], u16::MAX);
-        assert_eq!(silent.motor_masks[3], 0);
-        assert_eq!(active.motor_indices[3], 1);
-        assert_eq!(active.motor_masks[3], 1 << 1);
-        assert_eq!(silent.policy_joint_log_probability.to_bits(), active.policy_joint_log_probability.to_bits());
-
-        // Teacher demonstrator specifying the sole vocal candidate still validates when GPU omits silent speech.
-        let demo_sampling = GpuTrainingSamplingConfig {
-            seed: 7,
-            counter: 1,
-            temperature: 1.0,
+        let silent = build_receipt(&frame, 1, 1, enabled, sampling, &logits, &dec, 0, [1, 0, 0, 0, 0, 0]).unwrap();
+        let active = build_receipt(&frame, 1, 1, enabled, sampling, &logits, &dec, 0, [1, 0, 0, 2, 0, 0]).unwrap();
+        assert_eq!(
+            (
+                silent.motor_indices[3],
+                silent.motor_masks[3],
+                active.motor_indices[3],
+                active.motor_masks[3],
+                silent.policy_joint_log_probability.to_bits()
+            ),
+            (u16::MAX, 0, 1, 1 << 1, active.policy_joint_log_probability.to_bits())
+        );
+        let demo = GpuTrainingSamplingConfig {
             demonstrator: Some(GpuTrainingDemonstratorAction {
                 representative_index: 0,
                 motor_indices: [0, u16::MAX, u16::MAX, 1, u16::MAX, u16::MAX],
             }),
+            ..sampling
         };
-        let demo_silent = build_receipt(
-            &frame,
-            1,
-            1,
-            enabled_with_vocal,
-            demo_sampling,
-            &logits,
-            &decoder_inputs,
-            0,
-            [1, 0, 0, 0, 0, 0],
-        )
-        .unwrap();
-        assert_eq!(demo_silent.behavior, GpuTrainingBehaviorKind::Demonstrator);
-        assert_eq!(demo_silent.motor_indices[3], u16::MAX);
-
-        // Explicit primary Vocalize CANNOT omit slot 3.
+        let demo_silent = build_receipt(&frame, 1, 1, enabled, demo, &logits, &dec, 0, [1, 0, 0, 0, 0, 0]).unwrap();
         assert_eq!(
-            build_receipt(&frame, 1, 1, enabled_with_vocal, sampling, &logits, &decoder_inputs, 1, [1, 0, 0, 0, 0, 0]),
-            Err(ScaffoldContractError::InvalidDecisionEvidence)
+            (demo_silent.behavior, demo_silent.motor_indices[3]),
+            (GpuTrainingBehaviorKind::Demonstrator, u16::MAX)
+        );
+        assert_eq!(
+            build_receipt(&frame, 1, 1, enabled, sampling, &logits, &dec, 1, [1, 0, 0, 0, 0, 0]),
+            Err(ERR_EVIDENCE)
         );
     }
 }

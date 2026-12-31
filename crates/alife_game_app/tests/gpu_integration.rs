@@ -4,5 +4,6 @@ mod gpu_suite {
     mod phase31_hot_path_repairs;
     mod phase3_grounded_survival;
     mod phase3_save_load_continuity;
+    mod support;
     mod v11_player_loop;
 }

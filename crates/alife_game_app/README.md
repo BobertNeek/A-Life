@@ -49,6 +49,10 @@ The hand frames in `target/shaper-hand/live` show the actual joint positions bes
 The two sequences in `target/clay-awakening` show the same infant before and after a Studio edit.
 Set `ALIFE_FERRACOTTA_SKIN` to a starter name such as `quadruped` for a different body plan.
 Clear it before the island playthrough, which uses a new world in `target/shaper-playthrough`.
+Set `QUALIA_WORKSHOP_CARD` to the absolute path of a five-form PNG to drop it into the embedded
+Studio during this test. The test compares the draft, the created ball and the awakened family.
+The carry screenshot includes a companion JSON file with the ball mesh, its world transform and
+the hand joints in world space. A packaged test writes to its own `target/shaper-playthrough` beside the executable.
 
 ## Validation & training tools
 

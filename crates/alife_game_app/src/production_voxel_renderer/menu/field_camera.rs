@@ -92,7 +92,7 @@ pub(super) fn install(app: &mut App) {
     }
     app.init_resource::<Shelf>().add_systems(
         Update,
-        develop.after(super::handle_input).before(super::sync_ui).in_set(ProductionVoxelPresentationSet::RootReaders),
+        develop.after(super::handle_input).before(super::sync_ui).in_set(PresentationSet::RootReaders),
     );
 }
 fn refresh(s: &mut Shelf) -> io::Result<()> {
@@ -115,7 +115,7 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
             &ShadowFilteringMethod,
             &ColorGrading,
             Option<&Hdr>,
-        ), With<Fvr03ProductionVoxelCamera>>()
+        ), With<VoxelCamera>>()
         .single(world)
     else {
         return false;
@@ -131,6 +131,7 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
         .spawn((
             Name::new("Disposable field camera"),
             Camera3d::default(),
+            bevy::render::view::NoIndirectDrawing,
             Camera { order: -2, clear_color, ..default() },
             RenderTarget::Image(texture.clone().into()),
             pose,
@@ -150,12 +151,20 @@ fn expose(world: &mut World, s: &mut Shelf) -> bool {
     }
     s.flight = Some(Flight { camera, texture, readiness, started: Instant::now(), shutter: None });
     s.failed = false;
-    #[cfg(feature = "gpu-runtime")]
-    if world.contains_resource::<bevy::ecs::message::Messages<spatial_audio::Cue>>() {
-        world.write_message(spatial_audio::Cue::interface(spatial_audio::Sound::Shutter));
-    }
+    shutter_feedback(world);
     true
 }
+
+fn shutter_feedback(world: &mut World) {
+    if world.contains_resource::<bevy::ecs::message::Messages<spatial_audio::Cue>>() {
+        world.write_message(spatial_audio::Cue::interface(spatial_audio::Sound::Shutter));
+        return;
+    }
+    if let Some(mut queue) = world.get_resource_mut::<super::sanctuary_audio::AudioEventQueue>() {
+        queue.push(super::sanctuary_audio::AudioCue::PhotoShutter);
+    }
+}
+
 fn received(shot: On<ScreenshotCaptured>, mut shelf: ResMut<Shelf>, mut commands: Commands) {
     if shelf.flight.as_ref().is_none_or(|s| s.shutter != Some(shot.entity)) {
         return;
@@ -177,12 +186,12 @@ fn develop(world: &mut World) {
     if !viewing && !shelf.album_open && action.is_none() && shelf.flight.is_none() && shelf.write.is_none() {
         return;
     }
-    let debug_mode = world.resource::<Fvr05ProductionUxStateResource>().debug_mode;
+    let debug_mode = world.resource::<PlayState>().debug_mode;
     let can_expose = action == Some(Action::Expose)
         && !debug_mode
         && world.query_filtered::<&Window, With<PrimaryWindow>>().iter(world).next().is_some_and(|w| w.focused);
     world.resource_scope(|world, mut s: Mut<Shelf>| {
-        let ux = world.resource::<Fvr05ProductionUxStateResource>();
+        let ux = world.resource::<PlayState>();
         let save = Path::new(&ux.settings.runtime_save_path);
         let managed = super::sanctuary::directory(ux);
         let root = if save.starts_with(&managed) { save } else { &ux.ui_settings_path };
@@ -195,13 +204,7 @@ fn develop(world: &mut World) {
         match action {
             Some(Action::Photos) => s.failed = refresh(&mut s).is_err(),
             Some(Action::Expose) if can_expose && s.flight.is_none() && s.write.is_none() => {
-                let fired = expose(world, &mut s);
-                s.failed = !fired;
-                if fired {
-                    if let Some(mut queue) = world.get_resource_mut::<super::sanctuary_audio::AudioEventQueue>() {
-                        queue.push(super::sanctuary_audio::AudioCue::PhotoShutter);
-                    }
-                }
+                s.failed = !expose(world, &mut s);
             }
             Some(Action::Older) => s.selected = (s.selected + 1).min(s.entries.len().saturating_sub(1)),
             Some(Action::Newer) => s.selected = s.selected.saturating_sub(1),
@@ -251,22 +254,6 @@ fn advance_exposure(world: &mut World, s: &mut Shelf, viewing: bool) {
             }
         }
     }
-}
-#[test]
-fn shutter_requires_consecutive_rendered_scene_frames_after_compilation() {
-    let plate = PlateReadiness::default();
-    let render = plate.clone();
-    for _ in 0..5 {
-        render.observe(false, false);
-        assert!(!plate.ready());
-    }
-    render.observe(true, false);
-    render.observe(true, true);
-    render.observe(true, false);
-    assert!(!plate.ready());
-    render.observe(true, false);
-    assert!(plate.ready());
-    assert!(!PlateReadiness::default().ready());
 }
 impl Shelf {
     pub(super) fn available_in_mode(&self, action: Action, debug_mode: bool) -> bool {

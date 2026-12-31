@@ -1,28 +1,23 @@
 use alife_core::{FoundationId, OrganismId, Tick};
-use alife_world::{
-    AssistanceProvenance, FoundationProvenance, Habitat, HabitatActor, HabitatAuthority, HabitatAuthorityError,
-    HabitatAuthorityKind, HabitatAuthoritySnapshot, HabitatBreedingKind, HabitatBreedingRequest, HabitatId,
-    HabitatMembership, HabitatMode, HabitatTagRecord, HabitatTransferProvenance, HabitatTransferRecord,
-    HabitatTransferRequest, PossessionProvenance, QuarantineProvenance, SelectionExposureProvenance,
-};
+use alife_world::*;
 
-fn organism(raw: u64) -> OrganismId {
+fn org(raw: u64) -> OrganismId {
     OrganismId::new(raw).unwrap()
 }
-
-fn habitat(raw: u64) -> HabitatId {
+fn hab(raw: u64) -> HabitatId {
     HabitatId::new(raw).unwrap()
 }
-
 fn habitats() -> Vec<Habitat> {
-    vec![
-        Habitat::new(habitat(1), "Wild North", HabitatMode::Wild).unwrap(),
-        Habitat::new(habitat(2), "Oak Reserve", HabitatMode::Reserve).unwrap(),
-        Habitat::new(habitat(3), "Managed Meadow", HabitatMode::Managed).unwrap(),
-        Habitat::new(habitat(4), "Nursery School", HabitatMode::School).unwrap(),
+    [
+        (1, "Wild North", HabitatMode::Wild),
+        (2, "Oak Reserve", HabitatMode::Reserve),
+        (3, "Managed Meadow", HabitatMode::Managed),
+        (4, "Nursery School", HabitatMode::School),
     ]
+    .into_iter()
+    .map(|(id, name, mode)| Habitat::new(hab(id), name, mode).unwrap())
+    .collect()
 }
-
 fn complete_provenance() -> HabitatTransferProvenance {
     HabitatTransferProvenance {
         actor: Some(HabitatActor::Player),
@@ -32,53 +27,48 @@ fn complete_provenance() -> HabitatTransferProvenance {
         foundation: Some(FoundationProvenance::Known(FoundationId::N2048_V1)),
         possession: Some(PossessionProvenance::NotPossessed),
         selection_exposure: Some(SelectionExposureProvenance::Exposed {
-            evaluation_id: "reserve-entry-v1".to_string(),
+            evaluation_id: "reserve-entry-v1".into(),
             exposure_tick: Tick::new(10),
         }),
     }
 }
 
-fn tag_for_reserve(authority: &mut HabitatAuthority, organism_id: OrganismId) {
-    authority.tag_creature(habitat(2), organism_id, Tick::new(4), HabitatActor::Player).unwrap();
-}
-
 #[test]
 fn transfers_are_append_only_deterministic_and_preserve_complete_provenance() {
     let mut authority = HabitatAuthority::new(habitats()).unwrap();
-    authority.register_creature(organism(11), habitat(1), Tick::new(3)).unwrap();
-    tag_for_reserve(&mut authority, organism(11));
-    let provenance = complete_provenance();
+    authority.register_creature(org(11), hab(1), Tick::new(3)).unwrap();
+    authority.tag_creature(hab(2), org(11), Tick::new(4), HabitatActor::Player).unwrap();
+    let prov = complete_provenance();
     let first = authority
         .transfer(HabitatTransferRequest {
-            organism_id: organism(11),
-            expected_prior_habitat_id: habitat(1),
-            new_habitat_id: habitat(2),
+            organism_id: org(11),
+            expected_prior_habitat_id: hab(1),
+            new_habitat_id: hab(2),
             tick: Tick::new(10),
-            provenance: provenance.clone(),
+            provenance: prov.clone(),
         })
         .unwrap();
-    assert_eq!(first.sequence, 1);
-    assert_eq!(first.prior_habitat_id, habitat(1));
-    assert_eq!(first.new_habitat_id, habitat(2));
-    assert_eq!(first.tick, Tick::new(10));
-    assert_eq!(first.provenance, provenance);
     assert_eq!(
-        authority.membership(organism(11)).unwrap(),
+        (first.sequence, first.prior_habitat_id, first.new_habitat_id, first.tick, &first.provenance),
+        (1, hab(1), hab(2), Tick::new(10), &prov)
+    );
+    assert_eq!(
+        authority.membership(org(11)).unwrap(),
         &HabitatMembership {
-            organism_id: organism(11),
-            habitat_id: habitat(2),
+            organism_id: org(11),
+            habitat_id: hab(2),
             entered_tick: Tick::new(10),
-            origin_habitat_id: habitat(1),
+            origin_habitat_id: hab(1),
             origin_tick: Tick::new(3),
             last_transfer_sequence: Some(1),
-            quarantine_until: Some(Tick::new(25)),
+            quarantine_until: Some(Tick::new(25))
         }
     );
     let second = authority
         .transfer(HabitatTransferRequest {
-            organism_id: organism(11),
-            expected_prior_habitat_id: habitat(2),
-            new_habitat_id: habitat(3),
+            organism_id: org(11),
+            expected_prior_habitat_id: hab(2),
+            new_habitat_id: hab(3),
             tick: Tick::new(12),
             provenance: HabitatTransferProvenance {
                 actor: Some(HabitatActor::Player),
@@ -93,75 +83,67 @@ fn transfers_are_append_only_deterministic_and_preserve_complete_provenance() {
         .unwrap();
     assert_eq!(second.sequence, 2);
     assert_eq!(authority.transfers(), &[first, second]);
-    assert_eq!(authority.validate(&[organism(11)]), Ok(()));
+    assert_eq!(authority.validate(&[org(11)]), Ok(()));
 }
 
 #[test]
 fn restore_validation_rejects_duplicate_membership_and_broken_transfer_chains() {
-    let base_membership = HabitatMembership {
-        organism_id: organism(11),
-        habitat_id: habitat(2),
+    let mem = HabitatMembership {
+        organism_id: org(11),
+        habitat_id: hab(2),
         entered_tick: Tick::new(10),
-        origin_habitat_id: habitat(1),
+        origin_habitat_id: hab(1),
         origin_tick: Tick::new(3),
         last_transfer_sequence: Some(1),
         quarantine_until: Some(Tick::new(25)),
     };
     let transfer = HabitatTransferRecord {
         sequence: 1,
-        organism_id: organism(11),
-        prior_habitat_id: habitat(1),
-        new_habitat_id: habitat(2),
+        organism_id: org(11),
+        prior_habitat_id: hab(1),
+        new_habitat_id: hab(2),
         tick: Tick::new(10),
         provenance: complete_provenance(),
     };
-    let duplicate = HabitatAuthoritySnapshot {
+    let tag = HabitatTagRecord {
+        sequence: 1,
+        reserve_id: hab(2),
+        organism_id: org(11),
+        tick: Tick::new(4),
+        actor: HabitatActor::Player,
+    };
+    let base = HabitatAuthoritySnapshot {
         next_transfer_sequence: 2,
         next_tag_sequence: 2,
         habitats: habitats(),
-        memberships: vec![base_membership.clone(), base_membership.clone()],
-        tags: vec![HabitatTagRecord {
-            sequence: 1,
-            reserve_id: habitat(2),
-            organism_id: organism(11),
-            tick: Tick::new(4),
-            actor: HabitatActor::Player,
-        }],
+        memberships: vec![mem.clone()],
+        tags: vec![tag],
         transfers: vec![transfer.clone()],
     };
+
+    let mut duplicate = base.clone();
+    duplicate.memberships.push(mem);
     assert_eq!(
-        HabitatAuthority::restore(duplicate, &[organism(11)]),
-        Err(HabitatAuthorityError::DuplicateMembership(organism(11)))
+        HabitatAuthority::restore(duplicate, &[org(11)]),
+        Err(HabitatAuthorityError::DuplicateMembership(org(11)))
     );
-    let mut stale = transfer.clone();
-    stale.prior_habitat_id = habitat(3);
-    let broken_chain = HabitatAuthoritySnapshot {
-        next_transfer_sequence: 2,
-        next_tag_sequence: 2,
-        habitats: habitats(),
-        memberships: vec![base_membership],
-        tags: vec![HabitatTagRecord {
-            sequence: 1,
-            reserve_id: habitat(2),
-            organism_id: organism(11),
-            tick: Tick::new(4),
-            actor: HabitatActor::Player,
-        }],
-        transfers: vec![stale],
-    };
+
+    let mut broken = base;
+    broken.transfers[0].prior_habitat_id = hab(3);
     assert_eq!(
-        HabitatAuthority::restore(broken_chain, &[organism(11)]),
-        Err(HabitatAuthorityError::StaleTransfer { sequence: 1, organism_id: organism(11) })
+        HabitatAuthority::restore(broken, &[org(11)]),
+        Err(HabitatAuthorityError::StaleTransfer { sequence: 1, organism_id: org(11) })
     );
-    let unknown_membership = HabitatAuthoritySnapshot {
+
+    let unknown = HabitatAuthoritySnapshot {
         next_transfer_sequence: 1,
         next_tag_sequence: 1,
         habitats: habitats(),
         memberships: vec![HabitatMembership {
-            organism_id: organism(99),
-            habitat_id: habitat(1),
+            organism_id: org(99),
+            habitat_id: hab(1),
             entered_tick: Tick::ZERO,
-            origin_habitat_id: habitat(1),
+            origin_habitat_id: hab(1),
             origin_tick: Tick::ZERO,
             last_transfer_sequence: None,
             quarantine_until: None,
@@ -169,37 +151,28 @@ fn restore_validation_rejects_duplicate_membership_and_broken_transfer_chains() 
         tags: Vec::new(),
         transfers: Vec::new(),
     };
-    assert_eq!(
-        HabitatAuthority::restore(unknown_membership, &[organism(11)]),
-        Err(HabitatAuthorityError::UnknownCreature(organism(99)))
-    );
+    assert_eq!(HabitatAuthority::restore(unknown, &[org(11)]), Err(HabitatAuthorityError::UnknownCreature(org(99))));
 }
 
 #[test]
 fn wild_breeding_is_creature_chosen_and_player_breeding_is_rejected() {
     let mut authority = HabitatAuthority::new(habitats()).unwrap();
-    for id in [organism(11), organism(12)] {
-        authority.register_creature(id, habitat(1), Tick::new(1)).unwrap();
+    for id in [org(11), org(12)] {
+        authority.register_creature(id, hab(1), Tick::new(1)).unwrap();
     }
+    let req = |kind, actor| HabitatBreedingRequest {
+        habitat_id: hab(1),
+        first_parent: org(11),
+        second_parent: org(12),
+        kind,
+        actor,
+        tick: Tick::new(8),
+    };
     assert!(authority
-        .authorize_breeding(HabitatBreedingRequest {
-            habitat_id: habitat(1),
-            first_parent: organism(11),
-            second_parent: organism(12),
-            kind: HabitatBreedingKind::CreatureChosen,
-            actor: HabitatActor::Organism(organism(11)),
-            tick: Tick::new(8),
-        })
+        .authorize_breeding(req(HabitatBreedingKind::CreatureChosen, HabitatActor::Organism(org(11))))
         .is_ok());
     assert_eq!(
-        authority.authorize_breeding(HabitatBreedingRequest {
-            habitat_id: habitat(1),
-            first_parent: organism(11),
-            second_parent: organism(12),
-            kind: HabitatBreedingKind::Explicit,
-            actor: HabitatActor::Player,
-            tick: Tick::new(8),
-        }),
+        authority.authorize_breeding(req(HabitatBreedingKind::Explicit, HabitatActor::Player)),
         Err(HabitatAuthorityError::IllegalBreeding { mode: HabitatMode::Wild, kind: HabitatBreedingKind::Explicit })
     );
 }

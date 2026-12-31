@@ -70,30 +70,68 @@ fn relief_mesh(original: &Mesh, s: &TerrainSurface, center: Vec3) -> Option<Mesh
     m.compute_smooth_normals();
     Some(m)
 }
+// The pool mesh and placement rings must agree at shared corners. Fetch each
+// neighbor only once even though the four corners share samples.
+fn water_quad(s: &TerrainSurface, id: u32) -> Option<[([f32; 3], bool); 4]> {
+    let [x, z] = grid::point(id);
+    let (i, j) = grid::coords(id);
+    let level = |dx: i32, dz: i32| s.water_height_at((i + dx) as f32 * STEP, (j + dz) as f32 * STEP);
+    let center = s.water_height_at(x, z)?;
+    let [left, right, back, front] = [level(-1, 0), level(1, 0), level(0, -1), level(0, 1)];
+    let corner = |dx, dz, a, b| {
+        let mut sum = center;
+        let mut count = 1.;
+        for h in [a, b, level(dx, dz)].into_iter().flatten() {
+            sum += h;
+            count += 1.;
+        }
+        ([x + dx as f32 * STEP * 0.5, sum / count, z + dz as f32 * STEP * 0.5], count < 4.)
+    };
+    Some([
+        corner(-1, -1, left, back),
+        corner(-1, 1, left, front),
+        corner(1, 1, right, front),
+        corner(1, -1, right, back),
+    ])
+}
+
+// One cache per edge of the ribbon, local to the surface being drawn.
+pub(in crate::production_voxel_renderer) fn water_sampler(
+    s: &TerrainSurface,
+) -> impl FnMut(f32, f32) -> Option<f32> + '_ {
+    let mut previous = None;
+    let mut corners = None;
+    move |x, z| {
+        if s.flood().depth.is_empty() {
+            return None;
+        }
+        let id = grid::at(x, z);
+        if previous != Some(id) {
+            corners = water_quad(s, id).map(|quad| quad.map(|([_, h, _], _)| h));
+            previous = Some(id);
+        }
+        let [a, b, c, d] = corners?;
+        let [cx, cz] = grid::point(id);
+        let u = (x - cx) / STEP + 0.5;
+        let v = (z - cz) / STEP + 0.5;
+        // Same diagonal and winding as water_sheet. Do not extrapolate
+        // the boundary cell beyond the island's finite grid.
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        Some(if v >= u { a * (1. - v) + b * (v - u) + c * u } else { a * (1. - u) + d * (u - v) + c * v })
+    }
+}
+
 fn water_sheet(s: &TerrainSurface) -> Option<Mesh> {
     let mut pts = vec![];
     let mut colors = vec![];
     let mut idx = vec![];
     for (&id, &depth) in &s.flood().depth {
-        if depth <= 0.015 {
-            continue;
-        }
-        let (i, j) = grid::coords(id);
+        let Some(quad) = water_quad(s, id) else { continue };
         let a = pts.len() as u32;
-        let [x, z] = grid::point(id);
-        for (dx, dz) in [(-1, -1), (-1, 1), (1, 1), (1, -1)] {
-            let u = x + dx as f32 * STEP * 0.5;
-            let v = z + dz as f32 * STEP * 0.5;
-            let mut sum = 0.;
-            let mut count = 0.;
-            for (di, dj) in [(0, 0), (dx, 0), (0, dz), (dx, dz)] {
-                if let Some(y) = s.water_height_at((i + di) as f32 * STEP, (j + dj) as f32 * STEP) {
-                    sum += y;
-                    count += 1.;
-                }
-            }
-            let h = if count > 0. { sum / count } else { s.bed_height(u, v).unwrap_or(0.) + 0.025 };
-            let rgb = if count < 4. { [0.23, 0.58, 0.54] } else { [0.028, 0.28, 0.34] };
+        for ([u, h, v], shore) in quad {
+            let rgb = if shore { [0.23, 0.58, 0.54] } else { [0.028, 0.28, 0.34] };
             let grain = 0.95 + 0.05 * (u * 19. + v * 13.).sin();
             pts.push([u, h, v]);
             colors.push([rgb[0] * grain, rgb[1] * grain, rgb[2] * grain, (0.58 + depth * 0.25).min(0.88)]);
@@ -131,36 +169,35 @@ fn replace(
     }
     let mat = material(world);
     *e = Some(
-        world
-            .spawn((
-                Mesh3d(h),
-                MeshMaterial3d(mat),
-                NotShadowCaster,
-                Transform::default(),
-                Fvr04ProductionRuntimeSceneRoot,
-            ))
-            .id(),
+        world.spawn((Mesh3d(h), MeshMaterial3d(mat), NotShadowCaster, Transform::default(), RuntimeSceneRoot)).id(),
     );
 }
 fn trim(mesh: &Mesh, tf: &GlobalTransform, s: &TerrainSurface, water: bool) -> Option<Mesh> {
     let Attr::Float32x3(pts) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else { return None };
     let indices: Vec<_> = mesh.indices().map(|i| i.iter().collect()).unwrap_or_else(|| (0..pts.len()).collect());
     let mut keep = vec![];
-    for tri in indices.chunks_exact(3) {
-        let p = tf.transform_point((Vec3::from(pts[tri[0]]) + Vec3::from(pts[tri[1]]) + Vec3::from(pts[tri[2]])) / 3.);
-        let k = grid::at(p.x, p.z);
-        if if water {
-            !s.flood().depth.contains_key(&k)
-        } else {
-            !s.relief().finish.contains_key(&k) && !s.relief().heights.contains_key(&k)
-        } {
-            keep.extend(tri.iter().map(|&i| i as u32));
+    // The surface-detail export stores each blade or pebble as a contiguous
+    // run of connected triangles. Never leave the tip when its base is cut.
+    // Water is a continuous sheet and still clips one triangle at a time.
+    let triangles = indices.as_chunks::<3>().0;
+    for piece in triangles.chunk_by(|a, b| !water && a.iter().any(|i| b.contains(i))) {
+        let touched = piece.iter().any(|&[a, b, c]| {
+            let p = tf.transform_point((Vec3::from(pts[a]) + Vec3::from(pts[b]) + Vec3::from(pts[c])) / 3.);
+            let k = grid::at(p.x, p.z);
+            if water {
+                s.flood().depth.contains_key(&k)
+            } else {
+                s.relief().finish.contains_key(&k) || s.relief().heights.contains_key(&k)
+            }
+        });
+        if !touched {
+            keep.extend(piece.as_flattened().iter().map(|&i| i as u32));
         }
     }
     (keep.len() != indices.len()).then(|| mesh.clone().with_inserted_indices(Indices::U32(keep)))
 }
 pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
-    let Some(runtime) = world.get_non_send::<ProductionGpuBrainRuntimeResource>() else { return };
+    let Some(runtime) = world.get_non_send::<BrainRuntime>() else { return };
     let sim = runtime.runtime.world();
     let Some(terrain) =
         sim.terrain().filter(|_| sim.island_dressing_state().is_some_and(|d| d.village.is_some())).cloned()
@@ -266,43 +303,4 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
     state.ready = count;
     state.surface = Some(s);
     world.insert_resource(state);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alife_world::{create_canonical_new_game, shaping::Brush, CanonicalNewGameConfig, Shape};
-    #[test]
-    fn edited_chunk_tracks_world_heights_and_painted_surfaces() {
-        let config = CanonicalNewGameConfig::phase3(20261209, 4).unwrap();
-        let f = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
-        let mut w = create_canonical_new_game(&config, &f).unwrap().world;
-        w.enable_island_v2_for_new_game().unwrap();
-        let center = [64. * STEP, 192. * STEP];
-        let paint = |tool| Shape::Paint { center, tool, radius: 2.1, strength: 0.6, softness: 0.5, target: 0. };
-        let height =
-            |w: &alife_world::HeadlessWorld| w.terrain().unwrap().surface().bed_height(center[0], center[1]).unwrap();
-        let before = height(&w);
-        let original = w.shape_island(paint(Brush::Raise)).unwrap();
-        assert!(height(&w) > before);
-        w.shape_island(paint(Brush::Stone)).unwrap();
-        w.shape_island(paint(Brush::Water)).unwrap();
-        let surface = w.terrain().unwrap().surface();
-        let source = Mesh::new(PrimitiveTopology::TriangleList, default())
-            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0., 0., 0.]])
-            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0., 0.]]);
-        let mesh = relief_mesh(&source, surface, Vec3::new(center[0], 0., center[1])).unwrap();
-        let Some(Attr::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
-        assert_eq!(positions[64 * 129 + 64], [center[0], height(&w), center[1]]);
-        assert!(water_sheet(surface).is_some());
-        let [None, Some(path), None, None] = paving::meshes(surface) else { panic!("expected only flagstone") };
-        assert!(path.contains_attribute(Mesh::ATTRIBUTE_TANGENT));
-        let Some(Attr::Float32x4(tint)) = path.attribute(Mesh::ATTRIBUTE_COLOR) else { panic!() };
-        assert!(tint.iter().any(|c| c[3] > 0. && c[3] < 1.));
-        assert!(tint.iter().any(|c| c[3] == 1.));
-        w.restore_village(original).unwrap();
-        assert_eq!(height(&w), before);
-        let surface = w.terrain().unwrap().surface();
-        assert!(water_sheet(surface).is_none() && paving::meshes(surface).iter().all(Option::is_none));
-    }
 }

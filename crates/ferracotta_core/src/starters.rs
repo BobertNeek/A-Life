@@ -102,116 +102,40 @@ impl CreatureBlueprint {
 
 /// Keep the palette and the mascot on exactly the same authored profiles.
 pub(crate) fn kiln_parts() -> [PartDescriptor; 8] {
+    use crate::catalog::{descriptor as d, limb_chain as c};
+    use EndEffectorKind as E;
     use PartRole::*;
     use SymmetryMode::*;
-    let part =
-        |id: &str, label: &str, category: &str, role, symmetry, embed, chain, vol, sense, armor, lift| PartDescriptor {
-            id: id.into(),
-            display_name: label.into(),
-            category: category.into(),
-            default_role: role,
-            default_symmetry: symmetry,
-            default_scale: [1.; 3],
-            default_embed_depth: embed,
-            default_limb_chain: chain,
-            unit_volume: vol,
-            sensory_weight: sense,
-            armor_weight: armor,
-            lift_weight: lift,
-            external_asset: None,
-        };
-    let chain = |segments, pole_dir, end_effector| Some(LimbChain { segments, pole_dir, end_effector });
-    let seg = LimbSegment::new;
     [
-        PartDescriptor {
-            default_scale: [0.62; 3],
-            ..part("eye-ember", "Ember eye", "Eyes", VisionOrgan, BilateralX, 0.024, None, 0.0012, 1.05, 0.0, 0.0)
-        },
-        PartDescriptor {
-            default_scale: [0.72; 3],
-            ..part("ear-imp", "Imp ear", "Ears", HearingOrgan, BilateralX, 0.065, None, 0.0028, 1.05, 0.0, 0.0)
-        },
-        PartDescriptor {
-            default_scale: [0.68; 3],
-            ..part(
-                "mouth-underbite",
-                "Grinning underbite",
-                "Mouths",
-                Mouth,
-                Centerline,
-                0.065,
-                None,
-                0.0036,
-                0.85,
-                0.14,
-                0.0,
-            )
-        },
-        part("horn-cinder", "Cinder horn", "Horns", ArmorOrOrnament, BilateralX, 0.026, None, 0.0018, 0.0, 0.35, 0.0),
-        part(
-            "shell-kiln",
-            "Kiln • Fired brick and embers",
-            "Shells",
-            ArmorOrOrnament,
-            Centerline,
-            0.033,
-            None,
-            0.0120,
-            0.0,
-            0.95,
-            0.0,
-        ),
-        part(
+        d("eye-ember", "Ember eye", "Eyes", (VisionOrgan, BilateralX, 0.62, 0.024), None),
+        d("ear-imp", "Imp ear", "Ears", (HearingOrgan, BilateralX, 0.72, 0.065), None),
+        d("mouth-underbite", "Grinning underbite", "Mouths", (Mouth, Centerline, 0.68, 0.065), None),
+        d("horn-cinder", "Cinder horn", "Horns", (ArmorOrOrnament, BilateralX, 1., 0.026), None),
+        d("shell-kiln", "Kiln • Fired brick and embers", "Shells", (ArmorOrOrnament, Centerline, 1., 0.033), None),
+        d(
             "arm-stubclaw",
             "Clay claws",
             "Hands",
-            ManipulatorLimb,
-            BilateralX,
-            0.027,
-            chain(
-                vec![seg(0.205, 0.088, 0.077), seg(0.182, 0.091, 0.080)],
-                [1.17, -0.115, 0.84],
-                EndEffectorKind::Hand,
-            ),
-            0.0085,
-            0.0,
-            0.12,
-            0.0,
+            (ManipulatorLimb, BilateralX, 1., 0.027),
+            c(&[[0.205, 0.088, 0.077], [0.182, 0.091, 0.080]], [1.17, -0.115, 0.84], E::Hand),
         ),
-        part(
+        d(
             "leg-stubclaw",
             "Stout three-toed leg",
             "Legs",
-            LocomotionLimb,
-            BilateralX,
-            0.073,
-            chain(vec![seg(0.184, 0.149, 0.116), seg(0.173, 0.125, 0.088)], [0.49, 0., -1.], EndEffectorKind::Paw),
-            0.0140,
-            0.0,
-            0.10,
-            0.0,
+            (LocomotionLimb, BilateralX, 1., 0.073),
+            c(&[[0.184, 0.149, 0.116], [0.173, 0.125, 0.088]], [0.49, 0., -1.], E::Paw),
         ),
-        part(
+        d(
             "tail-scroll",
             "Coiled tail",
             "Tails & Wings",
-            Tail,
-            Centerline,
-            0.078,
-            chain(
-                vec![
-                    seg(0.393, 0.151, 0.132),
-                    seg(0.290, 0.132, 0.087),
-                    seg(0.228, 0.087, 0.051),
-                    seg(0.164, 0.051, 0.013),
-                ],
+            (Tail, Centerline, 1., 0.078),
+            c(
+                &[[0.393, 0.151, 0.132], [0.290, 0.132, 0.087], [0.228, 0.087, 0.051], [0.164, 0.051, 0.013]],
                 [0.72, 1., 0.59],
-                EndEffectorKind::Tip,
+                E::Tip,
             ),
-            0.0160,
-            0.0,
-            0.08,
-            0.0,
         ),
     ]
 }

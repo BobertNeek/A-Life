@@ -1,5 +1,5 @@
 //! Pose static wildlife GLBs with small, shared, GPU-skinned rigs (identity inverse binds).
-use super::{gait::Sample, pelage, Fvr03ProductionVoxelCamera, WildlifeActor};
+use super::{gait::Sample, pelage, VoxelCamera, WildlifeActor};
 use alife_world::WildlifeKind::{self, *};
 use bevy::{
     camera::{
@@ -27,12 +27,7 @@ struct Skin {
 pub(crate) struct Motion<'w, 's> {
     hierarchy: Query<'w, 's, &'static Children>,
     geometry: Query<'w, 's, (&'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>)>,
-    joints: Query<
-        'w,
-        's,
-        &'static mut Transform,
-        (With<Joint>, Without<WildlifeActor>, Without<Fvr03ProductionVoxelCamera>),
-    >,
+    joints: Query<'w, 's, &'static mut Transform, (With<Joint>, Without<WildlifeActor>, Without<VoxelCamera>)>,
     meshes: Option<ResMut<'w, Assets<Mesh>>>,
     materials: Option<ResMut<'w, Assets<StandardMaterial>>>,
     binds: Option<ResMut<'w, Assets<SkinnedMeshInverseBindposes>>>,

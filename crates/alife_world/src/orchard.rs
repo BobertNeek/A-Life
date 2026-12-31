@@ -1,9 +1,8 @@
 //! Player-tended props in the physical world. Nothing here drives an organism.
 use crate::VoxelTileCoord;
-use alife_core::{ScaffoldContractError, Tick, WorldEntityId};
+use alife_core::{ContractError, Tick, WorldEntityId};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_ORCHARD_BEDS: usize = 16;
 const BUD: u64 = 80;
 const BLOOM: u64 = 205;
 const RIPE: u64 = 440;
@@ -71,21 +70,19 @@ pub(crate) fn valid_coordinate(t: VoxelTileCoord) -> bool {
 }
 
 /// Canonical ordering allows binary search and rejects ambiguous save records.
-pub(crate) fn validate_beds(beds: &[OrchardBed]) -> Result<(), ScaffoldContractError> {
+pub(crate) fn validate_beds(beds: &[OrchardBed]) -> alife_core::ContractResult<()> {
     let mut fruit_ids = std::collections::BTreeSet::new();
-    if beds
-        .iter()
-        .any(|b| (b.offered && b.last_fruit.is_none()) || b.last_fruit.is_some_and(|id| !fruit_ids.insert(id.raw())))
-    {
-        return Err(ScaffoldContractError::InvalidId);
-    }
-    if beds.len() > MAX_ORCHARD_BEDS
-        || beds.windows(2).any(|p| p[0].tile >= p[1].tile)
-        || beds.iter().any(|b| !valid_coordinate(b.tile) || b.last_fruit.is_some_and(|id| id.raw() == 0))
-    {
-        return Err(ScaffoldContractError::InvalidId);
-    }
-    Ok(())
+    bail_if!(
+        beds.iter().any(
+            |b| (b.offered && b.last_fruit.is_none()) || b.last_fruit.is_some_and(|id| !fruit_ids.insert(id.raw()))
+        ),
+        ContractError::InvalidId
+    );
+    alife_core::reject_if(
+        beds.windows(2).any(|p| p[0].tile >= p[1].tile)
+            || beds.iter().any(|b| !valid_coordinate(b.tile) || b.last_fruit.is_some_and(|id| id.raw() == 0)),
+        ContractError::InvalidId,
+    )
 }
 
 /// Detached review: keep ordinary stock sowing and harvest until enabled.

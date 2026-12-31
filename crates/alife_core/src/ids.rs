@@ -13,8 +13,8 @@ macro_rules! define_pod_nonzero_id {
             pub const fn new(raw: $raw) -> Option<Self> { if raw == 0 { None } else { Some(Self(raw)) } }
             pub const fn raw(self) -> $raw { self.0 }
             pub const fn is_valid(self) -> bool { self.0 != 0 }
-            pub fn validate(self) -> Result<Self, crate::ScaffoldContractError> {
-                if self.is_valid() { Ok(self) } else { Err(crate::ScaffoldContractError::InvalidId) }
+            pub fn validate(self) -> Result<Self, crate::ContractError> {
+                if self.is_valid() { Ok(self) } else { Err(crate::ContractError::InvalidId) }
             }
         }
     };
@@ -62,8 +62,6 @@ impl From<OrganismId> for CreatureId {
     }
 }
 
-pub fn validate_optional_target(
-    target: Option<WorldEntityId>,
-) -> Result<Option<WorldEntityId>, crate::ScaffoldContractError> {
+pub fn validate_optional_target(target: Option<WorldEntityId>) -> Result<Option<WorldEntityId>, crate::ContractError> {
     target.map(WorldEntityId::validate).transpose()
 }

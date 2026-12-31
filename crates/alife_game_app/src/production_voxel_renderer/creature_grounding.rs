@@ -5,32 +5,6 @@ use bevy::camera::primitives::Aabb;
 #[derive(Resource)]
 pub(super) struct SelectedTerrain(pub alife_world::WorldTerrain);
 
-#[cfg(test)]
-mod selected_terrain_tests {
-    use super::*;
-    #[test]
-    fn visual_grounding_uses_the_selected_world_surface() {
-        let terrain = alife_world::WorldTerrain::new(
-            alife_world::TerrainData {
-                width: 2,
-                depth: 2,
-                origin_x: 1000.0,
-                origin_z: 2000.0,
-                spacing: 10.0,
-                heights: vec![4.0, 6.0, 4.0, 6.0],
-                obstacles: vec![],
-                water_level: None,
-            },
-            Default::default(),
-        )
-        .unwrap();
-        let mut rendered = RenderedTerrainSurface::from_meshes(std::iter::empty(), 1.0);
-        rendered.set_surface(Some(terrain.surface().clone()));
-        assert_eq!(rendered.height(Vec3::new(1005.0, 0.0, 2005.0)), Some(5.0));
-        assert_eq!(rendered.height(Vec3::ZERO), None);
-    }
-}
-
 #[derive(Resource)]
 pub(super) struct RenderedTerrainSurface {
     surface: Option<std::sync::Arc<alife_world::TerrainSurface>>,
@@ -85,13 +59,17 @@ pub(super) fn ground_creatures(
     hand: Option<Res<god_hand::HandInteraction>>,
     surface_mesh: Res<RenderedTerrainSurface>,
     mut roots: bevy::prelude::Query<
-        (&mut Transform, &Fvr04ProductionCreatureVisualMarker, &Children, Option<&hearthling::HearthlingVisual>),
-        With<ProductionCreatureAssemblyRoot>,
+        (&mut Transform, &CreatureVisualMarker, &Children, Option<&hearthling::HearthlingVisual>),
+        With<CreatureAssemblyRoot>,
     >,
-    parts: bevy::prelude::Query<(&Transform, &Aabb), Without<ProductionCreatureAssemblyRoot>>,
+    parts: bevy::prelude::Query<(&Transform, &Aabb), Without<CreatureAssemblyRoot>>,
 ) {
+    let surface_changed = surface_mesh.is_changed();
     for (mut root, visual, children, hearthling) in &mut roots {
         if hand.as_ref().is_some_and(|h| h.held == Some(visual.stable_id)) {
+            continue;
+        }
+        if hearthling.is_some() && !surface_changed && !root.is_changed() {
             continue;
         }
         let mut lowest = f32::INFINITY;

@@ -3,6 +3,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+#[cfg(feature = "standalone")]
 pub mod blender;
 mod files;
 mod game;
@@ -23,7 +24,23 @@ mod palette;
 mod placement;
 mod pointer;
 mod randomize;
+#[cfg(feature = "standalone")]
 mod review;
+#[cfg(not(feature = "standalone"))]
+mod review {
+    use bevy::prelude::*;
+    #[derive(Resource, Default)]
+    pub struct ImportReview;
+    impl ImportReview {
+        pub fn active(&self) -> bool {
+            false
+        }
+    }
+    pub(super) fn closed() -> bool {
+        true
+    }
+    pub(super) fn update() {}
+}
 mod rigging;
 pub use review::ImportReview;
 pub use rigging::Mode as RigView;
@@ -54,8 +71,8 @@ use bevy::{
     prelude::*,
 };
 use ferracotta_core::{
-    crossover_and_mutate, math, resolve_attachment_points, solve_creature_pose, AnimationActivity, AttachmentAnchor,
-    BodyCore, BreedingConfig, CoatAppearance, CoatPattern, CreatureBlueprint, CreatureFormId, CreatureVariantSet,
+    math, resolve_attachment_points, solve_creature_pose, AnimationActivity, AttachmentAnchor, BodyCore,
+    BreedingConfig, CoatAppearance, CoatPattern, CreatureBlueprint, CreatureFormId, CreatureVariantSet,
     EndEffectorKind, ModularAttachment, PartCategory, SpineNode, SpineSdf, SurfaceTexture, SymmetryMode,
     STARTER_PART_CATEGORIES,
 };
@@ -127,7 +144,7 @@ impl Plugin for FerracottaEditorPlugin {
                     (ui::input, ui::scroll).chain().run_if(review::closed),
                     samples::prepare.run_if(game::standalone),
                     library::browse.run_if(game::standalone),
-                    files::update.run_if(game::standalone),
+                    files::update.run_if(game::file_access),
                     (
                         handle_keyboard_shortcuts,
                         tools::advance,
@@ -196,7 +213,6 @@ impl StudioFormBank {
             initial.auto_generate_variants();
         }
         let variants = initial.variants.take().expect("auto_generate_variants populates all forms");
-
         Self {
             active_form: CreatureFormId::AdultFemale,
             female: initial,
@@ -207,47 +223,37 @@ impl StudioFormBank {
         }
     }
 
-    pub fn store_current(&mut self, current: &CreatureBlueprint) {
-        let mut clean = current.clone();
-        clean.variants = None;
-        match self.active_form {
-            CreatureFormId::Baby => self.baby = clean,
-            CreatureFormId::AdultFemale => self.female = clean,
-            CreatureFormId::AdultMale => self.male = clean,
-            CreatureFormId::Pregnant => self.pregnant = clean,
-            CreatureFormId::Elder => self.elder = clean,
+    fn slot(&self, form: CreatureFormId) -> &CreatureBlueprint {
+        match form {
+            CreatureFormId::Baby => &self.baby,
+            CreatureFormId::AdultFemale => &self.female,
+            CreatureFormId::AdultMale => &self.male,
+            CreatureFormId::Pregnant => &self.pregnant,
+            CreatureFormId::Elder => &self.elder,
         }
     }
 
-    pub fn get_form(&self, form: CreatureFormId) -> CreatureBlueprint {
+    fn slot_mut(&mut self, form: CreatureFormId) -> &mut CreatureBlueprint {
         match form {
-            CreatureFormId::Baby => self.baby.clone(),
-            CreatureFormId::AdultFemale => self.female.clone(),
-            CreatureFormId::AdultMale => self.male.clone(),
-            CreatureFormId::Pregnant => self.pregnant.clone(),
-            CreatureFormId::Elder => self.elder.clone(),
+            CreatureFormId::Baby => &mut self.baby,
+            CreatureFormId::AdultFemale => &mut self.female,
+            CreatureFormId::AdultMale => &mut self.male,
+            CreatureFormId::Pregnant => &mut self.pregnant,
+            CreatureFormId::Elder => &mut self.elder,
         }
+    }
+
+    pub fn store_current(&mut self, current: &CreatureBlueprint) {
+        self.set_form(self.active_form, current.clone());
+    }
+
+    pub fn get_form(&self, form: CreatureFormId) -> CreatureBlueprint {
+        self.slot(form).clone()
     }
 
     pub fn set_form(&mut self, form: CreatureFormId, mut bp: CreatureBlueprint) {
         bp.variants = None;
-        match form {
-            CreatureFormId::Baby => self.baby = bp,
-            CreatureFormId::AdultFemale => self.female = bp,
-            CreatureFormId::AdultMale => self.male = bp,
-            CreatureFormId::Pregnant => self.pregnant = bp,
-            CreatureFormId::Elder => self.elder = bp,
-        }
-    }
-
-    /// Re-synthesize Baby, Male, Pregnant, and Elder from the current base Female adult.
-    pub fn regenerate_all_from_female(&mut self) {
-        let mut base = self.female.clone();
-        base.variants = None;
-        self.baby = base.generate_form(CreatureFormId::Baby);
-        self.male = base.generate_form(CreatureFormId::AdultMale);
-        self.pregnant = base.generate_form(CreatureFormId::Pregnant);
-        self.elder = base.generate_form(CreatureFormId::Elder);
+        *self.slot_mut(form) = bp;
     }
 
     /// Re-synthesize the other four forms from whichever form is currently open.
@@ -363,7 +369,6 @@ pub struct StudioState {
     pub placing_part_id: Option<String>,
     pub hover_snap: Option<HoverSnapTarget>,
     pub breed_counter: u64,
-    pub status_message: String,
     pub save_path: PathBuf,
 }
 
@@ -390,31 +395,22 @@ impl StudioState {
             placing_part_id: None,
             hover_snap: None,
             breed_counter: 1,
-            status_message: "Drag to move | Mint = size | Red / gold / violet = width / height / depth | A = unpaired"
-                .into(),
             save_path,
         }
     }
-    /// Request the same import flow as a native file drop. Models offer
-    /// a choice between replacing the creature and placing a single part.
+    /// Request the same import flow as a native file drop.
     pub fn queue_open(&mut self, path: PathBuf) {
         self.tools.inputs.push_back(path);
     }
     /// Select an interactive sculpting tool from a host integration.
     pub fn select_tool(&mut self, tool: StudioTool) {
         self.cancel_gesture();
-        self.active_tab = StudioTab::Sculpt;
-        self.placing_part_id = None;
-        self.tools.gallery = false;
-        self.tools.confirm_autogen = false;
-        self.tools.rename = None;
-        self.tools.extras = false;
-        self.tools.modifier = None;
-        self.hovered_attachment = None;
-        self.hovered_node = None;
+        (self.active_tab, self.placing_part_id) = (StudioTab::Sculpt, None);
+        (self.tools.gallery, self.tools.confirm_autogen, self.tools.rename, self.tools.extras, self.tools.modifier) =
+            (false, false, None, false, None);
+        (self.hovered_attachment, self.hovered_node) = (None, None);
         if matches!(tool, StudioTool::Body | StudioTool::Move) && self.tools.edit != tool {
-            self.selected_attachment = None;
-            self.selected_node = None;
+            (self.selected_attachment, self.selected_node) = (None, None);
         }
         self.tools.edit = tool;
     }
@@ -422,27 +418,18 @@ impl StudioState {
     pub fn open_sculptiary(&mut self, open: bool) {
         self.cancel_gesture();
         self.placing_part_id = None;
-        self.tools.rename = None;
-        self.tools.confirm_autogen = false;
-        self.tools.plans = false;
-        self.tools.refresh_gallery = open;
-        self.tools.gallery = open;
-        self.tools.parent = None;
-        self.tools.page = 0;
+        (self.tools.rename, self.tools.confirm_autogen, self.tools.plans) = (None, false, false);
+        (self.tools.refresh_gallery, self.tools.gallery, self.tools.parent, self.tools.page) = (open, open, None, 0);
     }
-    /// True after the current Sculptiary scan has returned, including when
-    /// there are no personal cards. Useful for capturing a settled shelf.
+    /// True after the current Sculptiary scan has returned, including when there are no personal cards.
     pub fn sculptiary_ready(&self) -> bool {
         self.tools.gallery && !self.tools.refresh_gallery && !self.tools.loading_gallery
     }
     pub fn test_drive(&mut self, arena: bool, youngster: bool) {
         self.cancel_gesture();
-        self.placing_part_id = None;
-        self.active_tab = StudioTab::TestDrive;
-        self.tools.gallery = false;
-        self.tools.confirm_autogen = false;
-        self.tools.arena = arena;
-        self.tools.companion = youngster;
+        (self.placing_part_id, self.active_tab) = (None, StudioTab::TestDrive);
+        (self.tools.gallery, self.tools.confirm_autogen, self.tools.arena, self.tools.companion) =
+            (false, false, arena, youngster);
     }
     pub fn frame_subject(&mut self) {
         self.tools.frame = true;
@@ -460,33 +447,22 @@ impl StudioState {
             return;
         }
         self.select_tool(Tool::Move);
-        self.tools.rig.open = true;
-        self.tools.rig.mode = mode;
-        self.tools.frame = true;
+        (self.tools.rig.open, self.tools.rig.mode, self.tools.frame) = (true, mode, true);
     }
     fn browse_parts(&mut self, page: usize) {
         self.tools.parts_page = page;
         self.tools.shelf.tiles.clear();
-        self.tools.shelf.refresh = true;
-        self.placing_part_id = None;
+        (self.tools.shelf.refresh, self.placing_part_id) = (true, None);
         self.cancel_gesture();
     }
 
     fn cancel_gesture(&mut self) {
         self.tools.rig.cancel();
-        self.tools.placement = None;
-        self.dragging_node = None;
-        self.dragging_limb_joint = None;
-        self.tools.hover_joint = None;
-        self.dragging_attachment = None;
-        self.scale_drag = None;
-        self.hover_grip = None;
-        self.hover_snap = None;
-        self.tools.copy_on_move = false;
-        self.tools.trash = false;
-        self.tools.palette_start = None;
-        self.tools.section = None;
-        self.tools.drag = None;
+        (self.dragging_node, self.dragging_limb_joint, self.dragging_attachment) = (None, None, None);
+        (self.scale_drag, self.hover_grip, self.hover_snap) = (None, None, None);
+        (self.tools.placement, self.tools.hover_joint, self.tools.copy_on_move, self.tools.trash) =
+            (None, None, false, false);
+        (self.tools.palette_start, self.tools.section, self.tools.drag) = (None, None, None);
     }
 }
 
@@ -538,21 +514,24 @@ impl StudioHistory {
         self.undo_stack.push(Edit { forms: self.context.clone(), current: snapshot, variation: self.variation.take() });
         self.redo_stack.clear();
     }
-    pub fn undo(&mut self, current: CreatureBlueprint) -> Option<CreatureBlueprint> {
+    fn step(&mut self, current: CreatureBlueprint, redo: bool) -> Option<CreatureBlueprint> {
         self.wheel = None;
-        let prev = self.undo_stack.pop()?;
-        self.redo_stack.push(Edit { forms: self.context.take(), current, variation: self.variation.take() });
-        self.context = prev.forms;
-        self.variation = prev.variation;
-        Some(prev.current)
+        let (src, dst) = if redo {
+            (&mut self.redo_stack, &mut self.undo_stack)
+        } else {
+            (&mut self.undo_stack, &mut self.redo_stack)
+        };
+        let entry = src.pop()?;
+        dst.push(Edit { forms: self.context.take(), current, variation: self.variation.take() });
+        self.context = entry.forms;
+        self.variation = entry.variation;
+        Some(entry.current)
+    }
+    pub fn undo(&mut self, current: CreatureBlueprint) -> Option<CreatureBlueprint> {
+        self.step(current, false)
     }
     pub fn redo(&mut self, current: CreatureBlueprint) -> Option<CreatureBlueprint> {
-        self.wheel = None;
-        let next = self.redo_stack.pop()?;
-        self.undo_stack.push(Edit { forms: self.context.take(), current, variation: self.variation.take() });
-        self.context = next.forms;
-        self.variation = next.variation;
-        Some(next.current)
+        self.step(current, true)
     }
 }
 
@@ -599,148 +578,49 @@ pub struct CoatTheme {
     pub coat: CoatAppearance,
 }
 
-pub const COAT_THEMES: [CoatTheme; 10] = [
+const fn rgb(hex: u32) -> [u8; 3] {
+    [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8]
+}
+
+const fn coat_theme(
+    label: &'static str,
+    c: [u32; 4],
+    surface: SurfaceTexture,
+    pattern: CoatPattern,
+    m: [f32; 3],
+) -> CoatTheme {
     CoatTheme {
-        label: "Amber Fox",
+        label,
         coat: CoatAppearance {
-            primary_rgb: [212, 118, 48],
-            secondary_rgb: [64, 34, 24],
-            accent_rgb: [250, 246, 238],
-            iris_rgb: [44, 194, 196],
-            surface: SurfaceTexture::Fur,
-            pattern: CoatPattern::BellyFade,
-            marking_density: 0.48,
-            fur_fluff: 0.76,
-            belly_patch: 0.88,
+            primary_rgb: rgb(c[0]),
+            secondary_rgb: rgb(c[1]),
+            accent_rgb: rgb(c[2]),
+            iris_rgb: rgb(c[3]),
+            surface,
+            pattern,
+            marking_density: m[0],
+            fur_fluff: m[1],
+            belly_patch: m[2],
         },
-    },
-    CoatTheme {
-        label: "Panda Kin",
-        coat: CoatAppearance {
-            primary_rgb: [240, 236, 228],
-            secondary_rgb: [34, 32, 38],
-            accent_rgb: [252, 250, 246],
-            iris_rgb: [228, 168, 42],
-            surface: SurfaceTexture::Fur,
-            pattern: CoatPattern::Mask,
-            marking_density: 0.78,
-            fur_fluff: 0.86,
-            belly_patch: 0.90,
-        },
-    },
-    CoatTheme {
-        label: "Woolly Cloud",
-        coat: CoatAppearance {
-            primary_rgb: [232, 236, 242],
-            secondary_rgb: [96, 112, 138],
-            accent_rgb: [252, 252, 255],
-            iris_rgb: [64, 196, 248],
-            surface: SurfaceTexture::Woolly,
-            pattern: CoatPattern::Saddle,
-            marking_density: 0.45,
-            fur_fluff: 0.92,
-            belly_patch: 0.85,
-        },
-    },
-    CoatTheme {
-        label: "Jungle Viper",
-        coat: CoatAppearance {
-            primary_rgb: [52, 164, 96],
-            secondary_rgb: [20, 56, 46],
-            accent_rgb: [244, 242, 214],
-            iris_rgb: [244, 152, 32],
-            surface: SurfaceTexture::Scales,
-            pattern: CoatPattern::Spotted,
-            marking_density: 0.65,
-            fur_fluff: 0.0,
-            belly_patch: 0.78,
-        },
-    },
-    CoatTheme {
-        label: "Slime Ooze",
-        coat: CoatAppearance {
-            primary_rgb: [64, 214, 168],
-            secondary_rgb: [26, 112, 128],
-            accent_rgb: [228, 252, 238],
-            iris_rgb: [252, 216, 62],
-            surface: SurfaceTexture::Slime,
-            pattern: CoatPattern::Dappled,
-            marking_density: 0.55,
-            fur_fluff: 0.0,
-            belly_patch: 0.55,
-        },
-    },
-    CoatTheme {
-        label: "Ember Beetle",
-        coat: CoatAppearance {
-            primary_rgb: [192, 48, 44],
-            secondary_rgb: [34, 22, 48],
-            accent_rgb: [248, 226, 182],
-            iris_rgb: [74, 232, 196],
-            surface: SurfaceTexture::Chitin,
-            pattern: CoatPattern::Banded,
-            marking_density: 0.58,
-            fur_fluff: 0.0,
-            belly_patch: 0.45,
-        },
-    },
-    CoatTheme {
-        label: "Reef Frog",
-        coat: CoatAppearance {
-            primary_rgb: [46, 148, 216],
-            secondary_rgb: [22, 42, 92],
-            accent_rgb: [248, 244, 228],
-            iris_rgb: [244, 92, 68],
-            surface: SurfaceTexture::SmoothSkin,
-            pattern: CoatPattern::Dappled,
-            marking_density: 0.66,
-            fur_fluff: 0.0,
-            belly_patch: 0.82,
-        },
-    },
-    CoatTheme {
-        label: "Orchid Owl",
-        coat: CoatAppearance {
-            primary_rgb: [152, 94, 188],
-            secondary_rgb: [46, 28, 72],
-            accent_rgb: [248, 242, 250],
-            iris_rgb: [246, 206, 56],
-            surface: SurfaceTexture::Feathery,
-            pattern: CoatPattern::Striped,
-            marking_density: 0.56,
-            fur_fluff: 0.72,
-            belly_patch: 0.86,
-        },
-    },
-    CoatTheme {
-        label: "Forest Bark",
-        coat: CoatAppearance {
-            primary_rgb: [118, 92, 64],
-            secondary_rgb: [56, 78, 44],
-            accent_rgb: [218, 226, 178],
-            iris_rgb: [238, 186, 48],
-            surface: SurfaceTexture::Bark,
-            pattern: CoatPattern::Striped,
-            marking_density: 0.62,
-            fur_fluff: 0.0,
-            belly_patch: 0.40,
-        },
-    },
-    CoatTheme {
-        label: "Crystal Golem",
-        coat: CoatAppearance {
-            primary_rgb: [104, 176, 238],
-            secondary_rgb: [68, 54, 152],
-            accent_rgb: [238, 248, 255],
-            iris_rgb: [248, 114, 186],
-            surface: SurfaceTexture::Crystal,
-            pattern: CoatPattern::Saddle,
-            marking_density: 0.55,
-            fur_fluff: 0.0,
-            belly_patch: 0.50,
-        },
-    },
-];
+    }
+}
+
+pub const COAT_THEMES: [CoatTheme; 10] = {
+    use CoatPattern as P;
+    use SurfaceTexture as S;
+    [
+        coat_theme("Amber Fox", [0xd47630, 0x402218, 0xfaf6ee, 0x2cc2c4], S::Fur, P::BellyFade, [0.48, 0.76, 0.88]),
+        coat_theme("Panda Kin", [0xf0ece4, 0x222026, 0xfcfaf6, 0xe4a82a], S::Fur, P::Mask, [0.78, 0.86, 0.90]),
+        coat_theme("Woolly Cloud", [0xe8ecf2, 0x60708a, 0xfcfcff, 0x40c4f8], S::Woolly, P::Saddle, [0.45, 0.92, 0.85]),
+        coat_theme("Jungle Viper", [0x34a460, 0x14382e, 0xf4f2d6, 0xf49820], S::Scales, P::Spotted, [0.65, 0.0, 0.78]),
+        coat_theme("Slime Ooze", [0x40d6a8, 0x1a7080, 0xe4fcee, 0xfcd83e], S::Slime, P::Dappled, [0.55, 0.0, 0.55]),
+        coat_theme("Ember Beetle", [0xc0302c, 0x221630, 0xf8e2b6, 0x4ae8c4], S::Chitin, P::Banded, [0.58, 0.0, 0.45]),
+        coat_theme("Reef Frog", [0x2e94d8, 0x162a5c, 0xf8f4e4, 0xf45c44], S::SmoothSkin, P::Dappled, [0.66, 0.0, 0.82]),
+        coat_theme("Orchid Owl", [0x985ebc, 0x2e1c48, 0xf8f2fa, 0xf6ce38], S::Feathery, P::Striped, [0.56, 0.72, 0.86]),
+        coat_theme("Forest Bark", [0x765c40, 0x384e2c, 0xdae2b2, 0xeeba30], S::Bark, P::Striped, [0.62, 0.0, 0.40]),
+        coat_theme("Crystal Golem", [0x68b0ee, 0x443698, 0xeef8ff, 0xf872ba], S::Crystal, P::Saddle, [0.55, 0.0, 0.50]),
+    ]
+};
 
 const COLOR_SWATCHES: [[u8; 3]; 18] = [
     [244, 240, 232],
@@ -763,12 +643,29 @@ const COLOR_SWATCHES: [[u8; 3]; 18] = [
     [194, 232, 244],
 ];
 
+fn find_att(bp: &CreatureBlueprint, id: u32) -> Option<&ModularAttachment> {
+    bp.attachments.iter().find(|a| a.id == id)
+}
+
+fn selected_att_mut<'a>(state: &StudioState, bp: &'a mut CreatureBlueprint) -> Option<&'a mut ModularAttachment> {
+    let id = state.selected_attachment?;
+    bp.attachments.iter_mut().find(|a| a.id == id)
+}
+
+fn att_embed(att: &ModularAttachment, default: f32) -> f32 {
+    match att.anchor {
+        AttachmentAnchor::SdfSurface { embed_depth, .. } | AttachmentAnchor::PartSurface { embed_depth, .. } => {
+            embed_depth
+        }
+        _ => default,
+    }
+}
+
 fn paint_target(state: &StudioState, bp: &CreatureBlueprint) -> Option<[u8; 3]> {
     if state.tools.part_paint {
-        return bp
-            .attachments
-            .iter()
-            .find(|a| Some(a.id) == state.selected_attachment)
+        return state
+            .selected_attachment
+            .and_then(|id| find_att(bp, id))
             .map(|a| a.design.pigment.unwrap_or(bp.coat.primary_rgb));
     }
     if state.tools.brush.is_some() {
@@ -783,7 +680,6 @@ fn paint_target(state: &StudioState, bp: &CreatureBlueprint) -> Option<[u8; 3]> 
 }
 
 /// Swatches, sampling and the color picker all address the same destination.
-/// Only the press starts an undo entry. The rest of a slider drag updates it.
 fn paint_color(
     state: &mut StudioState,
     bp: &mut CreatureBlueprintComponent,
@@ -810,16 +706,17 @@ fn paint_color(
         history.push(bp.blueprint.clone());
     }
     if state.tools.part_paint {
-        if let Some(part) = bp.blueprint.attachments.iter_mut().find(|a| Some(a.id) == state.selected_attachment) {
+        if let Some(part) = selected_att_mut(state, &mut bp.blueprint) {
             part.design.pigment = Some(rgb);
         }
     } else {
-        match state.paint_channel {
-            PaintChannel::Primary => bp.blueprint.coat.primary_rgb = rgb,
-            PaintChannel::Secondary => bp.blueprint.coat.secondary_rgb = rgb,
-            PaintChannel::Accent => bp.blueprint.coat.accent_rgb = rgb,
-            PaintChannel::Iris => bp.blueprint.coat.iris_rgb = rgb,
-        }
+        let slot = match state.paint_channel {
+            PaintChannel::Primary => &mut bp.blueprint.coat.primary_rgb,
+            PaintChannel::Secondary => &mut bp.blueprint.coat.secondary_rgb,
+            PaintChannel::Accent => &mut bp.blueprint.coat.accent_rgb,
+            PaintChannel::Iris => &mut bp.blueprint.coat.iris_rgb,
+        };
+        *slot = rgb;
     }
     bp.mark_dirty();
 }
@@ -832,48 +729,36 @@ fn apply_studio_action(
     bp_comp: &mut CreatureBlueprintComponent,
     driver: &mut CreatureAnimationDriver,
 ) {
-    if matches!(action, StudioAction::AddSpineNode | StudioAction::RemoveSpineNode | StudioAction::InflateNode(_))
-        && state.tools.edit != Tool::Body
-    {
+    use StudioAction as A;
+    if matches!(action, A::AddSpineNode | A::RemoveSpineNode | A::InflateNode(_)) && state.tools.edit != Tool::Body {
         return;
     }
     if state.tools.shelf.game.as_ref().is_some_and(|menu| !menu.allows(action)) {
         return;
     }
     if state.tools.rig.open {
-        if matches!(
-            action,
-            StudioAction::SwitchTab(_) | StudioAction::Tool(ToolCommand::Edit(_) | ToolCommand::Gallery)
-        ) {
+        if matches!(action, A::SwitchTab(_) | A::Tool(ToolCommand::Edit(_) | ToolCommand::Gallery)) {
             state.tools.rig.close(driver);
         }
-        if matches!(action, StudioAction::SwitchForm(_) | StudioAction::UndoEdit | StudioAction::RedoEdit) {
+        if matches!(action, A::SwitchForm(_) | A::UndoEdit | A::RedoEdit) {
             state.tools.rig.cancel();
-            state.tools.rig.prompt = None;
-            state.tools.rig.field = None;
-            state.tools.rig.last = None;
+            (state.tools.rig.prompt, state.tools.rig.field, state.tools.rig.last) = (None, None, None);
         }
     }
     if matches!(
         action,
-        StudioAction::RotateSelectedPart(_)
-            | StudioAction::ScaleSelectedPart(_)
-            | StudioAction::DuplicateSelectedPart
-            | StudioAction::CycleSelectedSymmetry
+        A::RotateSelectedPart(_) | A::ScaleSelectedPart(_) | A::DuplicateSelectedPart | A::CycleSelectedSymmetry
     ) && state.selected_attachment.is_none()
     {
         state.tools.notice = Some("Select a part first".into());
         return;
     }
-    if matches!(action, StudioAction::InflateNode(_)) && state.selected_node.is_none() {
+    if matches!(action, A::InflateNode(_)) && state.selected_node.is_none() {
         state.tools.notice = Some("Select a spine point first".into());
         return;
     }
     if state.tools.part_paint
-        && matches!(
-            action,
-            StudioAction::SetSurface(_) | StudioAction::Tool(ToolCommand::PickColor | ToolCommand::ClearPaint)
-        )
+        && matches!(action, A::SetSurface(_) | A::Tool(ToolCommand::PickColor | ToolCommand::ClearPaint))
         && paint_target(state, &bp_comp.blueprint).is_none()
     {
         state.tools.notice = Some("Click a part on the creature first".into());
@@ -882,96 +767,67 @@ fn apply_studio_action(
     history.sync(bank);
     if matches!(
         action,
-        StudioAction::UndoEdit
-            | StudioAction::RedoEdit
-            | StudioAction::SculptMode
-            | StudioAction::SwitchTab(_)
-            | StudioAction::SwitchForm(_)
-            | StudioAction::AutoGenAllForms
-            | StudioAction::MutateSlight
+        A::UndoEdit
+            | A::RedoEdit
+            | A::SculptMode
+            | A::SwitchTab(_)
+            | A::SwitchForm(_)
+            | A::AutoGenAllForms
+            | A::MutateSlight
     ) {
         state.cancel_gesture();
-        state.tools.category_open = false;
-        state.tools.modifier = None;
-        state.tools.confirm_autogen = false;
-        state.placing_part_id = None;
+        (state.tools.category_open, state.tools.modifier, state.tools.confirm_autogen, state.placing_part_id) =
+            (false, None, false, None);
     }
-    // Snapshot state onto undo stack before mutating edits.
     let is_mutating = !matches!(
         action,
-        StudioAction::Tool(_)
-            | StudioAction::SwitchTab(_)
-            | StudioAction::SelectPartCategory(_)
-            | StudioAction::SculptMode
-            | StudioAction::SelectPart(_)
-            | StudioAction::SelectPaintChannel(_)
-            | StudioAction::PickSwatch(_)
-            | StudioAction::SetActivity(_, _)
-            | StudioAction::ToggleTurntableSpin
-            | StudioAction::TogglePause
-            | StudioAction::SwitchForm(_)
-            | StudioAction::AddSpineNode
-            | StudioAction::RemoveSpineNode
-            | StudioAction::DuplicateSelectedPart
-            | StudioAction::DeleteSelectedPart
-            | StudioAction::UndoEdit
-            | StudioAction::RedoEdit
-            | StudioAction::MutateSlight
+        A::Tool(_)
+            | A::SwitchTab(_)
+            | A::SelectPartCategory(_)
+            | A::SculptMode
+            | A::SelectPart(_)
+            | A::SelectPaintChannel(_)
+            | A::PickSwatch(_)
+            | A::SetActivity(_, _)
+            | A::ToggleTurntableSpin
+            | A::TogglePause
+            | A::SwitchForm(_)
+            | A::AddSpineNode
+            | A::RemoveSpineNode
+            | A::DuplicateSelectedPart
+            | A::DeleteSelectedPart
+            | A::UndoEdit
+            | A::RedoEdit
+            | A::MutateSlight
     );
     let before = is_mutating.then(|| bp_comp.blueprint.clone());
 
     match action {
-        StudioAction::Tool(tool) => tools::apply(*tool, state, bank, history, bp_comp, driver),
-        StudioAction::UndoEdit => {
-            if let Some(prev) = history.undo(bp_comp.blueprint.clone()) {
+        A::Tool(tool) => tools::apply(*tool, state, bank, history, bp_comp, driver),
+        A::UndoEdit | A::RedoEdit => {
+            if let Some(target) = history.step(bp_comp.blueprint.clone(), matches!(action, A::RedoEdit)) {
                 if let Some(forms) = &history.context {
                     *bank = forms.as_ref().clone();
                 }
-                bp_comp.blueprint = prev;
-                state.selected_node = None;
-                state.placing_part_id = None;
-                state.tools.palette_start = None;
+                bp_comp.blueprint = target;
+                (state.selected_node, state.selected_attachment, state.placing_part_id, state.tools.palette_start) =
+                    (None, None, None, None);
                 bp_comp.mark_dirty();
-                state.selected_attachment = None;
-                state.status_message = "Undid last edit (Ctrl+Z)".into();
-            } else {
-                state.status_message = "Nothing to undo".into();
             }
         }
-        StudioAction::RedoEdit => {
-            if let Some(next) = history.redo(bp_comp.blueprint.clone()) {
-                if let Some(forms) = &history.context {
-                    *bank = forms.as_ref().clone();
-                }
-                bp_comp.blueprint = next;
-                state.selected_node = None;
-                state.placing_part_id = None;
-                state.tools.palette_start = None;
-                bp_comp.mark_dirty();
-                state.selected_attachment = None;
-                state.status_message = "Redid edit (Ctrl+Y)".into();
-            } else {
-                state.status_message = "Nothing to redo".into();
-            }
-        }
-        StudioAction::MutateSlight => {
+        A::MutateSlight => {
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
                 as u64;
             randomize::roll(history, &mut bp_comp.blueprint, seed);
             bp_comp.mark_dirty();
             state.selected_attachment = None;
-            state.status_message = "New variation (Ctrl+Z to undo)".into();
         }
-        StudioAction::SelectPartCategory(cat) => {
-            state.tools.parts_page = 0;
-            state.active_part_category = cat.clone();
-            state.tools.shelf.last = 0;
+        A::SelectPartCategory(cat) => {
+            (state.tools.parts_page, state.active_part_category, state.tools.shelf.last) = (0, cat.clone(), 0);
             state.tools.shelf.tiles.clear();
-            state.tools.shelf.refresh = true;
-            state.placing_part_id = None;
-            state.status_message = format!("Browsing '{cat}' parts — click any part, then click body/limb to snap");
+            (state.tools.shelf.refresh, state.placing_part_id) = (true, None);
         }
-        StudioAction::SwitchTab(tab) => {
+        A::SwitchTab(tab) => {
             state.active_tab = *tab;
             if *tab == StudioTab::Paint && state.tools.shelf.game.is_none() {
                 let path = state.save_path.clone();
@@ -979,55 +835,41 @@ fn apply_studio_action(
             }
             if *tab == StudioTab::Sculpt
                 && state.selected_attachment.is_some_and(|id| {
-                    !bp_comp.blueprint.attachments.iter().any(|a| a.id == id && tools::pickable(state.tools.edit, a))
+                    !find_att(&bp_comp.blueprint, id).is_some_and(|a| tools::pickable(state.tools.edit, a))
                 })
             {
                 state.selected_attachment = None;
             }
-            state.tools.gallery = false;
-            state.tools.extras = false;
-            state.tools.dropper = false;
-            state.tools.palette_start = None;
-            state.tools.last_stamp = None;
+            (
+                state.tools.gallery,
+                state.tools.extras,
+                state.tools.dropper,
+                state.tools.palette_start,
+                state.tools.last_stamp,
+            ) = (false, false, false, None, None);
             if *tab != StudioTab::TestDrive {
-                driver.activity = AnimationActivity::Idle;
-                driver.speed = 0.;
-                driver.expression = crate::CreatureExpression::Neutral;
-                driver.grip = 0.;
+                (driver.activity, driver.speed, driver.expression, driver.grip) =
+                    (AnimationActivity::Idle, 0., crate::CreatureExpression::Neutral, 0.);
+                (driver.turntable_spin_rad_per_sec, driver.turntable_yaw) = (0.0, 0.0);
             }
             if *tab != StudioTab::Sculpt {
-                state.placing_part_id = None;
-                state.hover_snap = None;
-                state.dragging_node = None;
-                state.dragging_attachment = None;
-                state.dragging_limb_joint = None;
+                (
+                    state.placing_part_id,
+                    state.hover_snap,
+                    state.dragging_node,
+                    state.dragging_attachment,
+                    state.dragging_limb_joint,
+                ) = (None, None, None, None, None);
             }
-            if *tab != StudioTab::TestDrive {
-                driver.turntable_spin_rad_per_sec = 0.0;
-                driver.turntable_yaw = 0.0;
-            }
-            state.status_message = match tab {
-                StudioTab::Sculpt => "Drag to move | Gold = bend | Mint cross = hand or foot | Blue = thickness".into(),
-                StudioTab::Paint => format!(
-                    "Paint: pick a theme, texture, pattern, or color swatch for {}",
-                    state.paint_channel.label()
-                ),
-                StudioTab::TestDrive => {
-                    "Test Drive: trigger poses, switch Baby/Female/Male/Pregnant/Elder, or spin".into()
-                }
-            };
         }
-        StudioAction::SwitchForm(form) => {
+        A::SwitchForm(form) => {
             bank.store_current(&bp_comp.blueprint);
             bank.active_form = *form;
             bp_comp.blueprint = bank.get_form(*form);
             bp_comp.mark_dirty();
-            state.selected_attachment = None;
-            state.selected_node = None;
-            state.dragging_limb_joint = None;
-            state.status_message = format!("Editing {} form (all edits to this form are preserved!)", form.label());
+            (state.selected_attachment, state.selected_node, state.dragging_limb_joint) = (None, None, None);
         }
-        StudioAction::AutoGenAllForms => {
+        A::AutoGenAllForms => {
             state.tools.confirm_autogen = false;
             let source = bank.active_form;
             let mut next_bank = bank.clone();
@@ -1037,112 +879,76 @@ fn apply_studio_action(
                 history.push(bp_comp.blueprint.clone());
                 *bank = next_bank;
             }
-            state.selected_node = None;
-            state.selected_attachment = None;
+            (state.selected_node, state.selected_attachment) = (None, None);
             bp_comp.blueprint = bank.get_form(source);
             bp_comp.mark_dirty();
-            let msg = format!("Regenerated the other four forms from {} • Ctrl+Z to undo", source.label());
-            state.tools.notice = Some(msg.clone());
-            state.status_message = msg;
+            state.tools.notice =
+                Some(format!("Regenerated the other four forms from {} • Ctrl+Z to undo", source.label()));
         }
-        StudioAction::SculptMode => {
-            state.placing_part_id = None;
-            state.selected_attachment = None;
-            state.selected_node = None;
+        A::SculptMode => {
+            (state.placing_part_id, state.selected_attachment, state.selected_node) = (None, None, None);
             state.select_tool(Tool::Move);
-            state.status_message = "Move parts • B for body and limbs".into();
         }
-        StudioAction::SelectPart(part_id) => {
-            state.tools.confirm_autogen = false;
-            state.active_tab = StudioTab::Sculpt;
-            state.tools.edit = Tool::Move;
-            state.tools.modifier = None;
-            state.tools.extras = false;
-            state.selected_node = None;
-            state.placing_part_id = Some(part_id.clone());
-            state.tools.adjustment = None;
-            state.hover_snap = None;
-            state.selected_attachment = None;
-            state.status_message = format!(
-                "Place '{part_id}' • Wheel to resize • Middle drag to rotate • Right drag to orbit • A for one side • Esc to cancel"
-            );
+        A::SelectPart(part_id) => {
+            (state.tools.confirm_autogen, state.active_tab, state.tools.edit) = (false, StudioTab::Sculpt, Tool::Move);
+            (state.tools.modifier, state.tools.extras, state.tools.adjustment) = (None, false, None);
+            (state.selected_node, state.placing_part_id, state.hover_snap, state.selected_attachment) =
+                (None, Some(part_id.clone()), None, None);
         }
-        StudioAction::InflateNode(delta) => {
+        A::InflateNode(delta) => {
             if let (Some(idx), BodyCore::SdfSpine { nodes, .. }) = (state.selected_node, &mut bp_comp.blueprint.core) {
                 if let Some(node) = nodes.get_mut(idx) {
                     node.radius = (node.radius + *delta).clamp(0.05, 0.80);
-                    let new_radius = node.radius;
                     bp_comp.mark_dirty();
-                    state.status_message = format!("Spine node {idx} radius -> {new_radius:.2} m");
                 }
             }
         }
-        StudioAction::AddSpineNode | StudioAction::RemoveSpineNode => {
-            let add = matches!(action, StudioAction::AddSpineNode);
+        A::AddSpineNode | A::RemoveSpineNode => {
+            let add = matches!(action, A::AddSpineNode);
             if !add && state.selected_node.is_none() {
                 state.tools.notice = Some("Select a vertebra to remove".into());
                 return;
             }
             match topology::commit(bp_comp, history, |bp| topology::spine(bp, state.selected_node, add, false)) {
-                Ok(index) => {
-                    state.selected_node = Some(index);
-                    state.selected_attachment = None;
-                }
+                Ok(index) => (state.selected_node, state.selected_attachment) = (Some(index), None),
                 Err(e) => state.tools.notice = Some(e.into()),
             }
         }
-        StudioAction::ScaleSelectedPart(delta) => {
-            if let Some(att_id) = state.selected_attachment {
-                if let Some(att) = bp_comp.blueprint.attachments.iter_mut().find(|a| a.id == att_id) {
-                    for axis in &mut att.scale {
-                        *axis = (*axis + *delta).clamp(0.25, 3.5);
-                    }
-                    let s = att.scale[0];
-                    let name = att.part_id.clone();
-                    bp_comp.mark_dirty();
-                    state.status_message = format!("Scaled '{name}' -> {s:.2}x");
+        A::ScaleSelectedPart(delta) => {
+            if let Some(att) = selected_att_mut(state, &mut bp_comp.blueprint) {
+                for axis in &mut att.scale {
+                    *axis = (*axis + *delta).clamp(0.25, 3.5);
                 }
+                bp_comp.mark_dirty();
             }
         }
-        StudioAction::RotateSelectedPart(rot_delta) => {
-            if let Some(att_id) = state.selected_attachment {
-                if let Some(att) = bp_comp.blueprint.attachments.iter_mut().find(|a| a.id == att_id) {
-                    for (axis, &delta) in rot_delta.iter().enumerate() {
-                        if delta != 0. {
-                            gizmo::turn(att, axis, delta, state.selected_mirrored);
-                        }
+        A::RotateSelectedPart(rot_delta) => {
+            if let Some(att) = selected_att_mut(state, &mut bp_comp.blueprint) {
+                for (axis, &delta) in rot_delta.iter().enumerate() {
+                    if delta != 0. {
+                        gizmo::turn(att, axis, delta, state.selected_mirrored);
                     }
-                    let name = att.part_id.clone();
-                    bp_comp.mark_dirty();
-                    state.status_message = format!("Rotated '{name}'");
                 }
+                bp_comp.mark_dirty();
             }
         }
-        StudioAction::CycleSelectedSymmetry => {
+        A::CycleSelectedSymmetry => {
             if let Some(att_id) = state.selected_attachment {
-                if bp_comp
-                    .blueprint
-                    .attachments
-                    .iter()
-                    .any(|a| a.id == att_id && bp_comp.blueprint.design.region(a).is_some())
-                {
+                if find_att(&bp_comp.blueprint, att_id).is_some_and(|a| bp_comp.blueprint.design.region(a).is_some()) {
                     state.tools.notice = Some("Duplicate the welded selection to mirror it independently".into());
                     return;
                 }
-                if let Some(att) = bp_comp.blueprint.attachments.iter_mut().find(|a| a.id == att_id) {
+                if let Some(att) = selected_att_mut(state, &mut bp_comp.blueprint) {
                     att.symmetry = match att.symmetry {
                         SymmetryMode::BilateralX => SymmetryMode::Single,
                         SymmetryMode::Single => SymmetryMode::Centerline,
                         SymmetryMode::Centerline => SymmetryMode::BilateralX,
                     };
-                    let sym = att.symmetry;
-                    let name = att.part_id.clone();
                     bp_comp.mark_dirty();
-                    state.status_message = format!("'{name}' symmetry -> {sym:?}");
                 }
             }
         }
-        StudioAction::DuplicateSelectedPart => {
+        A::DuplicateSelectedPart => {
             if let Some(id) = state.selected_attachment {
                 match topology::commit(bp_comp, history, |bp| topology::duplicate(bp, id, true)) {
                     Ok(id) => {
@@ -1153,7 +959,7 @@ fn apply_studio_action(
                 }
             }
         }
-        StudioAction::DeleteSelectedPart => {
+        A::DeleteSelectedPart => {
             if let Some(id) = state.selected_attachment.take() {
                 if let Err(e) = topology::commit(bp_comp, history, |bp| {
                     topology::delete(bp, id);
@@ -1163,110 +969,71 @@ fn apply_studio_action(
                 }
             }
         }
-        StudioAction::AdjustLimbLength(delta) => {
-            if let Some(att_id) = state.selected_attachment {
-                if let Some(att) = bp_comp.blueprint.attachments.iter_mut().find(|a| a.id == att_id) {
-                    if let Some(chain) = &mut att.limb_chain {
-                        for seg in &mut chain.segments {
-                            seg.length = (seg.length + *delta).clamp(0.08, 1.2);
-                        }
-                        let total = chain.total_length();
-                        let name = att.part_id.clone();
-                        bp_comp.mark_dirty();
-                        state.status_message = format!("'{name}' length -> {total:.2} m");
+        A::AdjustLimbLength(delta) => {
+            if let Some(chain) = selected_att_mut(state, &mut bp_comp.blueprint).and_then(|a| a.limb_chain.as_mut()) {
+                for seg in &mut chain.segments {
+                    seg.length = (seg.length + *delta).clamp(0.08, 1.2);
+                }
+                bp_comp.mark_dirty();
+            }
+        }
+        A::AdjustLimbThickness(delta) => {
+            if let Some(chain) = selected_att_mut(state, &mut bp_comp.blueprint).and_then(|a| a.limb_chain.as_mut()) {
+                for seg in &mut chain.segments {
+                    seg.start_radius = (seg.start_radius + *delta).clamp(0.02, 0.30);
+                    seg.end_radius = (seg.end_radius + *delta).clamp(0.015, 0.28);
+                }
+                bp_comp.mark_dirty();
+            }
+        }
+        A::FlipLimbKnee => {
+            if let Some(att) = selected_att_mut(state, &mut bp_comp.blueprint) {
+                if let Some(chain) = &mut att.limb_chain {
+                    if att.design.joint_directions.is_empty() {
+                        chain.pole_dir[2] = if chain.pole_dir[2].abs() < 0.1 { 1.0 } else { -chain.pole_dir[2] };
                     } else {
-                        state.status_message = "Selected part is not an articulated limb".into();
+                        att.turn_bend(std::f32::consts::PI);
                     }
+                    bp_comp.mark_dirty();
                 }
             }
         }
-        StudioAction::AdjustLimbThickness(delta) => {
-            if let Some(att_id) = state.selected_attachment {
-                if let Some(att) = bp_comp.blueprint.attachments.iter_mut().find(|a| a.id == att_id) {
-                    if let Some(chain) = &mut att.limb_chain {
-                        for seg in &mut chain.segments {
-                            seg.start_radius = (seg.start_radius + *delta).clamp(0.02, 0.30);
-                            seg.end_radius = (seg.end_radius + *delta).clamp(0.015, 0.28);
-                        }
-                        let name = att.part_id.clone();
-                        bp_comp.mark_dirty();
-                        state.status_message = format!("Adjusted '{name}' thickness");
-                    } else {
-                        state.status_message = "Selected part is not an articulated limb".into();
-                    }
+        A::CycleEndEffector => {
+            use EndEffectorKind as E;
+            const TIPS: [E; 11] = [
+                E::Paw,
+                E::Hand,
+                E::Hoof,
+                E::Claw,
+                E::Pincer,
+                E::Club,
+                E::Flipper,
+                E::Talon,
+                E::Webbed,
+                E::Pad,
+                E::Tip,
+            ];
+            if let Some(att) = selected_att_mut(state, &mut bp_comp.blueprint) {
+                if let Some(chain) = &mut att.limb_chain {
+                    (att.design.tip_profile, att.design.tip_transform) = (None, None);
+                    let next = TIPS.iter().position(|&e| e == chain.end_effector).map_or(0, |i| (i + 1) % TIPS.len());
+                    chain.end_effector = TIPS[next];
+                    bp_comp.mark_dirty();
                 }
             }
         }
-        StudioAction::FlipLimbKnee => {
-            if let Some(att_id) = state.selected_attachment {
-                if let Some(att) = bp_comp.blueprint.attachments.iter_mut().find(|a| a.id == att_id) {
-                    if let Some(chain) = &mut att.limb_chain {
-                        if att.design.joint_directions.is_empty() {
-                            chain.pole_dir[2] = -chain.pole_dir[2];
-                            if chain.pole_dir[2].abs() < 0.1 {
-                                chain.pole_dir[2] = 1.0;
-                            }
-                        } else {
-                            att.turn_bend(std::f32::consts::PI);
-                        }
-                        let name = att.part_id.clone();
-                        bp_comp.mark_dirty();
-                        state.status_message = format!("Flipped '{name}' joint bend direction");
-                    } else {
-                        state.status_message = "Selected part is not an articulated limb".into();
-                    }
-                }
-            }
-        }
-        StudioAction::CycleEndEffector => {
-            if let Some(att_id) = state.selected_attachment {
-                if let Some(att) = bp_comp.blueprint.attachments.iter_mut().find(|a| a.id == att_id) {
-                    if let Some(chain) = &mut att.limb_chain {
-                        att.design.tip_profile = None;
-                        att.design.tip_transform = None;
-                        chain.end_effector = match chain.end_effector {
-                            EndEffectorKind::Paw => EndEffectorKind::Hand,
-                            EndEffectorKind::Hand => EndEffectorKind::Hoof,
-                            EndEffectorKind::Hoof => EndEffectorKind::Claw,
-                            EndEffectorKind::Claw => EndEffectorKind::Pincer,
-                            EndEffectorKind::Pincer => EndEffectorKind::Club,
-                            EndEffectorKind::Club => EndEffectorKind::Flipper,
-                            EndEffectorKind::Flipper => EndEffectorKind::Talon,
-                            EndEffectorKind::Talon => EndEffectorKind::Webbed,
-                            EndEffectorKind::Webbed => EndEffectorKind::Pad,
-                            EndEffectorKind::Pad => EndEffectorKind::Tip,
-                            EndEffectorKind::Tip => EndEffectorKind::Paw,
-                        };
-                        let tip = chain.end_effector;
-                        let name = att.part_id.clone();
-                        bp_comp.mark_dirty();
-                        state.status_message = format!("'{name}' tip -> {tip:?}");
-                    } else {
-                        state.status_message = "Selected part is not an articulated limb".into();
-                    }
-                }
-            }
-        }
-        StudioAction::ApplyTheme(idx) => {
+        A::ApplyTheme(idx) => {
             if let Some(theme) = COAT_THEMES.get(*idx) {
                 let doc = &mut bp_comp.blueprint;
                 let mut coat = theme.coat;
                 palette::set_colors(&mut coat, palette::colors(&doc.coat), doc.design.style.locks.map(|v| !v));
                 doc.coat = coat;
                 bp_comp.mark_dirty();
-                state.status_message = format!(
-                    "Applied '{}' ({}, {})",
-                    theme.label,
-                    theme.coat.surface.label(),
-                    theme.coat.pattern.label()
-                );
             }
         }
-        StudioAction::SetSurface(surface) => {
+        A::SetSurface(surface) => {
             if state.tools.part_paint {
-                if let Some(part) =
-                    bp_comp.blueprint.attachments.iter_mut().find(|a| Some(a.id) == state.selected_attachment)
-                {
+                if let Some(part) = selected_att_mut(state, &mut bp_comp.blueprint) {
                     part.design.surface = Some(*surface);
                     bp_comp.mark_dirty();
                 } else {
@@ -1280,78 +1047,51 @@ fn apply_studio_action(
                     bp_comp.blueprint.coat.fur_fluff = 0.68;
                 }
                 bp_comp.mark_dirty();
-                state.status_message = format!("Surface texture -> {}", surface.label());
             }
         }
-        StudioAction::SetPattern(pattern) => {
+        A::SetPattern(pattern) => {
             bp_comp.blueprint.coat.pattern = *pattern;
             bp_comp.mark_dirty();
-            state.status_message = format!("Coat pattern -> {}", pattern.label());
         }
-        StudioAction::SelectPaintChannel(channel) => {
-            state.paint_channel = *channel;
-            state.tools.dropper = false;
+        A::SelectPaintChannel(channel) => {
+            (state.paint_channel, state.tools.dropper) = (*channel, false);
             state.tools.paint = paint_target(state, &bp_comp.blueprint).unwrap_or(state.tools.paint);
-            state.status_message = format!("Painting {} color — click any swatch below", channel.label());
         }
-        StudioAction::PickSwatch(rgb) => {
-            paint_color(state, bp_comp, history, *rgb, true);
-        }
-        StudioAction::AdjustFluff(delta) => {
+        A::PickSwatch(rgb) => paint_color(state, bp_comp, history, *rgb, true),
+        A::AdjustFluff(delta) => {
             bp_comp.blueprint.coat.fur_fluff = (bp_comp.blueprint.coat.fur_fluff + *delta).clamp(0.0, 1.0);
             bp_comp.mark_dirty();
-            state.status_message = format!("Volumetric fur loft -> {:.0}%", bp_comp.blueprint.coat.fur_fluff * 100.0);
         }
-        StudioAction::AdjustDensity(delta) => {
+        A::AdjustDensity(delta) => {
             bp_comp.blueprint.coat.marking_density = (bp_comp.blueprint.coat.marking_density + *delta).clamp(0.0, 1.0);
             bp_comp.mark_dirty();
-            state.status_message = format!("Marking density -> {:.0}%", bp_comp.blueprint.coat.marking_density * 100.0);
         }
-        StudioAction::ToggleWhiteBelly => {
+        A::ToggleWhiteBelly => {
             if bp_comp.blueprint.coat.belly_patch >= 0.45 {
                 bp_comp.blueprint.coat.belly_patch = 0.0;
-                state.status_message = "White Belly -> OFF".into();
             } else {
-                bp_comp.blueprint.coat.belly_patch = 0.88;
-                bp_comp.blueprint.coat.accent_rgb = [250, 246, 238];
-                state.status_message = "White Belly -> ON (works on any surface texture)".into();
+                (bp_comp.blueprint.coat.belly_patch, bp_comp.blueprint.coat.accent_rgb) = (0.88, [250, 246, 238]);
             }
             bp_comp.mark_dirty();
         }
-        StudioAction::AdjustBellyPatch(delta) => {
+        A::AdjustBellyPatch(delta) => {
             bp_comp.blueprint.coat.belly_patch = (bp_comp.blueprint.coat.belly_patch + *delta).clamp(0.0, 1.0);
             bp_comp.mark_dirty();
-            state.status_message =
-                format!("Belly countershading -> {:.0}%", bp_comp.blueprint.coat.belly_patch * 100.0);
         }
-        StudioAction::SetActivity(activity, speed) => {
-            state.tools.dance = false;
-            state.tools.sing = false;
-            state.tools.pose_selected = true;
-            driver.activity = *activity;
-            driver.speed = *speed;
-            driver.grip = 0.;
-            driver.paused = false;
-            state.status_message = format!("Test Drive -> {:?} (speed {:.2})", activity, speed);
+        A::SetActivity(activity, speed) => {
+            (state.tools.dance, state.tools.sing, state.tools.pose_selected) = (false, false, true);
+            (driver.activity, driver.speed, driver.grip, driver.paused) = (*activity, *speed, 0., false);
         }
-        StudioAction::ToggleTurntableSpin => {
+        A::ToggleTurntableSpin => {
             driver.turntable_spin_rad_per_sec = if driver.turntable_spin_rad_per_sec.abs() > 0.01 { 0.0 } else { 0.65 };
             if driver.turntable_spin_rad_per_sec > 0. {
                 driver.paused = false;
             }
-            state.status_message = if driver.turntable_spin_rad_per_sec > 0.0 {
-                "Turntable spin ON".into()
-            } else {
-                "Turntable spin OFF".into()
-            };
         }
-        StudioAction::TogglePause => {
-            driver.paused = !driver.paused;
-            state.status_message = if driver.paused { "Animation paused".into() } else { "Animation playing".into() };
-        }
+        A::TogglePause => driver.paused = !driver.paused,
     }
     if let Some(prev) = before {
-        if !matches!(action, StudioAction::AutoGenAllForms) && bp_comp.blueprint != prev {
+        if !matches!(action, A::AutoGenAllForms) && bp_comp.blueprint != prev {
             history.push(prev);
         }
     }
@@ -1430,10 +1170,13 @@ fn update_orbit_camera_and_wheel_sculpt(
         orbit.target.y = (orbit.target.y + delta.y * 0.003 * dist).clamp(-0.2, 2.0);
     }
 
+    // Keep detail work reachable after focusing a small joint. A wheel
+    // step must not jump back to the normal whole-body camera distance.
+    let near = if state.tools.rig.open { 0.3 } else { 1.1 };
     if state.tools.zoom != 0. {
         state.tools.manual_view = true;
         let zoom = std::mem::take(&mut state.tools.zoom);
-        orbit.distance = (orbit.distance * (-zoom * 0.1).exp()).clamp(1.1, framing::MAX_DISTANCE);
+        orbit.distance = (orbit.distance * (-zoom * 0.1).exp()).clamp(near, framing::MAX_DISTANCE);
         history.wheel = None;
     }
     if !placing && scroll.abs() > 1.0e-4 && !over_ui {
@@ -1455,7 +1198,7 @@ fn update_orbit_camera_and_wheel_sculpt(
         if !consumed {
             state.tools.manual_view = true;
             history.wheel = None;
-            orbit.distance = (orbit.distance * (-scroll * 0.1).exp()).clamp(1.1, framing::MAX_DISTANCE);
+            orbit.distance = (orbit.distance * (-scroll * 0.1).exp()).clamp(near, framing::MAX_DISTANCE);
         }
     }
 
@@ -1550,18 +1293,12 @@ fn handle_viewport_sculpt_and_snap(
     mut creature_q: Query<(&mut CreatureBlueprintComponent, &CreatureAnimationDriver), With<StudioCreatureRoot>>,
     hud: Option<Res<ui::Hud>>,
 ) {
-    let Ok(window) = windows.single() else {
-        return;
-    };
+    let Ok(window) = windows.single() else { return };
     if state.tools.shelf.game.as_ref().is_some_and(|menu| !menu.rules.build) {
         return;
     }
-    let Ok((camera, cam_gtf)) = cam_q.single() else {
-        return;
-    };
-    let Ok((mut bp_comp, driver)) = creature_q.single_mut() else {
-        return;
-    };
+    let Ok((camera, cam_gtf)) = cam_q.single() else { return };
+    let Ok((mut bp_comp, driver)) = creature_q.single_mut() else { return };
 
     state.tools.placement = None;
     let previous_snap = state.hover_snap.take();
@@ -1582,9 +1319,7 @@ fn handle_viewport_sculpt_and_snap(
     } else if state.dragging_attachment.is_some() {
         single |= *separate;
     }
-    state.tools.help = None;
-    state.tools.hover_joint = None;
-    state.hover_grip = None;
+    (state.tools.help, state.tools.hover_joint, state.hover_grip) = (None, None, None);
     let warned = std::mem::take(&mut state.tools.trash);
     if state.active_tab != StudioTab::Sculpt
         || state.tools.gallery
@@ -1594,8 +1329,7 @@ fn handle_viewport_sculpt_and_snap(
         || state.tools.hidden
     {
         state.cancel_gesture();
-        state.hovered_attachment = None;
-        state.hovered_node = None;
+        (state.hovered_attachment, state.hovered_node) = (None, None);
         return;
     }
     let Some(cursor) = state.cursor(window) else {
@@ -1631,8 +1365,7 @@ fn handle_viewport_sculpt_and_snap(
     if let Some(mut drag) = state.tools.drag.take() {
         if held || released {
             if let Err(e) = drag.update(cursor, shift, &mut bp_comp, &mut history) {
-                state.dragging_node = None;
-                state.tools.notice = Some(e.into());
+                (state.dragging_node, state.tools.notice) = (None, Some(e.into()));
                 return;
             }
         }
@@ -1644,11 +1377,8 @@ fn handle_viewport_sculpt_and_snap(
         return;
     }
     if let Some(drag) = &mut state.scale_drag {
-        if held || released {
-            if let Some(message) = drag.update(cursor, &mut history, &mut bp_comp.blueprint) {
-                bp_comp.mark_dirty();
-                state.status_message = message;
-            }
+        if (held || released) && drag.update(cursor, &mut history, &mut bp_comp.blueprint) {
+            bp_comp.mark_dirty();
         }
         if !held {
             state.scale_drag = None;
@@ -1658,7 +1388,6 @@ fn handle_viewport_sculpt_and_snap(
 
     let palette_drop = released && state.tools.palette_start.take().is_some_and(|start| start.distance(cursor) > 8.);
     let ui_scale = ui::scale(window.size());
-    // Only the rendered parts tray deletes; its header buttons never do.
     let over_catalog = hud.as_ref().is_some_and(|hud| hud.over_trash(cursor, window.size()));
     if let Some(id) = state.dragging_attachment {
         let moved = drag_start.is_none_or(|p| cursor.distance_squared(p) > 36.);
@@ -1670,9 +1399,7 @@ fn handle_viewport_sculpt_and_snap(
         }
     }
     if state.tools.over_ui {
-        state.hover_snap = None;
-        state.hovered_node = None;
-        state.hovered_attachment = None;
+        (state.hover_snap, state.hovered_node, state.hovered_attachment) = (None, None, None);
         if !held {
             if palette_drop {
                 state.placing_part_id = None;
@@ -1682,63 +1409,57 @@ fn handle_viewport_sculpt_and_snap(
         return;
     }
 
-    let Ok(ray) = camera.viewport_to_world(cam_gtf, cursor) else {
-        return;
-    };
-
+    let Ok(ray) = camera.viewport_to_world(cam_gtf, cursor) else { return };
     let pose = solve_creature_pose(&bp_comp.blueprint, driver.activity, driver.time_sec, driver.speed, driver.ground_y);
     let visual = crate::runtime::visual_transform(driver, &pose);
     let inverse_rot = visual.rotation.inverse();
     let local_origin = (inverse_rot * (ray.origin - visual.translation)) / visual.scale;
     let ray_dir = inverse_rot * *ray.direction;
-
     let sdf = SpineSdf::from_blueprint(&bp_comp.blueprint);
 
-    // The fitted spine is an editing cage, not the silhouette of the source.
-    // Pick the converted triangles (including recesses and protrusions).
     let imported = bp_comp.blueprint.design.source.is_some();
-    let converted = if imported {
-        let body_filter = |e| {
-            if !subject.contains(e) {
-                return false;
-            }
-            bodies.contains(e)
-                || parts.get(e).is_ok_and(|piece| {
-                    bp_comp
-                        .blueprint
-                        .attachments
-                        .iter()
-                        .any(|a| a.id == piece.attachment_id && bp_comp.blueprint.design.region(a).is_some())
-                })
-        };
-        mesh_cast.cast_ray(ray, &MeshRayCastSettings::default().with_filter(&body_filter)).first().map(|(_, hit)| {
-            let p = (inverse_rot * (hit.point - visual.translation)) / visual.scale;
-            let sample = sdf.sample(p.to_array());
-            ferracotta_core::SdfHit {
-                position: p.to_array(),
-                normal: (inverse_rot * hit.normal).normalize_or(Vec3::Y).to_array(),
-                distance: p.distance(local_origin),
-                spine_segment: sample.primary_segment,
-                segment_t: sample.primary_t,
-            }
+    let converted = imported
+        .then(|| {
+            let body_filter = |e| {
+                subject.contains(e)
+                    && (bodies.contains(e)
+                        || parts.get(e).is_ok_and(|piece| {
+                            find_att(&bp_comp.blueprint, piece.attachment_id)
+                                .is_some_and(|a| bp_comp.blueprint.design.region(a).is_some())
+                        }))
+            };
+            mesh_cast.cast_ray(ray, &MeshRayCastSettings::default().with_filter(&body_filter)).first().map(
+                |(_, hit)| {
+                    let p = (inverse_rot * (hit.point - visual.translation)) / visual.scale;
+                    let sample = sdf.sample(p.to_array());
+                    ferracotta_core::SdfHit {
+                        position: p.to_array(),
+                        normal: (inverse_rot * hit.normal).normalize_or(Vec3::Y).to_array(),
+                        distance: p.distance(local_origin),
+                        spine_segment: sample.primary_segment,
+                        segment_t: sample.primary_t,
+                    }
+                },
+            )
         })
-    } else {
-        None
-    };
-    // The field's bounds already limit the trace. A fixed short ray breaks
-    // picking when Frame pulls back for very large or elongated creatures.
+        .flatten();
     let body_hit =
         if imported { converted } else { sdf.raycast(local_origin.to_array(), ray_dir.to_array(), f32::INFINITY) };
-    let spine_only_sdf = (!imported).then(|| SpineSdf::from_blueprint_spine_only(&bp_comp.blueprint));
-    let spine_only_hit =
-        spine_only_sdf.as_ref().and_then(|s| s.raycast(local_origin.to_array(), ray_dir.to_array(), f32::INFINITY));
+    let spine_only_hit = (!imported)
+        .then(|| {
+            SpineSdf::from_blueprint_spine_only(&bp_comp.blueprint).raycast(
+                local_origin.to_array(),
+                ray_dir.to_array(),
+                f32::INFINITY,
+            )
+        })
+        .flatten();
     let detail = state
         .placing_part_id
         .as_deref()
         .map(|key| state.tools.shelf.item(key).map_or(key, |item| item.part.part_id.as_str()))
         .or_else(|| {
-            let id = state.dragging_attachment?;
-            bp_comp.blueprint.attachments.iter().find(|a| a.id == id).map(|a| a.part_id.as_str())
+            state.dragging_attachment.and_then(|id| find_att(&bp_comp.blueprint, id)).map(|a| a.part_id.as_str())
         });
     let part_host_ids: Vec<u32> = bp_comp
         .blueprint
@@ -1755,8 +1476,7 @@ fn handle_viewport_sculpt_and_snap(
         .flat_map(|a| {
             let max_s = a.scale[0].max(a.scale[1]).max(a.scale[2]);
             resolve_attachment_points(&bp_comp.blueprint, &sdf, &pose, a).into_iter().map(move |pt| {
-                let center = Vec3::from_array(pt.position) + Vec3::from_array(pt.normal) * (0.20 * max_s);
-                (center, 0.28 * max_s)
+                (Vec3::from_array(pt.position) + Vec3::from_array(pt.normal) * (0.20 * max_s), 0.28 * max_s)
             })
         })
         .collect();
@@ -1766,22 +1486,19 @@ fn handle_viewport_sculpt_and_snap(
             excluded.insert(id);
             excluded.extend(bp_comp.blueprint.attachment_descendants(id));
         }
-        // When snapping onto limbs is allowed on a procedural SDF torso, compare against the
-        // spine-only torso so inflated shoulder/hip collars never steal upper-arm or thigh hits.
         let torso = if imported || !(allow_limb || omit.is_some()) { body_hit } else { spine_only_hit };
         let host_hit = if allow_part_host && !part_host_ids.is_empty() {
             let host_filter = |e| {
                 subject.contains(e)
                     && piece_transforms.contains(e)
-                    && parts.get(e).is_ok_and(|piece| {
-                        !excluded.contains(&piece.attachment_id) && part_host_ids.contains(&piece.attachment_id)
-                    })
+                    && parts
+                        .get(e)
+                        .is_ok_and(|p| !excluded.contains(&p.attachment_id) && part_host_ids.contains(&p.attachment_id))
             };
             mesh_cast.cast_ray(ray, &MeshRayCastSettings::default().with_filter(&host_filter)).first().and_then(
                 |(e, hit)| {
-                    let piece = parts.get(*e).ok()?;
-                    let piece_gtf = piece_transforms.get(*e).ok()?;
-                    let parent_att = bp_comp.blueprint.attachments.iter().find(|a| a.id == piece.attachment_id)?;
+                    let (piece, piece_gtf) = (parts.get(*e).ok()?, piece_transforms.get(*e).ok()?);
+                    let parent_att = find_att(&bp_comp.blueprint, piece.attachment_id)?;
                     let p = (inverse_rot * (hit.point - visual.translation)) / visual.scale;
                     let n_creature = (inverse_rot * hit.normal).normalize_or(Vec3::Y);
                     let scale = Vec3::from_array(parent_att.scale);
@@ -1797,8 +1514,7 @@ fn handle_viewport_sculpt_and_snap(
                     };
                     let mut loc_nrm = (n_unrot * scale).normalize_or(Vec3::Z);
                     if piece.mirrored {
-                        loc_off.x = -loc_off.x;
-                        loc_nrm.x = -loc_nrm.x;
+                        (loc_off.x, loc_nrm.x) = (-loc_off.x, -loc_nrm.x);
                     }
                     Some((
                         p.distance(local_origin),
@@ -1843,8 +1559,7 @@ fn handle_viewport_sculpt_and_snap(
                 match topology::commit(&mut bp_comp, &mut history, |bp| topology::transplant(bp, section, anchor)) {
                     Ok(id) => {
                         library::remember(&mut state, &bp_comp.blueprint, id);
-                        state.selected_attachment = Some(id);
-                        state.selected_mirrored = false;
+                        (state.selected_attachment, state.selected_mirrored) = (Some(id), false);
                     }
                     Err(e) => state.tools.notice = Some(e.into()),
                 }
@@ -1869,17 +1584,13 @@ fn handle_viewport_sculpt_and_snap(
         let allow_head = desc.default_limb_chain.is_none() && !is_whole_head;
         let handles = joints::Handles { camera, view: cam_gtf, visual: &visual, pose: &pose };
         let adjustment = state.tools.adjustment.unwrap_or_default();
-        let pinned = previous_snap.filter(|_| adjustment.pinned());
-        let mut chosen = pinned.or_else(|| handles.snap(&desc, cursor)).or_else(|| {
-            pick_surface(desc.default_limb_chain.is_none() || topology::tip_for(&desc).is_some(), allow_head, None)
-        });
+        let mut chosen =
+            previous_snap.filter(|_| adjustment.pinned()).or_else(|| handles.snap(&desc, cursor)).or_else(|| {
+                pick_surface(desc.default_limb_chain.is_none() || topology::tip_for(&desc).is_some(), allow_head, None)
+            });
         if desc.default_limb_chain.is_some() {
             if let Some(HoverSnapTarget::Limb { parent_attachment_id, segment_index, t, .. }) = &chosen {
-                let last = bp_comp
-                    .blueprint
-                    .attachments
-                    .iter()
-                    .find(|p| p.id == *parent_attachment_id)
+                let last = find_att(&bp_comp.blueprint, *parent_attachment_id)
                     .and_then(|p| p.limb_chain.as_ref())
                     .is_some_and(|chain| chain.segments.len() == *segment_index as usize + 1);
                 if !last || *t < 0.52 {
@@ -1897,20 +1608,16 @@ fn handle_viewport_sculpt_and_snap(
                 single || !state.tools.pair,
                 adjustment,
             );
-            // A drag that started on the tray always commits on release,
-            // even if its first sampled position is already on a socket.
             let place_now = palette_drop || (press && state.tools.palette_start.is_none());
             match draft {
                 Ok(d) if place_now => {
-                    let id = d.id;
-                    let mirrored = d.mirrored;
+                    let (id, mirrored) = (d.id, d.mirrored);
                     let keep = match recipe {
                         Some(item) if part_id.starts_with("sample-") => Some(Ok(item.clone())),
                         None => Some(ferracotta_core::PartBlueprint::from_descriptor(&desc)),
                         _ => None,
                     };
-                    let replaced =
-                        recipe.is_none() && d.blueprint.attachments.iter().any(|a| a.id == id && a.part_id != desc.id);
+                    let replaced = recipe.is_none() && find_att(&d.blueprint, id).is_some_and(|a| a.part_id != desc.id);
                     if d.blueprint != bp_comp.blueprint {
                         history.push(std::mem::replace(&mut bp_comp.blueprint, d.blueprint));
                         bp_comp.mark_dirty();
@@ -1921,16 +1628,14 @@ fn handle_viewport_sculpt_and_snap(
                     if replaced {
                         library::remember(&mut state, &bp_comp.blueprint, id);
                     }
-                    let body = bp_comp.blueprint.attachments.iter().any(|a| a.id == id && tools::body_part(a));
+                    let body = find_att(&bp_comp.blueprint, id).is_some_and(tools::body_part);
                     state.tools.edit = if body { Tool::Body } else { Tool::Move };
-                    state.selected_attachment = Some(id);
-                    state.selected_mirrored = mirrored;
-                    state.selected_node = None;
-                    state.placing_part_id = None;
+                    (state.selected_attachment, state.selected_mirrored, state.selected_node, state.placing_part_id) =
+                        (Some(id), mirrored, None, None);
                 }
                 Ok(d) => {
-                    state.hover_snap = Some(snap);
-                    state.tools.placement = Some((Arc::new(d.blueprint), visual.translation.y));
+                    (state.hover_snap, state.tools.placement) =
+                        (Some(snap), Some((Arc::new(d.blueprint), visual.translation.y)));
                 }
                 Err(e) if place_now => state.tools.notice = Some(e.into()),
                 Err(_) => {}
@@ -1943,9 +1648,8 @@ fn handle_viewport_sculpt_and_snap(
     state.hover_snap = None;
 
     if let Some(id) = state.dragging_attachment.filter(|_| !state.tools.copy_on_move) {
-        let is_limb = bp_comp.blueprint.attachments.iter().any(|a| a.id == id && a.limb_chain.is_some());
-        let allow_head = !is_limb && !part_host_ids.contains(&id);
-        if pick_surface(!is_limb, allow_head, Some(id)).is_some() {
+        let is_limb = find_att(&bp_comp.blueprint, id).is_some_and(|a| a.limb_chain.is_some());
+        if pick_surface(!is_limb, !is_limb && !part_host_ids.contains(&id), Some(id)).is_some() {
             *last_contact = Some(cursor);
         } else if last_contact.or(*drag_start).is_some_and(|p| p.distance(cursor) > 112. * ui_scale.max(0.68)) {
             let slope = 64. * ui_scale * 2. * std::f32::consts::FRAC_PI_8.tan() / window.height().max(1.);
@@ -1961,99 +1665,68 @@ fn handle_viewport_sculpt_and_snap(
             }
         }
     }
-    // A fast drag may have only a press and release, with no held frame.
-    // Keep its last sample while clearing the live grab on mouse-up.
     let moving_part = state.dragging_attachment.filter(|_| held || released);
     let copying = state.tools.copy_on_move;
     if !held {
-        state.dragging_node = None;
-        state.dragging_attachment = None;
-        state.tools.copy_on_move = false;
+        (state.dragging_node, state.dragging_attachment, state.tools.copy_on_move) = (None, None, false);
     }
 
-    if moving_part.is_some() {
-        if let Some(start) = *drag_start {
-            if cursor.distance_squared(start) < 9. {
+    if let (Some(id), Some(start)) = (moving_part, *drag_start) {
+        if cursor.distance_squared(start) < 9. {
+            return;
+        }
+        let original = find_att(&bp_comp.blueprint, id);
+        let unpair = single && !copying && original.is_some_and(|a| a.symmetry == SymmetryMode::BilateralX);
+        if copying || unpair {
+            let is_limb = original.is_some_and(|a| a.limb_chain.is_some());
+            let allow_head = !is_limb && original.is_some_and(|a| !a.part_id.starts_with("head-"));
+            let grip = pick_surface(!is_limb, allow_head, Some(id));
+            if grip.is_none() && (unpair || released) {
                 return;
             }
-            let unpair = single
-                && !copying
-                && bp_comp
-                    .blueprint
-                    .attachments
-                    .iter()
-                    .any(|a| Some(a.id) == moving_part && a.symmetry == SymmetryMode::BilateralX);
-            if let Some(id) = moving_part.filter(|_| copying || unpair) {
-                let original = bp_comp.blueprint.attachments.iter().find(|a| a.id == id);
-                let is_limb = original.is_some_and(|a| a.limb_chain.is_some());
-                let allow_head = !is_limb && original.is_some_and(|a| !a.part_id.starts_with("head-"));
-                let grip = pick_surface(!is_limb, allow_head, Some(id));
-                if grip.is_none() && (unpair || released) {
+            let embed = original.map_or(0.02, |a| att_embed(a, 0.02));
+            match topology::commit(&mut bp_comp, &mut history, |bp| {
+                let copy = if unpair {
+                    topology::unpair(bp, id, state.selected_mirrored)?
+                } else {
+                    topology::duplicate(bp, id, false)?
+                };
+                if let Some(snap) = grip {
+                    let mut anchor = snap.anchor(&sdf, embed);
+                    let sym = find_att(bp, copy).unwrap().symmetry;
+                    if sym == SymmetryMode::BilateralX && state.selected_mirrored {
+                        topology::mirror_in(bp, &mut anchor);
+                    }
+                    bp.attachments.iter_mut().find(|a| a.id == copy).unwrap().anchor = anchor;
+                }
+                Ok(copy)
+            }) {
+                Ok(copy) => {
+                    library::remember(&mut state, &bp_comp.blueprint, copy);
+                    (state.selected_attachment, state.dragging_attachment) = (Some(copy), held.then_some(copy));
+                    if unpair {
+                        state.selected_mirrored = false;
+                    }
+                }
+                Err(e) => {
+                    state.tools.notice = Some(e.into());
+                    state.cancel_gesture();
                     return;
                 }
-                let embed = original.map_or(0.02, |a| match a.anchor {
-                    AttachmentAnchor::SdfSurface { embed_depth, .. }
-                    | AttachmentAnchor::PartSurface { embed_depth, .. } => embed_depth,
-                    _ => 0.02,
-                });
-                match topology::commit(&mut bp_comp, &mut history, |bp| {
-                    let copy = if unpair {
-                        topology::unpair(bp, id, state.selected_mirrored)?
-                    } else {
-                        topology::duplicate(bp, id, false)?
-                    };
-                    if let Some(snap) = grip {
-                        let mut anchor = snap.anchor(&sdf, embed);
-                        let sym = bp.attachments.iter().find(|a| a.id == copy).unwrap().symmetry;
-                        if sym == SymmetryMode::BilateralX && state.selected_mirrored {
-                            topology::mirror_in(bp, &mut anchor);
-                        }
-                        bp.attachments.iter_mut().find(|a| a.id == copy).unwrap().anchor = anchor;
-                    }
-                    Ok(copy)
-                }) {
-                    Ok(copy) => {
-                        library::remember(&mut state, &bp_comp.blueprint, copy);
-                        state.selected_attachment = Some(copy);
-                        state.dragging_attachment = held.then_some(copy);
-                        if unpair {
-                            state.selected_mirrored = false;
-                        }
-                    }
-                    Err(e) => {
-                        state.tools.notice = Some(e.into());
-                        state.cancel_gesture();
-                        return;
-                    }
-                }
-                state.tools.copy_on_move = false;
-                *drag_start = None;
-                return;
             }
+            (state.tools.copy_on_move, *drag_start) = (false, None);
+            return;
         }
     }
 
-    // 3. Active drag of an attached part: slide across torso OR across a limb!
     if let Some(att_id) = moving_part {
-        let is_limb_itself =
-            bp_comp.blueprint.attachments.iter().find(|a| a.id == att_id).is_some_and(|a| a.limb_chain.is_some());
-        let welded = bp_comp
-            .blueprint
-            .attachments
-            .iter()
-            .any(|a| a.id == att_id && bp_comp.blueprint.design.region(a).is_some());
-        let allow_head = !is_limb_itself
-            && !welded
-            && !bp_comp.blueprint.attachments.iter().any(|a| a.id == att_id && a.part_id.starts_with("head-"));
-        if let Some(snap) = pick_surface(!is_limb_itself && !welded, allow_head, Some(att_id)) {
-            if let Some(index) = bp_comp.blueprint.attachments.iter().position(|a| a.id == att_id) {
-                let att = &bp_comp.blueprint.attachments[index];
-                let embed = match att.anchor {
-                    AttachmentAnchor::SdfSurface { embed_depth, .. }
-                    | AttachmentAnchor::PartSurface { embed_depth, .. } => embed_depth,
-                    _ => registry.catalog.get(&att.part_id).map_or(0.03, |d| d.default_embed_depth),
-                };
-                let mut anchor = snap.anchor(&sdf, embed);
+        if let Some(index) = bp_comp.blueprint.attachments.iter().position(|a| a.id == att_id) {
+            let att = &bp_comp.blueprint.attachments[index];
+            let (is_limb, welded) = (att.limb_chain.is_some(), bp_comp.blueprint.design.region(att).is_some());
+            let allow_head = !is_limb && !welded && !att.part_id.starts_with("head-");
+            if let Some(snap) = pick_surface(!is_limb && !welded, allow_head, Some(att_id)) {
+                let default_embed = registry.catalog.get(&att.part_id).map_or(0.03, |d| d.default_embed_depth);
+                let mut anchor = snap.anchor(&sdf, att_embed(att, default_embed));
                 if welded || (imported && att.design.source.is_some() && att.part_id != "mesh") {
                     if let AttachmentAnchor::Cage { normal, .. } = &mut anchor {
                         *normal = [0., 0., 1.];
@@ -2074,13 +1747,11 @@ fn handle_viewport_sculpt_and_snap(
         return;
     }
 
-    state.hovered_node = None;
-    state.hovered_attachment = None;
+    (state.hovered_node, state.hovered_attachment) = (None, None);
     let handles = joints::Handles { camera, view: cam_gtf, visual: &visual, pose: &pose };
     let body = state.tools.edit == Tool::Body;
     let move_joint =
         matches!(state.tools.edit, Tool::Move | Tool::Body) && !alt && !shift && !single && (!held || press);
-    // Selected joint handles come first, even if the wrist overlaps a spine node.
     if move_joint {
         if let Some(target) = handles.selected(&state, cursor) {
             handles.interact(target, cursor, &mut state, &bp_comp.blueprint, press, ctrl);
@@ -2096,16 +1767,10 @@ fn handle_viewport_sculpt_and_snap(
             state.hovered_attachment = None;
             return;
         }
-    }
-
-    // Sizing controls are screen-space overlays, so they take precedence over geometry.
-    if !held || press {
         let grips = scaling::grips(&state, &bp_comp.blueprint, &pose, &sdf, &visual, camera, cam_gtf);
         if let Some(grip) = scaling::hit(&grips, cursor) {
-            state.hovered_node = None;
-            state.hovered_attachment = None;
-            state.hover_grip = Some(grip);
-            state.tools.help = Some(grip.label());
+            (state.hovered_node, state.hovered_attachment, state.hover_grip, state.tools.help) =
+                (None, None, Some(grip), Some(grip.label()));
             if press && !alt {
                 state.scale_drag = Some(ScaleDrag::begin(grip, cursor, &bp_comp.blueprint));
             }
@@ -2113,16 +1778,10 @@ fn handle_viewport_sculpt_and_snap(
         }
     }
 
-    // GPU-skinned limbs have static CPU vertex buffers. Intersect the posed
-    // chain instead, so animated hands cannot leave an invisible hit target.
     let filter = |e| {
         subject.contains(e)
             && parts.get(e).is_ok_and(|p| {
-                bp_comp
-                    .blueprint
-                    .attachments
-                    .iter()
-                    .find(|a| a.id == p.attachment_id)
+                find_att(&bp_comp.blueprint, p.attachment_id)
                     .is_some_and(|a| a.limb_chain.is_none() && (!body || tools::body_part(a)))
             })
     };
@@ -2132,8 +1791,6 @@ fn handle_viewport_sculpt_and_snap(
         .and_then(|(e, h)| parts.get(*e).ok().map(|p| (p.attachment_id, p.mirrored, h.distance / visual.scale.x)));
     let limb = raycast_limbs(&bp_comp.blueprint, &pose, local_origin, ray_dir, None).and_then(|(distance, p)| {
         if let HoverSnapTarget::Limb { parent_attachment_id, parent_mirrored, segment_index, t, .. } = p {
-            // A bulky mitten may occlude the elbow on its own chain. Use
-            // the visible limb for depth, then the closest projected joint.
             let joint = joints::limb(&pose, parent_attachment_id, parent_mirrored)
                 .and_then(|chain| handles.nearest(chain, cursor))
                 .unwrap_or(segment_index as usize + usize::from(t >= 0.5));
@@ -2148,21 +1805,11 @@ fn handle_viewport_sculpt_and_snap(
         .filter(|(_, _, d)| body_hit.is_none_or(|t| *d < t.distance + 0.003))
         .min_by(|a, b| a.2.total_cmp(&b.2))
         .map(|(id, m, _)| (id, m));
-    // Test occlusion before the tool filter. Clicking an ear in Body must
-    // not lift the torso behind it. The same rule protects an accessory
-    // obscured by a hand in Move.
     if let Some((id, _)) = selection {
-        if bp_comp
-            .blueprint
-            .attachments
-            .iter()
-            .find(|a| a.id == id)
-            .is_some_and(|a| !tools::pickable(state.tools.edit, a))
-        {
+        if find_att(&bp_comp.blueprint, id).is_some_and(|a| !tools::pickable(state.tools.edit, a)) {
             state.tools.help = Some("Choose Move to edit this accessory");
             if press {
-                state.selected_node = None;
-                state.selected_attachment = None;
+                (state.selected_node, state.selected_attachment) = (None, None);
             }
             return;
         }
@@ -2192,12 +1839,11 @@ fn handle_viewport_sculpt_and_snap(
     if state.hovered_attachment.is_some() && state.tools.edit == Tool::Rotate {
         state.tools.help = Some("Click a part • Drag a colored ring or click the 15° arrows");
     } else if let Some(id) = state.hovered_attachment {
-        state.tools.help =
-            Some(if bp_comp.blueprint.attachments.iter().any(|a| a.id == id && a.limb_chain.is_some()) {
-                "Drag shoulder or hip to move • Drag joints to pose • Alt drag to copy"
-            } else {
-                "Drag to move • Rotate with the curved arrows • More tools under the spark"
-            });
+        state.tools.help = Some(if find_att(&bp_comp.blueprint, id).is_some_and(|a| a.limb_chain.is_some()) {
+            "Drag shoulder or hip to move • Drag joints to pose • Alt drag to copy"
+        } else {
+            "Drag to move • Rotate with the curved arrows • More tools under the spark"
+        });
     } else if state.hovered_node.is_some() {
         state.tools.help = Some(if body {
             "Drag the torso to lift • Wheel to size this section"
@@ -2207,61 +1853,48 @@ fn handle_viewport_sculpt_and_snap(
             "Click this body section to edit its shape • Wheel to resize"
         });
     }
-    if press {
-        if state.hovered_attachment.is_none() && body_hit.is_some() {
-            state.selected_node = state.hovered_node;
-            state.selected_attachment = None;
-            if body {
-                state.tools.drag = Some(gizmo::Drag::lift(cursor, &bp_comp.blueprint, &visual, camera, cam_gtf));
-            } else if state.tools.edit == Tool::Move {
-                if let Some(index) = state.selected_node {
-                    if let BodyCore::SdfSpine { nodes, .. } = &bp_comp.blueprint.core {
-                        let point = Vec3::from_array(nodes[index].position);
-                        let normal = visual.rotation.inverse() * cam_gtf.forward().as_vec3();
-                        state.dragging_node = Some((index, point, normal));
-                    }
-                    state.tools.drag =
-                        Some(gizmo::Drag::move_node(index, cursor, &bp_comp.blueprint, &visual, camera, cam_gtf));
+    if !press {
+        return;
+    }
+    if state.hovered_attachment.is_none() && body_hit.is_some() {
+        (state.selected_node, state.selected_attachment) = (state.hovered_node, None);
+        if body {
+            state.tools.drag = Some(gizmo::Drag::lift(cursor, &bp_comp.blueprint, &visual, camera, cam_gtf));
+        } else if state.tools.edit == Tool::Move {
+            if let Some(index) = state.selected_node {
+                if let BodyCore::SdfSpine { nodes, .. } = &bp_comp.blueprint.core {
+                    let normal = visual.rotation.inverse() * cam_gtf.forward().as_vec3();
+                    state.dragging_node = Some((index, Vec3::from_array(nodes[index].position), normal));
                 }
+                state.tools.drag =
+                    Some(gizmo::Drag::move_node(index, cursor, &bp_comp.blueprint, &visual, camera, cam_gtf));
             }
-            return;
         }
-        if let Some(att_id) = state.hovered_attachment {
-            state.selected_attachment = Some(att_id);
-            state.selected_node = None;
-            state.selected_mirrored = selection.is_some_and(|(_, mirrored)| mirrored);
-            if ctrl && bp_comp.blueprint.attachments.iter().any(|a| a.id == att_id && a.limb_chain.is_some()) {
-                state.tools.section = Some(topology::Section { id: att_id, index: 0, start: cursor });
-                return;
-            }
-            if shift
-                && modifier != Some(DragMode::Snap)
-                && !alt
-                && bp_comp.blueprint.attachments.iter().any(|a| {
-                    a.id == att_id && a.limb_chain.is_none() && !matches!(a.anchor, AttachmentAnchor::LimbJoint { .. })
-                })
-            {
-                state.tools.drag = Some(gizmo::Drag::free(
-                    att_id,
-                    state.selected_mirrored,
-                    cursor,
-                    &bp_comp.blueprint,
-                    &visual,
-                    camera,
-                    cam_gtf,
-                ));
-                return;
-            }
-            if alt || matches!(state.tools.edit, Tool::Move | Tool::Body) {
-                *drag_start = Some(cursor);
-                state.dragging_attachment = Some(att_id);
-                state.tools.copy_on_move = alt;
-            }
-        } else {
-            state.selected_node = None;
-            state.selected_attachment = None;
-            state.selected_mirrored = false;
+    } else if let Some(att_id) = state.hovered_attachment {
+        (state.selected_attachment, state.selected_node, state.selected_mirrored) =
+            (Some(att_id), None, selection.is_some_and(|(_, mirrored)| mirrored));
+        let att = find_att(&bp_comp.blueprint, att_id);
+        if ctrl && att.is_some_and(|a| a.limb_chain.is_some()) {
+            state.tools.section = Some(topology::Section { id: att_id, index: 0, start: cursor });
+        } else if shift
+            && modifier != Some(DragMode::Snap)
+            && !alt
+            && att.is_some_and(|a| a.limb_chain.is_none() && !matches!(a.anchor, AttachmentAnchor::LimbJoint { .. }))
+        {
+            state.tools.drag = Some(gizmo::Drag::free(
+                att_id,
+                state.selected_mirrored,
+                cursor,
+                &bp_comp.blueprint,
+                &visual,
+                camera,
+                cam_gtf,
+            ));
+        } else if alt || matches!(state.tools.edit, Tool::Move | Tool::Body) {
+            (*drag_start, state.dragging_attachment, state.tools.copy_on_move) = (Some(cursor), Some(att_id), alt);
         }
+    } else {
+        (state.selected_node, state.selected_attachment, state.selected_mirrored) = (None, None, false);
     }
 }
 
@@ -2337,6 +1970,22 @@ fn shortcut(keys: &ButtonInput<KeyCode>) -> bool {
         || (cfg!(target_os = "macos") && keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight]))
 }
 
+fn poll_typing(
+    typing: &mut MessageReader<bevy::input::keyboard::KeyboardInput>,
+    mut on_key: impl FnMut(&bevy::input::keyboard::KeyboardInput),
+) -> Option<bool> {
+    let mut done = None;
+    for e in typing.read().filter(|e| e.state == bevy::input::ButtonState::Pressed) {
+        match e.key_code {
+            KeyCode::Escape => done = Some(false),
+            KeyCode::Enter | KeyCode::NumpadEnter => done = Some(true),
+            _ if done.is_none() => on_key(e),
+            _ => {}
+        }
+    }
+    done
+}
+
 fn handle_keyboard_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
     mut typing: MessageReader<bevy::input::keyboard::KeyboardInput>,
@@ -2345,31 +1994,21 @@ fn handle_keyboard_shortcuts(
     mut history: ResMut<StudioHistory>,
     mut creature_q: Query<(&mut CreatureBlueprintComponent, &mut CreatureAnimationDriver), With<StudioCreatureRoot>>,
 ) {
-    let Ok((mut bp_comp, mut driver)) = creature_q.single_mut() else {
-        return;
-    };
-
-    use tools::FileAction;
+    let Ok((mut bp_comp, mut driver)) = creature_q.single_mut() else { return };
+    use tools::FileAction as F;
     use KeyCode::*;
-    use StudioAction as Action;
-    let ctrl = shortcut(&keys);
-    let shift = keys.any_pressed([ShiftLeft, ShiftRight]);
+    use StudioAction as A;
+    use ToolCommand as C;
+    let (ctrl, shift, left) =
+        (shortcut(&keys), keys.any_pressed([ShiftLeft, ShiftRight]), state.active_tab == StudioTab::Sculpt);
     let hit = |k| keys.just_pressed(k);
-    let left = state.active_tab == StudioTab::Sculpt;
     if state.tools.rig.open && (state.tools.rig.field.is_some() || state.tools.rig.prompt.is_some()) {
-        let mut done = None;
-        for e in typing.read().filter(|e| e.state == bevy::input::ButtonState::Pressed) {
-            match e.key_code {
-                Escape => done = Some(rigging::Action::Cancel),
-                Enter | NumpadEnter => done = Some(rigging::Action::Confirm),
-                _ => {
-                    if let Some(field) = &mut state.tools.rig.field {
-                        field.key_bytes(e, ctrl, 160);
-                    }
-                }
+        if let Some(ok) = poll_typing(&mut typing, |e| {
+            if let Some(field) = &mut state.tools.rig.field {
+                field.key_bytes(e, ctrl, 160);
             }
-        }
-        if let Some(a) = done {
+        }) {
+            let a = if ok { rigging::Action::Confirm } else { rigging::Action::Cancel };
             rigging::action(a, &mut state, &mut history, &mut bp_comp, &mut driver);
         }
         return;
@@ -2381,16 +2020,7 @@ fn handle_keyboard_shortcuts(
         state.tools.kit.hex = None;
     }
     if let Some(field) = &mut state.tools.kit.hex {
-        let mut done = None;
-        for e in typing.read().filter(|e| e.state == bevy::input::ButtonState::Pressed) {
-            match e.key_code {
-                Escape => done = Some(false),
-                Enter | NumpadEnter => done = Some(true),
-                _ if done.is_none() => field.key(e, ctrl, 7),
-                _ => {}
-            }
-        }
-        if let Some(commit) = done {
+        if let Some(commit) = poll_typing(&mut typing, |e| field.key(e, ctrl, 7)) {
             let rgb = palette::parse(&field.buffer);
             if !commit {
                 state.tools.kit.hex = None;
@@ -2404,18 +2034,9 @@ fn handle_keyboard_shortcuts(
         return;
     }
     if let Some(name) = &mut state.tools.rename {
-        let mut done = None;
-        for e in typing.read().filter(|e| e.state == bevy::input::ButtonState::Pressed) {
-            match e.key_code {
-                Escape => done = Some(false),
-                Enter | NumpadEnter => done = Some(true),
-                _ if done.is_none() => name.key_bytes(e, ctrl, 64),
-                _ => {}
-            }
-        }
-        if let Some(accept) = done {
+        if let Some(accept) = poll_typing(&mut typing, |e| name.key_bytes(e, ctrl, 64)) {
             apply_studio_action(
-                &Action::Tool(ToolCommand::EndName(accept)),
+                &A::Tool(C::EndName(accept)),
                 &mut state,
                 &mut bank,
                 &mut history,
@@ -2440,124 +2061,119 @@ fn handle_keyboard_shortcuts(
         state.tools.dropper = false;
         return;
     }
+    let enter = hit(Enter) || hit(NumpadEnter);
     let action = if state.tools.confirm_autogen {
         if hit(Escape) {
-            Action::Tool(ToolCommand::CancelAutoGen)
-        } else if hit(Enter) || hit(NumpadEnter) {
-            Action::AutoGenAllForms
+            A::Tool(C::CancelAutoGen)
+        } else if enter {
+            A::AutoGenAllForms
         } else {
             return;
         }
     } else if state.tools.import.is_some() {
         if hit(Escape) {
-            Action::Tool(ToolCommand::CancelImport)
+            A::Tool(C::CancelImport)
         } else if hit(KeyP) {
-            Action::Tool(ToolCommand::File(FileAction::AsPart))
-        } else if hit(Enter) || hit(NumpadEnter) {
-            Action::Tool(ToolCommand::File(FileAction::AsCreature))
+            A::Tool(C::File(F::AsPart))
+        } else if enter {
+            A::Tool(C::File(F::AsCreature))
         } else {
             return;
         }
     } else if state.tools.gallery {
         if hit(F2) {
-            Action::Tool(ToolCommand::Name)
+            A::Tool(C::Name)
         } else if hit(Escape) || hit(KeyG) {
-            Action::Tool(ToolCommand::Gallery)
+            A::Tool(C::Gallery)
         } else {
             return;
         }
-    } else if state.tools.shelf.game.is_some() && (hit(Enter) || hit(NumpadEnter)) {
-        Action::Tool(ToolCommand::Finish(true))
+    } else if state.tools.shelf.game.is_some() && enter {
+        A::Tool(C::Finish(true))
     } else if ctrl {
         if hit(KeyY) || hit(KeyZ) && shift {
-            Action::RedoEdit
+            A::RedoEdit
         } else if hit(KeyZ) {
-            Action::UndoEdit
+            A::UndoEdit
         } else if hit(KeyS) {
-            Action::Tool(ToolCommand::File(if shift { FileAction::Card } else { FileAction::Save }))
+            A::Tool(C::File(if shift { F::Card } else { F::Save }))
         } else if hit(KeyO) {
-            Action::Tool(ToolCommand::File(FileAction::Open))
+            A::Tool(C::File(F::Open))
         } else if hit(KeyI) {
-            Action::Tool(ToolCommand::File(FileAction::Blend))
+            A::Tool(C::File(F::Blend))
         } else if hit(KeyE) {
-            Action::Tool(ToolCommand::File(if shift { FileAction::Glb } else { FileAction::ExportBlend }))
+            A::Tool(C::File(if shift { F::Glb } else { F::ExportBlend }))
         } else if hit(KeyP) && left {
-            Action::Tool(ToolCommand::File(FileAction::SavePart(state.selected_attachment)))
+            A::Tool(C::File(F::SavePart(state.selected_attachment)))
         } else if hit(KeyD) && left {
-            Action::DuplicateSelectedPart
+            A::DuplicateSelectedPart
         } else if hit(KeyF) && left {
-            Action::Tool(ToolCommand::Flip)
+            A::Tool(C::Flip)
         } else {
             return;
         }
     } else if hit(Escape) {
         if state.active_tab != StudioTab::Sculpt {
-            Action::SwitchTab(StudioTab::Sculpt)
+            A::SwitchTab(StudioTab::Sculpt)
         } else {
-            state.tools.edit = Tool::Move;
-            state.tools.extras = false;
-            state.selected_node = None;
-            Action::SculptMode
+            (state.tools.edit, state.tools.extras, state.selected_node) = (Tool::Move, false, None);
+            A::SculptMode
         }
     } else if hit(Digit1) {
-        Action::SwitchTab(StudioTab::Sculpt)
+        A::SwitchTab(StudioTab::Sculpt)
     } else if hit(Digit2) {
-        Action::SwitchTab(StudioTab::Paint)
+        A::SwitchTab(StudioTab::Paint)
     } else if hit(Digit3) {
-        Action::SwitchTab(StudioTab::TestDrive)
+        A::SwitchTab(StudioTab::TestDrive)
     } else if hit(KeyG) {
-        Action::Tool(ToolCommand::Gallery)
+        A::Tool(C::Gallery)
     } else if hit(KeyF) {
-        Action::Tool(ToolCommand::Frame)
+        A::Tool(C::Frame)
     } else if hit(F12) {
-        Action::Tool(ToolCommand::File(FileAction::Photo))
+        A::Tool(C::File(F::Photo))
     } else if hit(Space) && state.active_tab == StudioTab::TestDrive {
-        Action::Tool(ToolCommand::Jump)
+        A::Tool(C::Jump)
     } else if hit(Space) || hit(KeyP) {
-        Action::TogglePause
+        A::TogglePause
     } else if !left {
         if state.active_tab == StudioTab::Paint && (hit(BracketLeft) || hit(BracketRight)) {
-            Action::Tool(ToolCommand::BrushSize(if hit(BracketLeft) { 0.82 } else { 1.22 }))
+            A::Tool(C::BrushSize(if hit(BracketLeft) { 0.82 } else { 1.22 }))
         } else {
             return;
         }
     } else if hit(Tab) || hit(KeyR) {
-        let selected_body = state.selected_node.is_some()
-            || bp_comp
-                .blueprint
-                .attachments
-                .iter()
-                .any(|a| state.selected_attachment == Some(a.id) && tools::body_part(a));
+        let sel_body = state.selected_node.is_some()
+            || state.selected_attachment.and_then(|id| find_att(&bp_comp.blueprint, id)).is_some_and(tools::body_part);
         let mode = if state.tools.edit != Tool::Rotate {
             Tool::Rotate
-        } else if selected_body {
+        } else if sel_body {
             Tool::Body
         } else {
             Tool::Move
         };
-        Action::Tool(ToolCommand::Edit(mode))
+        A::Tool(C::Edit(mode))
     } else if hit(KeyS) {
-        Action::Tool(ToolCommand::Edit(Tool::Size))
+        A::Tool(C::Edit(Tool::Size))
     } else if hit(KeyM) {
-        Action::Tool(ToolCommand::Edit(Tool::Morph))
+        A::Tool(C::Edit(Tool::Morph))
     } else if hit(KeyB) {
-        Action::Tool(ToolCommand::Edit(if state.tools.edit == Tool::Body { Tool::Move } else { Tool::Body }))
+        A::Tool(C::Edit(if state.tools.edit == Tool::Body { Tool::Move } else { Tool::Body }))
     } else if hit(KeyX) && state.placing_part_id.is_none() && state.selected_attachment.is_some() {
-        Action::CycleSelectedSymmetry
+        A::CycleSelectedSymmetry
     } else if hit(BracketRight) || hit(Equal) || hit(BracketLeft) || hit(Minus) {
         let sign = if hit(BracketRight) || hit(Equal) { 1. } else { -1. };
         if state.selected_attachment.is_some() {
-            Action::ScaleSelectedPart(sign * 0.12)
+            A::ScaleSelectedPart(sign * 0.12)
         } else {
-            Action::InflateNode(sign * 0.025)
+            A::InflateNode(sign * 0.025)
         }
     } else if hit(Insert) {
-        Action::AddSpineNode
+        A::AddSpineNode
     } else if hit(Delete) || hit(Backspace) {
         if state.selected_attachment.is_some() {
-            Action::DeleteSelectedPart
+            A::DeleteSelectedPart
         } else if state.selected_node.is_some() {
-            Action::RemoveSpineNode
+            A::RemoveSpineNode
         } else {
             return;
         }
@@ -2575,18 +2191,14 @@ fn draw_studio_gizmos(
     registry: Res<CreaturePartRegistry>,
     creature_q: Query<(&CreatureBlueprintComponent, &CreatureAnimationDriver), With<StudioCreatureRoot>>,
 ) {
-    let Ok((bp_comp, driver)) = creature_q.single() else {
-        return;
-    };
-
-    if state.tools.hidden || state.tools.gallery || state.tools.import.is_some() {
-        return;
-    }
-
-    if state.active_tab != StudioTab::Sculpt {
+    let Ok((bp_comp, driver)) = creature_q.single() else { return };
+    if state.tools.hidden
+        || state.tools.gallery
+        || state.tools.import.is_some()
+        || state.active_tab != StudioTab::Sculpt
+    {
         return;
     }
-
     if state.tools.rig.open {
         if let Ok((cam, view)) = cam_q.single() {
             rigging::draw(&state.tools.rig, &bp_comp.blueprint, driver, &mut gizmos, cam, view);
@@ -2602,7 +2214,6 @@ fn draw_studio_gizmos(
     let sdf = SpineSdf::from_blueprint(&bp_comp.blueprint);
 
     if state.placing_part_id.is_some() && state.hover_snap.is_some() {
-        // The posed mesh itself is the target. Keep guides off its silhouette.
         return;
     }
     if let Ok((camera, view)) = cam_q.single() {
@@ -2623,16 +2234,12 @@ fn draw_studio_gizmos(
         }
     }
 
-    // Show the spine only when its handles are actionable.
     if state.tools.edit == Tool::Body || state.selected_node.is_some() {
         if let BodyCore::SdfSpine { nodes, .. } = &bp_comp.blueprint.core {
             for pair in nodes.windows(2) {
-                let a = world(pair[0].position);
-                let b = world(pair[1].position);
-                gizmos.line(a, b, Color::srgba(0.95, 0.85, 0.42, 0.85));
+                gizmos.line(world(pair[0].position), world(pair[1].position), Color::srgba(0.95, 0.85, 0.42, 0.85));
             }
             for (i, node) in nodes.iter().enumerate() {
-                let center = world(node.position);
                 let color = if state.selected_node == Some(i) && state.selected_attachment.is_none() {
                     Color::srgb(1.0, 0.82, 0.20)
                 } else if state.hovered_node == Some(i) {
@@ -2640,39 +2247,26 @@ fn draw_studio_gizmos(
                 } else {
                     Color::srgba(0.85, 0.90, 0.96, 0.65)
                 };
-                gizmos.sphere(Isometry3d::from_translation(center), 0.042, color);
+                gizmos.sphere(Isometry3d::from_translation(world(node.position)), 0.042, color);
             }
         }
     }
 
-    // Attached part handles.
     for att in &bp_comp.blueprint.attachments {
-        if !tools::pickable(state.tools.edit, att) {
-            continue;
-        }
-        // The posed chain has its own visible socket. Don't draw a second
-        // anchor (on the undeformed surface) over the shoulder or hip.
-        if att.limb_chain.is_some() && state.tools.edit == Tool::Body {
+        if !tools::pickable(state.tools.edit, att) || (att.limb_chain.is_some() && state.tools.edit == Tool::Body) {
             continue;
         }
         let is_selected = state.selected_attachment == Some(att.id);
-        let is_hovered = state.hovered_attachment == Some(att.id);
-        if !is_selected && !is_hovered {
+        if !is_selected && state.hovered_attachment != Some(att.id) {
             continue;
         }
-        let points: Vec<([f32; 3], [f32; 3], bool)> = resolve_attachment_points(&bp_comp.blueprint, &sdf, &pose, att)
-            .into_iter()
-            .map(|p| (p.position, p.normal, p.mirrored))
-            .collect();
-
-        for (pos, _, mirrored) in points {
-            let wp = world(pos);
-            if is_selected {
-                let color = if mirrored { Color::srgba(0.30, 0.98, 0.76, 0.72) } else { Color::srgb(0.30, 0.98, 0.76) };
-                gizmos.sphere(Isometry3d::from_translation(wp), 0.055, color);
+        for pt in resolve_attachment_points(&bp_comp.blueprint, &sdf, &pose, att) {
+            let (r, color) = if is_selected {
+                (0.055, if pt.mirrored { Color::srgba(0.30, 0.98, 0.76, 0.72) } else { Color::srgb(0.30, 0.98, 0.76) })
             } else {
-                gizmos.sphere(Isometry3d::from_translation(wp), 0.048, Color::srgb(0.45, 0.88, 1.0));
-            }
+                (0.048, Color::srgb(0.45, 0.88, 1.0))
+            };
+            gizmos.sphere(Isometry3d::from_translation(world(pt.position)), r, color);
         }
     }
 }
@@ -2680,15 +2274,10 @@ fn draw_studio_gizmos(
 fn ray_sphere_distance(origin: Vec3, dir: Vec3, center: Vec3, radius: f32) -> Option<f32> {
     let oc = origin - center;
     let b = oc.dot(dir);
-    let c = oc.length_squared() - radius * radius;
-    let disc = b * b - c;
+    let disc = b * b - (oc.length_squared() - radius * radius);
     if disc < 0.0 {
         return None;
     }
     let t = -b - disc.sqrt();
-    if t >= 0.0 {
-        Some(t)
-    } else {
-        None
-    }
+    (t >= 0.0).then_some(t)
 }

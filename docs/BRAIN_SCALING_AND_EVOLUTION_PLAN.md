@@ -1,6 +1,6 @@
 # Brain Scaling, World Epochs & Developmental Plasticity Plan
 
-> **Document role:** Strategic order-of-operations and architectural intent for multi-tier brain scaling (`Standard2048 → Large4096 → Cognitive32768 / Student131k → Ascended1M / Ascended5M`), live-world evolutionary epochs, inter-layer hooks, and developmental synaptogenesis/pruning. The exact `N2048` chemical-to-behavior API and `n288..n303` relay bank live in [NEUROCHEMICAL_CONTRACT.md](NEUROCHEMICAL_CONTRACT.md); current implementation state lives in [STATUS.md](STATUS.md); measured outcomes live in [EVIDENCE.md](EVIDENCE.md); organism-level design intent lives in the [controlling architecture](architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md).
+> **Document role:** Strategic order-of-operations and architectural intent for multi-tier brain scaling (`Standard2048 → Large4096 → Cognitive32768 / Student131k → Ascended1M / Ascended5M`), live-world evolutionary epochs, inter-layer hooks, and developmental synaptogenesis/pruning. The `N2048` chemical input map and `n288..n303` relay bank live in [NEUROCHEMICAL_CONTRACT.md](NEUROCHEMICAL_CONTRACT.md); current implementation state lives in [STATUS.md](STATUS.md); measured outcomes live in [EVIDENCE.md](EVIDENCE.md); organism-level design intent lives in the [controlling architecture](architecture/ALife_Complete_Organism_and_Intelligence_Architecture_v2.0_CONTROLLING.md).
 
 ## 1. Layered Brain Model ("Geological Strata")
 
@@ -32,7 +32,7 @@ Why this order matters:
 2. **Finish Playable Game & World (`N2048`):** Complete the working care loop, community & generational play, archive/save continuity, grounded world objects/tools, and `50 creatures @ 20 FPS` profiling/optimization.
 3. **World Epoch 1 (Live-World Evolution on `N2048`):** Run multi-generation colonies under realistic ecological pressure (patch depletion, hazards, social groups, periodic nursery/teacher speech exposure).
    - **Darwinian vs. promoted inheritance:** Ordinary mating (`GeneticRebuild`) evolves the genome, diploid `BiologicalValueProfile`, chemical reactions/receptors, lifespan/organ wear, and innate plasticity schedules without cloning adult minds. Selecting a standout adult and running **Breed Promotion** (`DurableLearnedFounder`) captures both the evolved biology and consolidated lifetime skills into a sanitized founder.
-   - **Anti-drift promotion gate:** Always evaluate top ecological candidates through the Tier-0 regression gate + capability scorecard before promoting them into the next brain tier so peaceful colonies do not silently lose speech or rare hazard reflexes.
+   - Use the [anti-drift promotion gate](benchmarks/breed-promotion.md) to compare a selected adult's breed with the certified parent. Require Tier-0 regression, capability retention and survival evidence before tier expansion so peaceful colonies do not silently lose speech or rare hazard reflexes.
 4. **Expand `N2048 → N4096` + Hand-Wire Minimal Hooks + `N4096` RL:** Expand the promoted `N2048` founder directly (no rollback required), wire clean inter-layer ports in the fresh dormant space, freeze them into an `N4096` framework mask, and train cortex-level skills (planning, tools, reversal, impulse control).
 5. **World Epoch 2 (`N4096` Colony) → Promote → Expand to `32k / 131k` → World Epoch 3 (Social/Cultural Selection) → Expand to `1M / 5M`:** Repeat the cycle of **function-preserving expansion → structural hooks / macro-architecture → RL → live-world natural selection → gated breed promotion**.
 
@@ -40,19 +40,22 @@ Why this order matters:
 
 ## 3. Forward Expansion Without Rollback (`N2048 → N4096` and Beyond)
 
+The [Large4096 drive memory experiment](architecture/large4096-drive-memory.md) documents the optional GPU readout, checkpoint boundary and controls for an admitted research scaffold.
+
 Post-RL brains do **not** need to roll back to a pre-RL checkpoint (`R62`) before expanding:
 
 - **Function-preserving lobe doubling:** `PhenotypeGrowthMigration::compile_n2048_to_n4096` in `crates/alife_core/src/phenotype/migration.rs` doubles every one of the 9 lobes. The lower half of each lobe preserves the exact trained `N2048` brain; the upper half adds `2,048` completely dormant (`0.0`-weight) neurons and `32,768` dormant synapses (including fresh `ActionCandidate` and `MemoryContext` decoder capacity).
 - **Clean post-RL hand-wiring:** New circuits can read from remapped lower-half sensory/executive/memory/reflex neurons and write cleanly into the dormant upper half of lobes (and fresh `ActionPlanning` decoder synapses) without disturbing trained lower-half weights.
 - **Cumulative framework masks (`qualia.framework_mask.v1`):** Each promoted tier freezes its proven circuits into a mask so the next round of RL trains in fresh plastic reserve rather than overwriting lower strata.
 
-### Engineering Prerequisites When Implementing `N2048 → N4096` Migration
+### Research migration from `N2048` to `N4096`
 
-Before migrating a promoted `N2048` checkpoint to `N4096`, update the migration pipeline for four concrete invariants:
-1. **Remap `v11_checkpoint` neuron IDs:** Apply `PhenotypeGrowthReceipt::source_to_target_neurons` to every `target` and `source` in `dendritic_branches`, `vnext_sparse_edges`, `vnext_config` gate neuron IDs (`kv_write_gate_neuron`, `kv_reset_gate_neuron`), and the framework mask (since doubling lobes shifts packed indices outside `PerceptualIntegration`).
-2. **Lift `v11` extension caps:** Raise the global dendritic branch (`512`) and sparse edge (`1,024`) ceilings proportionally (e.g., `1,024+` branches / `2,048+` sparse edges) so post-expansion hand-wiring and RL have room.
-3. **Audit `SpeechPayload` width:** `N4096ResearchLayoutV1` expands `ActionCandidate` and `MemoryContext` decoders but leaves `SpeechPayload` at `1,024` synapses; widen it if/when compositional multi-token speech outputs need new motor-speech banks.
-4. **Update cognitive architecture schema guard:** `compile_n2048_to_n4096` currently rejects cognitive architecture schema versions `4 | 5`; extend it to carry forward v11/vNext extensions explicitly instead of treating them as legacy scaffold mismatches.
+Run the [detached migration and cold verification](benchmarks/n4096-research-growth.md) on a research input. Live survivor expansion still requires the breed promotion gates above. The tool has no world, save writer, promotion command or production admission path.
+
+1. **Preserve addresses.** Each old neuron keeps its lobe and ordinal. The receipt maps the inherited template, expressed v11 topology, taps, sparse edges, structural history, KV gates, sensor targets, alpha overrides, replay and masks. Physical GPU bank offsets and canonical synapse IDs are separate coordinate systems.
+2. **Scale extension storage.** R86 has a 512-branch allowance within a 4,096-branch N2048 limit. Growth doubles the allowance to 1,024 without adding branches. The N4096 plan can hold 8,192 branches and 2,048 sparse edges. Per-neuron and per-branch bounds stay fixed.
+3. **Keep the speech ABI.** `SpeechPayload` reuses one 32 by 32 bank for up to six tokens. Its 1,024 synapses keep their motor-relative coordinates. Adding another bank would require new consumers and a versioned format.
+4. **Preserve architecture versions 1 through 5.** Versions 4 and 5 retain their inherited motor layout and explicit memory gain via memory plan v2. Version 5 also retains grip proprioception. Unsupported layouts and schemas fail closed.
 
 ---
 

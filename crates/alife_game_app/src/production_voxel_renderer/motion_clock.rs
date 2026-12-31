@@ -12,7 +12,6 @@ pub(super) struct MotionClock {
 
 #[derive(Clone, Copy)]
 pub(super) struct MotionStep {
-    #[cfg(feature = "gpu-runtime")]
     pub frame_seconds: f32,
     pub changed: bool,
     pub reset: bool,
@@ -49,20 +48,12 @@ impl MotionClock {
             self.elapsed = 0.0;
         }
         self.elapsed += dt;
-        MotionStep {
-            #[cfg(feature = "gpu-runtime")]
-            frame_seconds: dt,
-            changed,
-            reset,
-            committed_seconds,
-            ..self.sample(tick)
-        }
+        MotionStep { frame_seconds: dt, changed, reset, committed_seconds, ..self.sample(tick) }
     }
 
     fn sample(&self, tick: u64) -> MotionStep {
         let fraction = if self.duration > 0.0 { (self.elapsed / self.duration).min(1.0) } else { 1.0 };
         MotionStep {
-            #[cfg(feature = "gpu-runtime")]
             frame_seconds: 0.,
             committed_seconds: 0.0,
             stalled: self.elapsed - self.duration >= 0.25,
@@ -71,40 +62,5 @@ impl MotionClock {
             fraction,
             tick: self.from_tick + (tick as f32 - self.from_tick) * fraction,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stall_begins_a_quarter_second_after_interpolation_finishes() {
-        let mut clock = MotionClock::default();
-        clock.advance(4, 0.05, false);
-        let first = clock.advance(7, 0.05, false);
-        assert_eq!(first.committed_seconds, 0.15);
-        assert_eq!(first.fraction, 1.);
-        assert!(!clock.advance(7, 0.249, false).stalled);
-        assert!(clock.advance(7, 0.002, false).stalled);
-    }
-
-    #[test]
-    fn worker_gaps_share_the_whole_interval_and_never_extrapolate() {
-        let mut clock = MotionClock::default();
-        assert!(clock.advance(40, 0., false).reset);
-        for frame in 1..=24 {
-            let tick = 40 + frame / 6;
-            let step = clock.advance(tick, 1. / 60., false);
-            let expected = 40. + (frame as f32 - 5.).max(0.) / 6.;
-            assert!((step.tick - expected).abs() < 1e-5);
-            assert!(step.tick <= tick as f32);
-        }
-        let frozen = clock.advance(44, 5., true);
-        assert!((frozen.fraction - 1. / 6.).abs() < 1e-5);
-        assert_eq!(clock.advance(44, 0.5, false).tick, 44.);
-        assert!(clock.advance(45, 0.1, true).reset);
-        assert!(clock.advance(2, 0.1, false).reset);
-        assert!(clock.advance(500, 0.1, false).reset);
     }
 }

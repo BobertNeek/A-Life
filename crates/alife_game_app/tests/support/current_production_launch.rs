@@ -9,7 +9,7 @@ use std::{
 };
 
 use alife_core::BrainScaleTier;
-use alife_game_app::{default_environment_manifest_path, EnvironmentManifest, ProductionVoxelLaunchConfig};
+use alife_game_app::{default_environment_manifest_path, EnvironmentManifest, VoxelLaunchConfig};
 use alife_world::RuntimeConfig;
 
 #[path = "untrained_population_save.rs"]
@@ -20,7 +20,7 @@ mod untrained_population_save;
 /// playable island presentation. Keep its owner alive through output checks.
 pub struct CurrentProductionLaunchFixture {
     _root: FixtureRoot,
-    pub launch: ProductionVoxelLaunchConfig,
+    pub launch: VoxelLaunchConfig,
 }
 
 struct FixtureRoot(PathBuf);
@@ -68,7 +68,7 @@ impl CurrentProductionLaunchFixture {
         }
         let manifest_path = manifest_dir.join("environment_manifest.json");
         fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
-        let launch = ProductionVoxelLaunchConfig::default_from_manifest(&manifest_path).unwrap();
+        let launch = VoxelLaunchConfig::default_from_manifest(&manifest_path).unwrap();
         Self { _root: root, launch }
     }
 }

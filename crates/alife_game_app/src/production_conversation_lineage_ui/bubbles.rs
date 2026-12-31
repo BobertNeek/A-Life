@@ -3,7 +3,7 @@ use super::*;
 use crate::production_voxel_renderer::{
     menu, parchment as paper,
     ui_kit::{self, set_display_if_changed, set_text_if_changed},
-    Fvr03ProductionVoxelCamera, ProductionCreatureAssemblyRoot,
+    CreatureAssemblyRoot, VoxelCamera,
 };
 use bevy::{camera::Camera, picking::Pickable, prelude::*, ui::FocusPolicy};
 use std::collections::BTreeSet;
@@ -57,20 +57,6 @@ fn spawn_pool(world: &mut World) {
     }
 }
 
-pub(super) fn format_raw_creature_tokens(
-    tokens: &[alife_core::LanguageTokenId],
-    bindings: &[SurfaceTokenBinding],
-) -> String {
-    let cb = LanguageCodebookV1::canonical();
-    tokens
-        .iter()
-        .map(|&t| {
-            bindings.iter().find(|b| b.token == t).map_or_else(|| cb.pronounceable_symbol(t), |b| b.surface.clone())
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn bubble_gloss<'a>(
     visible: bool,
     receipt: Option<&'a SpeechTranslationReceipt>,
@@ -98,12 +84,12 @@ fn sync_bubbles(
     mut any_visible: Local<bool>,
     ui_scale: Option<Res<bevy::ui::UiScale>>,
     time: Option<Res<bevy::prelude::Time<bevy::time::Real>>>,
-    state: Res<ProductionConversationLineageUiState>,
+    state: Res<ConversationLineageUi>,
     menu_state: Option<Res<menu::MenuState>>,
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     map: Option<Res<BevyEntityMap>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<Fvr03ProductionVoxelCamera>>,
-    roots: Query<(&ProductionCreatureAssemblyRoot, &GlobalTransform)>,
+    cameras: Query<(&Camera, &GlobalTransform), With<VoxelCamera>>,
+    roots: Query<(&CreatureAssemblyRoot, &GlobalTransform)>,
     mut slots: Query<(&BubbleSlot, &mut Node, &mut Visibility)>,
     mut primaries: Query<(&BubblePrimary, &mut Text), (Without<BubbleSlot>, Without<BubbleGloss>)>,
     mut glosses: Query<
@@ -114,7 +100,6 @@ fn sync_bubbles(
     let blocked = state.muted
         || state.narration == NarrationDisplayFrequency::Off
         || state.family_open
-        || state.lineage_open
         || menu_state.as_deref().is_some_and(menu::captures_input_state);
     let mut entries: Vec<(Vec2, String, Option<&str>)> = Vec::new();
     if !blocked {
@@ -145,14 +130,10 @@ fn sync_bubbles(
                     continue;
                 };
                 let Some(pos) = viewport.and_then(|r| bubble_position(screen, r, scale)) else { continue };
-                let primary = format_raw_creature_tokens(&b.tokens, &state.bindings);
+                let primary = b.spoken_text();
                 if !primary.is_empty() {
-                    let gloss = bubble_gloss(
-                        state.rendered_translation_visible,
-                        b.receipt.as_ref(),
-                        b.utterance_id,
-                        &primary,
-                    );
+                    let gloss =
+                        bubble_gloss(state.rendered_translation_visible, b.receipt.as_ref(), b.utterance_id, &primary);
                     entries.push((pos, primary, gloss));
                 }
             }
@@ -192,49 +173,5 @@ fn sync_bubbles(
             set_display_if_changed(&mut node, Display::None);
             vis.set_if_neq(Visibility::Hidden);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bubbles_projection_formatting_gloss_and_pool() {
-        let vp = bevy::math::Rect::new(240., 90., 1680., 990.);
-        assert_eq!(bubble_position(Vec2::new(960., 540.), vp, 1.5), Some(Vec2::new(424., 256.)));
-        assert_eq!(bubble_position(Vec2::new(100., 540.), vp, 1.5), None);
-        assert!(bubble_position(Vec2::new(1650., 970.), vp, 1.5).is_some());
-
-        let (bound, unbound) =
-            (alife_core::LanguageTokenId::new(1).unwrap(), alife_core::LanguageTokenId::new(19).unwrap());
-        let bindings = vec![SurfaceTokenBinding::try_new("pear", bound).unwrap()];
-        assert_eq!(
-            format_raw_creature_tokens(&[bound, unbound], &bindings),
-            format!("pear {}", LanguageCodebookV1::canonical().pronounceable_symbol(unbound))
-        );
-
-        let id = UtteranceId::new(7).unwrap();
-        let r = SpeechTranslationReceipt {
-            utterance_id: id,
-            addressee: None,
-            literal_tokens: vec![bound],
-            novel_tokens: vec![],
-            literal_text: "food".into(),
-            rendered_text: "I want food".into(),
-            confidence: alife_core::Confidence::new(0.8).unwrap(),
-            model_identity: "test-slm".into(),
-            assisted: true,
-            uncertain: false,
-        };
-        assert_eq!(bubble_gloss(false, Some(&r), id, "food"), None);
-        assert_eq!(bubble_gloss(true, Some(&r), id, "food"), Some("I want food"));
-        assert_eq!(bubble_gloss(true, Some(&r), UtteranceId::new(8).unwrap(), "food"), None);
-        assert_eq!(bubble_gloss(true, Some(&r), id, "I want food"), None);
-
-        let mut world = World::new();
-        spawn_pool(&mut world);
-        let slots: Vec<_> = world.query::<(&BubbleSlot, &Visibility)>().iter(&world).collect();
-        assert!(slots.len() == MAX_BUBBLES && slots.iter().all(|(_, v)| **v == Visibility::Hidden));
     }
 }

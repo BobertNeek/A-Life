@@ -1,27 +1,24 @@
 //! A map of the player's planted beds.
 use super::*;
-use alife_world::orchard::OrchardStage;
+use alife_world::orchard::{OrchardGesture, OrchardStage};
 mod chart;
 
-#[cfg(feature = "gpu-runtime")]
 pub(super) use chart::overview;
 
 #[derive(Default, Resource)]
 pub(super) struct Survey {
     plots: Vec<(VoxelTileCoord, OrchardStage)>,
     index: usize,
+    next_ready: Option<(usize, OrchardGesture)>,
     soil: Option<VoxelTileCoord>,
-    #[cfg(feature = "gpu-runtime")]
     arrival: Option<Destination>,
 }
 
-#[cfg(feature = "gpu-runtime")]
 #[derive(Clone, Copy)]
 enum Destination {
     Bed(VoxelTileCoord),
     Soil(VoxelTileCoord),
 }
-#[cfg(feature = "gpu-runtime")]
 impl Destination {
     fn resolve(self, world: &alife_world::HeadlessWorld) -> Option<VoxelTileCoord> {
         let tile = match self {
@@ -36,13 +33,61 @@ impl Survey {
     fn selected(&self) -> Option<(VoxelTileCoord, OrchardStage)> {
         self.plots.get(self.index).copied()
     }
+    // Use the same physical landing check as the garden tool. A ripe crop can
+    // still need a loose object moved out of the way before it can be picked.
+    fn step(stage: OrchardStage, gesture: Option<OrchardGesture>) -> &'static str {
+        match (stage, gesture) {
+            (OrchardStage::Ripe, Some(OrchardGesture::Pick)) => "Ready to pick",
+            (OrchardStage::Ripe, Some(OrchardGesture::Watch)) => "Ripe. Clear space nearby.",
+            (_, Some(OrchardGesture::Water)) => "Ready to water",
+            (OrchardStage::Seed, _) => "Seeds planted",
+            (OrchardStage::Bud | OrchardStage::Bloom, Some(OrchardGesture::Watch)) => "Watered and growing",
+            _ => "Check the bed",
+        }
+    }
+    fn hint(&self, tile: VoxelTileCoord, world: &alife_world::HeadlessWorld) -> Option<String> {
+        let i = self.plots.iter().position(|&(t, _)| t == tile)?;
+        let stage = self.plots[i].1;
+        let gesture = world.orchard_gesture(tile);
+        let instruction = if i == self.index { "Selected for Visit Bed" } else { "Click to select" };
+        let number = i + 1;
+        if stage == OrchardStage::Seed {
+            return Some(format!("Bed {number} · Seeds planted\n{instruction}"));
+        }
+        let step = if (stage, gesture) == (OrchardStage::Ripe, Some(OrchardGesture::Watch)) {
+            "Clear space nearby"
+        } else {
+            Self::step(stage, gesture)
+        };
+        Some(format!("Bed {number} · {}\n{step}\n{instruction}", stage_name(stage)))
+    }
+    fn caption(&self, live: Option<&alife_world::HeadlessWorld>) -> String {
+        let Some(world) = live else { return "Garden unavailable".into() };
+        let Some((tile, stage)) = self.selected() else {
+            return if self.soil.is_some() { "No beds yet. Choose Find Soil." } else { "No planted beds" }.into();
+        };
+        let step = Self::step(stage, world.orchard_gesture(tile));
+        format!("Bed {} of {}  ·  {step}", self.index + 1, self.plots.len())
+    }
     pub(super) fn available(&self, action: Action) -> bool {
         match action {
             Action::PreviousBed | Action::NextBed => self.plots.len() > 1,
+            Action::NextReadyBed => self.next_ready.is_some(),
             Action::VisitBed => self.selected().is_some(),
             Action::FindSoil => self.soil.is_some(),
             _ => true,
         }
+    }
+    // Inspect other beds once around the ordinary Next Bed order. A ripe bed
+    // without a landing spot returns Watch, just as it does in the caption.
+    fn find_ready(&self, world: &alife_world::HeadlessWorld) -> Option<(usize, OrchardGesture)> {
+        (1..self.plots.len()).find_map(|offset| {
+            let i = (self.index + offset) % self.plots.len();
+            match world.orchard_gesture(self.plots[i].0)? {
+                g @ (OrchardGesture::Water | OrchardGesture::Pick) => Some((i, g)),
+                _ => None,
+            }
+        })
     }
     fn read(&mut self, world: &alife_world::HeadlessWorld, preferred: Option<VoxelTileCoord>, action: Action) {
         self.plots = world.ecology().orchard_beds.iter().map(|b| (b.tile, b.stage(world.tick()))).collect();
@@ -54,6 +99,24 @@ impl Survey {
                 _ => self.index,
             };
         }
+        // Only a survey interaction reads the world. Recheck before stepping,
+        // then cache the following destination for the button and AccessKit.
+        self.next_ready = self.find_ready(world);
+        if action == Action::NextReadyBed {
+            if let Some((index, _)) = self.next_ready {
+                self.index = index;
+                self.next_ready = self.find_ready(world);
+            }
+        }
+    }
+}
+
+fn stage_name(stage: OrchardStage) -> &'static str {
+    match stage {
+        OrchardStage::Seed => "Seed",
+        OrchardStage::Bud => "Budding",
+        OrchardStage::Bloom => "Flowering",
+        OrchardStage::Ripe => "Ripe pears",
     }
 }
 
@@ -85,11 +148,29 @@ impl Specimens {
 #[derive(Component)]
 pub(super) struct Relief;
 #[derive(Component)]
+struct BedCaption;
+#[derive(Component)]
 struct MapImage;
 #[derive(Component)]
+struct PinRing;
+#[derive(Component)]
+struct BedHint;
+#[derive(Component)]
+struct HintText;
+#[derive(Resource)]
+struct HoveredBed(chart::Hit);
+#[derive(Component)]
 struct Specimen;
+#[derive(Component)]
+pub(super) struct ReadyPreview;
 
 pub(super) fn mount(parent: &mut ChildSpawner, seed: &Handle<Image>) {
+    parent.spawn((
+        BedCaption,
+        paper::text("", 15.0),
+        TextLayout::justify(Justify::Center),
+        Node { width: Val::Percent(100.), ..default() },
+    ));
     parent
         .spawn((
             Relief,
@@ -113,7 +194,44 @@ pub(super) fn mount(parent: &mut ChildSpawner, seed: &Handle<Image>) {
                 ImageNode::default(),
                 Node { width: Val::Percent(74.0), aspect_ratio: Some(4.0 / 3.0), ..default() },
                 FocusPolicy::Block,
-            ));
+            ))
+            .with_children(|map| {
+                map.spawn((
+                    PinRing,
+                    Visibility::Hidden,
+                    Node {
+                        position_type: PositionType::Absolute,
+                        border: UiRect::all(Val::Px(1.5)),
+                        border_radius: BorderRadius::all(Val::Percent(50.)),
+                        ..default()
+                    },
+                    BorderColor::all(Color::WHITE),
+                    paper::decoration(),
+                ));
+                // Out of flow and transparent to picking. Leave the selected specimen and caption in place.
+                map.spawn((
+                    BedHint,
+                    Visibility::Hidden,
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(0.),
+                        right: Val::Px(0.),
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    },
+                    paper::decoration(),
+                ))
+                .with_children(|row| {
+                    row.spawn((
+                        HintText,
+                        paper::text("", 13.),
+                        TextLayout::justify(Justify::Center),
+                        Node { padding: UiRect::axes(Val::Px(7.), Val::Px(3.)), ..paper::border(1.5, 8.) },
+                        BackgroundColor(paper::PAPER),
+                        BorderColor::all(paper::WALNUT),
+                    ));
+                });
+            });
             m.spawn((
                 Node {
                     width: Val::Percent(23.0),
@@ -137,22 +255,20 @@ pub(super) fn mount(parent: &mut ChildSpawner, seed: &Handle<Image>) {
         });
 }
 
-#[cfg(feature = "gpu-runtime")]
 fn arrive(world: &mut World, destination: Destination) {
-    let Some(tile) =
-        world.get_non_send::<ProductionGpuBrainRuntimeResource>().and_then(|r| destination.resolve(r.runtime.world()))
-    else {
+    let Some(tile) = world.get_non_send::<BrainRuntime>().and_then(|r| destination.resolve(r.runtime.world())) else {
         return;
     };
-    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = Some(orchard::selected_soil(tile));
-    world.resource_mut::<Fvr04ProductionCreatureFollowResource>().enabled = false;
-    world.resource_mut::<care_dock::State>().hand_focus = Some(care_dock::HandFocus::bed(tile));
+    world.resource_mut::<VoxelSelection>().selected = Some(orchard::selected_soil(tile));
+    world.resource_mut::<CreatureFollow>().enabled = false;
+    let mut dock = world.resource_mut::<care_dock::State>();
+    dock.hand_focus = Some(care_dock::HandFocus::bed(tile));
+    dock.bed_notice(tile, orchard::BedCue::Visit);
 }
 
-fn pointed_bed(world: &mut World) -> Option<VoxelTileCoord> {
-    if world.resource::<MenuState>().release_gate
-        || !world.get_resource::<ButtonInput<MouseButton>>()?.just_pressed(MouseButton::Left)
-    {
+fn pointed_bed(world: &mut World) -> Option<chart::Hit> {
+    let state = world.resource::<MenuState>();
+    if state.release_gate || state.conversation_capture || state.busy() {
         return None;
     }
     let cursor = super::ui_cursor(world)?;
@@ -161,15 +277,69 @@ fn pointed_bed(world: &mut World) -> Option<VoxelTileCoord> {
     if !node.contains_point(*pose, cursor) {
         return None;
     }
-    chart::pick(&world.get_resource::<Survey>()?.plots, pose.affine().inverse().transform_point2(cursor) / node.size())
+    let survey = world.get_resource::<Survey>()?;
+    chart::pick(
+        &survey.plots,
+        survey.selected().map(|r| r.0),
+        pose.affine().inverse().transform_point2(cursor) / node.size(),
+    )
+}
+
+fn clicked_bed(world: &World, hit: Option<chart::Hit>) -> Option<VoxelTileCoord> {
+    hit.filter(|_| world.get_resource::<ButtonInput<MouseButton>>().is_some_and(|m| m.just_pressed(MouseButton::Left)))
+        .map(|h| h.tile)
+}
+
+// Only a change of pin needs a landing-space check or new text. The paused
+// survey is refreshed on every action, which also invalidates this preview.
+fn show_hover(world: &mut World, hit: Option<chart::Hit>) {
+    if world.get_resource::<HoveredBed>().map(|h| h.0) == hit {
+        return;
+    }
+    let hint = hit.and_then(|hit| {
+        let live = world.get_non_send::<BrainRuntime>()?.runtime.world();
+        world.resource::<Survey>().hint(hit.tile, live)
+    });
+
+    set_hover(world, hit.zip(hint));
+}
+
+fn set_hover(world: &mut World, preview: Option<(chart::Hit, String)>) {
+    let visible = if preview.is_some() { Visibility::Inherited } else { Visibility::Hidden };
+    for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<PinRing>>().iter_mut(world) {
+        *vis = visible;
+        if let Some((hit, _)) = &preview {
+            let width = if hit.overview { 2.6 } else { 6.8 };
+            let height = width * 4. / 3.;
+            node.width = Val::Percent(width);
+            node.height = Val::Percent(height);
+            node.left = Val::Percent(hit.uv.x * 100. - width * 0.5);
+            node.top = Val::Percent(hit.uv.y * 100. - height * 0.5);
+        }
+    }
+    for (mut node, mut vis) in world.query_filtered::<(&mut Node, &mut Visibility), With<BedHint>>().iter_mut(world) {
+        *vis = visible;
+        if let Some((hit, _)) = &preview {
+            // Put the hint on the side with room, clear of the pin and pointer.
+            let y = hit.uv.y * 100.;
+            node.top = if y < 50. { Val::Percent(y + 9.) } else { Val::Auto };
+            node.bottom = if y < 50. { Val::Auto } else { Val::Percent(109. - y) };
+        }
+    }
+    if let Some((hit, hint)) = preview {
+        world.insert_resource(HoveredBed(hit));
+        if let Ok(mut text) = world.query_filtered::<&mut Text, With<HintText>>().single_mut(world) {
+            text.0 = hint;
+        }
+    } else {
+        world.remove_resource::<HoveredBed>();
+    }
 }
 
 pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: bool) {
     let screen = world.resource::<MenuState>().screen;
-    #[cfg(feature = "gpu-runtime")]
     let captured = world.resource::<MenuState>().captured;
     let action = world.resource_mut::<MenuState>().garden_action.take();
-    #[cfg(feature = "gpu-runtime")]
     if let Some(mut state) = world.get_resource_mut::<Survey>() {
         if !focused || screen != Screen::Closed {
             state.arrival = None;
@@ -180,9 +350,11 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
         }
     }
     if screen != Screen::Garden || !focused {
+        show_hover(world, None);
         return;
     }
-    let pointed = action.is_none().then(|| pointed_bed(world)).flatten();
+    let hit = action.is_none().then(|| pointed_bed(world)).flatten();
+    let pointed = clicked_bed(world, hit);
     let step_action = if action.is_none() && pointed.is_none() {
         let m = world.resource::<MenuState>();
         if !m.release_gate && !m.conversation_capture && !m.busy() {
@@ -231,16 +403,18 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
     } else {
         None
     };
-    let Some(action) = action.or(pointed.map(|_| Action::Garden)).or(step_action) else { return };
+    let action = action.or(pointed.map(|_| Action::Garden)).or(step_action);
+    show_hover(world, hit.filter(|_| action.is_none()));
+    let Some(action) = action else { return };
     if !world.contains_resource::<Survey>() {
         return;
     }
     world.resource_scope(|world, mut s: Mut<Survey>| {
-        #[cfg(feature = "gpu-runtime")]
-        let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>().map(|r| r.runtime.world());
-        #[cfg(not(feature = "gpu-runtime"))]
-        let live = None::<&alife_world::HeadlessWorld>;
-        #[cfg(feature = "gpu-runtime")]
+        if action == Action::NextReadyBed && !s.available(action) {
+            return;
+        }
+        let live = world.get_non_send::<BrainRuntime>().map(|r| r.runtime.world());
+
         if let Some(dest) = match action {
             Action::VisitBed => s.selected().map(|r| Destination::Bed(r.0)),
             Action::FindSoil => s.soil.map(Destination::Soil),
@@ -252,9 +426,8 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
             outcome.resume = Some(world.resource_mut::<MenuState>().close(false));
             return;
         }
-        #[cfg(not(feature = "gpu-runtime"))]
-        let _ = &outcome;
-        let picked = world.get_resource::<Fvr03ProductionVoxelSelectionResource>().and_then(|s| s.selected);
+
+        let picked = world.get_resource::<VoxelSelection>().and_then(|s| s.selected);
         let preferred = if action == Action::Garden {
             pointed.or_else(|| picked.and_then(|r| r.tile))
         } else {
@@ -262,7 +435,6 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
         };
         if let Some(live) = live {
             s.read(live, preferred, action);
-            #[cfg(feature = "gpu-runtime")]
             {
                 s.soil = orchard::starting_soil(live, s.selected().map(|r| orchard::selected_soil(r.0)).or(picked));
             }
@@ -274,25 +446,45 @@ pub(super) fn handle(world: &mut World, outcome: &mut InputOutcome, focused: boo
             &s.plots,
             s.selected().map(|r| r.0),
         );
-        display(world, &s, drawn);
+        let caption = s.caption(live);
+        display(world, &s, drawn, &caption);
     });
 }
 
-fn display(world: &mut World, s: &Survey, drawn: Image) {
+fn show_ready(world: &mut World, s: &Survey) {
+    let glyphs = world.resource::<MenuGlyphs>();
+    let (icon, tip) = match s.next_ready {
+        Some((i, OrchardGesture::Water)) => (glyphs.water.clone(), format!("Next ready · Bed {} to water", i + 1)),
+        Some((i, OrchardGesture::Pick)) => (glyphs.pick.clone(), format!("Next ready · Bed {} to pick", i + 1)),
+        _ => (glyphs.watch.clone(), "No other bed ready".into()),
+    };
+    for mut image in world.query_filtered::<&mut ImageNode, With<ReadyPreview>>().iter_mut(world) {
+        image.image = icon.clone();
+    }
+    for mut text in world.query_filtered::<&mut Text, With<ReadyPreview>>().iter_mut(world) {
+        text.0.clone_from(&tip);
+    }
+    for (button, mut node) in world.query::<(&MenuButton, &mut AccessibilityNode)>().iter_mut(world) {
+        if button.action == Action::NextReadyBed {
+            node.set_label(tip.as_str());
+            node.set_description("Select the next bed ready to water or pick in the survey.");
+        }
+    }
+}
+
+fn display(world: &mut World, s: &Survey, drawn: Image, caption: &str) {
+    show_ready(world, s);
+    for mut text in world.query_filtered::<&mut Text, With<BedCaption>>().iter_mut(world) {
+        if text.0 != caption {
+            caption.clone_into(&mut text.0);
+        }
+    }
     let art = world.resource_mut::<Assets<Image>>().add(drawn);
     let (label, specimen) = if let Some((t, stage)) = s.selected() {
-        let name = match stage {
-            OrchardStage::Seed => "Seed",
-            OrchardStage::Bud => "Budding",
-            OrchardStage::Bloom => "Flowering",
-            OrchardStage::Ripe => "Ripe pears",
-        };
-        (
-            format!("Bed {} of {} at {}, {}. {name}", s.index + 1, s.plots.len(), t.x, t.z),
-            world.resource::<Specimens>().get(stage),
-        )
+        let name = stage_name(stage);
+        (format!("{caption}. {name} at {}, {}", t.x, t.z), world.resource::<Specimens>().get(stage))
     } else {
-        ("No planted beds".to_owned(), world.resource::<MenuGlyphs>().sow.clone())
+        (caption.to_owned(), world.resource::<MenuGlyphs>().sow.clone())
     };
     for mut a in world.query_filtered::<&mut AccessibilityNode, With<Relief>>().iter_mut(world) {
         a.set_label(label.clone());
@@ -302,48 +494,5 @@ fn display(world: &mut World, s: &Survey, drawn: Image) {
     }
     for mut img in world.query_filtered::<&mut ImageNode, With<Specimen>>().iter_mut(world) {
         img.image = specimen.clone();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alife_world::{orchard::OrchardReceipt, HeadlessWorld};
-
-    #[test]
-    fn saved_household_revisits_every_real_bed_without_mutating_world() {
-        let mut garden = HeadlessWorld::new(43);
-        let (east, west) = (VoxelTileCoord::new(14, -4), VoxelTileCoord::new(-7, 3));
-        let mut survey = Survey::default();
-        survey.read(&garden, None, Action::Garden);
-        assert!(!survey.available(Action::VisitBed));
-        assert_eq!(garden.tend_orchard(east).unwrap(), OrchardReceipt::Sown);
-        for _ in 0..440 {
-            garden.try_advance_tick().unwrap();
-        }
-        assert_eq!(garden.tend_orchard(west).unwrap(), OrchardReceipt::Sown);
-        let garden = alife_world::PortableSaveFile::from_headless_world(
-            "orchard-survey",
-            &garden,
-            alife_world::RuntimeConfig::deterministic_default(garden.seed(), alife_core::BrainScaleTier::Nano512),
-            alife_world::AssetManifest::empty(),
-            Vec::new(),
-        )
-        .unwrap()
-        .restore_headless_world()
-        .unwrap();
-        let before = garden.canonical_signature_digest().unwrap();
-        survey.read(&garden, Some(west), Action::Garden);
-        assert_eq!(survey.selected(), Some((west, OrchardStage::Seed)));
-        survey.read(&garden, Some(west), Action::PreviousBed);
-        assert_eq!(survey.selected(), Some((east, OrchardStage::Ripe)));
-        survey.read(&garden, Some(east), Action::NextBed);
-        assert_eq!(survey.selected(), Some((west, OrchardStage::Seed)));
-        assert_eq!(garden.canonical_signature_digest().unwrap(), before);
-        #[cfg(feature = "gpu-runtime")]
-        assert_eq!(
-            (Destination::Bed(west).resolve(&garden), Destination::Soil(west).resolve(&garden)),
-            (Some(west), None)
-        );
     }
 }

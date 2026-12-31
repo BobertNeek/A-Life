@@ -394,23 +394,88 @@ impl<W: Seek> Seek for BudgetWriter<W> {
     }
 }
 
-pub fn write_all(path: impl AsRef<Path>, file: &mut File, bytes: &[u8]) -> io::Result<()> {
-    writer_inner(path, file)?.write_all(bytes)
+/// Optional process-local receipts for a caller's private output tree. Receipt
+/// collection never enumerates, deletes or changes the result of an IO operation.
+#[cfg(feature = "write-receipts")]
+pub mod write_receipts {
+    use super::*;
+
+    type Notify = dyn Fn(&Path, &File, &[u8]) + Send + Sync;
+    static CURRENT: OnceLock<Mutex<Weak<Subscription>>> = OnceLock::new();
+
+    pub struct Subscription {
+        root: PathBuf,
+        notify: Box<Notify>,
+    }
+
+    /// Only one exclusive writer may subscribe. Dropping the returned handle
+    /// stops observation, including on early return from the owning run.
+    pub fn subscribe(
+        root: PathBuf,
+        notify: impl Fn(&Path, &File, &[u8]) + Send + Sync + 'static,
+    ) -> Option<Arc<Subscription>> {
+        let mut slot = CURRENT.get_or_init(|| Mutex::new(Weak::new())).lock().ok()?;
+        if slot.upgrade().is_some() || !root.is_absolute() {
+            return None;
+        }
+        let subscription = Arc::new(Subscription { root, notify: Box::new(notify) });
+        *slot = Arc::downgrade(&subscription);
+        Some(subscription)
+    }
+
+    pub(super) fn record(path: &Path, file: &File, bytes: &[u8]) {
+        let Some(s) = CURRENT.get().and_then(|m| m.lock().ok()?.upgrade()) else {
+            return;
+        };
+        if let Ok(relative) = path.strip_prefix(&s.root) {
+            (s.notify)(relative, file, bytes);
+        }
+    }
 }
 
-fn create(path: &Path) -> io::Result<BudgetWriter<File>> {
+/// Separate registration and positioning from a single write, so callers
+/// can tell a setup failure from an error while writing the payload.
+/// Dropping the operation without calling it releases the writer.
+pub fn prepare_write_all<'a>(
+    path: &'a Path,
+    file: &'a mut File,
+) -> io::Result<impl FnOnce(&[u8]) -> io::Result<()> + 'a> {
+    let handle = &*file;
+    let mut writer = writer_inner(path, handle)?;
+    Ok(move |bytes: &[u8]| {
+        writer.write_all(bytes)?;
+        drop(writer);
+        #[cfg(feature = "write-receipts")]
+        write_receipts::record(path, handle, bytes);
+        Ok(())
+    })
+}
+
+pub fn write_all(path: impl AsRef<Path>, file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    prepare_write_all(path.as_ref(), file)?(bytes)
+}
+
+fn create_for_len(path: &Path, expected_len: u64) -> io::Result<BudgetWriter<File>> {
     let Some(b) = budget_for(path)? else { return writer(path, File::create(path)?) };
     let key = resolved(path)?;
     let mut s = lock(&b.0.state)?;
-    b.check(&s, 0)?;
     if s.entries.get(&key).is_some_and(|e| e.immutable || e.writers != 0) {
         return Err(invalid("cannot truncate immutable or active output"));
     }
-    if let Ok(m) = fs::metadata(path) {
-        if s.entries.get(&key).is_none_or(|e| e.bytes != m.len()) && m.len() != 0 {
-            return Err(invalid("cannot truncate unaccounted output"));
+    match fs::symlink_metadata(&key) {
+        Ok(m) => {
+            if reparse(&m) || !m.is_file() {
+                return Err(invalid("cannot truncate non-regular output"));
+            }
+            if s.entries.get(&key).is_none_or(|e| e.bytes != m.len()) && m.len() != 0 {
+                return Err(invalid("cannot truncate unaccounted output"));
+            }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
     }
+    let prior = s.entries.get(&key).map_or(0, |e| e.bytes);
+    b.check(&s, expected_len.saturating_sub(prior))?;
     let file = File::create(path)?;
     if let Some(old) = s.entries.remove(&key) {
         s.used -= old.bytes;
@@ -421,7 +486,8 @@ fn create(path: &Path) -> io::Result<BudgetWriter<File>> {
 }
 
 pub fn write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Result<()> {
-    create(path.as_ref())?.write_all(bytes.as_ref())
+    let bytes = bytes.as_ref();
+    create_for_len(path.as_ref(), bytes.len() as u64)?.write_all(bytes)
 }
 
 pub fn copy(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io::Result<u64> {
@@ -432,10 +498,12 @@ pub fn copy(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io::Resu
         return Err(invalid("output copy would overwrite its source"));
     }
     let mut input = File::open(source.as_ref())?;
-    let perms = input.metadata()?.permissions();
-    let mut output = create(destination.as_ref())?;
+    let meta = input.metadata()?;
+    let perms = meta.permissions();
+    let mut output = create_for_len(destination.as_ref(), meta.len())?;
     let count = io::copy(&mut input, &mut output)?;
     output.flush()?;
+    drop(output);
     fs::set_permissions(destination, perms)?;
     Ok(count)
 }
@@ -448,8 +516,10 @@ pub fn hard_link(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io:
     }
     let (src, dst, bytes) = (resolved(source)?, resolved(destination)?, fs::metadata(source)?.len());
     let mut s = lock(&b.0.state)?;
-    if destination.exists() {
-        return fs::hard_link(source, destination);
+    match fs::symlink_metadata(&dst) {
+        Ok(_) => return fs::hard_link(source, destination),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
     }
     b.check(&s, bytes)?;
     if s.entries.get(&src).is_none_or(|e| e.bytes != bytes) {
@@ -480,8 +550,10 @@ pub fn replace_with(source: &Path, destination: &Path, replace: impl FnOnce() ->
     let mut s = lock(&b.0.state)?;
     b.check(&s, 0)?;
     verify_accounted_tree(&src, &s)?;
-    if destination.exists() {
-        verify_accounted_tree(&dst, &s)?;
+    match fs::symlink_metadata(&dst) {
+        Ok(_) => verify_accounted_tree(&dst, &s)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
     }
     let moved: Vec<_> =
         s.entries.iter().filter(|(p, _)| p.starts_with(&src)).map(|(p, e)| (p.clone(), e.clone())).collect();
@@ -494,6 +566,23 @@ pub fn replace_with(source: &Path, destination: &Path, replace: impl FnOnce() ->
     replace()?;
     match fs::symlink_metadata(&src) {
         Ok(_) => {
+            if let (Ok(actual_dst), Ok(actual_src)) = (fs::canonicalize(destination), fs::canonicalize(source)) {
+                if actual_dst != src
+                    && actual_src == actual_dst
+                    && actual_dst.starts_with(&b.0.root)
+                    && fs::symlink_metadata(destination).is_ok_and(|m| !reparse(&m))
+                {
+                    for (p, mut e) in moved {
+                        s.entries.remove(&p);
+                        e.immutable = true;
+                        s.entries.insert(
+                            actual_dst.join(p.strip_prefix(&src).map_err(|_| invalid("rename prefix changed"))?),
+                            e,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
             if verify_accounted_tree(&src, &s).is_err() || verify_accounted_tree(&dst, &s).is_err() {
                 s.poisoned = true;
                 return Err(invalid("atomic replacement left an unaccounted output shape"));
@@ -506,7 +595,33 @@ pub fn replace_with(source: &Path, destination: &Path, replace: impl FnOnce() ->
             return Err(e);
         }
     }
-    let removed: Vec<_> = s.entries.keys().filter(|p| p.starts_with(&dst) && !p.starts_with(&src)).cloned().collect();
+    let landed = match fs::symlink_metadata(destination) {
+        Ok(m) if !reparse(&m) => match fs::canonicalize(destination) {
+            Ok(path) if path.starts_with(&b.0.root) => path,
+            Ok(_) => {
+                s.poisoned = true;
+                return Err(invalid("atomic replacement escaped its registered root"));
+            }
+            Err(e) => {
+                s.poisoned = true;
+                return Err(e);
+            }
+        },
+        Ok(_) => {
+            s.poisoned = true;
+            return Err(invalid("atomic replacement left a reparse point"));
+        }
+        Err(e) => {
+            s.poisoned = true;
+            return Err(e);
+        }
+    };
+    let removed: Vec<_> = s
+        .entries
+        .keys()
+        .filter(|p| (p.starts_with(&dst) || p.starts_with(&landed)) && !p.starts_with(&src))
+        .cloned()
+        .collect();
     for p in removed {
         if let Some(e) = s.entries.remove(&p) {
             s.used -= e.bytes;
@@ -515,7 +630,7 @@ pub fn replace_with(source: &Path, destination: &Path, replace: impl FnOnce() ->
     for (p, mut e) in moved {
         s.entries.remove(&p);
         e.immutable = true;
-        s.entries.insert(dst.join(p.strip_prefix(&src).map_err(|_| invalid("rename prefix changed"))?), e);
+        s.entries.insert(landed.join(p.strip_prefix(&src).map_err(|_| invalid("rename prefix changed"))?), e);
     }
     Ok(())
 }
@@ -535,9 +650,182 @@ fn verify_accounted_tree(path: &Path, state: &State) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn encode_wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        if unit == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"));
+        }
+        wide.push(unit);
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+fn move_file_ex_durable(source: &Path, destination: &Path, replace_existing: bool) -> io::Result<()> {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let src = encode_wide_path(source)?;
+    let dst = encode_wide_path(destination)?;
+    let flags =
+        if replace_existing { MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH } else { MOVEFILE_WRITE_THROUGH };
+    // SAFETY: owned NUL-terminated UTF-16 buffers stay live for the duration of MoveFileExW.
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent_directory(parent: &Path) -> io::Result<()> {
+    File::open(parent)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_directory(_parent: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn atomic_parent(destination: &Path) -> io::Result<&Path> {
+    if destination.file_name().is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "atomic destination requires a file name"));
+    }
+    Ok(destination.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")))
+}
+
+fn create_atomic_stage(parent: &Path, destination: &Path) -> io::Result<(PathBuf, File)> {
+    static NEXT_ATOMIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let raw_name = destination.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let leaf: String =
+        raw_name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).take(48).collect();
+    let leaf = if leaf.is_empty() { "file" } else { leaf.as_str() };
+    let pid = std::process::id();
+    loop {
+        let seq = NEXT_ATOMIC.fetch_add(1, Ordering::Relaxed);
+        let staged = parent.join(format!(".{leaf}.alife-atomic-{pid}-{seq}.tmp"));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&staged) {
+            Ok(file) => return Ok((staged, file)),
+            // A prior process with a reused PID may have left a stale sibling;
+            // keep it intact and allocate a fresh staging file.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn stage_synced_file(parent: &Path, destination: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let (staged, mut file) = create_atomic_stage(parent, destination)?;
+    let staged_result = (|| -> io::Result<()> {
+        write_all(&staged, &mut file, bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    // Close the staging handle before replacing or removing on Windows.
+    drop(file);
+    if let Err(error) = staged_result {
+        let _ = remove_file(&staged);
+        return Err(error);
+    }
+    Ok(staged)
+}
+
+/// Stage, fsync, and atomically replace `destination`, preserving any prior
+/// contents if writing or replacement fails.
+pub fn write_atomic(destination: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    let destination = destination.as_ref();
+    let parent = atomic_parent(destination)?;
+    let _ = budget_for(destination)?;
+    let staged = stage_synced_file(parent, destination, bytes.as_ref())?;
+    let replace_result = {
+        #[cfg(windows)]
+        {
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            const RETRY_DELAYS_MS: [u64; 5] = [1, 2, 4, 8, 16];
+            let mut attempt = 0usize;
+            loop {
+                match replace_with(&staged, destination, || move_file_ex_durable(&staged, destination, true)) {
+                    Ok(()) => break Ok(()),
+                    Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && attempt < RETRY_DELAYS_MS.len() => {
+                        std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                        attempt += 1;
+                    }
+                    Err(e) => break Err(e),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            rename(&staged, destination)
+        }
+    };
+    if let Err(error) = replace_result {
+        let _ = remove_file(&staged);
+        return Err(error);
+    }
+    // The replacement is already published; never delete `destination` if
+    // parent directory syncing fails afterwards.
+    sync_parent_directory(parent)?;
+    Ok(())
+}
+
+/// Stage, fsync, and atomically publish `destination` only if it does not
+/// already exist. Fails with `AlreadyExists` without overwriting existing
+/// files and never leaves a truncated file at `destination` on error.
+pub fn write_new_atomic(destination: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    let destination = destination.as_ref();
+    let parent = atomic_parent(destination)?;
+    let _ = budget_for(destination)?;
+    match fs::symlink_metadata(destination) {
+        Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "atomic destination already exists")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let staged = stage_synced_file(parent, destination, bytes.as_ref())?;
+    #[cfg(windows)]
+    {
+        if let Err(error) = replace_with(&staged, destination, || move_file_ex_durable(&staged, destination, false)) {
+            let _ = remove_file(&staged);
+            return Err(error);
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        if let Err(error) = hard_link(&staged, destination) {
+            let _ = remove_file(&staged);
+            return Err(error);
+        }
+        remove_file(&staged)?;
+        sync_parent_directory(parent)?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = remove_file(&staged);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "atomic exclusive publication unsupported"))
+    }
+}
+
 pub fn rename(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> io::Result<()> {
     let (a, b) = (source.as_ref(), destination.as_ref());
-    replace_with(a, b, || fs::rename(a, b))
+    replace_with(a, b, || {
+        #[cfg(windows)]
+        {
+            let meta = fs::symlink_metadata(a)?;
+            if meta.is_file() && !reparse(&meta) {
+                return move_file_ex_durable(a, b, true);
+            }
+        }
+        fs::rename(a, b)
+    })
 }
 
 pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {

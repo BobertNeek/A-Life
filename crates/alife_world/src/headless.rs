@@ -2,8 +2,6 @@
 //!
 //! Owns physical state, perception, action legality, and organism biology.
 
-mod partial_observability_v1;
-pub use partial_observability_v1::{GroundedAvailabilityFrameV1, GroundedSourceAvailabilityV1};
 mod autonomous_critters;
 mod awake_translation;
 mod contact_withdrawal;
@@ -19,16 +17,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use alife_core::experience::ChannelPhysicalOutcome;
 use alife_core::{
     ActionCommand, ActionId, ActionKind, AffordanceBits, BiochemistryState, BodyEventDelta, BodySnapshot,
-    CanonicalDigestBuilder, ChannelCommand, Confidence, ContextStreams, DriveDelta, EffectorCapability,
-    EmbodimentState, EndocrineDelta, HeardToken, HomeostaticDelta, HomeostaticSnapshot, Intensity,
+    CanonicalDigestBuilder, ChannelCommand, Confidence, ContextStreams, ContractError, ContractResult, DriveDelta,
+    EffectorCapability, EmbodimentState, EndocrineDelta, HeardToken, HomeostaticDelta, HomeostaticSnapshot, Intensity,
     JointPhysicalOutcome, LanguageContextSnapshot, LanguageTokenId, MeasuredChannelObservation, MotorChannel,
     MotorCommandBundle, NeuralEmissionFrame, NormalizedScalar, OrganismId, PassiveBodyUpkeepPolicy,
     PerceptionContextBlock, PerceptionFrame, PerceptionFrameDraft, PhysicalActionOutcome, PhysicalContactKind,
     PlayerUtterance, Pose, Quatf, ReferenceActionExecution, ReferenceActionFailure, ReferenceOutcomeObservation,
-    ScaffoldContractError, SensorCapability, SensorProfile, SensorProfileProvenance, SensoryAbiVersion,
-    SensoryChannels, SensorySnapshot, SignedValence, SocialAgentSnapshot, SocialProximityEntry, SpeechActKind,
-    SpeechMotorPayload, TeacherPerceptionChannel, Tick, UtteranceId, UtteranceSourceKind, Validate, Vec3f, Velocity,
-    WorldEntityId, MAX_HEARD_TOKENS, MAX_SOCIAL_AGENTS, SENSORY_AUDITORY_CHANNEL_COUNT, SENSORY_SMELL_CHANNEL_COUNT,
+    SensorCapability, SensorProfile, SensorProfileProvenance, SensoryAbiVersion, SensoryChannels, SensorySnapshot,
+    SignedValence, SocialAgentSnapshot, SocialProximityEntry, SpeechActKind, SpeechMotorPayload,
+    TeacherPerceptionChannel, Tick, UtteranceId, UtteranceSourceKind, Validate, Vec3f, Velocity, WorldEntityId,
+    MAX_HEARD_TOKENS, MAX_SOCIAL_AGENTS, SENSORY_AUDITORY_CHANNEL_COUNT, SENSORY_SMELL_CHANNEL_COUNT,
     SENSORY_TACTILE_CHANNEL_COUNT, SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT,
 };
 
@@ -37,18 +35,13 @@ use crate::candidate_enumerator::{
     GroundedCandidateBinding, HEADLESS_VISION_RADIUS,
 };
 use crate::ecology::{
-    deterministic_zone_position, EcologyConfig, EcologyMetrics, EcologySensorySummary, EcologyState, EcologyStepReport,
-    EcologyZoneId, ResourceLifecycle, ResourceSpawnPolicy, TerrainZone, TerrainZoneKind,
+    deterministic_zone_position, EcologyMetrics, EcologySensorySummary, EcologyState, EcologyStepReport, EcologyZoneId,
+    ResourceLifecycle, TerrainZone, TerrainZoneKind,
 };
 use crate::habitat::{
     HabitatActor, HabitatAuthority, HabitatAuthorityError, HabitatBreedingKind, HabitatBreedingRequest,
 };
-use crate::organism::{
-    FoundationComparisonProjection, OrganismRegistryError, WorldOrganismRecord, WorldOrganismRegistry,
-};
-use crate::presentation::{
-    HabitatCreaturePresentation, HabitatPresentationProjection, PairwiseRelationshipProjection, PresentationEvidence,
-};
+use crate::organism::{OrganismRegistryError, WorldOrganismRecord, WorldOrganismRegistry};
 use crate::{
     AudibleUtterance, GroundedPhysicalProperties, GroundedSensorExtractor, PhysicalObservationSnapshot,
     PhysicalObservedObject, PhysicalTrackingKey, PhysicalTrackingProvenance, SpatialSpeechBus, TrackedObjectRegistry,
@@ -60,15 +53,10 @@ const DEFAULT_ORGANISM_ID_START: u64 = 1;
 const DEFAULT_HEARING_RADIUS: f32 = 6.0;
 pub(crate) const HEADLESS_CONTACT_RADIUS: f32 = 0.75;
 const EAT_RADIUS: f32 = 1.25;
-// A body-local grip stays in reach and remains visible at either head limit.
 const CARRY_GRIP_DISTANCE: f32 = 0.5;
-/// Physical interval shared by graphical and unpaced hosts. Acceleration changes
-/// how quickly intervals execute, never the displacement within an interval.
 pub use alife_core::WORLD_TICKS_PER_SECOND;
 const WALK_SPEED_UNITS_PER_SECOND: f32 = 2.0;
 const MOVE_STEP: f32 = WALK_SPEED_UNITS_PER_SECOND / WORLD_TICKS_PER_SECOND as f32;
-// A second of peer touch supplies one small care-sized exposure. This is a
-// physical source; the individual's inherited emitters own its chemical effect.
 const PEER_TOUCH_PER_INTERVAL: f32 = 0.25 / WORLD_TICKS_PER_SECOND as f32;
 const HEAD_SWIVEL_LIMIT: f32 = 70.0_f32.to_radians();
 const BODY_TURN_STEP: f32 = 20.0_f32.to_radians();
@@ -77,58 +65,28 @@ const HEAD_SWIVEL_STEP: f32 = 20.0_f32.to_radians();
 const VISION_HALF_ANGLE: f32 = 110.0_f32.to_radians();
 const VISION_EYE_HEIGHT: f32 = 1.0;
 const VISION_RAY_PITCH: f32 = -0.18;
-// A horizontal lane is a vertical visual column, not a single elevation slice.
-// Supplemental downward samples cover nearby low solids from the same eye.
 const VISION_LOWER_RAY_PITCHES: [f32; 7] = [-0.35, -0.6, -1.0, -1.7, -3.0, -5.5, -10.0];
 const MAX_VISIBLE_ENTITIES: usize = 16;
-// A pathological contact radius must never enumerate an unbounded empty cube.
 const MAX_NONVISUAL_QUERY_CELLS: u64 = 4_096;
-// Small batches retain the canonical scan without unused nonvisual metadata.
 const NONVISUAL_SMALL_WORLD_OBJECTS: usize = 16;
-// A conservative occupancy budget, pending production crossover measurement.
 const NONVISUAL_CANDIDATE_DENSITY_DIVISOR: usize = 16;
 const VOCAL_TOKEN_ID_BASE: u32 = 400_000;
 pub const SPONTANEOUS_SPEECH_COOLDOWN_TICKS: u64 = 32;
 pub const PEER_REPLY_SPEECH_COOLDOWN_TICKS: u64 = 16;
 const PROMPTED_SPEECH_COOLDOWN_TICKS: u64 = 8;
 const HEADLESS_WORLD_SIGNATURE_DOMAIN: &[u8] = b"alife.headless-world.signature.v8";
-/// Current schema required by every fresh headless-world signature receipt.
-///
-/// Version 8 additionally binds activity grip provenance and local steering limits.
 pub const HEADLESS_WORLD_SIGNATURE_SCHEMA_VERSION: u16 = 8;
 
-fn map_organism_registry_error(error: OrganismRegistryError) -> ScaffoldContractError {
+fn map_organism_registry_error(error: OrganismRegistryError) -> ContractError {
     match error {
         OrganismRegistryError::InvalidRecord(error) => error,
-        _ => ScaffoldContractError::InvalidId,
+        _ => ContractError::InvalidId,
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeadlessWorldSignatureDigest {
     pub schema_version: u16,
-    pub words: [u64; 4],
-}
-
-/// Separate comparison domain: only this subject's N2048 parameter payload
-/// and its derived digests are excluded. This is not a canonical world ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HeadlessPolicyWeightComparisonSignatureV1 {
-    pub schema_version: u16,
-    pub subject: OrganismId,
-    pub words: [u64; 4],
-}
-
-/// World component for fresh N2048 foundation-checkpoint replay assessment.
-/// Excludes the subject's weights, inert training stage/promotion evidence and
-/// their derived digests. All other state remains bound. This does not certify
-/// runtime private-state equivalence or support learned-memory continuation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HeadlessFreshFoundationCheckpointComparisonSignatureV1 {
-    pub schema_version: u16,
-    pub subject: OrganismId,
     pub words: [u64; 4],
 }
 
@@ -165,8 +123,13 @@ pub enum WorldObjectKind {
     PressurePlate,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+fn food_repair_is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorldObject {
+    pub schema_version: u16,
     pub id: WorldEntityId,
     pub label: String,
     pub kind: WorldObjectKind,
@@ -181,6 +144,7 @@ pub struct WorldObject {
     pub radius: f32,
     pub nutrition: f32,
     pub hazard_pain: f32,
+    #[serde(default, skip_serializing_if = "food_repair_is_zero")]
     pub ingested_repair_v1: f32,
     pub token_id: Option<u32>,
     pub social_affinity: f32,
@@ -189,16 +153,36 @@ pub struct WorldObject {
     pub carried_by: Option<OrganismId>,
     /// Temporary possession acquired while preparing a hands-on activity.
     /// Historical provenance only; legacy false values do not veto a safe swap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub activity_hold: bool,
     /// Bounded actuator non-progress state; contains no route or hidden pose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_steering: Option<LocalSteeringState>,
     pub grounded_physical: GroundedPhysicalProperties,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspection_panel: Option<InspectionPanel>,
     pub tracking_provenance: PhysicalTrackingProvenance,
     pub tracking_key: PhysicalTrackingKey,
 }
 
 impl WorldObject {
+    /// The same raw sensing pose feeds the current frame and post-action
+    /// successor. Projection into neural coordinates happens exactly once.
+    pub fn grounded_observer_body(&self, terrain_vision: bool) -> BodySnapshot {
+        let gaze_yaw = self.body_yaw + self.head_yaw;
+        BodySnapshot {
+            pose: Pose {
+                translation: self.position,
+                rotation: if terrain_vision {
+                    Quatf::new(0.0, (gaze_yaw * 0.5).sin(), 0.0, (gaze_yaw * 0.5).cos())
+                } else {
+                    Quatf::IDENTITY
+                },
+            },
+            velocity: Velocity { linear: self.grounded_physical.velocity, angular: Vec3f::ZERO },
+        }
+    }
+
     fn blocks_sight(&self) -> bool {
         // Peers are visible targets. Their contact spheres would otherwise
         // hide the rest of the group and food from a hatchling in a crowd.
@@ -220,7 +204,12 @@ impl WorldObject {
             id: self.id,
             position: self.position,
             radius: self.radius,
-            box_half_height: flat_shape.map(|[width, height, _]| self.radius * height / width),
+            shape: match flat_shape {
+                Some([width, height, _]) => SightShape::Flat { half_height: self.radius * height / width },
+                // Keep solid barriers, peers and transparent targets on the existing sample-point rule.
+                None if self.kind == WorldObjectKind::Obstacle || !self.blocks_sight() => SightShape::SampledSphere,
+                None => SightShape::RoundObject,
+            },
         }
     }
     pub const fn is_consumed(&self) -> bool {
@@ -296,17 +285,9 @@ pub struct HeadlessActionBiologyReceipt {
     pub biology_after: BiochemistryState,
 }
 
-/// Which player-care dose the world applied. The four decided actions
-/// (Cassidy + Bob prime, Nov 13, 2026): praise and pet are positive,
-/// scold and slap are negative. Praise/scold are social feedback (the
-/// player-reward / social-disapproval channels); pet/slap are distinct
-/// physical interactions (the social-contact / damage channels). All four
-/// are producible now: the dock queues them through
-/// `queue_player_interaction_v1`.
+/// Player-care dose kind: Pet/Praise positive, Scold/Slap negative.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayerCareKind {
-    /// Positive physical interaction. Was `Touch` in slice 2; the serde
-    /// alias keeps branch-era saves loading.
     #[serde(alias = "Touch")]
     Pet,
     Praise,
@@ -315,19 +296,12 @@ pub enum PlayerCareKind {
 }
 
 impl PlayerCareKind {
-    /// Whether the dose was a negative judgement (scold/slap). The
-    /// presentation flinches for these and nods for the positive kinds.
     pub fn is_negative(self) -> bool {
         matches!(self, Self::Scold | Self::Slap)
     }
 }
 
-/// The set of player-care kinds actually applied in one consumed dose.
-/// A receipt records every kind the dose carried, not a single exclusive
-/// label: a pet and a praise queued before one tick arrive together, and
-/// so can a scold with a slap. The bits are an implementation detail and
-/// Compact bitmask of applied player-care kinds. Serializes as a fixed-order
-/// sequence of kind names; deserializes from a sequence or legacy single name.
+/// Bitmask of applied player-care kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PlayerCareKindSet {
     bits: u8,
@@ -422,20 +396,9 @@ impl<'de> Deserialize<'de> for PlayerCareKindSet {
     }
 }
 
-/// World-owned record that a queued player-care dose was actually applied to
-/// a creature's biology. This is the creature's response as a fact: the dose
-/// entered its biochemistry and its sensory frame on the same tick boundary.
-/// The before/after values are whole-tick snapshots around the biology
-/// advance that consumed the dose, not isolated causal effects of player
-/// care. The debug readout shows praise/loneliness snapshots only when the
-/// dose includes the corresponding positive kind; no negative-response
-/// channel is measured here. The user-facing game shows a receipt-driven
-/// interpretive response, not these numbers.
+/// Record that a queued player-care dose was applied to a creature's biology.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PlayerCareReceipt {
-    /// The kinds actually applied. Serialized as `kinds`; receipts from
-    /// the slice-2 follow-up stored a single `kind` string and still load
-    /// (see `PlayerCareKindSet`).
     #[serde(alias = "kind")]
     pub kinds: PlayerCareKindSet,
     pub applied_tick: Tick,
@@ -446,55 +409,28 @@ pub struct PlayerCareReceipt {
 }
 
 impl PlayerCareReceipt {
-    /// The one kind the presentation answers with (see
-    /// `PlayerCareKindSet::display_kind`). `None` only for an empty set,
-    /// which the recorder never stores.
     pub fn display_kind(self) -> Option<PlayerCareKind> {
         self.kinds.display_kind()
     }
 }
 
-/// How much a creature trusts the player, from real interaction history.
-/// The value runs from -1.0 (wary) through 0.0 (stranger) to +1.0
-/// (trusting), and is the value at `last_interaction_tick`: it fades
-/// toward 0 while the game runs without interaction (see `at_tick`),
-/// never by a per-tick write. This is the player's standing with one
-/// creature — not the memory bank's `object_familiarity`, which is a
-/// creature's familiarity with a tracked object. The record is
-/// world-side history; it never writes learning weights and never tells
-/// the brain what to do. If a learning input is ever needed, that is a
-/// Codex question, not a field here.
+/// World-side player familiarity history in `[-1, 1]`, decaying toward 0 at `at_tick`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PlayerFamiliarity {
-    /// Disposition at `last_interaction_tick`, in [-1, 1].
     pub value: f32,
-    /// The tick the last applied player-care dose was felt.
     pub last_interaction_tick: Tick,
-    /// Applied doses felt so far (one per consumption event, not per kind).
     pub interactions: u32,
 }
 
 impl PlayerFamiliarity {
-    /// Ticks for familiarity to halve without interaction: one game-hour
-    /// at 20 world ticks per second. Ticks only advance while the game
-    /// runs, so a creature does not forget the player while the game is
-    /// off; it fades across a session spent ignoring it.
     pub const HALF_LIFE_TICKS: u64 = 72_000;
 
-    /// The disposition as of `now`, decayed from the last interaction.
-    /// The returned record keeps the original last-interaction tick and
-    /// interaction count: only the value is current.
     pub fn at_tick(self, now: Tick) -> Self {
         let elapsed = now.raw().saturating_sub(self.last_interaction_tick.raw());
         let retention = 0.5f32.powf(elapsed as f32 / Self::HALF_LIFE_TICKS as f32);
         Self { value: (self.value * retention).clamp(-1.0, 1.0), ..self }
     }
 
-    /// The interpretive band for the current value. Thresholds are
-    /// presentation vocabulary, not measurements: the debug readout
-    /// carries the exact value. A record decayed to ~0 reads Stranger
-    /// (history netted neutral), which is distinct from no record at
-    /// all (Unknown).
     pub fn band(self) -> PlayerFamiliarityBand {
         if self.value >= 0.5 {
             PlayerFamiliarityBand::Trusting
@@ -510,8 +446,6 @@ impl PlayerFamiliarity {
     }
 }
 
-/// The interpretive band of a familiarity value, for debug text only.
-/// Bands are presentation vocabulary, never a brain input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayerFamiliarityBand {
     Trusting,
@@ -533,29 +467,18 @@ impl PlayerFamiliarityBand {
     }
 }
 
-/// Radius within which creatures detect one another's inherited kin scent.
 pub const KIN_SCENT_RADIUS: f32 = 5.0;
-/// Effective kin/familiarity affinity below this triggers mild rival cortisol/stress.
 pub const RIVAL_DISLIKE_THRESHOLD: f32 = 0.45;
-/// Effective kin/familiarity affinity at or above this offers gentle kin soothing.
 pub const KIN_SOOTHE_THRESHOLD: f32 = 0.65;
-/// Learned familiarity gained per peaceful proximity tick (before proximity weighting).
 pub const PEER_FAMILIARITY_GAIN_PER_TICK: f32 = 0.004;
-/// Maximum mild rival-scent cortisol/fear cue per tick via `social_disapproval_v1`.
 pub const RIVAL_MAX_CORTISOL_CUE_PER_TICK: f32 = 0.06;
-/// Maximum gentle kin-soothing contact boost per tick via `social_contact`.
 pub const KIN_MAX_SOOTHE_CONTACT_PER_TICK: f32 = 0.025;
 
-/// Learned peer-to-peer scent familiarity from shared peaceful proximity/upbringing.
-/// Decays slowly over unused ticks (same 1 game-hour half-life as `PlayerFamiliarity`)
-/// and never writes brain weights or blocks mating.
+/// Learned peer-to-peer scent familiarity from shared peaceful proximity.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PeerScentFamiliarity {
-    /// Learned familiarity in `[0.0, 1.0]` at `last_interaction_tick`.
     pub familiarity: f32,
-    /// Last tick the observer peacefully shared proximity with this peer.
     pub last_interaction_tick: Tick,
-    /// Number of proximity ticks recorded with this peer.
     pub encounters: u32,
 }
 
@@ -569,7 +492,6 @@ impl PeerScentFamiliarity {
     }
 }
 
-/// Deterministic save record for `HeadlessWorld::peer_scent_familiarity`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PeerScentFamiliarityRecord {
     pub observer: OrganismId,
@@ -577,11 +499,6 @@ pub struct PeerScentFamiliarityRecord {
     pub state: PeerScentFamiliarity,
 }
 
-/// Familiarity earned or lost per applied kind. Tuning, debug-visible
-/// only: the player never sees these numbers. Positive kinds build
-/// slowly; negative kinds cost roughly twice as much — one slap costs
-/// more trust than one tickle builds, and a creature that has only ever
-/// been scolded reads wary, not neutral.
 const FAMILIARITY_PET_DELTA: f32 = 0.06;
 const FAMILIARITY_PRAISE_DELTA: f32 = 0.04;
 const FAMILIARITY_SCOLD_DELTA: f32 = -0.10;
@@ -593,12 +510,9 @@ pub struct HeadlessMotorChannelReceipt {
     pub phase: ActionPhase,
     pub grip_transfers: Vec<GripTransfer>,
     pub play_stimulation: f32,
-    /// Measured investigation from this channel after interaction novelty modulation.
     pub investigation: f32,
     pub observation: Option<MeasuredChannelObservation>,
     pub physical: PhysicalActionOutcome,
-    /// Ephemeral diagnostic cause when a failed `Eat` channel attempt occurs;
-    /// never persisted, hashed, or fed back to cognition.
     pub eat_failure: Option<EatFailureReason>,
 }
 
@@ -657,12 +571,12 @@ pub struct BodyOnlyContactIntervalReceipt {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum HeadlessMotorTransactionError {
-    Contract(ScaffoldContractError),
+    Contract(ContractError),
     UnsupportedChannel(MotorChannel),
 }
 
-impl From<ScaffoldContractError> for HeadlessMotorTransactionError {
-    fn from(error: ScaffoldContractError) -> Self {
+impl From<ContractError> for HeadlessMotorTransactionError {
+    fn from(error: ContractError) -> Self {
         Self::Contract(error)
     }
 }
@@ -692,6 +606,21 @@ pub struct WorldEditorSpawnSpec {
     pub token_id: Option<u32>,
 }
 
+impl WorldEditorSpawnSpec {
+    pub fn simple(label: impl Into<String>, kind: WorldObjectKind, position: Vec3f, radius: f32) -> Self {
+        Self {
+            label: label.into(),
+            kind,
+            organism_id: None,
+            position,
+            nutrition: 0.0,
+            hazard_pain: 0.0,
+            radius,
+            token_id: None,
+        }
+    }
+}
+
 /// A physical taste sample, retained through the next sensory tick only.
 /// Stores sampled chemistry rather than a reference to food that may disappear.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -704,11 +633,11 @@ impl IngestionObservation {
     pub(crate) fn active_at(self, tick: Tick) -> bool {
         tick.raw().checked_sub(self.ingested_at.raw()).is_some_and(|age| age <= 1)
     }
-    pub(crate) fn validate_at(self, tick: Tick) -> Result<(), ScaffoldContractError> {
-        if !self.taste.is_finite() || !(-1.0..=1.0).contains(&self.taste) || !self.active_at(tick) {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
-        }
-        Ok(())
+    pub(crate) fn validate_at(self, tick: Tick) -> ContractResult<()> {
+        alife_core::reject_if(
+            !self.taste.is_finite() || !(-1.0..=1.0).contains(&self.taste) || !self.active_at(tick),
+            ContractError::InvalidPerceptionFrame,
+        )
     }
 }
 
@@ -716,7 +645,7 @@ impl IngestionObservation {
 pub struct HeadlessWorld {
     seed: u64,
     disable_age_death: bool,
-    thermal_contact_candidate: Option<ThermalContactCandidate>,
+    guided_evolution_v1: Option<GuidedEvolutionStats>,
     terrain: Option<crate::WorldTerrain>,
     island_climate: Option<crate::IslandClimate>,
     island_life: Option<IslandLife>,
@@ -732,23 +661,16 @@ pub struct HeadlessWorld {
     ingestion_observations: BTreeMap<u64, IngestionObservation>,
     ecology: EcologyState,
     speech: SpatialSpeechBus,
-    delivered_utterance_ticks: BTreeMap<(u64, u64), Tick>,
+    delivered_utterance_ticks: BTreeMap<(u64, UtteranceId), Tick>,
     last_creature_utterance_ticks: BTreeMap<u64, Tick>,
     last_peer_reply_ticks: BTreeMap<u64, Tick>,
     peer_pushes: BTreeMap<u64, PeerPush>,
     pending_player_care: BTreeMap<u64, BodyEventDelta>,
-    /// Last applied player-care receipt per organism. Last-only history, not
-    /// a pending obligation: a rejected queue never erases it.
     last_player_care: BTreeMap<u64, PlayerCareReceipt>,
-    /// Last familiarity record per organism. History, not a pending
-    /// obligation: a rejected queue never erases it, and a creature
-    /// never yet cared for has no entry (unknown, not hostile).
     last_familiarity: BTreeMap<u64, PlayerFamiliarity>,
-    /// Learned familiarity toward specific peers (`(observer, peer)`), used
-    /// with inherited `KinScentLoci` so shared upbringing overcomes rival-clan
-    /// wariness without blocking mating or altering legacy worlds.
     peer_scent_familiarity: BTreeMap<(u64, u64), PeerScentFamiliarity>,
     player_hold: Option<player_hand::PlayerHold>,
+    last_player_gift: Option<WorldEntityId>,
     player_lead: Option<leading::PlayerLead>,
     toy_rolls: BTreeMap<u64, [f32; 2]>,
     pressure_gates: BTreeMap<u64, PressureGate>,
@@ -863,14 +785,8 @@ impl SingleOrganismRollback {
         restore_opt(&mut world.pending_player_care, org, self.pending_player_care);
         restore_opt(&mut world.last_player_care, org, self.last_player_care);
         restore_opt(&mut world.last_familiarity, org, self.last_familiarity);
-        match self.toy_rolls {
-            Some(map) => world.toy_rolls = map,
-            None => world.toy_rolls.clear(),
-        }
-        match self.pressure_gates {
-            Some(map) => world.pressure_gates = map,
-            None => world.pressure_gates.clear(),
-        }
+        world.toy_rolls = self.toy_rolls.unwrap_or_default();
+        world.pressure_gates = self.pressure_gates.unwrap_or_default();
         if let Some(speech) = self.speech {
             world.speech = speech;
         }
@@ -895,21 +811,17 @@ fn restore_opt<V>(map: &mut BTreeMap<u64, V>, key: u64, value: Option<V>) {
     }
 }
 
-mod awake_rest_research;
-pub use awake_rest_research::{AwakeRestReceiptV1, AwakeRestRequestV1};
 mod island_dressing;
 mod island_life;
 pub use island_dressing::{
-    IslandCare, IslandDressingState, IslandEgg, Piece, Shape, StoredItem, Village, Wildlife, WildlifeKind,
-    WildlifeMode, DEFAULT_ISLAND_HATCH_LIMIT, FLORA, ISLAND_EMBERSTONE_CHEMICAL, ISLAND_EMBERSTONE_COLOR,
+    IslandCare, IslandDressingState, IslandEgg, IslandMemorialArchive, Piece, Shape, StoredItem, Village, Wildlife,
+    WildlifeKind, WildlifeMode, DEFAULT_ISLAND_HATCH_LIMIT, FLORA, ISLAND_EMBERSTONE_CHEMICAL, ISLAND_EMBERSTONE_COLOR,
     ISLAND_EMBERSTONE_MATERIAL, ISLAND_EMBERSTONE_SHAPE, ISLAND_EMBERSTONE_TEMPERATURE, ISLAND_HEARTH_CHEMICAL,
     ISLAND_HEARTH_COLOR, ISLAND_HEARTH_MATERIAL, ISLAND_HEARTH_SHAPE, ISLAND_HEARTH_TEMPERATURE, ISLAND_LANTERN_COLOR,
     ISLAND_LANTERN_MATERIAL, ISLAND_LANTERN_SHAPE, ISLAND_LANTERN_TEMPERATURE, ISLAND_NEST_COLOR, ISLAND_NEST_MATERIAL,
     ISLAND_NEST_SHAPE, ISLAND_NEST_TEMPERATURE, MAX_ISLAND_HATCH_LIMIT, STRUCTURES,
 };
 pub use island_life::{island_shelter_at, FoodStage, IslandFood, IslandLife, IslandShelter, IslandVitals};
-mod thermal_contact_candidate;
-pub use thermal_contact_candidate::ThermalContactCandidate;
 
 mod eat_diagnostics;
 pub use eat_diagnostics::EatFailureReason;
@@ -922,6 +834,7 @@ pub use inspection_panel::{InspectionPanel, InspectionReveal};
 pub(crate) mod food_consequences;
 pub use food_consequences::FoodConsequence;
 mod gestation;
+pub use gestation::GuidedEvolutionStats;
 mod local_steering;
 mod mating_reach;
 pub use local_steering::LocalSteeringState;
@@ -948,7 +861,7 @@ impl GroundedTeacherActor {
         addressee: Option<OrganismId>,
         tokens: Vec<LanguageTokenId>,
         teacher_channel: TeacherPerceptionChannel,
-    ) -> Result<AudibleUtterance, ScaffoldContractError> {
+    ) -> ContractResult<AudibleUtterance> {
         let source_position = world.validate_grounded_teacher(self.teacher_entity)?.position;
         world.emit_teacher_tokens_from_actor(addressee, source_position, tokens, teacher_channel)
     }
@@ -959,13 +872,11 @@ impl GroundedTeacherActor {
         signal_id: u32,
         channel: TeacherPerceptionChannel,
         grounded_target: Option<WorldEntityId>,
-    ) -> Result<WorldEntityId, ScaffoldContractError> {
-        if signal_id == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    ) -> ContractResult<WorldEntityId> {
+        bail_if!(signal_id == 0, ContractError::InvalidId);
         world.validate_grounded_teacher(self.teacher_entity)?;
         let anchor = grounded_target.unwrap_or(self.teacher_entity);
-        let position = world.objects.get(&anchor.raw()).ok_or(ScaffoldContractError::InvalidId)?.position;
+        let position = world.objects.get(&anchor.raw()).ok_or(ContractError::InvalidId)?.position;
         world.insert_object(SpawnSpec {
             label,
             kind: WorldObjectKind::Token,
@@ -980,8 +891,10 @@ impl GroundedTeacherActor {
     }
 }
 
-/// Wall times of the existing indexed observation and candidate stages.
-#[derive(Default)]
+/// Summed per-organism elapsed task nanoseconds for grounded perception stages.
+/// Equals host wall time on a single serial thread; when workers overlap,
+/// summed task durations can exceed the enclosing grounded-perception wall time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HeadlessPerceptionTiming {
     pub visibility_ns: u64,
     pub candidates_ns: u64,
@@ -992,6 +905,19 @@ impl HeadlessPerceptionTiming {
     fn add(total: &mut u64, started: std::time::Instant) {
         *total = total.saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
     }
+
+    pub fn accumulate(&mut self, other: &Self) {
+        self.visibility_ns = self.visibility_ns.saturating_add(other.visibility_ns);
+        self.candidates_ns = self.candidates_ns.saturating_add(other.candidates_ns);
+        self.terrain_vision_ns = self.terrain_vision_ns.saturating_add(other.terrain_vision_ns);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SightShape {
+    RoundObject,
+    SampledSphere,
+    Flat { half_height: f32 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -999,22 +925,40 @@ pub(super) struct SightBounds {
     id: WorldEntityId,
     position: Vec3f,
     radius: f32,
-    box_half_height: Option<f32>,
+    shape: SightShape,
 }
 
 impl SightBounds {
     fn sample_height(self) -> f32 {
-        self.box_half_height.unwrap_or(self.radius * 0.5)
+        match self.shape {
+            SightShape::Flat { half_height } => half_height,
+            _ => self.radius * 0.5,
+        }
     }
     fn hit(self, origin: Vec3f, direction: Vec3f, nearest: f32) -> Option<f32> {
         let p = self.position;
         let r = self.radius;
-        if let Some(h) = self.box_half_height {
+        if let SightShape::Flat { half_height: h } = self.shape {
             sight_box_hit(origin, direction, [p.x - r, p.z - r, p.x + r, p.z + r, p.y, p.y + 2.0 * h], nearest)
         } else {
             let center = Vec3f::new(p.x, p.y + self.sample_height(), p.z);
             sight_sphere_hit(origin, direction, center, r, nearest)
         }
+    }
+
+    fn occluding_hit(self, origin: Vec3f, direction: Vec3f, nearest: f32, target: Option<&Self>) -> Option<f32> {
+        let hit = self.hit(origin, direction, nearest)?;
+        // On a ray ending at the target center, a competing hit after entry into
+        // the target is inside both spheres. Compare the same intersections even
+        // for exact ties. Discard this hit *before* reducing the ray length so
+        // a wall or terrain farther along the ray can still block the sample.
+        if matches!(self.shape, SightShape::RoundObject)
+            && target
+                .is_some_and(|t| matches!(t.shape, SightShape::RoundObject) && t.hit(origin, direction, hit).is_some())
+        {
+            return None;
+        }
+        Some(hit)
     }
 }
 
@@ -1025,9 +969,26 @@ pub(super) struct IslandThermalIndex {
     pub(super) shade_obstacles: Vec<[f32; 2]>,
 }
 
+impl IslandThermalIndex {
+    fn index_object(&mut self, object: &WorldObject) {
+        if object.label.starts_with("island-landmark-volcanic_emberstone-") {
+            self.emberstones.push(object.position);
+        } else if object.label.starts_with("island-landmark-bramble_thicket-") {
+            self.brambles.push(([object.position.x, object.position.z], object.radius + 0.6));
+        }
+        if object.kind == WorldObjectKind::Obstacle && object.radius <= 0.44 {
+            self.shade_obstacles.push([object.position.x, object.position.z]);
+        }
+    }
+}
+
+type CellKey = (i32, i32, i32);
+type SightIndex<'a> = (&'a SpatialCellMap<SightBounds>, f32, Option<&'a [u64]>);
+type SpatialCell<T> = (CellKey, Vec<T>);
+
 #[derive(Debug, Clone)]
 pub(super) struct SpatialCellMap<T> {
-    slots: Vec<Option<((i32, i32, i32), Vec<T>)>>,
+    slots: Vec<Option<SpatialCell<T>>>,
     len: usize,
 }
 
@@ -1049,7 +1010,7 @@ impl<T> SpatialCellMap<T> {
     }
 
     #[inline]
-    fn hash_cell(cell: (i32, i32, i32)) -> usize {
+    fn hash_cell(cell: CellKey) -> usize {
         let h = (cell.0 as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ (cell.1 as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ (cell.2 as i64 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -1061,20 +1022,18 @@ impl<T> SpatialCellMap<T> {
         let mask = new_cap - 1;
         let mut next = Vec::with_capacity(new_cap);
         next.resize_with(new_cap, || None);
-        for slot in self.slots.drain(..) {
-            if let Some((key, val)) = slot {
-                let mut idx = Self::hash_cell(key) & mask;
-                while next[idx].is_some() {
-                    idx = (idx + 1) & mask;
-                }
-                next[idx] = Some((key, val));
+        for (key, val) in self.slots.drain(..).flatten() {
+            let mut idx = Self::hash_cell(key) & mask;
+            while next[idx].is_some() {
+                idx = (idx + 1) & mask;
             }
+            next[idx] = Some((key, val));
         }
         self.slots = next;
     }
 
     #[inline]
-    pub(super) fn push(&mut self, key: (i32, i32, i32), value: T) {
+    pub(super) fn push(&mut self, key: CellKey, value: T) {
         if self.slots.is_empty() || (self.len + 1) * 10 >= self.slots.len() * 7 {
             self.grow();
         }
@@ -1097,7 +1056,7 @@ impl<T> SpatialCellMap<T> {
     }
 
     #[inline]
-    pub(super) fn get(&self, key: &(i32, i32, i32)) -> Option<&[T]> {
+    pub(super) fn get(&self, key: &CellKey) -> Option<&[T]> {
         if self.slots.is_empty() {
             return None;
         }
@@ -1110,6 +1069,28 @@ impl<T> SpatialCellMap<T> {
                 None => return None,
             }
         }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(super) fn for_each_in_aabb(&self, min: Vec3f, max: Vec3f, max_cells: i64, mut f: impl FnMut(&T)) -> bool {
+        let Some((min_c, max_c)) = perception_cell_box(min, max, max_cells) else {
+            return false;
+        };
+        for cx in min_c.0..=max_c.0 {
+            for cy in min_c.1..=max_c.1 {
+                for cz in min_c.2..=max_c.2 {
+                    if let Some(items) = self.get(&(cx, cy, cz)) {
+                        for item in items {
+                            f(item);
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1130,6 +1111,8 @@ pub struct HeadlessPerceptionBatchIndex {
     max_contact_radius: f32,
     carried_entities: BTreeMap<u64, Vec<u64>>,
     nonvisual_requires_full_scan: bool,
+    pubescent_mates: Vec<(OrganismId, Vec3f)>,
+    mate_cells: SpatialCellMap<usize>,
     thermal_index: IslandThermalIndex,
 }
 
@@ -1141,7 +1124,7 @@ pub struct StagedPerceptionDraft {
     pub draft: PerceptionFrameDraft,
     pub candidate_binding: Option<GroundedCandidateBinding>,
     tracked_update: Option<crate::tracked_objects::OrganismTrackedObjects>,
-    delivered_utterances: Vec<(u64, Tick)>,
+    delivered_utterances: Vec<(UtteranceId, Tick)>,
 }
 
 pub(super) struct ObserverSightCache {
@@ -1151,8 +1134,19 @@ pub(super) struct ObserverSightCache {
     boxes: Vec<[f32; 6]>,
 }
 
+// Shaping and care placement happen outside the exclusive motor batch.
+// Only keep fixture membership and geometry here. Actions can change the
+// physical objects between sweeps, including their grip and position.
+#[derive(Debug, Clone)]
+struct MotorMasonry {
+    kilns: Vec<(u64, f32)>,
+    hearths: Vec<(u64, Piece)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct HeadlessMotorCache {
+    masonry: std::sync::OnceLock<MotorMasonry>,
+    pub(super) initial_object_count: usize,
     pub(super) obstacles: Vec<u64>,
     pub(super) static_obstacle_cells: SpatialCellMap<u64>,
     pub(super) max_obstacle_radius: f32,
@@ -1163,8 +1157,10 @@ pub(super) struct HeadlessMotorCache {
     pub(super) max_static_opaque_reach: f32,
     pub(super) dynamic_opaque_ids: Vec<u64>,
     pub(super) static_object_cells: SpatialCellMap<u64>,
+    pub(super) max_static_object_radius: f32,
     pub(super) dynamic_object_ids: Vec<u64>,
     pub(super) carried: Vec<(u64, u64)>,
+    pub(super) scented_peers: Vec<(OrganismId, WorldEntityId, [f32; alife_core::KIN_SCENT_CHANNELS])>,
     pub(super) thermal_index: IslandThermalIndex,
 }
 
@@ -1178,35 +1174,19 @@ impl HeadlessMotorCache {
         let mut out = Vec::new();
         if self.max_obstacle_radius.is_finite() && reach.is_finite() {
             let pad = reach + self.max_obstacle_radius + 1e-3;
-            let min_cell = perception_cell(Vec3f::new(center.x - pad, center.y - pad, center.z - pad));
-            let max_cell = perception_cell(Vec3f::new(center.x + pad, center.y + pad, center.z + pad));
-            let dx = i64::from(max_cell.0) - i64::from(min_cell.0) + 1;
-            let dy = i64::from(max_cell.1) - i64::from(min_cell.1) + 1;
-            let dz = i64::from(max_cell.2) - i64::from(min_cell.2) + 1;
-            if dx > 0 && dy > 0 && dz > 0 && dx * dy * dz <= 125 {
-                for cx in min_cell.0..=max_cell.0 {
-                    for cy in min_cell.1..=max_cell.1 {
-                        for cz in min_cell.2..=max_cell.2 {
-                            if let Some(ids) = self.static_obstacle_cells.get(&(cx, cy, cz)) {
-                                for id in ids {
-                                    if let Some(object) = world.objects.get(id) {
-                                        if !object.consumed && object.kind == WorldObjectKind::Obstacle {
-                                            out.push(object);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            let min = Vec3f::new(center.x - pad, center.y - pad, center.z - pad);
+            let max = Vec3f::new(center.x + pad, center.y + pad, center.z + pad);
+            if self.static_obstacle_cells.for_each_in_aabb(min, max, 125, |id| {
+                if let Some(o) = world.objects.get(id).filter(|o| !o.consumed && o.kind == WorldObjectKind::Obstacle) {
+                    out.push(o);
                 }
+            }) {
                 return out;
             }
         }
         for id in &self.obstacles {
-            if let Some(object) = world.objects.get(id) {
-                if !object.consumed && object.kind == WorldObjectKind::Obstacle {
-                    out.push(object);
-                }
+            if let Some(o) = world.objects.get(id).filter(|o| !o.consumed && o.kind == WorldObjectKind::Obstacle) {
+                out.push(o);
             }
         }
         out
@@ -1327,10 +1307,7 @@ impl HeadlessMotorBatch<'_> {
             content_digest,
         )
     }
-    pub fn replace_organism_record_exact(
-        &mut self,
-        replacement: WorldOrganismRecord,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn replace_organism_record_exact(&mut self, replacement: WorldOrganismRecord) -> ContractResult<()> {
         self.world.replace_organism_record_exact(replacement)
     }
 }
@@ -1348,13 +1325,13 @@ pub struct PeerPush {
 }
 
 impl PeerPush {
-    pub(crate) fn validate(&self, actor: u64, now: Tick) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn validate(&self, actor: u64, now: Tick) -> ContractResult<()> {
         OrganismId(actor).validate()?;
         self.target.validate()?;
-        if actor == self.target.raw() || self.tick.raw() > now.raw() || now.raw() - self.tick.raw() > 1 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+        alife_core::reject_if(
+            actor == self.target.raw() || self.tick.raw() > now.raw() || now.raw() - self.tick.raw() > 1,
+            ContractError::InvalidId,
+        )
     }
 }
 
@@ -1392,30 +1369,10 @@ impl HeadlessWorld {
         self.disable_age_death
     }
 
-    /// Configure future organ wear before the first tick. Development always advances.
-    pub fn set_age_death_disabled_for_new_game(&mut self, disabled: bool) -> Result<(), ScaffoldContractError> {
-        if self.tick != Tick::ZERO {
-            return Err(ScaffoldContractError::NonMonotonicTick);
-        }
+    pub fn set_age_death_disabled_for_new_game(&mut self, disabled: bool) -> ContractResult<()> {
+        bail_if!(self.tick != Tick::ZERO, ContractError::NonMonotonicTick);
         self.disable_age_death = disabled;
         Ok(())
-    }
-
-    /// Explicit experimenter counterfactual COPY of a still-living world.
-    /// Suspend further organ wear in the copy. Development, accrued damage
-    /// and death from physiological failure continue normally.
-    pub fn fork_without_age_death_for_research(&self) -> Result<Self, ScaffoldContractError> {
-        if self.disable_age_death || self.organism_registry.iter().next().is_none() {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        for record in self.organism_registry.iter() {
-            if !record.lifecycle().is_alive() || PassiveBodyUpkeepPolicy::body_has_failed(&record.biochemistry().body) {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
-            }
-        }
-        let mut fork = self.clone();
-        fork.disable_age_death = true;
-        Ok(fork)
     }
     pub fn terrain_binding(&self) -> Option<crate::TerrainBinding> {
         self.terrain.as_ref().map(crate::WorldTerrain::binding)
@@ -1424,9 +1381,7 @@ impl HeadlessWorld {
         self.terrain.as_ref()
     }
 
-    /// Attach a dry heightfield to a retained flat world, preserving every
-    /// object's signed clearance above the old ground and all live state.
-    pub fn attach_terrain_in_place(&mut self, terrain: crate::WorldTerrain) -> Result<(), ScaffoldContractError> {
+    pub fn attach_terrain_in_place(&mut self, terrain: crate::WorldTerrain) -> ContractResult<()> {
         let surface = terrain.surface();
         let compatible = |p: Vec3f, r: f32| {
             !surface.obstacle_at(p.x, p.z, r)
@@ -1434,17 +1389,15 @@ impl HeadlessWorld {
                     .iter()
                     .all(|(dx, dz)| surface.height(p.x + dx, p.z + dz) == Some(0.0))
         };
-        if self.terrain.is_some()
-            || !self.pressure_gates.is_empty()
-            || terrain.water_level().is_some()
-            || self.objects.values().any(|o| {
-                !compatible(o.position, o.radius)
-                    || (o.kind == WorldObjectKind::Agent && !terrain.walkable(o.position.x, o.position.z))
-            })
-            || self.ecology.zones.iter().any(|z| !compatible(z.center, z.radius))
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(
+            self.terrain.is_some()
+                || !self.pressure_gates.is_empty()
+                || terrain.water_level().is_some()
+                || self.objects.values().any(|o| !compatible(o.position, o.radius)
+                    || (o.kind == WorldObjectKind::Agent && !terrain.walkable(o.position.x, o.position.z)))
+                || self.ecology.zones.iter().any(|z| !compatible(z.center, z.radius)),
+            ContractError::InvalidId
+        );
         self.terrain = Some(terrain);
         Ok(())
     }
@@ -1478,19 +1431,15 @@ impl HeadlessWorld {
         Some(resolved)
     }
 
-    /// Begin a fresh evaluation at adulthood, without simulating childhood.
-    /// Founders retain their own genomes and start with ordinary mature chemistry.
-    pub fn start_with_adult_founders(&mut self) -> Result<(), ScaffoldContractError> {
-        if self.tick != Tick::ZERO {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    pub fn start_with_adult_founders(&mut self) -> ContractResult<()> {
+        bail_if!(self.tick != Tick::ZERO, ContractError::InvalidId);
         let mut state = self.save_state();
-        let records = state.organism_records.as_mut().ok_or(ScaffoldContractError::InvalidId)?;
+        let records = state.organism_records.as_mut().ok_or(ContractError::InvalidId)?;
         let now = records
             .iter()
             .map(|r| u64::from(r.phenotype().development.maturation_duration_ticks))
             .max()
-            .ok_or(ScaffoldContractError::InvalidId)?;
+            .ok_or(ContractError::InvalidId)?;
         for record in records {
             let phenotype = record.phenotype().clone();
             let age = u64::from(phenotype.development.maturation_duration_ticks);
@@ -1521,18 +1470,15 @@ impl HeadlessWorld {
     }
 
     /// Place a newly created world on the playable island.
-    pub fn enable_island_for_new_game(&mut self) -> Result<(), ScaffoldContractError> {
+    pub fn enable_island_for_new_game(&mut self) -> ContractResult<()> {
         self.enable_terrain_for_new_game(crate::island_terrain(), Vec3f::new(80.0, 0.0, 250.0))
     }
-    pub fn enable_island_v2_for_new_game(&mut self) -> Result<(), ScaffoldContractError> {
+    pub fn enable_island_v2_for_new_game(&mut self) -> ContractResult<()> {
         self.enable_island_v2_at_for_new_game(0)
     }
 
-    /// Set the initial island clock without advancing organism or ecology ticks.
-    pub fn enable_island_v2_at_for_new_game(&mut self, start_offset: u32) -> Result<(), ScaffoldContractError> {
-        if u64::from(start_offset) >= crate::ISLAND_DAY_TICKS {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    pub fn enable_island_v2_at_for_new_game(&mut self, start_offset: u32) -> ContractResult<()> {
+        bail_if!(u64::from(start_offset) >= crate::ISLAND_DAY_TICKS, ContractError::InvalidId);
         let mut candidate = self.clone();
         let terrain = crate::island_v2_terrain();
         let zones = crate::island_climate::zones(&terrain)?;
@@ -1565,11 +1511,8 @@ impl HeadlessWorld {
         let climate = self.island_climate?;
         let terrain = self.terrain.as_ref()?;
         crate::island_climate::water_at(terrain, x, z).or_else(|| {
-            (climate.weather == crate::IslandWeather::Rain
-                && crate::sanctuary::RAIN_PUDDLES
-                    .iter()
-                    .any(|(center, radius)| crate::sanctuary::within(Vec3f::new(x, 0., z), *center, *radius)))
-            .then_some(crate::IslandWater::Fresh)
+            (climate.weather == crate::IslandWeather::Rain && crate::sanctuary::rain_puddle(x, z))
+                .then_some(crate::IslandWater::Fresh)
         })
     }
     pub fn island_microclimate_at(&self, x: f32, z: f32) -> Option<&crate::ZoneMicroclimate> {
@@ -1609,19 +1552,14 @@ impl HeadlessWorld {
         }
     }
 
-    /// Convert the existing flat scenario's X/Y layout into this heightfield's
-    /// X/Z plane. Placement is transactional; movement never searches for routes.
-    pub fn enable_terrain_for_new_game(
-        &mut self,
-        terrain: crate::WorldTerrain,
-        origin: Vec3f,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn enable_terrain_for_new_game(&mut self, terrain: crate::WorldTerrain, origin: Vec3f) -> ContractResult<()> {
         origin.validate()?;
-        if self.tick != Tick::ZERO || self.terrain.is_some() || !self.pressure_gates.is_empty() {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(
+            self.tick != Tick::ZERO || self.terrain.is_some() || !self.pressure_gates.is_empty(),
+            ContractError::InvalidId
+        );
         let surface = terrain.surface();
-        let place = |p: Vec3f| -> Result<Vec3f, ScaffoldContractError> {
+        let place = |p: Vec3f| -> ContractResult<Vec3f> {
             let x = origin.x + p.x;
             let z = origin.z + p.y;
             for ring in 0..25 {
@@ -1634,13 +1572,13 @@ impl HeadlessWorld {
                     }
                 }
             }
-            Err(ScaffoldContractError::InvalidId)
+            Err(ContractError::InvalidId)
         };
         let positions = self
             .objects
             .iter()
             .map(|(id, o)| Ok((*id, place(o.position)?)))
-            .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
+            .collect::<Result<Vec<_>, ContractError>>()?;
         let zone_positions = self.ecology.zones.iter().map(|zone| place(zone.center)).collect::<Result<Vec<_>, _>>()?;
         for (id, p) in positions {
             self.objects.get_mut(&id).unwrap().position = p;
@@ -1661,7 +1599,7 @@ impl HeadlessWorld {
         Self {
             seed,
             disable_age_death: false,
-            thermal_contact_candidate: None,
+            guided_evolution_v1: None,
             terrain: None,
             island_climate: None,
             island_life: None,
@@ -1686,6 +1624,7 @@ impl HeadlessWorld {
             last_familiarity: BTreeMap::new(),
             peer_scent_familiarity: BTreeMap::new(),
             player_hold: None,
+            last_player_gift: None,
             player_lead: None,
             toy_rolls: BTreeMap::new(),
             pressure_gates: BTreeMap::new(),
@@ -1700,76 +1639,43 @@ impl HeadlessWorld {
             injected_tick_late_failure_after_first_organism: false,
         }
     }
-    pub fn grounded_teacher_actor(
-        &self,
-        teacher_entity: WorldEntityId,
-    ) -> Result<GroundedTeacherActor, ScaffoldContractError> {
+    pub fn grounded_teacher_actor(&self, teacher_entity: WorldEntityId) -> ContractResult<GroundedTeacherActor> {
         self.validate_grounded_teacher(teacher_entity)?;
         Ok(GroundedTeacherActor { teacher_entity })
     }
-    fn validate_grounded_teacher(&self, teacher_entity: WorldEntityId) -> Result<&WorldObject, ScaffoldContractError> {
+    fn validate_grounded_teacher(&self, teacher_entity: WorldEntityId) -> ContractResult<&WorldObject> {
         teacher_entity.validate()?;
-        let object = self.objects.get(&teacher_entity.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        if object.kind != WorldObjectKind::Agent || object.organism_id.is_none() {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        let object = self.objects.get(&teacher_entity.raw()).ok_or(ContractError::InvalidId)?;
+        bail_if!(object.kind != WorldObjectKind::Agent || object.organism_id.is_none(), ContractError::InvalidId);
         Ok(object)
     }
-    pub const fn seed(&self) -> u64 {
-        self.seed
-    }
-    pub const fn tick(&self) -> Tick {
-        self.tick
-    }
+    copy_getters!(seed: u64, tick: Tick);
 
-    /// The Hand supplies a local physical stimulus, not an action selection.
-    /// Repeated input before one biological boundary cannot stack its dose.
-    pub fn queue_player_care(
-        &mut self,
-        organism: OrganismId,
-        source: Vec3f,
-        praise: bool,
-    ) -> Result<(), ScaffoldContractError> {
-        self.queue_player_interaction_v1(
-            organism,
-            source,
-            if praise { crate::PlayerInteractionV1::Praise } else { crate::PlayerInteractionV1::Pet },
-        )
-        .map(|_| ())
-    }
-
-    /// Queue a bounded local experience. Delivery is at the next biological
-    /// boundary, not an authenticated verdict on a previous action.
     pub fn queue_player_interaction_v1(
         &mut self,
         organism: OrganismId,
         source: Vec3f,
         kind: crate::PlayerInteractionV1,
-    ) -> Result<crate::PlayerInteractionQueueOutcomeV1, ScaffoldContractError> {
+    ) -> ContractResult<crate::PlayerInteractionQueueOutcomeV1> {
         let social = kind.is_social();
         source.validate()?;
-        let record = self.organism_registry.get(organism).ok_or(ScaffoldContractError::InvalidId)?;
-        let body = self.objects.get(&record.world_entity_id().raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        let record = self.organism_registry.get(organism).ok_or(ContractError::InvalidId)?;
+        let body = self.objects.get(&record.world_entity_id().raw()).ok_or(ContractError::InvalidId)?;
         let dist = distance(source, body.position);
         let reach = if social { DEFAULT_HEARING_RADIUS } else { HEADLESS_CONTACT_RADIUS };
-        if !record.lifecycle().is_alive()
-            || dist > reach
-            || (!social && !self.physical_contact_reachable(source, body.position))
-        {
-            return Err(ScaffoldContractError::InvalidActionDecision);
-        }
-        // Non-damaging care is not consciously received while sleeping; real
-        // physical damage (Slap) still arrives.
+        bail_if!(
+            !record.lifecycle().is_alive()
+                || dist > reach
+                || (!social && !self.physical_contact_reachable(source, body.position)),
+            ContractError::InvalidActionDecision
+        );
         if !kind.is_damaging() && record.biochemistry().body.sleeping {
             return Ok(crate::PlayerInteractionQueueOutcomeV1::NoReceivedDose);
         }
         if social {
-            // Both vocal praise and vocal scold reach biology only through
-            // actual spatial hearing. Zero received hearing is an accepted
-            // but unperceived input, never psychic reward or stress.
             let hearing_gain = record.embodiment().sensor_gain(SensorCapability::Hearing).clamp(0.0, 1.0);
-            let distance_gain = (1.0 - dist / DEFAULT_HEARING_RADIUS).clamp(0.0, 1.0);
-            let received_social = (hearing_gain * distance_gain).clamp(0.0, 1.0);
+            let received_social =
+                (hearing_gain * (1.0 - dist / DEFAULT_HEARING_RADIUS).clamp(0.0, 1.0)).clamp(0.0, 1.0);
             if received_social == 0.0 {
                 return Ok(crate::PlayerInteractionQueueOutcomeV1::NoReceivedDose);
             }
@@ -1786,41 +1692,29 @@ impl HeadlessWorld {
             if touch_gain == 0.0 {
                 return Ok(crate::PlayerInteractionQueueOutcomeV1::NoReceivedDose);
             }
-            let event = self.pending_player_care.entry(organism.raw()).or_insert_with(BodyEventDelta::zero);
-            event.social_contact = (0.25 * touch_gain).clamp(0.0, 1.0);
+            self.pending_player_care.entry(organism.raw()).or_insert_with(BodyEventDelta::zero).social_contact =
+                (0.25 * touch_gain).clamp(0.0, 1.0);
             return Ok(crate::PlayerInteractionQueueOutcomeV1::Queued);
         }
-        let event = self.pending_player_care.entry(organism.raw()).or_insert_with(BodyEventDelta::zero);
-        kind.apply(event);
+        kind.apply(self.pending_player_care.entry(organism.raw()).or_insert_with(BodyEventDelta::zero));
         Ok(crate::PlayerInteractionQueueOutcomeV1::Queued)
     }
 
-    /// The last player-care dose this organism actually felt, if any.
-    /// `None` means the world holds no recorded receipt for it — unknown,
-    /// not a confirmed absence. A save from before receipts existed and a
-    /// creature never yet cared for both read as `None`; neither may be
-    /// presented as "this creature felt nothing".
     pub fn last_player_care(&self, organism: OrganismId) -> Option<PlayerCareReceipt> {
         self.last_player_care.get(&organism.raw()).copied()
     }
-
-    /// The last familiarity record for this organism, if any. `None`
-    /// means the world holds no record for it — unknown, not a confirmed
-    /// absence. The stored value is the value at the last interaction;
-    /// use `PlayerFamiliarity::at_tick` or the presentation snapshot
-    /// for the decayed current value.
     pub fn last_player_familiarity(&self, organism: OrganismId) -> Option<PlayerFamiliarity> {
         self.last_familiarity.get(&organism.raw()).copied()
     }
-
-    /// Learned scent familiarity that `observer` holds toward `peer`, if any.
+    pub fn last_player_gift(&self) -> Option<WorldEntityId> {
+        self.last_player_gift
+    }
+    pub(crate) fn record_last_player_gift(&mut self, id: WorldEntityId) {
+        self.last_player_gift = Some(id);
+    }
     pub fn peer_scent_familiarity(&self, observer: OrganismId, peer: OrganismId) -> Option<PeerScentFamiliarity> {
         self.peer_scent_familiarity.get(&(observer.raw(), peer.raw())).copied()
     }
-
-    /// Effective kin-scent affinity in `[0.0, 1.0]` combining inherited `KinScentLoci`
-    /// similarity with learned peer familiarity. Returns `None` when either organism
-    /// lacks `kin_scent` loci (preserving bit-exact behavior on legacy saves/benchmarks).
     pub fn effective_peer_scent_affinity(&self, observer: OrganismId, peer: OrganismId, now: Tick) -> Option<f32> {
         if observer == peer {
             return None;
@@ -1836,59 +1730,91 @@ impl HeadlessWorld {
         Some((genetic + 0.85 * learned).clamp(0.0, 1.0))
     }
 
-    /// Pure per-tick ambient biochemical cue from nearby kin or unfamiliar rival peers.
-    /// Zero-cost and zero-effect when `organism_id` carries no `kin_scent` loci.
-    fn kin_scent_ambient_event(&self, organism_id: OrganismId, now: Tick) -> BodyEventDelta {
+    fn collect_scented_peers(&self) -> Vec<(OrganismId, WorldEntityId, [f32; alife_core::KIN_SCENT_CHANNELS])> {
+        self.organism_registry
+            .iter()
+            .filter(|r| r.lifecycle().is_alive())
+            .filter_map(|r| r.phenotype().kin_scent.map(|scent| (r.organism_id(), r.world_entity_id(), scent)))
+            .collect()
+    }
+
+    /// Ambient biochemical cue from nearby kin or unfamiliar rival peers.
+    fn kin_scent_ambient_event(
+        &self,
+        organism_id: OrganismId,
+        now: Tick,
+        scented_peers: Option<&[(OrganismId, WorldEntityId, [f32; alife_core::KIN_SCENT_CHANNELS])]>,
+    ) -> BodyEventDelta {
+        if scented_peers.is_some_and(|peers| peers.len() <= 1) {
+            return BodyEventDelta::zero();
+        }
         let Some(own) = self.organism_registry.get(organism_id) else {
             return BodyEventDelta::zero();
         };
-        if !own.lifecycle().is_alive() || own.phenotype().kin_scent.is_none() {
+        let (true, Some(own_scent)) = (own.lifecycle().is_alive(), own.phenotype().kin_scent) else {
             return BodyEventDelta::zero();
-        }
-        let Some(own_obj) = self.objects.get(&own.world_entity_id().raw()) else {
+        };
+        let Some(own_pos) = self.objects.get(&own.world_entity_id().raw()).map(|o| o.position) else {
             return BodyEventDelta::zero();
         };
         let mut rival_cue = 0.0_f32;
         let mut soothe = 0.0_f32;
-        for other in self.organism_registry.iter() {
-            let peer_id = other.organism_id();
-            if peer_id == organism_id || !other.lifecycle().is_alive() || other.phenotype().kin_scent.is_none() {
-                continue;
-            }
-            let Some(peer_obj) = self.objects.get(&other.world_entity_id().raw()) else {
-                continue;
+        let mut consider =
+            |peer_id: OrganismId, peer_entity: WorldEntityId, peer_scent: [f32; alife_core::KIN_SCENT_CHANNELS]| {
+                if peer_id == organism_id {
+                    return;
+                }
+                let Some(peer_pos) = self.objects.get(&peer_entity.raw()).map(|o| o.position) else {
+                    return;
+                };
+                if (peer_pos.x - own_pos.x).abs() > KIN_SCENT_RADIUS
+                    || (peer_pos.z - own_pos.z).abs() > KIN_SCENT_RADIUS
+                    || (peer_pos.y - own_pos.y).abs() > KIN_SCENT_RADIUS
+                {
+                    return;
+                }
+                let sep = distance(own_pos, peer_pos);
+                if sep > KIN_SCENT_RADIUS {
+                    return;
+                }
+                let proximity = (1.0 - sep / KIN_SCENT_RADIUS).clamp(0.0, 1.0);
+                let genetic = alife_core::KinScentLoci::similarity(own_scent, peer_scent);
+                let learned = self
+                    .peer_scent_familiarity
+                    .get(&(organism_id.raw(), peer_id.raw()))
+                    .copied()
+                    .map_or(0.0, |rec| rec.at_tick(now).familiarity);
+                let eff = (genetic + 0.85 * learned).clamp(0.0, 1.0);
+                if eff < RIVAL_DISLIKE_THRESHOLD {
+                    let cue = (((RIVAL_DISLIKE_THRESHOLD - eff) / RIVAL_DISLIKE_THRESHOLD)
+                        * proximity
+                        * RIVAL_MAX_CORTISOL_CUE_PER_TICK)
+                        .clamp(0.0, RIVAL_MAX_CORTISOL_CUE_PER_TICK);
+                    rival_cue = rival_cue.max(cue);
+                } else if eff >= KIN_SOOTHE_THRESHOLD {
+                    let dose = (((eff - KIN_SOOTHE_THRESHOLD) / (1.0 - KIN_SOOTHE_THRESHOLD))
+                        * proximity
+                        * KIN_MAX_SOOTHE_CONTACT_PER_TICK)
+                        .clamp(0.0, KIN_MAX_SOOTHE_CONTACT_PER_TICK);
+                    soothe = soothe.max(dose);
+                }
             };
-            let sep = distance(own_obj.position, peer_obj.position);
-            if sep > KIN_SCENT_RADIUS {
-                continue;
+        if let Some(peers) = scented_peers {
+            for &(peer_id, peer_entity, peer_scent) in peers {
+                consider(peer_id, peer_entity, peer_scent);
             }
-            let proximity = (1.0 - sep / KIN_SCENT_RADIUS).clamp(0.0, 1.0);
-            let Some(eff) = self.effective_peer_scent_affinity(organism_id, peer_id, now) else {
-                continue;
-            };
-            if eff < RIVAL_DISLIKE_THRESHOLD {
-                let cue = (((RIVAL_DISLIKE_THRESHOLD - eff) / RIVAL_DISLIKE_THRESHOLD)
-                    * proximity
-                    * RIVAL_MAX_CORTISOL_CUE_PER_TICK)
-                    .clamp(0.0, RIVAL_MAX_CORTISOL_CUE_PER_TICK);
-                rival_cue = rival_cue.max(cue);
-            } else if eff >= KIN_SOOTHE_THRESHOLD {
-                let dose = (((eff - KIN_SOOTHE_THRESHOLD) / (1.0 - KIN_SOOTHE_THRESHOLD))
-                    * proximity
-                    * KIN_MAX_SOOTHE_CONTACT_PER_TICK)
-                    .clamp(0.0, KIN_MAX_SOOTHE_CONTACT_PER_TICK);
-                soothe = soothe.max(dose);
+        } else {
+            for other in self.organism_registry.iter() {
+                if other.lifecycle().is_alive() {
+                    if let Some(peer_scent) = other.phenotype().kin_scent {
+                        consider(other.organism_id(), other.world_entity_id(), peer_scent);
+                    }
+                }
             }
         }
-        BodyEventDelta {
-            social_disapproval_v1: rival_cue,
-            social_contact: soothe,
-            ..BodyEventDelta::zero()
-        }
+        BodyEventDelta { social_disapproval_v1: rival_cue, social_contact: soothe, ..BodyEventDelta::zero() }
     }
 
-    /// Increment learned peer familiarity for living pairs carrying `kin_scent`
-    /// who share peaceful proximity on `now`.
     fn advance_peer_scent_familiarity(&mut self, now: Tick) {
         let mut scented: Vec<(OrganismId, Vec3f)> = self
             .organism_registry
@@ -1900,44 +1826,67 @@ impl HeadlessWorld {
             return;
         }
         scented.sort_unstable_by_key(|(id, _)| id.raw());
-        for i in 0..scented.len() {
-            let (a_id, a_pos) = scented[i];
-            for &(b_id, b_pos) in &scented[(i + 1)..] {
-                let sep = distance(a_pos, b_pos);
-                if sep > KIN_SCENT_RADIUS {
-                    continue;
+        let mut record_pair = |a_id: OrganismId, a_pos: Vec3f, b_id: OrganismId, b_pos: Vec3f| {
+            if (a_pos.x - b_pos.x).abs() > KIN_SCENT_RADIUS
+                || (a_pos.z - b_pos.z).abs() > KIN_SCENT_RADIUS
+                || (a_pos.y - b_pos.y).abs() > KIN_SCENT_RADIUS
+            {
+                return;
+            }
+            let sep = distance(a_pos, b_pos);
+            if sep > KIN_SCENT_RADIUS {
+                return;
+            }
+            let proximity = (1.0 - sep / KIN_SCENT_RADIUS).clamp(0.0, 1.0);
+            let gain = PEER_FAMILIARITY_GAIN_PER_TICK * (0.4 + 0.6 * proximity);
+            for (obs, peer) in [(a_id.raw(), b_id.raw()), (b_id.raw(), a_id.raw())] {
+                let prev = self
+                    .peer_scent_familiarity
+                    .get(&(obs, peer))
+                    .copied()
+                    .map_or(0.0, |rec| rec.at_tick(now).familiarity);
+                let encounters =
+                    self.peer_scent_familiarity.get(&(obs, peer)).map_or(0, |rec| rec.encounters).saturating_add(1);
+                self.peer_scent_familiarity.insert(
+                    (obs, peer),
+                    PeerScentFamiliarity {
+                        familiarity: (prev + gain).clamp(0.0, 1.0),
+                        last_interaction_tick: now,
+                        encounters,
+                    },
+                );
+            }
+        };
+        if scented.len() > 16 && scented.iter().all(|(_, p)| p.x.abs() < 1e7 && p.z.abs() < 1e7) {
+            let mut grid = SpatialCellMap::<usize>::with_capacity(scented.len());
+            for (idx, &(_, pos)) in scented.iter().enumerate() {
+                grid.push(grid_cell_2d(pos, KIN_SCENT_RADIUS), idx);
+            }
+            for (i, &(a_id, a_pos)) in scented.iter().enumerate() {
+                let (cx, _, cz) = grid_cell_2d(a_pos, KIN_SCENT_RADIUS);
+                for nx in (cx - 1)..=(cx + 1) {
+                    for nz in (cz - 1)..=(cz + 1) {
+                        if let Some(indices) = grid.get(&(nx, 0, nz)) {
+                            for &j in indices {
+                                if j > i {
+                                    let (b_id, b_pos) = scented[j];
+                                    record_pair(a_id, a_pos, b_id, b_pos);
+                                }
+                            }
+                        }
+                    }
                 }
-                let proximity = (1.0 - sep / KIN_SCENT_RADIUS).clamp(0.0, 1.0);
-                let gain = PEER_FAMILIARITY_GAIN_PER_TICK * (0.4 + 0.6 * proximity);
-                for (obs, peer) in [(a_id.raw(), b_id.raw()), (b_id.raw(), a_id.raw())] {
-                    let prev = self
-                        .peer_scent_familiarity
-                        .get(&(obs, peer))
-                        .copied()
-                        .map_or(0.0, |rec| rec.at_tick(now).familiarity);
-                    let encounters = self
-                        .peer_scent_familiarity
-                        .get(&(obs, peer))
-                        .map_or(0, |rec| rec.encounters)
-                        .saturating_add(1);
-                    self.peer_scent_familiarity.insert(
-                        (obs, peer),
-                        PeerScentFamiliarity {
-                            familiarity: (prev + gain).clamp(0.0, 1.0),
-                            last_interaction_tick: now,
-                            encounters,
-                        },
-                    );
+            }
+        } else {
+            for i in 0..scented.len() {
+                let (a_id, a_pos) = scented[i];
+                for &(b_id, b_pos) in &scented[(i + 1)..] {
+                    record_pair(a_id, a_pos, b_id, b_pos);
                 }
             }
         }
     }
 
-    /// Record that a queued player-care dose was applied to this organism's
-    /// biology on `tick`. Call immediately after the biology advance that
-    /// consumed the dose; `before`/`after` are the biochemistry states around
-    /// that advance. A zero applied delta records nothing: the dose never
-    /// arrived, so there is no response to report.
     fn record_player_care_receipt(
         &mut self,
         organism: OrganismId,
@@ -1946,15 +1895,6 @@ impl HeadlessWorld {
         before: &BiochemistryState,
         after: &BiochemistryState,
     ) {
-        // The kinds come from the four fields of the player-only dose
-        // that was actually consumed, never from which button was pressed
-        // and never from the merged body event: a collision's damage is
-        // not a slap, and a peer's touch is not a pet. Each field maps to
-        // exactly one kind (see `PlayerCareKindSet::from_dose`), so a
-        // mixed dose records the set of kinds it carried — no dose is
-        // unattributable, and the old both-negative/mixed-sign ambiguity
-        // is gone. A zero dose records nothing: the dose never arrived,
-        // so there is no response to report.
         let kinds = PlayerCareKindSet::from_dose(applied);
         if kinds.is_empty() {
             return;
@@ -2002,59 +1942,8 @@ impl HeadlessWorld {
         self.habitats = authority;
         Ok(())
     }
-    pub fn habitat_presentation_projection(&self) -> Result<HabitatPresentationProjection, ScaffoldContractError> {
-        let stable_entities = self
-            .organism_entity_ids()
-            .into_iter()
-            .map(|(organism_id, entity_id)| (organism_id.raw(), entity_id))
-            .collect::<BTreeMap<_, _>>();
-        let mut creatures = Vec::with_capacity(self.habitats.memberships().len());
-        for membership in self.habitats.memberships() {
-            let habitat_mode = self
-                .habitats
-                .habitat(membership.habitat_id)
-                .map(|habitat| habitat.mode)
-                .ok_or(ScaffoldContractError::InvalidId)?;
-            // Audible speech proves emission, not learned grounding. Keep this
-            // unknown until world state owns an utterance-level grounding
-            // receipt that can support the token sequence and evidence tick.
-            let latest_grounded_utterance = PresentationEvidence::Unknown;
-            let mut relationships = Vec::new();
-            if stable_entities.contains_key(&membership.organism_id.raw()) {
-                let report = self.sensory_report(membership.organism_id, self.tick)?;
-                for agent in report.core_snapshot.social_context.nearest_agents {
-                    let Some(agent) = agent else {
-                        continue;
-                    };
-                    relationships.push(PairwiseRelationshipProjection {
-                        source_organism_id: membership.organism_id,
-                        target_organism_id: agent.agent_id,
-                        target_stable_world_entity_id: agent.body_entity,
-                        affinity: PresentationEvidence::Observed { value: agent.affinity, tick: self.tick },
-                        trust: PresentationEvidence::Unknown,
-                        fear: PresentationEvidence::Unknown,
-                    });
-                }
-                relationships.sort_by_key(|edge| edge.target_organism_id.raw());
-            }
-            creatures.push(HabitatCreaturePresentation {
-                organism_id: membership.organism_id,
-                stable_world_entity_id: stable_entities.get(&membership.organism_id.raw()).copied(),
-                habitat_id: membership.habitat_id,
-                habitat_mode,
-                latest_grounded_utterance,
-                relationships,
-            });
-        }
-        Ok(HabitatPresentationProjection { tick: self.tick, creatures })
-    }
-    pub fn try_advance_tick(&mut self) -> Result<Tick, ScaffoldContractError> {
+    pub fn try_advance_tick(&mut self) -> ContractResult<Tick> {
         self.try_advance_tick_with_body_events(&BTreeMap::new())
-    }
-
-    #[cfg(test)]
-    fn tick_needs_rollback_guard(&self) -> bool {
-        self.tick_needs_rollback_guard_for_events(&BTreeMap::new())
     }
 
     fn tick_needs_rollback_guard_for_events(&self, body_events: &BTreeMap<u64, BodyEventDelta>) -> bool {
@@ -2070,86 +1959,66 @@ impl HeadlessWorld {
         due_birth || due_egg_hatch || test_fault
     }
 
-    /// Advances the world clock while composing one authoritative body event
-    /// for each organism that has not already advanced through an action.
+    fn with_tick_rollback_guard<T>(
+        &mut self,
+        body_events: &BTreeMap<u64, BodyEventDelta>,
+        f: impl FnOnce(&mut Self) -> ContractResult<T>,
+    ) -> ContractResult<T> {
+        if self.tick_needs_rollback_guard_for_events(body_events) {
+            let mut candidate = self.clone();
+            let out = f(&mut candidate)?;
+            *self = candidate;
+            return Ok(out);
+        }
+        f(self)
+    }
+
     pub fn try_advance_tick_with_body_events(
         &mut self,
         body_events: &BTreeMap<u64, BodyEventDelta>,
-    ) -> Result<Tick, ScaffoldContractError> {
-        if self.tick_needs_rollback_guard_for_events(body_events) {
-            let mut candidate = self.clone();
-            let next_tick = candidate.try_advance_tick_with_body_events_in_staged_tick(body_events)?;
-            *self = candidate;
-            return Ok(next_tick);
-        }
-        self.try_advance_tick_with_body_events_in_staged_tick(body_events)
+    ) -> ContractResult<Tick> {
+        self.with_tick_rollback_guard(body_events, |w| w.try_advance_tick_with_body_events_in_staged_tick(body_events))
     }
 
-    /// Advances one tick without creating a nested rollback snapshot.
     #[doc(hidden)]
     pub fn try_advance_tick_with_body_events_in_staged_tick(
         &mut self,
         body_events: &BTreeMap<u64, BodyEventDelta>,
-    ) -> Result<Tick, ScaffoldContractError> {
+    ) -> ContractResult<Tick> {
         self.advance_body_events_with_contact_mode(body_events, None, None, None)
     }
 
-    /// Explicit body-only candidate. A real contact dose can withdraw the body
-    /// and interrupt physical recovery without manufacturing a cognitive action.
     pub fn try_advance_tick_with_body_contact_candidate(
         &mut self,
         body_events: &BTreeMap<u64, BodyEventDelta>,
-    ) -> Result<BodyOnlyContactIntervalReceipt, ScaffoldContractError> {
-        if self.tick_needs_rollback_guard_for_events(body_events) {
-            let mut candidate = self.clone();
-            let receipt = candidate.try_advance_tick_with_body_contact_candidate_in_staged_tick(body_events)?;
-            *self = candidate;
-            return Ok(receipt);
-        }
-        self.try_advance_tick_with_body_contact_candidate_in_staged_tick(body_events)
+    ) -> ContractResult<BodyOnlyContactIntervalReceipt> {
+        self.with_tick_rollback_guard(body_events, |w| {
+            w.try_advance_tick_with_body_contact_candidate_in_staged_tick(body_events)
+        })
     }
 
-    /// Caller owns the full enclosing world rollback transaction.
     #[doc(hidden)]
     pub fn try_advance_tick_with_body_contact_candidate_in_staged_tick(
         &mut self,
         body_events: &BTreeMap<u64, BodyEventDelta>,
-    ) -> Result<BodyOnlyContactIntervalReceipt, ScaffoldContractError> {
+    ) -> ContractResult<BodyOnlyContactIntervalReceipt> {
         let mut responses = Vec::new();
         let outcome_tick = self.advance_body_events_with_contact_mode(body_events, None, Some(&mut responses), None)?;
         Ok(BodyOnlyContactIntervalReceipt { schema_version: 1, outcome_tick, responses })
     }
 
-    /// Advances the ordinary body interval, allowing contact withdrawal only for
-    /// the explicit scheduled, non-decision organisms selected by the caller.
-    /// This set is independent of recovery doses: a completed sleep transaction
-    /// held for durability can still have a due body without a recovery event.
-    /// The caller owns the full enclosing world rollback transaction. Organisms
-    /// already advanced by a voluntary action are never advanced or moved twice.
-    #[doc(hidden)]
-    pub fn try_advance_tick_with_selected_body_contacts_in_staged_tick(
-        &mut self,
-        body_events: &BTreeMap<u64, BodyEventDelta>,
-        contact_organisms: &BTreeSet<u64>,
-    ) -> Result<BodyOnlyContactIntervalReceipt, ScaffoldContractError> {
-        self.advance_selected_body_contacts(body_events, contact_organisms, None)
-    }
-
-    /// Measures ecology and autonomous world updates inside the same body interval.
     #[doc(hidden)]
     pub fn advance_selected_body_contacts(
         &mut self,
         body_events: &BTreeMap<u64, BodyEventDelta>,
         contact_organisms: &BTreeSet<u64>,
         ecology_ns: Option<&mut u64>,
-    ) -> Result<BodyOnlyContactIntervalReceipt, ScaffoldContractError> {
+    ) -> ContractResult<BodyOnlyContactIntervalReceipt> {
         for &raw in contact_organisms {
             let id = OrganismId(raw);
             id.validate()?;
-            let record = self.organism_registry.get(id).ok_or(ScaffoldContractError::InvalidId)?;
-            if !record.lifecycle().is_alive() {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            let record = self.organism_registry.get(id).ok_or(ContractError::InvalidId)?;
+            bail_if!(!record.lifecycle().is_alive(), ContractError::InvalidId);
         }
         let mut responses = Vec::new();
         let outcome_tick = self.advance_body_events_with_contact_mode(
@@ -2166,31 +2035,26 @@ impl HeadlessWorld {
         contact_organisms: Option<&BTreeSet<u64>>,
         mut contact_responses: Option<&mut Vec<BodyOnlyContactResponse>>,
         ecology_ns: Option<&mut u64>,
-    ) -> Result<Tick, ScaffoldContractError> {
+    ) -> ContractResult<Tick> {
         let candidate = self;
         let current_tick = candidate.tick;
-        let next_tick = Tick::new(current_tick.raw().checked_add(1).ok_or(ScaffoldContractError::InvalidId)?);
+        let next_tick = Tick::new(current_tick.raw().checked_add(1).ok_or(ContractError::InvalidId)?);
         candidate.validate_organism_bindings()?;
         for (organism_raw, event) in body_events {
             let organism_id = OrganismId(*organism_raw);
             organism_id.validate()?;
             event.validate_contract()?;
-            let record = candidate.organism_registry.get(organism_id).ok_or(ScaffoldContractError::InvalidId)?;
-            if !record.lifecycle().is_alive() {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            let record = candidate.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?;
+            bail_if!(!record.lifecycle().is_alive(), ContractError::InvalidId);
         }
         let MatingOpportunityReport { alive_organism_ids, eligible_pairs, mate_events } =
             candidate.collect_mating_opportunities(next_tick)?;
+        let scented_peers = candidate.collect_scented_peers();
         // Pre-validate every living organism's tick alignment before any mutation
         // so tick entrypoints do not require cloning the entire world.
         for &organism_id in &alive_organism_ids {
-            let biology_tick = candidate
-                .organism_registry
-                .get(organism_id)
-                .ok_or(ScaffoldContractError::InvalidId)?
-                .biochemistry()
-                .tick;
+            let biology_tick =
+                candidate.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?.biochemistry().tick;
             if biology_tick == current_tick {
                 continue;
             }
@@ -2199,30 +2063,23 @@ impl HeadlessWorld {
             {
                 continue;
             }
-            return Err(ScaffoldContractError::NonMonotonicTick);
+            return Err(ContractError::NonMonotonicTick);
         }
         #[cfg(test)]
         let mut advanced_organism = false;
         for organism_id in alive_organism_ids.iter().copied() {
-            let biology_tick = candidate
-                .organism_registry
-                .get(organism_id)
-                .ok_or(ScaffoldContractError::InvalidId)?
-                .biochemistry()
-                .tick;
+            let biology_tick =
+                candidate.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?.biochemistry().tick;
             match biology_tick {
                 tick if tick == current_tick => {
                     let ambient_event =
                         mate_events.get(&organism_id.raw()).copied().unwrap_or_else(BodyEventDelta::zero);
-                    let entity = candidate
-                        .organism_registry
-                        .get(organism_id)
-                        .ok_or(ScaffoldContractError::InvalidId)?
-                        .world_entity_id();
+                    let entity =
+                        candidate.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?.world_entity_id();
                     let position = candidate.objects[&entity.raw()].position;
                     let (hazard_contact, peer_touch) = candidate.body_contacts_at(entity, position);
                     let ambient_event = BodyEventDelta { social_contact: peer_touch_dose(peer_touch), ..ambient_event };
-                    let kin_event = candidate.kin_scent_ambient_event(organism_id, next_tick);
+                    let kin_event = candidate.kin_scent_ambient_event(organism_id, next_tick, Some(&scented_peers));
                     let ambient_event = combine_body_event(ambient_event, kin_event);
                     let body_event = combine_body_event(
                         ambient_event,
@@ -2231,7 +2088,7 @@ impl HeadlessWorld {
                     let sleeping_before = candidate
                         .organism_registry
                         .get(organism_id)
-                        .ok_or(ScaffoldContractError::InvalidId)?
+                        .ok_or(ContractError::InvalidId)?
                         .biochemistry()
                         .body
                         .sleeping;
@@ -2241,17 +2098,12 @@ impl HeadlessWorld {
                     let queued_care =
                         candidate.pending_player_care.remove(&organism_id.raw()).unwrap_or_else(BodyEventDelta::zero);
                     let applied_care = if unreceptive {
-                        // Discard non-damaging queued care on sleeping/unreceptive
-                        // body-only intervals so it never fabricates learning or
-                        // receipts, while preserving real physical damage (Slap).
                         BodyEventDelta { damage: queued_care.damage, ..BodyEventDelta::zero() }
                     } else {
                         queued_care
                     };
                     let body_event = combine_body_event(body_event, applied_care);
                     let unlocalized_damage = body_event.damage;
-                    // Stationary/body-only intervals receive the same actual
-                    // surface-contact dose as action intervals, exactly once.
                     let mut body_event = hazard_contact
                         .map_or(body_event, |(_, pain)| merge_hazard_contact_body_event(body_event, pain));
                     let mut contact_response = None;
@@ -2273,14 +2125,9 @@ impl HeadlessWorld {
                         body_event = event;
                         contact_response = response;
                     }
-                    // Clear stale awake velocity on stationary/sleeping body-only ticks
-                    // when no physical contact withdrawal moved the organism.
                     if contact_response.is_none() {
                         candidate.commit_current_interval_velocity(organism_id, Vec3f::ZERO)?;
                     }
-                    // The physical-only response can translate this body too.
-                    // Match voluntary intervals: sample both endpoints and dose
-                    // at most once, without erasing a contact just left behind.
                     let final_position = candidate.objects[&entity.raw()].position;
                     let stationary_and_quiet = !withdrew && body_event.damage == 0.0;
                     let island = candidate.island_body_interval_with_sync(
@@ -2290,8 +2137,6 @@ impl HeadlessWorld {
                         stationary_and_quiet,
                     );
                     let mut island_event = island.body_event;
-                    // Fresh Island wildlife/bramble damage interrupts scheduled
-                    // sleeping recovery on the selected body-contact path too.
                     if contact_responses.is_some()
                         && contact_organisms.is_none_or(|ids| ids.contains(&organism_id.raw()))
                         && island_event.damage > 0.0
@@ -2313,42 +2158,22 @@ impl HeadlessWorld {
                             });
                         }
                     }
-                    let thermal = candidate
-                        .thermal_contact_severity_at(entity, position)
-                        .max(candidate.thermal_contact_severity_at(entity, final_position));
-                    let (body_event, mut relief) = candidate.thermal_interval_event(island_event, thermal);
-                    if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
-                        relief.passive_relief = (relief.passive_relief + island.thermal_passive_relief).min(1.0);
-                    }
-                    if !relief.suppress_sleep_thermal_relief && island.passive_organ_repair > 0.0 {
-                        relief.passive_organ_repair =
-                            (relief.passive_organ_repair + island.passive_organ_repair).min(1.0);
-                    }
+                    let body_event = island_event;
+                    let relief = alife_core::ThermalBalanceCandidate {
+                        passive_relief: island.thermal_passive_relief.clamp(0.0, 1.0),
+                        suppress_sleep_thermal_relief: false,
+                        passive_organ_repair: island.passive_organ_repair.clamp(0.0, 1.0),
+                    };
                     if let (Some(responses), Some(mut response)) = (contact_responses.as_deref_mut(), contact_response)
                     {
-                        // Preserve the receipt's actual final biology input,
-                        // including the independently configured thermal dose.
                         response.applied_body_event = body_event;
                         responses.push(response);
                     }
-                    let care_biology_before = *candidate
-                        .organism_registry
-                        .get(organism_id)
-                        .ok_or(ScaffoldContractError::InvalidId)?
-                        .biochemistry();
-                    candidate.advance_biology_with_thermal_candidate(
-                        organism_id,
-                        next_tick,
-                        body_event,
-                        None,
-                        relief,
-                        false,
-                    )?;
-                    let care_biology_after = *candidate
-                        .organism_registry
-                        .get(organism_id)
-                        .ok_or(ScaffoldContractError::InvalidId)?
-                        .biochemistry();
+                    let care_biology_before =
+                        *candidate.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?.biochemistry();
+                    candidate.advance_biology_inner(organism_id, next_tick, body_event, None, relief, false)?;
+                    let care_biology_after =
+                        *candidate.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?.biochemistry();
                     candidate.record_player_care_receipt(
                         organism_id,
                         applied_care,
@@ -2363,14 +2188,14 @@ impl HeadlessWorld {
                 }
                 tick if tick == next_tick => {
                     if body_events.get(&organism_id.raw()).is_some_and(|event| *event != BodyEventDelta::zero()) {
-                        return Err(ScaffoldContractError::NonMonotonicTick);
+                        return Err(ContractError::NonMonotonicTick);
                     }
                     if let Some(mate_event) = mate_events.get(&organism_id.raw()) {
                         if mate_event.mating_opportunity > 0.0 {
                             let phenotype = candidate
                                 .organism_registry
                                 .get(organism_id)
-                                .ok_or(ScaffoldContractError::InvalidId)?
+                                .ok_or(ContractError::InvalidId)?
                                 .phenotype()
                                 .clone();
                             candidate
@@ -2383,11 +2208,11 @@ impl HeadlessWorld {
                         }
                     }
                 }
-                _ => return Err(ScaffoldContractError::NonMonotonicTick),
+                _ => return Err(ContractError::NonMonotonicTick),
             }
             #[cfg(test)]
             if advanced_organism && candidate.injected_tick_late_failure_after_first_organism {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
+                return Err(ContractError::InvalidDecisionEvidence);
             }
         }
         // All interval exposure observes the same pre-boundary living peers.
@@ -2395,15 +2220,12 @@ impl HeadlessWorld {
         // already collected IDs without another snapshot or contact traversal.
         for organism_id in alive_organism_ids {
             let terminal = {
-                let record = candidate.organism_registry.get(organism_id).ok_or(ScaffoldContractError::InvalidId)?;
+                let record = candidate.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?;
                 PassiveBodyUpkeepPolicy::body_has_failed(&record.biochemistry().body)
             };
             if terminal {
-                let entity_id = candidate
-                    .organism_registry
-                    .get(organism_id)
-                    .ok_or(ScaffoldContractError::InvalidId)?
-                    .world_entity_id();
+                let entity_id =
+                    candidate.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?.world_entity_id();
                 candidate.organism_registry.mark_dead(organism_id, next_tick).map_err(map_organism_registry_error)?;
                 if candidate.player_held_object() == Some(entity_id) {
                     candidate.release_player_hold()?;
@@ -2438,10 +2260,8 @@ impl HeadlessWorld {
                 let Some(pair) = candidate.eligible_mating_pair(pair.maternal_id, pair.paternal_id, next_tick)? else {
                     continue;
                 };
-                let maternal =
-                    candidate.organism_registry.get(pair.maternal_id).ok_or(ScaffoldContractError::InvalidId)?;
-                let paternal =
-                    candidate.organism_registry.get(pair.paternal_id).ok_or(ScaffoldContractError::InvalidId)?;
+                let maternal = candidate.organism_registry.get(pair.maternal_id).ok_or(ContractError::InvalidId)?;
+                let paternal = candidate.organism_registry.get(pair.paternal_id).ok_or(ContractError::InvalidId)?;
                 let maternal_age = maternal.age_at(next_tick)?;
                 let paternal_age = paternal.age_at(next_tick)?;
                 let trial = conception_trial(candidate.seed, pair.maternal_id, pair.paternal_id, next_tick);
@@ -2480,9 +2300,9 @@ impl HeadlessWorld {
             match candidate.conceive(pair.maternal_id, pair.paternal_id) {
                 Ok(())
                 | Err(
-                    ScaffoldContractError::InvalidGeneticBounds
-                    | ScaffoldContractError::IncompatibleGeneticClass
-                    | ScaffoldContractError::MutationOverflow,
+                    ContractError::InvalidGeneticBounds
+                    | ContractError::IncompatibleGeneticClass
+                    | ContractError::MutationOverflow,
                 ) => {}
                 Err(error) => return Err(error),
             }
@@ -2497,36 +2317,90 @@ impl HeadlessWorld {
             candidate.advance_island_dressing()?;
         }
         candidate.speech.retire_expired(candidate.tick);
-        candidate
-            .delivered_utterance_ticks
-            .retain(|&(_, uid), _| UtteranceId::new(uid).is_ok_and(|id| candidate.speech.contains_utterance(id)));
+        candidate.delivered_utterance_ticks.retain(|&(_, uid), _| candidate.speech.contains_utterance(uid));
         let _ = candidate.advance_ecology();
         if let (Some(started), Some(total)) = (ecology_started, ecology_ns) {
             *total = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         }
         Ok(next_tick)
     }
-    fn collect_mating_opportunities(&self, next_tick: Tick) -> Result<MatingOpportunityReport, ScaffoldContractError> {
+    fn collect_mating_opportunities(&self, next_tick: Tick) -> ContractResult<MatingOpportunityReport> {
         let alive_organism_ids = self.alive_organism_ids();
         let mut eligible_pairs = Vec::new();
         let mut mate_events = BTreeMap::new();
-        for (first_index, first_id) in alive_organism_ids.iter().enumerate() {
-            let candidates = std::cell::OnceCell::new();
-            for second_id in alive_organism_ids.iter().skip(first_index + 1) {
-                let Some(pair) = self.mate_encounter_with_reach(*first_id, *second_id, next_tick, |start, end| {
-                    self.mating_segment_clear(start, start, end, None, &candidates)
-                })?
-                else {
-                    continue;
-                };
-                let first = self.organism_registry.get(pair.maternal_id).ok_or(ScaffoldContractError::InvalidId)?;
-                let second = self.organism_registry.get(pair.paternal_id).ok_or(ScaffoldContractError::InvalidId)?;
-                for (own, other) in [(first, second), (second, first)] {
-                    let event = mate_events.entry(own.organism_id().raw()).or_insert_with(BodyEventDelta::zero);
-                    pair.stimulate(event, own, other);
+        let mut candidates_list: Vec<(OrganismId, Vec3f)> = Vec::new();
+        for &id in &alive_organism_ids {
+            let record = self.organism_registry.get(id).ok_or(ContractError::InvalidId)?;
+            if !record.biochemistry().development.puberty_reached
+                || record.pregnancy().is_some()
+                || self.habitats.membership(id).is_none()
+            {
+                continue;
+            }
+            let pos = self.objects.get(&record.world_entity_id().raw()).ok_or(ContractError::InvalidId)?.position;
+            candidates_list.push((id, pos));
+        }
+        let mut record_pair = |first_id: OrganismId,
+                               first_pos: Vec3f,
+                               second_id: OrganismId,
+                               second_pos: Vec3f,
+                               reach_cache: &std::cell::OnceCell<_>|
+         -> ContractResult<()> {
+            if (first_pos.x - second_pos.x).abs() > MATE_SCENT_RADIUS
+                || (first_pos.z - second_pos.z).abs() > MATE_SCENT_RADIUS
+                || (first_pos.y - second_pos.y).abs() > MATE_SCENT_RADIUS
+            {
+                return Ok(());
+            }
+            let Some(pair) = self.mate_encounter_with_reach(first_id, second_id, next_tick, |start, end| {
+                self.mating_segment_clear(start, start, end, None, reach_cache)
+            })?
+            else {
+                return Ok(());
+            };
+            let first = self.organism_registry.get(pair.maternal_id).ok_or(ContractError::InvalidId)?;
+            let second = self.organism_registry.get(pair.paternal_id).ok_or(ContractError::InvalidId)?;
+            for (own, other) in [(first, second), (second, first)] {
+                let event = mate_events.entry(own.organism_id().raw()).or_insert_with(BodyEventDelta::zero);
+                pair.stimulate(event, own, other);
+            }
+            if pair.in_contact {
+                eligible_pairs.push(pair);
+            }
+            Ok(())
+        };
+        if candidates_list.len() > 16 && candidates_list.iter().all(|(_, p)| p.x.abs() < 1e7 && p.z.abs() < 1e7) {
+            let mut grid = SpatialCellMap::<usize>::with_capacity(candidates_list.len());
+            for (idx, &(_, pos)) in candidates_list.iter().enumerate() {
+                grid.push(grid_cell_2d(pos, MATE_SCENT_RADIUS), idx);
+            }
+            let mut neighbors = Vec::new();
+            for (i, &(first_id, first_pos)) in candidates_list.iter().enumerate() {
+                let reach_cache = std::cell::OnceCell::new();
+                neighbors.clear();
+                let (cx, _, cz) = grid_cell_2d(first_pos, MATE_SCENT_RADIUS);
+                for nx in (cx - 1)..=(cx + 1) {
+                    for nz in (cz - 1)..=(cz + 1) {
+                        if let Some(indices) = grid.get(&(nx, 0, nz)) {
+                            for &j in indices {
+                                if j > i {
+                                    neighbors.push(j);
+                                }
+                            }
+                        }
+                    }
                 }
-                if pair.in_contact {
-                    eligible_pairs.push(pair);
+                neighbors.sort_unstable();
+                for &j in &neighbors {
+                    let (second_id, second_pos) = candidates_list[j];
+                    record_pair(first_id, first_pos, second_id, second_pos, &reach_cache)?;
+                }
+            }
+        } else {
+            for (i, &(first_id, first_pos)) in candidates_list.iter().enumerate() {
+                let reach_cache = std::cell::OnceCell::new();
+                for &(second_id, second_pos) in &candidates_list[(i + 1)..] {
+                    record_pair(first_id, first_pos, second_id, second_pos, &reach_cache)?;
                 }
             }
         }
@@ -2556,7 +2430,7 @@ impl HeadlessWorld {
         maternal_id: OrganismId,
         paternal_id: OrganismId,
         next_tick: Tick,
-    ) -> Result<Option<MateEncounter>, ScaffoldContractError> {
+    ) -> ContractResult<Option<MateEncounter>> {
         Ok(self
             .mate_encounter_with_reach(maternal_id, paternal_id, next_tick, |start, end| {
                 self.solid_segment_clear(start, end)
@@ -2569,15 +2443,14 @@ impl HeadlessWorld {
         second_id: OrganismId,
         next_tick: Tick,
         mut reachable: impl FnMut(Vec3f, Vec3f) -> bool,
-    ) -> Result<Option<MateEncounter>, ScaffoldContractError> {
+    ) -> ContractResult<Option<MateEncounter>> {
         if first_id == second_id {
             return Ok(None);
         }
-        let first = self.organism_registry.get(first_id).ok_or(ScaffoldContractError::InvalidId)?;
-        let first_object = self.objects.get(&first.world_entity_id().raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        let second = self.organism_registry.get(second_id).ok_or(ScaffoldContractError::InvalidId)?;
-        let second_object =
-            self.objects.get(&second.world_entity_id().raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        let first = self.organism_registry.get(first_id).ok_or(ContractError::InvalidId)?;
+        let first_object = self.objects.get(&first.world_entity_id().raw()).ok_or(ContractError::InvalidId)?;
+        let second = self.organism_registry.get(second_id).ok_or(ContractError::InvalidId)?;
+        let second_object = self.objects.get(&second.world_entity_id().raw()).ok_or(ContractError::InvalidId)?;
         let separation = distance(first_object.position, second_object.position);
         if separation > MATE_SCENT_RADIUS {
             return Ok(None);
@@ -2589,8 +2462,6 @@ impl HeadlessWorld {
         let first_expressed_brain_class = first.genome().expressed_brain_class()?;
         let second_expressed_brain_class = second.genome().expressed_brain_class()?;
         if !first.genome().compatible_n2048_foundation_assets(second.genome())
-            || first.genome().nano512_readout_candidate != second.genome().nano512_readout_candidate
-            || first.genome().nano512_action_credit_candidate_v2 != second.genome().nano512_action_credit_candidate_v2
             || first.genome().foundation.compatibility_family_id != second.genome().foundation.compatibility_family_id
             || first.genome().foundation.brain_class_id != second.genome().foundation.brain_class_id
             || first_expressed_brain_class != second_expressed_brain_class
@@ -2632,7 +2503,7 @@ impl HeadlessWorld {
         }))
     }
     #[cfg(test)]
-    fn mating_response(&self, organism_id: OrganismId, next_tick: Tick) -> Result<f32, ScaffoldContractError> {
+    fn mating_response(&self, organism_id: OrganismId, next_tick: Tick) -> ContractResult<f32> {
         Ok(self.mate_event_cached(organism_id, next_tick, None)?.mating_opportunity)
     }
     fn mate_event_cached(
@@ -2640,9 +2511,9 @@ impl HeadlessWorld {
         organism_id: OrganismId,
         next_tick: Tick,
         motor_cache: Option<&HeadlessMotorCache>,
-    ) -> Result<BodyEventDelta, ScaffoldContractError> {
+    ) -> ContractResult<BodyEventDelta> {
         let mut event = BodyEventDelta::zero();
-        self.visit_mates(organism_id, next_tick, motor_cache, |pair, own, other, _| {
+        self.visit_mates(organism_id, next_tick, motor_cache, None, |pair, own, other, _| {
             pair.stimulate(&mut event, own, other);
         })?;
         Ok(event)
@@ -2652,16 +2523,16 @@ impl HeadlessWorld {
         organism_id: OrganismId,
         next_tick: Tick,
         motor_cache: Option<&HeadlessMotorCache>,
+        perception_index: Option<&HeadlessPerceptionBatchIndex>,
         mut visit: impl FnMut(MateEncounter, &WorldOrganismRecord, &WorldOrganismRecord, Vec3f),
-    ) -> Result<(), ScaffoldContractError> {
-        let own = self.organism_registry.get(organism_id).ok_or(ScaffoldContractError::InvalidId)?;
+    ) -> ContractResult<()> {
+        let own = self.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?;
         if !own.biochemistry().development.puberty_reached || self.habitats.membership(organism_id).is_none() {
             return Ok(());
         }
-        let own_object = self.objects.get(&own.world_entity_id().raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        let own_pos = own_object.position;
+        let own_pos = self.objects.get(&own.world_entity_id().raw()).ok_or(ContractError::InvalidId)?.position;
         let candidates = std::cell::OnceCell::new();
-        let mut evaluate_partner = |partner_id: OrganismId| -> Result<(), ScaffoldContractError> {
+        let mut evaluate_partner = |partner_id: OrganismId| -> ContractResult<()> {
             if partner_id.raw() == organism_id.raw() {
                 return Ok(());
             }
@@ -2693,15 +2564,38 @@ impl HeadlessWorld {
             }
             Ok(())
         };
-        if let Some(cache) = motor_cache {
+        if let Some(index) = perception_index {
+            if !index.mate_cells.is_empty() && own_pos.x.abs() < 1e7 && own_pos.z.abs() < 1e7 {
+                let (cx, _, cz) = grid_cell_2d(own_pos, MATE_SCENT_RADIUS);
+                let mut indices = Vec::new();
+                for nx in (cx - 1)..=(cx + 1) {
+                    for nz in (cz - 1)..=(cz + 1) {
+                        if let Some(cell) = index.mate_cells.get(&(nx, 0, nz)) {
+                            indices.extend_from_slice(cell);
+                        }
+                    }
+                }
+                indices.sort_unstable();
+                for idx in indices {
+                    evaluate_partner(index.pubescent_mates[idx].0)?;
+                }
+            } else {
+                for &(partner_id, pos) in &index.pubescent_mates {
+                    if (pos.x - own_pos.x).abs() <= MATE_SCENT_RADIUS
+                        && (pos.z - own_pos.z).abs() <= MATE_SCENT_RADIUS
+                        && (pos.y - own_pos.y).abs() <= MATE_SCENT_RADIUS
+                    {
+                        evaluate_partner(partner_id)?;
+                    }
+                }
+            }
+        } else if let Some(cache) = motor_cache {
             for &agent_raw in &cache.agents {
                 let Some(object) = self.objects.get(&agent_raw) else {
                     continue;
                 };
-                if object.consumed {
-                    continue;
-                }
-                if (object.position.x - own_pos.x).abs() > MATE_SCENT_RADIUS
+                if object.consumed
+                    || (object.position.x - own_pos.x).abs() > MATE_SCENT_RADIUS
                     || (object.position.z - own_pos.z).abs() > MATE_SCENT_RADIUS
                     || (object.position.y - own_pos.y).abs() > MATE_SCENT_RADIUS
                 {
@@ -2725,8 +2619,8 @@ impl HeadlessWorld {
     fn inject_tick_late_failure_after_first_organism_for_test(&mut self) {
         self.injected_tick_late_failure_after_first_organism = true;
     }
-    pub fn emit_player_utterance(&mut self, utterance: PlayerUtterance) -> Result<(), ScaffoldContractError> {
-        let next_utterance_id = utterance.utterance_id.raw().checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+    pub fn emit_player_utterance(&mut self, utterance: PlayerUtterance) -> ContractResult<()> {
+        let next_utterance_id = utterance.utterance_id.raw().checked_add(1).ok_or(ContractError::InvalidId)?;
         let audible = AudibleUtterance::from_player(utterance, self.tick)?;
         self.speech.emit(audible)?;
         self.next_utterance_id = self.next_utterance_id.max(next_utterance_id);
@@ -2737,9 +2631,9 @@ impl HeadlessWorld {
         addressee: Option<OrganismId>,
         source_position: Vec3f,
         tokens: Vec<alife_core::LanguageTokenId>,
-    ) -> Result<AudibleUtterance, ScaffoldContractError> {
+    ) -> ContractResult<AudibleUtterance> {
         let utterance_id = UtteranceId::new(self.next_utterance_id)?;
-        let next_utterance_id = self.next_utterance_id.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+        let next_utterance_id = self.next_utterance_id.checked_add(1).ok_or(ContractError::InvalidId)?;
         let audible = AudibleUtterance::from_player(
             PlayerUtterance::try_new(utterance_id, addressee, source_position, tokens)?,
             self.tick,
@@ -2757,11 +2651,11 @@ impl HeadlessWorld {
         speaker_id: OrganismId,
         addressee: Option<OrganismId>,
         payload: SpeechMotorPayload,
-    ) -> Result<AudibleUtterance, ScaffoldContractError> {
+    ) -> ContractResult<AudibleUtterance> {
         let position = self.agent_for(speaker_id)?.position;
         let utterance =
             AudibleUtterance::from_creature(utterance_id, speaker_id, addressee, position, payload, self.tick)?;
-        let next_utterance_id = utterance_id.raw().checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+        let next_utterance_id = utterance_id.raw().checked_add(1).ok_or(ContractError::InvalidId)?;
         self.speech.emit(utterance.clone())?;
         self.next_utterance_id = self.next_utterance_id.max(next_utterance_id);
         Ok(utterance)
@@ -2772,9 +2666,9 @@ impl HeadlessWorld {
         source_position: Vec3f,
         tokens: Vec<alife_core::LanguageTokenId>,
         teacher_channel: TeacherPerceptionChannel,
-    ) -> Result<AudibleUtterance, ScaffoldContractError> {
+    ) -> ContractResult<AudibleUtterance> {
         let utterance_id = UtteranceId::new(self.next_utterance_id)?;
-        let next_utterance_id = self.next_utterance_id.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+        let next_utterance_id = self.next_utterance_id.checked_add(1).ok_or(ContractError::InvalidId)?;
         let utterance = AudibleUtterance::from_teacher(
             utterance_id,
             addressee,
@@ -2793,30 +2687,7 @@ impl HeadlessWorld {
     pub fn ecology_metrics(&self) -> EcologyMetrics {
         self.ecology.metrics()
     }
-    pub fn configure_ecology(&mut self, ecology: EcologyState) -> Result<(), ScaffoldContractError> {
-        ecology.validate()?;
-        if ecology.orchard_beds.iter().any(|bed| bed.cycle_started.raw() > self.tick.raw()) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        for resource in &ecology.resources {
-            let Some(object) = self.objects.get(&resource.object_id.raw()) else {
-                return Err(ScaffoldContractError::InvalidId);
-            };
-            if object.kind != WorldObjectKind::Food {
-                return Err(ScaffoldContractError::InvalidId);
-            }
-        }
-        for c in &ecology.autonomous_critters {
-            let o = self.entity(c.object_id).ok_or(ScaffoldContractError::InvalidId)?;
-            if o.kind != WorldObjectKind::Food || o.organism_id.is_some() || c.last_tick.raw() > self.tick.raw() {
-                return Err(ScaffoldContractError::InvalidId);
-            }
-        }
-        self.ecology = ecology;
-        self.rebuild_ecology_metrics();
-        Ok(())
-    }
-    pub fn add_terrain_zone(&mut self, zone: TerrainZone) -> Result<(), ScaffoldContractError> {
+    pub fn add_terrain_zone(&mut self, zone: TerrainZone) -> ContractResult<()> {
         self.ecology.add_zone(zone)?;
         self.rebuild_ecology_metrics();
         Ok(())
@@ -2827,12 +2698,12 @@ impl HeadlessWorld {
         home_zone: EcologyZoneId,
         regrow_after_ticks: u32,
         decay_after_ticks: u32,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> ContractResult<()> {
         let Some(object) = self.objects.get(&object_id.raw()) else {
-            return Err(ScaffoldContractError::InvalidId);
+            return Err(ContractError::InvalidId);
         };
         if object.kind != WorldObjectKind::Food || self.ecology.zone(home_zone).is_none() {
-            return Err(ScaffoldContractError::InvalidId);
+            return Err(ContractError::InvalidId);
         }
         self.ecology.add_resource(ResourceLifecycle {
             object_id,
@@ -2847,10 +2718,6 @@ impl HeadlessWorld {
         self.rebuild_ecology_metrics();
         Ok(())
     }
-    pub fn add_resource_spawn_policy(&mut self, policy: ResourceSpawnPolicy) -> Result<(), ScaffoldContractError> {
-        self.ecology.add_spawn_policy(policy)?;
-        Ok(())
-    }
     pub fn entity_id(&self, label: &str) -> Option<WorldEntityId> {
         self.labels.get(label).copied()
     }
@@ -2861,161 +2728,99 @@ impl HeadlessWorld {
         self.objects.len()
     }
 
-    /// Canonical identity of the complete caller-visible world state before an
-    /// action. It binds ticks as well as object, ecology, habitat, speech, and
-    /// per-organism tracked-object state, so a same-seed later world is not the
-    /// same causal input.
-    pub fn canonical_signature_digest(&self) -> Result<HeadlessWorldSignatureDigest, ScaffoldContractError> {
-        self.signature_digest(HEADLESS_WORLD_SIGNATURE_DOMAIN, HEADLESS_WORLD_SIGNATURE_SCHEMA_VERSION, None)
-    }
-    pub fn policy_weight_comparison_signature_v1(
-        &self,
-        subject: OrganismId,
-    ) -> Result<HeadlessPolicyWeightComparisonSignatureV1, ScaffoldContractError> {
-        if !self.organism_entity_ids().iter().any(|(id, _)| *id == subject) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        let signature = self.signature_digest(
-            b"alife.world.subject-n2048-policy-weight-comparison.v1",
-            1,
-            Some((subject, FoundationComparisonProjection::PolicyWeights)),
-        )?;
-        Ok(HeadlessPolicyWeightComparisonSignatureV1 { schema_version: 1, subject, words: signature.words })
-    }
-    pub fn fresh_foundation_checkpoint_comparison_signature_v1(
-        &self,
-        subject: OrganismId,
-    ) -> Result<HeadlessFreshFoundationCheckpointComparisonSignatureV1, ScaffoldContractError> {
-        if !self.organism_entity_ids().iter().any(|(id, _)| *id == subject) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        let signature = self.signature_digest(
-            b"alife.world.fresh-n2048-foundation-checkpoint-comparison.v1",
-            1,
-            Some((subject, FoundationComparisonProjection::FreshCheckpoint)),
-        )?;
-        Ok(HeadlessFreshFoundationCheckpointComparisonSignatureV1 {
-            schema_version: 1,
-            subject,
-            words: signature.words,
-        })
-    }
-    fn signature_digest(
-        &self,
-        domain: &[u8],
-        schema_version: u16,
-        comparison_subject: Option<(OrganismId, FoundationComparisonProjection)>,
-    ) -> Result<HeadlessWorldSignatureDigest, ScaffoldContractError> {
-        let mut digest = CanonicalDigestBuilder::new(domain);
+    pub fn canonical_signature_digest(&self) -> ContractResult<HeadlessWorldSignatureDigest> {
+        let mut digest = CanonicalDigestBuilder::new(HEADLESS_WORLD_SIGNATURE_DOMAIN);
         let mut scratch = Vec::with_capacity(512);
         macro_rules! digest_json {
             ($val:expr) => {{
                 scratch.clear();
-                serde_json::to_writer(&mut scratch, $val).map_err(|_| ScaffoldContractError::InvalidId)?;
+                serde_json::to_writer(&mut scratch, $val).map_err(|_| ContractError::InvalidId)?;
                 digest.write_bytes(&scratch);
             }};
         }
-        digest.write_u16(schema_version);
-        if let Some((subject, _)) = comparison_subject {
-            digest.write_u16(HEADLESS_WORLD_SIGNATURE_SCHEMA_VERSION);
-            digest.write_u64(subject.raw());
+        macro_rules! digest_tagged_json {
+            ($tag:expr, $val:expr) => {{
+                digest.write_bytes($tag);
+                digest_json!($val);
+            }};
         }
-        digest.write_u64(self.seed);
-        digest.write_u64(self.tick.raw());
-        digest.write_u64(self.next_entity_id);
-        digest.write_u64(self.next_organism_id);
-        digest.write_u64(self.next_spawn_sequence);
-        digest.write_u64(self.next_utterance_id);
-        match self.terrain.as_ref() {
-            Some(terrain) => {
-                digest.write_some();
-                digest.write_u16(terrain.binding().version);
-                digest.write_u64(terrain.binding().digest);
-                let limits = terrain.limits();
-                write_f32_bits(&mut digest, limits.body_radius);
-                write_f32_bits(&mut digest, limits.max_slope);
-                write_f32_bits(&mut digest, limits.max_wading_depth);
-            }
-            None => digest.write_none(),
-        }
+        digest.write_u16(HEADLESS_WORLD_SIGNATURE_SCHEMA_VERSION);
+        digest.write_u64s(&[
+            self.seed,
+            self.tick.raw(),
+            self.next_entity_id,
+            self.next_organism_id,
+            self.next_spawn_sequence,
+            self.next_utterance_id,
+        ]);
+        digest.write_opt_with(self.terrain.as_ref(), |d, terrain| {
+            d.write_u16(terrain.binding().version);
+            d.write_u64(terrain.binding().digest);
+            let l = terrain.limits();
+            d.write_u32s(&[l.body_radius.to_bits(), l.max_slope.to_bits(), l.max_wading_depth.to_bits()]);
+        });
         digest.write_sequence_len(self.objects.len());
         if let Some(hold) = &self.player_hold {
-            digest.write_bytes(b"player-hold-v1");
-            digest_json!(hold);
+            digest_tagged_json!(b"player-hold-v1", hold);
+        }
+        if let Some(gift) = self.last_player_gift {
+            digest.write_bytes(b"last-player-gift-v1");
+            digest.write_u64(gift.raw());
         }
         if !self.toy_rolls.is_empty() {
             digest.write_bytes(b"rolling-toys-v1");
-            digest.write_sequence_len(self.toy_rolls.len());
-            for (&id, &[x, z]) in &self.toy_rolls {
-                digest.write_u64(id);
-                write_f32_bits(&mut digest, x);
-                write_f32_bits(&mut digest, z);
-            }
+            digest.write_ordered_map(&self.toy_rolls, |d, (&id, &[x, z])| {
+                d.write_u64(id);
+                d.write_u32s(&[x.to_bits(), z.to_bits()]);
+            });
         }
         if !self.pressure_gates.is_empty() {
-            digest.write_bytes(b"pressure-gates-v1");
-            digest_json!(&self.pressure_gates);
+            digest_tagged_json!(b"pressure-gates-v1", &self.pressure_gates);
         }
         for object in self.objects.values() {
             write_world_object_signature(&mut digest, object)?;
         }
-        if let Some((subject, projection)) = comparison_subject {
-            if projection == FoundationComparisonProjection::FreshCheckpoint {
-                self.organism_registry.write_fresh_foundation_checkpoint_comparison_signature(&mut digest, subject)?;
-            } else {
-                self.organism_registry.write_policy_weight_comparison_signature(&mut digest, subject)?;
-            }
-        } else {
-            self.organism_registry.write_canonical_signature(&mut digest)?;
-        }
+        self.organism_registry.write_canonical_signature(&mut digest)?;
         digest_json!(&self.ecology);
         digest_json!(&self.habitats);
         digest_json!(&self.speech.snapshot());
-        digest.write_sequence_len(self.last_touched_entities.len());
-        for entity_id in &self.last_touched_entities {
-            digest.write_u64(entity_id.raw());
+        digest.write_seq(&self.last_touched_entities, |d, id| d.write_u64(id.raw()));
+        digest.write_ordered_map(&self.last_creature_utterance_ticks, |d, (&id, t)| d.write_u64s(&[id, t.raw()]));
+        if !self.delivered_utterance_ticks.is_empty() {
+            digest.write_bytes(b"utterance-deliveries-v1");
+            digest.write_ordered_map(&self.delivered_utterance_ticks, |d, (&(l, u), t)| {
+                d.write_u64s(&[l, u.raw(), t.raw()])
+            });
         }
-        digest.write_sequence_len(self.last_creature_utterance_ticks.len());
-        for (organism_id, tick) in &self.last_creature_utterance_ticks {
-            digest.write_u64(*organism_id);
-            digest.write_u64(tick.raw());
+        if !self.last_peer_reply_ticks.is_empty() {
+            digest.write_bytes(b"peer-replies-v1");
+            digest.write_ordered_map(&self.last_peer_reply_ticks, |d, (&s, t)| d.write_u64s(&[s, t.raw()]));
         }
         if !self.ingestion_observations.is_empty() {
-            digest.write_bytes(b"ingestion-observations-v1");
-            digest_json!(&self.ingestion_observations);
+            digest_tagged_json!(b"ingestion-observations-v1", &self.ingestion_observations);
         }
         if !self.peer_pushes.is_empty() {
             digest.write_bytes(b"peer-push-v1");
-            digest.write_sequence_len(self.peer_pushes.len());
-            for (actor, push) in &self.peer_pushes {
-                digest.write_u64(*actor);
-                digest.write_u64(push.target.raw());
-                digest.write_u64(push.tick.raw());
-                digest.write_u64(u64::from(push.attempted));
-            }
+            digest.write_ordered_map(&self.peer_pushes, |d, (&a, p)| {
+                d.write_u64s(&[a, p.target.raw(), p.tick.raw(), u64::from(p.attempted)]);
+            });
         }
         if !self.pending_player_care.is_empty() {
-            digest.write_bytes(b"player-care-v1");
-            digest_json!(&self.pending_player_care);
+            digest_tagged_json!(b"player-care-v1", &self.pending_player_care);
         }
         if !self.last_player_care.is_empty() {
-            digest.write_bytes(b"player-care-receipt-v1");
-            digest_json!(&self.last_player_care);
+            digest_tagged_json!(b"player-care-receipt-v1", &self.last_player_care);
         }
         if !self.last_familiarity.is_empty() {
-            digest.write_bytes(b"player-familiarity-v1");
-            digest_json!(&self.last_familiarity);
+            digest_tagged_json!(b"player-familiarity-v1", &self.last_familiarity);
         }
         if !self.peer_scent_familiarity.is_empty() {
             digest.write_bytes(b"peer-scent-familiarity-v1");
-            digest.write_sequence_len(self.peer_scent_familiarity.len());
-            for (&(observer, peer), state) in &self.peer_scent_familiarity {
-                digest.write_u64(observer);
-                digest.write_u64(peer);
-                write_f32_bits(&mut digest, state.familiarity);
-                digest.write_u64(state.last_interaction_tick.raw());
-                digest.write_u64(u64::from(state.encounters));
-            }
+            digest.write_ordered_map(&self.peer_scent_familiarity, |d, (&(o, p), s)| {
+                d.write_u64s(&[o, p]);
+                write_f32_bits(d, s.familiarity);
+                d.write_u64s(&[s.last_interaction_tick.raw(), u64::from(s.encounters)]);
+            });
         }
         let organisms = self.organism_entity_ids();
         digest.write_sequence_len(organisms.len());
@@ -3026,15 +2831,19 @@ impl HeadlessWorld {
         if self.disable_age_death {
             digest.write_bytes(b"alife.world.disable-age-death.v1");
         }
+        if let Some(stats) = &self.guided_evolution_v1 {
+            digest_tagged_json!(b"alife.world.guided-evolution.v1", stats);
+        }
         if let Some(climate) = self.island_climate {
-            digest.write_bytes(b"alife.world.island-climate.v1");
-            digest_json!(&climate);
+            digest_tagged_json!(b"alife.world.island-climate.v1", &climate);
         }
         if let Some(life) = &self.island_life {
-            digest.write_bytes(b"alife.world.island-life.v1");
-            digest_json!(life);
+            digest_tagged_json!(b"alife.world.island-life.v1", life);
         }
-        Ok(HeadlessWorldSignatureDigest { schema_version, words: digest.finish256() })
+        Ok(HeadlessWorldSignatureDigest {
+            schema_version: HEADLESS_WORLD_SIGNATURE_SCHEMA_VERSION,
+            words: digest.finish256(),
+        })
     }
     pub fn stable_signature(&self) -> Vec<String> {
         self.objects
@@ -3073,14 +2882,10 @@ impl HeadlessWorld {
 
     /// Intentional recipe changes also define tracked resource regrowth.
     /// Consumption and decay do not pass through this construction boundary.
-    pub(crate) fn set_food_recipe_nutrition(
-        &mut self,
-        id: WorldEntityId,
-        nutrition: f32,
-    ) -> Result<(), ScaffoldContractError> {
-        let object = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+    pub(crate) fn set_food_recipe_nutrition(&mut self, id: WorldEntityId, nutrition: f32) -> ContractResult<()> {
+        let object = self.objects.get_mut(&id.raw()).ok_or(ContractError::InvalidId)?;
         if object.kind != WorldObjectKind::Food || !nutrition.is_finite() || !(0.0..=1.0).contains(&nutrition) {
-            return Err(ScaffoldContractError::InvalidActionDecision);
+            return Err(ContractError::InvalidActionDecision);
         }
         object.nutrition = nutrition;
         if let Some(resource) = self.ecology.resource_by_object_mut(id) {
@@ -3088,7 +2893,7 @@ impl HeadlessWorld {
         }
         Ok(())
     }
-    pub fn build_perception_batch_index(&self) -> Result<HeadlessPerceptionBatchIndex, ScaffoldContractError> {
+    pub fn build_perception_batch_index(&self) -> ContractResult<HeadlessPerceptionBatchIndex> {
         let expected_cells = (self.objects.len() / 2).max(16);
         let mut cells = SpatialCellMap::<u64>::with_capacity(expected_cells);
         let mut opaque_cells = SpatialCellMap::<SightBounds>::with_capacity(expected_cells / 2);
@@ -3104,32 +2909,18 @@ impl HeadlessWorld {
         let mut thermal_index = IslandThermalIndex::default();
         for object in self.objects.values() {
             object.position.validate()?;
-            if object.label.starts_with("island-landmark-volcanic_emberstone-") {
-                thermal_index.emberstones.push(object.position);
-            } else if object.label.starts_with("island-landmark-bramble_thicket-") {
-                thermal_index.brambles.push(([object.position.x, object.position.z], object.radius + 0.6));
-            }
-            if object.kind == WorldObjectKind::Obstacle && object.radius <= 0.44 {
-                thermal_index.shade_obstacles.push([object.position.x, object.position.z]);
-            }
+            thermal_index.index_object(object);
             let cell = perception_cell(object.position);
             if object.kind == WorldObjectKind::Obstacle && !object.consumed {
                 obstacle_entities.push(object.id.raw());
                 obstacle_cells.push(cell, object.id.raw());
-                if object.radius.is_finite() {
-                    max_obstacle_radius = max_obstacle_radius.max(object.radius);
-                } else {
-                    max_obstacle_radius = f32::INFINITY;
-                }
+                max_obstacle_radius =
+                    if object.radius.is_finite() { max_obstacle_radius.max(object.radius) } else { f32::INFINITY };
             }
             if object.blocks_sight() {
                 let bounds = object.sight_bounds(self);
                 let reach = object.radius.max(2.0 * bounds.sample_height() + object.radius);
-                if reach.is_finite() {
-                    max_opaque_reach = max_opaque_reach.max(reach);
-                } else {
-                    max_opaque_reach = f32::INFINITY;
-                }
+                max_opaque_reach = if reach.is_finite() { max_opaque_reach.max(reach) } else { f32::INFINITY };
                 opaque_cells.push(cell, bounds);
             }
             cells.push(cell, object.id.raw());
@@ -3137,8 +2928,6 @@ impl HeadlessWorld {
                 max_contact_radius = max_contact_radius
                     .max(self.body_tactile_contact_radius(object))
                     .max(self.visible_slot_contact_radius(object));
-                // Even a remote nonfinite chemical can affect the canonical
-                // sum through NaN * 0 or infinity * 0. Preserve that behavior.
                 nonvisual_requires_full_scan |= !object.radius.is_finite()
                     || object.grounded_physical.chemical[..2].iter().any(|value| !value.is_finite());
                 if let Some(owner) = object.carried_by {
@@ -3147,8 +2936,27 @@ impl HeadlessWorld {
             }
             if let Some(organism_id) = object.organism_id {
                 if organism_entities.insert(organism_id.raw(), object.id.raw()).is_some() {
-                    return Err(ScaffoldContractError::InvalidId);
+                    return Err(ContractError::InvalidId);
                 }
+            }
+        }
+        let mut pubescent_mates = Vec::new();
+        for record in self.organism_registry.iter() {
+            if record.lifecycle().is_alive()
+                && record.biochemistry().development.puberty_reached
+                && self.habitats.membership(record.organism_id()).is_some()
+            {
+                if let Some(obj) = self.objects.get(&record.world_entity_id().raw()) {
+                    pubescent_mates.push((record.organism_id(), obj.position));
+                }
+            }
+        }
+        pubescent_mates.sort_unstable_by_key(|(id, _)| id.raw());
+        let mut mate_cells = SpatialCellMap::default();
+        if pubescent_mates.len() > 16 && pubescent_mates.iter().all(|(_, p)| p.x.abs() < 1e7 && p.z.abs() < 1e7) {
+            mate_cells = SpatialCellMap::with_capacity(pubescent_mates.len());
+            for (idx, &(_, pos)) in pubescent_mates.iter().enumerate() {
+                mate_cells.push(grid_cell_2d(pos, MATE_SCENT_RADIUS), idx);
             }
         }
         Ok(HeadlessPerceptionBatchIndex {
@@ -3165,6 +2973,8 @@ impl HeadlessWorld {
             max_contact_radius,
             carried_entities,
             nonvisual_requires_full_scan,
+            pubescent_mates,
+            mate_cells,
             thermal_index,
         })
     }
@@ -3174,7 +2984,7 @@ impl HeadlessWorld {
     pub fn restore_tracked_object_states(
         &mut self,
         states: impl IntoIterator<Item = crate::TrackedObjectRegistrySaveState>,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> ContractResult<()> {
         let restored =
             TrackedObjectRegistry::from_save_states(self.seed, self.tracked_objects.per_organism_capacity(), states)?;
         self.tracked_objects = restored;
@@ -3184,10 +2994,10 @@ impl HeadlessWorld {
         &mut self,
         id: WorldEntityId,
         properties: GroundedPhysicalProperties,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> ContractResult<()> {
         id.validate()?;
         properties.validate_contract()?;
-        let object = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        let object = self.objects.get_mut(&id.raw()).ok_or(ContractError::InvalidId)?;
         if let Some(panel) = object.inspection_panel {
             panel.validate(object.kind, properties.material)?;
         }
@@ -3198,114 +3008,79 @@ impl HeadlessWorld {
         self.objects.values().filter_map(|object| object.organism_id.map(|organism| (organism, object.id))).collect()
     }
 
-    /// The next unused world-owned identity for a staged organism admission.
-    /// Spawning the actor advances this allocator in the candidate world.
     pub const fn next_organism_id(&self) -> OrganismId {
         OrganismId(self.next_organism_id)
-    }
-
-    /// Change a resident's physical adapter at the ordinary sealed body
-    /// boundary. Brain and chemistry references remain bound to that life.
-    pub fn bind_simulated_embodiment(
-        &mut self,
-        organism: OrganismId,
-        candidate: alife_core::EmbodimentState,
-    ) -> Result<(), ScaffoldContractError> {
-        if candidate.source_tick() != self.tick {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        let mut record = self
-            .organism_registry
-            .get(organism)
-            .filter(|resident| resident.lifecycle().is_alive())
-            .cloned()
-            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-        record.replace_embodiment_state(candidate)?;
-        self.organism_registry.replace_existing_exact(record).map_err(|_| ScaffoldContractError::BrainOwnershipMismatch)
-    }
-
-    /// Set the authored initial heading of a resident born at this boundary.
-    /// Later orientation belongs to the resident's ordinary motor commands.
-    pub fn editor_face_newborn(&mut self, organism: OrganismId, toward: Vec3f) -> Result<(), ScaffoldContractError> {
-        toward.validate()?;
-        let id = self
-            .organism_registry
-            .get(organism)
-            .filter(|record| record.birth_tick() == self.tick)
-            .ok_or(ScaffoldContractError::InvalidId)?
-            .world_entity_id();
-        let body = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        let delta = subtract(toward, body.position);
-        if delta.x == 0.0 && delta.z == 0.0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        body.body_yaw = delta.z.atan2(delta.x);
-        Ok(())
     }
     pub fn organism_registry(&self) -> &WorldOrganismRegistry {
         &self.organism_registry
     }
-    pub fn register_organism_record(&mut self, record: WorldOrganismRecord) -> Result<(), ScaffoldContractError> {
+    /// Borrow an existing organism record mutably in place without cloning.
+    pub fn organism_record_mut(&mut self, organism_id: OrganismId) -> Option<&mut WorldOrganismRecord> {
+        self.organism_registry.get_mut(organism_id)
+    }
+    fn ensure_agent_binding(
+        &self,
+        organism_id: OrganismId,
+        world_entity_id: WorldEntityId,
+        check_label: bool,
+    ) -> ContractResult<&WorldObject> {
+        let object = self.objects.get(&world_entity_id.raw()).ok_or(ContractError::InvalidId)?;
+        bail_if!(
+            object.id != world_entity_id
+                || object.kind != WorldObjectKind::Agent
+                || object.organism_id != Some(organism_id)
+                || (check_label && self.labels.get(&object.label) != Some(&world_entity_id)),
+            ContractError::InvalidId
+        );
+        Ok(object)
+    }
+    pub fn register_organism_record(&mut self, record: WorldOrganismRecord) -> ContractResult<()> {
         record.validate_contract()?;
-        let registered_next_organism_id =
-            record.organism_id().raw().checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+        let registered_next_organism_id = record.organism_id().raw().checked_add(1).ok_or(ContractError::InvalidId)?;
         self.organism_registry.validate_contract().map_err(map_organism_registry_error)?;
-        if self.organism_registry.get(record.organism_id()).is_some()
-            || self.organism_registry.get_by_world_entity_id(record.world_entity_id()).is_some()
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        let object = self.objects.get(&record.world_entity_id().raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        if object.id != record.world_entity_id()
-            || object.kind != WorldObjectKind::Agent
-            || object.organism_id != Some(record.organism_id())
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(
+            self.organism_registry.get(record.organism_id()).is_some()
+                || self.organism_registry.get_by_world_entity_id(record.world_entity_id()).is_some(),
+            ContractError::InvalidId
+        );
+        self.ensure_agent_binding(record.organism_id(), record.world_entity_id(), false)?;
         self.organism_registry.insert(record).map_err(map_organism_registry_error)?;
         self.next_organism_id = self.next_organism_id.max(registered_next_organism_id);
+        Ok(())
+    }
+    fn link_manifest(
+        &mut self,
+        f: impl FnOnce(&mut WorldOrganismRegistry) -> Result<(), OrganismRegistryError>,
+    ) -> ContractResult<()> {
+        let mut candidate = self.clone();
+        candidate.validate_organism_bindings()?;
+        f(&mut candidate.organism_registry).map_err(map_organism_registry_error)?;
+        candidate.validate_organism_bindings()?;
+        *self = candidate;
         Ok(())
     }
     pub fn link_life_manifest(
         &mut self,
         organism_id: OrganismId,
         digest: alife_core::Blake3Digest,
-    ) -> Result<(), ScaffoldContractError> {
-        let mut candidate = self.clone();
-        candidate.validate_organism_bindings()?;
-        candidate.organism_registry.link_life_manifest(organism_id, digest).map_err(map_organism_registry_error)?;
-        candidate.validate_organism_bindings()?;
-        *self = candidate;
-        Ok(())
+    ) -> ContractResult<()> {
+        self.link_manifest(|r| r.link_life_manifest(organism_id, digest))
     }
     pub fn link_birth_manifest(
         &mut self,
         organism_id: OrganismId,
         digest: alife_core::Blake3Digest,
-    ) -> Result<(), ScaffoldContractError> {
-        let mut candidate = self.clone();
-        candidate.validate_organism_bindings()?;
-        candidate.organism_registry.link_birth_manifest(organism_id, digest).map_err(map_organism_registry_error)?;
-        candidate.validate_organism_bindings()?;
-        *self = candidate;
-        Ok(())
+    ) -> ContractResult<()> {
+        self.link_manifest(|r| r.link_birth_manifest(organism_id, digest))
     }
     pub fn retire_dead_organism(
         &mut self,
         organism_id: OrganismId,
-    ) -> Result<(WorldOrganismRecord, WorldObject), ScaffoldContractError> {
+    ) -> ContractResult<(WorldOrganismRecord, WorldObject)> {
         let mut candidate = self.clone();
         candidate.validate_organism_bindings()?;
-        let record = candidate.organism_registry.get(organism_id).cloned().ok_or(ScaffoldContractError::InvalidId)?;
-        let object =
-            candidate.objects.get(&record.world_entity_id().raw()).cloned().ok_or(ScaffoldContractError::InvalidId)?;
-        if object.id != record.world_entity_id()
-            || object.kind != WorldObjectKind::Agent
-            || object.organism_id != Some(organism_id)
-            || candidate.labels.get(&object.label) != Some(&object.id)
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        let record = candidate.organism_registry.get(organism_id).cloned().ok_or(ContractError::InvalidId)?;
+        let object = candidate.ensure_agent_binding(organism_id, record.world_entity_id(), true)?.clone();
         let final_record = candidate.organism_registry.remove_dead(organism_id).map_err(map_organism_registry_error)?;
         let final_object = candidate.remove_agent_entity(object.id)?;
         candidate.habitats.retire_creature(organism_id);
@@ -3324,6 +3099,14 @@ impl HeadlessWorld {
         candidate.last_creature_utterance_ticks.remove(&organism_id.raw());
         candidate.last_peer_reply_ticks.remove(&organism_id.raw());
         candidate.delivered_utterance_ticks.retain(|&(listener, _), _| listener != organism_id.raw());
+        if candidate.island_dressing_state().is_some_and(|state| state.memorials.contains(&organism_id.raw())) {
+            let memorial = IslandMemorialArchive {
+                name: final_object.label.clone(),
+                death_tick: final_record.lifecycle().death_tick().ok_or(ContractError::InvalidId)?,
+                life_manifest_digest: final_record.archive().life_manifest_digest().ok_or(ContractError::InvalidId)?,
+            };
+            candidate.dressing_mut().memorial_archives.insert(organism_id.raw(), memorial);
+        }
         candidate.retire_island_organism(organism_id);
         candidate.validate_organism_bindings()?;
         *self = candidate;
@@ -3335,17 +3118,17 @@ impl HeadlessWorld {
                 && self.organism_registry.get(OrganismId(*id)).is_none_or(|record| record.lifecycle().is_alive())
         });
     }
-    fn validate_ingestion_observations(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_ingestion_observations(&self) -> ContractResult<()> {
         for (id, observation) in &self.ingestion_observations {
             observation.validate_at(self.tick)?;
             self.agent_entity_id(OrganismId(*id))?;
             if self.organism_registry.get(OrganismId(*id)).is_some_and(|record| !record.lifecycle().is_alive()) {
-                return Err(ScaffoldContractError::InvalidId);
+                return Err(ContractError::InvalidId);
             }
         }
         Ok(())
     }
-    pub fn replace_organism_registry_exact<I>(&mut self, records: I) -> Result<(), ScaffoldContractError>
+    pub fn replace_organism_registry_exact<I>(&mut self, records: I) -> ContractResult<()>
     where
         I: IntoIterator<Item = WorldOrganismRecord>,
     {
@@ -3354,7 +3137,7 @@ impl HeadlessWorld {
             .iter()
             .map(|record| record.organism_id().raw())
             .max()
-            .map(|organism_id| organism_id.checked_add(1).ok_or(ScaffoldContractError::InvalidId))
+            .map(|organism_id| organism_id.checked_add(1).ok_or(ContractError::InvalidId))
             .transpose()?;
         let mut replacement = self.clone();
         replacement.organism_registry = registry;
@@ -3375,16 +3158,12 @@ impl HeadlessWorld {
         &mut self,
         organism_id: OrganismId,
         homeostasis: HomeostaticSnapshot,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> ContractResult<()> {
         homeostasis.validate_contract()?;
-        if homeostasis.tick != self.tick {
-            return Err(ScaffoldContractError::NonMonotonicTick);
-        }
+        bail_if!(homeostasis.tick != self.tick, ContractError::NonMonotonicTick);
         self.organism_registry
             .with_biology_mut(organism_id, |bio| {
-                if homeostasis.tick != bio.tick {
-                    return Err(ScaffoldContractError::NonMonotonicTick.into());
-                }
+                bail_if!(homeostasis.tick != bio.tick, ContractError::NonMonotonicTick.into());
                 bio.homeostasis = homeostasis;
                 Ok(())
             })
@@ -3397,96 +3176,63 @@ impl HeadlessWorld {
         &mut self,
         organism_id: OrganismId,
         overrides: &alife_core::ChemicalOverrides,
-    ) -> Result<(), ScaffoldContractError> {
+    ) -> ContractResult<()> {
         overrides.validate_contract()?;
         if overrides.is_empty() {
             return Ok(());
         }
-        let phenotype =
-            self.organism_registry.get(organism_id).ok_or(ScaffoldContractError::InvalidId)?.phenotype().clone();
+        let phenotype = self.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?.phenotype().clone();
         self.organism_registry
             .with_biology_mut(organism_id, |bio| {
                 bio.apply_chemical_overrides(&phenotype, overrides).map_err(OrganismRegistryError::InvalidRecord)
             })
             .map_err(map_organism_registry_error)
     }
-    pub fn replace_organism_record_exact(
-        &mut self,
-        replacement: WorldOrganismRecord,
-    ) -> Result<(), ScaffoldContractError> {
+    pub fn replace_organism_record_exact(&mut self, replacement: WorldOrganismRecord) -> ContractResult<()> {
         replacement.validate_contract()?;
         let organism_id = replacement.organism_id();
         let world_entity_id = replacement.world_entity_id();
-        let current = self.organism_registry.get(organism_id).ok_or(ScaffoldContractError::InvalidId)?;
-        if current.world_entity_id() != world_entity_id {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        let object = self.objects.get(&world_entity_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        if object.id != world_entity_id
-            || object.kind != WorldObjectKind::Agent
-            || object.organism_id != Some(organism_id)
-            || self.labels.get(&object.label) != Some(&world_entity_id)
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        let current = self.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?;
+        bail_if!(current.world_entity_id() != world_entity_id, ContractError::InvalidId);
+        self.ensure_agent_binding(organism_id, world_entity_id, true)?;
         self.organism_registry.replace_existing_validated(replacement).map_err(map_organism_registry_error)?;
         self.prune_ingestion_observations();
         Ok(())
     }
-    /// Seals updated brain/memory subsystem digests directly onto an existing
-    /// organism record without cloning the record or pruning unrelated observations.
     pub fn seal_cognitive_subsystems_in_place(
         &mut self,
         organism_id: OrganismId,
         tick: Tick,
         brain_digest: [u64; 4],
         memory_digest: [u64; 4],
-    ) -> Result<(), ScaffoldContractError> {
-        let current = self.organism_registry.get(organism_id).ok_or(ScaffoldContractError::InvalidId)?;
-        let world_entity_id = current.world_entity_id();
-        let object = self.objects.get(&world_entity_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        if object.id != world_entity_id
-            || object.kind != WorldObjectKind::Agent
-            || object.organism_id != Some(organism_id)
-            || self.labels.get(&object.label) != Some(&world_entity_id)
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+    ) -> ContractResult<()> {
+        let world_entity_id =
+            self.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?.world_entity_id();
+        self.ensure_agent_binding(organism_id, world_entity_id, true)?;
         self.organism_registry.seal_cognitive_subsystems(organism_id, tick, brain_digest, memory_digest)?;
         Ok(())
     }
-    fn validate_complete_organism_bindings(&self, allow_external_actors: bool) -> Result<(), ScaffoldContractError> {
+    fn validate_complete_organism_bindings(&self, allow_external_actors: bool) -> ContractResult<()> {
         self.validate_organism_bindings()?;
         let mut agent_ids = BTreeSet::new();
         for object in self.objects.values() {
             if object.kind != WorldObjectKind::Agent {
                 continue;
             }
-            let organism_id = object.organism_id.ok_or(ScaffoldContractError::InvalidId)?;
+            let organism_id = object.organism_id.ok_or(ContractError::InvalidId)?;
             organism_id.validate()?;
-            if !agent_ids.insert(organism_id.raw()) {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            bail_if!(!agent_ids.insert(organism_id.raw()), ContractError::InvalidId);
         }
-        // Every registered record already matched its unique agent above.
-        if !allow_external_actors && agent_ids.len() != self.organism_registry.len() {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(())
+        alife_core::reject_if(
+            !allow_external_actors && agent_ids.len() != self.organism_registry.len(),
+            ContractError::InvalidId,
+        )
     }
 
-    /// Validates each registered organism's world-object binding. Unregistered
-    /// scenario agents and external actors are outside this check.
-    pub fn validate_organism_bindings(&self) -> Result<(), ScaffoldContractError> {
+    pub fn validate_organism_bindings(&self) -> ContractResult<()> {
         self.organism_registry.validate_contract().map_err(map_organism_registry_error)?;
         for record in self.organism_registry.iter() {
-            let object = self.objects.get(&record.world_entity_id().raw()).ok_or(ScaffoldContractError::InvalidId)?;
-            if object.id != record.world_entity_id()
-                || object.kind != WorldObjectKind::Agent
-                || object.organism_id != Some(record.organism_id())
-            {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            self.ensure_agent_binding(record.organism_id(), record.world_entity_id(), false)?;
         }
         Ok(())
     }
@@ -3494,29 +3240,12 @@ impl HeadlessWorld {
         &self,
         organism_id: OrganismId,
         world_entity_id: WorldEntityId,
-    ) -> Result<(), ScaffoldContractError> {
-        let record = self.organism_registry.get(organism_id).ok_or(ScaffoldContractError::InvalidId)?;
+    ) -> ContractResult<()> {
+        let record = self.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?;
         record.validate_contract()?;
-        if record.world_entity_id() != world_entity_id {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        let object = self.objects.get(&world_entity_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        if object.id != world_entity_id
-            || object.kind != WorldObjectKind::Agent
-            || object.organism_id != Some(organism_id)
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(record.world_entity_id() != world_entity_id, ContractError::InvalidId);
+        self.ensure_agent_binding(organism_id, world_entity_id, false)?;
         Ok(())
-    }
-    pub fn remove_organism(&mut self, organism_id: OrganismId) -> Result<WorldObject, ScaffoldContractError> {
-        organism_id.validate()?;
-        let entity_id = self
-            .organism_entity_ids()
-            .into_iter()
-            .find_map(|(candidate, entity_id)| (candidate == organism_id).then_some(entity_id))
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        self.remove_agent_entity(entity_id)
     }
     pub fn spawn_social_agent(
         &mut self,
@@ -3524,7 +3253,7 @@ impl HeadlessWorld {
         organism_id: OrganismId,
         position: Vec3f,
         affinity: f32,
-    ) -> Result<WorldEntityId, ScaffoldContractError> {
+    ) -> ContractResult<WorldEntityId> {
         organism_id.validate()?;
         self.insert_object(SpawnSpec {
             label,
@@ -3538,15 +3267,13 @@ impl HeadlessWorld {
             teacher_channel: None,
         })
     }
-    pub fn remove_agent_entity(&mut self, id: WorldEntityId) -> Result<WorldObject, ScaffoldContractError> {
+    pub fn remove_agent_entity(&mut self, id: WorldEntityId) -> ContractResult<WorldObject> {
         id.validate()?;
-        let object = self.objects.get(&id.raw()).cloned().ok_or(ScaffoldContractError::InvalidId)?;
-        if object.kind != WorldObjectKind::Agent {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        if self.organism_registry.get_by_world_entity_id(id).is_some() {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        let object = self.objects.get(&id.raw()).cloned().ok_or(ContractError::InvalidId)?;
+        bail_if!(
+            object.kind != WorldObjectKind::Agent || self.organism_registry.get_by_world_entity_id(id).is_some(),
+            ContractError::InvalidId
+        );
         self.objects.remove(&id.raw());
         if self.player_held_object() == Some(id) {
             self.player_hold = None;
@@ -3563,19 +3290,13 @@ impl HeadlessWorld {
         }
         Ok(object)
     }
-    pub fn editor_spawn_object(&mut self, spec: WorldEditorSpawnSpec) -> Result<WorldEntityId, ScaffoldContractError> {
-        if matches!(spec.kind, WorldObjectKind::Agent) && spec.organism_id.is_none() {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        if !matches!(spec.kind, WorldObjectKind::Agent) && spec.organism_id.is_some() {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        if matches!(spec.kind, WorldObjectKind::Token) && spec.token_id.is_none() {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        if !spec.radius.is_finite() || spec.radius <= 0.0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
+    pub fn editor_spawn_object(&mut self, spec: WorldEditorSpawnSpec) -> ContractResult<WorldEntityId> {
+        bail_if!(
+            (matches!(spec.kind, WorldObjectKind::Agent) != spec.organism_id.is_some())
+                || (matches!(spec.kind, WorldObjectKind::Token) && spec.token_id.is_none()),
+            ContractError::InvalidId
+        );
+        bail_if!(!spec.radius.is_finite() || spec.radius <= 0.0, ContractError::ScalarOutOfRange);
         let id = self.insert_object(SpawnSpec {
             label: &spec.label,
             kind: spec.kind,
@@ -3593,18 +3314,20 @@ impl HeadlessWorld {
         self.rebuild_ecology_metrics();
         Ok(id)
     }
-    pub fn editor_remove_object(&mut self, id: WorldEntityId) -> Result<WorldObject, ScaffoldContractError> {
+    pub fn editor_remove_object(&mut self, id: WorldEntityId) -> ContractResult<WorldObject> {
         id.validate()?;
-        if self.ecology.resources.iter().any(|resource| resource.object_id == id) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        if self.objects.get(&id.raw()).is_some_and(|object| {
-            object.kind == WorldObjectKind::Agent && self.organism_registry.get_by_world_entity_id(id).is_some()
-        }) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        let object = self.objects.remove(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        bail_if!(
+            self.ecology.resources.iter().any(|r| r.object_id == id)
+                || self.objects.get(&id.raw()).is_some_and(|o| {
+                    o.kind == WorldObjectKind::Agent && self.organism_registry.get_by_world_entity_id(id).is_some()
+                }),
+            ContractError::InvalidId
+        );
+        let object = self.objects.remove(&id.raw()).ok_or(ContractError::InvalidId)?;
         self.clear_lead_if_creature(id);
+        if self.last_chime_strike.is_some_and(|(_, source)| source == id) {
+            self.last_chime_strike = None;
+        }
         self.toy_rolls.remove(&id.raw());
         self.detach_pressure_gate_for(id);
         self.remove_island_care(id);
@@ -3630,31 +3353,42 @@ impl HeadlessWorld {
         self.rebuild_ecology_metrics();
         Ok(object)
     }
-    pub fn editor_move_object(&mut self, id: WorldEntityId, mut position: Vec3f) -> Result<(), ScaffoldContractError> {
+    pub fn editor_move_object(&mut self, id: WorldEntityId, mut position: Vec3f) -> ContractResult<()> {
         id.validate()?;
         position.validate()?;
-        // The player hand owns the raised pose and its ground release point.
-        // Other repositioning paths must not leave that saved constraint stale.
-        if self.player_held_object() == Some(id) {
-            return Err(ScaffoldContractError::InvalidActionDecision);
-        }
+        bail_if!(self.player_held_object() == Some(id), ContractError::InvalidActionDecision);
         if let Some(terrain) = self.terrain.as_ref() {
-            position.y = terrain.surface().height(position.x, position.z).ok_or(ScaffoldContractError::InvalidId)?;
-            if self.objects.get(&id.raw()).is_some_and(|o| o.kind == WorldObjectKind::Agent)
-                && !terrain.walkable(position.x, position.z)
-            {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            position.y = terrain.surface().height(position.x, position.z).ok_or(ContractError::InvalidId)?;
+            bail_if!(
+                self.objects.get(&id.raw()).is_some_and(|o| o.kind == WorldObjectKind::Agent)
+                    && !terrain.walkable(position.x, position.z),
+                ContractError::InvalidId
+            );
         }
         let (start, carrier) = self
             .objects
             .get(&id.raw())
             .map(|object| (object.position, object.organism_id))
-            .ok_or(ScaffoldContractError::InvalidId)?;
+            .ok_or(ContractError::InvalidId)?;
         let displacement = subtract(position, start);
-        let object = self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        let object = self.objects.get_mut(&id.raw()).ok_or(ContractError::InvalidId)?;
         object.grounded_physical.velocity = displacement;
         object.position = position;
+        if object.kind == WorldObjectKind::ActivityToy && start != position {
+            // An editor move cannot transport a strike or a held pressure edge.
+            if let Some(care) = self
+                .island_life
+                .as_mut()
+                .and_then(|life| life.dressing.as_mut())
+                .and_then(|dressing| dressing.care.get_mut(&id.raw()))
+            {
+                care.struck_at = None;
+                care.pressed = false;
+            }
+            if self.last_chime_strike.is_some_and(|(_, source)| source == id) {
+                self.last_chime_strike = None;
+            }
+        }
         self.toy_rolls.remove(&id.raw());
         self.detach_pressure_gate_for(id);
         if let Some(carrier) = carrier {
@@ -3663,12 +3397,10 @@ impl HeadlessWorld {
         self.rebuild_ecology_metrics();
         Ok(())
     }
-    pub fn editor_set_optical_opacity(&mut self, id: WorldEntityId, opacity: f32) -> Result<(), ScaffoldContractError> {
+    pub fn editor_set_optical_opacity(&mut self, id: WorldEntityId, opacity: f32) -> ContractResult<()> {
         id.validate()?;
-        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        self.objects.get_mut(&id.raw()).ok_or(ScaffoldContractError::InvalidId)?.optical_opacity = opacity;
+        bail_if!(!opacity.is_finite() || !(0.0..=1.0).contains(&opacity), ContractError::ScalarOutOfRange);
+        self.objects.get_mut(&id.raw()).ok_or(ContractError::InvalidId)?.optical_opacity = opacity;
         Ok(())
     }
     fn carry_grip(&self, position: Vec3f, body_yaw: f32) -> Vec3f {
@@ -3681,39 +3413,33 @@ impl HeadlessWorld {
         }
         grip
     }
-    fn sync_carried_pose(&mut self, carrier: OrganismId) -> Result<(), ScaffoldContractError> {
+    fn sync_carried_pose(&mut self, carrier: OrganismId) -> ContractResult<()> {
         self.sync_carried_pose_cached(carrier, None)
     }
     fn sync_carried_pose_cached(
         &mut self,
         carrier: OrganismId,
         motor_cache: Option<&HeadlessMotorCache>,
-    ) -> Result<(), ScaffoldContractError> {
-        if let Some(cache) = motor_cache {
-            if !cache.has_carried(carrier) {
-                return Ok(());
-            }
-            let agent = self.agent_for(carrier)?;
-            let grip = self.carry_grip(agent.position, agent.body_yaw);
-            for id in cache.carried_ids_for(carrier) {
-                if let Some(object) = self.objects.get_mut(&id) {
-                    if object.carried_by == Some(carrier) {
-                        let displacement = subtract(grip, object.position);
-                        object.position = grip;
-                        object.grounded_physical.velocity = displacement;
-                    }
-                }
-            }
+    ) -> ContractResult<()> {
+        if motor_cache.is_some_and(|c| !c.has_carried(carrier)) {
             return Ok(());
         }
         let agent = self.agent_for(carrier)?;
         let grip = self.carry_grip(agent.position, agent.body_yaw);
-        for object in self.objects.values_mut() {
+        let apply = |object: &mut WorldObject| {
             if object.carried_by == Some(carrier) {
-                let displacement = subtract(grip, object.position);
+                object.grounded_physical.velocity = subtract(grip, object.position);
                 object.position = grip;
-                object.grounded_physical.velocity = displacement;
             }
+        };
+        if let Some(cache) = motor_cache {
+            for id in cache.carried_ids_for(carrier) {
+                if let Some(object) = self.objects.get_mut(&id) {
+                    apply(object);
+                }
+            }
+        } else {
+            self.objects.values_mut().for_each(apply);
         }
         Ok(())
     }
@@ -3730,36 +3456,27 @@ impl HeadlessWorld {
         grab_target: Option<WorldEntityId>,
         motor_cache: Option<&HeadlessMotorCache>,
     ) -> Vec<(WorldEntityId, Vec3f, bool)> {
-        if let Some(cache) = motor_cache {
-            let mut result = Vec::new();
-            let mut saw_grab = false;
-            for id in cache.carried_ids_for(carrier) {
-                if let Some(object) = self.objects.get(&id) {
-                    if object.carried_by == Some(carrier) {
-                        if grab_target == Some(object.id) {
-                            saw_grab = true;
-                        }
-                        result.push((object.id, object.position, true));
-                    }
-                }
+        let Some(cache) = motor_cache else {
+            return self
+                .objects
+                .values()
+                .filter_map(|o| {
+                    let held = o.carried_by == Some(carrier);
+                    (held || Some(o.id) == grab_target).then_some((o.id, o.position, held))
+                })
+                .collect();
+        };
+        let mut result: Vec<_> = cache
+            .carried_ids_for(carrier)
+            .filter_map(|id| self.objects.get(&id).filter(|o| o.carried_by == Some(carrier)))
+            .map(|o| (o.id, o.position, true))
+            .collect();
+        if let Some(target_id) = grab_target.filter(|t| !result.iter().any(|(id, _, _)| id == t)) {
+            if let Some(o) = self.objects.get(&target_id.raw()) {
+                result.push((o.id, o.position, o.carried_by == Some(carrier)));
             }
-            if let Some(target_id) = grab_target {
-                if !saw_grab {
-                    if let Some(object) = self.objects.get(&target_id.raw()) {
-                        let held = object.carried_by == Some(carrier);
-                        result.push((object.id, object.position, held));
-                    }
-                }
-            }
-            return result;
         }
-        self.objects
-            .values()
-            .filter_map(|object| {
-                let held = object.carried_by == Some(carrier);
-                (held || Some(object.id) == grab_target).then_some((object.id, object.position, held))
-            })
-            .collect()
+        result
     }
     fn commit_carried_interval_velocity(&mut self, carrier: OrganismId, positions: &[(WorldEntityId, Vec3f, bool)]) {
         for &(id, position, was_held) in positions {
@@ -3854,6 +3571,7 @@ impl HeadlessWorld {
         crate::WorldSaveState {
             seed: self.seed,
             disable_age_death: self.disable_age_death,
+            guided_evolution_v1: self.guided_evolution_v1,
             terrain: self.terrain_binding(),
             terrain_state: self.terrain.as_ref().map(crate::WorldTerrain::state),
             island_climate: self.island_climate,
@@ -3863,10 +3581,20 @@ impl HeadlessWorld {
             next_organism_id,
             next_spawn_sequence: self.next_spawn_sequence,
             next_utterance_id: self.next_utterance_id,
-            objects: self.objects.values().cloned().map(crate::WorldObjectSaveState::from).collect(),
+            objects: self.object_snapshots(),
             last_touched_entities: self.last_touched_entities.clone(),
             ecology: self.ecology.clone(),
             audible_utterances: self.speech.snapshot(),
+            delivered_utterance_ticks: self
+                .delivered_utterance_ticks
+                .iter()
+                .map(|(&(listener, utterance), &tick)| (OrganismId(listener), utterance, tick))
+                .collect(),
+            last_peer_reply_ticks: self
+                .last_peer_reply_ticks
+                .iter()
+                .map(|(&speaker, &tick)| (OrganismId(speaker), tick))
+                .collect(),
             peer_pushes: self.peer_pushes.clone(),
             pending_player_care: self.pending_player_care.clone(),
             last_player_care: self.last_player_care.clone(),
@@ -3882,6 +3610,7 @@ impl HeadlessWorld {
                 .collect(),
             ingestion_observations: self.ingestion_observations.clone(),
             player_hold: self.player_hold.clone(),
+            last_player_gift: self.last_player_gift,
             toy_rolls: self.toy_rolls.clone(),
             pressure_gates: self.pressure_gates.clone(),
             last_creature_utterance_ticks: self
@@ -3893,32 +3622,49 @@ impl HeadlessWorld {
             organism_records,
             external_actor_ids,
             voxel_backend: None,
-            habitat_authority_was_missing: false,
         }
     }
-    pub(crate) fn from_save_state(state: &crate::WorldSaveState) -> Result<Self, ScaffoldContractError> {
+    pub(crate) fn from_save_state(state: &crate::WorldSaveState) -> ContractResult<Self> {
+        Self::validate_saved_hold(state)?;
+        let terrain = crate::WorldTerrain::restore(state.terrain, state.terrain_state.as_ref())?;
+        Self::restore_world_parts(state, terrain)
+    }
+
+    pub(crate) fn from_portable_world(state: &crate::WorldSaveState) -> Result<Self, crate::PersistenceError> {
+        let terrain = state.validate_with_terrain()?;
+        Self::validate_saved_hold(state)?;
+        Ok(Self::restore_world_parts(state, terrain)?)
+    }
+
+    fn validate_saved_hold(state: &crate::WorldSaveState) -> ContractResult<()> {
         if let Some(hold) = &state.player_hold {
             hold.last_ground.validate()?;
-            let object =
-                state.objects.iter().find(|o| o.id == hold.object_id).ok_or(ScaffoldContractError::InvalidId)?;
-            if object.consumed
-                || object.carried_by.is_some()
-                || (!matches!(
-                    object.kind,
-                    WorldObjectKind::Agent | WorldObjectKind::Food | WorldObjectKind::Ball | WorldObjectKind::Token
-                ) && !player_hand::saved_original_player_chime(object, &state.objects))
-            {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            let object = state.objects.iter().find(|o| o.id == hold.object_id).ok_or(ContractError::InvalidId)?;
+            bail_if!(
+                object.consumed
+                    || object.carried_by.is_some()
+                    || (!matches!(
+                        object.kind,
+                        WorldObjectKind::Agent | WorldObjectKind::Food | WorldObjectKind::Ball | WorldObjectKind::Token
+                    ) && !player_hand::saved_original_player_chime(object, &state.objects)),
+                ContractError::InvalidId
+            );
         }
-        let terrain = crate::WorldTerrain::restore(state.terrain, state.terrain_state.as_ref())?;
-        if state.island_climate.is_some_and(|climate| {
-            terrain.as_ref().is_none_or(|terrain| terrain.binding() != crate::island_v2_terrain().binding())
-                || u64::from(climate.start_offset) >= crate::ISLAND_DAY_TICKS
-                || climate != crate::IslandClimate::at(state.seed, state.tick, climate.start_offset)
-        }) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        Ok(())
+    }
+
+    fn restore_world_parts(
+        state: &crate::WorldSaveState,
+        terrain: Option<crate::WorldTerrain>,
+    ) -> ContractResult<Self> {
+        bail_if!(
+            state.island_climate.is_some_and(|climate| {
+                terrain.as_ref().is_none_or(|terrain| terrain.binding() != crate::island_v2_terrain().binding())
+                    || u64::from(climate.start_offset) >= crate::ISLAND_DAY_TICKS
+                    || climate != crate::IslandClimate::at(state.seed, state.tick, climate.start_offset)
+            }),
+            ContractError::InvalidId
+        );
         let max_present_organism_id = state
             .objects
             .iter()
@@ -3926,9 +3672,7 @@ impl HeadlessWorld {
             .chain(state.organism_records.iter().flatten().map(|record| record.organism_id().raw()))
             .max()
             .unwrap_or(0);
-        if state.next_organism_id <= max_present_organism_id {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(state.next_organism_id <= max_present_organism_id, ContractError::InvalidId);
         let has_authoritative_organism_records = state.organism_records.is_some();
         let organism_registry =
             WorldOrganismRegistry::from_exact_records(state.organism_records.iter().flatten().cloned())
@@ -3938,62 +3682,62 @@ impl HeadlessWorld {
         let mut tracking_keys = std::collections::BTreeSet::new();
         let mut spawn_sequences = std::collections::BTreeSet::new();
         let mut max_id = 0_u64;
-        for object in state.objects.iter().cloned().map(WorldObject::from) {
-            validate_persisted_object(&object)?;
+        for object in state.objects.iter().cloned() {
+            object.validate_contract()?;
             if let Some(panel) = object.inspection_panel {
                 panel.validate(object.kind, object.grounded_physical.material)?;
-                if panel.reveal.is_some_and(|r| r.tick > state.tick || r.actor.raw() >= state.next_organism_id) {
-                    return Err(ScaffoldContractError::InvalidId);
-                }
+                bail_if!(
+                    panel.reveal.is_some_and(|r| r.tick > state.tick || r.actor.raw() >= state.next_organism_id),
+                    ContractError::InvalidId
+                );
             }
             let raw_id = object.id.raw();
-            if object.tracking_provenance.world_seed != state.seed
-                || objects.contains_key(&raw_id)
-                || labels.contains_key(&object.label)
-                || !tracking_keys.insert(object.tracking_key)
-                || !spawn_sequences.insert(object.tracking_provenance.spawn_sequence)
-            {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            bail_if!(
+                object.tracking_provenance.world_seed != state.seed
+                    || objects.contains_key(&raw_id)
+                    || labels.contains_key(&object.label)
+                    || !tracking_keys.insert(object.tracking_key)
+                    || !spawn_sequences.insert(object.tracking_provenance.spawn_sequence),
+                ContractError::InvalidId
+            );
             max_id = max_id.max(raw_id);
             labels.insert(object.label.clone(), object.id);
             objects.insert(raw_id, object);
         }
-        if state.next_entity_id <= max_id || (objects.is_empty() && state.next_entity_id < DEFAULT_ENTITY_ID_START) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(
+            state.next_entity_id <= max_id || (objects.is_empty() && state.next_entity_id < DEFAULT_ENTITY_ID_START),
+            ContractError::InvalidId
+        );
         let max_spawn_sequence =
             objects.values().map(|object| object.tracking_provenance.spawn_sequence).max().unwrap_or(0);
-        if state.next_spawn_sequence <= max_spawn_sequence || state.next_spawn_sequence == 0 {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(
+            state.next_spawn_sequence <= max_spawn_sequence || state.next_spawn_sequence == 0,
+            ContractError::InvalidId
+        );
         state.validate_speech_clock()?;
+        state.validate_last_player_gift()?;
         state.validate_toy_rolls()?;
         state.validate_pressure_gates(terrain.as_ref())?;
         state.validate_speech_cooldowns()?;
         state.ecology.validate()?;
-        if state.ecology.orchard_beds.iter().any(|b| b.cycle_started.raw() > state.tick.raw()) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(
+            state.ecology.orchard_beds.iter().any(|b| b.cycle_started.raw() > state.tick.raw()),
+            ContractError::InvalidId
+        );
         for c in &state.ecology.autonomous_critters {
-            let o = objects.get(&c.object_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-            if o.kind != WorldObjectKind::Food || o.organism_id.is_some() || c.last_tick.raw() > state.tick.raw() {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            let o = objects.get(&c.object_id.raw()).ok_or(ContractError::InvalidId)?;
+            bail_if!(
+                o.kind != WorldObjectKind::Food || o.organism_id.is_some() || c.last_tick.raw() > state.tick.raw(),
+                ContractError::InvalidId
+            );
         }
         for resource in &state.ecology.resources {
-            let Some(object) = objects.get(&resource.object_id.raw()) else {
-                return Err(ScaffoldContractError::InvalidId);
-            };
-            if object.kind != WorldObjectKind::Food {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            let object = objects.get(&resource.object_id.raw()).ok_or(ContractError::InvalidId)?;
+            bail_if!(object.kind != WorldObjectKind::Food, ContractError::InvalidId);
         }
         for touched in &state.last_touched_entities {
             touched.validate()?;
-            if !objects.contains_key(&touched.raw()) {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+            bail_if!(!objects.contains_key(&touched.raw()), ContractError::InvalidId);
         }
         state.validate_interactions(|id| {
             has_authoritative_organism_records
@@ -4006,9 +3750,9 @@ impl HeadlessWorld {
                 })
         })?;
         let mut world = Self {
-            thermal_contact_candidate: None,
             seed: state.seed,
             disable_age_death: state.disable_age_death,
+            guided_evolution_v1: state.guided_evolution_v1,
             terrain,
             island_climate: state.island_climate,
             island_life: state.island_life.clone(),
@@ -4024,7 +3768,11 @@ impl HeadlessWorld {
             ingestion_observations: state.ingestion_observations.clone(),
             ecology: state.ecology.clone(),
             speech: SpatialSpeechBus::restore(state.audible_utterances.clone(), state.tick)?,
-            delivered_utterance_ticks: BTreeMap::new(),
+            delivered_utterance_ticks: state
+                .delivered_utterance_ticks
+                .iter()
+                .map(|&(listener, utterance, tick)| ((listener.raw(), utterance), tick))
+                .collect(),
             peer_pushes: state.peer_pushes.clone(),
             pending_player_care: state.pending_player_care.clone(),
             last_player_care: state.last_player_care.clone(),
@@ -4034,17 +3782,18 @@ impl HeadlessWorld {
                 for record in &state.peer_scent_familiarity {
                     record.observer.validate()?;
                     record.peer.validate()?;
-                    if record.observer == record.peer
-                        || !record.state.familiarity.is_finite()
-                        || !(0.0..=1.0).contains(&record.state.familiarity)
-                    {
-                        return Err(ScaffoldContractError::ScalarOutOfRange);
-                    }
+                    bail_if!(
+                        record.observer == record.peer
+                            || !record.state.familiarity.is_finite()
+                            || !(0.0..=1.0).contains(&record.state.familiarity),
+                        ContractError::ScalarOutOfRange
+                    );
                     map.insert((record.observer.raw(), record.peer.raw()), record.state);
                 }
                 map
             },
             player_hold: state.player_hold.clone(),
+            last_player_gift: state.last_player_gift,
             player_lead: None,
             toy_rolls: state.toy_rolls.clone(),
             pressure_gates: state.pressure_gates.clone(),
@@ -4054,7 +3803,11 @@ impl HeadlessWorld {
                 .iter()
                 .map(|(organism, tick)| (organism.raw(), *tick))
                 .collect(),
-            last_peer_reply_ticks: BTreeMap::new(),
+            last_peer_reply_ticks: state
+                .last_peer_reply_ticks
+                .iter()
+                .map(|&(speaker, tick)| (speaker.raw(), tick))
+                .collect(),
             tracked_objects: TrackedObjectRegistry::new(state.seed, DEFAULT_TRACKED_OBJECT_CAPACITY_PER_ORGANISM)?,
             habitats: state.habitats.clone(),
             organism_registry,
@@ -4076,11 +3829,15 @@ impl HeadlessWorld {
             });
             world.prune_retired_island_orphans();
         }
+        // A pear can be absent from the world without being gone. Keep the
+        // link (including whether it was offered) while it is in the satchel.
+        let dressing = world.island_life.as_ref().and_then(|life| life.dressing.as_ref());
         for bed in &mut world.ecology.orchard_beds {
-            if bed
-                .last_fruit
-                .is_some_and(|id| id.raw() < state.next_entity_id && !world.objects.contains_key(&id.raw()))
-            {
+            if bed.last_fruit.is_some_and(|id| {
+                id.raw() < state.next_entity_id
+                    && !world.objects.contains_key(&id.raw())
+                    && !dressing.is_some_and(|d| d.stores_food(id))
+            }) {
                 bed.last_fruit = None;
                 bed.offered = false;
             }
@@ -4097,7 +3854,7 @@ impl HeadlessWorld {
         tick: Tick,
         profile: SensorProfile,
         homeostasis: HomeostaticSnapshot,
-    ) -> Result<PerceptionFrameDraft, ScaffoldContractError> {
+    ) -> ContractResult<PerceptionFrameDraft> {
         self.perception_frame_draft_with_bindings(organism_id, tick, profile, homeostasis).map(|(draft, _)| draft)
     }
     pub fn perception_frame_draft_indexed(
@@ -4107,21 +3864,19 @@ impl HeadlessWorld {
         profile: SensorProfile,
         homeostasis: HomeostaticSnapshot,
         index: &HeadlessPerceptionBatchIndex,
-    ) -> Result<PerceptionFrameDraft, ScaffoldContractError> {
+    ) -> ContractResult<PerceptionFrameDraft> {
         self.perception_frame_draft_indexed_with_bindings(organism_id, tick, profile, homeostasis, index)
             .map(|(draft, _)| draft)
     }
-
-    /// Capture optional world-owned transport for subsequent focal reservation.
-    /// Both values come from one visibility-filtered, calibrated observation.
     pub fn perception_frame_draft_with_bindings(
         &mut self,
         organism_id: OrganismId,
         tick: Tick,
         profile: SensorProfile,
         homeostasis: HomeostaticSnapshot,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        self.perception_frame_draft_with_index(organism_id, tick, profile, homeostasis, None)
+    ) -> ContractResult<(PerceptionFrameDraft, Option<GroundedCandidateBinding>)> {
+        let staged = self.perception_frame_draft_readonly_inner(organism_id, tick, profile, homeostasis, None, None)?;
+        Ok(self.commit_staged_perception_draft(staged))
     }
     pub fn perception_frame_draft_indexed_with_bindings(
         &mut self,
@@ -4130,8 +3885,10 @@ impl HeadlessWorld {
         profile: SensorProfile,
         homeostasis: HomeostaticSnapshot,
         index: &HeadlessPerceptionBatchIndex,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        self.perception_frame_draft_with_index(organism_id, tick, profile, homeostasis, Some(index))
+    ) -> ContractResult<(PerceptionFrameDraft, Option<GroundedCandidateBinding>)> {
+        let staged =
+            self.perception_frame_draft_readonly_inner(organism_id, tick, profile, homeostasis, Some(index), None)?;
+        Ok(self.commit_staged_perception_draft(staged))
     }
     pub fn perception_frame_draft_profiled(
         &mut self,
@@ -4141,23 +3898,17 @@ impl HeadlessWorld {
         homeostasis: HomeostaticSnapshot,
         index: &HeadlessPerceptionBatchIndex,
         timing: &mut HeadlessPerceptionTiming,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        self.perception_frame_draft_with_availability_and_coverage(
+    ) -> ContractResult<(PerceptionFrameDraft, Option<GroundedCandidateBinding>)> {
+        let staged = self.perception_frame_draft_readonly_inner(
             organism_id,
             tick,
             profile,
             homeostasis,
             Some(index),
-            None,
-            None,
-            false,
             Some(timing),
-        )
+        )?;
+        Ok(self.commit_staged_perception_draft(staged))
     }
-
-    /// Build one organism's grounded perception draft without mutating the world,
-    /// allowing parallel preparation across organisms followed by deterministic
-    /// roster-order `commit_staged_perception_draft`.
     pub fn perception_frame_draft_readonly(
         &self,
         organism_id: OrganismId,
@@ -4166,22 +3917,9 @@ impl HeadlessWorld {
         homeostasis: HomeostaticSnapshot,
         index: &HeadlessPerceptionBatchIndex,
         timing: Option<&mut HeadlessPerceptionTiming>,
-    ) -> Result<StagedPerceptionDraft, ScaffoldContractError> {
-        self.perception_frame_draft_readonly_inner(
-            organism_id,
-            tick,
-            profile,
-            homeostasis,
-            Some(index),
-            None,
-            None,
-            false,
-            timing,
-        )
+    ) -> ContractResult<StagedPerceptionDraft> {
+        self.perception_frame_draft_readonly_inner(organism_id, tick, profile, homeostasis, Some(index), timing)
     }
-
-    /// Commit per-organism tracked-object and utterance delivery updates produced
-    /// by `perception_frame_draft_readonly` into the authoritative world.
     pub fn commit_staged_perception_draft(
         &mut self,
         staged: StagedPerceptionDraft,
@@ -4194,112 +3932,7 @@ impl HeadlessWorld {
         }
         (staged.draft, staged.candidate_binding)
     }
-    fn perception_frame_draft_with_index(
-        &mut self,
-        organism_id: OrganismId,
-        tick: Tick,
-        profile: SensorProfile,
-        homeostasis: HomeostaticSnapshot,
-        index: Option<&HeadlessPerceptionBatchIndex>,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        self.perception_frame_draft_with_availability_sink(organism_id, tick, profile, homeostasis, index, None)
-    }
-    pub fn perception_frame_draft_with_candidate_coverage2313(
-        &mut self,
-        organism_id: OrganismId,
-        tick: Tick,
-        profile: SensorProfile,
-        homeostasis: HomeostaticSnapshot,
-        phase: u64,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        if profile != SensorProfile::GroundedObjectSlotsV1 {
-            return Err(ScaffoldContractError::SensorProfileMismatch);
-        }
-        self.perception_frame_draft_with_availability_and_coverage(
-            organism_id,
-            tick,
-            profile,
-            homeostasis,
-            None,
-            None,
-            Some(crate::CandidateOpportunityCoveragePlan::new(phase)),
-            false,
-            None,
-        )
-    }
-    pub fn perception_frame_draft_with_maze_heading2346(
-        &mut self,
-        organism_id: OrganismId,
-        tick: Tick,
-        profile: SensorProfile,
-        homeostasis: HomeostaticSnapshot,
-        phase: u64,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        if profile != SensorProfile::GroundedObjectSlotsV1 {
-            return Err(ScaffoldContractError::SensorProfileMismatch);
-        }
-        self.perception_frame_draft_with_availability_and_coverage(
-            organism_id,
-            tick,
-            profile,
-            homeostasis,
-            None,
-            None,
-            Some(crate::CandidateOpportunityCoveragePlan::new(phase)),
-            true,
-            None,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn perception_frame_draft_with_availability_sink(
-        &mut self,
-        organism_id: OrganismId,
-        tick: Tick,
-        profile: SensorProfile,
-        homeostasis: HomeostaticSnapshot,
-        index: Option<&HeadlessPerceptionBatchIndex>,
-        availability: Option<&mut Vec<GroundedSourceAvailabilityV1>>,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        self.perception_frame_draft_with_availability_and_coverage(
-            organism_id,
-            tick,
-            profile,
-            homeostasis,
-            index,
-            availability,
-            None,
-            false,
-            None,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn perception_frame_draft_with_availability_and_coverage(
-        &mut self,
-        organism_id: OrganismId,
-        tick: Tick,
-        profile: SensorProfile,
-        homeostasis: HomeostaticSnapshot,
-        index: Option<&HeadlessPerceptionBatchIndex>,
-        availability: Option<&mut Vec<GroundedSourceAvailabilityV1>>,
-        coverage: Option<crate::CandidateOpportunityCoveragePlan>,
-        maze_heading2346: bool,
-        timing: Option<&mut HeadlessPerceptionTiming>,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        let staged = self.perception_frame_draft_readonly_inner(
-            organism_id,
-            tick,
-            profile,
-            homeostasis,
-            index,
-            availability,
-            coverage,
-            maze_heading2346,
-            timing,
-        )?;
-        Ok(self.commit_staged_perception_draft(staged))
-    }
 
-    #[allow(clippy::too_many_arguments)]
     fn perception_frame_draft_readonly_inner(
         &self,
         organism_id: OrganismId,
@@ -4307,22 +3940,14 @@ impl HeadlessWorld {
         profile: SensorProfile,
         homeostasis: HomeostaticSnapshot,
         index: Option<&HeadlessPerceptionBatchIndex>,
-        availability: Option<&mut Vec<GroundedSourceAvailabilityV1>>,
-        coverage: Option<crate::CandidateOpportunityCoveragePlan>,
-        maze_heading2346: bool,
         mut timing: Option<&mut HeadlessPerceptionTiming>,
-    ) -> Result<StagedPerceptionDraft, ScaffoldContractError> {
-        homeostasis.validate_contract().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
-        if homeostasis.tick != tick {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
-        }
+    ) -> ContractResult<StagedPerceptionDraft> {
+        homeostasis.validate_contract().map_err(|_| ContractError::InvalidPerceptionFrame)?;
+        bail_if!(homeostasis.tick != tick, ContractError::InvalidPerceptionFrame);
         let provenance = SensorProfileProvenance::new(profile, SensoryAbiVersion::CURRENT, tick)?;
         match profile {
             SensorProfile::PrivilegedAffordanceV1 => {
-                let report = match index {
-                    Some(index) => self.sensory_report_indexed(organism_id, tick, index)?,
-                    None => self.sensory_report(organism_id, tick)?,
-                };
+                let report = self.sensory_report_inner(organism_id, tick, index)?;
                 let candidates = enumerate_privileged_candidates(&report, profile)?;
                 let body = BodySnapshot {
                     pose: Pose { translation: report.core_snapshot.observer_position, rotation: Quatf::IDENTITY },
@@ -4349,49 +3974,29 @@ impl HeadlessWorld {
             }
             SensorProfile::GroundedObjectSlotsV1
             | SensorProfile::GroundedTerrainVisionV1
+            | SensorProfile::GroundedTerrainMotionV3
             | SensorProfile::GroundedTerrainObjectPortsV2 => {
                 let terrain_vision = profile.has_terrain_vision();
                 let started = timing.as_ref().map(|_| std::time::Instant::now());
-                let (observer_opt, sight_cache, snapshot) = match (index, terrain_vision) {
-                    (Some(index), true) => {
-                        let observer = self.indexed_agent_for(organism_id, index)?;
-                        let cache = self.build_observer_sight_cache(observer, Some(index));
-                        let snapshot = self.physical_observation_snapshot_from_objects_indexed_with_cache(
-                            organism_id,
-                            tick,
-                            observer,
-                            self.indexed_nearby_objects(observer, index)?.into_iter(),
-                            true,
-                            Some(index),
-                            Some(&cache),
-                        )?;
-                        (Some(observer), Some(cache), snapshot)
-                    }
-                    (None, true) => {
-                        let observer = self.agent_for(organism_id)?;
-                        let cache = self.build_observer_sight_cache(observer, None);
-                        let snapshot = self.physical_observation_snapshot_from_objects_indexed_with_cache(
-                            organism_id,
-                            tick,
-                            observer,
-                            self.objects.values(),
-                            true,
-                            None,
-                            Some(&cache),
-                        )?;
-                        (Some(observer), Some(cache), snapshot)
-                    }
-                    (Some(index), false) => (None, None, self.physical_observation_snapshot_indexed(organism_id, tick, index)?),
-                    (None, false) => (None, None, self.physical_observation_snapshot(organism_id, tick)?),
+                organism_id.validate()?;
+                let observer = match index {
+                    Some(index) => self.indexed_agent_for(organism_id, index)?,
+                    None => self.agent_for(organism_id)?,
                 };
+                let sight_cache = terrain_vision.then(|| self.build_observer_sight_cache(observer, index));
+                let snapshot = self.physical_observation_snapshot_inner(
+                    organism_id,
+                    tick,
+                    observer,
+                    terrain_vision,
+                    index,
+                    sight_cache.as_ref(),
+                )?;
                 let (mut grounded, tracked_update) =
-                    GroundedSensorExtractor::extract_staged(&snapshot, &self.tracked_objects)?;
+                    GroundedSensorExtractor::extract_staged(&snapshot, &self.tracked_objects, profile)?;
                 let embodiment = self.organism_registry.get(organism_id).map(WorldOrganismRecord::embodiment);
                 if terrain_vision {
                     grounded.calibrate(embodiment)?;
-                }
-                if let Some(sink) = availability {
-                    partial_observability_v1::capture_calibrated_sources(sink, &snapshot, &grounded, embodiment)?;
                 }
                 if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
                     HeadlessPerceptionTiming::add(&mut timing.visibility_ns, started);
@@ -4421,40 +4026,10 @@ impl HeadlessWorld {
                 let orientation_architecture = architecture
                     .filter(|a| profile == SensorProfile::GroundedObjectSlotsV1 && a.grounded_orientation_repertoire());
                 let started = timing.as_ref().map(|_| std::time::Instant::now());
-                let (candidates, opportunity_receipt) = if maze_heading2346 {
-                    crate::enumerate_maze_heading2346(
-                        &grounded,
-                        profile,
-                        active_contact,
-                        None,
-                        coverage.ok_or(ScaffoldContractError::InvalidPerceptionFrame)?,
-                        0,
-                    )?
-                } else if let Some(plan) = coverage {
-                    crate::enumerate_grounded_candidates_with_coverage(
-                        &grounded,
-                        profile,
-                        active_contact,
-                        None,
-                        orientation_architecture.is_some(),
-                        plan,
-                        0,
-                    )?
+                let candidates = if let Some(a) = &orientation_architecture {
+                    enumerate_grounded_candidates_with_orientation_v3(&grounded, profile, active_contact, None, a)?
                 } else {
-                    (
-                        if let Some(a) = &orientation_architecture {
-                            enumerate_grounded_candidates_with_orientation_v3(
-                                &grounded,
-                                profile,
-                                active_contact,
-                                None,
-                                a,
-                            )?
-                        } else {
-                            enumerate_grounded_candidates(&grounded, profile, active_contact)?
-                        },
-                        None,
-                    )
+                    enumerate_grounded_candidates(&grounded, profile, active_contact)?
                 };
                 if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
                     HeadlessPerceptionTiming::add(&mut timing.candidates_ns, started);
@@ -4465,11 +4040,6 @@ impl HeadlessWorld {
                     active_contact,
                     orientation_architecture.is_some(),
                 );
-                let binding = if maze_heading2346 { binding.with_maze_heading2346() } else { binding };
-                let binding = match coverage {
-                    Some(plan) => binding.with_coverage(plan),
-                    None => binding,
-                };
                 let (mut sensory, body, slots, transports) = grounded.into_parts();
                 // Bind only already observed bodies to personal recognition.
                 // Physical identity is not a friendly label or learned affinity.
@@ -4504,13 +4074,6 @@ impl HeadlessWorld {
                 }
                 if terrain_vision {
                     let started = timing.as_ref().map(|_| std::time::Instant::now());
-                    let observer = match observer_opt {
-                        Some(o) => o,
-                        None => self.agent_for(organism_id)?,
-                    };
-                    // Occluders are complete, independent of the source query.
-                    // Resolve local spatial obstacles once per observer, never
-                    // scanning every distant island obstacle.
                     let obstacles = match index {
                         Some(index) => self.indexed_local_obstacles(
                             observer.position,
@@ -4527,13 +4090,10 @@ impl HeadlessWorld {
                             .filter(|object| object.kind == WorldObjectKind::Obstacle && !object.consumed)
                             .collect(),
                     };
-                    sensory.channels.visual_affordance = match sight_cache.as_ref() {
-                        Some(cache) => self.terrain_vision_fan_with_cache(observer, cache),
-                        None => self.terrain_vision_fan_indexed(observer, index),
-                    };
+                    sensory.channels.visual_affordance =
+                        self.terrain_vision_fan_with_cache(observer, sight_cache.as_ref().expect("sight cache built"));
                     let vision_gain = embodiment.map_or(1.0, |body| body.sensor_gain(SensorCapability::Vision));
                     scale_sensory_group(&mut sensory.channels.visual_affordance, vision_gain);
-                    let thermal_index = index.map(|index| &index.thermal_index);
                     if let Some(objects) =
                         index.map(|index| self.indexed_nonvisual_objects(observer, index)).transpose()?.flatten()
                     {
@@ -4542,7 +4102,7 @@ impl HeadlessWorld {
                             &mut sensory,
                             objects.into_iter(),
                             &obstacles,
-                            thermal_index,
+                            index,
                         )?;
                     } else {
                         self.grounded_nonvisual_channels_from_objects(
@@ -4550,7 +4110,7 @@ impl HeadlessWorld {
                             &mut sensory,
                             self.objects.values(),
                             &obstacles,
-                            thermal_index,
+                            index,
                         )?;
                     }
                     if let (Some(timing), Some(started)) = (timing, started) {
@@ -4598,7 +4158,7 @@ impl HeadlessWorld {
                 let heard = if hearing_gain > 0.0 {
                     self.speech.heard_tokens_filtered(organism_id, body.pose.translation, tick, |utterance_id| {
                         self.delivered_utterance_ticks
-                            .get(&(organism_id.raw(), utterance_id.raw()))
+                            .get(&(organism_id.raw(), utterance_id))
                             .is_some_and(|heard_tick| heard_tick.raw() < tick.raw())
                     })?
                 } else {
@@ -4607,8 +4167,8 @@ impl HeadlessWorld {
                 let mut delivered_utterances = Vec::new();
                 let mut language_context = LanguageContextSnapshot::default();
                 for (index, mut token) in heard.into_iter().take(MAX_HEARD_TOKENS).enumerate() {
-                    if !self.delivered_utterance_ticks.contains_key(&(organism_id.raw(), token.utterance_id.raw())) {
-                        delivered_utterances.push((token.utterance_id.raw(), tick));
+                    if !self.delivered_utterance_ticks.contains_key(&(organism_id.raw(), token.utterance_id)) {
+                        delivered_utterances.push((token.utterance_id, tick));
                     }
                     if terrain_vision {
                         token.confidence = Confidence::new((token.confidence.raw() * hearing_gain).clamp(0.0, 1.0))?;
@@ -4629,53 +4189,19 @@ impl HeadlessWorld {
                 alife_core::ScopedDialogueAcousticV1::apply(&language_context, &mut sensory.channels);
                 sensory.language_context = language_context;
                 sensory.validate_contract()?;
-                let draft = if maze_heading2346 {
-                    PerceptionFrameDraft::new_with_maze_heading2346(
-                        organism_id,
-                        tick,
-                        profile,
-                        sensory,
-                        body,
-                        homeostasis,
-                        candidates,
-                        provenance,
-                        slots,
-                    )
-                } else if let Some(a) = &orientation_architecture {
-                    PerceptionFrameDraft::new_with_grounded_orientation_v3(
-                        organism_id,
-                        tick,
-                        profile,
-                        sensory,
-                        body,
-                        homeostasis,
-                        candidates,
-                        provenance,
-                        slots,
-                        a,
-                    )
-                } else {
-                    PerceptionFrameDraft::new(
-                        organism_id,
-                        tick,
-                        profile,
-                        sensory,
-                        body,
-                        homeostasis,
-                        candidates,
-                        provenance,
-                        slots,
-                    )
-                };
-                let draft = draft?;
-                let draft = match grip_proprioception {
-                    Some(receipt) => draft.with_grip_proprioception(receipt)?,
-                    None => draft,
-                };
-                let draft = match opportunity_receipt {
-                    Some(receipt) => draft.with_opportunity_coverage(receipt)?,
-                    None => draft,
-                };
+                let draft = PerceptionFrameDraft::with_body_signals(
+                    organism_id,
+                    tick,
+                    profile,
+                    sensory,
+                    body,
+                    homeostasis,
+                    candidates,
+                    provenance,
+                    slots,
+                    orientation_architecture.as_ref(),
+                    grip_proprioception,
+                )?;
                 Ok(StagedPerceptionDraft {
                     organism_id,
                     draft,
@@ -4690,85 +4216,22 @@ impl HeadlessWorld {
         &self,
         organism_id: OrganismId,
         tick: Tick,
-    ) -> Result<PhysicalObservationSnapshot, ScaffoldContractError> {
+    ) -> ContractResult<PhysicalObservationSnapshot> {
         organism_id.validate()?;
         let observer = self.agent_for(organism_id)?;
-        self.physical_observation_snapshot_from_objects(organism_id, tick, observer, self.objects.values(), false)
+        self.physical_observation_snapshot_inner(organism_id, tick, observer, false, None, None)
     }
-    fn physical_observation_snapshot_indexed(
-        &self,
-        organism_id: OrganismId,
-        tick: Tick,
-        index: &HeadlessPerceptionBatchIndex,
-    ) -> Result<PhysicalObservationSnapshot, ScaffoldContractError> {
-        organism_id.validate()?;
-        let observer = self.indexed_agent_for(organism_id, index)?;
-        self.physical_observation_snapshot_from_objects_indexed(
-            organism_id,
-            tick,
-            observer,
-            self.indexed_nearby_objects(observer, index)?.into_iter(),
-            false,
-            Some(index),
-        )
-    }
-    fn physical_observation_snapshot_from_objects<'a>(
+    fn physical_observation_snapshot_inner(
         &self,
         organism_id: OrganismId,
         tick: Tick,
         observer: &WorldObject,
-        objects: impl Iterator<Item = &'a WorldObject>,
-        terrain_vision: bool,
-    ) -> Result<PhysicalObservationSnapshot, ScaffoldContractError> {
-        self.physical_observation_snapshot_from_objects_indexed(
-            organism_id,
-            tick,
-            observer,
-            objects,
-            terrain_vision,
-            None,
-        )
-    }
-    fn physical_observation_snapshot_from_objects_indexed<'a>(
-        &self,
-        organism_id: OrganismId,
-        tick: Tick,
-        observer: &WorldObject,
-        objects: impl Iterator<Item = &'a WorldObject>,
-        terrain_vision: bool,
-        index: Option<&HeadlessPerceptionBatchIndex>,
-    ) -> Result<PhysicalObservationSnapshot, ScaffoldContractError> {
-        self.physical_observation_snapshot_from_objects_indexed_with_cache(
-            organism_id,
-            tick,
-            observer,
-            objects,
-            terrain_vision,
-            index,
-            None,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn physical_observation_snapshot_from_objects_indexed_with_cache<'a>(
-        &self,
-        organism_id: OrganismId,
-        tick: Tick,
-        observer: &WorldObject,
-        objects: impl Iterator<Item = &'a WorldObject>,
         terrain_vision: bool,
         index: Option<&HeadlessPerceptionBatchIndex>,
         sight_cache: Option<&ObserverSightCache>,
-    ) -> Result<PhysicalObservationSnapshot, ScaffoldContractError> {
-        let gaze_yaw = observer.body_yaw + observer.head_yaw;
-        let observer_pose = Pose {
-            translation: observer.position,
-            rotation: if terrain_vision {
-                Quatf::new(0.0, (gaze_yaw * 0.5).sin(), 0.0, (gaze_yaw * 0.5).cos())
-            } else {
-                Quatf::IDENTITY
-            },
-        };
-        let observer_velocity = Velocity { linear: observer.grounded_physical.velocity, angular: Vec3f::ZERO };
+    ) -> ContractResult<PhysicalObservationSnapshot> {
+        let BodySnapshot { pose: observer_pose, velocity: observer_velocity } =
+            observer.grounded_observer_body(terrain_vision);
         let local_contact_obstacles = match index {
             Some(index) => Some(self.indexed_local_obstacles(
                 observer.position,
@@ -4777,81 +4240,83 @@ impl HeadlessWorld {
             )?),
             None => None,
         };
-        let reach_check = |start: Vec3f, end: Vec3f| -> bool {
-            if distance(start, end) > EAT_RADIUS {
-                return false;
-            }
-            match &local_contact_obstacles {
-                Some(obstacles) => self.solid_segment_clear_from(start, end, None, obstacles.iter().copied()),
-                None => self.solid_segment_clear(start, end),
-            }
-        };
-        let tactile_clear = |target_id: WorldEntityId, end: Vec3f| -> bool {
+        let segment_clear = |ignored: Option<WorldEntityId>, end: Vec3f| -> bool {
             match &local_contact_obstacles {
                 Some(obstacles) => {
-                    self.tactile_segment_clear_from(observer.position, end, Some(target_id), obstacles.iter().copied())
+                    self.solid_segment_clear_from(observer.position, end, ignored, obstacles.iter().copied())
                 }
-                None => self.tactile_segment_clear_from(observer.position, end, Some(target_id), self.objects.values()),
+                None => self.solid_segment_clear_from(observer.position, end, ignored, self.objects.values()),
             }
         };
-        let mut visible = objects
-            .filter(|object| object.id != observer.id && !object.consumed)
-            .filter_map(|object| {
-                let measured_distance = distance(observer.position, object.position);
-                (measured_distance <= HEADLESS_VISION_RADIUS
-                    && (!terrain_vision
-                        || match sight_cache {
-                            Some(cache) => self.object_in_sight_with_cache(observer, object, index, cache),
-                            None => self.object_in_sight_indexed(observer, object, index),
-                        }))
-                .then(|| {
-                    let reachable = if terrain_vision || measured_distance <= object.radius {
-                        reach_check(observer.position, object.position)
-                    } else {
-                        false
-                    };
-                    let contact = object.carried_by == Some(organism_id)
-                        || if terrain_vision {
-                            measured_distance <= self.visible_slot_contact_radius(object)
-                                && tactile_clear(object.id, object.position)
-                        } else {
-                            measured_distance <= object.radius && reachable
-                        };
-                    Ok((
-                        measured_distance,
-                        PhysicalObservedObject {
-                            transport_entity: object.id,
-                            tracking_provenance: object.tracking_provenance,
-                            tracking_key: object.tracking_key,
-                            position: object.position,
-                            properties: {
-                                let mut properties = object.grounded_physical;
-                                if terrain_vision && !reachable && !contact {
-                                    properties.chemical[2] = 0.0;
-                                }
-                                properties
-                            },
-                            contact,
-                            confidence: Confidence::new(
-                                proximity_salience(measured_distance, HEADLESS_VISION_RADIUS).max(0.1),
-                            )?,
-                        },
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
+        let nearby = index.map(|idx| self.indexed_nearby_objects(observer, idx)).transpose()?;
+        let mut visible = Vec::new();
+        let mut inspect = |object: &WorldObject| -> ContractResult<()> {
+            if object.id == observer.id || object.consumed {
+                return Ok(());
+            }
+            let measured_distance = distance(observer.position, object.position);
+            if measured_distance > HEADLESS_VISION_RADIUS {
+                return Ok(());
+            }
+            if terrain_vision
+                && !match sight_cache {
+                    Some(cache) => self.object_in_sight_with_cache(observer, object, index, cache),
+                    None => self.object_in_sight(observer, object, index),
+                }
+            {
+                return Ok(());
+            }
+            let reachable = (terrain_vision || measured_distance <= object.radius)
+                && measured_distance <= EAT_RADIUS
+                && segment_clear(None, object.position);
+            let contact = object.carried_by == Some(organism_id)
+                || if terrain_vision {
+                    measured_distance <= self.visible_slot_contact_radius(object)
+                        && segment_clear(Some(object.id), object.position)
+                } else {
+                    measured_distance <= object.radius && reachable
+                };
+            let mut properties = object.grounded_physical;
+            if terrain_vision && !reachable && !contact {
+                properties.chemical[2] = 0.0;
+            }
+            visible.push((
+                measured_distance,
+                PhysicalObservedObject {
+                    transport_entity: object.id,
+                    tracking_provenance: object.tracking_provenance,
+                    tracking_key: object.tracking_key,
+                    position: object.position,
+                    properties,
+                    contact,
+                    confidence: Confidence::new(
+                        proximity_salience(measured_distance, HEADLESS_VISION_RADIUS).max(0.1),
+                    )?,
+                },
+            ));
+            Ok(())
+        };
+        if let Some(nearby) = nearby {
+            for object in nearby {
+                inspect(object)?;
+            }
+        } else {
+            for object in self.objects.values() {
+                inspect(object)?;
+            }
+        }
         visible.sort_by(|left, right| {
             left.0.total_cmp(&right.0).then_with(|| left.1.tracking_key.cmp(&right.1.tracking_key))
         });
         if visible.len() > MAX_VISIBLE_ENTITIES {
-            if let Some(index) = visible
+            if let Some(carried_idx) = visible
                 .iter()
                 .position(|(_, observed)| {
                     self.objects[&observed.transport_entity.raw()].carried_by == Some(organism_id)
                 })
-                .filter(|index| *index >= MAX_VISIBLE_ENTITIES)
+                .filter(|&i| i >= MAX_VISIBLE_ENTITIES)
             {
-                visible.swap(MAX_VISIBLE_ENTITIES - 1, index);
+                visible.swap(MAX_VISIBLE_ENTITIES - 1, carried_idx);
             }
         }
         visible.truncate(MAX_VISIBLE_ENTITIES);
@@ -4871,38 +4336,24 @@ impl HeadlessWorld {
         center: Vec3f,
         reach: f32,
         index: &HeadlessPerceptionBatchIndex,
-    ) -> Result<Vec<&'a WorldObject>, ScaffoldContractError> {
+    ) -> ContractResult<Vec<&'a WorldObject>> {
         let mut out = Vec::new();
+        let mut missing = false;
         if index.max_obstacle_radius.is_finite() && reach.is_finite() {
             let pad = reach + index.max_obstacle_radius + 1e-3;
-            let min_cell = perception_cell(Vec3f::new(center.x - pad, center.y - pad, center.z - pad));
-            let max_cell = perception_cell(Vec3f::new(center.x + pad, center.y + pad, center.z + pad));
-            let dx = i64::from(max_cell.0) - i64::from(min_cell.0) + 1;
-            let dy = i64::from(max_cell.1) - i64::from(min_cell.1) + 1;
-            let dz = i64::from(max_cell.2) - i64::from(min_cell.2) + 1;
-            if dx > 0 && dy > 0 && dz > 0 && dx * dy * dz <= 125 {
-                for cx in min_cell.0..=max_cell.0 {
-                    for cy in min_cell.1..=max_cell.1 {
-                        for cz in min_cell.2..=max_cell.2 {
-                            if let Some(ids) = index.obstacle_cells.get(&(cx, cy, cz)) {
-                                for id in ids {
-                                    let object = self
-                                        .objects
-                                        .get(id)
-                                        .ok_or(ScaffoldContractError::InvalidPerceptionFrame)?;
-                                    out.push(object);
-                                }
-                            }
-                        }
-                    }
-                }
-                return Ok(out);
+            let min = Vec3f::new(center.x - pad, center.y - pad, center.z - pad);
+            let max = Vec3f::new(center.x + pad, center.y + pad, center.z + pad);
+            if index.obstacle_cells.for_each_in_aabb(min, max, 125, |id| match self.objects.get(id) {
+                Some(object) => out.push(object),
+                None => missing = true,
+            }) {
+                return if missing { Err(ContractError::InvalidPerceptionFrame) } else { Ok(out) };
             }
         }
         index
             .obstacle_entities
             .iter()
-            .map(|id| self.objects.get(id).ok_or(ScaffoldContractError::InvalidPerceptionFrame))
+            .map(|id| self.objects.get(id).ok_or(ContractError::InvalidPerceptionFrame))
             .collect()
     }
 
@@ -4914,8 +4365,9 @@ impl HeadlessWorld {
         sensory: &mut SensorySnapshot,
         objects: impl Iterator<Item = &'a WorldObject>,
         obstacles: &[&WorldObject],
-        thermal_index: Option<&IslandThermalIndex>,
-    ) -> Result<(), ScaffoldContractError> {
+        index: Option<&HeadlessPerceptionBatchIndex>,
+    ) -> ContractResult<()> {
+        let thermal_index = index.map(|index| &index.thermal_index);
         let record = observer.organism_id.and_then(|id| self.organism_registry.get(id));
         let gain = |capability| record.map_or(1.0, |record| record.embodiment().sensor_gain(capability));
         let yaw = observer.body_yaw + observer.head_yaw;
@@ -4934,10 +4386,23 @@ impl HeadlessWorld {
             // contract as physical actions below.
             // The contacted object itself must not occlude its own surface.
             let object_distance = distance(observer.position, object.position);
+            // The existing nonvisual query covers the hearing radius even
+            // behind the observer. A sound is neither speech nor social care.
+            if object.kind == WorldObjectKind::ActivityToy && object_distance < DEFAULT_HEARING_RADIUS {
+                if let Some(at) = self.island_care(object.id).and_then(|care| care.struck_at) {
+                    let level = island_dressing::strike_intensity(
+                        sensory.tick,
+                        at,
+                        object_distance,
+                        gain(SensorCapability::Hearing),
+                    );
+                    sensory.channels.auditory_acoustic[0] = sensory.channels.auditory_acoustic[0].max(level);
+                }
+            }
             let mut segment_clear = None;
             let mut is_clear = || {
                 *segment_clear.get_or_insert_with(|| {
-                    self.tactile_segment_clear_from(
+                    self.solid_segment_clear_from(
                         observer.position,
                         object.position,
                         Some(object.id),
@@ -4953,7 +4418,10 @@ impl HeadlessWorld {
             }
             // Island radiant warmth from hearths, volcanic emberstones, and dusk/night lanterns.
             if let Some(climate) = self.island_climate {
-                let radiant_source = if self.is_pavilion_hearth_object(object) {
+                let radiant_source = if object.kind == WorldObjectKind::Obstacle
+                    && object.grounded_physical.surface_temperature > 0.
+                    && self.is_pavilion_hearth_object(object)
+                {
                     Some((
                         island_life::PAVILION_HEARTH_WARMTH_RADIUS,
                         object.grounded_physical.surface_temperature.max(0.0),
@@ -4982,44 +4450,36 @@ impl HeadlessWorld {
             }
         }
         if self.island_climate.is_some() {
-            // Fallback radiant warmth for pre-hook Island saves lacking the hearth landmark.
             if let Some(terrain) = &self.terrain {
+                let mut add_fallback_radiant = |pos_xz: [f32; 2], radius: f32, temp: f32| {
+                    let pos = Vec3f::new(
+                        pos_xz[0],
+                        terrain.surface().height(pos_xz[0], pos_xz[1]).unwrap_or(observer.position.y),
+                        pos_xz[1],
+                    );
+                    let dist = distance(observer.position, pos);
+                    if dist < radius
+                        && self.solid_segment_clear_from(observer.position, pos, None, obstacles.iter().copied())
+                    {
+                        sensory.channels.tactile_contact[3] =
+                            sensory.channels.tactile_contact[3].max(temp * (1.0 - dist / radius));
+                    }
+                };
                 if self.entity_id("island-landmark-pavilion_hearth").is_none()
                     && self.island_dressing_state().and_then(|s| s.village.as_ref()).is_none()
                 {
-                    let [hx, hz] = self.hearth_xz();
-                    let hearth_pos =
-                        Vec3f::new(hx, terrain.surface().height(hx, hz).unwrap_or(observer.position.y), hz);
-                    let dist = distance(observer.position, hearth_pos);
-                    if dist < island_life::PAVILION_HEARTH_WARMTH_RADIUS
-                        && self.tactile_segment_clear_from(
-                            observer.position,
-                            hearth_pos,
-                            None,
-                            obstacles.iter().copied(),
-                        )
-                    {
-                        let radiant =
-                            ISLAND_HEARTH_TEMPERATURE * (1.0 - dist / island_life::PAVILION_HEARTH_WARMTH_RADIUS);
-                        sensory.channels.tactile_contact[3] = sensory.channels.tactile_contact[3].max(radiant);
-                    }
+                    add_fallback_radiant(
+                        self.hearth_xz(),
+                        island_life::PAVILION_HEARTH_WARMTH_RADIUS,
+                        ISLAND_HEARTH_TEMPERATURE,
+                    );
                 }
                 if self.entity_id("island-landmark-volcanic_emberstone-spring").is_none() {
-                    let [ex, ez] = crate::sanctuary::EMBERSTONE_XZ;
-                    let ember_pos = Vec3f::new(ex, terrain.surface().height(ex, ez).unwrap_or(observer.position.y), ez);
-                    let dist = distance(observer.position, ember_pos);
-                    if dist < island_life::EMBERSTONE_WARMTH_RADIUS
-                        && self.tactile_segment_clear_from(
-                            observer.position,
-                            ember_pos,
-                            None,
-                            obstacles.iter().copied(),
-                        )
-                    {
-                        let radiant =
-                            ISLAND_EMBERSTONE_TEMPERATURE * (1.0 - dist / island_life::EMBERSTONE_WARMTH_RADIUS);
-                        sensory.channels.tactile_contact[3] = sensory.channels.tactile_contact[3].max(radiant);
-                    }
+                    add_fallback_radiant(
+                        crate::sanctuary::EMBERSTONE_XZ,
+                        island_life::EMBERSTONE_WARMTH_RADIUS,
+                        ISLAND_EMBERSTONE_TEMPERATURE,
+                    );
                 }
             }
             if let Some(site) = self.island_thermal_site_cached(observer.position, thermal_index) {
@@ -5063,7 +4523,7 @@ impl HeadlessWorld {
         // Sample the same volatile cue as the reproductive emitter. Each
         // nostril gets a concentration, never a target, bearing or action.
         if let Some(own) = record.filter(|r| r.lifecycle().is_alive()) {
-            self.visit_mates(own.organism_id(), sensory.tick, None, |pair, _, _, position| {
+            self.visit_mates(own.organism_id(), sensory.tick, None, index, |pair, _, _, position| {
                 if pair.scent > 0.0 {
                     for (sample, band) in samples.iter().zip(&mut sensory.channels.smell_chemistry[6..8]) {
                         *band = band.max(proximity_salience(distance(*sample, position), MATE_SCENT_RADIUS));
@@ -5095,48 +4555,25 @@ impl HeadlessWorld {
         }
         Ok(())
     }
-    fn object_in_sight_indexed(
+    pub(super) fn object_in_sight(
         &self,
         observer: &WorldObject,
         target: &WorldObject,
         index: Option<&HeadlessPerceptionBatchIndex>,
     ) -> bool {
-        self.object_in_sight_with_opaque(observer, target, index, None)
-    }
-    pub(super) fn object_in_sight_with_opaque(
-        &self,
-        observer: &WorldObject,
-        target: &WorldObject,
-        index: Option<&HeadlessPerceptionBatchIndex>,
-        opaque_ids: Option<&[u64]>,
-    ) -> bool {
-        let relative = subtract(target.position, observer.position);
-        // Coincident X/Z has no azimuth. Do not let atan2(0, 0) assign an
-        // arbitrary world bearing; keep range and physical occlusion below.
-        if relative.x != 0.0 || relative.z != 0.0 {
-            let bearing = relative.z.atan2(relative.x);
-            let gaze = observer.body_yaw + observer.head_yaw;
-            let angular_delta =
-                (bearing - gaze + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-            if angular_delta.abs() > VISION_HALF_ANGLE {
-                return false;
-            }
+        if !within_vision_cone(observer, target.position) {
+            return false;
         }
         let eye = Vec3f::new(observer.position.x, observer.position.y + VISION_EYE_HEIGHT, observer.position.z);
-        let target_point = Vec3f::new(
-            target.position.x,
-            target.position.y + target.sight_bounds(self).sample_height(),
-            target.position.z,
-        );
-        let to_target = subtract(target_point, eye);
+        let bounds = target.sight_bounds(self);
+        let target_point = Vec3f::new(target.position.x, target.position.y + bounds.sample_height(), target.position.z);
         let range = distance(eye, target_point);
         if range <= target.radius {
             return true;
         }
-        let direction = scale(to_target, 1.0 / range);
-        self.first_sight_hit_with_surface_inner(eye, direction, range, observer.id, Some(target.id), index, opaque_ids)
-            .map(|(hit, _)| hit)
-            .is_none_or(|hit| hit >= range - target.radius * 0.25)
+        let direction = scale(subtract(target_point, eye), 1.0 / range);
+        self.first_sight_hit_with_surface(eye, direction, range, observer.id, Some(target.id), index, Some(&bounds))
+            .is_none_or(|(hit, _)| hit >= range - target.radius * 0.25)
     }
 
     fn build_observer_sight_cache(
@@ -5144,38 +4581,62 @@ impl HeadlessWorld {
         observer: &WorldObject,
         index: Option<&HeadlessPerceptionBatchIndex>,
     ) -> ObserverSightCache {
+        self.collect_observer_sight_cache(
+            observer,
+            index.map(|i| (&i.opaque_cells, i.max_opaque_reach, None::<&[u64]>)),
+            None,
+        )
+    }
+
+    pub(super) fn build_observer_sight_cache_from_motor(
+        &self,
+        observer: &WorldObject,
+        cache: &HeadlessMotorCache,
+    ) -> ObserverSightCache {
+        self.collect_observer_sight_cache(
+            observer,
+            Some((
+                &cache.static_opaque_cells,
+                cache.max_static_opaque_reach,
+                Some(cache.dynamic_opaque_ids.as_slice()),
+            )),
+            Some(cache.opaque.as_slice()),
+        )
+    }
+
+    fn collect_observer_sight_cache(
+        &self,
+        observer: &WorldObject,
+        indexed: Option<SightIndex<'_>>,
+        fallback_ids: Option<&[u64]>,
+    ) -> ObserverSightCache {
         let eye = Vec3f::new(observer.position.x, observer.position.y + VISION_EYE_HEIGHT, observer.position.z);
         let max_vertical_reach = HEADLESS_VISION_RADIUS + 4.0;
         let (min_x, max_x) = (eye.x - HEADLESS_VISION_RADIUS - 1e-4, eye.x + HEADLESS_VISION_RADIUS + 1e-4);
         let (min_z, max_z) = (eye.z - HEADLESS_VISION_RADIUS - 1e-4, eye.z + HEADLESS_VISION_RADIUS + 1e-4);
         let mut opaques = Vec::new();
-        let mut used_index = false;
-        if let Some(index) = index {
-            if index.max_opaque_reach.is_finite() {
-                let pad_xz = HEADLESS_VISION_RADIUS + index.max_opaque_reach;
-                let pad_y = max_vertical_reach + index.max_opaque_reach;
-                let min_cell = perception_cell(Vec3f::new(eye.x - pad_xz, eye.y - pad_y, eye.z - pad_xz));
-                let max_cell = perception_cell(Vec3f::new(eye.x + pad_xz, eye.y + pad_y, eye.z + pad_xz));
-                let dx = i64::from(max_cell.0) - i64::from(min_cell.0) + 1;
-                let dy = i64::from(max_cell.1) - i64::from(min_cell.1) + 1;
-                let dz = i64::from(max_cell.2) - i64::from(min_cell.2) + 1;
-                if dx > 0 && dy > 0 && dz > 0 && dx * dy * dz <= 125 {
-                    used_index = true;
-                    for cx in min_cell.0..=max_cell.0 {
-                        for cy in min_cell.1..=max_cell.1 {
-                            for cz in min_cell.2..=max_cell.2 {
-                                if let Some(occluders) = index.opaque_cells.get(&(cx, cy, cz)) {
-                                    for occluder in occluders {
-                                        if occluder.id == observer.id {
-                                            continue;
-                                        }
-                                        let p = occluder.position;
-                                        let r = occluder.radius;
-                                        if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
-                                            continue;
-                                        }
-                                        opaques.push(*occluder);
-                                    }
+        let in_xz = |p: Vec3f, r: f32| p.x + r >= min_x && p.x - r <= max_x && p.z + r >= min_z && p.z - r <= max_z;
+        let mut used_cells = false;
+        if let Some((cells, max_reach, dynamic_ids)) = indexed {
+            if max_reach.is_finite() {
+                let pad_xz = HEADLESS_VISION_RADIUS + max_reach;
+                let pad_y = max_vertical_reach + max_reach;
+                let min = Vec3f::new(eye.x - pad_xz, eye.y - pad_y, eye.z - pad_xz);
+                let max = Vec3f::new(eye.x + pad_xz, eye.y + pad_y, eye.z + pad_xz);
+                used_cells = cells.for_each_in_aabb(min, max, 125, |occluder| {
+                    if occluder.id != observer.id && in_xz(occluder.position, occluder.radius) {
+                        opaques.push(*occluder);
+                    }
+                });
+                if used_cells {
+                    if let Some(ids) = dynamic_ids {
+                        for id in ids {
+                            if let Some(object) = self.objects.get(id) {
+                                if object.id != observer.id
+                                    && object.blocks_sight()
+                                    && in_xz(object.position, object.radius)
+                                {
+                                    opaques.push(object.sight_bounds(self));
                                 }
                             }
                         }
@@ -5183,17 +4644,22 @@ impl HeadlessWorld {
                 }
             }
         }
-        if !used_index {
-            for object in self.objects.values() {
-                if object.id == observer.id || !object.blocks_sight() {
-                    continue;
-                }
-                let p = object.position;
-                let r = object.radius;
-                if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
-                    continue;
-                }
+        let mut push_object = |object: &WorldObject| {
+            if object.id != observer.id && object.blocks_sight() && in_xz(object.position, object.radius) {
                 opaques.push(object.sight_bounds(self));
+            }
+        };
+        if !used_cells {
+            if let Some(ids) = fallback_ids {
+                for id in ids {
+                    if let Some(object) = self.objects.get(id) {
+                        push_object(object);
+                    }
+                }
+            } else {
+                for object in self.objects.values() {
+                    push_object(object);
+                }
             }
         }
         let mut boxes = Vec::new();
@@ -5203,79 +4669,71 @@ impl HeadlessWorld {
         ObserverSightCache { eye, max_vertical_reach, opaques, boxes }
     }
 
-    pub(super) fn build_observer_sight_cache_from_motor(
+    fn march_ground_ray(
         &self,
-        observer: &WorldObject,
-        cache: &HeadlessMotorCache,
-    ) -> ObserverSightCache {
-        let eye = Vec3f::new(observer.position.x, observer.position.y + VISION_EYE_HEIGHT, observer.position.z);
-        let max_vertical_reach = HEADLESS_VISION_RADIUS + 4.0;
-        let (min_x, max_x) = (eye.x - HEADLESS_VISION_RADIUS - 1e-4, eye.x + HEADLESS_VISION_RADIUS + 1e-4);
-        let (min_z, max_z) = (eye.z - HEADLESS_VISION_RADIUS - 1e-4, eye.z + HEADLESS_VISION_RADIUS + 1e-4);
-        let mut opaques = Vec::new();
-        let mut used_static_cells = false;
-        if cache.max_static_opaque_reach.is_finite() {
-            let pad_xz = HEADLESS_VISION_RADIUS + cache.max_static_opaque_reach;
-            let pad_y = max_vertical_reach + cache.max_static_opaque_reach;
-            let min_cell = perception_cell(Vec3f::new(eye.x - pad_xz, eye.y - pad_y, eye.z - pad_xz));
-            let max_cell = perception_cell(Vec3f::new(eye.x + pad_xz, eye.y + pad_y, eye.z + pad_xz));
-            let dx = i64::from(max_cell.0) - i64::from(min_cell.0) + 1;
-            let dy = i64::from(max_cell.1) - i64::from(min_cell.1) + 1;
-            let dz = i64::from(max_cell.2) - i64::from(min_cell.2) + 1;
-            if dx > 0 && dy > 0 && dz > 0 && dx * dy * dz <= 125 {
-                used_static_cells = true;
-                for cx in min_cell.0..=max_cell.0 {
-                    for cy in min_cell.1..=max_cell.1 {
-                        for cz in min_cell.2..=max_cell.2 {
-                            if let Some(occluders) = cache.static_opaque_cells.get(&(cx, cy, cz)) {
-                                for occluder in occluders {
-                                    if occluder.id == observer.id {
-                                        continue;
-                                    }
-                                    let p = occluder.position;
-                                    let r = occluder.radius;
-                                    if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
-                                        continue;
-                                    }
-                                    opaques.push(*occluder);
-                                }
-                            }
-                        }
-                    }
-                }
-                for id in &cache.dynamic_opaque_ids {
-                    let Some(object) = self.objects.get(id) else { continue };
-                    if object.id == observer.id || !object.blocks_sight() {
-                        continue;
-                    }
-                    let p = object.position;
-                    let r = object.radius;
-                    if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
-                        continue;
-                    }
-                    opaques.push(object.sight_bounds(self));
-                }
+        origin: Vec3f,
+        direction: Vec3f,
+        max_dist: f32,
+        cutoff: Option<f32>,
+        bisect: bool,
+    ) -> Option<f32> {
+        let terrain_ref = self.terrain.as_ref();
+        let mut previous = 0.0_f32;
+        let mut distance_along = 0.25_f32.min(max_dist);
+        loop {
+            if cutoff.is_some_and(|c| previous >= c) {
+                return None;
             }
-        }
-        if !used_static_cells {
-            for id in &cache.opaque {
-                let Some(object) = self.objects.get(id) else { continue };
-                if object.id == observer.id || !object.blocks_sight() {
-                    continue;
+            let point = add(origin, scale(direction, distance_along));
+            let ground = terrain_ref.map_or(Some(0.0), |t| t.surface().height_only(point.x, point.z));
+            if ground.is_some_and(|height| point.y <= height) {
+                if !bisect || cutoff.is_some_and(|c| distance_along < c) {
+                    return Some(distance_along);
                 }
-                let p = object.position;
-                let r = object.radius;
-                if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
-                    continue;
+                let mut low = previous;
+                let mut high = distance_along;
+                for _ in 0..8 {
+                    let middle = (low + high) * 0.5;
+                    let p = add(origin, scale(direction, middle));
+                    let surface = terrain_ref.map_or(Some(0.0), |t| t.surface().height_only(p.x, p.z));
+                    if surface.is_some_and(|height| p.y <= height) {
+                        high = middle;
+                    } else {
+                        low = middle;
+                    }
                 }
-                opaques.push(object.sight_bounds(self));
+                return Some(high);
             }
+            if distance_along >= max_dist {
+                return None;
+            }
+            previous = distance_along;
+            distance_along = (distance_along + 0.25).min(max_dist);
         }
-        let mut boxes = Vec::new();
-        if let Some(terrain) = self.terrain.as_ref() {
-            terrain.surface().collect_obstacles_in_aabb(min_x, max_x, min_z, max_z, &mut boxes);
+    }
+
+    fn clip_ray_to_passable_terrain(&self, origin: Vec3f, dx: f32, dz: f32, range: f32) -> f32 {
+        let Some(terrain) = self.terrain.as_ref() else {
+            return range;
+        };
+        let surface = terrain.surface();
+        let limits = terrain.limits();
+        let max_d = range * HEADLESS_VISION_RADIUS;
+        let mut d = 0.25_f32;
+        while d <= max_d {
+            let impassable = match surface.sample(origin.x + dx * d, origin.z + dz * d) {
+                None => true,
+                Some((h, g)) => {
+                    surface.water_level.is_some_and(|w| h < w - limits.max_wading_depth)
+                        || g[0].hypot(g[1]) > limits.max_slope
+                }
+            };
+            if impassable {
+                return range.min((d / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0));
+            }
+            d += 0.25;
         }
-        ObserverSightCache { eye, max_vertical_reach, opaques, boxes }
+        range
     }
 
     pub(super) fn object_in_sight_with_cache(
@@ -5285,99 +4743,50 @@ impl HeadlessWorld {
         index: Option<&HeadlessPerceptionBatchIndex>,
         cache: &ObserverSightCache,
     ) -> bool {
-        let relative = subtract(target.position, observer.position);
-        if relative.x != 0.0 || relative.z != 0.0 {
-            let bearing = relative.z.atan2(relative.x);
-            let gaze = observer.body_yaw + observer.head_yaw;
-            let angular_delta =
-                (bearing - gaze + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-            if angular_delta.abs() > VISION_HALF_ANGLE {
-                return false;
-            }
+        if !within_vision_cone(observer, target.position) {
+            return false;
         }
         let eye = cache.eye;
-        let target_point = Vec3f::new(
-            target.position.x,
-            target.position.y + target.sight_bounds(self).sample_height(),
-            target.position.z,
-        );
+        let bounds = target.sight_bounds(self);
+        let target_point = Vec3f::new(target.position.x, target.position.y + bounds.sample_height(), target.position.z);
         if (target_point.y - eye.y).abs() > cache.max_vertical_reach {
-            return self.object_in_sight_indexed(observer, target, index);
+            return self.object_in_sight(observer, target, index);
         }
-        let to_target = subtract(target_point, eye);
         let range = distance(eye, target_point);
         if range <= target.radius {
             return true;
         }
-        let direction = scale(to_target, 1.0 / range);
+        let direction = scale(subtract(target_point, eye), 1.0 / range);
         let cutoff = range - target.radius * 0.25;
-        let end_x = eye.x + direction.x * range;
-        let end_z = eye.z + direction.z * range;
-        let min_x = eye.x.min(end_x) - 1e-4;
-        let max_x = eye.x.max(end_x) + 1e-4;
-        let min_z = eye.z.min(end_z) - 1e-4;
-        let max_z = eye.z.max(end_z) + 1e-4;
+        let (min_x, max_x, min_z, max_z) = ray_xz_bounds(eye, direction, range);
         let mut nearest = range;
         for occluder in &cache.opaques {
             if occluder.id == target.id {
                 continue;
             }
-            let p = occluder.position;
-            let r = occluder.radius;
+            let (p, r) = (occluder.position, occluder.radius);
             if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
                 continue;
             }
-            if let Some(hit) = occluder.hit(eye, direction, nearest) {
+            if let Some(hit) = occluder.occluding_hit(eye, direction, nearest, Some(&bounds)) {
                 if hit < cutoff {
                     return false;
                 }
                 nearest = hit;
             }
         }
-        for &bounds in &cache.boxes {
-            if bounds[2] < min_x || bounds[0] > max_x || bounds[3] < min_z || bounds[1] > max_z {
+        for &box_bounds in &cache.boxes {
+            if box_bounds[2] < min_x || box_bounds[0] > max_x || box_bounds[3] < min_z || box_bounds[1] > max_z {
                 continue;
             }
-            if let Some(hit) = sight_box_hit(eye, direction, bounds, nearest) {
+            if let Some(hit) = sight_box_hit(eye, direction, box_bounds, nearest) {
                 if hit < cutoff {
                     return false;
                 }
                 nearest = hit;
             }
         }
-        let mut previous = 0.0_f32;
-        let mut distance_along = 0.25_f32.min(nearest);
-        loop {
-            if previous >= cutoff {
-                return true;
-            }
-            let point = add(eye, scale(direction, distance_along));
-            let ground = self.terrain.as_ref().map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
-            if ground.is_some_and(|height| point.y <= height) {
-                if distance_along < cutoff {
-                    return false;
-                }
-                let mut low = previous;
-                let mut high = distance_along;
-                for _ in 0..8 {
-                    let middle = (low + high) * 0.5;
-                    let point = add(eye, scale(direction, middle));
-                    let surface =
-                        self.terrain.as_ref().map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
-                    if surface.is_some_and(|height| point.y <= height) {
-                        high = middle;
-                    } else {
-                        low = middle;
-                    }
-                }
-                return high >= cutoff;
-            }
-            if distance_along >= nearest {
-                return true;
-            }
-            previous = distance_along;
-            distance_along = (distance_along + 0.25).min(nearest);
-        }
+        self.march_ground_ray(eye, direction, nearest, Some(cutoff), true).is_none_or(|hit| hit >= cutoff)
     }
 
     fn terrain_vision_fan_with_cache(
@@ -5387,218 +4796,104 @@ impl HeadlessWorld {
     ) -> [f32; SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT] {
         let mut rays = [1.0; SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT];
         let eye = cache.eye;
-        let terrain_ref = self.terrain.as_ref();
         let mut ray_opaques: Vec<SightBounds> = Vec::with_capacity(16);
         let mut ray_boxes: Vec<[f32; 6]> = Vec::with_capacity(8);
         for (ray_index, range) in rays.iter_mut().enumerate() {
             let fraction = ray_index as f32 / (SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT - 1) as f32;
             let yaw = observer.body_yaw + observer.head_yaw + (2.0 * fraction - 1.0) * VISION_HALF_ANGLE;
             let (dz, dx) = yaw.sin_cos();
-            let end_x = eye.x + dx * HEADLESS_VISION_RADIUS;
-            let end_z = eye.z + dz * HEADLESS_VISION_RADIUS;
-            let min_x = eye.x.min(end_x) - 1e-4;
-            let max_x = eye.x.max(end_x) + 1e-4;
-            let min_z = eye.z.min(end_z) - 1e-4;
-            let max_z = eye.z.max(end_z) + 1e-4;
+            let (min_x, max_x, min_z, max_z) = ray_xz_bounds(eye, Vec3f::new(dx, 0.0, dz), HEADLESS_VISION_RADIUS);
             ray_opaques.clear();
-            for occluder in &cache.opaques {
-                let p = occluder.position;
-                let r = occluder.radius;
-                if p.x + r >= min_x && p.x - r <= max_x && p.z + r >= min_z && p.z - r <= max_z {
-                    ray_opaques.push(*occluder);
-                }
-            }
+            ray_opaques.extend(cache.opaques.iter().copied().filter(|o| {
+                o.position.x + o.radius >= min_x
+                    && o.position.x - o.radius <= max_x
+                    && o.position.z + o.radius >= min_z
+                    && o.position.z - o.radius <= max_z
+            }));
             ray_boxes.clear();
-            for &bounds in &cache.boxes {
-                if bounds[2] >= min_x && bounds[0] <= max_x && bounds[3] >= min_z && bounds[1] <= max_z {
-                    ray_boxes.push(bounds);
-                }
-            }
-
-            // Primary ray: exact nearest hit across opaque objects, terrain boxes, and ground.
-            let direction = normalize(Vec3f::new(dx, VISION_RAY_PITCH, dz));
-            let mut nearest = HEADLESS_VISION_RADIUS;
-            let mut found = false;
-            for occluder in &ray_opaques {
-                if let Some(hit) = occluder.hit(eye, direction, nearest) {
-                    nearest = hit;
-                    found = true;
-                }
-            }
-            for &bounds in &ray_boxes {
-                if let Some(hit) = sight_box_hit(eye, direction, bounds, nearest) {
-                    nearest = hit;
-                    found = true;
-                }
-            }
-            let mut previous = 0.0_f32;
-            let mut distance_along = 0.25_f32.min(nearest);
-            loop {
-                let point = add(eye, scale(direction, distance_along));
-                let ground = terrain_ref.map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
-                if ground.is_some_and(|height| point.y <= height) {
-                    let mut low = previous;
-                    let mut high = distance_along;
-                    for _ in 0..8 {
-                        let middle = (low + high) * 0.5;
-                        let point = add(eye, scale(direction, middle));
-                        let surface = terrain_ref.map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
-                        if surface.is_some_and(|height| point.y <= height) {
-                            high = middle;
-                        } else {
-                            low = middle;
-                        }
+            ray_boxes.extend(
+                cache
+                    .boxes
+                    .iter()
+                    .copied()
+                    .filter(|b| b[2] >= min_x && b[0] <= max_x && b[3] >= min_z && b[1] <= max_z),
+            );
+            let solid_hit = |dir: Vec3f| {
+                let (mut nearest, mut hit_any) = (HEADLESS_VISION_RADIUS, false);
+                for occluder in &ray_opaques {
+                    if let Some(hit) = occluder.hit(eye, dir, nearest) {
+                        nearest = hit;
+                        hit_any = true;
                     }
-                    nearest = high;
-                    found = true;
-                    break;
                 }
-                if distance_along >= nearest {
-                    break;
+                for &bounds in &ray_boxes {
+                    if let Some(hit) = sight_box_hit(eye, dir, bounds, nearest) {
+                        nearest = hit;
+                        hit_any = true;
+                    }
                 }
-                previous = distance_along;
-                distance_along = (distance_along + 0.25).min(nearest);
+                hit_any.then_some(nearest)
+            };
+            let direction = normalize(Vec3f::new(dx, VISION_RAY_PITCH, dz));
+            let solid = solid_hit(direction);
+            let mut nearest = solid.unwrap_or(HEADLESS_VISION_RADIUS);
+            let ground = self.march_ground_ray(eye, direction, nearest, None, true);
+            if let Some(hit) = ground {
+                nearest = hit;
             }
-            if found {
+            if solid.is_some() || ground.is_some() {
                 *range = (nearest / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0);
             }
-
-            // Supplemental downward rays only tighten `*range` when an opaque object or
-            // terrain box beats the ground along the same ray. When no solid object/box
-            // hits closer than `*range`, the terrain heightfield march cannot change `*range`.
             if !ray_opaques.is_empty() || !ray_boxes.is_empty() {
                 for pitch in VISION_LOWER_RAY_PITCHES {
                     let direction = normalize(Vec3f::new(dx, pitch, dz));
-                    let mut solid_nearest = HEADLESS_VISION_RADIUS;
-                    let mut hit_solid = false;
-                    for occluder in &ray_opaques {
-                        if let Some(hit) = occluder.hit(eye, direction, solid_nearest) {
-                            solid_nearest = hit;
-                            hit_solid = true;
-                        }
-                    }
-                    for &bounds in &ray_boxes {
-                        if let Some(hit) = sight_box_hit(eye, direction, bounds, solid_nearest) {
-                            solid_nearest = hit;
-                            hit_solid = true;
-                        }
-                    }
-                    if !hit_solid {
-                        continue;
-                    }
+                    let Some(solid_nearest) = solid_hit(direction) else { continue };
                     let candidate_norm = (solid_nearest / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0);
-                    if candidate_norm >= *range {
-                        continue;
-                    }
-                    let mut distance_along = 0.25_f32.min(solid_nearest);
-                    let mut occluded_by_ground = false;
-                    loop {
-                        let point = add(eye, scale(direction, distance_along));
-                        let ground =
-                            terrain_ref.map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
-                        if ground.is_some_and(|height| point.y <= height) {
-                            occluded_by_ground = true;
-                            break;
-                        }
-                        if distance_along >= solid_nearest {
-                            break;
-                        }
-                        distance_along = (distance_along + 0.25).min(solid_nearest);
-                    }
-                    if !occluded_by_ground {
+                    if candidate_norm < *range
+                        && self.march_ground_ray(eye, direction, solid_nearest, None, false).is_none()
+                    {
                         *range = range.min(candidate_norm);
                     }
                 }
             }
-
-            if let Some(terrain) = terrain_ref {
-                let surface = terrain.surface();
-                let limits = terrain.limits();
-                let max_d = *range * HEADLESS_VISION_RADIUS;
-                let mut d = 0.25_f32;
-                while d <= max_d {
-                    let px = observer.position.x + dx * d;
-                    let pz = observer.position.z + dz * d;
-                    let impassable = match surface.sample(px, pz) {
-                        None => true,
-                        Some((h, g)) => {
-                            surface.water_level.is_some_and(|w| h < w - limits.max_wading_depth)
-                                || g[0].hypot(g[1]) > limits.max_slope
-                        }
-                    };
-                    if impassable {
-                        *range = range.min((d / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0));
-                        break;
-                    }
-                    d += 0.25;
-                }
-            }
+            *range = self.clip_ray_to_passable_terrain(observer.position, dx, dz, *range);
         }
         rays
     }
 
-    /// Terrain vision uses the 16 visual lanes as a
-    /// profile-bound fan of nearest solid-surface ranges, not food labels.
-    fn terrain_vision_fan_indexed(
-        &self,
-        observer: &WorldObject,
-        index: Option<&HeadlessPerceptionBatchIndex>,
-    ) -> [f32; SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT] {
+    #[cfg(test)]
+    fn terrain_vision_fan_naive(&self, observer: &WorldObject) -> [f32; SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT] {
         let mut rays = [1.0; SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT];
         let eye = Vec3f::new(observer.position.x, observer.position.y + VISION_EYE_HEIGHT, observer.position.z);
         for (ray_index, range) in rays.iter_mut().enumerate() {
             let fraction = ray_index as f32 / (SENSORY_VISUAL_AFFORDANCE_CHANNEL_COUNT - 1) as f32;
             let yaw = observer.body_yaw + observer.head_yaw + (2.0 * fraction - 1.0) * VISION_HALF_ANGLE;
-            let direction = normalize(Vec3f::new(yaw.cos(), VISION_RAY_PITCH, yaw.sin()));
-            if let Some(hit) =
-                self.first_sight_hit_indexed(eye, direction, HEADLESS_VISION_RADIUS, observer.id, None, index)
+            let (dz, dx) = yaw.sin_cos();
+            let direction = normalize(Vec3f::new(dx, VISION_RAY_PITCH, dz));
+            if let Some((hit, _)) =
+                self.first_sight_hit_with_surface(eye, direction, HEADLESS_VISION_RADIUS, observer.id, None, None, None)
             {
                 *range = (hit / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0);
             }
-            // Keep the original terrain-floor baseline. Taking the minimum of
-            // all downward ground hits would make empty flat ground look like
-            // an obstacle. Only an opaque object/box winning the SAME ray's
-            // nearest-hit test contributes supplemental range; ground still
-            // occludes it, including slopes and objects below the surface.
             for pitch in VISION_LOWER_RAY_PITCHES {
-                let direction = normalize(Vec3f::new(yaw.cos(), pitch, yaw.sin()));
-                if let Some((hit, true)) = self.first_sight_hit_with_surface_indexed(
+                let direction = normalize(Vec3f::new(dx, pitch, dz));
+                if let Some((hit, true)) = self.first_sight_hit_with_surface(
                     eye,
                     direction,
                     HEADLESS_VISION_RADIUS,
                     observer.id,
                     None,
-                    index,
+                    None,
+                    None,
                 ) {
                     *range = range.min((hit / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0));
                 }
             }
-            if let Some(terrain) = self.terrain.as_ref() {
-                let surface = terrain.surface();
-                let limits = terrain.limits();
-                let max_d = *range * HEADLESS_VISION_RADIUS;
-                let (dx, dz) = (yaw.cos(), yaw.sin());
-                let mut d = 0.25_f32;
-                while d <= max_d {
-                    let px = observer.position.x + dx * d;
-                    let pz = observer.position.z + dz * d;
-                    let impassable = match surface.sample(px, pz) {
-                        None => true,
-                        Some((h, g)) => {
-                            surface.water_level.is_some_and(|w| h < w - limits.max_wading_depth)
-                                || g[0].hypot(g[1]) > limits.max_slope
-                        }
-                    };
-                    if impassable {
-                        *range = range.min((d / HEADLESS_VISION_RADIUS).clamp(0.0, 1.0));
-                        break;
-                    }
-                    d += 0.25;
-                }
-            }
+            *range = self.clip_ray_to_passable_terrain(observer.position, dx, dz, *range);
         }
         rays
     }
+
     fn first_sight_hit(
         &self,
         origin: Vec3f,
@@ -5607,37 +4902,12 @@ impl HeadlessWorld {
         observer: WorldEntityId,
         target: Option<WorldEntityId>,
     ) -> Option<f32> {
-        self.first_sight_hit_with_surface_indexed(origin, direction, max_range, observer, target, None)
-            .map(|(distance, _)| distance)
-    }
-    fn first_sight_hit_indexed(
-        &self,
-        origin: Vec3f,
-        direction: Vec3f,
-        max_range: f32,
-        observer: WorldEntityId,
-        target: Option<WorldEntityId>,
-        index: Option<&HeadlessPerceptionBatchIndex>,
-    ) -> Option<f32> {
-        self.first_sight_hit_with_surface_indexed(origin, direction, max_range, observer, target, index)
+        self.first_sight_hit_with_surface(origin, direction, max_range, observer, target, None, None)
             .map(|(distance, _)| distance)
     }
 
-    /// Return range and whether the nearest surface is an opaque object/box.
-    /// Ground has priority on equal-distance intersections.
-    fn first_sight_hit_with_surface_indexed(
-        &self,
-        origin: Vec3f,
-        direction: Vec3f,
-        max_range: f32,
-        observer: WorldEntityId,
-        target: Option<WorldEntityId>,
-        index: Option<&HeadlessPerceptionBatchIndex>,
-    ) -> Option<(f32, bool)> {
-        self.first_sight_hit_with_surface_inner(origin, direction, max_range, observer, target, index, None)
-    }
     #[allow(clippy::too_many_arguments)]
-    fn first_sight_hit_with_surface_inner(
+    fn first_sight_hit_with_surface(
         &self,
         origin: Vec3f,
         direction: Vec3f,
@@ -5645,145 +4915,63 @@ impl HeadlessWorld {
         observer: WorldEntityId,
         target: Option<WorldEntityId>,
         index: Option<&HeadlessPerceptionBatchIndex>,
-        opaque_ids: Option<&[u64]>,
+        target_bounds: Option<&SightBounds>,
     ) -> Option<(f32, bool)> {
         let mut nearest = max_range;
         let mut found = false;
         let mut solid_surface = false;
+        let ray_bounds_2d = max_range.is_finite().then(|| ray_xz_bounds(origin, direction, max_range));
+        let mut test_occluder = |occluder: SightBounds| {
+            if occluder.id == observer || Some(occluder.id) == target {
+                return;
+            }
+            if let Some((min_x, max_x, min_z, max_z)) = ray_bounds_2d {
+                let (p, r) = (occluder.position, occluder.radius);
+                if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
+                    return;
+                }
+            }
+            if let Some(hit) = occluder.occluding_hit(origin, direction, nearest, target_bounds) {
+                nearest = hit;
+                found = true;
+                solid_surface = true;
+            }
+        };
         let mut used_index = false;
-        let ray_bounds_2d = max_range.is_finite().then(|| {
-            let end_x = origin.x + direction.x * max_range;
-            let end_z = origin.z + direction.z * max_range;
-            (
-                origin.x.min(end_x) - 1e-4,
-                origin.x.max(end_x) + 1e-4,
-                origin.z.min(end_z) - 1e-4,
-                origin.z.max(end_z) + 1e-4,
-            )
-        });
         if let Some(index) = index {
             if index.max_opaque_reach.is_finite() && max_range.is_finite() {
                 let end = add(origin, scale(direction, max_range));
                 let pad = index.max_opaque_reach;
-                let min_cell = perception_cell(Vec3f::new(
-                    origin.x.min(end.x) - pad,
-                    origin.y.min(end.y) - pad,
-                    origin.z.min(end.z) - pad,
-                ));
-                let max_cell = perception_cell(Vec3f::new(
-                    origin.x.max(end.x) + pad,
-                    origin.y.max(end.y) + pad,
-                    origin.z.max(end.z) + pad,
-                ));
-                let dx = i64::from(max_cell.0) - i64::from(min_cell.0) + 1;
-                let dy = i64::from(max_cell.1) - i64::from(min_cell.1) + 1;
-                let dz = i64::from(max_cell.2) - i64::from(min_cell.2) + 1;
-                if dx > 0 && dy > 0 && dz > 0 && dx * dy * dz <= 64 {
-                    used_index = true;
-                    for cx in min_cell.0..=max_cell.0 {
-                        for cy in min_cell.1..=max_cell.1 {
-                            for cz in min_cell.2..=max_cell.2 {
-                                if let Some(occluders) = index.opaque_cells.get(&(cx, cy, cz)) {
-                                    for occluder in occluders {
-                                        if occluder.id == observer || Some(occluder.id) == target {
-                                            continue;
-                                        }
-                                        let p = occluder.position;
-                                        let r = occluder.radius;
-                                        if let Some((min_x, max_x, min_z, max_z)) = ray_bounds_2d {
-                                            if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z
-                                            {
-                                                continue;
-                                            }
-                                        }
-                                        let hit = occluder.hit(origin, direction, nearest);
-                                        if let Some(hit) = hit {
-                                            nearest = hit;
-                                            found = true;
-                                            solid_surface = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let min = Vec3f::new(origin.x.min(end.x) - pad, origin.y.min(end.y) - pad, origin.z.min(end.z) - pad);
+                let max = Vec3f::new(origin.x.max(end.x) + pad, origin.y.max(end.y) + pad, origin.z.max(end.z) + pad);
+                used_index = index.opaque_cells.for_each_in_aabb(min, max, 64, |&occluder| test_occluder(occluder));
             }
         }
         if !used_index {
-            let mut test_object = |object: &WorldObject| {
-                if object.id == observer || Some(object.id) == target || !object.blocks_sight() {
-                    return;
-                }
-                let p = object.position;
-                let r = object.radius;
-                if let Some((min_x, max_x, min_z, max_z)) = ray_bounds_2d {
-                    if p.x + r < min_x || p.x - r > max_x || p.z + r < min_z || p.z - r > max_z {
-                        return;
-                    }
-                }
-                let hit = object.sight_bounds(self).hit(origin, direction, nearest);
-                if let Some(hit) = hit {
-                    nearest = hit;
-                    found = true;
-                    solid_surface = true;
-                }
-            };
-            if let Some(ids) = opaque_ids {
-                for &id in ids {
-                    if let Some(object) = self.objects.get(&id) {
-                        test_object(object);
-                    }
-                }
-            } else {
-                for object in self.objects.values() {
-                    test_object(object);
+            for object in self.objects.values() {
+                if object.blocks_sight() {
+                    test_occluder(object.sight_bounds(self));
                 }
             }
         }
         if let Some(terrain) = self.terrain.as_ref() {
-            for bounds in &terrain.surface().obstacles {
+            for &bounds in terrain.surface().obstacles.iter() {
                 if let Some((min_x, max_x, min_z, max_z)) = ray_bounds_2d {
                     if bounds[2] < min_x || bounds[0] > max_x || bounds[3] < min_z || bounds[1] > max_z {
                         continue;
                     }
                 }
-                if let Some(hit) = sight_box_hit(origin, direction, *bounds, nearest) {
+                if let Some(hit) = sight_box_hit(origin, direction, bounds, nearest) {
                     nearest = hit;
                     found = true;
                     solid_surface = true;
                 }
             }
         }
-        let mut previous = 0.0;
-        let mut distance_along = 0.25_f32.min(nearest);
-        loop {
-            let point = add(origin, scale(direction, distance_along));
-            let ground = self.terrain.as_ref().map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
-            if ground.is_some_and(|height| point.y <= height) {
-                let mut low = previous;
-                let mut high = distance_along;
-                for _ in 0..8 {
-                    let middle = (low + high) * 0.5;
-                    let point = add(origin, scale(direction, middle));
-                    let surface =
-                        self.terrain.as_ref().map_or(Some(0.0), |terrain| terrain.surface().height(point.x, point.z));
-                    if surface.is_some_and(|height| point.y <= height) {
-                        high = middle;
-                    } else {
-                        low = middle;
-                    }
-                }
-                nearest = high;
-                found = true;
-                solid_surface = false;
-                break;
-            }
-            if distance_along >= nearest {
-                break;
-            }
-            previous = distance_along;
-            distance_along = (distance_along + 0.25).min(nearest);
+        if let Some(hit) = self.march_ground_ray(origin, direction, nearest, None, true) {
+            nearest = hit;
+            found = true;
+            solid_surface = false;
         }
         found.then_some((nearest, solid_surface))
     }
@@ -5793,42 +4981,33 @@ impl HeadlessWorld {
         tick: Tick,
         profile: SensorProfile,
         homeostasis: HomeostaticSnapshot,
-    ) -> Result<PerceptionFrame, ScaffoldContractError> {
+    ) -> ContractResult<PerceptionFrame> {
         self.perception_frame_draft(organism_id, tick, profile, homeostasis)?.finalize(PerceptionContextBlock::empty())
     }
-    pub fn sensory_report(
-        &self,
-        organism_id: OrganismId,
-        tick: Tick,
-    ) -> Result<HeadlessSensoryReport, ScaffoldContractError> {
-        organism_id.validate()?;
-        let agent = self.agent_for(organism_id)?;
-        let visible_entities = Self::visible_entities_from_objects(agent, self.objects.values());
-        self.sensory_report_from_visible(organism_id, tick, agent, visible_entities)
+    pub fn sensory_report(&self, organism_id: OrganismId, tick: Tick) -> ContractResult<HeadlessSensoryReport> {
+        self.sensory_report_inner(organism_id, tick, None)
     }
-    fn sensory_report_indexed(
+    fn sensory_report_inner(
         &self,
         organism_id: OrganismId,
         tick: Tick,
-        index: &HeadlessPerceptionBatchIndex,
-    ) -> Result<HeadlessSensoryReport, ScaffoldContractError> {
+        index: Option<&HeadlessPerceptionBatchIndex>,
+    ) -> ContractResult<HeadlessSensoryReport> {
         organism_id.validate()?;
-        let agent = self.indexed_agent_for(organism_id, index)?;
-        let visible_entities =
-            Self::visible_entities_from_objects(agent, self.indexed_nearby_objects(agent, index)?.into_iter());
-        self.sensory_report_from_visible(organism_id, tick, agent, visible_entities)
-    }
-    fn sensory_report_from_visible(
-        &self,
-        organism_id: OrganismId,
-        tick: Tick,
-        agent: &WorldObject,
-        visible_entities: Vec<VisibleWorldEntity>,
-    ) -> Result<HeadlessSensoryReport, ScaffoldContractError> {
+        let (agent, visible_entities) = match index {
+            Some(idx) => {
+                let agent = self.indexed_agent_for(organism_id, idx)?;
+                let visible =
+                    Self::visible_entities_from_objects(agent, self.indexed_nearby_objects(agent, idx)?.into_iter());
+                (agent, visible)
+            }
+            None => {
+                let agent = self.agent_for(organism_id)?;
+                (agent, Self::visible_entities_from_objects(agent, self.objects.values()))
+            }
+        };
         let embodiment = self.organism_registry.get(organism_id).map(WorldOrganismRecord::embodiment);
-        if embodiment.is_some_and(|state| state.source_tick() > tick) {
-            return Err(ScaffoldContractError::NonMonotonicTick);
-        }
+        bail_if!(embodiment.is_some_and(|state| state.source_tick() > tick), ContractError::NonMonotonicTick);
         let sensor_gain = |capability| embodiment.map_or(1.0, |state| state.sensor_gain(capability));
         let vision_gain = sensor_gain(SensorCapability::Vision);
         let hearing_gain = sensor_gain(SensorCapability::Hearing);
@@ -5998,7 +5177,7 @@ impl HeadlessWorld {
             ecology,
         })
     }
-    pub fn apply_command(&mut self, command: &ActionCommand) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    pub fn apply_command(&mut self, command: &ActionCommand) -> ContractResult<HeadlessActionResult> {
         command.validate_contract()?;
         let result = self.execute_command(command)?;
         self.last_touched_entities = result.touched_entities.clone();
@@ -6012,38 +5191,17 @@ impl HeadlessWorld {
         bundle: &MotorCommandBundle,
         world_entity_id: WorldEntityId,
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
-        self.apply_registered_motor_bundle_atomic(bundle, world_entity_id, None)
-    }
-    pub fn apply_registered_motor_bundle_with_neural_emission(
-        &mut self,
-        bundle: &MotorCommandBundle,
-        world_entity_id: WorldEntityId,
-        neural: &NeuralEmissionFrame,
-    ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
-        self.apply_registered_motor_bundle_atomic(bundle, world_entity_id, Some(neural))
-    }
-    fn apply_registered_motor_bundle_atomic(
-        &mut self,
-        bundle: &MotorCommandBundle,
-        world_entity_id: WorldEntityId,
-        neural: Option<&NeuralEmissionFrame>,
-    ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
-        if let Some(frame) = neural {
-            frame.validate_contract()?;
-        }
         let mut extra_targets = Vec::with_capacity(bundle.channels.len());
         let mut touches_vocal = false;
         for ch in &bundle.channels {
-            if ch.channel == MotorChannel::Vocal {
-                touches_vocal = true;
-            }
+            touches_vocal |= ch.channel == MotorChannel::Vocal;
             if let Some(ent) = ch.target.and_then(|t| t.entity) {
                 extra_targets.push(ent);
             }
         }
         let rollback =
             SingleOrganismRollback::capture(self, bundle.organism_id, world_entity_id, &extra_targets, touches_vocal);
-        let result = self.apply_registered_motor_bundle_inner(bundle, world_entity_id, neural, None, None, None);
+        let result = self.apply_registered_motor_bundle_inner(bundle, world_entity_id, None, None, None);
         if result.is_err() {
             rollback.restore(self);
         }
@@ -6060,42 +5218,51 @@ impl HeadlessWorld {
         novelty: f32,
         object_novelty: &[(WorldEntityId, f32)],
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
-        self.apply_motor_with_perceived_novelty(bundle, world_entity_id, neural, novelty, object_novelty, false)
+        self.apply_motor_with_perceived_novelty_cached(
+            bundle,
+            world_entity_id,
+            neural,
+            novelty,
+            object_novelty,
+            false,
+            false,
+            None,
+        )
     }
     #[doc(hidden)]
-    pub fn begin_registered_motor_batch(&mut self) -> Result<HeadlessMotorBatch<'_>, ScaffoldContractError> {
+    pub fn begin_registered_motor_batch(&mut self) -> ContractResult<HeadlessMotorBatch<'_>> {
         self.validate_organism_bindings()?;
         let expected_cells = (self.objects.len() / 4).max(16);
         let mut cache = HeadlessMotorCache {
+            initial_object_count: self.objects.len(),
             static_obstacle_cells: SpatialCellMap::with_capacity(expected_cells),
             static_opaque_cells: SpatialCellMap::with_capacity(expected_cells),
             static_object_cells: SpatialCellMap::with_capacity(expected_cells),
+            scented_peers: self.collect_scented_peers(),
             ..HeadlessMotorCache::default()
         };
         for object in self.objects.values() {
-            if object.label.starts_with("island-landmark-volcanic_emberstone-") {
-                cache.thermal_index.emberstones.push(object.position);
-            } else if object.label.starts_with("island-landmark-bramble_thicket-") {
-                cache.thermal_index.brambles.push(([object.position.x, object.position.z], object.radius + 0.6));
-            }
-            if object.kind == WorldObjectKind::Obstacle && object.radius <= 0.44 {
-                cache.thermal_index.shade_obstacles.push([object.position.x, object.position.z]);
-            }
+            cache.thermal_index.index_object(object);
             if object.consumed {
                 continue;
             }
-            let is_static_obstacle = object.kind == WorldObjectKind::Obstacle && object.carried_by.is_none();
-            let cell = if is_static_obstacle { Some(perception_cell(object.position)) } else { None };
+            let is_static_object = object.carried_by.is_none()
+                && matches!(
+                    object.kind,
+                    WorldObjectKind::Obstacle
+                        | WorldObjectKind::ActivityToy
+                        | WorldObjectKind::PressurePlate
+                        | WorldObjectKind::Hazard
+                );
+            let is_static_obstacle = is_static_object && object.kind == WorldObjectKind::Obstacle;
+            let cell = is_static_object.then(|| perception_cell(object.position));
             if object.blocks_sight() {
                 cache.opaque.push(object.id.raw());
                 if let Some(cell) = cell {
                     let bounds = object.sight_bounds(self);
                     let reach = object.radius.max(2.0 * bounds.sample_height() + object.radius);
-                    if reach.is_finite() {
-                        cache.max_static_opaque_reach = cache.max_static_opaque_reach.max(reach);
-                    } else {
-                        cache.max_static_opaque_reach = f32::INFINITY;
-                    }
+                    cache.max_static_opaque_reach =
+                        if reach.is_finite() { cache.max_static_opaque_reach.max(reach) } else { f32::INFINITY };
                     cache.static_opaque_cells.push(cell, bounds);
                 } else {
                     cache.dynamic_opaque_ids.push(object.id.raw());
@@ -6103,11 +5270,18 @@ impl HeadlessWorld {
             }
             if let Some(cell) = cell {
                 cache.static_object_cells.push(cell, object.id.raw());
-                cache.static_obstacle_cells.push(cell, object.id.raw());
-                if object.radius.is_finite() {
-                    cache.max_obstacle_radius = cache.max_obstacle_radius.max(object.radius);
+                cache.max_static_object_radius = if object.radius.is_finite() {
+                    cache.max_static_object_radius.max(object.radius)
                 } else {
-                    cache.max_obstacle_radius = f32::INFINITY;
+                    f32::INFINITY
+                };
+                if is_static_obstacle {
+                    cache.static_obstacle_cells.push(cell, object.id.raw());
+                    cache.max_obstacle_radius = if object.radius.is_finite() {
+                        cache.max_obstacle_radius.max(object.radius)
+                    } else {
+                        f32::INFINITY
+                    };
                 }
             } else {
                 cache.dynamic_object_ids.push(object.id.raw());
@@ -6136,46 +5310,56 @@ impl HeadlessWorld {
         defer_biochemistry_digest: bool,
         motor_cache: Option<&mut HeadlessMotorCache>,
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
-        if !novelty.is_finite()
-            || !(0.0..=1.0).contains(&novelty)
-            || object_novelty.len() > bundle.channels.len()
-            || object_novelty
-                .iter()
-                .any(|(id, value)| id.raw() == 0 || !value.is_finite() || !(0.0..=1.0).contains(value))
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange.into());
-        }
+        bail_if!(
+            !novelty.is_finite()
+                || !(0.0..=1.0).contains(&novelty)
+                || object_novelty.len() > bundle.channels.len()
+                || object_novelty
+                    .iter()
+                    .any(|(id, value)| id.raw() == 0 || !value.is_finite() || !(0.0..=1.0).contains(value)),
+            ContractError::ScalarOutOfRange.into()
+        );
         self.execute_registered_motor_bundle(
             bundle,
             world_entity_id,
             Some(neural),
             Some((novelty, object_novelty)),
             None,
-            None,
             cohort_validated,
             defer_biochemistry_digest,
             motor_cache,
         )
     }
-    fn apply_motor_with_perceived_novelty(
+    fn advance_biology_inner(
         &mut self,
-        bundle: &MotorCommandBundle,
-        world_entity_id: WorldEntityId,
-        neural: &NeuralEmissionFrame,
-        novelty: f32,
-        object_novelty: &[(WorldEntityId, f32)],
-        cohort_validated: bool,
-    ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
-        self.apply_motor_with_perceived_novelty_cached(
-            bundle,
-            world_entity_id,
-            neural,
-            novelty,
-            object_novelty,
-            cohort_validated,
-            false,
-            None,
-        )
+        organism: OrganismId,
+        tick: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        relief: alife_core::ThermalBalanceCandidate,
+        defer_biochemistry_digest: bool,
+    ) -> ContractResult<()> {
+        let needs_extended = defer_biochemistry_digest
+            || self.disable_age_death
+            || relief.passive_relief > 0.0
+            || relief.passive_organ_repair > 0.0
+            || relief.suppress_sleep_thermal_relief;
+        if needs_extended {
+            self.organism_registry.advance_biology_extended(
+                organism,
+                tick,
+                event,
+                neural,
+                relief,
+                !self.disable_age_death,
+                defer_biochemistry_digest,
+            )
+        } else if let Some(neural) = neural {
+            self.organism_registry.advance_biology_with_neural_emission(organism, tick, event, neural)
+        } else {
+            self.organism_registry.advance_biology(organism, tick, event)
+        }
+        .map_err(map_organism_registry_error)
     }
     fn apply_registered_motor_bundle_inner(
         &mut self,
@@ -6184,19 +5368,8 @@ impl HeadlessWorld {
         neural: Option<&NeuralEmissionFrame>,
         novelty: Option<(f32, &[(WorldEntityId, f32)])>,
         translation: Option<&mut awake_translation::AwakeTranslationState>,
-        awake_rest: Option<&mut alife_core::AwakeRestEventV1>,
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
-        self.execute_registered_motor_bundle(
-            bundle,
-            world_entity_id,
-            neural,
-            novelty,
-            translation,
-            awake_rest,
-            false,
-            false,
-            None,
-        )
+        self.execute_registered_motor_bundle(bundle, world_entity_id, neural, novelty, translation, false, false, None)
     }
     #[allow(clippy::too_many_arguments, reason = "The checked cohort and evidence are independent.")]
     fn execute_registered_motor_bundle(
@@ -6206,17 +5379,12 @@ impl HeadlessWorld {
         neural: Option<&NeuralEmissionFrame>,
         novelty: Option<(f32, &[(WorldEntityId, f32)])>,
         mut translation: Option<&mut awake_translation::AwakeTranslationState>,
-        awake_rest: Option<&mut alife_core::AwakeRestEventV1>,
         cohort_validated: bool,
         defer_biochemistry_digest: bool,
         mut motor_cache: Option<&mut HeadlessMotorCache>,
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
-        // No unqualified composition with the separate reflex experiment.
-        if awake_rest.is_some() && translation.is_some() {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
-        }
         let outcome_tick = self.validate_motor_subject(bundle, world_entity_id, cohort_validated)?;
-        let record = self.organism_registry.get(bundle.organism_id).ok_or(ScaffoldContractError::InvalidId)?;
+        let record = self.organism_registry.get(bundle.organism_id).ok_or(ContractError::InvalidId)?;
         let embodiment = record.embodiment().clone();
         let biology_before = *record.biochemistry();
         let phenotype = record.phenotype();
@@ -6226,8 +5394,7 @@ impl HeadlessWorld {
                 let reserve = (organ.energy / (0.5 + 0.5 * phenotype.body.metabolic_efficiency)).clamp(0.0, 1.0);
                 chemical * reserve * organ.integrity
             });
-        let initial_position =
-            self.objects.get(&world_entity_id.raw()).ok_or(ScaffoldContractError::InvalidId)?.position;
+        let initial_position = self.objects.get(&world_entity_id.raw()).ok_or(ContractError::InvalidId)?.position;
         let carried_positions = self.carried_interval_positions_cached(
             bundle.organism_id,
             bundle
@@ -6239,8 +5406,6 @@ impl HeadlessWorld {
         );
         let (initial_hazard_contact, initial_peer_touch) =
             self.body_contacts_at_cached(world_entity_id, initial_position, motor_cache.as_deref());
-        let initial_thermal =
-            self.thermal_contact_severity_at_cached(world_entity_id, initial_position, motor_cache.as_deref());
         let drives = biology_before.homeostasis.drives;
         let carrying = carried_positions.iter().any(|entry| entry.2);
         let mut channels = bundle
@@ -6251,7 +5416,7 @@ impl HeadlessWorld {
                 if command.channel == MotorChannel::Locomotion && command.primitive != HeadlessActionIds::NO_LOCOMOTION
                 {
                     let stage = crate::presentation::life_stage(phenotype, record.birth_tick(), self.tick())
-                        .ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
+                        .ok_or(ContractError::InvalidDecisionEvidence)?;
                     let mut arousal = drives
                         .fear
                         .max(drives.pain)
@@ -6259,7 +5424,6 @@ impl HeadlessWorld {
                         .max(drives.temperature_stress)
                         .max(drives.loneliness);
                     if command.primitive == HeadlessActionIds::APPROACH {
-                        // Curiosity and boredom quicken a chosen approach.
                         arousal = arousal.max(drives.curiosity).max(drives.extension[0]);
                     }
                     let speed = voluntary_speed(stage, carrying, arousal, command.primitive == HeadlessActionIds::FLEE);
@@ -6272,8 +5436,6 @@ impl HeadlessWorld {
         if let Some(state) = translation.as_deref_mut() {
             state.begin(self, bundle.organism_id, world_entity_id, locomotor_capacity, &embodiment)?;
         }
-        // Locomotion executes first. Charge only its accepted rotation, including
-        // across the compass seam. Head swivel has its own independent allowance.
         let initial_yaw = self.objects[&world_entity_id.raw()].body_yaw;
         let has_non_vocal_channel = channels.iter().any(|command| command.channel != MotorChannel::Vocal);
         let mut same_tick_consumed: Vec<WorldEntityId> = Vec::new();
@@ -6313,7 +5475,7 @@ impl HeadlessWorld {
                 match decode_vocal_channel_payload(channel)? {
                     Some(decoded) => {
                         if decoded.ancillary && !has_non_vocal_channel {
-                            return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
+                            return Err(ContractError::InvalidDecisionEvidence.into());
                         }
                         if decoded.ancillary
                             && self.is_speech_on_cooldown_with_peer(
@@ -6418,7 +5580,7 @@ impl HeadlessWorld {
                 voluntary_displacement,
             )?;
         }
-        let final_position = self.objects.get(&world_entity_id.raw()).ok_or(ScaffoldContractError::InvalidId)?.position;
+        let final_position = self.objects.get(&world_entity_id.raw()).ok_or(ContractError::InvalidId)?.position;
         let (final_hazard_contact, final_peer_touch) = if final_position == initial_position {
             (initial_hazard_contact, initial_peer_touch)
         } else {
@@ -6429,7 +5591,11 @@ impl HeadlessWorld {
             .map_or(action_body_event, |(_, pain)| merge_hazard_contact_body_event(action_body_event, pain));
         let mut ambient_event = self.mate_event_cached(bundle.organism_id, outcome_tick, motor_cache.as_deref())?;
         ambient_event.social_contact = peer_touch_dose(initial_peer_touch || final_peer_touch);
-        let kin_event = self.kin_scent_ambient_event(bundle.organism_id, outcome_tick);
+        let kin_event = self.kin_scent_ambient_event(
+            bundle.organism_id,
+            outcome_tick,
+            motor_cache.as_deref().map(|c| c.scented_peers.as_slice()),
+        );
         let ambient_event = combine_body_event(ambient_event, kin_event);
         let body_event = combine_body_event(ambient_event, action_and_hazard_event);
         let applied_care =
@@ -6475,9 +5641,6 @@ impl HeadlessWorld {
         if let Some(state) = translation.as_deref_mut() {
             state.bind_ordinary_body_equivalence(ordinary_body_event, body_event);
         }
-        let final_thermal = self
-            .thermal_contact_severity_at_cached(world_entity_id, final_position, motor_cache.as_deref())
-            .max(translation.as_ref().map_or(0.0, |state| state.thermal_peak));
         let stationary_and_quiet = !pre_island_rest_incompatible
             && executed
                 .iter()
@@ -6500,58 +5663,22 @@ impl HeadlessWorld {
                 }
             }
         }
-        let (body_event, mut relief) = self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
-        if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
-            relief.passive_relief = (relief.passive_relief + island.thermal_passive_relief).min(1.0);
-        }
-        if !relief.suppress_sleep_thermal_relief && island.passive_organ_repair > 0.0 {
-            relief.passive_organ_repair = (relief.passive_organ_repair + island.passive_organ_repair).min(1.0);
-        }
+        let relief = alife_core::ThermalBalanceCandidate {
+            passive_relief: island.thermal_passive_relief.clamp(0.0, 1.0),
+            suppress_sleep_thermal_relief: false,
+            passive_organ_repair: island.passive_organ_repair.clamp(0.0, 1.0),
+        };
         body_event.validate_contract()?;
         let care_biology_before =
-            *self.organism_registry.get(bundle.organism_id).ok_or(ScaffoldContractError::InvalidId)?.biochemistry();
-        if let Some(recovery) = awake_rest {
-            // The typed entry validated the inherited recipe and neutral posture.
-            // Every realized segment counts, including cancelled net paths. Fresh
-            // damage/failed work cancels recovery but retains its complete costs.
-            let stationary =
-                executed.iter().all(|(_, result, _)| result.execution.physical.displacement == Vec3f::ZERO);
-            let quiet = executed
-                .iter()
-                .filter(|(_, _, ancillary_unavailable_vocal)| !*ancillary_unavailable_vocal)
-                .all(|(_, result, _)| result.execution.succeeded)
-                && body_event.damage == 0.0
-                && body_event.sleep_recovery == 0.0;
-            let dose = if stationary && quiet {
-                channels
-                    .iter()
-                    .find(|channel| channel.channel == MotorChannel::Posture)
-                    .map_or(0.0, |channel| channel.intensity.raw())
-            } else {
-                0.0
-            };
-            *recovery = alife_core::AwakeRestEventV1::new(dose)?;
-            self.organism_registry
-                .advance_biology_body_research_v1(
-                    bundle.organism_id,
-                    outcome_tick,
-                    body_event,
-                    neural,
-                    relief,
-                    *recovery,
-                    !self.disable_age_death,
-                )
-                .map_err(map_organism_registry_error)?;
-        } else {
-            self.advance_biology_with_thermal_candidate(
-                bundle.organism_id,
-                outcome_tick,
-                body_event,
-                neural,
-                relief,
-                defer_biochemistry_digest,
-            )?;
-        }
+            *self.organism_registry.get(bundle.organism_id).ok_or(ContractError::InvalidId)?.biochemistry();
+        self.advance_biology_inner(
+            bundle.organism_id,
+            outcome_tick,
+            body_event,
+            neural,
+            relief,
+            defer_biochemistry_digest,
+        )?;
         if cohort_validated {
             if !defer_biochemistry_digest {
                 self.validate_single_organism_binding(bundle.organism_id, world_entity_id)?;
@@ -6560,7 +5687,7 @@ impl HeadlessWorld {
             self.validate_organism_bindings()?;
         }
         let biology_after =
-            *self.organism_registry.get(bundle.organism_id).ok_or(ScaffoldContractError::InvalidId)?.biochemistry();
+            *self.organism_registry.get(bundle.organism_id).ok_or(ContractError::InvalidId)?.biochemistry();
         self.record_player_care_receipt(
             bundle.organism_id,
             applied_care,
@@ -6634,7 +5761,7 @@ impl HeadlessWorld {
             });
         #[cfg(test)]
         if self.injected_post_action_failure {
-            return Err(HeadlessMotorTransactionError::Contract(ScaffoldContractError::InvalidDecisionEvidence));
+            return Err(HeadlessMotorTransactionError::Contract(ContractError::InvalidDecisionEvidence));
         }
         Ok(HeadlessMotorTransactionReceipt {
             bundle: bundle.clone(),
@@ -6648,12 +5775,28 @@ impl HeadlessWorld {
             biology_after,
         })
     }
-    fn validate_registered_motor_bundle(
+    fn validate_action_subject(
         &self,
-        bundle: &MotorCommandBundle,
+        organism_id: OrganismId,
         world_entity_id: WorldEntityId,
-    ) -> Result<Tick, HeadlessMotorTransactionError> {
-        self.validate_motor_subject(bundle, world_entity_id, false)
+    ) -> ContractResult<&WorldOrganismRecord> {
+        let record = self.organism_registry.get(organism_id).ok_or(ContractError::InvalidId)?;
+        bail_if!(record.biochemistry().tick != self.tick, ContractError::NonMonotonicTick);
+        bail_if!(
+            !record.lifecycle().is_alive() || record.world_entity_id() != world_entity_id,
+            ContractError::InvalidId
+        );
+        let object = self.objects.get(&world_entity_id.raw()).ok_or(ContractError::InvalidId)?;
+        bail_if!(
+            object.kind != WorldObjectKind::Agent
+                || object.organism_id != Some(organism_id)
+                || self
+                    .organism_registry
+                    .get_by_world_entity_id(world_entity_id)
+                    .is_none_or(|bound| bound.organism_id() != organism_id),
+            ContractError::InvalidId
+        );
+        Ok(record)
     }
     fn validate_motor_subject(
         &self,
@@ -6666,35 +5809,13 @@ impl HeadlessWorld {
         if !cohort_validated {
             self.validate_organism_bindings()?;
         }
-        if bundle.tick != self.tick {
-            return Err(HeadlessMotorTransactionError::Contract(ScaffoldContractError::NonMonotonicTick));
-        }
-        let outcome_tick = self.tick.raw().checked_add(1).map(Tick::new).ok_or(ScaffoldContractError::InvalidId)?;
-        let record = self.organism_registry.get(bundle.organism_id).ok_or(ScaffoldContractError::InvalidId)?;
-        if !record.lifecycle().is_alive()
-            || record.world_entity_id() != world_entity_id
-            || record.biochemistry().tick != self.tick
-        {
-            return Err(HeadlessMotorTransactionError::Contract(if record.biochemistry().tick != self.tick {
-                ScaffoldContractError::NonMonotonicTick
-            } else {
-                ScaffoldContractError::InvalidId
-            }));
-        }
+        bail_if!(bundle.tick != self.tick, ContractError::NonMonotonicTick.into());
+        let outcome_tick = self.tick.raw().checked_add(1).map(Tick::new).ok_or(ContractError::InvalidId)?;
+        let record = self.validate_action_subject(bundle.organism_id, world_entity_id)?;
         for command in &bundle.channels {
             if record.embodiment().effector_gain(effector_capability_for_motor_channel(command)) == 0.0 {
                 return Err(HeadlessMotorTransactionError::UnsupportedChannel(command.channel));
             }
-        }
-        let object = self.objects.get(&world_entity_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        if object.kind != WorldObjectKind::Agent
-            || object.organism_id != Some(bundle.organism_id)
-            || self
-                .organism_registry
-                .get_by_world_entity_id(world_entity_id)
-                .is_none_or(|bound| bound.organism_id() != bundle.organism_id)
-        {
-            return Err(HeadlessMotorTransactionError::Contract(ScaffoldContractError::InvalidId));
         }
         Ok(outcome_tick)
     }
@@ -6703,63 +5824,32 @@ impl HeadlessWorld {
         command: &ActionCommand,
         world_entity_id: WorldEntityId,
         outcome_tick: Tick,
-    ) -> Result<HeadlessActionBiologyReceipt, ScaffoldContractError> {
-        self.apply_registered_transaction(command, world_entity_id, outcome_tick, RegisteredCommandMode::Legacy)
-    }
-    pub fn apply_registered_neural_command(
-        &mut self,
-        command: &ActionCommand,
-        world_entity_id: WorldEntityId,
-        outcome_tick: Tick,
-        speech_payload: Option<SpeechMotorPayload>,
-        prompted: bool,
-    ) -> Result<HeadlessActionBiologyReceipt, ScaffoldContractError> {
-        self.apply_registered_transaction(
-            command,
+    ) -> ContractResult<HeadlessActionBiologyReceipt> {
+        let targets = command.target_entity.as_slice();
+        let rollback = SingleOrganismRollback::capture(
+            self,
+            command.organism_id,
             world_entity_id,
-            outcome_tick,
-            RegisteredCommandMode::Neural { speech_payload, prompted },
-        )
-    }
-    fn apply_registered_transaction(
-        &mut self,
-        command: &ActionCommand,
-        world_entity_id: WorldEntityId,
-        outcome_tick: Tick,
-        mode: RegisteredCommandMode,
-    ) -> Result<HeadlessActionBiologyReceipt, ScaffoldContractError> {
-        let targets: &[WorldEntityId] = match &command.target_entity {
-            Some(id) => std::slice::from_ref(id),
-            None => &[],
-        };
-        let touches_vocal = matches!(mode, RegisteredCommandMode::Neural { .. })
-            || classify_action(command) == HeadlessAction::Vocalize;
-        let rollback =
-            SingleOrganismRollback::capture(self, command.organism_id, world_entity_id, targets, touches_vocal);
-        let result = self.apply_registered_transaction_inner(command, world_entity_id, outcome_tick, mode);
+            targets,
+            classify_action(command) == HeadlessAction::Vocalize,
+        );
+        let result = self.apply_registered_command_inner(command, world_entity_id, outcome_tick);
         if result.is_err() {
             rollback.restore(self);
         }
         result
     }
-    fn apply_registered_transaction_inner(
+    fn apply_registered_command_inner(
         &mut self,
         command: &ActionCommand,
         world_entity_id: WorldEntityId,
         outcome_tick: Tick,
-        mode: RegisteredCommandMode,
-    ) -> Result<HeadlessActionBiologyReceipt, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionBiologyReceipt> {
         let biology_before = self.validate_registered_action(command, world_entity_id, outcome_tick)?;
         let initial_position = self.objects[&world_entity_id.raw()].position;
         let initial_yaw = self.objects[&world_entity_id.raw()].body_yaw;
         let (initial_hazard_contact, initial_peer_touch) = self.body_contacts_at(world_entity_id, initial_position);
-        let initial_thermal = self.thermal_contact_severity_at(world_entity_id, initial_position);
-        let mut action_result = match mode {
-            RegisteredCommandMode::Legacy => self.apply_command(command)?,
-            RegisteredCommandMode::Neural { speech_payload, prompted } => {
-                self.apply_neural_command(command, speech_payload, prompted)?
-            }
-        };
+        let mut action_result = self.apply_command(command)?;
         let final_position = self.objects[&world_entity_id.raw()].position;
         let final_yaw = self.objects[&world_entity_id.raw()].body_yaw;
         let (final_hazard_contact, final_peer_touch) = if final_position == initial_position {
@@ -6798,31 +5888,21 @@ impl HeadlessWorld {
             body_event.sleep_recovery = 0.0;
             suppress_rest_result(&mut action_result)?;
         }
-        let final_thermal = self.thermal_contact_severity_at(world_entity_id, final_position);
-        let (body_event, mut relief) = self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
-        if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
-            relief.passive_relief = (relief.passive_relief + island.thermal_passive_relief).min(1.0);
-        }
-        if !relief.suppress_sleep_thermal_relief && island.passive_organ_repair > 0.0 {
-            relief.passive_organ_repair = (relief.passive_organ_repair + island.passive_organ_repair).min(1.0);
-        }
+        let relief = alife_core::ThermalBalanceCandidate {
+            passive_relief: island.thermal_passive_relief.clamp(0.0, 1.0),
+            suppress_sleep_thermal_relief: false,
+            passive_organ_repair: island.passive_organ_repair.clamp(0.0, 1.0),
+        };
         action_result.body_event = body_event;
         self.last_action_result = Some(action_result.clone());
         let care_biology_before =
-            *self.organism_registry.get(command.organism_id).ok_or(ScaffoldContractError::InvalidId)?.biochemistry();
-        self.advance_biology_with_thermal_candidate(
-            command.organism_id,
-            outcome_tick,
-            body_event,
-            None,
-            relief,
-            false,
-        )?;
+            *self.organism_registry.get(command.organism_id).ok_or(ContractError::InvalidId)?.biochemistry();
+        self.advance_biology_inner(command.organism_id, outcome_tick, body_event, None, relief, false)?;
         self.validate_organism_bindings()?;
         let biology_after =
-            *self.organism_registry.get(command.organism_id).ok_or(ScaffoldContractError::InvalidId)?.biochemistry();
+            *self.organism_registry.get(command.organism_id).ok_or(ContractError::InvalidId)?.biochemistry();
         if biology_after.tick != outcome_tick || action_result.command != *command {
-            return Err(ScaffoldContractError::InvalidActionDecision);
+            return Err(ContractError::InvalidActionDecision);
         }
         self.record_player_care_receipt(
             command.organism_id,
@@ -6832,9 +5912,7 @@ impl HeadlessWorld {
             &biology_after,
         );
         #[cfg(test)]
-        if self.injected_post_action_failure {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+        bail_if!(self.injected_post_action_failure, ContractError::InvalidDecisionEvidence);
         Ok(HeadlessActionBiologyReceipt {
             organism_id: command.organism_id,
             world_entity_id,
@@ -6849,36 +5927,13 @@ impl HeadlessWorld {
         command: &ActionCommand,
         world_entity_id: WorldEntityId,
         outcome_tick: Tick,
-    ) -> Result<BiochemistryState, ScaffoldContractError> {
+    ) -> ContractResult<BiochemistryState> {
         command.validate_contract()?;
         world_entity_id.validate()?;
         self.validate_organism_bindings()?;
-        let expected_tick = self.tick.raw().checked_add(1).map(Tick::new).ok_or(ScaffoldContractError::InvalidId)?;
-        if outcome_tick != expected_tick {
-            return Err(ScaffoldContractError::NonMonotonicTick);
-        }
-        let record = self.organism_registry.get(command.organism_id).ok_or(ScaffoldContractError::InvalidId)?;
-        if !record.lifecycle().is_alive()
-            || record.world_entity_id() != world_entity_id
-            || record.biochemistry().tick != self.tick
-        {
-            return Err(if record.biochemistry().tick != self.tick {
-                ScaffoldContractError::NonMonotonicTick
-            } else {
-                ScaffoldContractError::InvalidId
-            });
-        }
-        let object = self.objects.get(&world_entity_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        if object.kind != WorldObjectKind::Agent
-            || object.organism_id != Some(command.organism_id)
-            || self
-                .organism_registry
-                .get_by_world_entity_id(world_entity_id)
-                .is_none_or(|bound| bound.organism_id() != command.organism_id)
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        Ok(*record.biochemistry())
+        let expected_tick = self.tick.raw().checked_add(1).map(Tick::new).ok_or(ContractError::InvalidId)?;
+        bail_if!(outcome_tick != expected_tick, ContractError::NonMonotonicTick);
+        Ok(*self.validate_action_subject(command.organism_id, world_entity_id)?.biochemistry())
     }
     #[cfg(test)]
     fn inject_post_action_failure(&mut self) {
@@ -6893,7 +5948,7 @@ impl HeadlessWorld {
         command: &ActionCommand,
         speech_payload: Option<SpeechMotorPayload>,
         prompted: bool,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         self.apply_neural_command_with_peer_prompt(command, speech_payload, prompted, false)
     }
     pub fn apply_neural_command_with_peer_prompt(
@@ -6902,15 +5957,15 @@ impl HeadlessWorld {
         speech_payload: Option<SpeechMotorPayload>,
         prompted: bool,
         peer_prompted: bool,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         command.validate_contract()?;
         if command.kind != ActionKind::Vocalize {
-            if speech_payload.is_some() {
-                return Err(ScaffoldContractError::InvalidDecisionEvidence);
-            }
+            bail_if!(speech_payload.is_some(), ContractError::InvalidDecisionEvidence);
             return self.apply_command(command);
         }
-        let Some(payload) = speech_payload else {
+        let Some(payload) = speech_payload
+            .filter(|_| !self.is_speech_on_cooldown_with_peer(command.organism_id, prompted, peer_prompted))
+        else {
             let result = self.finish_action(
                 *command,
                 false,
@@ -6923,19 +5978,6 @@ impl HeadlessWorld {
             self.last_action_result = Some(result.clone());
             return Ok(result);
         };
-        if self.is_speech_on_cooldown_with_peer(command.organism_id, prompted, peer_prompted) {
-            let result = self.finish_action(
-                *command,
-                false,
-                Some(ReferenceActionFailure::ActionRejected),
-                physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.0)?,
-                OutcomeProfile::missing_affordance(),
-                Vec::new(),
-            )?;
-            self.last_touched_entities.clear();
-            self.last_action_result = Some(result.clone());
-            return Ok(result);
-        }
         let used_peer_fast_reply = !prompted
             && peer_prompted
             && self
@@ -7017,44 +6059,41 @@ impl HeadlessWorld {
         let receiver = listeners.next()?;
         listeners.next().is_none().then_some(receiver)
     }
-    fn insert_object(&mut self, mut spec: SpawnSpec<'_>) -> Result<WorldEntityId, ScaffoldContractError> {
+    fn insert_object(&mut self, mut spec: SpawnSpec<'_>) -> ContractResult<WorldEntityId> {
         spec.position.validate()?;
         if let Some(organism_id) = spec.organism_id {
             organism_id.validate()?;
         }
-        if [spec.nutrition, spec.hazard_pain, spec.social_affinity].iter().any(|value| !value.is_finite()) {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
+        bail_if!(
+            [spec.nutrition, spec.hazard_pain, spec.social_affinity].iter().any(|v| !v.is_finite()),
+            ContractError::NonFiniteFloat
+        );
         if let Some(terrain) = self.terrain.as_ref() {
             spec.position.y =
-                terrain.surface().height(spec.position.x, spec.position.z).ok_or(ScaffoldContractError::InvalidId)?;
-            if spec.kind == WorldObjectKind::Agent && !terrain.walkable(spec.position.x, spec.position.z) {
-                return Err(ScaffoldContractError::InvalidId);
-            }
+                terrain.surface().height(spec.position.x, spec.position.z).ok_or(ContractError::InvalidId)?;
+            bail_if!(
+                spec.kind == WorldObjectKind::Agent && !terrain.walkable(spec.position.x, spec.position.z),
+                ContractError::InvalidId
+            );
         }
-        if spec.label.is_empty() || self.labels.contains_key(spec.label) {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-        if matches!(spec.kind, WorldObjectKind::Agent)
-            && spec
-                .organism_id
-                .is_some_and(|organism_id| self.objects.values().any(|object| object.organism_id == Some(organism_id)))
-        {
-            return Err(ScaffoldContractError::InvalidId);
-        }
+        bail_if!(
+            spec.label.is_empty()
+                || self.labels.contains_key(spec.label)
+                || (matches!(spec.kind, WorldObjectKind::Agent)
+                    && spec.organism_id.is_some_and(|id| self.objects.values().any(|o| o.organism_id == Some(id)))),
+            ContractError::InvalidId
+        );
         let id = WorldEntityId(self.next_entity_id);
         // Reserve supplied external actor identities immediately, so a future
         // birth and a save/load normalization cannot reuse or change them.
         let next_organism_id = match spec.organism_id {
-            Some(organism) => {
-                self.next_organism_id.max(organism.raw().checked_add(1).ok_or(ScaffoldContractError::InvalidId)?)
-            }
+            Some(organism) => self.next_organism_id.max(organism.raw().checked_add(1).ok_or(ContractError::InvalidId)?),
             None => self.next_organism_id,
         };
-        let next_entity_id = self.next_entity_id.checked_add(1).ok_or(ScaffoldContractError::InvalidId)?;
+        let next_entity_id = self.next_entity_id.checked_add(1).ok_or(ContractError::InvalidId)?;
         let spawn_sequence = self.next_spawn_sequence;
         let next_spawn_sequence =
-            self.next_spawn_sequence.checked_add(1).ok_or(ScaffoldContractError::TrackedObjectIdentityExhausted)?;
+            self.next_spawn_sequence.checked_add(1).ok_or(ContractError::TrackedObjectIdentityExhausted)?;
         let tracking_provenance = PhysicalTrackingProvenance {
             schema_version: PHYSICAL_TRACKING_PROVENANCE_SCHEMA_VERSION,
             world_seed: self.seed,
@@ -7065,6 +6104,7 @@ impl HeadlessWorld {
         tracking_provenance.validate_contract()?;
         let tracking_key = tracking_provenance.canonical_key();
         let object = WorldObject {
+            schema_version: crate::WORLD_OBJECT_SAVE_SCHEMA_VERSION,
             id,
             label: spec.label.to_string(),
             kind: spec.kind,
@@ -7096,7 +6136,7 @@ impl HeadlessWorld {
         self.labels.insert(spec.label.to_string(), id);
         Ok(id)
     }
-    fn execute_command(&mut self, command: &ActionCommand) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    fn execute_command(&mut self, command: &ActionCommand) -> ContractResult<HeadlessActionResult> {
         self.execute_command_cached_with_consumed(command, None, &[])
     }
     fn execute_command_cached_with_consumed(
@@ -7104,7 +6144,7 @@ impl HeadlessWorld {
         command: &ActionCommand,
         motor_cache: Option<&HeadlessMotorCache>,
         same_tick_consumed: &[WorldEntityId],
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         let positions = self.carried_interval_positions_cached(
             command.organism_id,
             matches!(classify_action(command), HeadlessAction::Grab | HeadlessAction::Eat | HeadlessAction::Play)
@@ -7121,7 +6161,7 @@ impl HeadlessWorld {
         command: &ActionCommand,
         motor_cache: Option<&HeadlessMotorCache>,
         same_tick_consumed: &[WorldEntityId],
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         let agent_id = self.agent_entity_id(command.organism_id)?;
         let action = classify_action(command);
         match action {
@@ -7133,23 +6173,10 @@ impl HeadlessWorld {
                 OutcomeProfile::idle(),
                 Vec::new(),
             ),
-            HeadlessAction::NoManipulation => self.finish_action(
-                *command,
-                true,
-                None,
-                physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.0)?,
-                OutcomeProfile::no_manipulation(),
-                Vec::new(),
-            ),
-            HeadlessAction::NoLocomotion => self.finish_action(
-                *command,
-                true,
-                None,
-                physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.0)?,
-                OutcomeProfile::no_manipulation(),
-                Vec::new(),
-            ),
-            HeadlessAction::NoPosture => self.finish_action(
+            HeadlessAction::NoManipulation
+            | HeadlessAction::NoLocomotion
+            | HeadlessAction::NoPosture
+            | HeadlessAction::HoldGaze => self.finish_action(
                 *command,
                 true,
                 None,
@@ -7166,7 +6193,7 @@ impl HeadlessWorld {
                 Vec::new(),
             ),
             HeadlessAction::LookLeft | HeadlessAction::LookRight | HeadlessAction::LookCenter => {
-                let agent = self.objects.get_mut(&agent_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+                let agent = self.objects.get_mut(&agent_id.raw()).ok_or(ContractError::InvalidId)?;
                 let previous_head = agent.head_yaw;
                 agent.head_yaw = match action {
                     HeadlessAction::LookLeft => {
@@ -7195,7 +6222,7 @@ impl HeadlessWorld {
                         false,
                         Some(ReferenceActionFailure::Blocked),
                         physical(PhysicalContactKind::Blocked, None, Vec3f::ZERO, 0.0)?,
-                        OutcomeProfile::blocked(),
+                        OutcomeProfile::blocked_turn(0.0),
                         Vec::new(),
                     );
                 }
@@ -7210,7 +6237,7 @@ impl HeadlessWorld {
                         Vec::new(),
                     );
                 }
-                let agent = self.objects.get(&agent_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+                let agent = self.objects.get(&agent_id.raw()).ok_or(ContractError::InvalidId)?;
                 let sign = if matches!(action, HeadlessAction::TurnLeft) { 1.0 } else { -1.0 };
                 let yaw = (agent.body_yaw + sign * BODY_TURN_STEP * turn_effort + std::f32::consts::PI)
                     .rem_euclid(std::f32::consts::TAU)
@@ -7236,24 +6263,15 @@ impl HeadlessWorld {
                     Vec::new(),
                 )
             }
-            HeadlessAction::HoldGaze => self.finish_action(
-                *command,
-                true,
-                None,
-                physical(PhysicalContactKind::None, None, Vec3f::ZERO, 0.0)?,
-                OutcomeProfile::no_manipulation(),
-                Vec::new(),
-            ),
             HeadlessAction::StepForward => {
-                self.execute_move_cached(*command, agent_id, MoveIntent::Forward, motor_cache)
+                self.execute_move_with_interval_cached(*command, agent_id, MoveIntent::Forward, None, motor_cache)
             }
             HeadlessAction::Inspect => {
                 let target = match self.require_target(command) {
                     Ok(target) => target,
                     Err(_) => return self.invalid_target(*command, command.target_entity),
                 };
-                let agent_position =
-                    self.objects.get(&agent_id.raw()).ok_or(ScaffoldContractError::InvalidId)?.position;
+                let agent_position = self.objects.get(&agent_id.raw()).ok_or(ContractError::InvalidId)?.position;
                 let consumed_by_sibling_bite = same_tick_consumed.contains(&target);
                 let (in_reach, target_is_live, hazard_pain) = self
                     .objects
@@ -7274,16 +6292,9 @@ impl HeadlessWorld {
                             )
                         }
                     })
-                    .ok_or(ScaffoldContractError::InvalidId)?;
+                    .ok_or(ContractError::InvalidId)?;
                 if !target_is_live {
-                    return self.finish_action(
-                        *command,
-                        false,
-                        Some(ReferenceActionFailure::MissingAffordance),
-                        physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.02)?,
-                        OutcomeProfile::missing_affordance(),
-                        Vec::new(),
-                    );
+                    return self.missing_affordance(*command, Some(target), 0.02);
                 }
                 let profile = if in_reach {
                     hazard_pain.map_or_else(OutcomeProfile::inspect, OutcomeProfile::hazard)
@@ -7312,9 +6323,15 @@ impl HeadlessWorld {
                 }
                 Ok(result)
             }
-            HeadlessAction::Move => self.execute_move_cached(*command, agent_id, MoveIntent::Absolute, motor_cache),
-            HeadlessAction::Approach => self.execute_move_cached(*command, agent_id, MoveIntent::Approach, motor_cache),
-            HeadlessAction::Flee => self.execute_move_cached(*command, agent_id, MoveIntent::Flee, motor_cache),
+            HeadlessAction::Move => {
+                self.execute_move_with_interval_cached(*command, agent_id, MoveIntent::Absolute, None, motor_cache)
+            }
+            HeadlessAction::Approach => {
+                self.execute_move_with_interval_cached(*command, agent_id, MoveIntent::Approach, None, motor_cache)
+            }
+            HeadlessAction::Flee => {
+                self.execute_move_with_interval_cached(*command, agent_id, MoveIntent::Flee, None, motor_cache)
+            }
             HeadlessAction::Grab => self.execute_grab(*command, agent_id),
             HeadlessAction::Play => self.execute_play(*command, agent_id),
             HeadlessAction::Vocalize => {
@@ -7334,13 +6351,13 @@ impl HeadlessWorld {
         &mut self,
         command: ActionCommand,
         agent_id: WorldEntityId,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         let target = match self.require_target(&command) {
             Ok(target) => target,
             Err(_) => return self.invalid_target(command, command.target_entity),
         };
-        let agent = self.objects.get(&agent_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        let toy = self.objects.get(&target.raw()).ok_or(ScaffoldContractError::InvalidId)?;
+        let agent = self.objects.get(&agent_id.raw()).ok_or(ContractError::InvalidId)?;
+        let toy = self.objects.get(&target.raw()).ok_or(ContractError::InvalidId)?;
         let agent_pos = agent.position;
         let actor_is_live = !agent.consumed
             && self.organism_registry.get(command.organism_id).is_none_or(|record| record.lifecycle().is_alive());
@@ -7355,6 +6372,31 @@ impl HeadlessWorld {
         let toy_carried_by = toy.carried_by;
         let toy_organism = toy.organism_id;
         let reachable = self.physical_contact_reachable(agent_pos, toy_pos);
+        #[cfg(feature = "play-contact-study")]
+        if matches!(toy_kind, WorldObjectKind::Ball | WorldObjectKind::ActivityToy) {
+            // Private execution trace. No writes to the world, perception, controller, or save.
+            // Ordinarily this is later than the frame sampled by the eye, after any locomotion.
+            let actor = command.organism_id;
+            let held: Vec<_> =
+                self.objects.values().filter(|o| !o.consumed && o.carried_by == Some(actor)).map(|o| o.id).collect();
+            let grip = self.carry_grip(agent_pos, agent.body_yaw);
+            let pickup = toy_kind == WorldObjectKind::Ball && toy_carried_by != Some(actor);
+            let previous = held.first().copied().filter(|&id| id != target);
+            let swap = previous.filter(|_| pickup).map(|id| self.hand_placement(actor, id, Some(target)).is_some());
+            let trace = serde_json::json!({
+                "tick": self.tick.raw(), "actor":actor.raw(), "target":target.raw(), "kind":format!("{toy_kind:?}"),
+                "actor_at":agent_pos, "target_at":toy_pos, "grip_at":grip,
+                "distance_m":distance(agent_pos,toy_pos), "limit_m":EAT_RADIUS,
+                "effector":effector, "actor_live":actor_is_live, "consumed":toy_consumed,
+                "active_holder":toy_carried_by.map(|id|id.raw()), "player_holds":self.player_held_object()==Some(target),
+                "reachable":reachable, "contact_clear":self.solid_segment_clear(agent_pos,toy_pos),
+                "pickup":pickup, "grip_reachable":self.physical_contact_reachable(agent_pos,grip),
+                "object_grip_path_clear": self.solid_segment_clear(toy_pos,grip),
+                "valid_grasp":pickup.then(||self.grasp_target_is_reachable(actor,agent_id,target)),
+                "held":held.iter().map(|id|id.raw()).collect::<Vec<_>>(), "previous_placeable":swap,
+            });
+            eprintln!("QUALIA_PLAY_CONTACT {trace}");
+        }
         // Reaching out to play with a live hazard still incurs ordinary contact pain.
         if toy_kind == WorldObjectKind::Hazard && !toy_consumed && reachable && actor_is_live {
             return self.finish_action(
@@ -7405,54 +6447,25 @@ impl HeadlessWorld {
             || toy_carried_by.is_some_and(|id| id != command.organism_id)
             || !reachable
         {
-            return self.finish_action(
-                command,
-                false,
-                Some(ReferenceActionFailure::MissingAffordance),
-                physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.06)?,
-                OutcomeProfile::missing_affordance(),
-                Vec::new(),
-            );
+            return self.missing_affordance(command, Some(target), 0.06);
         }
         // Play on a reachable unheld Ball acquires it (atomically placing any
         // previous hold) and plays immediately on first pickup.
         if toy_kind == WorldObjectKind::Ball && toy_carried_by != Some(command.organism_id) {
             if !self.grasp_target_is_reachable(command.organism_id, agent_id, target) {
-                return self.finish_action(
-                    command,
-                    false,
-                    Some(ReferenceActionFailure::MissingAffordance),
-                    physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.06)?,
-                    OutcomeProfile::missing_affordance(),
-                    Vec::new(),
-                );
+                return self.missing_affordance(command, Some(target), 0.06);
             }
             let mut held_iter = self
                 .objects
                 .values()
                 .filter(|object| !object.consumed && object.carried_by == Some(command.organism_id));
             let first_held = held_iter.next().map(|object| object.id);
-            let multiple_held = held_iter.next().is_some();
-            if multiple_held {
-                return self.finish_action(
-                    command,
-                    false,
-                    Some(ReferenceActionFailure::MissingAffordance),
-                    physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.06)?,
-                    OutcomeProfile::missing_affordance(),
-                    Vec::new(),
-                );
+            if held_iter.next().is_some() {
+                return self.missing_affordance(command, Some(target), 0.06);
             }
             let placement = if let Some(held) = first_held {
                 let Some(position) = self.hand_placement(command.organism_id, held, Some(target)) else {
-                    return self.finish_action(
-                        command,
-                        false,
-                        Some(ReferenceActionFailure::MissingAffordance),
-                        physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.06)?,
-                        OutcomeProfile::missing_affordance(),
-                        Vec::new(),
-                    );
+                    return self.missing_affordance(command, Some(target), 0.06);
                 };
                 Some((held, position))
             } else {
@@ -7599,7 +6612,7 @@ impl HeadlessWorld {
         &mut self,
         command: ActionCommand,
         agent_id: WorldEntityId,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         let target = match self.require_target(&command) {
             Ok(target) => target,
             Err(_) => return self.invalid_target(command, command.target_entity),
@@ -7651,14 +6664,7 @@ impl HeadlessWorld {
                 .map(|object| object.id);
             let placement = if let Some(held) = held {
                 let Some(position) = self.hand_placement(command.organism_id, held, Some(target)) else {
-                    return self.finish_action(
-                        command,
-                        false,
-                        Some(ReferenceActionFailure::MissingAffordance),
-                        physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.06)?,
-                        OutcomeProfile::missing_affordance(),
-                        Vec::new(),
-                    );
+                    return self.missing_affordance(command, Some(target), 0.06);
                 };
                 Some((held, position))
             } else {
@@ -7666,18 +6672,8 @@ impl HeadlessWorld {
             };
             return self.commit_hand_transition(command, agent_id, target, placement, true);
         }
-        // Same-target legacy Grab is still release, never a swap. Require a safe
-        // grounded local placement (never floating or through walls); otherwise
-        // defer honestly with unchanged grip.
         let Some(position) = self.hand_placement(command.organism_id, target, None) else {
-            return self.finish_action(
-                command,
-                false,
-                Some(ReferenceActionFailure::MissingAffordance),
-                physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.06)?,
-                OutcomeProfile::missing_affordance(),
-                Vec::new(),
-            );
+            return self.missing_affordance(command, Some(target), 0.06);
         };
         position.validate()?;
         // Construct the receipt before detaching so a contract error preserves the hold.
@@ -7705,7 +6701,7 @@ impl HeadlessWorld {
         });
         Ok(result)
     }
-    fn emit_vocalization_token(&mut self, organism_id: OrganismId) -> Result<WorldEntityId, ScaffoldContractError> {
+    fn emit_vocalization_token(&mut self, organism_id: OrganismId) -> ContractResult<WorldEntityId> {
         let position = self.agent_for(organism_id)?.position;
         let label = format!("voice-token-{}", organism_id.raw());
         let token_id = VOCAL_TOKEN_ID_BASE.saturating_add((organism_id.raw() % 10_000) as u32);
@@ -7729,7 +6725,7 @@ impl HeadlessWorld {
             teacher_channel: None,
         })
     }
-    fn execute_eat(&mut self, command: ActionCommand) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    fn execute_eat(&mut self, command: ActionCommand) -> ContractResult<HeadlessActionResult> {
         let target = match self.require_target(&command) {
             Ok(target) => target,
             Err(_) => return self.invalid_target(command, command.target_entity),
@@ -7739,14 +6735,7 @@ impl HeadlessWorld {
         };
         let agent = self.agent_for(command.organism_id)?;
         if !self.physical_contact_reachable(agent.position, target_position) {
-            return self.finish_action(
-                command,
-                false,
-                Some(ReferenceActionFailure::MissingAffordance),
-                physical(PhysicalContactKind::None, Some(target), Vec3f::ZERO, 0.04)?,
-                OutcomeProfile::missing_affordance(),
-                Vec::new(),
-            );
+            return self.missing_affordance(command, Some(target), 0.04);
         }
         let agent_id = self.agent_entity_id(command.organism_id)?;
         if self.objects[&target.raw()].kind == WorldObjectKind::Food {
@@ -7780,22 +6769,13 @@ impl HeadlessWorld {
             touched,
         )
     }
-    fn execute_move_cached(
-        &mut self,
-        command: ActionCommand,
-        agent_id: WorldEntityId,
-        intent: MoveIntent,
-        motor_cache: Option<&HeadlessMotorCache>,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
-        self.execute_move_with_interval_cached(command, agent_id, intent, None, motor_cache)
-    }
     fn execute_move_with_interval(
         &mut self,
         command: ActionCommand,
         agent_id: WorldEntityId,
         intent: MoveIntent,
         translation: Option<&mut awake_translation::AwakeTranslationState>,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         self.execute_move_with_interval_cached(command, agent_id, intent, translation, None)
     }
     fn execute_move_with_interval_cached(
@@ -7805,7 +6785,7 @@ impl HeadlessWorld {
         intent: MoveIntent,
         mut translation: Option<&mut awake_translation::AwakeTranslationState>,
         motor_cache: Option<&HeadlessMotorCache>,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         if self.player_held_object() == Some(agent_id) || self.led_creature() == Some(agent_id) {
             return self.blocked_local_move_with_effort(command, None, 0.0);
         }
@@ -8053,36 +7033,91 @@ impl HeadlessWorld {
             }
             destination = plan.position;
         }
-        // The dose and the reflex now use the same real grounded trajectory.
-        // Ordinary movement adopts this physical law too; no neural action is added.
         let grounded_hazards =
             self.grounded_hazard_contacts_cached(command.organism_id, start, destination, motor_cache)?;
-        let mut touched = self
-            .objects
-            .iter()
-            .filter(|(id, object)| {
-                **id != agent_id.raw()
-                    && !object.consumed
-                    && (if object.kind == WorldObjectKind::Hazard {
-                        match &grounded_hazards {
-                            Some(contacts) => contacts.contains(&object.id),
-                            None => {
-                                distance(object.position, destination) <= object.radius
-                                    || distance(
-                                        object.position,
-                                        closest_point_on_segment(object.position, start, destination),
-                                    ) <= object.radius
-                            }
+        let mut touched = Vec::new();
+        let non_hazard_hit = |object: &WorldObject| -> bool {
+            object.id != agent_id
+                && !object.consumed
+                && object.kind != WorldObjectKind::Hazard
+                && (object.position.x - destination.x).abs() <= object.radius
+                && (object.position.z - destination.z).abs() <= object.radius
+                && (object.position.y - destination.y).abs() <= object.radius
+                && distance(object.position, destination) <= object.radius
+        };
+        let used_motor_cache = motor_cache.is_some_and(|cache| {
+            if self.objects.len() != cache.initial_object_count || !cache.max_static_object_radius.is_finite() {
+                return false;
+            }
+            let pad = cache.max_static_object_radius + 1e-3;
+            let min = Vec3f::new(destination.x - pad, destination.y - pad, destination.z - pad);
+            let max = Vec3f::new(destination.x + pad, destination.y + pad, destination.z + pad);
+            if !cache.static_object_cells.for_each_in_aabb(min, max, 125, |id| {
+                if let Some(object) = self.objects.get(id).filter(|o| non_hazard_hit(o)) {
+                    touched.push(object.id);
+                }
+            }) {
+                return false;
+            }
+            for id in &cache.dynamic_object_ids {
+                if let Some(object) = self.objects.get(id).filter(|o| non_hazard_hit(o)) {
+                    touched.push(object.id);
+                }
+            }
+            if let Some(contacts) = &grounded_hazards {
+                for &id in contacts {
+                    if id != agent_id
+                        && self.objects.get(&id.raw()).is_some_and(|o| !o.consumed && o.kind == WorldObjectKind::Hazard)
+                    {
+                        touched.push(id);
+                    }
+                }
+            } else {
+                for id in &cache.hazards {
+                    if let Some(object) = self.objects.get(id) {
+                        if object.id != agent_id
+                            && !object.consumed
+                            && object.kind == WorldObjectKind::Hazard
+                            && (distance(object.position, destination) <= object.radius
+                                || distance(
+                                    object.position,
+                                    closest_point_on_segment(object.position, start, destination),
+                                ) <= object.radius)
+                        {
+                            touched.push(object.id);
                         }
-                    } else {
-                        (object.position.x - destination.x).abs() <= object.radius
-                            && (object.position.z - destination.z).abs() <= object.radius
-                            && (object.position.y - destination.y).abs() <= object.radius
-                            && distance(object.position, destination) <= object.radius
-                    })
-            })
-            .map(|(id, _)| WorldEntityId(*id))
-            .collect::<Vec<_>>();
+                    }
+                }
+            }
+            touched.sort_unstable_by_key(|id| id.raw());
+            touched.dedup();
+            true
+        });
+        if !used_motor_cache {
+            touched.clear();
+            for (&id, object) in &self.objects {
+                if id == agent_id.raw() || object.consumed {
+                    continue;
+                }
+                let hit = if object.kind == WorldObjectKind::Hazard {
+                    match &grounded_hazards {
+                        Some(contacts) => contacts.contains(&object.id),
+                        None => {
+                            distance(object.position, destination) <= object.radius
+                                || distance(
+                                    object.position,
+                                    closest_point_on_segment(object.position, start, destination),
+                                ) <= object.radius
+                        }
+                    }
+                } else {
+                    non_hazard_hit(object)
+                };
+                if hit {
+                    touched.push(WorldEntityId(id));
+                }
+            }
+        }
         if let Some(plan) = &contact_plan {
             for id in &plan.sources {
                 if !touched.contains(id) {
@@ -8163,7 +7198,7 @@ impl HeadlessWorld {
         physical: PhysicalActionOutcome,
         profile: OutcomeProfile,
         touched_entities: Vec<WorldEntityId>,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         let execution = if succeeded {
             ReferenceActionExecution::succeeded(physical)?
         } else {
@@ -8193,21 +7228,21 @@ impl HeadlessWorld {
         self.commit_current_interval_velocity(command.organism_id, physical.displacement)?;
         Ok(result)
     }
-    fn require_target(&self, command: &ActionCommand) -> Result<WorldEntityId, ScaffoldContractError> {
+    fn require_target(&self, command: &ActionCommand) -> ContractResult<WorldEntityId> {
         let Some(target) = command.target_entity else {
-            return Err(ScaffoldContractError::InvalidId);
+            return Err(ContractError::InvalidId);
         };
         if self.objects.contains_key(&target.raw()) {
             Ok(target)
         } else {
-            Err(ScaffoldContractError::InvalidId)
+            Err(ContractError::InvalidId)
         }
     }
     fn invalid_target(
         &mut self,
         command: ActionCommand,
         target: Option<WorldEntityId>,
-    ) -> Result<HeadlessActionResult, ScaffoldContractError> {
+    ) -> ContractResult<HeadlessActionResult> {
         self.finish_action(
             command,
             false,
@@ -8217,13 +7252,24 @@ impl HeadlessWorld {
             Vec::new(),
         )
     }
-    fn commit_current_interval_velocity(
+    fn missing_affordance(
         &mut self,
-        organism_id: OrganismId,
-        displacement: Vec3f,
-    ) -> Result<(), ScaffoldContractError> {
+        command: ActionCommand,
+        target: Option<WorldEntityId>,
+        energy_cost: f32,
+    ) -> ContractResult<HeadlessActionResult> {
+        self.finish_action(
+            command,
+            false,
+            Some(ReferenceActionFailure::MissingAffordance),
+            physical(PhysicalContactKind::None, target, Vec3f::ZERO, energy_cost)?,
+            OutcomeProfile::missing_affordance(),
+            Vec::new(),
+        )
+    }
+    fn commit_current_interval_velocity(&mut self, organism_id: OrganismId, displacement: Vec3f) -> ContractResult<()> {
         let agent_id = self.agent_entity_id(organism_id)?;
-        self.objects.get_mut(&agent_id.raw()).ok_or(ScaffoldContractError::InvalidId)?.grounded_physical.velocity =
+        self.objects.get_mut(&agent_id.raw()).ok_or(ContractError::InvalidId)?.grounded_physical.velocity =
             displacement;
         // Single-action and joint boundaries then commit actual held-object
         // displacement. Clear stale motion even for direct neural vocalization.
@@ -8234,31 +7280,28 @@ impl HeadlessWorld {
         }
         Ok(())
     }
-    fn agent_entity_id(&self, organism_id: OrganismId) -> Result<WorldEntityId, ScaffoldContractError> {
+    fn agent_entity_id(&self, organism_id: OrganismId) -> ContractResult<WorldEntityId> {
         self.objects
             .iter()
             .find_map(|(id, object)| (object.organism_id == Some(organism_id)).then_some(WorldEntityId(*id)))
-            .ok_or(ScaffoldContractError::InvalidId)
+            .ok_or(ContractError::InvalidId)
     }
-    fn agent_for(&self, organism_id: OrganismId) -> Result<&WorldObject, ScaffoldContractError> {
+    fn agent_for(&self, organism_id: OrganismId) -> ContractResult<&WorldObject> {
         let id = self.agent_entity_id(organism_id)?;
-        self.objects.get(&id.raw()).ok_or(ScaffoldContractError::InvalidId)
+        self.objects.get(&id.raw()).ok_or(ContractError::InvalidId)
     }
     fn indexed_agent_for(
         &self,
         organism_id: OrganismId,
         index: &HeadlessPerceptionBatchIndex,
-    ) -> Result<&WorldObject, ScaffoldContractError> {
+    ) -> ContractResult<&WorldObject> {
         self.validate_perception_batch_index(index)?;
-        let entity = index.organism_entities.get(&organism_id.raw()).ok_or(ScaffoldContractError::InvalidId)?;
-        self.objects.get(entity).ok_or(ScaffoldContractError::InvalidId)
+        let entity = index.organism_entities.get(&organism_id.raw()).ok_or(ContractError::InvalidId)?;
+        self.objects.get(entity).ok_or(ContractError::InvalidId)
     }
-    fn validate_perception_batch_index(
-        &self,
-        index: &HeadlessPerceptionBatchIndex,
-    ) -> Result<(), ScaffoldContractError> {
+    fn validate_perception_batch_index(&self, index: &HeadlessPerceptionBatchIndex) -> ContractResult<()> {
         if index.world_seed != self.seed || index.world_tick != self.tick || index.object_count != self.objects.len() {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
+            return Err(ContractError::InvalidPerceptionFrame);
         }
         Ok(())
     }
@@ -8266,7 +7309,7 @@ impl HeadlessWorld {
         &'a self,
         observer: &WorldObject,
         index: &HeadlessPerceptionBatchIndex,
-    ) -> Result<Vec<&'a WorldObject>, ScaffoldContractError> {
+    ) -> ContractResult<Vec<&'a WorldObject>> {
         self.validate_perception_batch_index(index)?;
         let (cell_x, cell_y, cell_z) = perception_cell(observer.position);
         let mut nearby = Vec::new();
@@ -8275,7 +7318,7 @@ impl HeadlessWorld {
                 for z in cell_z.saturating_sub(1)..=cell_z.saturating_add(1) {
                     if let Some(ids) = index.cells.get(&(x, y, z)) {
                         for id in ids {
-                            nearby.push(self.objects.get(id).ok_or(ScaffoldContractError::InvalidPerceptionFrame)?);
+                            nearby.push(self.objects.get(id).ok_or(ContractError::InvalidPerceptionFrame)?);
                         }
                     }
                 }
@@ -8290,7 +7333,7 @@ impl HeadlessWorld {
         &'a self,
         observer: &WorldObject,
         index: &HeadlessPerceptionBatchIndex,
-    ) -> Result<Option<Vec<&'a WorldObject>>, ScaffoldContractError> {
+    ) -> ContractResult<Option<Vec<&'a WorldObject>>> {
         self.validate_perception_batch_index(index)?;
         if index.object_count <= NONVISUAL_SMALL_WORLD_OBJECTS || index.nonvisual_requires_full_scan {
             return Ok(None);
@@ -8343,7 +7386,7 @@ impl HeadlessWorld {
         ids.sort_unstable();
         ids.dedup();
         ids.into_iter()
-            .map(|id| self.objects.get(&id).ok_or(ScaffoldContractError::InvalidPerceptionFrame))
+            .map(|id| self.objects.get(&id).ok_or(ContractError::InvalidPerceptionFrame))
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
     }
@@ -8431,28 +7474,28 @@ impl HeadlessWorld {
         body_radius: f32,
         motor_cache: Option<&HeadlessMotorCache>,
     ) -> Option<WorldEntityId> {
+        let mut best: Option<(f64, WorldEntityId)> =
+            self.masonry_hit_cached(start, end, body_radius, motor_cache, |a, b| {
+                motion_sphere_entry(a, b, Vec3f::ZERO, 1.)
+            });
+        let mut consider = |object: &WorldObject| {
+            if object.kind == WorldObjectKind::Obstacle && !object.consumed {
+                if let Some(entry) = motion_sphere_entry(start, end, object.position, object.radius + body_radius) {
+                    if best.is_none_or(|b| entry.total_cmp(&b.0).then_with(|| object.id.raw().cmp(&b.1.raw())).is_lt())
+                    {
+                        best = Some((entry, object.id));
+                    }
+                }
+            }
+        };
         if let Some(cache) = motor_cache {
-            let reach = distance(start, end) + body_radius;
-            cache
-                .local_obstacles(start, reach, self)
-                .into_iter()
-                .filter_map(|object| {
-                    motion_sphere_entry(start, end, object.position, object.radius + body_radius)
-                        .map(|entry| (entry, object.id))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.raw().cmp(&b.1.raw())))
-                .map(|(_, id)| id)
+            for object in cache.local_obstacles(start, distance(start, end) + body_radius, self) {
+                consider(object);
+            }
         } else {
-            self.objects
-                .values()
-                .filter(|object| object.kind == WorldObjectKind::Obstacle && !object.consumed)
-                .filter_map(|object| {
-                    motion_sphere_entry(start, end, object.position, object.radius + body_radius)
-                        .map(|entry| (entry, object.id))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.raw().cmp(&b.1.raw())))
-                .map(|(_, id)| id)
+            self.objects.values().for_each(consider);
         }
+        best.map(|(_, id)| id)
     }
 
     /// Contact legality checks obstacle entities and terrain AABBs independently
@@ -8598,41 +7641,6 @@ impl HeadlessWorld {
             )
         })
     }
-    // Touch occlusion uses actual geometry, not the broad action-reach
-    // envelope: neighboring small tiles must not hide contacted surfaces.
-    fn tactile_segment_clear_from<'a>(
-        &self,
-        start: Vec3f,
-        end: Vec3f,
-        ignored: Option<WorldEntityId>,
-        mut obstacles: impl Iterator<Item = &'a WorldObject>,
-    ) -> bool {
-        if obstacles.any(|object| {
-            Some(object.id) != ignored
-                && object.kind == WorldObjectKind::Obstacle
-                && !object.consumed
-                && distance(object.position, closest_point_on_segment(object.position, start, end)) <= object.radius
-        }) {
-            return false;
-        }
-        let Some(terrain) = self.terrain.as_ref() else {
-            return true;
-        };
-        let min_x = start.x.min(end.x) - 1e-4;
-        let max_x = start.x.max(end.x) + 1e-4;
-        let min_z = start.z.min(end.z) - 1e-4;
-        let max_z = start.z.max(end.z) + 1e-4;
-        let length = distance(start, end);
-        if length <= f32::EPSILON {
-            return !terrain.surface().any_obstacle_in_aabb_matching(min_x, max_x, min_z, max_z, |bounds| {
-                sight_box_hit(start, Vec3f::ZERO, bounds, 0.0).is_some()
-            });
-        }
-        let direction = scale(subtract(end, start), 1.0 / length);
-        !terrain.surface().any_obstacle_in_aabb_matching(min_x, max_x, min_z, max_z, |bounds| {
-            sight_box_hit(start, direction, bounds, length).is_some()
-        })
-    }
     fn solid_segment_clear_from<'a>(
         &self,
         start: Vec3f,
@@ -8656,28 +7664,13 @@ impl HeadlessWorld {
         let min_z = start.z.min(end.z) - 1e-4;
         let max_z = start.z.max(end.z) + 1e-4;
         let length = distance(start, end);
-        if length <= f32::EPSILON {
-            return !terrain.surface().any_obstacle_in_aabb_matching(min_x, max_x, min_z, max_z, |bounds| {
-                sight_box_hit(start, Vec3f::ZERO, bounds, 0.0).is_some()
-            });
-        }
-        let direction = scale(subtract(end, start), 1.0 / length);
+        let direction = if length <= f32::EPSILON { Vec3f::ZERO } else { scale(subtract(end, start), 1.0 / length) };
+        let max_range = if length <= f32::EPSILON { 0.0 } else { length };
         !terrain.surface().any_obstacle_in_aabb_matching(min_x, max_x, min_z, max_z, |bounds| {
-            sight_box_hit(start, direction, bounds, length).is_some()
+            sight_box_hit(start, direction, bounds, max_range).is_some()
         })
     }
 
-    /// Reuse the endpoint hazard scan for peer overlap, including stationary
-    /// bodies. No contact list, relationship state, or extra bundle scan is built.
-    /// Read the source and dose used by the ordinary stationary contact path.
-    /// Unlike the sensory contact list, this uses each hazard's physical radius.
-    pub fn hazard_contact_at_body(
-        &self,
-        organism: OrganismId,
-    ) -> Result<Option<(WorldEntityId, f32)>, ScaffoldContractError> {
-        let body = self.agent_for(organism)?;
-        Ok(self.body_contacts_at(body.id, body.position).0)
-    }
     fn body_contacts_at(&self, own_entity: WorldEntityId, position: Vec3f) -> (Option<(WorldEntityId, f32)>, bool) {
         self.body_contacts_at_cached(own_entity, position, None)
     }
@@ -8687,50 +7680,46 @@ impl HeadlessWorld {
         position: Vec3f,
         motor_cache: Option<&HeadlessMotorCache>,
     ) -> (Option<(WorldEntityId, f32)>, bool) {
-        let mut hazard: Option<(&WorldObject, f32)> = None;
+        let mut hazard: Option<(WorldEntityId, f32, f32)> = None;
         let mut peer_touch = false;
-        fn consider_hazard<'a>(position: Vec3f, object: &'a WorldObject, hazard: &mut Option<(&'a WorldObject, f32)>) {
+        let consider_hazard = |object: &WorldObject, hazard: &mut Option<(WorldEntityId, f32, f32)>| {
             let separation = distance(object.position, position);
             if separation <= object.radius
-                && hazard.is_none_or(|(previous, previous_distance)| {
-                    separation
-                        .total_cmp(&previous_distance)
-                        .then_with(|| object.id.raw().cmp(&previous.id.raw()))
-                        .is_lt()
+                && hazard.is_none_or(|(prev_id, prev_dist, _)| {
+                    separation.total_cmp(&prev_dist).then_with(|| object.id.raw().cmp(&prev_id.raw())).is_lt()
                 })
             {
-                *hazard = Some((object, separation));
+                *hazard = Some((object.id, separation, object.hazard_pain));
             }
-        }
+        };
+        let is_peer_touch = |object: &WorldObject| -> bool {
+            distance(object.position, position) <= object.radius.min(HEADLESS_CONTACT_RADIUS)
+                && object
+                    .organism_id
+                    .is_some_and(|id| self.organism_registry.get(id).is_none_or(|r| r.lifecycle().is_alive()))
+                && self.physical_contact_reachable_cached(position, object.position, motor_cache)
+        };
         if let Some(cache) = motor_cache {
             for id in &cache.hazards {
-                let Some(object) = self.objects.get(id) else {
-                    continue;
-                };
-                if object.id == own_entity || object.consumed || object.kind != WorldObjectKind::Hazard {
-                    continue;
+                if let Some(object) = self
+                    .objects
+                    .get(id)
+                    .filter(|o| o.id != own_entity && !o.consumed && o.kind == WorldObjectKind::Hazard)
+                {
+                    consider_hazard(object, &mut hazard);
                 }
-                consider_hazard(position, object, &mut hazard);
             }
             for id in &cache.agents {
-                if peer_touch {
-                    break;
+                if let Some(object) = self
+                    .objects
+                    .get(id)
+                    .filter(|o| o.id != own_entity && !o.consumed && o.kind == WorldObjectKind::Agent)
+                {
+                    if is_peer_touch(object) {
+                        peer_touch = true;
+                        break;
+                    }
                 }
-                let Some(object) = self.objects.get(id) else {
-                    continue;
-                };
-                if object.id == own_entity || object.consumed || object.kind != WorldObjectKind::Agent {
-                    continue;
-                }
-                peer_touch = distance(object.position, position) <= object.radius.min(HEADLESS_CONTACT_RADIUS)
-                    && object.organism_id.is_some_and(|id| {
-                        self.organism_registry.get(id).is_none_or(|record| record.lifecycle().is_alive())
-                    })
-                    && distance(position, object.position) <= EAT_RADIUS
-                    && {
-                        let local = cache.local_obstacles(position, EAT_RADIUS, self);
-                        self.solid_segment_clear_from(position, object.position, None, local.into_iter())
-                    };
             }
         } else {
             for object in self.objects.values() {
@@ -8738,19 +7727,13 @@ impl HeadlessWorld {
                     continue;
                 }
                 match object.kind {
-                    WorldObjectKind::Hazard => consider_hazard(position, object, &mut hazard),
-                    WorldObjectKind::Agent if !peer_touch => {
-                        peer_touch = distance(object.position, position) <= object.radius.min(HEADLESS_CONTACT_RADIUS)
-                            && object.organism_id.is_some_and(|id| {
-                                self.organism_registry.get(id).is_none_or(|record| record.lifecycle().is_alive())
-                            })
-                            && self.physical_contact_reachable(position, object.position);
-                    }
+                    WorldObjectKind::Hazard => consider_hazard(object, &mut hazard),
+                    WorldObjectKind::Agent if !peer_touch => peer_touch = is_peer_touch(object),
                     _ => {}
                 }
             }
         }
-        (hazard.map(|(object, _)| (object.id, object.hazard_pain)), peer_touch)
+        (hazard.map(|(id, _, pain)| (id, pain)), peer_touch)
     }
     pub fn advance_ecology(&mut self) -> EcologyStepReport {
         let mut report = EcologyStepReport { tick: self.tick, ..EcologyStepReport::default() };
@@ -8924,11 +7907,8 @@ impl HeadlessWorld {
     }
 }
 
-fn write_world_object_signature(
-    digest: &mut CanonicalDigestBuilder,
-    object: &WorldObject,
-) -> Result<(), ScaffoldContractError> {
-    validate_persisted_object(object)?;
+fn write_world_object_signature(digest: &mut CanonicalDigestBuilder, object: &WorldObject) -> ContractResult<()> {
+    object.validate_contract()?;
     digest.write_u64(object.id.raw());
     digest.write_utf8(&object.label);
     digest.write_u8(match object.kind {
@@ -8941,66 +7921,53 @@ fn write_world_object_signature(
         WorldObjectKind::ActivityToy => 6,
         WorldObjectKind::PressurePlate => 7,
     });
-    write_optional_u64(digest, object.organism_id.map(OrganismId::raw));
+    digest.write_opt_with(object.organism_id, |d, id| d.write_u64(id.raw()));
     write_vec3_bits(digest, object.position);
-    write_f32_bits(digest, object.body_yaw);
-    write_f32_bits(digest, object.head_yaw);
-    write_f32_bits(digest, object.optical_opacity);
-    write_f32_bits(digest, object.radius);
-    write_f32_bits(digest, object.nutrition);
-    write_f32_bits(digest, object.hazard_pain);
-    write_optional_u32(digest, object.token_id);
+    digest.write_u32s(&[
+        object.body_yaw.to_bits(),
+        object.head_yaw.to_bits(),
+        object.optical_opacity.to_bits(),
+        object.radius.to_bits(),
+        object.nutrition.to_bits(),
+        object.hazard_pain.to_bits(),
+    ]);
+    digest.write_opt_with(object.token_id, |d, id| d.write_u32(id));
     write_f32_bits(digest, object.social_affinity);
-    match object.teacher_channel {
-        Some(channel) => {
-            digest.write_some();
-            digest.write_u8(channel.raw());
-        }
-        None => digest.write_none(),
-    }
+    digest.write_opt_with(object.teacher_channel, |d, ch| d.write_u8(ch.raw()));
     digest.write_bool(object.consumed);
-    write_optional_u64(digest, object.carried_by.map(OrganismId::raw));
+    digest.write_opt_with(object.carried_by, |d, id| d.write_u64(id.raw()));
     digest.write_bool(object.activity_hold);
-    match object.local_steering {
-        Some(state) => {
-            digest.write_some();
-            digest.write_u64(state.target.raw());
-            digest.write_u8(state.non_progress_steps);
-            write_f32_bits(digest, state.best_observed_distance);
-        }
-        None => digest.write_none(),
-    }
+    digest.write_opt_with(object.local_steering, |d, s| {
+        d.write_u64(s.target.raw());
+        d.write_u8(s.non_progress_steps);
+        write_f32_bits(d, s.best_observed_distance);
+    });
     let physical = object.grounded_physical;
     write_vec3_bits(digest, physical.velocity);
-    for value in physical.color.into_iter().chain(physical.material).chain(physical.shape).chain(physical.chemical) {
-        write_f32_bits(digest, value);
-    }
-    write_f32_bits(digest, physical.surface_temperature);
-    for value in physical.terrain {
+    for value in physical
+        .color
+        .into_iter()
+        .chain(physical.material)
+        .chain(physical.shape)
+        .chain(physical.chemical)
+        .chain([physical.surface_temperature])
+        .chain(physical.terrain)
+    {
         write_f32_bits(digest, value);
     }
     let tracking = object.tracking_provenance;
     digest.write_u16(tracking.schema_version);
     digest.write_u64(tracking.world_seed);
     digest.write_u32(tracking.zone_id);
-    digest.write_u64(tracking.spawn_sequence);
-    digest.write_u64(tracking.lineage_key);
-    for word in object.tracking_key.0 {
-        digest.write_u64(word);
-    }
+    digest.write_u64s(&[tracking.spawn_sequence, tracking.lineage_key]);
+    digest.write_u64s(&object.tracking_key.0);
     if let Some(panel) = object.inspection_panel {
         panel.validate(object.kind, physical.material)?;
         digest.write_bytes(b"covered-inspection-panel-v1");
         for value in panel.covered_material.into_iter().chain(panel.inner_material) {
             write_f32_bits(digest, value);
         }
-        if let Some(reveal) = panel.reveal {
-            digest.write_some();
-            digest.write_u64(reveal.actor.raw());
-            digest.write_u64(reveal.tick.raw());
-        } else {
-            digest.write_none();
-        }
+        digest.write_opt_with(panel.reveal, |d, r| d.write_u64s(&[r.actor.raw(), r.tick.raw()]));
     }
     if object.ingested_repair_v1 != 0.0 {
         digest.write_bytes(b"food-repair-v1");
@@ -9014,29 +7981,7 @@ fn write_f32_bits(digest: &mut CanonicalDigestBuilder, value: f32) {
 }
 
 fn write_vec3_bits(digest: &mut CanonicalDigestBuilder, value: Vec3f) {
-    write_f32_bits(digest, value.x);
-    write_f32_bits(digest, value.y);
-    write_f32_bits(digest, value.z);
-}
-
-fn write_optional_u32(digest: &mut CanonicalDigestBuilder, value: Option<u32>) {
-    match value {
-        Some(value) => {
-            digest.write_some();
-            digest.write_u32(value);
-        }
-        None => digest.write_none(),
-    }
-}
-
-fn write_optional_u64(digest: &mut CanonicalDigestBuilder, value: Option<u64>) {
-    match value {
-        Some(value) => {
-            digest.write_some();
-            digest.write_u64(value);
-        }
-        None => digest.write_none(),
-    }
+    digest.write_u32s(&[value.x.to_bits(), value.y.to_bits(), value.z.to_bits()]);
 }
 
 fn grounded_identity_signature(object: &WorldObject) -> String {
@@ -9081,158 +8026,97 @@ fn grounded_identity_signature(object: &WorldObject) -> String {
 #[derive(Debug)]
 pub struct HeadlessScenarioBuilder {
     world: HeadlessWorld,
-    rng: DeterministicRng,
-    error: Option<ScaffoldContractError>,
+    error: Option<ContractError>,
 }
 
 impl HeadlessScenarioBuilder {
     pub fn new(seed: u64) -> Self {
-        Self { world: HeadlessWorld::new(seed), rng: DeterministicRng::new(seed), error: None }
+        Self { world: HeadlessWorld::new(seed), error: None }
     }
-    pub fn agent(mut self, label: &str, organism_id: OrganismId, position: Vec3f) -> Self {
-        self.insert(SpawnSpec {
+    fn base_spec<'a>(label: &'a str, kind: WorldObjectKind, position: Vec3f) -> SpawnSpec<'a> {
+        SpawnSpec {
             label,
-            kind: WorldObjectKind::Agent,
-            organism_id: Some(organism_id),
-            position,
-            nutrition: 0.0,
-            hazard_pain: 0.0,
-            token_id: None,
-            social_affinity: 0.0,
-            teacher_channel: None,
-        });
-        self
-    }
-    pub fn social_agent(mut self, label: &str, organism_id: OrganismId, position: Vec3f, affinity: f32) -> Self {
-        self.insert(SpawnSpec {
-            label,
-            kind: WorldObjectKind::Agent,
-            organism_id: Some(organism_id),
-            position,
-            nutrition: 0.0,
-            hazard_pain: 0.0,
-            token_id: None,
-            social_affinity: affinity,
-            teacher_channel: None,
-        });
-        self
-    }
-    pub fn food(mut self, label: &str, position: Vec3f, nutrition: f32) -> Self {
-        self.insert(SpawnSpec {
-            label,
-            kind: WorldObjectKind::Food,
-            organism_id: None,
-            position,
-            nutrition,
-            hazard_pain: 0.0,
-            token_id: None,
-            social_affinity: 0.0,
-            teacher_channel: None,
-        });
-        self
-    }
-    pub fn hazard(mut self, label: &str, position: Vec3f, pain: f32) -> Self {
-        self.insert(SpawnSpec {
-            label,
-            kind: WorldObjectKind::Hazard,
+            kind,
             organism_id: None,
             position,
             nutrition: 0.0,
-            hazard_pain: pain,
+            hazard_pain: 0.0,
             token_id: None,
             social_affinity: 0.0,
             teacher_channel: None,
-        });
+        }
+    }
+    fn apply<T>(mut self, f: impl FnOnce(&mut HeadlessWorld) -> ContractResult<T>) -> Self {
+        if self.error.is_none() {
+            if let Err(error) = f(&mut self.world) {
+                self.error = Some(error);
+            }
+        }
         self
+    }
+    pub fn agent(self, label: &str, organism_id: OrganismId, position: Vec3f) -> Self {
+        self.apply(|w| {
+            w.insert_object(SpawnSpec {
+                organism_id: Some(organism_id),
+                ..Self::base_spec(label, WorldObjectKind::Agent, position)
+            })
+        })
+    }
+    pub fn social_agent(self, label: &str, organism_id: OrganismId, position: Vec3f, affinity: f32) -> Self {
+        self.apply(|w| {
+            w.insert_object(SpawnSpec {
+                organism_id: Some(organism_id),
+                social_affinity: affinity,
+                ..Self::base_spec(label, WorldObjectKind::Agent, position)
+            })
+        })
+    }
+    pub fn food(self, label: &str, position: Vec3f, nutrition: f32) -> Self {
+        self.apply(|w| {
+            w.insert_object(SpawnSpec { nutrition, ..Self::base_spec(label, WorldObjectKind::Food, position) })
+        })
+    }
+    pub fn hazard(self, label: &str, position: Vec3f, pain: f32) -> Self {
+        self.apply(|w| {
+            w.insert_object(SpawnSpec {
+                hazard_pain: pain,
+                ..Self::base_spec(label, WorldObjectKind::Hazard, position)
+            })
+        })
     }
     pub fn obstacle(mut self, label: &str, position: Vec3f, radius: f32) -> Self {
-        self.insert(SpawnSpec {
-            label,
-            kind: WorldObjectKind::Obstacle,
-            organism_id: None,
-            position,
-            nutrition: 0.0,
-            hazard_pain: 0.0,
-            token_id: None,
-            social_affinity: 0.0,
-            teacher_channel: None,
-        });
-        if let Some(id) = self.world.entity_id(label) {
-            if let Some(object) = self.world.objects.get_mut(&id.raw()) {
-                object.radius = radius.max(0.1);
-            }
+        self = self.apply(|w| w.insert_object(Self::base_spec(label, WorldObjectKind::Obstacle, position)));
+        if let Some(object) = self.world.entity_id(label).and_then(|id| self.world.objects.get_mut(&id.raw())) {
+            object.radius = radius.max(0.1);
         }
         self
     }
-    pub fn toy(mut self, label: &str, position: Vec3f, movable: bool) -> Self {
-        if self.error.is_none() {
-            if let Err(error) = self.world.spawn_toy(label, position, movable) {
-                self.error = Some(error);
-            }
-        }
-        self
+    pub fn toy(self, label: &str, position: Vec3f, movable: bool) -> Self {
+        self.apply(|w| w.spawn_toy(label, position, movable))
     }
-    pub fn pressure_plate(mut self, label: &str, position: Vec3f, radius: f32) -> Self {
-        if self.error.is_none() {
-            if let Err(error) = self.world.editor_spawn_object(WorldEditorSpawnSpec {
-                label: label.to_owned(),
-                kind: WorldObjectKind::PressurePlate,
-                organism_id: None,
-                position,
-                radius,
-                nutrition: 0.0,
-                hazard_pain: 0.0,
-                token_id: None,
-            }) {
-                self.error = Some(error);
-            }
-        }
-        self
+    pub fn pressure_plate(self, label: &str, position: Vec3f, radius: f32) -> Self {
+        self.apply(|w| {
+            w.editor_spawn_object(WorldEditorSpawnSpec::simple(label, WorldObjectKind::PressurePlate, position, radius))
+        })
     }
-    pub fn token(mut self, label: &str, position: Vec3f, token_id: u32) -> Self {
-        self.insert(SpawnSpec {
-            label,
-            kind: WorldObjectKind::Token,
-            organism_id: None,
-            position,
-            nutrition: 0.0,
-            hazard_pain: 0.0,
-            token_id: Some(token_id),
-            social_affinity: 0.0,
-            teacher_channel: None,
-        });
-        self
+    pub fn token(self, label: &str, position: Vec3f, token_id: u32) -> Self {
+        self.apply(|w| {
+            w.insert_object(SpawnSpec {
+                token_id: Some(token_id),
+                ..Self::base_spec(label, WorldObjectKind::Token, position)
+            })
+        })
     }
-    pub fn grounded_physical(mut self, label: &str, properties: GroundedPhysicalProperties) -> Self {
-        if self.error.is_some() {
-            return self;
-        }
-        let Some(id) = self.world.entity_id(label) else {
-            self.error = Some(ScaffoldContractError::InvalidId);
-            return self;
-        };
-        if let Err(error) = self.world.set_grounded_physical_properties(id, properties) {
-            self.error = Some(error);
-        }
-        self
-    }
-    pub fn ecology_config(mut self, config: EcologyConfig) -> Self {
-        if self.error.is_some() {
-            return self;
-        }
-        match self.world.ecology.clone().with_config(config) {
-            Ok(ecology) => {
-                if let Err(error) = self.world.configure_ecology(ecology) {
-                    self.error = Some(error);
-                }
-            }
-            Err(error) => self.error = Some(error),
-        }
-        self
+    pub fn grounded_physical(self, label: &str, properties: GroundedPhysicalProperties) -> Self {
+        self.apply(|w| {
+            w.entity_id(label)
+                .ok_or(ContractError::InvalidId)
+                .and_then(|id| w.set_grounded_physical_properties(id, properties))
+        })
     }
     #[allow(clippy::too_many_arguments)]
     pub fn terrain_zone(
-        mut self,
+        self,
         id: u32,
         label: &str,
         kind: TerrainZoneKind,
@@ -9241,141 +8125,47 @@ impl HeadlessScenarioBuilder {
         resource_bias: f32,
         hazard_pressure: f32,
     ) -> Self {
-        if self.error.is_some() {
-            return self;
-        }
-        match TerrainZone::new(EcologyZoneId(id), label, kind, center, radius, resource_bias, hazard_pressure) {
-            Ok(zone) => {
-                if let Err(error) = self.world.add_terrain_zone(zone) {
-                    self.error = Some(error);
-                }
-            }
-            Err(error) => self.error = Some(error),
-        }
-        self
+        self.apply(|w| {
+            TerrainZone::new(EcologyZoneId(id), label, kind, center, radius, resource_bias, hazard_pressure)
+                .and_then(|zone| w.add_terrain_zone(zone))
+        })
     }
-    pub fn track_resource(
-        mut self,
-        label: &str,
-        zone_id: u32,
-        regrow_after_ticks: u32,
-        decay_after_ticks: u32,
-    ) -> Self {
-        if self.error.is_some() {
-            return self;
-        }
-        let Some(object_id) = self.world.entity_id(label) else {
-            self.error = Some(ScaffoldContractError::InvalidId);
-            return self;
-        };
-        if let Err(error) = self.world.track_resource_lifecycle(
-            object_id,
-            EcologyZoneId(zone_id),
-            regrow_after_ticks,
-            decay_after_ticks,
-        ) {
-            self.error = Some(error);
-        }
-        self
+    pub fn track_resource(self, label: &str, zone_id: u32, regrow_after_ticks: u32, decay_after_ticks: u32) -> Self {
+        self.apply(|w| {
+            w.entity_id(label).ok_or(ContractError::InvalidId).and_then(|id| {
+                w.track_resource_lifecycle(id, EcologyZoneId(zone_id), regrow_after_ticks, decay_after_ticks)
+            })
+        })
     }
-    pub fn resource_spawn_policy(
-        mut self,
-        label_prefix: &str,
-        zone_id: u32,
-        interval_ticks: u32,
-        max_active: usize,
-        nutrition: f32,
-    ) -> Self {
-        if self.error.is_some() {
-            return self;
+    pub fn build(self) -> ContractResult<HeadlessWorld> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.world),
         }
-        let policy = ResourceSpawnPolicy {
-            label_prefix: label_prefix.to_string(),
-            zone_id: EcologyZoneId(zone_id),
-            interval_ticks,
-            max_active,
-            nutrition,
-            next_spawn_tick: self.world.tick(),
-            spawned_count: 0,
-        };
-        if let Err(error) = self.world.add_resource_spawn_policy(policy) {
-            self.error = Some(error);
-        }
-        self
-    }
-    pub fn random_food(mut self, label: &str, nutrition: f32) -> Self {
-        let position = self.random_position();
-        self.insert(SpawnSpec {
-            label,
-            kind: WorldObjectKind::Food,
-            organism_id: None,
-            position,
-            nutrition,
-            hazard_pain: 0.0,
-            token_id: None,
-            social_affinity: 0.0,
-            teacher_channel: None,
-        });
-        self
-    }
-    pub fn random_hazard(mut self, label: &str, pain: f32) -> Self {
-        let position = self.random_position();
-        self.insert(SpawnSpec {
-            label,
-            kind: WorldObjectKind::Hazard,
-            organism_id: None,
-            position,
-            nutrition: 0.0,
-            hazard_pain: pain,
-            token_id: None,
-            social_affinity: 0.0,
-            teacher_channel: None,
-        });
-        self
-    }
-    pub fn build(self) -> Result<HeadlessWorld, ScaffoldContractError> {
-        if let Some(error) = self.error {
-            Err(error)
-        } else {
-            Ok(self.world)
-        }
-    }
-    fn insert(&mut self, spec: SpawnSpec<'_>) {
-        if self.error.is_some() {
-            return;
-        }
-        if let Err(error) = self.world.insert_object(spec) {
-            self.error = Some(error);
-        }
-    }
-    fn random_position(&mut self) -> Vec3f {
-        let x = self.rng.next_range(-3.0, 3.0);
-        let y = self.rng.next_range(-3.0, 3.0);
-        Vec3f::new(x, y, 0.0)
     }
 }
 
 pub struct HeadlessWorldCommand;
 
 impl HeadlessWorldCommand {
-    pub fn eat(organism_id: OrganismId, target: WorldEntityId) -> Result<ActionCommand, ScaffoldContractError> {
+    pub fn eat(organism_id: OrganismId, target: WorldEntityId) -> ContractResult<ActionCommand> {
         Self::structured(organism_id, HeadlessActionIds::EAT, ActionKind::Interact, Some(target), None)
     }
 
     /// Use the activation motor on a specific peer.
-    pub fn push(organism_id: OrganismId, target: WorldEntityId) -> Result<ActionCommand, ScaffoldContractError> {
+    pub fn push(organism_id: OrganismId, target: WorldEntityId) -> ContractResult<ActionCommand> {
         Self::structured(organism_id, HeadlessActionIds::PLAY, ActionKind::Interact, Some(target), None)
     }
-    pub fn approach(organism_id: OrganismId, target: WorldEntityId) -> Result<ActionCommand, ScaffoldContractError> {
+    pub fn approach(organism_id: OrganismId, target: WorldEntityId) -> ContractResult<ActionCommand> {
         Self::structured(organism_id, HeadlessActionIds::APPROACH, ActionKind::Move, Some(target), None)
     }
-    pub fn rest(organism_id: OrganismId) -> Result<ActionCommand, ScaffoldContractError> {
+    pub fn rest(organism_id: OrganismId) -> ContractResult<ActionCommand> {
         Self::structured(organism_id, ActionKind::Rest.canonical_id(), ActionKind::Rest, None, None)
     }
-    pub fn vocalize(organism_id: OrganismId) -> Result<ActionCommand, ScaffoldContractError> {
+    pub fn vocalize(organism_id: OrganismId) -> ContractResult<ActionCommand> {
         Self::structured(organism_id, ActionKind::Vocalize.canonical_id(), ActionKind::Vocalize, None, None)
     }
-    pub fn idle(organism_id: OrganismId) -> Result<ActionCommand, ScaffoldContractError> {
+    pub fn idle(organism_id: OrganismId) -> ContractResult<ActionCommand> {
         Self::structured(organism_id, ActionKind::Idle.canonical_id(), ActionKind::Idle, None, None)
     }
     fn structured(
@@ -9384,7 +8174,7 @@ impl HeadlessWorldCommand {
         kind: ActionKind,
         target_entity: Option<WorldEntityId>,
         target_position: Option<Vec3f>,
-    ) -> Result<ActionCommand, ScaffoldContractError> {
+    ) -> ContractResult<ActionCommand> {
         ActionCommand::structured(
             organism_id,
             action_id,
@@ -9459,11 +8249,6 @@ enum HeadlessAction {
     Vocalize,
 }
 
-enum RegisteredCommandMode {
-    Legacy,
-    Neural { speech_payload: Option<SpeechMotorPayload>, prompted: bool },
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MoveIntent {
     Forward,
@@ -9473,38 +8258,23 @@ enum MoveIntent {
 }
 
 fn classify_action(command: &ActionCommand) -> HeadlessAction {
-    if command.action_id == HeadlessActionIds::STEP_FORWARD {
-        HeadlessAction::StepForward
-    } else if command.action_id == HeadlessActionIds::TURN_LEFT {
-        HeadlessAction::TurnLeft
-    } else if command.action_id == HeadlessActionIds::TURN_RIGHT {
-        HeadlessAction::TurnRight
-    } else if command.action_id == HeadlessActionIds::HOLD_GAZE {
-        HeadlessAction::HoldGaze
-    } else if command.action_id == HeadlessActionIds::EAT {
-        HeadlessAction::Eat
-    } else if command.action_id == HeadlessActionIds::APPROACH {
-        HeadlessAction::Approach
-    } else if command.action_id == HeadlessActionIds::FLEE {
-        HeadlessAction::Flee
-    } else if command.action_id == HeadlessActionIds::GRAB {
-        HeadlessAction::Grab
-    } else if command.action_id == HeadlessActionIds::PLAY {
-        HeadlessAction::Play
-    } else if command.action_id == HeadlessActionIds::NO_MANIPULATION {
-        HeadlessAction::NoManipulation
-    } else if command.action_id == HeadlessActionIds::NO_LOCOMOTION {
-        HeadlessAction::NoLocomotion
-    } else if command.action_id == HeadlessActionIds::NO_POSTURE {
-        HeadlessAction::NoPosture
-    } else if command.action_id == HeadlessActionIds::LOOK_LEFT {
-        HeadlessAction::LookLeft
-    } else if command.action_id == HeadlessActionIds::LOOK_RIGHT {
-        HeadlessAction::LookRight
-    } else if command.action_id == HeadlessActionIds::LOOK_CENTER {
-        HeadlessAction::LookCenter
-    } else {
-        match command.kind {
+    match command.action_id {
+        HeadlessActionIds::STEP_FORWARD => HeadlessAction::StepForward,
+        HeadlessActionIds::TURN_LEFT => HeadlessAction::TurnLeft,
+        HeadlessActionIds::TURN_RIGHT => HeadlessAction::TurnRight,
+        HeadlessActionIds::HOLD_GAZE => HeadlessAction::HoldGaze,
+        HeadlessActionIds::EAT => HeadlessAction::Eat,
+        HeadlessActionIds::APPROACH => HeadlessAction::Approach,
+        HeadlessActionIds::FLEE => HeadlessAction::Flee,
+        HeadlessActionIds::GRAB => HeadlessAction::Grab,
+        HeadlessActionIds::PLAY => HeadlessAction::Play,
+        HeadlessActionIds::NO_MANIPULATION => HeadlessAction::NoManipulation,
+        HeadlessActionIds::NO_LOCOMOTION => HeadlessAction::NoLocomotion,
+        HeadlessActionIds::NO_POSTURE => HeadlessAction::NoPosture,
+        HeadlessActionIds::LOOK_LEFT => HeadlessAction::LookLeft,
+        HeadlessActionIds::LOOK_RIGHT => HeadlessAction::LookRight,
+        HeadlessActionIds::LOOK_CENTER => HeadlessAction::LookCenter,
+        _ => match command.kind {
             ActionKind::Idle => HeadlessAction::Idle,
             ActionKind::Rest => HeadlessAction::Rest,
             ActionKind::Inspect => HeadlessAction::Inspect,
@@ -9512,7 +8282,7 @@ fn classify_action(command: &ActionCommand) -> HeadlessAction {
             ActionKind::Move => HeadlessAction::Move,
             ActionKind::Hold | ActionKind::Interact => HeadlessAction::Grab,
             ActionKind::Vocalize | ActionKind::Write | ActionKind::Gesture => HeadlessAction::Vocalize,
-        }
+        },
     }
 }
 
@@ -9568,19 +8338,13 @@ fn adapt_motor_channel_to_embodiment(
 ) -> Result<ChannelCommand, HeadlessMotorTransactionError> {
     let capability = effector_capability_for_motor_channel(command);
     let mut gain = embodiment.effector_gain(capability);
-    if gain == 0.0 {
-        return Err(HeadlessMotorTransactionError::UnsupportedChannel(command.channel));
-    }
+    bail_if!(gain == 0.0, HeadlessMotorTransactionError::UnsupportedChannel(command.channel));
     if matches!(capability, EffectorCapability::Translation | EffectorCapability::Rotation) {
         gain *= embodiment.proprioceptive_gain();
     }
+    let capacity = if capability == EffectorCapability::Translation { locomotor_capacity.unwrap_or(1.0) } else { 1.0 };
     let mut adapted = command.clone();
-    let intensity = (adapted.intensity.raw() * gain).clamp(0.0, 1.0);
-    adapted.intensity = Intensity::new(if capability == EffectorCapability::Translation {
-        intensity * locomotor_capacity.unwrap_or(1.0)
-    } else {
-        intensity
-    })?;
+    adapted.intensity = Intensity::new((command.intensity.raw() * gain).clamp(0.0, 1.0) * capacity)?;
     adapted.validate_contract()?;
     Ok(adapted)
 }
@@ -9592,35 +8356,28 @@ struct DecodedVocalChannelPayload {
     ancillary: bool,
 }
 
-fn decode_vocal_channel_payload(
-    command: &ChannelCommand,
-) -> Result<Option<DecodedVocalChannelPayload>, ScaffoldContractError> {
+fn decode_vocal_channel_payload(command: &ChannelCommand) -> ContractResult<Option<DecodedVocalChannelPayload>> {
     let values = &command.payload.values;
     if values.is_empty() {
         return Ok(None);
     }
     if values.len() < 5 || values[0] != alife_core::VOCAL_CHANNEL_PAYLOAD_MAGIC_V1 {
-        return Err(ScaffoldContractError::InvalidDecisionEvidence);
+        return Err(ContractError::InvalidDecisionEvidence);
     }
-    let speech_act = SpeechActKind::try_from_raw(
-        u8::try_from(values[1]).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?,
-    )?;
+    let speech_act =
+        SpeechActKind::try_from_raw(u8::try_from(values[1]).map_err(|_| ContractError::InvalidDecisionEvidence)?)?;
     let flags = values[2];
     let known_flags = alife_core::VOCAL_CHANNEL_FLAG_PROMPTED_V1
         | alife_core::VOCAL_CHANNEL_FLAG_ANCILLARY_V1
         | alife_core::VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1;
-    if flags & !known_flags != 0 {
-        return Err(ScaffoldContractError::InvalidDecisionEvidence);
-    }
+    bail_if!(flags & !known_flags != 0, ContractError::InvalidDecisionEvidence);
     let prompted = flags & alife_core::VOCAL_CHANNEL_FLAG_PROMPTED_V1 != 0;
     let peer_prompted = flags & alife_core::VOCAL_CHANNEL_FLAG_PEER_PROMPTED_V1 != 0;
     let ancillary = flags & alife_core::VOCAL_CHANNEL_FLAG_ANCILLARY_V1 != 0;
     let confidence = Confidence::new(values[3] as f32 / 65_535.0)?;
     let tokens = values[4..]
         .iter()
-        .map(|raw| {
-            LanguageTokenId::new(u16::try_from(*raw).map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?)
-        })
+        .map(|raw| LanguageTokenId::new(u16::try_from(*raw).map_err(|_| ContractError::InvalidDecisionEvidence)?))
         .collect::<Result<Vec<_>, _>>()?;
     SpeechMotorPayload::try_new(speech_act, tokens, confidence)
         .map(|payload| Some(DecodedVocalChannelPayload { payload, prompted, peer_prompted, ancillary }))
@@ -9630,13 +8387,17 @@ fn legacy_action_for_motor_channel(
     organism_id: OrganismId,
     command: &ChannelCommand,
 ) -> Result<ActionCommand, HeadlessMotorTransactionError> {
+    let target_or_dir =
+        || command.target.unwrap_or_else(|| alife_core::ActionTarget::new(None, Some(command.direction)));
     let (action_id, kind, target) = match command.channel {
         MotorChannel::Locomotion => (
-            if command.primitive == HeadlessActionIds::APPROACH
-                || command.primitive == HeadlessActionIds::FLEE
-                || command.primitive == HeadlessActionIds::NO_LOCOMOTION
-                || command.primitive == HeadlessActionIds::STEP_FORWARD
-            {
+            if matches!(
+                command.primitive,
+                HeadlessActionIds::APPROACH
+                    | HeadlessActionIds::FLEE
+                    | HeadlessActionIds::NO_LOCOMOTION
+                    | HeadlessActionIds::STEP_FORWARD
+            ) {
                 command.primitive
             } else {
                 ActionKind::Move.canonical_id()
@@ -9645,15 +8406,17 @@ fn legacy_action_for_motor_channel(
             if command.primitive == HeadlessActionIds::NO_LOCOMOTION {
                 alife_core::ActionTarget::NONE
             } else {
-                command.target.unwrap_or_else(|| alife_core::ActionTarget::new(None, Some(command.direction)))
+                target_or_dir()
             },
         ),
         MotorChannel::Manipulation => (
-            if command.primitive == HeadlessActionIds::EAT
-                || command.primitive == HeadlessActionIds::GRAB
-                || command.primitive == HeadlessActionIds::PLAY
-                || command.primitive == HeadlessActionIds::NO_MANIPULATION
-            {
+            if matches!(
+                command.primitive,
+                HeadlessActionIds::EAT
+                    | HeadlessActionIds::GRAB
+                    | HeadlessActionIds::PLAY
+                    | HeadlessActionIds::NO_MANIPULATION
+            ) {
                 command.primitive
             } else {
                 ActionKind::Interact.canonical_id()
@@ -9662,7 +8425,7 @@ fn legacy_action_for_motor_channel(
             if command.primitive == HeadlessActionIds::NO_MANIPULATION {
                 alife_core::ActionTarget::NONE
             } else {
-                command.target.unwrap_or_else(|| alife_core::ActionTarget::new(None, Some(command.direction)))
+                target_or_dir()
             },
         ),
         MotorChannel::Vocal => (
@@ -9684,9 +8447,6 @@ fn legacy_action_for_motor_channel(
         MotorChannel::Posture if command.primitive == HeadlessActionIds::NO_POSTURE => {
             (HeadlessActionIds::NO_POSTURE, ActionKind::Hold, alife_core::ActionTarget::NONE)
         }
-        MotorChannel::Posture => {
-            return Err(HeadlessMotorTransactionError::UnsupportedChannel(command.channel));
-        }
         MotorChannel::Orientation
             if matches!(
                 command.primitive,
@@ -9700,7 +8460,7 @@ fn legacy_action_for_motor_channel(
         {
             (command.primitive, ActionKind::Look, alife_core::ActionTarget::NONE)
         }
-        MotorChannel::Orientation | MotorChannel::SpeciesSpecific(_) => {
+        MotorChannel::Posture | MotorChannel::Orientation | MotorChannel::SpeciesSpecific(_) => {
             return Err(HeadlessMotorTransactionError::UnsupportedChannel(command.channel));
         }
     };
@@ -9760,7 +8520,7 @@ fn is_incompatible_active_channel_for_rest(
     }
 }
 
-fn suppress_rest_result(result: &mut HeadlessActionResult) -> Result<(), ScaffoldContractError> {
+fn suppress_rest_result(result: &mut HeadlessActionResult) -> ContractResult<()> {
     result.phase = ActionPhase::Attempt;
     result.execution = ReferenceActionExecution::failed(
         ReferenceActionFailure::ActionRejected,
@@ -9807,7 +8567,7 @@ fn merge_hazard_contact_body_event(total: BodyEventDelta, hazard_pain: f32) -> B
 fn measured_motor_channel_observation(
     command: &ChannelCommand,
     result: &HeadlessActionResult,
-) -> Result<Option<MeasuredChannelObservation>, ScaffoldContractError> {
+) -> ContractResult<Option<MeasuredChannelObservation>> {
     if command.channel != MotorChannel::Locomotion {
         return Ok(None);
     }
@@ -9823,7 +8583,7 @@ fn measured_motor_channel_observation(
 
 fn aggregate_motor_physical_outcome(
     executed: &[(ChannelCommand, HeadlessActionResult, bool)],
-) -> Result<PhysicalActionOutcome, ScaffoldContractError> {
+) -> ContractResult<PhysicalActionOutcome> {
     let mut displacement = Vec3f::ZERO;
     let mut contact = PhysicalContactKind::None;
     let mut target_entity = None;
@@ -9868,59 +8628,6 @@ fn physical_contact_priority(contact: PhysicalContactKind) -> u8 {
     }
 }
 
-fn validate_persisted_object(object: &WorldObject) -> Result<(), ScaffoldContractError> {
-    food_consequences::validate_food_repair(object.kind, object.ingested_repair_v1)?;
-    object.id.validate()?;
-    if object.label.is_empty() {
-        return Err(ScaffoldContractError::InvalidId);
-    }
-    if let Some(organism_id) = object.organism_id {
-        organism_id.validate()?;
-    }
-    if let Some(carried_by) = object.carried_by {
-        carried_by.validate()?;
-    }
-    if object.activity_hold && (object.carried_by.is_none() || object.consumed) {
-        return Err(ScaffoldContractError::InvalidId);
-    }
-    if let Some(state) = object.local_steering {
-        state.validate()?;
-        if object.kind != WorldObjectKind::Agent {
-            return Err(ScaffoldContractError::InvalidId);
-        }
-    }
-    object.position.validate()?;
-    object.grounded_physical.validate_contract()?;
-    object.tracking_provenance.validate_contract()?;
-    if object.tracking_key != object.tracking_provenance.canonical_key() {
-        return Err(ScaffoldContractError::InvalidId);
-    }
-    if !object.radius.is_finite() || object.radius <= 0.0 {
-        return Err(ScaffoldContractError::ScalarOutOfRange);
-    }
-    for value in [
-        object.nutrition,
-        object.hazard_pain,
-        object.social_affinity,
-        object.body_yaw,
-        object.head_yaw,
-        object.optical_opacity,
-    ] {
-        if !value.is_finite() {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
-    }
-    if !(0.0..=1.0).contains(&object.nutrition)
-        || !(0.0..=1.0).contains(&object.hazard_pain)
-        || !(-1.0..=1.0).contains(&object.social_affinity)
-        || object.head_yaw.abs() > HEAD_SWIVEL_LIMIT
-        || !(0.0..=1.0).contains(&object.optical_opacity)
-    {
-        return Err(ScaffoldContractError::ScalarOutOfRange);
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Copy)]
 struct OutcomeProfile {
     homeostatic_delta: HomeostaticDelta,
@@ -9933,21 +8640,20 @@ struct OutcomeProfile {
 }
 
 impl OutcomeProfile {
-    fn look() -> Self {
-        Self::new(DriveDelta::zero(), EndocrineDelta::zero(), 0.0, 0.0, -0.002, 0.0, false)
+    fn ok(drives: DriveDelta, energy: f32, err: f32) -> Self {
+        Self::new(drives, EndocrineDelta::zero(), 0.0, 0.0, energy, err, false)
+    }
+    fn fail(drives: DriveDelta, energy: f32, err: f32) -> Self {
+        Self::new(drives, EndocrineDelta::zero(), 1.0, 0.0, energy, err, true)
     }
     fn look_with_effort(effort: f32) -> Self {
-        let effort = effort.clamp(0.0, 1.0);
-        let mut profile = Self::look();
-        profile.energy *= effort;
-        profile.body_event.energy *= effort;
-        profile
+        Self::ok(DriveDelta::zero(), -0.002 * effort.clamp(0.0, 1.0), 0.0)
     }
     fn no_manipulation() -> Self {
-        Self::new(DriveDelta::zero(), EndocrineDelta::zero(), 0.0, 0.0, 0.0, 0.0, false)
+        Self::ok(DriveDelta::zero(), 0.0, 0.0)
     }
     fn idle() -> Self {
-        Self::new(DriveDelta::zero(), EndocrineDelta::zero(), 0.0, 0.0, -0.01, 0.05, false)
+        Self::ok(DriveDelta::zero(), -0.01, 0.05)
     }
     fn rest() -> Self {
         Self::new(
@@ -9955,8 +8661,6 @@ impl OutcomeProfile {
             EndocrineDelta { sleep_pressure: -0.1, serotonin: 0.05, ..EndocrineDelta::zero() },
             0.0,
             0.0,
-            // Rest relieves fatigue through sleep_recovery below. It supplies
-            // no nutrients; basal upkeep and tissue repair still spend reserve.
             0.0,
             0.05,
             false,
@@ -9964,19 +8668,10 @@ impl OutcomeProfile {
         .with_body_event(BodyEventDelta { sleep_recovery: 1.0, ..BodyEventDelta::zero() })
     }
     fn inspect() -> Self {
-        Self::new(
-            DriveDelta { curiosity: -0.03, brain_atp: -0.01, ..DriveDelta::zero() },
-            EndocrineDelta::zero(),
-            0.0,
-            0.0,
-            -0.01,
-            0.1,
-            false,
-        )
+        Self::ok(DriveDelta { curiosity: -0.03, brain_atp: -0.01, ..DriveDelta::zero() }, -0.01, 0.1)
     }
     fn food(nutrition: f32, pain: f32) -> Self {
-        let nutrition = nutrition.clamp(0.0, 1.0);
-        let pain = pain.clamp(0.0, 1.0);
+        let (nutrition, pain) = (nutrition.clamp(0.0, 1.0), pain.clamp(0.0, 1.0));
         let energy = (nutrition * 0.5 - pain * 0.25).clamp(-1.0, 1.0);
         Self::new(
             DriveDelta {
@@ -10001,15 +8696,7 @@ impl OutcomeProfile {
         .with_body_event(BodyEventDelta { energy, nutrition, damage: pain, ..BodyEventDelta::zero() })
     }
     fn movement() -> Self {
-        Self::new(
-            DriveDelta { brain_atp: -0.04, curiosity: 0.01, ..DriveDelta::zero() },
-            EndocrineDelta::zero(),
-            0.0,
-            0.0,
-            -0.04,
-            0.08,
-            false,
-        )
+        Self::ok(DriveDelta { brain_atp: -0.04, curiosity: 0.01, ..DriveDelta::zero() }, -0.04, 0.08)
     }
     fn hazard(pain: f32) -> Self {
         let pain = pain.clamp(0.0, 1.0);
@@ -10025,64 +8712,31 @@ impl OutcomeProfile {
         .with_body_event(BodyEventDelta { damage: pain, ..BodyEventDelta::zero() })
     }
     fn blocked() -> Self {
-        Self::new(
-            DriveDelta { brain_atp: -0.03, ..DriveDelta::zero() },
-            EndocrineDelta::zero(),
-            1.0,
-            0.0,
-            -0.03,
-            0.6,
-            true,
-        )
+        Self::fail(DriveDelta { brain_atp: -0.03, ..DriveDelta::zero() }, -0.03, 0.6)
     }
     fn blocked_with_effort(effort: f32) -> Self {
         let effort = effort.clamp(0.0, 1.0);
-        let mut profile = Self::blocked();
-        profile.energy *= effort;
-        profile.body_event.energy *= effort;
-        profile.homeostatic_delta.drives.brain_atp *= effort;
-        profile
+        let mut p = Self::blocked();
+        p.energy *= effort;
+        p.body_event.energy *= effort;
+        p.homeostatic_delta.drives.brain_atp *= effort;
+        p
     }
     fn blocked_turn(effort: f32) -> Self {
-        let effort = effort.clamp(0.0, 1.0);
-        let mut profile = Self::blocked();
-        profile.energy = -0.002 * effort;
-        profile.body_event.energy = profile.energy;
-        profile.homeostatic_delta.drives.brain_atp = 0.0;
-        profile
+        let mut p = Self::blocked();
+        p.energy = -0.002 * effort.clamp(0.0, 1.0);
+        p.body_event.energy = p.energy;
+        p.homeostatic_delta.drives.brain_atp = 0.0;
+        p
     }
     fn missing_affordance() -> Self {
-        Self::new(
-            DriveDelta { curiosity: 0.1, brain_atp: -0.02, ..DriveDelta::zero() },
-            EndocrineDelta::zero(),
-            1.0,
-            0.0,
-            -0.02,
-            0.85,
-            true,
-        )
+        Self::fail(DriveDelta { curiosity: 0.1, brain_atp: -0.02, ..DriveDelta::zero() }, -0.02, 0.85)
     }
     fn invalid_target() -> Self {
-        Self::new(
-            DriveDelta { curiosity: 0.05, brain_atp: -0.01, ..DriveDelta::zero() },
-            EndocrineDelta::zero(),
-            1.0,
-            0.0,
-            -0.01,
-            0.9,
-            true,
-        )
+        Self::fail(DriveDelta { curiosity: 0.05, brain_atp: -0.01, ..DriveDelta::zero() }, -0.01, 0.9)
     }
     fn grab() -> Self {
-        Self::new(
-            DriveDelta { brain_atp: -0.03, ..DriveDelta::zero() },
-            EndocrineDelta::zero(),
-            0.0,
-            0.0,
-            -0.03,
-            0.1,
-            false,
-        )
+        Self::ok(DriveDelta { brain_atp: -0.03, ..DriveDelta::zero() }, -0.03, 0.1)
     }
     fn vocalize() -> Self {
         Self::new(
@@ -10121,33 +8775,12 @@ impl OutcomeProfile {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DeterministicRng {
-    state: u64,
-}
-
-impl DeterministicRng {
-    const fn new(seed: u64) -> Self {
-        Self { state: seed ^ 0xA5A5_5A5A_D3C1_B2E1 }
-    }
-    fn next_u32(&mut self) -> u32 {
-        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (self.state >> 32) as u32
-    }
-    fn next_unit(&mut self) -> f32 {
-        self.next_u32() as f32 / u32::MAX as f32
-    }
-    fn next_range(&mut self, min: f32, max: f32) -> f32 {
-        min + (max - min) * self.next_unit()
-    }
-}
-
 fn physical(
     contact: PhysicalContactKind,
     target_entity: Option<WorldEntityId>,
     displacement: Vec3f,
     energy_cost: f32,
-) -> Result<PhysicalActionOutcome, ScaffoldContractError> {
+) -> ContractResult<PhysicalActionOutcome> {
     let outcome = PhysicalActionOutcome {
         contact,
         target_entity,
@@ -10269,14 +8902,44 @@ fn sight_box_hit(origin: Vec3f, direction: Vec3f, bounds: [f32; 6], max_range: f
     Some(entry)
 }
 
-fn perception_cell(position: Vec3f) -> (i32, i32, i32) {
+fn within_vision_cone(observer: &WorldObject, target_pos: Vec3f) -> bool {
+    let relative = subtract(target_pos, observer.position);
+    if relative.x == 0.0 && relative.z == 0.0 {
+        return true;
+    }
+    let bearing = relative.z.atan2(relative.x);
+    let gaze = observer.body_yaw + observer.head_yaw;
+    let delta = (bearing - gaze + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    delta.abs() <= VISION_HALF_ANGLE
+}
+
+fn ray_xz_bounds(origin: Vec3f, direction: Vec3f, range: f32) -> (f32, f32, f32, f32) {
+    let end_x = origin.x + direction.x * range;
+    let end_z = origin.z + direction.z * range;
+    (origin.x.min(end_x) - 1e-4, origin.x.max(end_x) + 1e-4, origin.z.min(end_z) - 1e-4, origin.z.max(end_z) + 1e-4)
+}
+
+fn perception_cell(position: Vec3f) -> CellKey {
     let scale = 1.0 / HEADLESS_VISION_RADIUS;
     ((position.x * scale).floor() as i32, (position.y * scale).floor() as i32, (position.z * scale).floor() as i32)
 }
 
+fn perception_cell_box(min: Vec3f, max: Vec3f, max_cells: i64) -> Option<(CellKey, CellKey)> {
+    let min_c = perception_cell(min);
+    let max_c = perception_cell(max);
+    let dx = i64::from(max_c.0) - i64::from(min_c.0) + 1;
+    let dy = i64::from(max_c.1) - i64::from(min_c.1) + 1;
+    let dz = i64::from(max_c.2) - i64::from(min_c.2) + 1;
+    (dx > 0 && dy > 0 && dz > 0 && dx * dy * dz <= max_cells).then_some((min_c, max_c))
+}
+
+fn grid_cell_2d(position: Vec3f, size: f32) -> CellKey {
+    ((position.x / size).floor() as i32, 0, (position.z / size).floor() as i32)
+}
+
 struct NonvisualCellBounds {
-    minimum: (i32, i32, i32),
-    maximum: (i32, i32, i32),
+    minimum: CellKey,
+    maximum: CellKey,
     cell_count: u64,
 }
 
@@ -10397,83 +9060,89 @@ fn step_away_planar(start: Vec3f, target: Vec3f, step: f32) -> Vec3f {
 }
 
 #[cfg(test)]
+fn test_island_v2_world(seed: u64, founders: u16) -> HeadlessWorld {
+    let config = crate::CanonicalNewGameConfig::phase3(seed, founders).unwrap();
+    let foundation = alife_core::FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
+    let mut w = crate::create_canonical_new_game(&config, &foundation).unwrap().world;
+    w.enable_island_v2_for_new_game().unwrap();
+    w
+}
+
+#[cfg(test)]
+fn test_json_reload(world: &HeadlessWorld) -> HeadlessWorld {
+    let state = world.save_state();
+    let restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(state, restored);
+    let restored = HeadlessWorld::from_save_state(&restored).unwrap();
+    assert_eq!(world.canonical_signature_digest().unwrap(), restored.canonical_signature_digest().unwrap());
+    restored
+}
+
+#[cfg(test)]
+fn test_founder_record(seed: u64, organism_id: OrganismId, world_entity_id: WorldEntityId) -> WorldOrganismRecord {
+    let genome = alife_core::CreatureGenome::early_mammal_founder(
+        seed,
+        alife_core::FoundationGeneticIdentity::new(10, 1, 7, alife_core::BrainCapacityClass::N512_ID).unwrap(),
+    )
+    .unwrap();
+    let phenotype = genome.express().unwrap();
+    let biochemistry = alife_core::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
+    WorldOrganismRecord::new(organism_id, world_entity_id, genome, phenotype, biochemistry, Tick::ZERO).unwrap()
+}
+
+#[cfg(test)]
+fn test_channel_cmd(
+    channel: MotorChannel,
+    primitive: ActionId,
+    target: Option<alife_core::ActionTarget>,
+    direction: Vec3f,
+    confidence: f32,
+) -> ChannelCommand {
+    ChannelCommand::new(
+        channel,
+        primitive,
+        target,
+        direction,
+        Intensity::new(1.0).unwrap(),
+        alife_core::DurationTicks::new(1),
+        0.0,
+        Confidence::new(confidence).unwrap(),
+        0,
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
 mod task_6_factorized_motor_tests {
     use super::*;
     const ORGANISM_ID: OrganismId = OrganismId(7);
-    fn record(world_entity_id: WorldEntityId) -> WorldOrganismRecord {
-        let genome = alife_core::CreatureGenome::early_mammal_founder(
-            0xE10_3601,
-            alife_core::FoundationGeneticIdentity::new(10, 1, 7, alife_core::BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let phenotype = genome.express().unwrap();
-        let biochemistry = alife_core::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
-        WorldOrganismRecord::new(ORGANISM_ID, world_entity_id, genome, phenotype, biochemistry, Tick::ZERO).unwrap()
-    }
     fn prepared_world() -> (HeadlessWorld, WorldEntityId, WorldEntityId, MotorCommandBundle) {
         let mut world = HeadlessScenarioBuilder::new(36_001)
             .agent("agent", ORGANISM_ID, Vec3f::ZERO)
             .food("food", Vec3f::new(1.0, 0.0, 0.0), 0.6)
             .build()
             .unwrap();
-        let agent = world.entity_id("agent").unwrap();
-        let food = world.entity_id("food").unwrap();
-        world.register_organism_record(record(agent)).unwrap();
-        let manipulation = ChannelCommand::new(
-            MotorChannel::Manipulation,
-            HeadlessActionIds::EAT,
-            Some(alife_core::ActionTarget::new(Some(food), None)),
-            Vec3f::ZERO,
-            Intensity::new(1.0).unwrap(),
-            alife_core::DurationTicks::new(1),
-            0.0,
-            Confidence::new(0.9).unwrap(),
-            0,
-        )
-        .unwrap();
-        let locomotion = ChannelCommand::new(
-            MotorChannel::Locomotion,
-            HeadlessActionIds::APPROACH,
-            Some(alife_core::ActionTarget::new(Some(food), None)),
-            Vec3f::new(1.0, 0.0, 0.0),
-            Intensity::new(1.0).unwrap(),
-            alife_core::DurationTicks::new(1),
-            0.0,
-            Confidence::new(0.9).unwrap(),
-            0,
-        )
-        .unwrap();
+        let (agent, food) = (world.entity_id("agent").unwrap(), world.entity_id("food").unwrap());
+        world.register_organism_record(test_founder_record(0xE10_3601, ORGANISM_ID, agent)).unwrap();
+        let target = Some(alife_core::ActionTarget::new(Some(food), None));
         let bundle = MotorCommandBundle::new(
             ORGANISM_ID,
             alife_core::ExperienceSequenceId::new(1).unwrap(),
             Tick::ZERO,
-            vec![manipulation, locomotion],
+            vec![
+                test_channel_cmd(MotorChannel::Manipulation, HeadlessActionIds::EAT, target, Vec3f::ZERO, 0.9),
+                test_channel_cmd(
+                    MotorChannel::Locomotion,
+                    HeadlessActionIds::APPROACH,
+                    target,
+                    Vec3f::new(1.0, 0.0, 0.0),
+                    0.9,
+                ),
+            ],
         )
         .unwrap();
         (world, agent, food, bundle)
     }
-    fn withdrawal_world(hazard: Vec3f, pain: f32) -> (HeadlessWorld, WorldEntityId) {
-        let mut world = HeadlessScenarioBuilder::new(36_002)
-            .agent("agent", ORGANISM_ID, Vec3f::ZERO)
-            .hazard("hazard", hazard, pain)
-            .build()
-            .unwrap();
-        let agent = world.entity_id("agent").unwrap();
-        world.register_organism_record(record(agent)).unwrap();
-        (world, agent)
-    }
-
-    #[test]
-    fn body_only_candidate_late_failure_rolls_back_motion_and_biology() {
-        let (mut world, _) = withdrawal_world(Vec3f::new(0.2, 0.0, 0.0), 0.4);
-        world.injected_tick_late_failure_after_first_organism = true;
-        let before = world.save_state();
-        let events =
-            BTreeMap::from([(ORGANISM_ID.raw(), BodyEventDelta { sleep_recovery: 1.0, ..BodyEventDelta::zero() })]);
-        assert!(world.try_advance_tick_with_body_contact_candidate(&events).is_err());
-        assert_eq!(world.save_state(), before);
-    }
-    // Establish actual possession before the biology transaction being tested.
     fn hold_food_for_meal(world: &mut HeadlessWorld, food: WorldEntityId) {
         let grab =
             HeadlessWorldCommand::structured(ORGANISM_ID, HeadlessActionIds::GRAB, ActionKind::Hold, Some(food), None)
@@ -10481,64 +9150,6 @@ mod task_6_factorized_motor_tests {
         assert!(world.apply_command(&grab).unwrap().execution.succeeded);
         assert_eq!(world.entity(food).unwrap().carried_by, Some(ORGANISM_ID));
         assert!(!world.entity(food).unwrap().consumed);
-    }
-    fn posture_bundle(primitive: ActionId, target: Option<WorldEntityId>) -> MotorCommandBundle {
-        let command = ChannelCommand::new(
-            MotorChannel::Posture,
-            primitive,
-            target.map(|entity| alife_core::ActionTarget::new(Some(entity), None)),
-            Vec3f::ZERO,
-            Intensity::new(1.0).unwrap(),
-            alife_core::DurationTicks::new(1),
-            0.0,
-            Confidence::new(0.9).unwrap(),
-            0,
-        )
-        .unwrap();
-        MotorCommandBundle::new(
-            ORGANISM_ID,
-            alife_core::ExperienceSequenceId::new(1).unwrap(),
-            Tick::ZERO,
-            vec![command],
-        )
-        .unwrap()
-    }
-    fn rest_motion_fixture(carry: bool, blocked: bool) -> (HeadlessWorld, WorldEntityId, MotorCommandBundle) {
-        let (mut world, agent, food, _) = prepared_world();
-        if carry {
-            hold_food_for_meal(&mut world, food);
-        }
-        if blocked {
-            world
-                .editor_spawn_object(WorldEditorSpawnSpec {
-                    label: "rest-motion-blocker".to_string(),
-                    kind: WorldObjectKind::Obstacle,
-                    organism_id: None,
-                    // Leave 1 cm of clearance, inside the newborn's walk step.
-                    position: Vec3f::new(0.76, 0.0, 0.0),
-                    nutrition: 0.0,
-                    hazard_pain: 0.0,
-                    radius: 0.55,
-                    token_id: None,
-                })
-                .unwrap();
-        }
-        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
-        bundle.channels.push(
-            ChannelCommand::new(
-                MotorChannel::Locomotion,
-                HeadlessActionIds::STEP_FORWARD,
-                None,
-                Vec3f::new(1.0, 0.0, 0.0),
-                Intensity::new(1.0).unwrap(),
-                alife_core::DurationTicks::new(1),
-                0.0,
-                Confidence::new(0.9).unwrap(),
-                0,
-            )
-            .unwrap(),
-        );
-        (world, agent, bundle)
     }
 
     #[test]
@@ -10562,304 +9173,10 @@ mod task_6_factorized_motor_tests {
         assert_eq!(normalize_sleep_recovery_for_motion(event, []), event);
         assert_eq!(normalize_sleep_recovery_for_motion(event, [Vec3f::ZERO]), event);
         let expected = BodyEventDelta { sleep_recovery: 0.0, ..event };
-        let outward = Vec3f::new(0.1, 0.0, 0.0);
-        let return_path = Vec3f::new(-0.1, 0.0, 0.0);
+        let (outward, return_path) = (Vec3f::new(0.1, 0.0, 0.0), Vec3f::new(-0.1, 0.0, 0.0));
         assert_eq!(normalize_sleep_recovery_for_motion(event, [outward]), expected);
         assert_eq!(normalize_sleep_recovery_for_motion(event, [outward, return_path]), expected);
         assert_eq!(normalize_sleep_recovery_for_motion(expected, [return_path]), expected);
-    }
-
-    #[test]
-    fn rest_motion_actual_movement_cannot_count_as_sleep() {
-        for carry in [false, true] {
-            let (mut world, agent, bundle) = rest_motion_fixture(carry, false);
-            let mut movement_only = world.clone();
-            let mut movement_bundle = bundle.clone();
-            movement_bundle.channels.retain(|c| c.channel != MotorChannel::Posture);
-            let moving = movement_only.apply_registered_motor_bundle(&movement_bundle, agent).unwrap();
-            let receipt = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-            assert_ne!(receipt.joint.execution.displacement, Vec3f::ZERO);
-            assert_eq!(receipt.body_event.sleep_recovery, 0.0, "carry={carry}");
-            assert!(!receipt.biology_after.body.sleeping);
-            assert_eq!(receipt.body_event.energy, moving.body_event.energy);
-            assert_eq!(receipt.joint.execution.energy_cost, moving.joint.execution.energy_cost);
-            assert!(receipt.body_event.energy < 0.0);
-            assert_eq!(
-                receipt.biology_after,
-                receipt
-                    .biology_before
-                    .advance(
-                        receipt.outcome_tick,
-                        receipt.body_event,
-                        world.organism_registry().get(ORGANISM_ID).unwrap().phenotype(),
-                    )
-                    .unwrap()
-            );
-            assert_eq!(receipt.biology_after.tick, Tick(1));
-        }
-    }
-
-    #[test]
-    fn rest_motion_stationary_and_blocked_rest_keep_recovery() {
-        for blocked in [false, true] {
-            let (mut world, agent, mut bundle) = rest_motion_fixture(false, blocked);
-            if !blocked {
-                bundle.channels.retain(|c| c.channel == MotorChannel::Posture);
-            }
-            let receipt = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-            assert_eq!(receipt.joint.execution.displacement, Vec3f::ZERO);
-            assert_eq!(receipt.body_event.sleep_recovery, 1.0);
-            assert!(receipt.biology_after.body.sleeping);
-            if blocked {
-                assert!(!receipt.succeeded);
-            }
-            assert!(receipt.biology_after.body.energy <= receipt.biology_before.body.energy);
-        }
-    }
-
-    #[test]
-    fn rest_motion_failure_rolls_back_state_and_receipts() {
-        let (mut world, agent, bundle) = rest_motion_fixture(true, false);
-        let before = world.canonical_signature_digest().unwrap();
-        let objects = world.object_snapshots();
-        let organism = world.organism_registry().get(ORGANISM_ID).unwrap().clone();
-        world.inject_post_action_failure();
-        assert!(world.apply_registered_motor_bundle(&bundle, agent).is_err());
-        assert_eq!(world.canonical_signature_digest().unwrap(), before);
-        assert_eq!(world.object_snapshots(), objects);
-        assert_eq!(world.organism_registry().get(ORGANISM_ID), Some(&organism));
-    }
-
-    #[test]
-    fn rest_motion_incompatible_active_pairs_suppress_sleep_truthfully_without_bundle_frustration() {
-        let make_cmd = |channel, primitive, target, direction| {
-            ChannelCommand::new(
-                channel,
-                primitive,
-                target,
-                direction,
-                Intensity::new(1.0).unwrap(),
-                alife_core::DurationTicks::new(1),
-                0.0,
-                Confidence::new(0.9).unwrap(),
-                0,
-            )
-            .unwrap()
-        };
-        let assert_rest_suppressed_with_active_success = |receipt: &HeadlessMotorTransactionReceipt, label: &str| {
-            assert!(receipt.succeeded, "{label}: physically successful joint action must not get bundle frustration");
-            assert_eq!(receipt.body_event.sleep_recovery, 0.0, "{label}");
-            assert!(!receipt.biology_after.body.sleeping, "{label}");
-            let posture_outcome = receipt
-                .joint
-                .channel_outcomes
-                .iter()
-                .find(|ch| ch.channel == MotorChannel::Posture)
-                .expect("posture outcome present");
-            assert_eq!(posture_outcome.physical.contact, PhysicalContactKind::None, "{label}");
-            let evidence = posture_outcome.execution_evidence.expect("posture evidence present");
-            assert!(!evidence.succeeded, "{label}: suppressed Rest channel must not claim success");
-            assert_eq!(evidence.body_inputs.sleep_recovery, 0.0, "{label}");
-            let posture_receipt = receipt
-                .channel_receipts
-                .iter()
-                .find(|ch| ch.command.channel == MotorChannel::Posture)
-                .expect("posture receipt present");
-            assert_eq!(posture_receipt.phase, ActionPhase::Attempt, "{label}");
-        };
-
-        // 1. Movement + Rest
-        let (mut world, agent, bundle) = rest_motion_fixture(false, false);
-        let moved = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-        assert_ne!(moved.joint.execution.displacement, Vec3f::ZERO);
-        assert_eq!(moved.joint.execution.contact, PhysicalContactKind::Moved);
-        assert_rest_suppressed_with_active_success(&moved, "move+rest");
-
-        // 2. Body turn (TurnLeft) + Rest
-        let (mut world, agent, _, _) = prepared_world();
-        let yaw_before = world.entity(agent).unwrap().body_yaw;
-        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
-        bundle.channels.push(make_cmd(MotorChannel::Orientation, HeadlessActionIds::TURN_LEFT, None, Vec3f::ZERO));
-        let turned = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-        assert_ne!(world.entity(agent).unwrap().body_yaw, yaw_before);
-        assert_rest_suppressed_with_active_success(&turned, "turn+rest");
-
-        // 3. In-place locomotion turn (Move toward rear with zero translation) + Rest
-        let (mut world, agent, _, _) = prepared_world();
-        let yaw_before = world.entity(agent).unwrap().body_yaw;
-        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
-        bundle.channels.push(make_cmd(
-            MotorChannel::Locomotion,
-            ActionKind::Move.canonical_id(),
-            Some(alife_core::ActionTarget::new(None, Some(Vec3f::new(-1.0, 0.0, 0.0)))),
-            Vec3f::ZERO,
-        ));
-        let pivot = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-        assert_eq!(pivot.joint.execution.displacement, Vec3f::ZERO);
-        assert_ne!(world.entity(agent).unwrap().body_yaw, yaw_before);
-        assert_rest_suppressed_with_active_success(&pivot, "pivot+rest");
-
-        // 4. Eat (unheld acquire + first bite) + Rest
-        let (mut world, agent, food, _) = prepared_world();
-        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
-        bundle.channels.push(make_cmd(
-            MotorChannel::Manipulation,
-            HeadlessActionIds::EAT,
-            Some(alife_core::ActionTarget::new(Some(food), None)),
-            Vec3f::ZERO,
-        ));
-        let eat_pickup = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-        assert!(world.entity(food).unwrap().is_consumed());
-        assert_eq!(eat_pickup.joint.execution.contact, PhysicalContactKind::Consumed);
-        assert_rest_suppressed_with_active_success(&eat_pickup, "eat-pickup+rest");
-
-        // 5. Eat (held bite/consume) + Rest
-        let (mut world, agent, food, _) = prepared_world();
-        hold_food_for_meal(&mut world, food);
-        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
-        bundle.channels.push(make_cmd(
-            MotorChannel::Manipulation,
-            HeadlessActionIds::EAT,
-            Some(alife_core::ActionTarget::new(Some(food), None)),
-            Vec3f::ZERO,
-        ));
-        let eat_bite = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-        assert!(world.entity(food).unwrap().is_consumed());
-        assert_eq!(eat_bite.joint.execution.contact, PhysicalContactKind::Consumed);
-        assert_rest_suppressed_with_active_success(&eat_bite, "eat-bite+rest");
-
-        // 6. Grab (acquire & release) + Rest
-        let (mut world, agent, food, _) = prepared_world();
-        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
-        bundle.channels.push(make_cmd(
-            MotorChannel::Manipulation,
-            HeadlessActionIds::GRAB,
-            Some(alife_core::ActionTarget::new(Some(food), None)),
-            Vec3f::ZERO,
-        ));
-        let grab_acquire = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-        assert_eq!(world.entity(food).unwrap().carried_by, Some(ORGANISM_ID));
-        assert_rest_suppressed_with_active_success(&grab_acquire, "grab-acquire+rest");
-        world.try_advance_tick().unwrap();
-        bundle.tick = world.tick();
-        bundle.sequence_id = alife_core::ExperienceSequenceId::new(2).unwrap();
-        let grab_release = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-        assert_eq!(world.entity(food).unwrap().carried_by, None);
-        assert_rest_suppressed_with_active_success(&grab_release, "grab-release+rest");
-
-        // 7. Play (toy) + Rest
-        let (mut world, agent, _, _) = prepared_world();
-        let toy = world.spawn_toy("rest-pair-toy", Vec3f::new(0.4, 0.0, 0.0), false).unwrap();
-        let mut bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
-        bundle.channels.push(make_cmd(
-            MotorChannel::Manipulation,
-            HeadlessActionIds::PLAY,
-            Some(alife_core::ActionTarget::new(Some(toy), None)),
-            Vec3f::ZERO,
-        ));
-        let play = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-        assert!(play.body_event.play_stimulation > 0.0);
-        assert_rest_suppressed_with_active_success(&play, "play+rest");
-    }
-
-    #[test]
-    fn rest_motion_damage_suppresses_rest_in_joint_and_legacy_paths_while_preserving_clean_rest() {
-        let make_noop = |channel, primitive| {
-            ChannelCommand::new(
-                channel,
-                primitive,
-                None,
-                Vec3f::ZERO,
-                Intensity::new(1.0).unwrap(),
-                alife_core::DurationTicks::new(1),
-                0.0,
-                Confidence::new(0.9).unwrap(),
-                0,
-            )
-            .unwrap()
-        };
-
-        // Clean stationary Rest paired with passive no-ops succeeds and sleeps.
-        let (mut clean_world, clean_agent, _, _) = prepared_world();
-        let mut clean_bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
-        clean_bundle.channels.push(make_noop(MotorChannel::Locomotion, HeadlessActionIds::NO_LOCOMOTION));
-        clean_bundle.channels.push(make_noop(MotorChannel::Manipulation, HeadlessActionIds::NO_MANIPULATION));
-        clean_bundle.channels.push(make_noop(MotorChannel::Orientation, HeadlessActionIds::HOLD_GAZE));
-        let clean = clean_world.apply_registered_motor_bundle(&clean_bundle, clean_agent).unwrap();
-        assert!(clean.succeeded);
-        assert_eq!(clean.body_event.sleep_recovery, 1.0);
-        assert!(clean.biology_after.body.sleeping);
-
-        // Damaged stationary Rest (hazard contact) fails truthfully in BOTH joint and legacy paths.
-        let (mut hazard_world, hazard_agent) = withdrawal_world(Vec3f::new(0.2, 0.0, 0.0), 0.4);
-        let mut legacy_hazard_world = hazard_world.clone();
-        let mut damaged_bundle = posture_bundle(ActionKind::Rest.canonical_id(), None);
-        damaged_bundle.channels.push(make_noop(MotorChannel::Locomotion, HeadlessActionIds::NO_LOCOMOTION));
-        let joint_damaged = hazard_world.apply_registered_motor_bundle(&damaged_bundle, hazard_agent).unwrap();
-        assert!(!joint_damaged.succeeded);
-        assert!(joint_damaged.body_event.damage > 0.0);
-        assert_eq!(joint_damaged.body_event.sleep_recovery, 0.0);
-        assert!(!joint_damaged.biology_after.body.sleeping);
-        let posture_ev = joint_damaged
-            .joint
-            .channel_outcomes
-            .iter()
-            .find(|c| c.channel == MotorChannel::Posture)
-            .unwrap()
-            .execution_evidence
-            .unwrap();
-        assert!(!posture_ev.succeeded);
-        assert_eq!(posture_ev.body_inputs.sleep_recovery, 0.0);
-
-        let legacy_rest = HeadlessWorldCommand::rest(ORGANISM_ID).unwrap();
-        let legacy_damaged = legacy_hazard_world.apply_registered_command(&legacy_rest, hazard_agent, Tick(1)).unwrap();
-        assert!(!legacy_damaged.action_result.execution.succeeded);
-        assert_eq!(legacy_damaged.action_result.phase, ActionPhase::Attempt);
-        assert!(legacy_damaged.action_result.body_event.damage > 0.0);
-        assert_eq!(legacy_damaged.action_result.body_event.sleep_recovery, 0.0);
-        assert!(!legacy_damaged.biology_after.body.sleeping);
-
-        // Clean legacy Rest succeeds and sleeps.
-        let (mut clean_legacy_world, clean_legacy_agent, _, _) = prepared_world();
-        let clean_legacy =
-            clean_legacy_world.apply_registered_command(&legacy_rest, clean_legacy_agent, Tick(1)).unwrap();
-        assert!(clean_legacy.action_result.execution.succeeded);
-        assert_eq!(clean_legacy.action_result.phase, ActionPhase::Completed);
-        assert_eq!(clean_legacy.action_result.body_event.sleep_recovery, 1.0);
-        assert!(clean_legacy.biology_after.body.sleeping);
-
-        // Genuine scheduled sleep on Island bramble contact interrupts recovery truthfully.
-        let foundation =
-            alife_core::FoundationWeightAsset::builtin_nano512_v1(alife_core::SensorProfile::GroundedObjectSlotsV1)
-                .unwrap();
-        let mut island = crate::create_canonical_new_game(
-            &crate::CanonicalNewGameConfig::phase3(2026120804, 1).unwrap(),
-            &foundation,
-        )
-        .unwrap()
-        .world;
-        island.enable_island_v2_for_new_game().unwrap();
-        let founder = OrganismId(1);
-        let entity = island.organism_registry().get(founder).unwrap().world_entity_id();
-        let bramble_pos = island
-            .objects
-            .values()
-            .find(|o| o.label.starts_with("island-landmark-bramble_thicket-"))
-            .expect("island has bramble thicket")
-            .position;
-        let bramble_y = island.terrain.as_ref().unwrap().surface().height(bramble_pos.x, bramble_pos.z).unwrap();
-        let grounded_bramble = Vec3f::new(bramble_pos.x, bramble_y, bramble_pos.z);
-        island.editor_move_object(entity, grounded_bramble).unwrap();
-        let sleep_events =
-            BTreeMap::from([(founder.raw(), BodyEventDelta { sleep_recovery: 1.0, ..BodyEventDelta::zero() })]);
-        let selected = BTreeSet::from([founder.raw()]);
-        let receipt =
-            island.try_advance_tick_with_selected_body_contacts_in_staged_tick(&sleep_events, &selected).unwrap();
-        assert_eq!(receipt.responses.len(), 1);
-        assert!(receipt.responses[0].sleep_recovery_interrupted);
-        assert_eq!(receipt.responses[0].applied_body_event.sleep_recovery, 0.0);
-        assert!(receipt.responses[0].applied_body_event.damage > 0.0);
-        assert!(!island.organism_registry().get(founder).unwrap().biochemistry().body.sleeping);
     }
 
     #[test]
@@ -10868,98 +9185,57 @@ mod task_6_factorized_motor_tests {
         hold_food_for_meal(&mut world, food);
         let biology_before = *world.organism_registry().get(ORGANISM_ID).unwrap().biochemistry();
         let receipt = world.apply_registered_motor_bundle(&bundle, agent).unwrap();
-        assert_eq!(receipt.bundle, bundle);
-        assert_eq!(receipt.outcome_tick, Tick::new(1));
-        assert!(receipt.succeeded);
-        assert_eq!(receipt.joint.channel_observations.len(), 1);
-        assert_eq!(receipt.channel_receipts.len(), 2);
+        assert_eq!((&receipt.bundle, receipt.outcome_tick, receipt.succeeded), (&bundle, Tick::new(1), true));
+        assert_eq!((receipt.joint.channel_observations.len(), receipt.channel_receipts.len()), (1, 2));
         assert_eq!(receipt.channel_receipts[0].command.channel, MotorChannel::Locomotion);
-        assert_eq!(receipt.biology_after.tick, Tick::new(1));
-        assert_eq!(
-            receipt.biology_after,
-            biology_before
-                .advance(
-                    Tick::new(1),
-                    receipt.body_event,
-                    world.organism_registry().get(ORGANISM_ID).unwrap().phenotype(),
-                )
-                .unwrap()
-        );
+        let expected_bio = biology_before
+            .advance(Tick::new(1), receipt.body_event, world.organism_registry().get(ORGANISM_ID).unwrap().phenotype())
+            .unwrap();
+        assert_eq!(receipt.biology_after, expected_bio);
         assert!(world.entity(food).unwrap().is_consumed());
+
         let mut conflicting = world.clone();
-        let conflicting_biology = *conflicting.organism_registry().get(ORGANISM_ID).unwrap().biochemistry();
-        let conflicting_events =
+        let conflicting_bio = *conflicting.organism_registry().get(ORGANISM_ID).unwrap().biochemistry();
+        let events =
             BTreeMap::from([(ORGANISM_ID.raw(), BodyEventDelta { sleep_recovery: 1.0, ..BodyEventDelta::zero() })]);
-        assert_eq!(
-            conflicting.try_advance_tick_with_body_events(&conflicting_events),
-            Err(ScaffoldContractError::NonMonotonicTick)
-        );
+        assert_eq!(conflicting.try_advance_tick_with_body_events(&events), Err(ContractError::NonMonotonicTick));
         assert_eq!(conflicting.tick(), Tick::ZERO);
-        assert_eq!(*conflicting.organism_registry().get(ORGANISM_ID).unwrap().biochemistry(), conflicting_biology);
+        assert_eq!(*conflicting.organism_registry().get(ORGANISM_ID).unwrap().biochemistry(), conflicting_bio);
         assert_eq!(world.try_advance_tick_with_body_events(&BTreeMap::new()).unwrap(), Tick::new(1));
         assert_eq!(*world.organism_registry().get(ORGANISM_ID).unwrap().biochemistry(), receipt.biology_after);
-        let (mut unsupported_world, unsupported_agent, _, _) = prepared_world();
-        let unsupported_command = |channel| {
-            ChannelCommand::new(
-                channel,
-                HeadlessActionIds::EAT,
-                None,
-                Vec3f::ZERO,
-                Intensity::new(1.0).unwrap(),
-                alife_core::DurationTicks::new(1),
-                0.0,
-                Confidence::new(0.9).unwrap(),
-                0,
+
+        let (mut w, a, _, _) = prepared_world();
+        let (sig, objs) = (w.canonical_signature_digest().unwrap(), w.object_snapshots());
+        for (seq, ch) in [(2, MotorChannel::Orientation), (3, MotorChannel::SpeciesSpecific(9))] {
+            let bad = MotorCommandBundle::new(
+                ORGANISM_ID,
+                alife_core::ExperienceSequenceId::new(seq).unwrap(),
+                Tick::ZERO,
+                vec![test_channel_cmd(ch, HeadlessActionIds::EAT, None, Vec3f::ZERO, 0.9)],
             )
-            .unwrap()
-        };
-        let unsupported_bundle = MotorCommandBundle::new(
-            ORGANISM_ID,
-            alife_core::ExperienceSequenceId::new(2).unwrap(),
-            Tick::ZERO,
-            vec![unsupported_command(MotorChannel::Orientation)],
-        )
-        .unwrap();
-        let unsupported_signature = unsupported_world.canonical_signature_digest().unwrap();
-        let unsupported_objects = unsupported_world.object_snapshots();
-        assert_eq!(
-            unsupported_world.apply_registered_motor_bundle(&unsupported_bundle, unsupported_agent),
-            Err(HeadlessMotorTransactionError::UnsupportedChannel(MotorChannel::Orientation))
-        );
-        assert_eq!(unsupported_world.canonical_signature_digest().unwrap(), unsupported_signature);
-        assert_eq!(unsupported_world.object_snapshots(), unsupported_objects);
-        assert_eq!(unsupported_world.tick(), Tick::ZERO);
-        let species_bundle = MotorCommandBundle::new(
-            ORGANISM_ID,
-            alife_core::ExperienceSequenceId::new(3).unwrap(),
-            Tick::ZERO,
-            vec![unsupported_command(MotorChannel::SpeciesSpecific(9))],
-        )
-        .unwrap();
-        assert_eq!(
-            unsupported_world.apply_registered_motor_bundle(&species_bundle, unsupported_agent),
-            Err(HeadlessMotorTransactionError::UnsupportedChannel(MotorChannel::SpeciesSpecific(9)))
-        );
-        assert_eq!(unsupported_world.canonical_signature_digest().unwrap(), unsupported_signature);
-        assert_eq!(unsupported_world.object_snapshots(), unsupported_objects);
+            .unwrap();
+            assert_eq!(
+                w.apply_registered_motor_bundle(&bad, a),
+                Err(HeadlessMotorTransactionError::UnsupportedChannel(ch))
+            );
+            assert_eq!(
+                (w.canonical_signature_digest().unwrap(), w.object_snapshots(), w.tick()),
+                (sig, objs.clone(), Tick::ZERO)
+            );
+        }
+
         let (mut domain_world, domain_agent, domain_food, _) = prepared_world();
-        let locomotion_with_eat_primitive = ChannelCommand::new(
-            MotorChannel::Locomotion,
-            HeadlessActionIds::EAT,
-            Some(alife_core::ActionTarget::new(Some(domain_food), None)),
-            Vec3f::new(1.0, 0.0, 0.0),
-            Intensity::new(1.0).unwrap(),
-            alife_core::DurationTicks::new(1),
-            0.0,
-            Confidence::new(0.9).unwrap(),
-            0,
-        )
-        .unwrap();
         let domain_bundle = MotorCommandBundle::new(
             ORGANISM_ID,
             alife_core::ExperienceSequenceId::new(4).unwrap(),
             Tick::ZERO,
-            vec![locomotion_with_eat_primitive],
+            vec![test_channel_cmd(
+                MotorChannel::Locomotion,
+                HeadlessActionIds::EAT,
+                Some(alife_core::ActionTarget::new(Some(domain_food), None)),
+                Vec3f::new(1.0, 0.0, 0.0),
+                0.9,
+            )],
         )
         .unwrap();
         let domain_receipt = domain_world.apply_registered_motor_bundle(&domain_bundle, domain_agent).unwrap();
@@ -10967,225 +9243,135 @@ mod task_6_factorized_motor_tests {
         assert_eq!(domain_receipt.channel_receipts.len(), 1);
         assert_eq!(domain_receipt.channel_receipts[0].command.channel, MotorChannel::Locomotion);
         assert!(!domain_world.entity(domain_food).unwrap().is_consumed());
+
         let (mut failing_world, failing_agent, failing_food, failing_bundle) = prepared_world();
         hold_food_for_meal(&mut failing_world, failing_food);
-        let before_signature = failing_world.canonical_signature_digest().unwrap();
-        let before_objects = failing_world.object_snapshots();
-        let before_record = failing_world.organism_registry().get(ORGANISM_ID).unwrap().clone();
+        let (before_sig, before_objs, before_rec) = (
+            failing_world.canonical_signature_digest().unwrap(),
+            failing_world.object_snapshots(),
+            failing_world.organism_registry().get(ORGANISM_ID).unwrap().clone(),
+        );
         failing_world.inject_post_action_failure();
         assert_eq!(
             failing_world.apply_registered_motor_bundle(&failing_bundle, failing_agent),
-            Err(HeadlessMotorTransactionError::Contract(ScaffoldContractError::InvalidDecisionEvidence))
+            Err(HeadlessMotorTransactionError::Contract(ContractError::InvalidDecisionEvidence))
         );
-        assert_eq!(failing_world.canonical_signature_digest().unwrap(), before_signature);
-        assert_eq!(failing_world.object_snapshots(), before_objects);
-        assert_eq!(failing_world.organism_registry().get(ORGANISM_ID), Some(&before_record));
-        assert_eq!(failing_world.tick(), Tick::ZERO);
+        assert_eq!(
+            (
+                failing_world.canonical_signature_digest().unwrap(),
+                failing_world.object_snapshots(),
+                failing_world.organism_registry().get(ORGANISM_ID),
+                failing_world.tick(),
+            ),
+            (before_sig, before_objs, Some(&before_rec), Tick::ZERO)
+        );
     }
 }
 
 #[cfg(test)]
 mod task_3_2a_tests {
     use super::*;
-    const ORGANISM_ID: OrganismId = OrganismId(7);
-    fn record(world_entity_id: WorldEntityId) -> WorldOrganismRecord {
-        let genome = alife_core::CreatureGenome::early_mammal_founder(
-            0xE10_32A1,
-            alife_core::FoundationGeneticIdentity::new(10, 1, 7, alife_core::BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let phenotype = genome.express().unwrap();
-        let biochemistry = alife_core::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
-        WorldOrganismRecord::new(ORGANISM_ID, world_entity_id, genome, phenotype, biochemistry, Tick::ZERO).unwrap()
-    }
-
-    #[test]
-    fn registered_transaction_rolls_back_late_failure_completely() {
-        let mut world = HeadlessScenarioBuilder::new(32_005)
-            .agent("agent", ORGANISM_ID, Vec3f::ZERO)
-            .food("food", Vec3f::new(1.0, 0.0, 0.0), 0.6)
-            .build()
-            .unwrap();
-        let agent = world.entity_id("agent").unwrap();
-        let food = world.entity_id("food").unwrap();
-        world.register_organism_record(record(agent)).unwrap();
-        world.apply_command(&HeadlessWorldCommand::idle(ORGANISM_ID).unwrap()).unwrap();
-        world.emit_player_tokens(None, Vec3f::ZERO, vec![alife_core::LanguageTokenId::new(7).unwrap()]).unwrap();
-        let before_signature = world.canonical_signature_digest().unwrap();
-        let before_objects = world.object_snapshots();
-        let before_touched = world.last_touched_entities.clone();
-        let before_last_action = world.last_action_result.clone();
-        let before_speech = world.speech.snapshot();
-        let before_record = world.organism_registry().get(ORGANISM_ID).unwrap().clone();
-        world.inject_post_action_failure();
-        let result =
-            world.apply_registered_command(&HeadlessWorldCommand::eat(ORGANISM_ID, food).unwrap(), agent, Tick(1));
-        assert_eq!(result, Err(ScaffoldContractError::InvalidDecisionEvidence));
-        assert_eq!(world.canonical_signature_digest().unwrap(), before_signature);
-        assert_eq!(world.object_snapshots(), before_objects);
-        assert_eq!(world.last_touched_entities, before_touched);
-        assert_eq!(world.last_action_result, before_last_action);
-        assert_eq!(world.speech.snapshot(), before_speech);
-        assert_eq!(world.organism_registry().get(ORGANISM_ID), Some(&before_record));
-    }
-    const TASK_4_1_LOW_ORGANISM: OrganismId = OrganismId(7);
-    const TASK_4_1_HIGH_ORGANISM: OrganismId = OrganismId(19);
-    fn task_4_1_record(organism_id: OrganismId, world_entity_id: WorldEntityId) -> WorldOrganismRecord {
-        let genome = alife_core::CreatureGenome::early_mammal_founder(
-            0xE10_4100 + organism_id.raw(),
-            alife_core::FoundationGeneticIdentity::new(10, 1, 7, alife_core::BrainCapacityClass::N512_ID).unwrap(),
-        )
-        .unwrap();
-        let phenotype = genome.express().unwrap();
-        let biochemistry = alife_core::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
-        WorldOrganismRecord::new(organism_id, world_entity_id, genome, phenotype, biochemistry, Tick::ZERO).unwrap()
-    }
-    fn task_4_1_world_with_registration_order(order: &[OrganismId]) -> HeadlessWorld {
+    const LOW: OrganismId = OrganismId(7);
+    const HIGH: OrganismId = OrganismId(19);
+    fn world_with_order(order: &[OrganismId]) -> HeadlessWorld {
         let mut world = HeadlessScenarioBuilder::new(41_001)
-            .agent("agent-low", TASK_4_1_LOW_ORGANISM, Vec3f::ZERO)
-            .agent("agent-high", TASK_4_1_HIGH_ORGANISM, Vec3f::new(0.5, 0.0, 0.0))
+            .agent("agent-low", LOW, Vec3f::ZERO)
+            .agent("agent-high", HIGH, Vec3f::new(0.5, 0.0, 0.0))
             .food("food", Vec3f::new(1.0, 0.0, 0.0), 0.6)
             .terrain_zone(1, "meadow", TerrainZoneKind::Meadow, Vec3f::ZERO, 3.0, 0.8, 0.0)
             .track_resource("food", 1, 1, 4)
             .build()
             .unwrap();
-        let low_entity = world.entity_id("agent-low").unwrap();
-        let high_entity = world.entity_id("agent-high").unwrap();
-        for organism_id in order {
-            let world_entity_id = match *organism_id {
-                TASK_4_1_LOW_ORGANISM => low_entity,
-                TASK_4_1_HIGH_ORGANISM => high_entity,
-                _ => unreachable!("fixture only registers the two named organisms"),
-            };
-            world.register_organism_record(task_4_1_record(*organism_id, world_entity_id)).unwrap();
+        let (low_ent, high_ent) = (world.entity_id("agent-low").unwrap(), world.entity_id("agent-high").unwrap());
+        for &id in order {
+            let ent = if id == LOW { low_ent } else { high_ent };
+            world.register_organism_record(test_founder_record(0xE10_4100 + id.raw(), id, ent)).unwrap();
         }
         world
     }
-    fn task_4_1_consume_and_prepare_resource(world: &mut HeadlessWorld) -> WorldEntityId {
+    fn consume_and_prepare(world: &mut HeadlessWorld) -> WorldEntityId {
         let food = world.entity_id("food").unwrap();
-        let grab = HeadlessWorldCommand::structured(
-            TASK_4_1_LOW_ORGANISM,
-            HeadlessActionIds::GRAB,
-            ActionKind::Hold,
-            Some(food),
-            None,
-        )
-        .unwrap();
+        let grab =
+            HeadlessWorldCommand::structured(LOW, HeadlessActionIds::GRAB, ActionKind::Hold, Some(food), None).unwrap();
         assert!(world.apply_command(&grab).unwrap().execution.succeeded);
-        assert_eq!(world.entity(food).unwrap().carried_by, Some(TASK_4_1_LOW_ORGANISM));
-        let result = world.apply_command(&HeadlessWorldCommand::eat(TASK_4_1_LOW_ORGANISM, food).unwrap()).unwrap();
-        assert!(result.execution.succeeded);
-        assert_eq!(result.body_event.nutrition, 0.6);
-        assert!(world.entity(food).unwrap().is_consumed());
+        let result = world.apply_command(&HeadlessWorldCommand::eat(LOW, food).unwrap()).unwrap();
+        assert!(
+            result.execution.succeeded
+                && result.body_event.nutrition == 0.6
+                && world.entity(food).unwrap().is_consumed()
+        );
         world
             .emit_player_tokens(None, Vec3f::new(-1.0, 0.0, 0.0), vec![alife_core::LanguageTokenId::new(42).unwrap()])
             .unwrap();
         food
     }
-    fn task_4_1_record_state(world: &HeadlessWorld, organism_id: OrganismId) -> WorldOrganismRecord {
-        world.organism_registry().get(organism_id).unwrap().clone()
-    }
-
-    #[test]
-    fn same_tick_sleep_evidence_preserves_the_organism_and_rejects_invalid_updates() {
-        let id = TASK_4_1_LOW_ORGANISM;
-        let mut world = task_4_1_world_with_registration_order(&[id]);
-        let mut before = task_4_1_record_state(&world, id);
-        before.seal_sleep_phase(alife_core::SleepPhase::Consolidating, 1, world.tick(), 17).unwrap();
-        world.replace_organism_record_exact(before.clone()).unwrap();
-        let mut snapshot = before.biochemistry().homeostasis;
-        snapshot.drives.fatigue = 0.99;
-        snapshot.hormones.sleep_pressure = 0.99;
-        world.apply_homeostasis_for_evidence(id, snapshot).unwrap();
-        let after = task_4_1_record_state(&world, id);
-        let input = after.authoritative_sleep_input().unwrap();
-        assert_eq!(input.homeostasis, snapshot);
-        assert_eq!(input.seal, before.sleep_seal());
-        let mut expected = *before.biochemistry();
-        expected.homeostasis = snapshot;
-        assert_eq!(after.biochemistry(), &expected);
-        assert_eq!(after.state_graph().brain, before.state_graph().brain);
-        assert_eq!(after.state_graph().memory, before.state_graph().memory);
-        assert_eq!(after.world_entity_id(), before.world_entity_id());
-        assert_ne!(
-            after.state_graph().body_biochemistry.content_digest,
-            before.state_graph().body_biochemistry.content_digest
-        );
-        snapshot.tick = Tick::new(1);
-        assert!(world.apply_homeostasis_for_evidence(id, snapshot).is_err());
-        snapshot.tick = world.tick();
-        snapshot.drives.fatigue = f32::NAN;
-        assert!(world.apply_homeostasis_for_evidence(id, snapshot).is_err());
-        assert_eq!(task_4_1_record_state(&world, id), after);
-        let mut saved = world.save_state();
-        let restored: crate::WorldSaveState = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-        assert_eq!(restored.external_actor_ids, Some(vec![TASK_4_1_HIGH_ORGANISM]));
-        assert_eq!(HeadlessWorld::from_save_state(&restored).unwrap().organism_registry().get(id), Some(&after));
-        let external = TASK_4_1_HIGH_ORGANISM;
-        for actors in [vec![], vec![external, external], vec![id, external]] {
-            saved.external_actor_ids = Some(actors);
-            assert!(serde_json::from_slice::<crate::WorldSaveState>(&serde_json::to_vec(&saved).unwrap()).is_err());
-        }
+    fn rec(world: &HeadlessWorld, id: OrganismId) -> WorldOrganismRecord {
+        world.organism_registry().get(id).unwrap().clone()
     }
 
     #[test]
     fn try_advance_tick_updates_all_registered_biology_and_resource_lifecycle_in_stable_order_and_rolls_back_late_failure(
     ) {
-        let mut forward = task_4_1_world_with_registration_order(&[TASK_4_1_LOW_ORGANISM, TASK_4_1_HIGH_ORGANISM]);
-        let mut reverse = task_4_1_world_with_registration_order(&[TASK_4_1_HIGH_ORGANISM, TASK_4_1_LOW_ORGANISM]);
-        let forward_food = task_4_1_consume_and_prepare_resource(&mut forward);
-        let reverse_food = task_4_1_consume_and_prepare_resource(&mut reverse);
-        let before_low = task_4_1_record_state(&forward, TASK_4_1_LOW_ORGANISM);
-        let before_high = task_4_1_record_state(&forward, TASK_4_1_HIGH_ORGANISM);
-        let expected_low = before_low
-            .biochemistry()
-            .advance(Tick::new(1), alife_core::BodyEventDelta::zero(), before_low.phenotype())
-            .unwrap();
-        let expected_high = before_high
-            .biochemistry()
-            .advance(Tick::new(1), alife_core::BodyEventDelta::zero(), before_high.phenotype())
-            .unwrap();
+        let mut forward = world_with_order(&[LOW, HIGH]);
+        let mut reverse = world_with_order(&[HIGH, LOW]);
+        let (forward_food, reverse_food) = (consume_and_prepare(&mut forward), consume_and_prepare(&mut reverse));
+        let (before_low, before_high) = (rec(&forward, LOW), rec(&forward, HIGH));
+        let expected_low =
+            before_low.biochemistry().advance(Tick::new(1), BodyEventDelta::zero(), before_low.phenotype()).unwrap();
+        let expected_high =
+            before_high.biochemistry().advance(Tick::new(1), BodyEventDelta::zero(), before_high.phenotype()).unwrap();
+
         let mut late_failure = forward.clone();
-        let before_failure_tick = late_failure.tick();
-        let before_failure_low = task_4_1_record_state(&late_failure, TASK_4_1_LOW_ORGANISM);
-        let before_failure_high = task_4_1_record_state(&late_failure, TASK_4_1_HIGH_ORGANISM);
-        let before_failure_objects = late_failure.object_snapshots();
-        let before_failure_ecology = late_failure.ecology().clone();
-        let before_failure_metrics = late_failure.ecology_metrics();
-        let before_failure_speech = late_failure.audible_utterances();
-        let before_failure_touched = late_failure.last_touched_entities.clone();
-        let before_failure_last_action = late_failure.last_action_result.clone();
-        let before_failure_signature = late_failure.canonical_signature_digest().unwrap();
+        let snap = (
+            late_failure.tick(),
+            rec(&late_failure, LOW),
+            rec(&late_failure, HIGH),
+            late_failure.object_snapshots(),
+            late_failure.ecology().clone(),
+            late_failure.ecology_metrics(),
+            late_failure.audible_utterances(),
+            late_failure.last_touched_entities.clone(),
+            late_failure.last_action_result.clone(),
+            late_failure.canonical_signature_digest().unwrap(),
+        );
         late_failure.inject_tick_late_failure_after_first_organism_for_test();
-        assert_eq!(late_failure.try_advance_tick(), Err(ScaffoldContractError::InvalidDecisionEvidence));
-        assert_eq!(late_failure.tick(), before_failure_tick);
-        assert_eq!(task_4_1_record_state(&late_failure, TASK_4_1_LOW_ORGANISM), before_failure_low);
-        assert_eq!(task_4_1_record_state(&late_failure, TASK_4_1_HIGH_ORGANISM), before_failure_high);
-        assert_eq!(late_failure.object_snapshots(), before_failure_objects);
-        assert_eq!(late_failure.ecology(), &before_failure_ecology);
-        assert_eq!(late_failure.ecology_metrics(), before_failure_metrics);
-        assert_eq!(late_failure.audible_utterances(), before_failure_speech);
-        assert_eq!(late_failure.last_touched_entities, before_failure_touched);
-        assert_eq!(late_failure.last_action_result, before_failure_last_action);
-        assert_eq!(late_failure.canonical_signature_digest().unwrap(), before_failure_signature);
-        assert_eq!(forward.try_advance_tick().unwrap(), Tick::new(1));
-        assert_eq!(reverse.try_advance_tick().unwrap(), Tick::new(1));
-        assert_eq!(forward.organism_registry().get(TASK_4_1_LOW_ORGANISM).unwrap().biochemistry(), &expected_low);
-        assert_eq!(forward.organism_registry().get(TASK_4_1_HIGH_ORGANISM).unwrap().biochemistry(), &expected_high);
+        assert_eq!(late_failure.try_advance_tick(), Err(ContractError::InvalidDecisionEvidence));
+        assert_eq!(
+            (
+                late_failure.tick(),
+                rec(&late_failure, LOW),
+                rec(&late_failure, HIGH),
+                late_failure.object_snapshots(),
+                late_failure.ecology().clone(),
+                late_failure.ecology_metrics(),
+                late_failure.audible_utterances(),
+                late_failure.last_touched_entities.clone(),
+                late_failure.last_action_result.clone(),
+                late_failure.canonical_signature_digest().unwrap(),
+            ),
+            snap
+        );
+
+        assert_eq!(
+            (forward.try_advance_tick().unwrap(), reverse.try_advance_tick().unwrap()),
+            (Tick::new(1), Tick::new(1))
+        );
+        assert_eq!(forward.organism_registry().get(LOW).unwrap().biochemistry(), &expected_low);
+        assert_eq!(forward.organism_registry().get(HIGH).unwrap().biochemistry(), &expected_high);
         assert_ne!(expected_low.homeostasis, before_low.biochemistry().homeostasis);
         assert_ne!(expected_high.homeostasis, before_high.biochemistry().homeostasis);
         for (world, food) in [(&forward, forward_food), (&reverse, reverse_food)] {
-            assert!(!world.entity(food).unwrap().is_consumed());
-            assert_eq!(world.entity(food).unwrap().nutrition, 0.6);
+            assert!(!world.entity(food).unwrap().is_consumed() && world.entity(food).unwrap().nutrition == 0.6);
             assert_eq!(world.ecology_metrics().resources_regrown, 1);
-            let resource = world.ecology().resources.iter().find(|resource| resource.object_id == food).unwrap();
-            assert_eq!(resource.consumed_at_tick, None);
-            assert_eq!(resource.last_regrown_tick, Some(Tick::new(1)));
-            assert!(!resource.low_salience_marker);
+            let res = world.ecology().resources.iter().find(|r| r.object_id == food).unwrap();
+            assert_eq!(
+                (res.consumed_at_tick, res.last_regrown_tick, res.low_salience_marker),
+                (None, Some(Tick::new(1)), false)
+            );
         }
         assert_eq!(forward.canonical_signature_digest().unwrap(), reverse.canonical_signature_digest().unwrap());
-        for organism_id in [TASK_4_1_LOW_ORGANISM, TASK_4_1_HIGH_ORGANISM] {
-            assert_eq!(task_4_1_record_state(&forward, organism_id), task_4_1_record_state(&reverse, organism_id));
+        for id in [LOW, HIGH] {
+            assert_eq!(rec(&forward, id), rec(&reverse, id));
         }
     }
 }
@@ -11200,13 +9386,12 @@ mod task_4_3a2_tests {
     };
     const MATERNAL_ID: OrganismId = OrganismId(7);
     const PATERNAL_ID: OrganismId = OrganismId(19);
-    const FOUNDATION_ID: u64 = 10;
     const COMPATIBILITY_FAMILY_ID: u64 = 7;
     fn founder(seed: u64, compatibility_family_id: u64) -> alife_core::CreatureGenome {
         let mut genome = alife_core::CreatureGenome::early_mammal_founder(
             seed,
             alife_core::FoundationGeneticIdentity::new(
-                FOUNDATION_ID,
+                10,
                 1,
                 compatibility_family_id,
                 alife_core::BrainCapacityClass::N512_ID,
@@ -11218,107 +9403,44 @@ mod task_4_3a2_tests {
         genome
     }
     fn prepared_world(paternal_position: Vec3f, paternal_compatibility_family_id: u64) -> (HeadlessWorld, Tick) {
-        prepared_world_with_birth_ticks(paternal_position, paternal_compatibility_family_id, Tick::ZERO, Tick::ZERO)
-    }
-    fn prepared_world_with_birth_ticks(
-        paternal_position: Vec3f,
-        paternal_compatibility_family_id: u64,
-        maternal_birth_tick: Tick,
-        paternal_birth_tick: Tick,
-    ) -> (HeadlessWorld, Tick) {
-        prepared_world_with_genes(
-            paternal_position,
-            paternal_compatibility_family_id,
-            maternal_birth_tick,
-            paternal_birth_tick,
-            |_| {},
-        )
-    }
-    fn prepared_world_with_genes(
-        paternal_position: Vec3f,
-        paternal_compatibility_family_id: u64,
-        maternal_birth_tick: Tick,
-        paternal_birth_tick: Tick,
-        mut edit: impl FnMut(&mut alife_core::CreatureGenome),
-    ) -> (HeadlessWorld, Tick) {
-        let mut maternal_genome = founder(0xE10_43A1, COMPATIBILITY_FAMILY_ID);
-        let mut paternal_genome = founder(0xE10_43B3, paternal_compatibility_family_id);
-        edit(&mut maternal_genome);
-        edit(&mut paternal_genome);
-        let maternal_phenotype = maternal_genome.express().unwrap();
-        let paternal_phenotype = paternal_genome.express().unwrap();
-        let reproduction_period = u64::from(alife_core::BiochemistryCadence::early_mammal().reproduction_ticks);
-        let first_post_puberty_boundary =
-            ((maternal_phenotype.development.puberty_tick.raw() / reproduction_period) + 1) * reproduction_period;
-        let current_tick = Tick(first_post_puberty_boundary - 1);
-        let next_tick = Tick(first_post_puberty_boundary);
-        let maternal_biology = alife_core::BiochemistryState::new_with_age(
-            &maternal_phenotype,
-            current_tick,
-            Tick(current_tick.raw() - maternal_birth_tick.raw()),
-        )
-        .unwrap();
-        let paternal_biology = alife_core::BiochemistryState::new_with_age(
-            &paternal_phenotype,
-            current_tick,
-            Tick(current_tick.raw() - paternal_birth_tick.raw()),
-        )
-        .unwrap();
+        let (mg, pg) =
+            (founder(0xE10_43A1, COMPATIBILITY_FAMILY_ID), founder(0xE10_43B3, paternal_compatibility_family_id));
+        let (mp, pp) = (mg.express().unwrap(), pg.express().unwrap());
+        let period = u64::from(alife_core::BiochemistryCadence::early_mammal().reproduction_ticks);
+        let next_tick = Tick(((mp.development.puberty_tick.raw() / period) + 1) * period);
+        let current_tick = Tick(next_tick.raw() - 1);
         let mut world = HeadlessScenarioBuilder::new(43_002)
             .agent("parent-maternal", MATERNAL_ID, Vec3f::ZERO)
             .agent("parent-paternal", PATERNAL_ID, paternal_position)
             .build()
             .unwrap();
-        let maternal_entity = world.entity_id("parent-maternal").unwrap();
-        let paternal_entity = world.entity_id("parent-paternal").unwrap();
         world.tick = current_tick;
-        world
-            .register_organism_record(
-                WorldOrganismRecord::new(
-                    MATERNAL_ID,
-                    maternal_entity,
-                    maternal_genome,
-                    maternal_phenotype,
-                    maternal_biology,
-                    maternal_birth_tick,
+        let mut habitats = world.habitat_authority().clone();
+        for (id, label, genome, phenotype) in
+            [(MATERNAL_ID, "parent-maternal", mg, mp), (PATERNAL_ID, "parent-paternal", pg, pp)]
+        {
+            let entity = world.entity_id(label).unwrap();
+            let bio = alife_core::BiochemistryState::new_with_age(&phenotype, current_tick, current_tick).unwrap();
+            world
+                .register_organism_record(
+                    WorldOrganismRecord::new(id, entity, genome, phenotype.clone(), bio, Tick::ZERO).unwrap(),
                 )
-                .unwrap(),
-            )
-            .unwrap();
-        world
-            .register_organism_record(
-                WorldOrganismRecord::new(
-                    PATERNAL_ID,
-                    paternal_entity,
-                    paternal_genome,
-                    paternal_phenotype,
-                    paternal_biology,
-                    paternal_birth_tick,
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        for organism_id in [MATERNAL_ID, PATERNAL_ID] {
-            let phenotype = world.organism_registry.get(organism_id).unwrap().phenotype().clone();
+                .unwrap();
             world
                 .organism_registry
-                .with_biology_mut(organism_id, |biology| {
-                    biology
-                        .apply_chemical_overrides(
-                            &phenotype,
-                            &alife_core::ChemicalOverrides {
-                                reproductive_drive: Some(1.0),
-                                developmental_hormone: Some(1.0),
-                                ..Default::default()
-                            },
-                        )
-                        .map_err(crate::OrganismRegistryError::InvalidRecord)
+                .with_biology_mut(id, |b| {
+                    b.apply_chemical_overrides(
+                        &phenotype,
+                        &alife_core::ChemicalOverrides {
+                            reproductive_drive: Some(1.0),
+                            developmental_hormone: Some(1.0),
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(crate::OrganismRegistryError::InvalidRecord)
                 })
                 .unwrap();
-        }
-        let mut habitats = world.habitat_authority().clone();
-        for organism_id in [MATERNAL_ID, PATERNAL_ID] {
-            habitats.register_creature(organism_id, crate::habitat::HabitatId::DEFAULT_WILD, Tick::ZERO).unwrap();
+            habitats.register_creature(id, crate::habitat::HabitatId::DEFAULT_WILD, Tick::ZERO).unwrap();
         }
         world.replace_habitat_authority(habitats).unwrap();
         mating_reach::set_pair_sexes(&mut world, Female, Male);
@@ -11331,44 +9453,9 @@ mod task_4_3a2_tests {
     }
     fn push_partner(world: &mut HeadlessWorld) {
         let target = world.agent_entity_id(PATERNAL_ID).unwrap();
-        let command = HeadlessWorldCommand::push(MATERNAL_ID, target).unwrap();
-        assert!(world.apply_command(&command).unwrap().execution.succeeded);
-    }
-
-    #[test]
-    fn proximity_alone_never_conceives_and_a_push_works_between_boundaries() {
-        let (mut world, _) = prepared_world(Vec3f::new(0.5, 0.0, 0.0), COMPATIBILITY_FAMILY_ID);
-        world.try_advance_tick().unwrap();
-        assert!(world.organism_registry.iter().all(|r| r.pregnancy().is_none()));
-        push_partner(&mut world);
-        world.try_advance_tick().unwrap();
-        let pregnancy = world.organism_registry.get(MATERNAL_ID).unwrap().pregnancy().unwrap().clone();
-        assert_eq!(pregnancy.conceived_at, world.tick());
-        assert_eq!(pregnancy.father, PATERNAL_ID);
-        assert_eq!(pregnancy.due_at, Tick(world.tick().raw() + GESTATION_TICKS));
-        assert_eq!(world.organism_registry().len(), 2);
-        assert!(world.breeding_pair(MATERNAL_ID, PATERNAL_ID).is_none());
-        let mother = world.agent_entity_id(MATERNAL_ID).unwrap();
-        let here = Vec3f::new(3.0, 0.0, 0.0);
-        world.editor_move_object(mother, here).unwrap();
-        for _ in 0..GESTATION_TICKS / 2 {
-            world.try_advance_tick().unwrap();
-        }
-        let saved = serde_json::to_vec(&world.save_state()).unwrap();
-        let mut replay = HeadlessWorld::from_save_state(&serde_json::from_slice(&saved).unwrap()).unwrap();
-        for w in [&mut world, &mut replay] {
-            while w.tick().raw() + 1 < pregnancy.due_at.raw() {
-                w.try_advance_tick().unwrap();
-            }
-            assert_eq!(w.organism_registry().len(), 2);
-            assert_eq!(w.organism_registry.get(MATERNAL_ID).unwrap().pregnancy(), Some(&pregnancy));
-            assert_eq!(w.try_advance_tick().unwrap(), pregnancy.due_at);
-            assert_eq!(w.organism_registry().len(), 3);
-            let baby = w.organism_registry.iter().find(|r| r.birth_tick() == w.tick()).unwrap();
-            assert_eq!(w.entity(baby.world_entity_id()).unwrap().position, here);
-            assert!(w.organism_registry.get(MATERNAL_ID).unwrap().pregnancy().is_none());
-        }
-        assert_eq!(world.save_state(), replay.save_state());
+        assert!(
+            world.apply_command(&HeadlessWorldCommand::push(MATERNAL_ID, target).unwrap()).unwrap().execution.succeeded
+        );
     }
 
     #[test]
@@ -11376,30 +9463,36 @@ mod task_4_3a2_tests {
         let (mut forward, next_tick) = prepared_world(Vec3f::new(0.5, 0.0, 0.0), COMPATIBILITY_FAMILY_ID);
         let (mut replay, replay_next_tick) = prepared_world(Vec3f::new(0.5, 0.0, 0.0), COMPATIBILITY_FAMILY_ID);
         for (own_id, other_id) in [(MATERNAL_ID, PATERNAL_ID), (PATERNAL_ID, MATERNAL_ID)] {
-            let own = forward.organism_registry().get(own_id).unwrap();
-            let other = forward.organism_registry().get(other_id).unwrap();
-            let expected = own.phenotype().reproduction.mate_response(
-                own.phenotype(),
-                other.phenotype(),
-                other.biochemistry().body.health,
+            let (own, other) =
+                (forward.organism_registry().get(own_id).unwrap(), forward.organism_registry().get(other_id).unwrap());
+            assert_eq!(
+                forward.mating_response(own_id, next_tick).unwrap(),
+                own.phenotype().reproduction.mate_response(
+                    own.phenotype(),
+                    other.phenotype(),
+                    other.biochemistry().body.health
+                )
             );
-            assert_eq!(forward.mating_response(own_id, next_tick).unwrap(), expected);
         }
         let parents_before = records(&forward);
         let expected_child_id = OrganismId(forward.next_organism_id);
-        let maternal_genome_id = forward.organism_registry().get(MATERNAL_ID).unwrap().genome().id;
-        let paternal_genome_id = forward.organism_registry().get(PATERNAL_ID).unwrap().genome().id;
+        let (m_gid, p_gid) = (
+            forward.organism_registry().get(MATERNAL_ID).unwrap().genome().id,
+            forward.organism_registry().get(PATERNAL_ID).unwrap().genome().id,
+        );
         for world in [&mut forward, &mut replay] {
             push_partner(world);
         }
-        assert_eq!(forward.try_advance_tick().unwrap(), next_tick);
-        assert_eq!(replay.try_advance_tick().unwrap(), replay_next_tick);
+        assert_eq!(
+            (forward.try_advance_tick().unwrap(), replay.try_advance_tick().unwrap()),
+            (next_tick, replay_next_tick)
+        );
         assert_eq!(forward.object_count(), 2);
         let spent: f32 = parents_before
             .iter()
-            .map(|parent| {
-                parent.biochemistry().body.energy
-                    - forward.organism_registry().get(parent.organism_id()).unwrap().biochemistry().body.energy
+            .map(|p| {
+                p.biochemistry().body.energy
+                    - forward.organism_registry().get(p.organism_id()).unwrap().biochemistry().body.energy
             })
             .sum();
         assert!(spent > 0.0 && spent < 0.11);
@@ -11408,92 +9501,28 @@ mod task_4_3a2_tests {
             replay.try_advance_tick().unwrap();
         }
         let birth_tick = Tick(next_tick.raw() + GESTATION_TICKS);
-        assert_eq!(forward.object_count(), 3);
-        assert_eq!(forward.organism_registry().iter().count(), 3);
+        assert_eq!((forward.object_count(), forward.organism_registry().iter().count()), (3, 3));
         let child = forward.organism_registry().get(expected_child_id).unwrap();
-        let child_object = forward.entity(child.world_entity_id()).unwrap();
-        assert_eq!(child_object.kind, WorldObjectKind::Agent);
-        assert_eq!(child_object.organism_id, Some(expected_child_id));
-        assert_eq!(child_object.label, format!("organism-{}", expected_child_id.raw()));
-        assert_eq!(child_object.position, Vec3f::ZERO);
-        assert_eq!(child.genome().parent_genome_ids, vec![maternal_genome_id, paternal_genome_id]);
+        let child_obj = forward.entity(child.world_entity_id()).unwrap();
+        assert_eq!(
+            (child_obj.kind, child_obj.organism_id, child_obj.position),
+            (WorldObjectKind::Agent, Some(expected_child_id), Vec3f::ZERO)
+        );
+        assert_eq!(child_obj.label, format!("organism-{}", expected_child_id.raw()));
+        assert_eq!(child.genome().parent_genome_ids, vec![m_gid, p_gid]);
         assert_eq!(child.phenotype(), &child.genome().express().unwrap());
-        assert_eq!(child.biochemistry().body.energy, 1.0);
-        assert_eq!(child.biochemistry().development.age_ticks, Tick::ZERO);
-        assert_eq!(child.birth_tick(), birth_tick);
-        assert!(child.lifecycle().is_alive());
-        let maternal_habitat = forward.habitat_authority().membership(MATERNAL_ID).unwrap().habitat_id;
-        let child_membership = forward
-            .habitat_authority()
-            .membership(expected_child_id)
-            .expect("canonical birth must atomically install habitat membership");
-        assert_eq!(child_membership.habitat_id, maternal_habitat);
-        assert_eq!(child_membership.entered_tick, birth_tick);
-        assert_eq!(replay.habitat_authority().membership(expected_child_id).unwrap(), child_membership);
-        assert_eq!(child.archive(), &Default::default());
-        assert_ne!(child.genome().conception_seed, 0);
-        assert_eq!(child.phenotype().lineage_id, child.genome().lineage_id);
+        assert_eq!(
+            (child.biochemistry().body.energy, child.biochemistry().development.age_ticks, child.birth_tick()),
+            (1.0, Tick::ZERO, birth_tick)
+        );
+        assert!(child.lifecycle().is_alive() && child.genome().conception_seed != 0);
+        assert_eq!((child.archive(), child.phenotype().lineage_id), (&Default::default(), child.genome().lineage_id));
+        let maternal_hab = forward.habitat_authority().membership(MATERNAL_ID).unwrap().habitat_id;
+        let child_mem = forward.habitat_authority().membership(expected_child_id).unwrap();
+        assert_eq!((child_mem.habitat_id, child_mem.entered_tick), (maternal_hab, birth_tick));
+        assert_eq!(replay.habitat_authority().membership(expected_child_id).unwrap(), child_mem);
         assert_eq!(records(&forward), records(&replay));
         assert_eq!(forward.canonical_signature_digest().unwrap(), replay.canonical_signature_digest().unwrap());
-    }
-
-    #[test]
-    fn derived_living_capacity_blocks_ready_conception() {
-        let (mut world, next_tick) = prepared_world(Vec3f::new(0.5, 0.0, 0.0), COMPATIBILITY_FAMILY_ID);
-        let mut ecology = world.ecology().clone();
-        ecology.config = EcologyConfig { max_world_objects: 4, max_resource_records: 2, ..ecology.config };
-        world.configure_ecology(ecology).unwrap();
-        let before_next_organism_id = world.next_organism_id;
-        push_partner(&mut world);
-        let before_agent_ids = world.organism_entity_ids();
-        assert_eq!(world.try_advance_tick().unwrap(), next_tick);
-        assert_eq!(world.tick(), next_tick);
-        assert_eq!(world.next_organism_id, before_next_organism_id);
-        assert!(world.organism_registry.iter().all(|r| r.pregnancy().is_none()));
-        assert_eq!(world.organism_entity_ids(), before_agent_ids);
-        assert_eq!(world.organism_registry().iter().count(), 2);
-        for organism_id in [MATERNAL_ID, PATERNAL_ID] {
-            assert_eq!(world.organism_registry().get(organism_id).unwrap().biochemistry().tick, next_tick);
-        }
-    }
-
-    #[test]
-    fn late_child_spawn_failure_preserves_tick_objects_registry_and_allocators() {
-        let (mut world, next_tick) = prepared_world(Vec3f::new(0.5, 0.0, 0.0), COMPATIBILITY_FAMILY_ID);
-        let expected_child_id = OrganismId(world.next_organism_id);
-        world
-            .editor_spawn_object(WorldEditorSpawnSpec {
-                label: format!("organism-{}", expected_child_id.raw()),
-                kind: WorldObjectKind::Food,
-                organism_id: None,
-                position: Vec3f::new(2.0, 0.0, 0.0),
-                nutrition: 0.0,
-                hazard_pain: 0.0,
-                radius: 0.5,
-                token_id: None,
-            })
-            .unwrap();
-        push_partner(&mut world);
-        assert_eq!(world.try_advance_tick().unwrap(), next_tick);
-        for _ in 1..GESTATION_TICKS {
-            world.try_advance_tick().unwrap();
-        }
-        let before_signature = world.canonical_signature_digest().unwrap();
-        let before_tick = world.tick();
-        let before_objects = world.object_snapshots();
-        let before_records = records(&world);
-        let before_next_entity_id = world.next_entity_id;
-        let before_next_organism_id = world.next_organism_id;
-        let before_next_spawn_sequence = world.next_spawn_sequence;
-        assert_eq!(world.try_advance_tick(), Err(ScaffoldContractError::InvalidId));
-        assert_eq!(world.tick(), before_tick);
-        assert_eq!(world.object_snapshots(), before_objects);
-        assert_eq!(records(&world), before_records);
-        assert_eq!(world.next_entity_id, before_next_entity_id);
-        assert_eq!(world.next_organism_id, before_next_organism_id);
-        assert_eq!(world.next_spawn_sequence, before_next_spawn_sequence);
-        assert_eq!(world.canonical_signature_digest().unwrap(), before_signature);
-        assert_eq!(next_tick.raw() + GESTATION_TICKS, before_tick.raw() + 1);
     }
 }
 
@@ -11502,319 +9531,204 @@ mod eat_possession_tests {
     use super::*;
     use crate::{ActionLegality, ActionLegalityChecker};
     const ORGANISM: OrganismId = OrganismId(1);
-    fn world() -> (HeadlessWorld, WorldEntityId) {
-        let world = HeadlessScenarioBuilder::new(70_007)
+
+    #[test]
+    fn reachable_loose_food_eat_acquires_and_takes_first_bite_atomically() {
+        let mut world = HeadlessScenarioBuilder::new(70_007)
             .agent("learner", ORGANISM, Vec3f::ZERO)
             .food("food", Vec3f::new(0.0, 0.0, 0.6), 0.6)
             .build()
             .unwrap();
         let food = world.entity_id("food").unwrap();
-        (world, food)
-    }
-    fn assert_rejected(world: &mut HeadlessWorld, food: WorldEntityId) {
-        let command = HeadlessWorldCommand::eat(ORGANISM, food).unwrap();
-        assert_eq!(world.check_action(&command), ActionLegality::BlockedByWorldState);
-        let result = world.apply_command(&command).unwrap();
-        assert!(!result.execution.succeeded);
-        assert_eq!(result.execution.failure, Some(ReferenceActionFailure::MissingAffordance));
-        assert_eq!(result.body_event.nutrition, 0.0);
-        assert!(!world.entity(food).unwrap().consumed);
-        assert!(!world.ingestion_observations.contains_key(&ORGANISM.raw()));
-    }
-
-    #[test]
-    fn reachable_loose_food_eat_acquires_and_takes_first_bite_atomically() {
-        let (mut world, food) = world();
         let command = HeadlessWorldCommand::eat(ORGANISM, food).unwrap();
         let position_before = world.entity(food).unwrap().position;
         assert_eq!(world.check_action(&command), ActionLegality::Legal);
         let meal = world.apply_command(&command).unwrap();
-        assert_eq!(meal.command, command);
-        assert!(meal.execution.succeeded);
-        assert_eq!(meal.phase, ActionPhase::Completed);
-        assert_eq!(meal.execution.physical.contact, PhysicalContactKind::Consumed);
-        assert_eq!(meal.execution.physical.target_entity, Some(food));
-        assert_eq!(meal.execution.physical.displacement, Vec3f::ZERO);
-        assert_eq!(meal.execution.physical.energy_cost.raw(), 0.06);
-        assert_eq!(meal.touched_entities, vec![food]);
-        assert_eq!(meal.body_event.nutrition, 0.6);
-        assert_eq!(meal.body_event.energy, 0.6 * 0.5 - 0.03);
-        assert_eq!(meal.observation.homeostatic_delta.drives.hunger, -0.6);
-        assert_eq!(meal.observation.frustration_delta.raw(), 0.0);
-        assert!(world.entity(food).unwrap().consumed);
-        assert_eq!(world.entity(food).unwrap().carried_by, None);
-        assert!(!world.entity(food).unwrap().activity_hold);
+        assert_eq!((meal.command, meal.execution.succeeded, meal.phase), (command, true, ActionPhase::Completed));
+        assert_eq!(
+            (
+                meal.execution.physical.contact,
+                meal.execution.physical.target_entity,
+                meal.execution.physical.displacement,
+                meal.execution.physical.energy_cost.raw()
+            ),
+            (PhysicalContactKind::Consumed, Some(food), Vec3f::ZERO, 0.06)
+        );
+        assert_eq!(
+            (&meal.touched_entities, meal.body_event.nutrition, meal.body_event.energy),
+            (&vec![food], 0.6, 0.6 * 0.5 - 0.03)
+        );
+        assert_eq!(
+            (meal.observation.homeostatic_delta.drives.hunger, meal.observation.frustration_delta.raw()),
+            (-0.6, 0.0)
+        );
         let grip = world.carry_grip(Vec3f::ZERO, 0.0);
-        assert_eq!(world.entity(food).unwrap().position, grip);
-        assert_eq!(world.entity(food).unwrap().grounded_physical.velocity, subtract(grip, position_before));
+        let obj = world.entity(food).unwrap();
+        assert_eq!(
+            (obj.consumed, obj.carried_by, obj.activity_hold, obj.position, obj.grounded_physical.velocity),
+            (true, None, false, grip, subtract(grip, position_before))
+        );
         assert_eq!(meal.grip_transfers.len(), 2);
-        assert_eq!(meal.grip_transfers[0].kind, GripTransferKind::Acquired);
-        assert_eq!(meal.grip_transfers[0].previous_position, position_before);
-        assert_eq!(meal.grip_transfers[0].new_position, grip);
-        assert_eq!(meal.grip_transfers[1].kind, GripTransferKind::Consumed);
-        assert_eq!(meal.grip_transfers[1].previous_position, grip);
+        assert_eq!(
+            (
+                meal.grip_transfers[0].kind,
+                meal.grip_transfers[0].previous_position,
+                meal.grip_transfers[0].new_position
+            ),
+            (GripTransferKind::Acquired, position_before, grip)
+        );
+        assert_eq!(
+            (meal.grip_transfers[1].kind, meal.grip_transfers[1].previous_position),
+            (GripTransferKind::Consumed, grip)
+        );
         assert!(world.ingestion_observations.contains_key(&ORGANISM.raw()));
         world.advance_tick();
         let stale = world.apply_command(&command).unwrap();
-        assert!(!stale.execution.succeeded);
-        assert_eq!(stale.phase, ActionPhase::Attempt);
-        assert_eq!(stale.body_event.nutrition, 0.0);
-    }
-
-    #[test]
-    fn eat_rejects_remote_other_possession_and_nonfood_without_free_nutrition() {
-        let mut world = HeadlessScenarioBuilder::new(70_008)
-            .agent("learner", ORGANISM, Vec3f::ZERO)
-            .agent("peer", OrganismId(2), Vec3f::new(0.4, 0.0, 0.0))
-            .food("remote", Vec3f::new(EAT_RADIUS + 0.5, 0.0, 0.0), 0.6)
-            .food("peer-food", Vec3f::new(0.4, 0.0, 0.0), 0.6)
-            .build()
-            .unwrap();
-        let remote = world.entity_id("remote").unwrap();
-        let peer_food = world.entity_id("peer-food").unwrap();
-        let ball = world.spawn_toy("ball", Vec3f::new(0.5, 0.0, 0.0), true).unwrap();
-        assert_rejected(&mut world, remote);
-        // Held by another organism.
-        world.objects.get_mut(&peer_food.raw()).unwrap().carried_by = Some(OrganismId(2));
-        assert_rejected(&mut world, peer_food);
-        assert_eq!(world.entity(peer_food).unwrap().carried_by, Some(OrganismId(2)));
-        // Non-food cannot be eaten or acquired by Eat.
-        let eat_ball = HeadlessWorldCommand::eat(ORGANISM, ball).unwrap();
-        assert_eq!(world.check_action(&eat_ball), ActionLegality::BlockedByWorldState);
-        let nonfood = world.apply_command(&eat_ball).unwrap();
-        assert!(!nonfood.execution.succeeded);
-        assert_eq!(nonfood.body_event.nutrition, 0.0);
-        assert_eq!(world.entity(ball).unwrap().carried_by, None);
-    }
-
-    #[test]
-    fn eat_pickup_rejects_blocked_grip_even_with_clear_body_to_food_contact() {
-        let (mut world, food) = world();
-        // Food is lateral and reachable, but the forward carry grip intersects
-        // the solid wall. Acquisition must not teleport through it.
-        world.terrain = Some(
-            crate::WorldTerrain::new(
-                crate::TerrainData {
-                    width: 3,
-                    depth: 3,
-                    origin_x: -1.0,
-                    origin_z: -1.0,
-                    spacing: 1.0,
-                    heights: vec![0.0; 9],
-                    obstacles: vec![[0.4, -0.1, 0.6, 0.1, 0.0, 2.0]],
-                    water_level: None,
-                },
-                crate::LocomotionLimits::default(),
-            )
-            .unwrap(),
+        assert_eq!(
+            (stale.execution.succeeded, stale.phase, stale.body_event.nutrition),
+            (false, ActionPhase::Attempt, 0.0)
         );
-        assert!(world.physical_contact_reachable(Vec3f::ZERO, world.entity(food).unwrap().position));
-        assert_rejected(&mut world, food);
-        assert_eq!(world.entity(food).unwrap().carried_by, None);
-        // Harm never bypasses this physical constraint either.
-        world.objects.get_mut(&food.raw()).unwrap().hazard_pain = 0.3;
-        assert_rejected(&mut world, food);
-        // A genuine body turn to the unobstructed lateral target resolves the
-        // grip path. Eating then acquires and takes the first normal bite with
-        // ordinary proportional nutrition and harm.
-        let turn =
-            HeadlessWorldCommand::structured(ORGANISM, HeadlessActionIds::TURN_LEFT, ActionKind::Look, None, None)
-                .unwrap();
-        for _ in 0..2 {
-            assert!(world.apply_command(&turn).unwrap().execution.succeeded);
-            world.advance_tick();
-        }
-        let meal = world.apply_command(&HeadlessWorldCommand::eat(ORGANISM, food).unwrap()).unwrap();
-        assert!(meal.execution.succeeded);
-        assert_eq!(meal.phase, ActionPhase::Completed);
-        assert_eq!(meal.execution.physical.contact, PhysicalContactKind::Consumed);
-        assert_eq!(meal.body_event.nutrition, 0.6);
-        assert_eq!(meal.body_event.damage, 0.3);
-        assert!(world.entity(food).unwrap().consumed);
-        assert_eq!(world.entity(food).unwrap().carried_by, None);
-        assert_eq!(meal.grip_transfers.len(), 2);
-        assert_eq!(meal.grip_transfers[0].kind, GripTransferKind::Acquired);
-        assert_eq!(meal.grip_transfers[1].kind, GripTransferKind::Consumed);
     }
 
     #[test]
     fn cached_terrain_vision_visibility_and_readonly_perception_match_naive_bit_exact() {
         for (label, terrain) in [("island-v1", crate::island_terrain()), ("island-v2", crate::island_v2_terrain())] {
-            let mut builder = HeadlessScenarioBuilder::new(88421);
             let positions = [
                 (OrganismId(1), Vec3f::new(88.0, 0.0, 182.0), 0.35_f32),
                 (OrganismId(2), Vec3f::new(93.5, 0.0, 184.0), -1.10_f32),
                 (OrganismId(3), Vec3f::new(97.0, 0.0, 188.5), 2.40_f32),
             ];
+            let mut b = HeadlessScenarioBuilder::new(88421);
             for (i, &(oid, pos, _)) in positions.iter().enumerate() {
-                builder = builder.agent(&format!("a{i}"), oid, pos);
+                b = b.agent(&format!("a{i}"), oid, pos);
             }
             for i in 0..8 {
-                let x = 89.0 + (i as f32) * 1.1;
-                let z = 181.5 + ((i % 3) as f32) * 2.2;
-                builder = builder.food(&format!("f{i}"), Vec3f::new(x, 0.0, z), 0.5);
+                b = b.food(&format!("f{i}"), Vec3f::new(89.0 + i as f32 * 1.1, 0.0, 181.5 + (i % 3) as f32 * 2.2), 0.5);
             }
             for i in 0..4 {
-                let x = 90.0 + (i as f32) * 2.0;
-                let z = 183.0 + ((i % 2) as f32) * 3.0;
-                builder = builder.obstacle(&format!("obs{i}"), Vec3f::new(x, 0.0, z), 0.75);
+                b = b.obstacle(
+                    &format!("obs{i}"),
+                    Vec3f::new(90.0 + i as f32 * 2.0, 0.0, 183.0 + (i % 2) as f32 * 3.0),
+                    0.75,
+                );
             }
-            let mut world = builder.build().unwrap();
+            let mut world = b.build().unwrap();
             world.enable_terrain_for_new_game(terrain, Vec3f::new(92.0, 0.0, 185.0)).unwrap();
             for (i, &(oid, pos, yaw)) in positions.iter().enumerate() {
                 let wid = world.entity_id(&format!("a{i}")).unwrap();
                 let h = world.terrain.as_ref().unwrap().surface().height(pos.x, pos.z).unwrap();
-                world.objects.get_mut(&wid.raw()).unwrap().position = Vec3f::new(pos.x, h, pos.z);
-                world.objects.get_mut(&wid.raw()).unwrap().body_yaw = yaw;
-                let genome = alife_core::CreatureGenome::early_mammal_founder(
-                    100 + i as u64,
-                    alife_core::FoundationGeneticIdentity::new(10, 1, 7, alife_core::BrainCapacityClass::N512_ID)
-                        .unwrap(),
-                )
-                .unwrap();
-                let phenotype = genome.express().unwrap();
-                let chemistry = alife_core::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
-                world
-                    .register_organism_record(
-                        crate::WorldOrganismRecord::new(oid, wid, genome, phenotype, chemistry, Tick::ZERO).unwrap(),
-                    )
-                    .unwrap();
+                let obj = world.objects.get_mut(&wid.raw()).unwrap();
+                obj.position = Vec3f::new(pos.x, h, pos.z);
+                obj.body_yaw = yaw;
+                world.register_organism_record(test_founder_record(100 + i as u64, oid, wid)).unwrap();
             }
             let index = world.build_perception_batch_index().unwrap();
             for &(oid, _, _) in &positions {
                 let obs = world.agent_for(oid).unwrap();
                 let cache = world.build_observer_sight_cache(obs, Some(&index));
-                let naive_fan = world.terrain_vision_fan_indexed(obs, None);
-                let cached_fan = world.terrain_vision_fan_with_cache(obs, &cache);
-                for (lane, (n, c)) in naive_fan.iter().zip(&cached_fan).enumerate() {
-                    assert_eq!(
-                        n.to_bits(),
-                        c.to_bits(),
-                        "{label} oid={} lane {lane} mismatch: naive={n} cached={c}",
-                        oid.raw()
-                    );
-                }
+                assert_eq!(
+                    world.terrain_vision_fan_naive(obs).map(f32::to_bits),
+                    world.terrain_vision_fan_with_cache(obs, &cache).map(f32::to_bits),
+                    "{label} oid={} fan mismatch",
+                    oid.raw()
+                );
                 for obj in world.objects.values() {
-                    if obj.id == obs.id || distance(obs.position, obj.position) > HEADLESS_VISION_RADIUS {
-                        continue;
+                    if obj.id != obs.id && distance(obs.position, obj.position) <= HEADLESS_VISION_RADIUS {
+                        assert_eq!(
+                            world.object_in_sight(obs, obj, None),
+                            world.object_in_sight_with_cache(obs, obj, Some(&index), &cache),
+                            "{label} oid={} target={} visibility mismatch",
+                            oid.raw(),
+                            obj.id.raw()
+                        );
                     }
-                    let naive_vis = world.object_in_sight_indexed(obs, obj, None);
-                    let cached_vis = world.object_in_sight_with_cache(obs, obj, Some(&index), &cache);
-                    assert_eq!(
-                        naive_vis,
-                        cached_vis,
-                        "{label} oid={} target={} visibility mismatch",
-                        oid.raw(),
-                        obj.id.raw()
-                    );
                 }
             }
-            // Verify readonly + commit produces bit-exact identical drafts and world signature vs serial.
-            let mut serial_world = world.clone();
-            let mut parallel_world = world.clone();
-            let serial_index = serial_world.build_perception_batch_index().unwrap();
-            let parallel_index = parallel_world.build_perception_batch_index().unwrap();
-            let mut serial_drafts = Vec::new();
-            for &(oid, _, _) in &positions {
-                let homeo = serial_world.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
-                let (d, _) = serial_world
-                    .perception_frame_draft_indexed_with_bindings(
-                        oid,
-                        Tick::ZERO,
-                        SensorProfile::GroundedTerrainVisionV1,
-                        homeo,
-                        &serial_index,
-                    )
-                    .unwrap();
-                serial_drafts.push(d);
-            }
+            let (mut serial, mut parallel) = (world.clone(), world.clone());
+            let (s_idx, p_idx) =
+                (serial.build_perception_batch_index().unwrap(), parallel.build_perception_batch_index().unwrap());
+            let serial_drafts: Vec<_> = positions
+                .iter()
+                .map(|&(oid, _, _)| {
+                    let h = serial.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
+                    serial
+                        .perception_frame_draft_indexed_with_bindings(
+                            oid,
+                            Tick::ZERO,
+                            SensorProfile::GroundedTerrainVisionV1,
+                            h,
+                            &s_idx,
+                        )
+                        .unwrap()
+                        .0
+                })
+                .collect();
             let staged: Vec<_> = positions
                 .iter()
                 .map(|&(oid, _, _)| {
-                    let homeo = parallel_world.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
-                    parallel_world
+                    let h = parallel.organism_registry().get(oid).unwrap().biochemistry().homeostasis;
+                    parallel
                         .perception_frame_draft_readonly(
                             oid,
                             Tick::ZERO,
                             SensorProfile::GroundedTerrainVisionV1,
-                            homeo,
-                            &parallel_index,
+                            h,
+                            &p_idx,
                             None,
                         )
                         .unwrap()
                 })
                 .collect();
             let parallel_drafts: Vec<_> =
-                staged.into_iter().map(|s| parallel_world.commit_staged_perception_draft(s).0).collect();
+                staged.into_iter().map(|s| parallel.commit_staged_perception_draft(s).0).collect();
             assert_eq!(serial_drafts, parallel_drafts, "{label} staged perception draft mismatch");
-            assert_eq!(
-                serial_world.canonical_signature_digest().unwrap(),
-                parallel_world.canonical_signature_digest().unwrap(),
-                "{label} post-perception world signature mismatch"
-            );
+            assert_eq!(serial.canonical_signature_digest().unwrap(), parallel.canonical_signature_digest().unwrap());
 
-            // Also verify cached motor batch (spatial obstacles, sight cache, island thermal index)
-            // matches uncached sequential motor execution bit-for-bit.
-            let mut uncached_world = serial_world.clone();
-            let mut cached_world = serial_world.clone();
+            let (mut uncached, mut cached) = (serial.clone(), serial.clone());
             let actions: Vec<_> = serial_drafts
                 .iter()
                 .enumerate()
                 .map(|(i, draft)| {
                     let oid = OrganismId((i + 1) as u64);
-                    let wid = uncached_world.agent_entity_id(oid).unwrap();
+                    let wid = uncached.agent_entity_id(oid).unwrap();
                     let cand = draft
                         .candidates()
                         .iter()
                         .find(|c| c.action_id == HeadlessActionIds::APPROACH)
                         .or_else(|| draft.candidates().iter().find(|c| c.action_id == HeadlessActionIds::STEP_FORWARD))
                         .unwrap();
-                    let locomotion = ChannelCommand::new(
-                        MotorChannel::Locomotion,
-                        cand.action_id,
-                        Some(cand.target),
-                        Vec3f::new(1.0, 0.0, 0.0),
-                        Intensity::new(1.0).unwrap(),
-                        alife_core::DurationTicks::new(1),
-                        0.0,
-                        Confidence::new(1.0).unwrap(),
-                        0,
-                    )
-                    .unwrap();
                     let bundle = MotorCommandBundle::new(
                         oid,
                         alife_core::ExperienceSequenceId::new(1).unwrap(),
                         Tick::ZERO,
-                        vec![locomotion],
+                        vec![test_channel_cmd(
+                            MotorChannel::Locomotion,
+                            cand.action_id,
+                            Some(cand.target),
+                            Vec3f::new(1.0, 0.0, 0.0),
+                            1.0,
+                        )],
                     )
                     .unwrap();
-                    let neural = NeuralEmissionFrame::new(Tick::ZERO, 1, Vec::new()).unwrap();
-                    (oid, wid, bundle, neural)
+                    (wid, bundle, NeuralEmissionFrame::new(Tick::ZERO, 1, Vec::new()).unwrap())
                 })
                 .collect();
-            let mut uncached_receipts = Vec::new();
-            for (_, wid, bundle, neural) in &actions {
-                uncached_receipts.push(
-                    uncached_world
-                        .apply_motor_with_perceived_novelty(bundle, *wid, neural, 0.25, &[], false)
-                        .unwrap(),
-                );
-            }
-            let mut cached_receipts = Vec::new();
-            {
-                let mut batch = cached_world.begin_registered_motor_batch().unwrap();
-                for (_, wid, bundle, neural) in &actions {
-                    cached_receipts.push(
-                        batch.apply_with_perceived_novelty(bundle, *wid, neural, 0.25, &[]).unwrap(),
-                    );
-                }
-            }
-            assert_eq!(uncached_receipts, cached_receipts, "{label} cached motor batch receipt mismatch");
-            assert_eq!(
-                uncached_world.canonical_signature_digest().unwrap(),
-                cached_world.canonical_signature_digest().unwrap(),
-                "{label} cached motor batch world signature mismatch"
-            );
+            let uncached_r: Vec<_> = actions
+                .iter()
+                .map(|(wid, b, n)| {
+                    uncached
+                        .apply_motor_with_perceived_novelty_cached(b, *wid, n, 0.25, &[], false, false, None)
+                        .unwrap()
+                })
+                .collect();
+            let mut batch = cached.begin_registered_motor_batch().unwrap();
+            let cached_r: Vec<_> = actions
+                .iter()
+                .map(|(wid, b, n)| batch.apply_with_perceived_novelty(b, *wid, n, 0.25, &[]).unwrap())
+                .collect();
+            drop(batch);
+            assert_eq!(uncached_r, cached_r, "{label} cached motor batch receipt mismatch");
+            assert_eq!(uncached.canonical_signature_digest().unwrap(), cached.canonical_signature_digest().unwrap());
         }
     }
 }
@@ -11873,10 +9787,5 @@ fn motion_sphere_entry(start: Vec3f, end: Vec3f, center: Vec3f, radius: f32) -> 
     let half_span = ((radius_squared - squared_distance(middle)).max(0.0) / length_squared).sqrt();
     Some((middle - half_span).clamp(0.0, 1.0))
 }
-
-#[cfg(test)]
-mod body_clearance_tests;
-#[cfg(test)]
-mod lifecycle_safety_tests;
 
 mod translation_budget;

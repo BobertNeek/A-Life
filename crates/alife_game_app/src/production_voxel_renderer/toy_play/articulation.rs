@@ -91,7 +91,7 @@ fn articulate(
 }
 
 fn swing(
-    frame: Option<Res<LiveBrainPresentationFrameResource>>,
+    frame: Option<Res<PresentationFrames>>,
     mut art: Query<(&mut Transform, Ref<Hinge>), With<CareArt>>,
     mut parts: Query<&mut Transform, Without<CareArt>>,
 ) {

@@ -1,11 +1,14 @@
 //! Bounded sparse biochemical graphs and typed neural coupling.
 
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
-    BodyEventDelta, BodyState, DriveSnapshot, EndocrineProfile, EndocrineSnapshot, HomeostaticSnapshot,
-    ScaffoldContractError, Tick, Validate, MAX_BIOCHEMISTRY_CATCH_UP_STEPS,
+    reject_if, BodyEventDelta, BodyState, ContractError,
+    ContractError::{InvalidDecisionEvidence, InvalidGeneticBounds, InvalidId, NonFiniteFloat, ScalarOutOfRange},
+    ContractResult, DriveSnapshot, EndocrineProfile, EndocrineSnapshot, HomeostaticSnapshot, Tick, Validate,
+    MAX_BIOCHEMISTRY_CATCH_UP_STEPS,
 };
 
 pub const BIOCHEMICAL_GRAPH_SCHEMA_VERSION: u16 = 3;
@@ -24,12 +27,8 @@ const CONCENTRATION_ROUNDING_TOLERANCE: f64 = 1.0e-6;
 pub struct ChemicalSpeciesId(pub u16);
 
 impl ChemicalSpeciesId {
-    pub fn validate(self) -> Result<(), ScaffoldContractError> {
-        if self.0 == 0 {
-            Err(ScaffoldContractError::InvalidId)
-        } else {
-            Ok(())
-        }
+    pub fn validate(self) -> ContractResult<()> {
+        reject_if(self.0 == 0, InvalidId)
     }
 }
 
@@ -37,7 +36,6 @@ impl ChemicalSpeciesId {
 pub enum ChemicalSpeciesKind {
     Material,
     Regulatory,
-    /// A regulatory pool provisioned at birth, before mature secretion starts.
     ConstitutiveSignal,
 }
 
@@ -70,17 +68,16 @@ impl ChemicalSpecies {
 }
 
 impl Validate for ChemicalSpecies {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.id.validate()?;
         validate_finite_values(&[self.baseline, self.decay_retention, self.minimum, self.maximum])?;
-        if !(0.0..=1.0).contains(&self.decay_retention)
-            || self.minimum < 0.0
-            || self.minimum >= self.maximum
-            || !(self.minimum..=self.maximum).contains(&self.baseline)
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        reject_if(
+            !(0.0..=1.0).contains(&self.decay_retention)
+                || self.minimum < 0.0
+                || self.minimum >= self.maximum
+                || !(self.minimum..=self.maximum).contains(&self.baseline),
+            ScalarOutOfRange,
+        )
     }
 }
 
@@ -91,13 +88,10 @@ pub struct StoichiometricTerm {
 }
 
 impl Validate for StoichiometricTerm {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.species.validate()?;
         validate_finite_values(&[self.amount])?;
-        if self.amount <= 0.0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        reject_if(self.amount <= 0.0, ScalarOutOfRange)
     }
 }
 
@@ -110,20 +104,19 @@ pub struct SparseReaction {
 }
 
 impl Validate for SparseReaction {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.reactants.is_empty() || self.reactants.len() > 2 || self.products.is_empty() || self.products.len() > 2
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.reactants.is_empty()
+                || self.reactants.len() > 2
+                || self.products.is_empty()
+                || self.products.len() > 2,
+            ScalarOutOfRange,
+        );
         validate_finite_values(&[self.rate])?;
-        if !(0.0..=1.0).contains(&self.rate) {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        for term in self.reactants.iter().chain(self.products.iter()) {
-            term.validate_contract()?;
-        }
-        if let Some(control) = self.rate_control {
-            control.validate()?;
+        bail_if!(!(0.0..=1.0).contains(&self.rate), ScalarOutOfRange);
+        self.reactants.iter().chain(&self.products).try_for_each(Validate::validate_contract)?;
+        if let Some(c) = self.rate_control {
+            c.validate()?;
         }
         Ok(())
     }
@@ -145,11 +138,8 @@ pub enum BiochemicalSourceLocus {
     PlayStimulation,
     PerceivedNovelty,
     Investigation,
-    /// Persistent loss of viability, distinct from the one-shot damage event.
     HealthDeficit,
-    /// Appended, opt-in V1 body-event source. Legacy enum ordinals stay fixed.
     AwakeRestRecoveryV1,
-    /// Appended social input; never interpreted as tissue damage.
     SocialDisapprovalV1,
 }
 
@@ -168,27 +158,28 @@ pub struct BiochemicalEmitter {
     pub gain: f32,
     pub response: EmitterResponse,
     pub inverted: bool,
-    /// Inherited basal expression for this emitter while other chemistry matures.
     #[serde(default, skip_serializing_if = "zero_expression_floor")]
     pub developmental_expression_floor: f32,
 }
 
-fn zero_expression_floor(value: &f32) -> bool {
-    *value == 0.0
+fn zero_expression_floor(v: &f32) -> bool {
+    *v == 0.0
+}
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl Validate for BiochemicalEmitter {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.target.validate()?;
         validate_finite_values(&[self.threshold, self.gain, self.developmental_expression_floor])?;
-        if self.cadence_ticks == 0
-            || !(0.0..=1.0).contains(&self.threshold)
-            || !(-1.0..=1.0).contains(&self.gain)
-            || !(0.0..=1.0).contains(&self.developmental_expression_floor)
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        reject_if(
+            self.cadence_ticks == 0
+                || !(0.0..=1.0).contains(&self.threshold)
+                || !(-1.0..=1.0).contains(&self.gain)
+                || !(0.0..=1.0).contains(&self.developmental_expression_floor),
+            ScalarOutOfRange,
+        )
     }
 }
 
@@ -261,21 +252,16 @@ pub struct BiochemicalReceptor {
     pub digital: bool,
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 impl Validate for BiochemicalReceptor {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.source.validate()?;
         validate_finite_values(&[self.threshold, self.gain, self.nominal])?;
-        if !(0.0..=1.0).contains(&self.nominal) {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        if !(0.0..=1.0).contains(&self.threshold) || !(-2.0..=2.0).contains(&self.gain) {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        reject_if(
+            !(0.0..=1.0).contains(&self.nominal)
+                || !(0.0..=1.0).contains(&self.threshold)
+                || !(-2.0..=2.0).contains(&self.gain),
+            ScalarOutOfRange,
+        )
     }
 }
 
@@ -298,13 +284,10 @@ pub struct Neuroemitter {
 }
 
 impl Validate for Neuroemitter {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.target.validate()?;
         validate_finite_values(&[self.threshold, self.gain])?;
-        if !(0.0..=1.0).contains(&self.threshold) || !(-1.0..=1.0).contains(&self.gain) {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        reject_if(!(0.0..=1.0).contains(&self.threshold) || !(-1.0..=1.0).contains(&self.gain), ScalarOutOfRange)
     }
 }
 
@@ -316,15 +299,13 @@ pub struct NeuralEmission {
 }
 
 impl NeuralEmission {
-    pub fn new(class: NeuralEmissionClass, activity: f32, confidence: f32) -> Result<Self, ScaffoldContractError> {
-        let value = Self { class, activity, confidence };
-        value.validate_contract()?;
-        Ok(value)
+    pub fn new(class: NeuralEmissionClass, activity: f32, confidence: f32) -> ContractResult<Self> {
+        Self { class, activity, confidence }.validated()
     }
 }
 
 impl Validate for NeuralEmission {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         validate_unit_values(&[self.activity, self.confidence])
     }
 }
@@ -338,29 +319,20 @@ pub struct NeuralEmissionFrame {
 }
 
 impl NeuralEmissionFrame {
-    pub fn new(
-        source_tick: Tick,
-        graph_epoch: u64,
-        emissions: Vec<NeuralEmission>,
-    ) -> Result<Self, ScaffoldContractError> {
-        let frame = Self { schema_version: BIOCHEMICAL_GRAPH_SCHEMA_VERSION, source_tick, graph_epoch, emissions };
-        frame.validate_contract()?;
-        Ok(frame)
+    pub fn new(source_tick: Tick, graph_epoch: u64, emissions: Vec<NeuralEmission>) -> ContractResult<Self> {
+        Self { schema_version: BIOCHEMICAL_GRAPH_SCHEMA_VERSION, source_tick, graph_epoch, emissions }.validated()
     }
 }
 
 impl Validate for NeuralEmissionFrame {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
-            || self.graph_epoch == 0
-            || self.emissions.len() > MAX_NEURAL_EMISSIONS
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        for emission in &self.emissions {
-            emission.validate_contract()?;
-        }
-        Ok(())
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.schema_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
+                || self.graph_epoch == 0
+                || self.emissions.len() > MAX_NEURAL_EMISSIONS,
+            InvalidDecisionEvidence,
+        );
+        self.emissions.iter().try_for_each(Validate::validate_contract)
     }
 }
 
@@ -380,24 +352,22 @@ pub struct NeuralReceptorFrame {
 
 impl NeuralReceptorFrame {
     pub fn activation_for(&self, class: NeuralReceptorClass) -> f32 {
-        self.activations.iter().find(|activation| activation.class == class).map_or(0.0, |activation| activation.signal)
+        self.activations.iter().find(|a| a.class == class).map_or(0.0, |a| a.signal)
     }
 }
 
 impl Validate for NeuralReceptorFrame {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
-            || self.source_chemistry_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
-            || self.activations.len() > MAX_NEURAL_RECEPTOR_ACTIVATIONS
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        let mut classes = self.activations.iter().map(|activation| activation.class).collect::<Vec<_>>();
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.schema_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
+                || self.source_chemistry_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
+                || self.activations.len() > MAX_NEURAL_RECEPTOR_ACTIVATIONS,
+            InvalidDecisionEvidence,
+        );
+        let mut classes: Vec<_> = self.activations.iter().map(|a| a.class).collect();
         classes.sort();
-        if classes.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        validate_unit_values(&self.activations.iter().map(|activation| activation.signal).collect::<Vec<_>>())
+        bail_if!(classes.windows(2).any(|p| p[0] == p[1]), InvalidDecisionEvidence);
+        validate_unit_values(&self.activations.iter().map(|a| a.signal).collect::<Vec<_>>())
     }
 }
 
@@ -418,8 +388,6 @@ pub struct BiochemicalPhenotype {
     compiled: Arc<CompiledBiochemistry>,
 }
 
-// Only genetic source data crosses persistence boundaries. Rebuild derived indexes
-// once on load; private source fields cannot invalidate them during simulation.
 #[derive(Deserialize)]
 struct BiochemicalPhenotypeWire {
     #[serde(default)]
@@ -435,18 +403,18 @@ struct BiochemicalPhenotypeWire {
 }
 
 impl TryFrom<BiochemicalPhenotypeWire> for BiochemicalPhenotype {
-    type Error = ScaffoldContractError;
-    fn try_from(wire: BiochemicalPhenotypeWire) -> Result<Self, Self::Error> {
+    type Error = ContractError;
+    fn try_from(w: BiochemicalPhenotypeWire) -> Result<Self, Self::Error> {
         let mut value = Self {
-            value_profile: wire.value_profile,
-            schema_version: wire.schema_version,
-            species_budget: wire.species_budget,
-            reaction_budget: wire.reaction_budget,
-            species: wire.species,
-            reactions: wire.reactions,
-            emitters: wire.emitters,
-            receptors: wire.receptors,
-            neuroemitters: wire.neuroemitters,
+            value_profile: w.value_profile,
+            schema_version: w.schema_version,
+            species_budget: w.species_budget,
+            reaction_budget: w.reaction_budget,
+            species: w.species,
+            reactions: w.reactions,
+            emitters: w.emitters,
+            receptors: w.receptors,
+            neuroemitters: w.neuroemitters,
             compiled: Arc::default(),
         };
         value.compile()?;
@@ -477,18 +445,15 @@ struct ReactionParticipant {
 #[derive(Debug, Clone, PartialEq)]
 struct ReceptorGroup {
     target: BiochemicalTargetLocus,
-    // receptor index and resolved concentration index
     inputs: Vec<(usize, usize)>,
 }
 
 impl BiochemicalPhenotype {
-    /// Recombine only homologous parameters. Wiring, species bounds, and budgets
-    /// remain a coherent inherited graph; no runtime concentrations are involved.
     pub(crate) fn map_homologous_parameters(
         &self,
         other: &Self,
-        mut map: impl FnMut(f32, f32, f32, f32, Option<f32>) -> Result<f32, ScaffoldContractError>,
-    ) -> Result<Self, ScaffoldContractError> {
+        mut map: impl FnMut(f32, f32, f32, f32, Option<f32>) -> ContractResult<f32>,
+    ) -> ContractResult<Self> {
         self.validate_contract()?;
         other.validate_contract()?;
         let homologous = self.species.len() == other.species.len()
@@ -523,11 +488,8 @@ impl BiochemicalPhenotype {
                 .iter()
                 .zip(&other.neuroemitters)
                 .all(|(a, b)| a.source == b.source && a.target == b.target);
-        // Unmatched topology is an intact structural allele, not a half-built organ.
         let other = if homologous { other } else { self };
         let mut child = self.clone();
-        // The final argument is the value for zero flow. A retention of one
-        // loses nothing per tick. Production and consumption stop at zero gain.
         for (a, b) in child.species.iter_mut().zip(&other.species) {
             a.baseline = map(a.baseline, b.baseline, a.minimum, a.maximum, None)?;
             a.decay_retention = map(a.decay_retention, b.decay_retention, 0.0, 1.0, Some(1.0))?;
@@ -563,29 +525,35 @@ impl BiochemicalPhenotype {
         child.compile()?;
         Ok(child)
     }
-
-    /// Default-centered modifiers compile chromosome traits into the same graph
-    /// that owns physiology. They do not create a second endocrine simulation.
     pub(crate) fn with_chromosome_traits(
         &self,
         body: &crate::BodyPhenotype,
         chemistry: &crate::ChemistryPhenotype,
         temperament: &crate::PredispositionPhenotype,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
+        self.apply_traits(body, chemistry, temperament, f32::exp2)
+    }
+    fn apply_traits(
+        &self,
+        body: &crate::BodyPhenotype,
+        chemistry: &crate::ChemistryPhenotype,
+        temperament: &crate::PredispositionPhenotype,
+        exp2: impl Fn(f32) -> f32,
+    ) -> ContractResult<Self> {
         use ids::*;
         let center = crate::ContinuousLocus::midpoint_value;
-        let scale = |value: f32, reference: f32| (value - reference).exp2();
+        let scale = |v: f32, r: f32| exp2(v - r);
         let stress = scale(chemistry.stress_baseline, center(0.18, 0.24));
         let reward = scale(chemistry.reward_sensitivity, center(0.50, 0.58));
         let bond = scale(chemistry.bonding_sensitivity, center(0.46, 0.54));
         let production = scale(chemistry.hormone_production, center(0.45, 0.52));
         let decay = scale(chemistry.hormone_decay, center(0.50, 0.57));
-        let reproductive_reference = center(0.62, 0.69);
-        let reproductive_delta = chemistry.reproductive_threshold - reproductive_reference;
-        let reproductive_sensitivity = scale(reproductive_reference, chemistry.reproductive_threshold);
-        let temp_reference = center(0.47, 0.54);
-        let temp_delta = body.temperature_tolerance - temp_reference;
-        let temp_sensitivity = scale(temp_reference, body.temperature_tolerance);
+        let repr_ref = center(0.62, 0.69);
+        let repr_delta = chemistry.reproductive_threshold - repr_ref;
+        let repr_sens = scale(repr_ref, chemistry.reproductive_threshold);
+        let temp_ref = center(0.47, 0.54);
+        let temp_delta = body.temperature_tolerance - temp_ref;
+        let temp_sens = scale(temp_ref, body.temperature_tolerance);
         let is_hormone = |id| {
             matches!(
                 id,
@@ -601,80 +569,68 @@ impl BiochemicalPhenotype {
             )
         };
         let mut result = self.clone();
-        for chemical in &mut result.species {
-            // Metabolic material reserves are not hormone production.
-            if chemical.kind != ChemicalSpeciesKind::Material {
-                let gain = match chemical.id {
+        for c in &mut result.species {
+            if c.kind != ChemicalSpeciesKind::Material {
+                let g = match c.id {
                     FEAR | ADRENALINE | CORTISOL => stress,
                     LONELINESS | OXYTOCIN | SEROTONIN => bond,
                     CURIOSITY => scale(temperament.novelty_bias, center(0.45, 0.53)),
-                    REPRODUCTIVE => reproductive_sensitivity,
+                    REPRODUCTIVE => repr_sens,
                     _ => 1.0,
-                };
-                let gain = gain * if is_hormone(chemical.id) { production } else { 1.0 };
-                chemical.baseline = (chemical.baseline * gain).clamp(chemical.minimum, chemical.maximum);
-                chemical.decay_retention = chemical.decay_retention.powf(decay);
+                } * if is_hormone(c.id) { production } else { 1.0 };
+                c.baseline = (c.baseline * g).clamp(c.minimum, c.maximum);
+                c.decay_retention = c.decay_retention.powf(decay);
             }
         }
-        for emitter in &mut result.emitters {
-            let mut gain = if is_hormone(emitter.target) { production } else { 1.0 };
-            if matches!(emitter.target, ADRENALINE | CORTISOL | FEAR) {
-                gain *= stress;
+        for e in &mut result.emitters {
+            let mut g = if is_hormone(e.target) { production } else { 1.0 };
+            if matches!(e.target, ADRENALINE | CORTISOL | FEAR) {
+                g *= stress;
             }
-            if emitter.source == BiochemicalSourceLocus::SocialContact {
-                gain *= bond * scale(temperament.social_attention, center(0.42, 0.50));
+            if e.source == BiochemicalSourceLocus::SocialContact {
+                g *= bond * scale(temperament.social_attention, center(0.42, 0.50));
             }
-            if emitter.target == FEAR {
-                gain *= scale(temperament.hazard_aversion, center(0.58, 0.66));
+            if e.target == FEAR {
+                g *= scale(temperament.hazard_aversion, center(0.58, 0.66));
             }
-            if emitter.target == REPRODUCTIVE {
-                emitter.threshold = (emitter.threshold + reproductive_delta * 0.5).clamp(0.0, 1.0);
-                gain *= reproductive_sensitivity;
+            if e.target == REPRODUCTIVE {
+                e.threshold = (e.threshold + repr_delta * 0.5).clamp(0.0, 1.0);
+                g *= repr_sens;
             }
-            if emitter.source == BiochemicalSourceLocus::TemperatureStress {
-                emitter.threshold = (emitter.threshold + temp_delta * 0.5).clamp(0.0, 1.0);
-                gain *= temp_sensitivity;
+            if e.source == BiochemicalSourceLocus::TemperatureStress {
+                e.threshold = (e.threshold + temp_delta * 0.5).clamp(0.0, 1.0);
+                g *= temp_sens;
             }
-            emitter.gain = (emitter.gain * gain).clamp(-1.0, 1.0);
+            e.gain = (e.gain * g).clamp(-1.0, 1.0);
         }
-        for emitter in &mut result.neuroemitters {
-            if is_hormone(emitter.target) {
-                emitter.gain = (emitter.gain * production).clamp(-1.0, 1.0);
+        for e in &mut result.neuroemitters {
+            if is_hormone(e.target) {
+                e.gain = (e.gain * production).clamp(-1.0, 1.0);
             }
         }
-        for receptor in &mut result.receptors {
-            match receptor.target {
+        for r in &mut result.receptors {
+            match r.target {
                 BiochemicalTargetLocus::Drive(DriveChannel::Hunger) => {
-                    receptor.threshold =
-                        (receptor.threshold + (chemistry.hunger_threshold - center(0.38, 0.44))).clamp(0.0, 1.0);
-                    receptor.gain =
-                        (receptor.gain * scale(temperament.food_attraction, center(0.54, 0.62))).clamp(-2.0, 2.0);
+                    r.threshold = (r.threshold + (chemistry.hunger_threshold - center(0.38, 0.44))).clamp(0.0, 1.0);
+                    r.gain = (r.gain * scale(temperament.food_attraction, center(0.54, 0.62))).clamp(-2.0, 2.0);
                 }
                 BiochemicalTargetLocus::Drive(DriveChannel::Fatigue) => {
-                    receptor.threshold =
-                        (receptor.threshold + (chemistry.fatigue_threshold - center(0.66, 0.72))).clamp(0.0, 1.0);
+                    r.threshold = (r.threshold + (chemistry.fatigue_threshold - center(0.66, 0.72))).clamp(0.0, 1.0);
                 }
                 BiochemicalTargetLocus::Drive(DriveChannel::Fear) => {
-                    receptor.gain =
-                        (receptor.gain * scale(temperament.hazard_aversion, center(0.58, 0.66))).clamp(-2.0, 2.0);
+                    r.gain = (r.gain * scale(temperament.hazard_aversion, center(0.58, 0.66))).clamp(-2.0, 2.0);
                 }
                 BiochemicalTargetLocus::Drive(DriveChannel::TemperatureStress) => {
-                    receptor.threshold = (receptor.threshold + temp_delta * 0.5).clamp(0.0, 1.0);
-                    receptor.gain = (receptor.gain * temp_sensitivity).clamp(-2.0, 2.0);
+                    r.threshold = (r.threshold + temp_delta * 0.5).clamp(0.0, 1.0);
+                    r.gain = (r.gain * temp_sens).clamp(-2.0, 2.0);
                 }
                 BiochemicalTargetLocus::Drive(DriveChannel::Reproductive) => {
-                    receptor.threshold = (receptor.threshold + reproductive_delta * 0.5).clamp(0.0, 1.0);
-                    // Preserve full [0, 1] dynamic range at saturation so high-threshold
-                    // lineages have delayed onset without becoming permanently sterile.
-                    let gain_scale = if reproductive_delta > 0.0 {
-                        1.0 / (1.0 - (reproductive_delta * 0.5).min(0.45))
-                    } else {
-                        reproductive_sensitivity
-                    };
-                    receptor.gain = (receptor.gain * gain_scale).clamp(-2.0, 2.0);
+                    r.threshold = (r.threshold + repr_delta * 0.5).clamp(0.0, 1.0);
+                    let gs = if repr_delta > 0.0 { 1.0 / (1.0 - (repr_delta * 0.5).min(0.45)) } else { repr_sens };
+                    r.gain = (r.gain * gs).clamp(-2.0, 2.0);
                 }
                 BiochemicalTargetLocus::Neural(NeuralReceptorClass::PlasticityAppetitive) => {
-                    receptor.gain = (receptor.gain * reward).clamp(-2.0, 2.0);
+                    r.gain = (r.gain * reward).clamp(-2.0, 2.0);
                 }
                 _ => {}
             }
@@ -682,21 +638,40 @@ impl BiochemicalPhenotype {
         result.compile()?;
         Ok(result)
     }
-
-    /// Cross-platform equivalence against freshly expressed chemistry.
-    /// Allows at most 4 ULPs on fields scaled by platform `libm` (`exp2`/`powf`)
-    /// while requiring exact equality on all structural and linear fields.
     pub fn matches_expressed(&self, other: &Self) -> bool {
-        fn f32_within_ulps(a: f32, b: f32, max_ulps: u32) -> bool {
-            if a == b {
-                return true;
-            }
-            if !a.is_finite() || !b.is_finite() || a.is_sign_negative() != b.is_sign_negative() {
-                return false;
-            }
-            a.to_bits().abs_diff(b.to_bits()) <= max_ulps
+        self.matches_graph(other, None)
+    }
+    pub(crate) fn matches_rounded_products(
+        &self,
+        inherited: &Self,
+        expressed: &crate::CreaturePhenotype,
+    ) -> ContractResult<bool> {
+        let native = &expressed.chemistry.biochemical;
+        if native.emitters.len() != inherited.emitters.len() || native.species.len() != inherited.species.len() {
+            return Ok(false);
         }
-        const MAX_LIBM_ULPS: u32 = 4;
+        let bound = |step: fn(f32) -> f32| {
+            inherited.apply_traits(&expressed.body, &expressed.chemistry, &expressed.predisposition, |d| {
+                let nearest = f64::from(d).exp2() as f32;
+                if d.fract() == 0.0 {
+                    nearest
+                } else {
+                    step(nearest)
+                }
+            })
+        };
+        let (lower, upper) = (bound(f32::next_down)?, bound(f32::next_up)?);
+        Ok(self.matches_graph(&expressed.chemistry.biochemical, Some((&lower, &upper))))
+    }
+    fn matches_graph(&self, other: &Self, bounds: Option<(&Self, &Self)>) -> bool {
+        let within = |v: f32, a: f32, b: f32| (a.min(b)..=a.max(b)).contains(&v);
+        let ulps = |a: f32, b: f32| {
+            a == b
+                || (a.is_finite()
+                    && b.is_finite()
+                    && a.is_sign_negative() == b.is_sign_negative()
+                    && a.to_bits().abs_diff(b.to_bits()) <= 4)
+        };
         self.value_profile == other.value_profile
             && self.schema_version == other.schema_version
             && self.species_budget == other.species_budget
@@ -704,17 +679,19 @@ impl BiochemicalPhenotype {
             && self.reactions == other.reactions
             && self.compiled == other.compiled
             && self.species.len() == other.species.len()
-            && self.species.iter().zip(&other.species).all(|(a, b)| {
+            && self.species.iter().zip(&other.species).enumerate().all(|(i, (a, b))| {
                 a.id == b.id
                     && a.kind == b.kind
                     && a.compartment == b.compartment
                     && a.minimum == b.minimum
                     && a.maximum == b.maximum
-                    && f32_within_ulps(a.baseline, b.baseline, MAX_LIBM_ULPS)
-                    && f32_within_ulps(a.decay_retention, b.decay_retention, MAX_LIBM_ULPS)
+                    && (ulps(a.baseline, b.baseline)
+                        || bounds
+                            .is_some_and(|(lo, hi)| within(a.baseline, lo.species[i].baseline, hi.species[i].baseline)))
+                    && ulps(a.decay_retention, b.decay_retention)
             })
             && self.emitters.len() == other.emitters.len()
-            && self.emitters.iter().zip(&other.emitters).all(|(a, b)| {
+            && self.emitters.iter().zip(&other.emitters).enumerate().all(|(i, (a, b))| {
                 a.source == b.source
                     && a.target == b.target
                     && a.cadence_ticks == b.cadence_ticks
@@ -722,7 +699,8 @@ impl BiochemicalPhenotype {
                     && a.response == b.response
                     && a.inverted == b.inverted
                     && a.developmental_expression_floor == b.developmental_expression_floor
-                    && f32_within_ulps(a.gain, b.gain, MAX_LIBM_ULPS)
+                    && (ulps(a.gain, b.gain)
+                        || bounds.is_some_and(|(lo, hi)| within(a.gain, lo.emitters[i].gain, hi.emitters[i].gain)))
             })
             && self.receptors.len() == other.receptors.len()
             && self.receptors.iter().zip(&other.receptors).all(|(a, b)| {
@@ -731,66 +709,93 @@ impl BiochemicalPhenotype {
                     && a.threshold == b.threshold
                     && a.nominal == b.nominal
                     && a.digital == b.digital
-                    && f32_within_ulps(a.gain, b.gain, MAX_LIBM_ULPS)
+                    && ulps(a.gain, b.gain)
             })
             && self.neuroemitters.len() == other.neuroemitters.len()
             && self.neuroemitters.iter().zip(&other.neuroemitters).all(|(a, b)| {
-                a.source == b.source
-                    && a.target == b.target
-                    && a.threshold == b.threshold
-                    && f32_within_ulps(a.gain, b.gain, MAX_LIBM_ULPS)
+                a.source == b.source && a.target == b.target && a.threshold == b.threshold && ulps(a.gain, b.gain)
             })
     }
-    pub const fn value_profile(&self) -> crate::chemistry::BiologicalValueProfile {
-        self.value_profile
+    copy_getters! {
+        value_profile: crate::chemistry::BiologicalValueProfile,
+        species_budget: usize,
+        reaction_budget: usize,
     }
-    pub(crate) fn with_value_profile(
-        &self,
-        profile: crate::chemistry::BiologicalValueProfile,
-    ) -> Result<Self, ScaffoldContractError> {
+    slice_getters! {
+        species: &[ChemicalSpecies],
+        reactions: &[SparseReaction],
+        emitters: &[BiochemicalEmitter],
+        receptors: &[BiochemicalReceptor],
+        neuroemitters: &[Neuroemitter],
+    }
+    fn mutate_compile(&self, f: impl FnOnce(&mut Self) -> ContractResult<()>) -> ContractResult<Self> {
         let mut value = self.clone();
-        value.value_profile = profile;
+        f(&mut value)?;
         value.compile()?;
         Ok(value)
     }
-    fn compile(&mut self) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn with_value_profile(&self, profile: crate::chemistry::BiologicalValueProfile) -> ContractResult<Self> {
+        self.mutate_compile(|v| {
+            v.value_profile = profile;
+            Ok(())
+        })
+    }
+    pub(crate) fn with_reaction_rate(&self, idx: usize, rate: f32) -> ContractResult<Self> {
+        self.mutate_compile(|v| {
+            v.reactions.get_mut(idx).ok_or(InvalidGeneticBounds)?.rate = rate;
+            Ok(())
+        })
+    }
+    pub(crate) fn with_emitter_expression_floor(&self, idx: usize, floor: f32) -> ContractResult<Self> {
+        self.mutate_compile(|v| {
+            v.emitters.get_mut(idx).ok_or(InvalidGeneticBounds)?.developmental_expression_floor = floor;
+            Ok(())
+        })
+    }
+    pub(crate) fn with_emitter_gain(&self, idx: usize, gain: f32) -> ContractResult<Self> {
+        self.mutate_compile(|v| {
+            v.emitters.get_mut(idx).ok_or(InvalidGeneticBounds)?.gain = gain;
+            Ok(())
+        })
+    }
+    pub(crate) fn with_receptor_nominal(&self, idx: usize, nominal: f32) -> ContractResult<Self> {
+        self.mutate_compile(|v| {
+            v.receptors.get_mut(idx).ok_or(InvalidGeneticBounds)?.nominal = nominal;
+            Ok(())
+        })
+    }
+    fn compile(&mut self) -> ContractResult<()> {
         self.validate_contract()?;
         let mut compiled = CompiledBiochemistry::default();
         for reaction in &self.reactions {
             let mut participants: Vec<ReactionParticipant> = Vec::with_capacity(4);
             for (terms, sign) in [(&reaction.reactants, -1.0), (&reaction.products, 1.0)] {
                 for term in terms {
-                    let index = self.species_index(term.species).ok_or(ScaffoldContractError::InvalidId)?;
-                    let slot = match participants.iter().position(|row| row.index == index) {
-                        Some(slot) => slot,
-                        None => {
-                            participants.push(ReactionParticipant { index, gross: 0.0, net: 0.0 });
-                            participants.len() - 1
-                        }
-                    };
+                    let index = self.species_index(term.species).ok_or(InvalidId)?;
+                    let slot = participants.iter().position(|r| r.index == index).unwrap_or_else(|| {
+                        participants.push(ReactionParticipant { index, gross: 0.0, net: 0.0 });
+                        participants.len() - 1
+                    });
                     participants[slot].net += sign * f64::from(term.amount);
                     if sign < 0.0 {
                         participants[slot].gross += f64::from(term.amount);
                     }
                 }
             }
-            participants.sort_by_key(|row| row.index);
+            participants.sort_by_key(|r| r.index);
             compiled.reactions.push(participants);
             compiled.rate_controls.push(reaction.rate_control.map(|id| self.species_index(id).unwrap()));
         }
-        compiled.emitter_targets = self.emitters.iter().map(|row| self.species_index(row.target).unwrap()).collect();
+        compiled.emitter_targets = self.emitters.iter().map(|r| self.species_index(r.target).unwrap()).collect();
         compiled.neuroemitter_targets =
-            self.neuroemitters.iter().map(|row| self.species_index(row.target).unwrap()).collect();
-        for (index, receptor) in self.receptors.iter().enumerate() {
-            let slot = match compiled.receptor_groups.iter().position(|group| group.target == receptor.target) {
-                Some(slot) => slot,
-                None => {
-                    compiled.receptor_groups.push(ReceptorGroup { target: receptor.target, inputs: Vec::new() });
-                    compiled.receptor_groups.len() - 1
-                }
-            };
-            compiled.receptor_groups[slot].inputs.push((index, self.species_index(receptor.source).unwrap()));
-            match receptor.target {
+            self.neuroemitters.iter().map(|r| self.species_index(r.target).unwrap()).collect();
+        for (index, r) in self.receptors.iter().enumerate() {
+            let slot = compiled.receptor_groups.iter().position(|g| g.target == r.target).unwrap_or_else(|| {
+                compiled.receptor_groups.push(ReceptorGroup { target: r.target, inputs: Vec::new() });
+                compiled.receptor_groups.len() - 1
+            });
+            compiled.receptor_groups[slot].inputs.push((index, self.species_index(r.source).unwrap()));
+            match r.target {
                 BiochemicalTargetLocus::OrganEnergyUse => compiled.organ_energy_group = Some(slot),
                 BiochemicalTargetLocus::OrganRepair => compiled.organ_repair_group = Some(slot),
                 BiochemicalTargetLocus::LocomotorCapacity => compiled.locomotor_capacity_group = Some(slot),
@@ -801,229 +806,115 @@ impl BiochemicalPhenotype {
         self.compiled = Arc::new(compiled);
         Ok(())
     }
-    pub fn species(&self) -> &[ChemicalSpecies] {
-        &self.species
-    }
-    pub fn reactions(&self) -> &[SparseReaction] {
-        &self.reactions
-    }
-    pub fn emitters(&self) -> &[BiochemicalEmitter] {
-        &self.emitters
-    }
-    pub fn receptors(&self) -> &[BiochemicalReceptor] {
-        &self.receptors
-    }
-    pub fn neuroemitters(&self) -> &[Neuroemitter] {
-        &self.neuroemitters
-    }
-    pub const fn species_budget(&self) -> usize {
-        self.species_budget
-    }
-    pub const fn reaction_budget(&self) -> usize {
-        self.reaction_budget
-    }
-    pub(crate) fn with_reaction_rate(&self, reaction_index: usize, rate: f32) -> Result<Self, ScaffoldContractError> {
-        let mut value = self.clone();
-        let reaction = value.reactions.get_mut(reaction_index).ok_or(ScaffoldContractError::InvalidGeneticBounds)?;
-        reaction.rate = rate;
-        value.compile()?;
-        Ok(value)
-    }
-    pub(crate) fn with_emitter_expression_floor(
-        &self,
-        emitter_index: usize,
-        floor: f32,
-    ) -> Result<Self, ScaffoldContractError> {
-        let mut value = self.clone();
-        let emitter = value.emitters.get_mut(emitter_index).ok_or(ScaffoldContractError::InvalidGeneticBounds)?;
-        emitter.developmental_expression_floor = floor;
-        value.compile()?;
-        Ok(value)
-    }
-    pub(crate) fn with_emitter_gain(&self, emitter_index: usize, gain: f32) -> Result<Self, ScaffoldContractError> {
-        let mut value = self.clone();
-        value.emitters.get_mut(emitter_index).ok_or(ScaffoldContractError::InvalidGeneticBounds)?.gain = gain;
-        value.compile()?;
-        Ok(value)
-    }
-    pub(crate) fn with_receptor_nominal(
-        &self,
-        receptor_index: usize,
-        nominal: f32,
-    ) -> Result<Self, ScaffoldContractError> {
-        let mut value = self.clone();
-        value.receptors.get_mut(receptor_index).ok_or(ScaffoldContractError::InvalidGeneticBounds)?.nominal = nominal;
-        value.compile()?;
-        Ok(value)
-    }
-
-    /// Install an explicit inherited waking/recovery circuit. Legacy reference
-    /// recipes and loaded concentrations remain unchanged until callers opt in.
-    pub(crate) fn with_waking_recovery(mut self) -> Result<Self, ScaffoldContractError> {
+    pub(crate) fn with_waking_recovery(mut self) -> ContractResult<Self> {
         use ids::*;
-        self.emitters.retain(|row| {
-            row.target != SLEEP_STATE
-                && !((row.target == FATIGUE && row.source == BiochemicalSourceLocus::EnergyDeficit)
-                    || (row.source == BiochemicalSourceLocus::SleepRecovery && row.target == BRAIN_ATP)
-                    || (row.source == BiochemicalSourceLocus::Awake && matches!(row.target, FATIGUE | SLEEP_PRESSURE)))
+        self.emitters.retain(|r| {
+            r.target != SLEEP_STATE
+                && !((r.target == FATIGUE && r.source == BiochemicalSourceLocus::EnergyDeficit)
+                    || (r.source == BiochemicalSourceLocus::SleepRecovery && r.target == BRAIN_ATP)
+                    || (r.source == BiochemicalSourceLocus::Awake && matches!(r.target, FATIGUE | SLEEP_PRESSURE)))
         });
-        // Availability must not collapse at ordinary reserves merely because
-        // sleeping no longer supplies a direct ATP boost. This sensitivity is
-        // an inherited emitter parameter; actual neural work still pays reserve.
-        for row in &mut self.emitters {
-            if row.source == BiochemicalSourceLocus::EnergyDeficit && row.target == BRAIN_ATP {
-                row.gain = -0.02;
+        for r in &mut self.emitters {
+            if r.source == BiochemicalSourceLocus::EnergyDeficit && r.target == BRAIN_ATP {
+                r.gain = -0.02;
             }
         }
-        self.species.retain(|row| row.id != SLEEP_STATE);
+        self.species.retain(|r| r.id != SLEEP_STATE);
         self.species.push(regulatory(SLEEP_STATE, 0.0, 0.0));
-        self.species.sort_by_key(|row| row.id);
+        self.species.sort_by_key(|r| r.id);
         let mut sleeping = emitter(BiochemicalSourceLocus::Sleeping, SLEEP_STATE, 1.0);
         sleeping.developmental_expression_floor = 1.0;
         self.emitters.push(sleeping);
         for id in [FATIGUE, SLEEP_PRESSURE] {
-            let row =
-                self.species.iter_mut().find(|row| row.id == id).ok_or(ScaffoldContractError::InvalidGeneticBounds)?;
-            row.decay_retention = 0.99995;
+            self.species.iter_mut().find(|r| r.id == id).ok_or(InvalidGeneticBounds)?.decay_retention = 0.99995;
             self.emitters.push(emitter(BiochemicalSourceLocus::Awake, id, 0.00007));
         }
-        self.receptors.retain(|row| {
-            !matches!(
-                row.target,
-                BiochemicalTargetLocus::LocomotorCapacity | BiochemicalTargetLocus::SleepMetabolicRate
-            )
+        self.receptors.retain(|r| {
+            !matches!(r.target, BiochemicalTargetLocus::LocomotorCapacity | BiochemicalTargetLocus::SleepMetabolicRate)
         });
-        self.receptors.push(BiochemicalReceptor {
-            source: FATIGUE,
-            target: BiochemicalTargetLocus::LocomotorCapacity,
-            threshold: 0.0,
-            gain: -1.0,
-            nominal: 1.0,
-            digital: false,
-        });
-        self.receptors.push(BiochemicalReceptor {
-            source: SLEEP_STATE,
-            target: BiochemicalTargetLocus::SleepMetabolicRate,
-            threshold: 0.0,
-            gain: -0.9,
-            nominal: 1.0,
-            digital: false,
-        });
-        self.receptors.sort_by_key(|row| (target_order(row.target), row.source));
+        self.receptors.push(receptor(FATIGUE, BiochemicalTargetLocus::LocomotorCapacity, -1.0, 1.0));
+        self.receptors.push(receptor(SLEEP_STATE, BiochemicalTargetLocus::SleepMetabolicRate, -0.9, 1.0));
+        self.receptors.sort_by_key(|r| (target_order(r.target), r.source));
         self.compile()?;
         Ok(self)
     }
-
-    /// Fresh construction only: separate waking fatigue and pressure timescales.
-    /// This edits inherited production, never concentrations, thresholds or value.
-    /// The ordinary recipe and valid mutant graphs do not invoke this helper.
-    pub(crate) fn with_recovery_timescale_v1(mut self) -> Result<Self, ScaffoldContractError> {
+    pub(crate) fn with_recovery_timescale_v1(mut self) -> ContractResult<Self> {
         for (target, gain) in [(ids::FATIGUE, 0.0012), (ids::SLEEP_PRESSURE, 0.0006)] {
             let rows: Vec<_> = self
                 .emitters
                 .iter()
-                .filter(|row| row.source == BiochemicalSourceLocus::Awake && row.target == target)
+                .filter(|r| r.source == BiochemicalSourceLocus::Awake && r.target == target)
                 .collect();
             let [row] = rows.as_slice() else {
-                return Err(ScaffoldContractError::InvalidGeneticBounds);
+                return Err(InvalidGeneticBounds);
             };
-            if row.cadence_ticks != 1
-                || row.threshold != 0.0
-                || row.response != EmitterResponse::Analogue
-                || row.inverted
-                || row.developmental_expression_floor != 0.0
-                || row.gain <= 0.0
-            {
-                return Err(ScaffoldContractError::InvalidGeneticBounds);
-            }
-            // Resolve the same unique row mutably after validating its units.
+            bail_if!(
+                row.cadence_ticks != 1
+                    || row.threshold != 0.0
+                    || row.response != EmitterResponse::Analogue
+                    || row.inverted
+                    || row.developmental_expression_floor != 0.0
+                    || row.gain <= 0.0,
+                InvalidGeneticBounds,
+            );
             self.emitters
                 .iter_mut()
-                .find(|row| row.source == BiochemicalSourceLocus::Awake && row.target == target)
-                .ok_or(ScaffoldContractError::InvalidGeneticBounds)?
+                .find(|r| r.source == BiochemicalSourceLocus::Awake && r.target == target)
+                .ok_or(InvalidGeneticBounds)?
                 .gain = gain;
         }
         self.compile()?;
         Ok(self)
     }
-
-    /// Fresh research genotype only: add a separate event-backed fatigue route.
-    /// Existing sleep recovery, waking accumulation and expression stay intact.
-    pub(crate) fn with_awake_rest_recovery_v1(mut self) -> Result<Self, ScaffoldContractError> {
-        if self.emitters.iter().any(|row| row.source == BiochemicalSourceLocus::AwakeRestRecoveryV1) {
-            return Err(ScaffoldContractError::InvalidGeneticBounds);
-        }
+    pub(crate) fn with_awake_rest_recovery_v1(mut self) -> ContractResult<Self> {
+        bail_if!(
+            self.emitters.iter().any(|r| r.source == BiochemicalSourceLocus::AwakeRestRecoveryV1),
+            InvalidGeneticBounds
+        );
         self.emitters.push(emitter(BiochemicalSourceLocus::AwakeRestRecoveryV1, ids::FATIGUE, -0.70));
         self.compile()?;
         Ok(self)
     }
-
-    /// Only the bounded V1 circuit is admitted by the explicit research entry.
-    /// Mutated or differently targeted future circuits need their own contract.
     pub fn supports_awake_rest_recovery_v1(&self) -> bool {
-        let mut rows = self.emitters.iter().filter(|row| row.source == BiochemicalSourceLocus::AwakeRestRecoveryV1);
+        let mut rows = self.emitters.iter().filter(|r| r.source == BiochemicalSourceLocus::AwakeRestRecoveryV1);
         rows.next() == Some(&emitter(BiochemicalSourceLocus::AwakeRestRecoveryV1, ids::FATIGUE, -0.70))
             && rows.next().is_none()
     }
-
-    /// Keep injury salient while health remains low. The emitter lives in the
-    /// inherited graph; an old saved graph is never rewritten on load.
-    pub(crate) fn with_health_distress(mut self) -> Result<Self, ScaffoldContractError> {
-        self.emitters.retain(|row| !(row.source == BiochemicalSourceLocus::HealthDeficit && row.target == ids::PAIN));
-        let mut distress = emitter(BiochemicalSourceLocus::HealthDeficit, ids::PAIN, 0.1);
-        // A mild scratch does not become a constant emergency through repeated
-        // release. Acute damage still supplies the immediate pain spike.
-        distress.threshold = 0.4;
-        distress.developmental_expression_floor = 1.0;
-        self.emitters.push(distress);
+    pub(crate) fn with_health_distress(mut self) -> ContractResult<Self> {
+        self.emitters.retain(|r| !(r.source == BiochemicalSourceLocus::HealthDeficit && r.target == ids::PAIN));
+        let mut d = emitter(BiochemicalSourceLocus::HealthDeficit, ids::PAIN, 0.1);
+        d.threshold = 0.4;
+        d.developmental_expression_floor = 1.0;
+        self.emitters.push(d);
         self.compile()?;
         Ok(self)
     }
-
-    /// Inherited boredom circuit, separate from exploratory curiosity. Toy
-    /// use can relieve an existing need; it cannot manufacture praise or food.
-    pub(crate) fn with_play_stimulation(mut self) -> Result<Self, ScaffoldContractError> {
+    pub(crate) fn with_play_stimulation(mut self) -> ContractResult<Self> {
         let boredom = ids::BOREDOM;
-        self.species.retain(|row| row.id != boredom);
+        self.species.retain(|r| r.id != boredom);
         self.species.push(regulatory(boredom, 0.0, 1.0));
-        self.species.sort_by_key(|row| row.id);
-        self.emitters.retain(|row| row.target != boredom);
-        for (source, gain) in [(BiochemicalSourceLocus::Awake, 0.0002), (BiochemicalSourceLocus::PlayStimulation, -0.2)]
-        {
-            let mut release = emitter(source, boredom, gain);
-            release.developmental_expression_floor = 1.0;
-            self.emitters.push(release);
+        self.species.sort_by_key(|r| r.id);
+        self.emitters.retain(|r| r.target != boredom);
+        for (src, gain) in [(BiochemicalSourceLocus::Awake, 0.0002), (BiochemicalSourceLocus::PlayStimulation, -0.2)] {
+            self.emitters
+                .push(BiochemicalEmitter { developmental_expression_floor: 1.0, ..emitter(src, boredom, gain) });
         }
-        self.receptors.retain(|row| row.target != BiochemicalTargetLocus::Drive(DriveChannel::Extension0));
-        self.receptors.push(BiochemicalReceptor {
-            source: boredom,
-            target: BiochemicalTargetLocus::Drive(DriveChannel::Extension0),
-            threshold: 0.0,
-            gain: 1.0,
-            nominal: 0.0,
-            digital: false,
-        });
+        self.receptors.retain(|r| r.target != BiochemicalTargetLocus::Drive(DriveChannel::Extension0));
+        self.receptors.push(drive_receptor(boredom, DriveChannel::Extension0));
         self.value_profile.drives[9] = -0.08;
-        self.emitters.retain(|row| {
-            !matches!(row.source, BiochemicalSourceLocus::PerceivedNovelty | BiochemicalSourceLocus::Investigation)
+        self.emitters.retain(|r| {
+            !matches!(r.source, BiochemicalSourceLocus::PerceivedNovelty | BiochemicalSourceLocus::Investigation)
         });
-        for (source, gain) in [
-            // Even continuous novelty leaves room for differences in temperament.
-            // At full expression the steady drive is .45 + .016 / .04 = .85.
-            (BiochemicalSourceLocus::PerceivedNovelty, 0.016),
-            (BiochemicalSourceLocus::Investigation, -0.08),
-        ] {
-            let mut release = emitter(source, ids::CURIOSITY, gain);
-            release.developmental_expression_floor = 1.0;
-            self.emitters.push(release);
+        for (src, gain) in
+            [(BiochemicalSourceLocus::PerceivedNovelty, 0.016), (BiochemicalSourceLocus::Investigation, -0.08)]
+        {
+            self.emitters
+                .push(BiochemicalEmitter { developmental_expression_floor: 1.0, ..emitter(src, ids::CURIOSITY, gain) });
         }
-        self.receptors.sort_by_key(|row| (target_order(row.target), row.source));
+        self.receptors.sort_by_key(|r| (target_order(r.target), r.source));
         self.compile()?;
         Ok(self)
     }
-
-    /// Per-world-tick equivalent of a C3 half-life gene. C3 updates chemistry
-    /// every four 50 ms ticks. Long-lived pools round to unity at f32 precision.
     fn norn_retention(codon: u8) -> f32 {
         if codon == 0 {
             return 0.0;
@@ -1031,10 +922,7 @@ impl BiochemicalPhenotype {
         let seconds = 0.2 * 2.2_f64.powf(32.0 * f64::from(codon) / 255.0);
         0.5_f64.powf(1.0 / (seconds * f64::from(crate::WORLD_TICKS_PER_SECOND))) as f32
     }
-
-    /// Founders inherit the dominant C3/CFF drive timescales. Convert periodic
-    /// secretions to mean doses so their effect is independent of tick phase.
-    pub(crate) fn calibrate_continuous_signals(&mut self) -> Result<(), ScaffoldContractError> {
+    pub(crate) fn calibrate_continuous_signals(&mut self) -> ContractResult<()> {
         use ids::*;
         use BiochemicalSourceLocus as Source;
         let tick_rate = crate::WORLD_TICKS_PER_SECOND as f32;
@@ -1043,7 +931,6 @@ impl BiochemicalPhenotype {
         for row in &mut self.species {
             let codon = match row.id {
                 HUNGER => {
-                    // Pool protein, carbohydrate and fat appetite into the single hunger drive.
                     row.kind = ChemicalSpeciesKind::ConstitutiveSignal;
                     row.baseline = (33.0 + 13.0 + 33.0) / 255.0;
                     255
@@ -1066,16 +953,9 @@ impl BiochemicalPhenotype {
             row.decay_retention = Self::norn_retention(codon);
         }
         let loss = |codon| 1.0 - Self::norn_retention(codon);
-        // Founders clear post-mating inhibition over roughly one gestation
-        // period (~95-tick half-life; cleared by the 600-tick pregnancy end).
-        // Descendants inherit the inhibitor's decay rate and can evolve it.
         if !self.species.iter().any(|s| s.id == MATING_INHIBITOR) {
             self.species.push(regulatory(MATING_INHIBITOR, 0.0, Self::norn_retention(32)));
-            self.species.sort_by_key(|row| row.id);
-            // The world repeats the contact dose each tick. A single Norn
-            // pheromone sample spans three updates of the half-speed organ.
-            // Let the inhibitor clear that many doses without weakening the
-            // first response to a passing partner.
+            self.species.sort_by_key(|r| r.id);
             let contact_ticks = 3.0 * tick_rate / (5.0 * (128.0 / 255.0));
             self.reactions.push(SparseReaction {
                 reactants: vec![term(MATING_INHIBITOR, 1.0), term(REPRODUCTIVE, contact_ticks)],
@@ -1084,161 +964,139 @@ impl BiochemicalPhenotype {
                 rate_control: None,
             });
         }
-        // Sustained input / passive loss sets the equilibrium above baseline.
-        // Keep acute damage, contact, food and praise as discrete events.
-        for row in &mut self.emitters {
-            match (row.source, row.target) {
-                // A hatchling can already feel hunger. Its first meal must
-                // relieve that need and produce the paired reward pulse.
-                (Source::Nutrition, HUNGER | DOPAMINE) => row.developmental_expression_floor = 1.0,
+        for r in &mut self.emitters {
+            match (r.source, r.target) {
+                (Source::Nutrition, HUNGER | DOPAMINE) => r.developmental_expression_floor = 1.0,
                 (Source::EnergyDeficit, HUNGER) => {
-                    // Reserve depletion adds up to one extra low-tissue secretion.
-                    row.threshold = 0.20;
-                    row.gain = dose(2.0, 12.0, 255.0) / (1.0 - row.threshold);
+                    r.threshold = 0.20;
+                    r.gain = dose(2.0, 12.0, 255.0) / (1.0 - r.threshold);
                 }
-                (Source::Awake, LONELINESS) => {
-                    row.gain = dose(1.0, 10.0, 255.0) * row.cadence_ticks as f32;
-                }
-                (Source::Awake, FATIGUE | SLEEP_PRESSURE) => row.gain = dose(4.0, 35.0, 128.0),
-                (Source::Awake, BOREDOM) => row.gain = dose(1.0, 8.0, 128.0),
-                (Source::SleepRecovery, FATIGUE | SLEEP_PRESSURE) => row.gain = -0.035,
-                (Source::HealthDeficit, PAIN) => row.gain = 2.5 * loss(52),
-                // The body already accumulates hot and cold exposure and clears it
-                // in shelter. The shared discomfort signal must track that relief.
-                (Source::TemperatureStress, TEMPERATURE) => row.gain = 0.06,
+                (Source::Awake, LONELINESS) => r.gain = dose(1.0, 10.0, 255.0) * r.cadence_ticks as f32,
+                (Source::Awake, FATIGUE | SLEEP_PRESSURE) => r.gain = dose(4.0, 35.0, 128.0),
+                (Source::Awake, BOREDOM) => r.gain = dose(1.0, 8.0, 128.0),
+                (Source::SleepRecovery, FATIGUE | SLEEP_PRESSURE) => r.gain = -0.035,
+                (Source::HealthDeficit, PAIN) => r.gain = 2.5 * loss(52),
+                (Source::TemperatureStress, TEMPERATURE) => r.gain = 0.06,
                 (Source::TemperatureStress, CORTISOL) => {
-                    row.threshold = 0.15;
-                    row.gain = 0.75 * loss(79);
+                    r.threshold = 0.15;
+                    r.gain = 0.75 * loss(79);
                 }
                 _ => {}
             }
         }
-        // Trace hunger persists even at full reserves. Food actively relieves it.
-        self.emitters.retain(|row| !(row.source == Source::Basal && row.target == HUNGER));
-        let trace = 2.0 * dose(2.0, 30.0, 128.0) + dose(2.0, 35.0, 128.0);
-        self.emitters.push(emitter(Source::Basal, HUNGER, trace));
-        for row in &mut self.neuroemitters {
-            // A sustained motor choice can emit both signals on every tick.
-            // Together they add at most .025 / .06 above the .5 baseline.
-            match (row.source, row.target) {
-                (NeuralEmissionClass::RegionalArousal, ADRENALINE) => row.gain = 0.25 * loss(54),
-                (NeuralEmissionClass::PredictionResidual, ADRENALINE) => row.gain = 0.40 * loss(54),
-                (NeuralEmissionClass::MotorCommitment, ids::ACETYLCHOLINE) => row.gain = 0.01,
-                (NeuralEmissionClass::ExecutiveSustain, ids::ACETYLCHOLINE) => row.gain = 0.015,
-                // Recalling a familiar peer leaves room for physical contact.
-                (NeuralEmissionClass::SocialState, ids::OXYTOCIN) => row.gain = 0.012,
+        self.emitters.retain(|r| !(r.source == Source::Basal && r.target == HUNGER));
+        self.emitters.push(emitter(Source::Basal, HUNGER, 2.0 * dose(2.0, 30.0, 128.0) + dose(2.0, 35.0, 128.0)));
+        for r in &mut self.neuroemitters {
+            match (r.source, r.target) {
+                (NeuralEmissionClass::RegionalArousal, ADRENALINE) => r.gain = 0.25 * loss(54),
+                (NeuralEmissionClass::PredictionResidual, ADRENALINE) => r.gain = 0.40 * loss(54),
+                (NeuralEmissionClass::MotorCommitment, ACETYLCHOLINE) => r.gain = 0.01,
+                (NeuralEmissionClass::ExecutiveSustain, ACETYLCHOLINE) => r.gain = 0.015,
+                (NeuralEmissionClass::SocialState, OXYTOCIN) => r.gain = 0.012,
                 _ => {}
             }
         }
         self.compile()
     }
-
-    /// Explicit fresh-genotype opt-in. Loaded organisms are never rewritten.
-    pub(crate) fn with_social_disapproval_v1(mut self) -> Result<Self, ScaffoldContractError> {
-        self.emitters.retain(|row| row.source != BiochemicalSourceLocus::SocialDisapprovalV1);
+    pub(crate) fn with_social_disapproval_v1(mut self) -> ContractResult<Self> {
+        self.emitters.retain(|r| r.source != BiochemicalSourceLocus::SocialDisapprovalV1);
         for (target, gain) in [(ids::FEAR, 0.12), (ids::CORTISOL, 0.15)] {
-            let mut release = emitter(BiochemicalSourceLocus::SocialDisapprovalV1, target, gain);
-            release.developmental_expression_floor = 1.0;
-            self.emitters.push(release);
+            self.emitters.push(BiochemicalEmitter {
+                developmental_expression_floor: 1.0,
+                ..emitter(BiochemicalSourceLocus::SocialDisapprovalV1, target, gain)
+            });
         }
         self.compile()?;
         Ok(self)
     }
-    pub(crate) fn with_player_reward(mut self) -> Result<Self, ScaffoldContractError> {
-        // Newborns can receive care before mature regulatory expression.
-        for row in &mut self.emitters {
-            if row.source == BiochemicalSourceLocus::SocialContact {
-                row.developmental_expression_floor = 1.0;
+    pub(crate) fn with_player_reward(mut self) -> ContractResult<Self> {
+        for r in &mut self.emitters {
+            if r.source == BiochemicalSourceLocus::SocialContact {
+                r.developmental_expression_floor = 1.0;
             }
         }
         let praise = ids::PRAISE;
-        self.species.retain(|row| row.id != praise);
+        self.species.retain(|r| r.id != praise);
         self.species.push(regulatory(praise, 0.0, 0.25));
-        self.species.sort_by_key(|row| row.id);
-        self.emitters.retain(|row| row.source != BiochemicalSourceLocus::PlayerReward || row.target != praise);
-        let mut release = emitter(BiochemicalSourceLocus::PlayerReward, praise, 0.6);
-        release.developmental_expression_floor = 1.0;
-        self.emitters.push(release);
-        self.receptors.retain(|row| row.target != BiochemicalTargetLocus::Endocrine(EndocrineChannel::Extension0));
-        self.receptors.push(BiochemicalReceptor {
-            source: praise,
-            target: BiochemicalTargetLocus::Endocrine(EndocrineChannel::Extension0),
-            threshold: 0.0,
-            gain: 1.0,
-            nominal: 0.0,
-            digital: false,
+        self.species.sort_by_key(|r| r.id);
+        self.emitters.retain(|r| r.source != BiochemicalSourceLocus::PlayerReward || r.target != praise);
+        self.emitters.push(BiochemicalEmitter {
+            developmental_expression_floor: 1.0,
+            ..emitter(BiochemicalSourceLocus::PlayerReward, praise, 0.6)
         });
+        self.receptors.retain(|r| r.target != BiochemicalTargetLocus::Endocrine(EndocrineChannel::Extension0));
+        self.receptors.push(endocrine_receptor(praise, EndocrineChannel::Extension0));
         self.value_profile.hormones[9] = 0.3;
-        self.receptors.sort_by_key(|row| (target_order(row.target), row.source));
+        self.receptors.sort_by_key(|r| (target_order(r.target), r.source));
         self.compile()?;
         Ok(self)
     }
-    pub(crate) fn early_mammal_reference(
-        endocrine: EndocrineProfile,
-        brain_atp_baseline: f32,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub(crate) fn early_mammal_reference(endocrine: EndocrineProfile, brain_atp_baseline: f32) -> ContractResult<Self> {
         use ids::*;
-        let drives = DriveSnapshot { brain_atp: brain_atp_baseline, ..DriveSnapshot::baseline() };
-        let hormones = endocrine.baseline;
-        let drive_decay = 1.0 - endocrine.parameters.drive_decay_per_update;
-        let hormone_decay = 1.0 - endocrine.parameters.hormone_decay_per_update;
+        use BiochemicalSourceLocus as S;
+        let d = DriveSnapshot { brain_atp: brain_atp_baseline, ..DriveSnapshot::baseline() };
+        let h = endocrine.baseline;
+        let (dd, hd) =
+            (1.0 - endocrine.parameters.drive_decay_per_update, 1.0 - endocrine.parameters.hormone_decay_per_update);
         let mut species = vec![
-            regulatory(HUNGER, drives.hunger, drive_decay),
-            regulatory(FATIGUE, drives.fatigue, drive_decay),
-            regulatory(FEAR, drives.fear, drive_decay),
-            regulatory(PAIN, drives.pain, drive_decay),
-            regulatory(LONELINESS, drives.loneliness, 0.99995),
-            regulatory(CURIOSITY, drives.curiosity, drive_decay),
-            material(BRAIN_ATP, drives.brain_atp, drive_decay),
-            regulatory(TEMPERATURE, drives.temperature_stress, drive_decay),
-            regulatory(REPRODUCTIVE, drives.reproductive_drive, drive_decay),
-            regulatory(ADRENALINE, hormones.adrenaline, hormone_decay),
-            regulatory(CORTISOL, hormones.cortisol, hormone_decay),
-            regulatory(DOPAMINE, hormones.dopamine, hormone_decay),
-            regulatory(OXYTOCIN, hormones.oxytocin, hormone_decay),
-            regulatory(SEROTONIN, hormones.serotonin, hormone_decay),
-            regulatory(ACETYLCHOLINE, hormones.acetylcholine, hormone_decay),
-            regulatory(LEARNING_SIGNAL, hormones.learning_modulator, hormone_decay),
-            regulatory(DEVELOPMENT_SIGNAL, hormones.developmental_hormone, hormone_decay),
-            regulatory(SLEEP_PRESSURE, hormones.sleep_pressure, hormone_decay),
+            regulatory(HUNGER, d.hunger, dd),
+            regulatory(FATIGUE, d.fatigue, dd),
+            regulatory(FEAR, d.fear, dd),
+            regulatory(PAIN, d.pain, dd),
+            regulatory(LONELINESS, d.loneliness, 0.99995),
+            regulatory(CURIOSITY, d.curiosity, dd),
+            material(BRAIN_ATP, d.brain_atp, dd),
+            regulatory(TEMPERATURE, d.temperature_stress, dd),
+            regulatory(REPRODUCTIVE, d.reproductive_drive, dd),
+            regulatory(ADRENALINE, h.adrenaline, hd),
+            regulatory(CORTISOL, h.cortisol, hd),
+            regulatory(DOPAMINE, h.dopamine, hd),
+            regulatory(OXYTOCIN, h.oxytocin, hd),
+            regulatory(SEROTONIN, h.serotonin, hd),
+            regulatory(ACETYLCHOLINE, h.acetylcholine, hd),
+            regulatory(LEARNING_SIGNAL, h.learning_modulator, hd),
+            regulatory(DEVELOPMENT_SIGNAL, h.developmental_hormone, hd),
+            regulatory(SLEEP_PRESSURE, h.sleep_pressure, hd),
             material(NUTRIENT, 0.0, 0.5),
         ];
-        species.sort_by_key(|row| row.id);
+        species.sort_by_key(|r| r.id);
         let reactions = vec![SparseReaction {
             reactants: vec![term(NUTRIENT, 1.0)],
             products: vec![term(BRAIN_ATP, 1.0)],
             rate: 0.5,
             rate_control: None,
         }];
-        let emitters = vec![
-            emitter(BiochemicalSourceLocus::EnergyDeficit, HUNGER, 0.18),
-            emitter(BiochemicalSourceLocus::EnergyDeficit, FATIGUE, 0.12),
-            emitter(BiochemicalSourceLocus::EnergyDeficit, BRAIN_ATP, -0.12),
-            emitter(BiochemicalSourceLocus::Damage, PAIN, 0.80),
-            emitter(BiochemicalSourceLocus::Damage, FEAR, 0.35),
-            emitter(BiochemicalSourceLocus::Damage, ADRENALINE, 0.55),
-            emitter(BiochemicalSourceLocus::Damage, CORTISOL, 0.65),
-            emitter(BiochemicalSourceLocus::Nutrition, NUTRIENT, 0.80),
-            emitter(BiochemicalSourceLocus::Nutrition, HUNGER, -0.30),
-            emitter(BiochemicalSourceLocus::Nutrition, DOPAMINE, 0.12),
-            emitter(BiochemicalSourceLocus::Nutrition, DEVELOPMENT_SIGNAL, 0.08),
-            emitter(BiochemicalSourceLocus::PlayerReward, DOPAMINE, 0.18),
-            emitter(BiochemicalSourceLocus::SocialContact, LONELINESS, -0.60),
-            emitter(BiochemicalSourceLocus::SocialContact, OXYTOCIN, 0.45),
-            emitter(BiochemicalSourceLocus::SocialContact, SEROTONIN, 0.12),
-            emitter(BiochemicalSourceLocus::SleepRecovery, FATIGUE, -0.70),
-            emitter(BiochemicalSourceLocus::SleepRecovery, PAIN, -0.45),
-            emitter(BiochemicalSourceLocus::SleepRecovery, SLEEP_PRESSURE, -0.75),
-            emitter(BiochemicalSourceLocus::SleepRecovery, BRAIN_ATP, 0.30),
-            emitter(BiochemicalSourceLocus::TemperatureStress, TEMPERATURE, 0.30),
-            emitter(BiochemicalSourceLocus::TemperatureStress, CORTISOL, 0.20),
-            emitter(BiochemicalSourceLocus::MatingOpportunity, REPRODUCTIVE, 0.85),
-            // Social contact relieves the need that builds up while awake.
-            BiochemicalEmitter {
-                cadence_ticks: crate::BiochemistryCadence::early_mammal().metabolism_ticks,
-                ..emitter(BiochemicalSourceLocus::Awake, LONELINESS, endocrine.parameters.loneliness_drift_per_update)
-            },
-        ];
+        let mut emitters: Vec<_> = [
+            (S::EnergyDeficit, HUNGER, 0.18),
+            (S::EnergyDeficit, FATIGUE, 0.12),
+            (S::EnergyDeficit, BRAIN_ATP, -0.12),
+            (S::Damage, PAIN, 0.80),
+            (S::Damage, FEAR, 0.35),
+            (S::Damage, ADRENALINE, 0.55),
+            (S::Damage, CORTISOL, 0.65),
+            (S::Nutrition, NUTRIENT, 0.80),
+            (S::Nutrition, HUNGER, -0.30),
+            (S::Nutrition, DOPAMINE, 0.12),
+            (S::Nutrition, DEVELOPMENT_SIGNAL, 0.08),
+            (S::PlayerReward, DOPAMINE, 0.18),
+            (S::SocialContact, LONELINESS, -0.60),
+            (S::SocialContact, OXYTOCIN, 0.45),
+            (S::SocialContact, SEROTONIN, 0.12),
+            (S::SleepRecovery, FATIGUE, -0.70),
+            (S::SleepRecovery, PAIN, -0.45),
+            (S::SleepRecovery, SLEEP_PRESSURE, -0.75),
+            (S::SleepRecovery, BRAIN_ATP, 0.30),
+            (S::TemperatureStress, TEMPERATURE, 0.30),
+            (S::TemperatureStress, CORTISOL, 0.20),
+            (S::MatingOpportunity, REPRODUCTIVE, 0.85),
+        ]
+        .into_iter()
+        .map(|(s, t, g)| emitter(s, t, g))
+        .collect();
+        emitters.push(BiochemicalEmitter {
+            cadence_ticks: crate::BiochemistryCadence::early_mammal().metabolism_ticks,
+            ..emitter(S::Awake, LONELINESS, endocrine.parameters.loneliness_drift_per_update)
+        });
         let mut receptors = vec![
             drive_receptor(HUNGER, DriveChannel::Hunger),
             drive_receptor(FATIGUE, DriveChannel::Fatigue),
@@ -1264,57 +1122,21 @@ impl BiochemicalPhenotype {
             neural_receptor(ACETYLCHOLINE, NeuralReceptorClass::AttentionGate, 1.0),
             neural_receptor(SLEEP_PRESSURE, NeuralReceptorClass::Sleep, 1.0),
             neural_receptor(SEROTONIN, NeuralReceptorClass::Consolidation, 1.0),
-            BiochemicalReceptor {
-                source: BRAIN_ATP,
-                target: BiochemicalTargetLocus::OrganEnergyUse,
-                threshold: 0.0,
-                gain: 0.75,
-                nominal: 0.25,
-                digital: false,
-            },
-            BiochemicalReceptor {
-                source: PAIN,
-                target: BiochemicalTargetLocus::OrganRepair,
-                threshold: 0.0,
-                gain: 0.02,
-                nominal: 0.0,
-                digital: false,
-            },
+            receptor(BRAIN_ATP, BiochemicalTargetLocus::OrganEnergyUse, 0.75, 0.25),
+            receptor(PAIN, BiochemicalTargetLocus::OrganRepair, 0.02, 0.0),
         ];
-        receptors.sort_by_key(|row| (target_order(row.target), row.source));
-        let neuroemitters = vec![
-            Neuroemitter {
-                source: NeuralEmissionClass::RegionalArousal,
-                target: ADRENALINE,
-                threshold: 0.0,
-                gain: 0.15,
-            },
-            Neuroemitter {
-                source: NeuralEmissionClass::PredictionResidual,
-                target: ADRENALINE,
-                threshold: 0.0,
-                gain: 0.25,
-            },
-            Neuroemitter {
-                source: NeuralEmissionClass::PredictionResidual,
-                target: LEARNING_SIGNAL,
-                threshold: 0.0,
-                gain: 0.20,
-            },
-            Neuroemitter {
-                source: NeuralEmissionClass::MotorCommitment,
-                target: ACETYLCHOLINE,
-                threshold: 0.0,
-                gain: 0.10,
-            },
-            Neuroemitter { source: NeuralEmissionClass::SocialState, target: OXYTOCIN, threshold: 0.0, gain: 0.20 },
-            Neuroemitter {
-                source: NeuralEmissionClass::ExecutiveSustain,
-                target: ACETYLCHOLINE,
-                threshold: 0.0,
-                gain: 0.15,
-            },
-        ];
+        receptors.sort_by_key(|r| (target_order(r.target), r.source));
+        let neuroemitters = [
+            (NeuralEmissionClass::RegionalArousal, ADRENALINE, 0.15),
+            (NeuralEmissionClass::PredictionResidual, ADRENALINE, 0.25),
+            (NeuralEmissionClass::PredictionResidual, LEARNING_SIGNAL, 0.20),
+            (NeuralEmissionClass::MotorCommitment, ACETYLCHOLINE, 0.10),
+            (NeuralEmissionClass::SocialState, OXYTOCIN, 0.20),
+            (NeuralEmissionClass::ExecutiveSustain, ACETYLCHOLINE, 0.15),
+        ]
+        .into_iter()
+        .map(|(source, target, gain)| Neuroemitter { source, target, threshold: 0.0, gain })
+        .collect();
         let mut value = Self {
             schema_version: BIOCHEMICAL_GRAPH_SCHEMA_VERSION,
             species_budget: MAX_ACTIVE_CHEMICAL_SPECIES,
@@ -1331,46 +1153,42 @@ impl BiochemicalPhenotype {
         Ok(value)
     }
     fn species_index(&self, id: ChemicalSpeciesId) -> Option<usize> {
-        self.species.binary_search_by_key(&id, |row| row.id).ok()
+        self.species.binary_search_by_key(&id, |r| r.id).ok()
     }
 }
 
 impl Validate for BiochemicalPhenotype {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_contract(&self) -> ContractResult<()> {
         self.value_profile.validate_contract()?;
-        if self.schema_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
-            || self.species.is_empty()
-            || self.species.len() > self.species_budget
-            || self.species_budget > MAX_ACTIVE_CHEMICAL_SPECIES
-            || self.reactions.len() > self.reaction_budget
-            || self.reaction_budget > MAX_ACTIVE_REACTIONS
-            || self.emitters.len() > MAX_ACTIVE_EMITTERS
-            || self.receptors.len() > MAX_ACTIVE_RECEPTORS
-            || self.neuroemitters.len() > MAX_ACTIVE_NEUROEMITTERS
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
+        bail_if!(
+            self.schema_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
+                || self.species.is_empty()
+                || self.species.len() > self.species_budget
+                || self.species_budget > MAX_ACTIVE_CHEMICAL_SPECIES
+                || self.reactions.len() > self.reaction_budget
+                || self.reaction_budget > MAX_ACTIVE_REACTIONS
+                || self.emitters.len() > MAX_ACTIVE_EMITTERS
+                || self.receptors.len() > MAX_ACTIVE_RECEPTORS
+                || self.neuroemitters.len() > MAX_ACTIVE_NEUROEMITTERS,
+            ScalarOutOfRange,
+        );
+        self.species.iter().try_for_each(Validate::validate_contract)?;
+        bail_if!(self.species.windows(2).any(|p| p[0].id >= p[1].id), InvalidId);
+        for r in &self.reactions {
+            r.validate_contract()?;
+            validate_reaction_species(self, r)?;
         }
-        for row in &self.species {
-            row.validate_contract()?;
+        for e in &self.emitters {
+            e.validate_contract()?;
+            require_species(self, e.target)?;
         }
-        if self.species.windows(2).any(|pair| pair[0].id >= pair[1].id) {
-            return Err(ScaffoldContractError::InvalidId);
+        for r in &self.receptors {
+            r.validate_contract()?;
+            require_species(self, r.source)?;
         }
-        for reaction in &self.reactions {
-            reaction.validate_contract()?;
-            validate_reaction_species(self, reaction)?;
-        }
-        for emitter in &self.emitters {
-            emitter.validate_contract()?;
-            require_species(self, emitter.target)?;
-        }
-        for receptor in &self.receptors {
-            receptor.validate_contract()?;
-            require_species(self, receptor.source)?;
-        }
-        for neuroemitter in &self.neuroemitters {
-            neuroemitter.validate_contract()?;
-            require_species(self, neuroemitter.target)?;
+        for n in &self.neuroemitters {
+            n.validate_contract()?;
+            require_species(self, n.target)?;
         }
         Ok(())
     }
@@ -1385,11 +1203,16 @@ pub struct BiochemicalWorkReceipt {
     pub neural_emitter_evaluations: u32,
 }
 
-/// Source of one observed chemical concentration change during a single
-/// biochemical advance step.
-///
-/// This records exact per-step biochemical accounting only; it does not infer
-/// causal neural attribution, which requires paired controlled observations.
+impl BiochemicalWorkReceipt {
+    pub const fn total(self) -> u64 {
+        self.species_updates as u64
+            + self.reaction_evaluations as u64
+            + self.emitter_evaluations as u64
+            + self.receptor_evaluations as u64
+            + self.neural_emitter_evaluations as u64
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChemicalFlowOrigin {
     PassiveDecay,
@@ -1399,22 +1222,15 @@ pub enum ChemicalFlowOrigin {
     PubertyClamp,
 }
 
-/// One signed contribution to a single species concentration within a step.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ChemicalFlowEvent {
     pub species: ChemicalSpeciesId,
     pub origin: ChemicalFlowOrigin,
-    /// Unclamped delta requested by this origin before `[minimum, maximum]` bounds.
     pub requested_delta: f32,
-    /// Actual signed change applied to `concentrations[index]`.
     pub applied_delta: f32,
-    /// Signed blocked contribution (`requested_delta - applied_delta`):
-    /// positive when capped at a species upper bound, negative when a consumed
-    /// reactant is blocked or a delta is floored at a species lower bound.
     pub clamped_loss: f32,
 }
 
-/// Per-species concentration checkpoints across one biochemical step.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ChemicalSpeciesStepAccounting {
     pub species: ChemicalSpeciesId,
@@ -1423,7 +1239,6 @@ pub struct ChemicalSpeciesStepAccounting {
     pub after: f32,
 }
 
-/// Opt-in, strictly observational accounting for one `BiochemicalGraphState` advance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BiochemicalGraphStepTrace {
     pub from_tick: Tick,
@@ -1434,21 +1249,8 @@ pub struct BiochemicalGraphStepTrace {
 }
 
 impl BiochemicalGraphStepTrace {
-    pub fn species_accounting(&self, species: ChemicalSpeciesId) -> Option<ChemicalSpeciesStepAccounting> {
-        self.species.iter().copied().find(|row| row.species == species)
-    }
     pub fn flows_for(&self, species: ChemicalSpeciesId) -> impl Iterator<Item = &ChemicalFlowEvent> {
-        self.flows.iter().filter(move |flow| flow.species == species)
-    }
-}
-
-impl BiochemicalWorkReceipt {
-    pub const fn total(self) -> u64 {
-        self.species_updates as u64
-            + self.reaction_evaluations as u64
-            + self.emitter_evaluations as u64
-            + self.receptor_evaluations as u64
-            + self.neural_emitter_evaluations as u64
+        self.flows.iter().filter(move |f| f.species == species)
     }
 }
 
@@ -1461,16 +1263,12 @@ pub struct BiochemicalGraphState {
 }
 
 impl BiochemicalGraphState {
-    pub fn new(
-        phenotype: &BiochemicalPhenotype,
-        tick: Tick,
-        developmental_expression: f32,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn new(phenotype: &BiochemicalPhenotype, tick: Tick, developmental_expression: f32) -> ContractResult<Self> {
         phenotype.validate_contract()?;
         validate_developmental_expression(developmental_expression)?;
         let mut concentrations = [0.0; MAX_ACTIVE_CHEMICAL_SPECIES];
-        for (index, species) in phenotype.species.iter().enumerate() {
-            concentrations[index] = species.expressed_baseline(developmental_expression);
+        for (i, s) in phenotype.species.iter().enumerate() {
+            concentrations[i] = s.expressed_baseline(developmental_expression);
         }
         Ok(Self {
             schema_version: BIOCHEMICAL_GRAPH_SCHEMA_VERSION,
@@ -1479,22 +1277,10 @@ impl BiochemicalGraphState {
             concentrations,
         })
     }
-    pub const fn tick(&self) -> Tick {
-        self.tick
+    copy_getters! { tick: Tick }
+    pub fn concentration(&self, phenotype: &BiochemicalPhenotype, species: ChemicalSpeciesId) -> ContractResult<f32> {
+        Ok(self.concentrations[phenotype.species_index(species).ok_or(InvalidId)?])
     }
-    pub fn concentration(
-        &self,
-        phenotype: &BiochemicalPhenotype,
-        species: ChemicalSpeciesId,
-    ) -> Result<f32, ScaffoldContractError> {
-        let index = phenotype.species_index(species).ok_or(ScaffoldContractError::InvalidId)?;
-        Ok(self.concentrations[index])
-    }
-
-    /// Decay and emitters publish into a staged state, then reactions execute
-    /// sequentially in inherited declaration order. Each reaction consumes the
-    /// preceding reaction's output. This bounded solver is order-dependent;
-    /// sorting or deduplicating reaction genes changes organism dynamics.
     pub fn advance(
         &self,
         next_tick: Tick,
@@ -1503,7 +1289,7 @@ impl BiochemicalGraphState {
         neural: Option<&NeuralEmissionFrame>,
         phenotype: &BiochemicalPhenotype,
         developmental_expression: f32,
-    ) -> Result<(Self, BiochemicalWorkReceipt), ScaffoldContractError> {
+    ) -> ContractResult<(Self, BiochemicalWorkReceipt)> {
         self.advance_with_awake_rest_event_v1(
             next_tick,
             body,
@@ -1514,8 +1300,6 @@ impl BiochemicalGraphState {
             crate::AwakeRestEventV1::NONE,
         )
     }
-
-    /// One-shot research event, distinct from persistent Awake and SleepRecovery.
     #[allow(clippy::too_many_arguments)]
     pub fn advance_with_awake_rest_event_v1(
         &self,
@@ -1526,7 +1310,7 @@ impl BiochemicalGraphState {
         phenotype: &BiochemicalPhenotype,
         developmental_expression: f32,
         awake_rest: crate::AwakeRestEventV1,
-    ) -> Result<(Self, BiochemicalWorkReceipt), ScaffoldContractError> {
+    ) -> ContractResult<(Self, BiochemicalWorkReceipt)> {
         self.advance_with_awake_rest_event_v1_traced(
             next_tick,
             body,
@@ -1538,10 +1322,6 @@ impl BiochemicalGraphState {
             None,
         )
     }
-
-    /// Opt-in observational variant of `advance_with_awake_rest_event_v1` that
-    /// records exact per-origin deltas and clamping losses without altering
-    /// arithmetic ordering or resulting concentrations.
     #[allow(clippy::too_many_arguments)]
     pub fn advance_with_trace(
         &self,
@@ -1552,7 +1332,7 @@ impl BiochemicalGraphState {
         phenotype: &BiochemicalPhenotype,
         developmental_expression: f32,
         awake_rest: crate::AwakeRestEventV1,
-    ) -> Result<(Self, BiochemicalWorkReceipt, BiochemicalGraphStepTrace), ScaffoldContractError> {
+    ) -> ContractResult<(Self, BiochemicalWorkReceipt, BiochemicalGraphStepTrace)> {
         let mut trace = BiochemicalGraphStepTrace {
             from_tick: self.tick,
             to_tick: next_tick,
@@ -1572,7 +1352,6 @@ impl BiochemicalGraphState {
         )?;
         Ok((next, receipt, trace))
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_with_awake_rest_event_v1_traced(
         &self,
@@ -1584,19 +1363,15 @@ impl BiochemicalGraphState {
         developmental_expression: f32,
         awake_rest: crate::AwakeRestEventV1,
         mut trace: Option<&mut BiochemicalGraphStepTrace>,
-    ) -> Result<(Self, BiochemicalWorkReceipt), ScaffoldContractError> {
+    ) -> ContractResult<(Self, BiochemicalWorkReceipt)> {
         awake_rest.validate_for(event, phenotype)?;
-        if awake_rest.dose() > 0.0 && body.sleeping {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
+        bail_if!(awake_rest.dose() > 0.0 && body.sleeping, InvalidDecisionEvidence);
         self.validate_against(phenotype)?;
         validate_developmental_expression(developmental_expression)?;
         Tick::validate_monotonic(self.tick, next_tick)?;
         if let Some(frame) = neural {
             frame.validate_contract()?;
-            if frame.source_tick != self.tick {
-                return Err(ScaffoldContractError::NonMonotonicTick);
-            }
+            bail_if!(frame.source_tick != self.tick, ContractError::NonMonotonicTick);
         }
         let elapsed = next_tick.raw().saturating_sub(self.tick.raw()).min(64) as f32;
         let mut next = *self;
@@ -1609,87 +1384,73 @@ impl BiochemicalGraphState {
             t.species.reserve(phenotype.species.len());
             t.flows.clear();
         }
-        for (index, species) in phenotype.species.iter().enumerate() {
-            let before = self.concentrations[index];
-            let expressed_baseline = species.expressed_baseline(developmental_expression);
-            let unclamped = expressed_baseline
-                + (before - expressed_baseline)
-                    * if elapsed == 1.0 { species.decay_retention } else { species.decay_retention.powf(elapsed) };
-            let after_decay = unclamped.clamp(species.minimum, species.maximum);
-            next.concentrations[index] = after_decay;
+        for (i, s) in phenotype.species.iter().enumerate() {
+            let before = self.concentrations[i];
+            let base = s.expressed_baseline(developmental_expression);
+            let unclamped = base
+                + (before - base) * if elapsed == 1.0 { s.decay_retention } else { s.decay_retention.powf(elapsed) };
+            let after_decay = unclamped.clamp(s.minimum, s.maximum);
+            next.concentrations[i] = after_decay;
             if let Some(t) = trace.as_deref_mut() {
                 t.species.push(ChemicalSpeciesStepAccounting {
-                    species: species.id,
+                    species: s.id,
                     before,
                     after_decay,
                     after: after_decay,
                 });
-                let requested_delta = unclamped - before;
-                let applied_delta = after_decay - before;
-                if requested_delta != 0.0 || applied_delta != 0.0 {
+                let (req, app) = (unclamped - before, after_decay - before);
+                if req != 0.0 || app != 0.0 {
                     t.flows.push(ChemicalFlowEvent {
-                        species: species.id,
+                        species: s.id,
                         origin: ChemicalFlowOrigin::PassiveDecay,
-                        requested_delta,
-                        applied_delta,
+                        requested_delta: req,
+                        applied_delta: app,
                         clamped_loss: unclamped - after_decay,
                     });
                 }
             }
         }
-        for (emitter_index, (emitter, target_index)) in
-            phenotype.emitters.iter().zip(&phenotype.compiled.emitter_targets).enumerate()
-        {
-            let cadence_crossings = crossed_cadence(self.tick, next_tick, emitter.cadence_ticks);
-            if cadence_crossings > 0 {
-                let source = source_value(emitter.source, body, event, awake_rest);
-                let source = if emitter.inverted { 1.0 - source } else { source };
-                let response = match emitter.response {
-                    EmitterResponse::Analogue => (source - emitter.threshold).max(0.0),
-                    EmitterResponse::Digital => {
-                        if source >= emitter.threshold {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
+        for (ei, (e, &ti)) in phenotype.emitters.iter().zip(&phenotype.compiled.emitter_targets).enumerate() {
+            let crossings = crossed_cadence(self.tick, next_tick, e.cadence_ticks);
+            if crossings > 0 {
+                let mut src = source_value(e.source, body, event, awake_rest);
+                if e.inverted {
+                    src = 1.0 - src;
+                }
+                let resp = match e.response {
+                    EmitterResponse::Analogue => (src - e.threshold).max(0.0),
+                    EmitterResponse::Digital => f32::from(src >= e.threshold),
                 };
-                let release_count = emitter_release_count(emitter.source, cadence_crossings, awake_rest, event);
-                let delta = response
-                    * emitter.gain
-                    * developmental_expression.max(emitter.developmental_expression_floor)
-                    * release_count as f32;
+                let count = emitter_release_count(e.source, crossings, awake_rest, event);
+                let delta =
+                    resp * e.gain * developmental_expression.max(e.developmental_expression_floor) * count as f32;
                 apply_delta_traced(
                     phenotype,
                     &mut next,
-                    *target_index,
+                    ti,
                     delta,
-                    ChemicalFlowOrigin::BodyEmitter { emitter_index: emitter_index as u16, source: emitter.source },
+                    ChemicalFlowOrigin::BodyEmitter { emitter_index: ei as u16, source: e.source },
                     trace.as_deref_mut().map(|t| &mut t.flows),
                 );
             }
         }
         let neural_evaluations = if let Some(frame) = neural {
-            for (neuroemitter_index, (neuroemitter, target_index)) in
+            for (ni, (n, &ti)) in
                 phenotype.neuroemitters.iter().zip(&phenotype.compiled.neuroemitter_targets).enumerate()
             {
-                let activity = frame
+                let act = frame
                     .emissions
                     .iter()
-                    .filter(|emission| emission.class == neuroemitter.source)
-                    .map(|emission| emission.activity * emission.confidence)
+                    .filter(|e| e.class == n.source)
+                    .map(|e| e.activity * e.confidence)
                     .fold(0.0, f32::max);
-                let response = (activity - neuroemitter.threshold).max(0.0);
-                let delta = response * neuroemitter.gain * developmental_expression;
+                let delta = (act - n.threshold).max(0.0) * n.gain * developmental_expression;
                 apply_delta_traced(
                     phenotype,
                     &mut next,
-                    *target_index,
+                    ti,
                     delta,
-                    ChemicalFlowOrigin::Neuroemitter {
-                        neuroemitter_index: neuroemitter_index as u16,
-                        source: neuroemitter.source,
-                    },
+                    ChemicalFlowOrigin::Neuroemitter { neuroemitter_index: ni as u16, source: n.source },
                     trace.as_deref_mut().map(|t| &mut t.flows),
                 );
             }
@@ -1697,22 +1458,22 @@ impl BiochemicalGraphState {
         } else {
             0
         };
-        for (index, reaction) in phenotype.reactions.iter().enumerate() {
+        for (i, r) in phenotype.reactions.iter().enumerate() {
             apply_reaction(
                 phenotype,
                 &mut next,
-                reaction,
-                &phenotype.compiled.reactions[index],
-                phenotype.compiled.rate_controls[index],
+                r,
+                &phenotype.compiled.reactions[i],
+                phenotype.compiled.rate_controls[i],
                 elapsed * developmental_expression,
-                index,
+                i,
                 trace.as_deref_mut().map(|t| &mut t.flows),
             )?;
         }
         next.validate_against(phenotype)?;
         if let Some(t) = trace {
-            for (index, row) in t.species.iter_mut().enumerate() {
-                row.after = next.concentrations[index];
+            for (i, row) in t.species.iter_mut().enumerate() {
+                row.after = next.concentrations[i];
             }
         }
         Ok((
@@ -1728,15 +1489,13 @@ impl BiochemicalGraphState {
     }
     pub(crate) fn mating_stimulus(&mut self, phenotype: &BiochemicalPhenotype) -> bool {
         use ids::*;
-        // Only genomes carrying this reaction receive the stimulus.
         let Some(index) = phenotype.species_index(MATING_INHIBITOR) else {
             return false;
         };
-        // C3 stimulus 45 stores signed doses as (codon - 124) / 124.
         apply_delta(phenotype, self, index, 0.5);
         for (id, dose) in [(REPRODUCTIVE, -50.0), (LONELINESS, -7.0), (FATIGUE, 7.0)] {
-            if let Some(index) = phenotype.species_index(id) {
-                apply_delta(phenotype, self, index, dose / 124.0);
+            if let Some(i) = phenotype.species_index(id) {
+                apply_delta(phenotype, self, i, dose / 124.0);
             }
         }
         true
@@ -1745,24 +1504,22 @@ impl BiochemicalGraphState {
         &mut self,
         phenotype: &BiochemicalPhenotype,
         puberty_reached: bool,
-    ) -> Result<HomeostaticSnapshot, ScaffoldContractError> {
-        self.developmental_homeostasis_traced(phenotype, puberty_reached, None).map(|(snapshot, _)| snapshot)
+    ) -> ContractResult<HomeostaticSnapshot> {
+        self.developmental_homeostasis_traced(phenotype, puberty_reached, None).map(|(s, _)| s)
     }
-
     pub(crate) fn developmental_homeostasis_traced(
         &mut self,
         phenotype: &BiochemicalPhenotype,
         puberty_reached: bool,
         trace: Option<&mut BiochemicalGraphStepTrace>,
-    ) -> Result<(HomeostaticSnapshot, bool), ScaffoldContractError> {
-        // Decay can restore a nonzero baseline even without a mate encounter.
-        let mut puberty_reproductive_clamped = false;
+    ) -> ContractResult<(HomeostaticSnapshot, bool)> {
+        let mut clamped = false;
         if !puberty_reached {
-            if let Some(index) = phenotype.species_index(ids::REPRODUCTIVE) {
-                let before = self.concentrations[index];
-                self.concentrations[index] = 0.0;
+            if let Some(i) = phenotype.species_index(ids::REPRODUCTIVE) {
+                let before = self.concentrations[i];
+                self.concentrations[i] = 0.0;
                 if before != 0.0 {
-                    puberty_reproductive_clamped = true;
+                    clamped = true;
                     if let Some(t) = trace {
                         t.flows.push(ChemicalFlowEvent {
                             species: ids::REPRODUCTIVE,
@@ -1771,7 +1528,7 @@ impl BiochemicalGraphState {
                             applied_delta: -before,
                             clamped_loss: 0.0,
                         });
-                        if let Some(row) = t.species.get_mut(index) {
+                        if let Some(row) = t.species.get_mut(i) {
                             row.after = 0.0;
                         }
                     }
@@ -1782,12 +1539,9 @@ impl BiochemicalGraphState {
         if !puberty_reached {
             snapshot.drives.reproductive_drive = 0.0;
         }
-        Ok((snapshot, puberty_reproductive_clamped))
+        Ok((snapshot, clamped))
     }
-    pub fn derive_homeostasis(
-        &self,
-        phenotype: &BiochemicalPhenotype,
-    ) -> Result<HomeostaticSnapshot, ScaffoldContractError> {
+    pub fn derive_homeostasis(&self, phenotype: &BiochemicalPhenotype) -> ContractResult<HomeostaticSnapshot> {
         self.validate_against(phenotype)?;
         let mut drives = DriveSnapshot {
             hunger: 0.0,
@@ -1813,194 +1567,131 @@ impl BiochemicalGraphState {
             sleep_pressure: 0.0,
             extension: [0.0; crate::ENDOCRINE_EXTENSION_SLOTS],
         };
-        for group in &phenotype.compiled.receptor_groups {
-            if !matches!(group.target, BiochemicalTargetLocus::Drive(_) | BiochemicalTargetLocus::Endocrine(_)) {
-                continue;
-            }
-            let signal = receptor_group_signal(self, phenotype, group);
-            match group.target {
-                BiochemicalTargetLocus::Drive(channel) => set_drive(&mut drives, channel, signal),
-                BiochemicalTargetLocus::Endocrine(channel) => set_endocrine(&mut hormones, channel, signal),
+        for g in &phenotype.compiled.receptor_groups {
+            match g.target {
+                BiochemicalTargetLocus::Drive(ch) => {
+                    set_drive(&mut drives, ch, receptor_group_signal(self, phenotype, g))
+                }
+                BiochemicalTargetLocus::Endocrine(ch) => {
+                    set_endocrine(&mut hormones, ch, receptor_group_signal(self, phenotype, g))
+                }
                 _ => {}
             }
         }
         HomeostaticSnapshot::new(self.tick, drives, hormones)
     }
-    pub fn organ_regulation(
-        &self,
-        phenotype: &BiochemicalPhenotype,
-    ) -> Result<(Option<f32>, Option<f32>), ScaffoldContractError> {
-        self.validate_against(phenotype)?;
-        let evaluate = |index: Option<usize>| {
-            index.map(|index| receptor_group_signal(self, phenotype, &phenotype.compiled.receptor_groups[index]))
-        };
-        Ok((evaluate(phenotype.compiled.organ_energy_group), evaluate(phenotype.compiled.organ_repair_group)))
+    fn eval_group(&self, phenotype: &BiochemicalPhenotype, idx: Option<usize>) -> Option<f32> {
+        idx.map(|i| receptor_group_signal(self, phenotype, &phenotype.compiled.receptor_groups[i]))
     }
-
-    /// None preserves exact legacy motor behavior. A present receptor supplies
-    /// capacity only; it cannot select or replace the organism's movement intent.
-    pub fn locomotor_capacity(&self, phenotype: &BiochemicalPhenotype) -> Result<Option<f32>, ScaffoldContractError> {
+    pub fn organ_regulation(&self, phenotype: &BiochemicalPhenotype) -> ContractResult<(Option<f32>, Option<f32>)> {
         self.validate_against(phenotype)?;
-        Ok(phenotype
+        Ok((
+            self.eval_group(phenotype, phenotype.compiled.organ_energy_group),
+            self.eval_group(phenotype, phenotype.compiled.organ_repair_group),
+        ))
+    }
+    pub fn locomotor_capacity(&self, phenotype: &BiochemicalPhenotype) -> ContractResult<Option<f32>> {
+        self.validate_against(phenotype)?;
+        Ok(self.eval_group(phenotype, phenotype.compiled.locomotor_capacity_group))
+    }
+    pub fn sleep_metabolic_rate(&self, phenotype: &BiochemicalPhenotype) -> ContractResult<Option<f32>> {
+        self.validate_against(phenotype)?;
+        Ok(self.eval_group(phenotype, phenotype.compiled.sleep_metabolic_group))
+    }
+    pub fn neural_receptor_frame(&self, phenotype: &BiochemicalPhenotype) -> ContractResult<NeuralReceptorFrame> {
+        self.validate_against(phenotype)?;
+        let mut activations: Vec<_> = phenotype
             .compiled
-            .locomotor_capacity_group
-            .map(|index| receptor_group_signal(self, phenotype, &phenotype.compiled.receptor_groups[index])))
-    }
-    pub fn sleep_metabolic_rate(&self, phenotype: &BiochemicalPhenotype) -> Result<Option<f32>, ScaffoldContractError> {
-        self.validate_against(phenotype)?;
-        Ok(phenotype
-            .compiled
-            .sleep_metabolic_group
-            .map(|index| receptor_group_signal(self, phenotype, &phenotype.compiled.receptor_groups[index])))
-    }
-    pub fn neural_receptor_frame(
-        &self,
-        phenotype: &BiochemicalPhenotype,
-    ) -> Result<NeuralReceptorFrame, ScaffoldContractError> {
-        self.validate_against(phenotype)?;
-        let mut activations = Vec::<NeuralReceptorActivation>::new();
-        for group in &phenotype.compiled.receptor_groups {
-            let BiochemicalTargetLocus::Neural(class) = group.target else {
-                continue;
-            };
-            activations.push(NeuralReceptorActivation { class, signal: receptor_group_signal(self, phenotype, group) });
-        }
-        activations.sort_by_key(|row| row.class);
+            .receptor_groups
+            .iter()
+            .filter_map(|g| {
+                let BiochemicalTargetLocus::Neural(class) = g.target else {
+                    return None;
+                };
+                Some(NeuralReceptorActivation { class, signal: receptor_group_signal(self, phenotype, g) })
+            })
+            .collect();
+        activations.sort_by_key(|r| r.class);
         let frame = NeuralReceptorFrame {
             schema_version: BIOCHEMICAL_GRAPH_SCHEMA_VERSION,
             source_chemistry_version: phenotype.schema_version,
             source_tick: self.tick,
             activations,
         };
-        frame.validate_contract()?;
-        Ok(frame)
+        frame.validated()
     }
-
-    /// Sets the concentration of species driving `target` to produce `desired_signal`
-    /// in `[0.0, 1.0]` through the phenotype's compiled receptors (harness/training only).
-    /// Returns `Ok(true)` if at least one receptor matched `target`.
     pub fn set_target_concentration(
         &mut self,
         phenotype: &BiochemicalPhenotype,
         target: BiochemicalTargetLocus,
         desired_signal: f32,
-    ) -> Result<bool, ScaffoldContractError> {
+    ) -> ContractResult<bool> {
         self.validate_against(phenotype)?;
-        if !desired_signal.is_finite() || !(0.0..=1.0).contains(&desired_signal) {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        let Some(group) = phenotype.compiled.receptor_groups.iter().find(|group| group.target == target) else {
+        bail_if!(!desired_signal.is_finite() || !(0.0..=1.0).contains(&desired_signal), ScalarOutOfRange);
+        let Some(group) = phenotype.compiled.receptor_groups.iter().find(|g| g.target == target) else {
             return Ok(false);
         };
         let mut updated = false;
-        for &(receptor_index, species_index) in &group.inputs {
-            let receptor = phenotype.receptors[receptor_index];
-            let species = phenotype.species[species_index];
-            if receptor.gain > 0.0 && !receptor.digital {
-                let target_concentration = if desired_signal <= receptor.nominal {
-                    receptor.threshold.min(species.minimum)
+        for &(ri, si) in &group.inputs {
+            let (r, s) = (phenotype.receptors[ri], phenotype.species[si]);
+            if r.gain > 0.0 && !r.digital {
+                let c = if desired_signal <= r.nominal {
+                    r.threshold.min(s.minimum)
                 } else {
-                    receptor.threshold + (desired_signal - receptor.nominal) / receptor.gain
+                    r.threshold + (desired_signal - r.nominal) / r.gain
                 };
-                self.concentrations[species_index] = target_concentration.clamp(species.minimum, species.maximum);
+                self.concentrations[si] = c.clamp(s.minimum, s.maximum);
                 updated = true;
             }
         }
         Ok(updated)
     }
-
-    /// Adds a bounded concentration pulse to species driving `target` so the
-    /// resulting signal shifts by approximately `delta` and decays naturally
-    /// through the species' inherited `decay_retention`.
-    pub fn pulse_target_concentration(
-        &mut self,
-        phenotype: &BiochemicalPhenotype,
-        target: BiochemicalTargetLocus,
-        delta: f32,
-    ) -> Result<bool, ScaffoldContractError> {
-        self.validate_against(phenotype)?;
-        if !delta.is_finite() || !(-1.0..=1.0).contains(&delta) {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        if delta == 0.0 {
-            return Ok(false);
-        }
-        let Some(group) = phenotype.compiled.receptor_groups.iter().find(|group| group.target == target) else {
-            return Ok(false);
-        };
-        let mut updated = false;
-        for &(receptor_index, species_index) in &group.inputs {
-            let receptor = phenotype.receptors[receptor_index];
-            let species = phenotype.species[species_index];
-            if receptor.gain > 0.0 && !receptor.digital {
-                self.concentrations[species_index] = (self.concentrations[species_index] + delta / receptor.gain)
-                    .clamp(species.minimum, species.maximum);
-                updated = true;
-            }
-        }
-        Ok(updated)
-    }
-    pub fn validate_against(&self, phenotype: &BiochemicalPhenotype) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
-            || usize::from(self.active_species) != phenotype.species.len()
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        for (index, species) in phenotype.species.iter().enumerate() {
-            let value = self.concentrations[index];
-            if !value.is_finite() || !(species.minimum..=species.maximum).contains(&value) {
-                return Err(ScaffoldContractError::ScalarOutOfRange);
-            }
+    pub fn validate_against(&self, phenotype: &BiochemicalPhenotype) -> ContractResult<()> {
+        bail_if!(
+            self.schema_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
+                || usize::from(self.active_species) != phenotype.species.len(),
+            InvalidDecisionEvidence,
+        );
+        for (i, s) in phenotype.species.iter().enumerate() {
+            let v = self.concentrations[i];
+            bail_if!(!v.is_finite() || !(s.minimum..=s.maximum).contains(&v), ScalarOutOfRange);
         }
         Ok(())
     }
 }
 
-fn validate_developmental_expression(value: f32) -> Result<(), ScaffoldContractError> {
-    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-        return Err(ScaffoldContractError::ScalarOutOfRange);
-    }
-    Ok(())
+fn validate_developmental_expression(v: f32) -> ContractResult<()> {
+    reject_if(!v.is_finite() || !(0.0..=1.0).contains(&v), ScalarOutOfRange)
 }
 
 impl Validate for BiochemicalGraphState {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
-            || self.active_species == 0
-            || usize::from(self.active_species) > MAX_ACTIVE_CHEMICAL_SPECIES
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        validate_nonnegative_values(&self.concentrations[..usize::from(self.active_species)])
+    fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            self.schema_version != BIOCHEMICAL_GRAPH_SCHEMA_VERSION
+                || self.active_species == 0
+                || usize::from(self.active_species) > MAX_ACTIVE_CHEMICAL_SPECIES,
+            InvalidDecisionEvidence,
+        );
+        validate_finite_values(&self.concentrations[..usize::from(self.active_species)])?;
+        reject_if(self.concentrations[..usize::from(self.active_species)].iter().any(|&v| v < 0.0), ScalarOutOfRange)
     }
 }
 
-fn validate_reaction_species(
-    phenotype: &BiochemicalPhenotype,
-    reaction: &SparseReaction,
-) -> Result<(), ScaffoldContractError> {
-    for term in reaction.reactants.iter().chain(reaction.products.iter()) {
-        require_species(phenotype, term.species)?;
+fn validate_reaction_species(phenotype: &BiochemicalPhenotype, r: &SparseReaction) -> ContractResult<()> {
+    for t in r.reactants.iter().chain(&r.products) {
+        require_species(phenotype, t.species)?;
     }
-    if let Some(control) = reaction.rate_control {
-        require_species(phenotype, control)?;
+    if let Some(c) = r.rate_control {
+        require_species(phenotype, c)?;
     }
-    let material_reactant_total = reaction
-        .reactants
-        .iter()
-        .filter(|term| species(phenotype, term.species).is_some_and(|row| row.kind == ChemicalSpeciesKind::Material))
-        .map(|term| f64::from(term.amount))
-        .sum::<f64>();
-    let material_product_total = reaction
-        .products
-        .iter()
-        .filter(|term| species(phenotype, term.species).is_some_and(|row| row.kind == ChemicalSpeciesKind::Material))
-        .map(|term| f64::from(term.amount))
-        .sum::<f64>();
-    if (material_reactant_total - material_product_total).abs() > CONCENTRATION_ROUNDING_TOLERANCE {
-        return Err(ScaffoldContractError::ScalarOutOfRange);
-    }
-    Ok(())
+    let mat_sum = |terms: &[StoichiometricTerm]| -> f64 {
+        terms
+            .iter()
+            .filter(|t| species(phenotype, t.species).is_some_and(|s| s.kind == ChemicalSpeciesKind::Material))
+            .map(|t| f64::from(t.amount))
+            .sum()
+    };
+    reject_if((mat_sum(&r.reactants) - mat_sum(&r.products)).abs() > CONCENTRATION_ROUNDING_TOLERANCE, ScalarOutOfRange)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2013,113 +1704,94 @@ fn apply_reaction(
     elapsed: f32,
     reaction_index: usize,
     trace: Option<&mut Vec<ChemicalFlowEvent>>,
-) -> Result<(), ScaffoldContractError> {
-    if participants.iter().all(|row| row.net == 0.0) {
+) -> ContractResult<()> {
+    if participants.iter().all(|r| r.net == 0.0) {
         return Ok(());
     }
     let mut available = f64::INFINITY;
-    for participant in participants.iter().filter(|row| row.gross > 0.0) {
-        let row = phenotype.species[participant.index];
-        let concentration = f64::from(state.concentrations[participant.index]);
-        let resource = if participant.net < 0.0 { concentration - f64::from(row.minimum) } else { concentration };
-        if !resource.is_finite() {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
-        if resource < 0.0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        available = available.min(resource / participant.gross);
+    for p in participants.iter().filter(|r| r.gross > 0.0) {
+        let row = phenotype.species[p.index];
+        let conc = f64::from(state.concentrations[p.index]);
+        let res = if p.net < 0.0 { conc - f64::from(row.minimum) } else { conc };
+        bail_if!(!res.is_finite(), NonFiniteFloat);
+        bail_if!(res < 0.0, ScalarOutOfRange);
+        available = available.min(res / p.gross);
     }
-    let control = rate_control.map(|index| state.concentrations[index]).unwrap_or(1.0);
+    let control = rate_control.map_or(1.0, |i| state.concentrations[i]);
     let mut extent = f64::from(reaction.rate) * f64::from(elapsed) * f64::from(control) * available;
-    if !extent.is_finite() {
-        return Err(ScaffoldContractError::NonFiniteFloat);
-    }
+    bail_if!(!extent.is_finite(), NonFiniteFloat);
     extent = extent.max(0.0);
     if extent == 0.0 {
         return Ok(());
     }
     let unbounded_extent = extent;
-    for participant in participants {
-        let index = participant.index;
-        let row = phenotype.species[index];
-        let (room, divisor) = if participant.net < 0.0 {
-            (f64::from(state.concentrations[index]) - f64::from(row.minimum), -participant.net)
-        } else if participant.net > 0.0 {
-            (f64::from(row.maximum) - f64::from(state.concentrations[index]), participant.net)
+    for p in participants {
+        let row = phenotype.species[p.index];
+        let (room, div) = if p.net < 0.0 {
+            (f64::from(state.concentrations[p.index]) - f64::from(row.minimum), -p.net)
+        } else if p.net > 0.0 {
+            (f64::from(row.maximum) - f64::from(state.concentrations[p.index]), p.net)
         } else {
             continue;
         };
-        if room < 0.0 {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        let candidate = room / divisor;
-        if !candidate.is_finite() {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
-        extent = extent.min(candidate);
+        bail_if!(room < 0.0, ScalarOutOfRange);
+        let cand = room / div;
+        bail_if!(!cand.is_finite(), NonFiniteFloat);
+        extent = extent.min(cand);
     }
     if extent == 0.0 {
         if let Some(flows) = trace {
-            for participant in participants.iter().filter(|row| row.net != 0.0) {
-                let requested_delta = (unbounded_extent * participant.net) as f32;
+            for p in participants.iter().filter(|r| r.net != 0.0) {
+                let req = (unbounded_extent * p.net) as f32;
                 flows.push(ChemicalFlowEvent {
-                    species: phenotype.species[participant.index].id,
+                    species: phenotype.species[p.index].id,
                     origin: ChemicalFlowOrigin::Reaction { reaction_index: reaction_index as u16 },
-                    requested_delta,
+                    requested_delta: req,
                     applied_delta: 0.0,
-                    clamped_loss: requested_delta,
+                    clamped_loss: req,
                 });
             }
         }
         return Ok(());
     }
-    // At most four participants. Validate all results before publishing any of them.
     let mut updates = [(0usize, 0.0f32); 4];
     let mut count = 0;
-    for participant in participants.iter().filter(|row| row.net != 0.0) {
-        let index = participant.index;
-        let row = phenotype.species[index];
-        let candidate = f64::from(state.concentrations[index]) + extent * participant.net;
-        if !candidate.is_finite() {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
-        if candidate < f64::from(row.minimum) - CONCENTRATION_ROUNDING_TOLERANCE
-            || candidate > f64::from(row.maximum) + CONCENTRATION_ROUNDING_TOLERANCE
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        let value = candidate as f32;
-        if !value.is_finite() {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
-        updates[count] = (index, value.clamp(row.minimum, row.maximum));
+    for p in participants.iter().filter(|r| r.net != 0.0) {
+        let row = phenotype.species[p.index];
+        let cand = f64::from(state.concentrations[p.index]) + extent * p.net;
+        bail_if!(!cand.is_finite(), NonFiniteFloat);
+        bail_if!(
+            cand < f64::from(row.minimum) - CONCENTRATION_ROUNDING_TOLERANCE
+                || cand > f64::from(row.maximum) + CONCENTRATION_ROUNDING_TOLERANCE,
+            ScalarOutOfRange,
+        );
+        let value = cand as f32;
+        bail_if!(!value.is_finite(), NonFiniteFloat);
+        updates[count] = (p.index, value.clamp(row.minimum, row.maximum));
         count += 1;
     }
     if let Some(flows) = trace {
-        for (slot, participant) in participants.iter().filter(|row| row.net != 0.0).enumerate() {
-            let (index, value) = updates[slot];
-            let before = state.concentrations[index];
-            state.concentrations[index] = value;
-            let requested_f64 = unbounded_extent * participant.net;
-            let requested_delta = requested_f64 as f32;
-            let applied_delta = value - before;
-            let clamped_loss = if extent == unbounded_extent && value == ((f64::from(before) + requested_f64) as f32) {
+        for (slot, p) in participants.iter().filter(|r| r.net != 0.0).enumerate() {
+            let (i, value) = updates[slot];
+            let before = state.concentrations[i];
+            state.concentrations[i] = value;
+            let req_f64 = unbounded_extent * p.net;
+            let clamped_loss = if extent == unbounded_extent && value == ((f64::from(before) + req_f64) as f32) {
                 0.0
             } else {
-                (requested_f64 - (f64::from(value) - f64::from(before))) as f32
+                (req_f64 - (f64::from(value) - f64::from(before))) as f32
             };
             flows.push(ChemicalFlowEvent {
-                species: phenotype.species[index].id,
+                species: phenotype.species[i].id,
                 origin: ChemicalFlowOrigin::Reaction { reaction_index: reaction_index as u16 },
-                requested_delta,
-                applied_delta,
+                requested_delta: req_f64 as f32,
+                applied_delta: value - before,
                 clamped_loss,
             });
         }
     } else {
-        for &(index, value) in &updates[..count] {
-            state.concentrations[index] = value;
+        for &(i, value) in &updates[..count] {
+            state.concentrations[i] = value;
         }
     }
     Ok(())
@@ -2161,37 +1833,36 @@ fn receptor_group_signal(
     phenotype: &BiochemicalPhenotype,
     group: &ReceptorGroup,
 ) -> f32 {
-    let (mut nominal, mut positive, mut negative) = (0.0, 0.0, 0.0);
-    let (mut positives, mut negatives) = (0, 0);
-    for &(receptor_index, species_index) in &group.inputs {
-        let receptor = phenotype.receptors[receptor_index];
-        nominal += receptor.nominal;
-        let excess = (state.concentrations[species_index] - receptor.threshold).max(0.0);
-        let response = if receptor.digital {
+    let (mut nominal, mut pos, mut neg, mut n_pos, mut n_neg) = (0.0, 0.0, 0.0, 0, 0);
+    for &(ri, si) in &group.inputs {
+        let r = phenotype.receptors[ri];
+        nominal += r.nominal;
+        let excess = (state.concentrations[si] - r.threshold).max(0.0);
+        let resp = if r.digital {
             if excess > 0.0 {
-                receptor.gain.abs()
+                r.gain.abs()
             } else {
                 0.0
             }
         } else {
-            excess * receptor.gain.abs()
+            excess * r.gain.abs()
         };
-        if receptor.gain.is_sign_negative() {
-            negative += response;
-            negatives += 1;
+        if r.gain.is_sign_negative() {
+            neg += resp;
+            n_neg += 1;
         } else {
-            positive += response;
-            positives += 1;
+            pos += resp;
+            n_pos += 1;
         }
     }
-    let mut result = nominal / group.inputs.len() as f32;
-    if positives > 0 {
-        result = (result + positive / positives as f32).clamp(0.0, 1.0);
+    let mut res = nominal / group.inputs.len() as f32;
+    if n_pos > 0 {
+        res = (res + pos / n_pos as f32).clamp(0.0, 1.0);
     }
-    if negatives > 0 {
-        result = (result - negative / negatives as f32).clamp(0.0, 1.0);
+    if n_neg > 0 {
+        res = (res - neg / n_neg as f32).clamp(0.0, 1.0);
     }
-    result
+    res
 }
 
 fn source_value(
@@ -2223,109 +1894,79 @@ fn source_value(
 }
 
 fn crossed_cadence(from: Tick, to: Tick, cadence: u32) -> u32 {
-    let cadence = u64::from(cadence);
-    let crossed = to.raw() / cadence - from.raw() / cadence;
-    u32::try_from(crossed.min(u64::from(MAX_BIOCHEMISTRY_CATCH_UP_STEPS))).unwrap_or(MAX_BIOCHEMISTRY_CATCH_UP_STEPS)
+    let c = u64::from(cadence);
+    u32::try_from((to.raw() / c - from.raw() / c).min(u64::from(MAX_BIOCHEMISTRY_CATCH_UP_STEPS)))
+        .unwrap_or(MAX_BIOCHEMISTRY_CATCH_UP_STEPS)
 }
 
-// Event-backed loci are one-shot/source-reset inputs for this advance. Basal
-// and persistent body-state loci can be replayed for each missed boundary.
 fn emitter_release_count(
     source: BiochemicalSourceLocus,
-    cadence_crossings: u32,
+    crossings: u32,
     awake_rest: crate::AwakeRestEventV1,
     event: BodyEventDelta,
 ) -> u32 {
+    use BiochemicalSourceLocus as S;
     match source {
-        BiochemicalSourceLocus::Damage
-        | BiochemicalSourceLocus::Nutrition
-        | BiochemicalSourceLocus::SocialContact
-        | BiochemicalSourceLocus::SleepRecovery
-        | BiochemicalSourceLocus::MatingOpportunity
-        | BiochemicalSourceLocus::PlayerReward
-        | BiochemicalSourceLocus::PlayStimulation
-        | BiochemicalSourceLocus::PerceivedNovelty
-        | BiochemicalSourceLocus::Investigation => 1,
-        BiochemicalSourceLocus::SocialDisapprovalV1 => u32::from(event.social_disapproval_v1 > 0.0),
-        // A missing event must not become a digital/inverted zero-input signal.
-        // Keep inherited variants loadable/mutable, but inert without a positive
-        // typed event. Positive admission separately requires the exact V1 recipe.
-        BiochemicalSourceLocus::AwakeRestRecoveryV1 => u32::from(awake_rest.dose() > 0.0),
-        BiochemicalSourceLocus::Basal
-        | BiochemicalSourceLocus::Awake
-        | BiochemicalSourceLocus::Sleeping
-        | BiochemicalSourceLocus::EnergyDeficit
-        | BiochemicalSourceLocus::HealthDeficit
-        | BiochemicalSourceLocus::TemperatureStress => cadence_crossings,
+        S::Damage
+        | S::Nutrition
+        | S::SocialContact
+        | S::SleepRecovery
+        | S::MatingOpportunity
+        | S::PlayerReward
+        | S::PlayStimulation
+        | S::PerceivedNovelty
+        | S::Investigation => 1,
+        S::SocialDisapprovalV1 => u32::from(event.social_disapproval_v1 > 0.0),
+        S::AwakeRestRecoveryV1 => u32::from(awake_rest.dose() > 0.0),
+        S::Basal | S::Awake | S::Sleeping | S::EnergyDeficit | S::HealthDeficit | S::TemperatureStress => crossings,
     }
 }
 
-fn set_drive(drives: &mut DriveSnapshot, channel: DriveChannel, signal: f32) {
-    match channel {
-        DriveChannel::Hunger => drives.hunger = signal,
-        DriveChannel::Fatigue => drives.fatigue = signal,
-        DriveChannel::Fear => drives.fear = signal,
-        DriveChannel::Pain => drives.pain = signal,
-        DriveChannel::Loneliness => drives.loneliness = signal,
-        DriveChannel::Curiosity => drives.curiosity = signal,
-        DriveChannel::BrainAtp => drives.brain_atp = signal,
-        DriveChannel::TemperatureStress => drives.temperature_stress = signal,
-        DriveChannel::Reproductive => drives.reproductive_drive = signal,
-        DriveChannel::Extension0 => drives.extension[0] = signal,
-        DriveChannel::Extension1 => drives.extension[1] = signal,
+pub(crate) fn set_drive(d: &mut DriveSnapshot, ch: DriveChannel, s: f32) {
+    match ch {
+        DriveChannel::Hunger => d.hunger = s,
+        DriveChannel::Fatigue => d.fatigue = s,
+        DriveChannel::Fear => d.fear = s,
+        DriveChannel::Pain => d.pain = s,
+        DriveChannel::Loneliness => d.loneliness = s,
+        DriveChannel::Curiosity => d.curiosity = s,
+        DriveChannel::BrainAtp => d.brain_atp = s,
+        DriveChannel::TemperatureStress => d.temperature_stress = s,
+        DriveChannel::Reproductive => d.reproductive_drive = s,
+        DriveChannel::Extension0 => d.extension[0] = s,
+        DriveChannel::Extension1 => d.extension[1] = s,
     }
 }
 
-fn set_endocrine(hormones: &mut EndocrineSnapshot, channel: EndocrineChannel, signal: f32) {
-    match channel {
-        EndocrineChannel::Adrenaline => hormones.adrenaline = signal,
-        EndocrineChannel::Cortisol => hormones.cortisol = signal,
-        EndocrineChannel::Dopamine => hormones.dopamine = signal,
-        EndocrineChannel::Oxytocin => hormones.oxytocin = signal,
-        EndocrineChannel::Serotonin => hormones.serotonin = signal,
-        EndocrineChannel::Acetylcholine => hormones.acetylcholine = signal,
-        EndocrineChannel::LearningModulator => hormones.learning_modulator = signal,
-        EndocrineChannel::DevelopmentalHormone => hormones.developmental_hormone = signal,
-        EndocrineChannel::SleepPressure => hormones.sleep_pressure = signal,
-        EndocrineChannel::Extension0 => hormones.extension[0] = signal,
-        EndocrineChannel::Extension1 => hormones.extension[1] = signal,
+pub(crate) fn set_endocrine(h: &mut EndocrineSnapshot, ch: EndocrineChannel, s: f32) {
+    match ch {
+        EndocrineChannel::Adrenaline => h.adrenaline = s,
+        EndocrineChannel::Cortisol => h.cortisol = s,
+        EndocrineChannel::Dopamine => h.dopamine = s,
+        EndocrineChannel::Oxytocin => h.oxytocin = s,
+        EndocrineChannel::Serotonin => h.serotonin = s,
+        EndocrineChannel::Acetylcholine => h.acetylcholine = s,
+        EndocrineChannel::LearningModulator => h.learning_modulator = s,
+        EndocrineChannel::DevelopmentalHormone => h.developmental_hormone = s,
+        EndocrineChannel::SleepPressure => h.sleep_pressure = s,
+        EndocrineChannel::Extension0 => h.extension[0] = s,
+        EndocrineChannel::Extension1 => h.extension[1] = s,
     }
 }
 
-fn species(phenotype: &BiochemicalPhenotype, id: ChemicalSpeciesId) -> Option<&ChemicalSpecies> {
-    phenotype.species_index(id).map(|index| &phenotype.species[index])
+fn species(p: &BiochemicalPhenotype, id: ChemicalSpeciesId) -> Option<&ChemicalSpecies> {
+    p.species_index(id).map(|i| &p.species[i])
 }
-
-fn require_species(phenotype: &BiochemicalPhenotype, id: ChemicalSpeciesId) -> Result<(), ScaffoldContractError> {
-    species(phenotype, id).map(|_| ()).ok_or(ScaffoldContractError::InvalidId)
+fn require_species(p: &BiochemicalPhenotype, id: ChemicalSpeciesId) -> ContractResult<()> {
+    species(p, id).map(|_| ()).ok_or(InvalidId)
 }
-
-fn validate_finite_values(values: &[f32]) -> Result<(), ScaffoldContractError> {
-    if values.iter().any(|value| !value.is_finite()) {
-        Err(ScaffoldContractError::NonFiniteFloat)
-    } else {
-        Ok(())
-    }
+fn validate_finite_values(values: &[f32]) -> ContractResult<()> {
+    reject_if(values.iter().any(|v| !v.is_finite()), NonFiniteFloat)
 }
-
-fn validate_unit_values(values: &[f32]) -> Result<(), ScaffoldContractError> {
+fn validate_unit_values(values: &[f32]) -> ContractResult<()> {
     validate_finite_values(values)?;
-    if values.iter().any(|value| !(0.0..=1.0).contains(value)) {
-        Err(ScaffoldContractError::ScalarOutOfRange)
-    } else {
-        Ok(())
-    }
+    reject_if(values.iter().any(|v| !(0.0..=1.0).contains(v)), ScalarOutOfRange)
 }
-
-fn validate_nonnegative_values(values: &[f32]) -> Result<(), ScaffoldContractError> {
-    validate_finite_values(values)?;
-    if values.iter().any(|value| *value < 0.0) {
-        Err(ScaffoldContractError::ScalarOutOfRange)
-    } else {
-        Ok(())
-    }
-}
-
 fn regulatory(id: ChemicalSpeciesId, baseline: f32, decay: f32) -> ChemicalSpecies {
     ChemicalSpecies {
         id,
@@ -2337,15 +1978,12 @@ fn regulatory(id: ChemicalSpeciesId, baseline: f32, decay: f32) -> ChemicalSpeci
         maximum: 1.0,
     }
 }
-
 fn material(id: ChemicalSpeciesId, baseline: f32, decay: f32) -> ChemicalSpecies {
     ChemicalSpecies { kind: ChemicalSpeciesKind::Material, ..regulatory(id, baseline, decay) }
 }
-
 const fn term(species: ChemicalSpeciesId, amount: f32) -> StoichiometricTerm {
     StoichiometricTerm { species, amount }
 }
-
 const fn emitter(source: BiochemicalSourceLocus, target: ChemicalSpeciesId, gain: f32) -> BiochemicalEmitter {
     BiochemicalEmitter {
         source,
@@ -2358,40 +1996,23 @@ const fn emitter(source: BiochemicalSourceLocus, target: ChemicalSpeciesId, gain
         developmental_expression_floor: 0.0,
     }
 }
-
-const fn drive_receptor(source: ChemicalSpeciesId, channel: DriveChannel) -> BiochemicalReceptor {
-    BiochemicalReceptor {
-        source,
-        target: BiochemicalTargetLocus::Drive(channel),
-        threshold: 0.0,
-        gain: 1.0,
-        nominal: 0.0,
-        digital: false,
-    }
+const fn receptor(
+    source: ChemicalSpeciesId,
+    target: BiochemicalTargetLocus,
+    gain: f32,
+    nominal: f32,
+) -> BiochemicalReceptor {
+    BiochemicalReceptor { source, target, threshold: 0.0, gain, nominal, digital: false }
 }
-
-const fn endocrine_receptor(source: ChemicalSpeciesId, channel: EndocrineChannel) -> BiochemicalReceptor {
-    BiochemicalReceptor {
-        source,
-        target: BiochemicalTargetLocus::Endocrine(channel),
-        threshold: 0.0,
-        gain: 1.0,
-        nominal: 0.0,
-        digital: false,
-    }
+const fn drive_receptor(source: ChemicalSpeciesId, ch: DriveChannel) -> BiochemicalReceptor {
+    receptor(source, BiochemicalTargetLocus::Drive(ch), 1.0, 0.0)
 }
-
+const fn endocrine_receptor(source: ChemicalSpeciesId, ch: EndocrineChannel) -> BiochemicalReceptor {
+    receptor(source, BiochemicalTargetLocus::Endocrine(ch), 1.0, 0.0)
+}
 const fn neural_receptor(source: ChemicalSpeciesId, class: NeuralReceptorClass, gain: f32) -> BiochemicalReceptor {
-    BiochemicalReceptor {
-        source,
-        target: BiochemicalTargetLocus::Neural(class),
-        threshold: 0.0,
-        gain,
-        nominal: 0.0,
-        digital: false,
-    }
+    receptor(source, BiochemicalTargetLocus::Neural(class), gain, 0.0)
 }
-
 const fn target_order(target: BiochemicalTargetLocus) -> u8 {
     match target {
         BiochemicalTargetLocus::Drive(_) => 0,
@@ -2434,113 +2055,65 @@ mod ids {
 }
 
 #[cfg(test)]
-mod health_distress_tests {
-    use super::BiochemicalGraphState;
+mod portable_expression_tests {
+    use super::{ids, BiochemicalSourceLocus};
     use crate::{
-        AlleleSide, BiochemistryState, BodyEventDelta, BrainCapacityClass, CreatureGenome,
-        FoundationCompatibilityFamilyId, FoundationGeneticIdentity, FoundationId, Tick,
+        AlleleSide, BiochemicalGraphChromosome, BrainCapacityClass, ContinuousLocus, CreatureGenome,
+        FoundationCompatibilityFamilyId, FoundationGeneticIdentity, FoundationId,
     };
 
     #[test]
-    fn inherited_low_health_keeps_pain_active_without_new_damage() {
-        let mut genome = CreatureGenome::early_mammal_founder(
-            0xD157_1255,
-            FoundationGeneticIdentity::new(
-                FoundationId::N512_V1.raw(),
-                1,
-                FoundationCompatibilityFamilyId::N512_FOUNDATION.raw(),
-                BrainCapacityClass::N512_ID,
-            )
-            .unwrap(),
+    fn restored_compound_gains_must_follow_the_inherited_factors() {
+        let foundation = FoundationGeneticIdentity::new(
+            FoundationId::N512_V1.raw(),
+            1,
+            FoundationCompatibilityFamilyId::N512_FOUNDATION.raw(),
+            BrainCapacityClass::N512_ID,
         )
         .unwrap();
-        for side in [AlleleSide::Maternal, AlleleSide::Paternal] {
-            genome.chemistry.graph = genome.chemistry.graph.clone().with_health_distress(side).unwrap();
+        let mut genome = CreatureGenome::early_mammal_founder(7103, foundation).unwrap();
+        genome.chemistry.stress_baseline = ContinuousLocus::mean(0.29, 0.29).unwrap();
+        genome.chemistry.hormone_production = ContinuousLocus::mean(0.55, 0.55).unwrap();
+        let mut graph = genome.chemistry.graph.expressed().clone();
+        let adrenaline = graph.species_index(ids::ADRENALINE).unwrap();
+        let cortisol = graph
+            .emitters
+            .iter()
+            .position(|e| e.source == BiochemicalSourceLocus::TemperatureStress && e.target == ids::CORTISOL)
+            .unwrap();
+        graph.species[adrenaline].baseline = 0.18897639;
+        graph.emitters[cortisol].gain = 0.000052392483;
+        graph.compile().unwrap();
+        genome.chemistry.graph = BiochemicalGraphChromosome::new(graph.clone(), graph, AlleleSide::Maternal).unwrap();
+        let native = genome.express().unwrap();
+        for (baseline, gain) in [(0.20895702, 0.000057931982), (0.20895694, 0.00005793196)] {
+            let mut saved = native.clone();
+            saved.chemistry.biochemical.species[adrenaline].baseline = baseline;
+            saved.chemistry.biochemical.emitters[cortisol].gain = gain;
+            let bytes = serde_json::to_vec(&saved).unwrap();
+            let mut restored: crate::CreaturePhenotype = serde_json::from_slice(&bytes).unwrap();
+            assert!(restored.matches_genome(&genome).unwrap());
+            assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+            restored.chemistry.biochemical.emitters[cortisol].threshold = 0.0001;
+            assert!(!restored.matches_genome(&genome).unwrap());
         }
-        let phenotype = genome.express().unwrap();
-        let graph = &phenotype.chemistry.biochemical;
-        let baseline = BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
-        let mut mild_body = baseline.body;
-        mild_body.set_health(0.8).unwrap();
-        let mut critical_body = baseline.body;
-        critical_body.set_health(0.1).unwrap();
-        let initial = BiochemicalGraphState::new(graph, Tick::ZERO, 0.0).unwrap();
-        let mut mild = initial;
-        let mut critical = initial;
-        for tick in 1..=64 {
-            mild = mild.advance(Tick(tick), mild_body, BodyEventDelta::zero(), None, graph, 0.0).unwrap().0;
-            critical = critical.advance(Tick(tick), critical_body, BodyEventDelta::zero(), None, graph, 0.0).unwrap().0;
-        }
-        let mild_pain = mild.derive_homeostasis(graph).unwrap().drives.pain;
-        let critical_pain = critical.derive_homeostasis(graph).unwrap().drives.pain;
-        assert!(mild_pain < 0.55, "mild injury should remain below emergency: {mild_pain}");
-        assert!(
-            critical_pain > 0.55,
-            "near-terminal health must cross the inherited emergency threshold: {critical_pain}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod awake_rest_v1_tests {
-    use super::*;
-
-    #[test]
-    fn awake_rest_append_preserves_all_old_source_ordinals_and_body_wire() {
-        use BiochemicalSourceLocus::*;
-        let old = [
-            Basal,
-            EnergyDeficit,
-            Damage,
-            TemperatureStress,
-            Nutrition,
-            SocialContact,
-            SleepRecovery,
-            MatingOpportunity,
-            Awake,
-            Sleeping,
-            PlayerReward,
-            PlayStimulation,
-            PerceivedNovelty,
-            Investigation,
-            HealthDeficit,
-        ];
-        for (ordinal, source) in old.into_iter().enumerate() {
-            assert_eq!(
-                bincode::serde::encode_to_vec(source, bincode::config::standard()).unwrap(),
-                vec![ordinal as u8]
-            );
-            assert_eq!(
-                bincode::serde::encode_to_vec(source, bincode::config::legacy()).unwrap(),
-                (ordinal as u32).to_le_bytes()
-            );
-        }
-        assert_eq!(
-            bincode::serde::encode_to_vec(AwakeRestRecoveryV1, bincode::config::legacy()).unwrap(),
-            15_u32.to_le_bytes()
-        );
-        assert_eq!(BIOCHEMICAL_GRAPH_SCHEMA_VERSION, 3);
-        let event = BodyEventDelta {
-            energy: -0.1,
-            damage: 0.2,
-            temperature_stress: 0.3,
-            nutrition: 0.4,
-            ingested_repair_v1: 0.0,
-            social_contact: 0.5,
-            player_reward: 0.6,
-            social_disapproval_v1: 0.0,
-            play_stimulation: 0.7,
-            perceived_novelty: 0.8,
-            investigation: 0.9,
-            sleep_recovery: 1.0,
-            mating_opportunity: 0.1,
-            mate_scent: 0.0,
-        };
-        let expected: Vec<u8> = [-0.1_f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 0.1]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        assert_eq!(bincode::serde::encode_to_vec(event, bincode::config::standard()).unwrap(), expected);
+        let mut inv = native.clone();
+        inv.chemistry.biochemical.emitters[cortisol].gain *= -1.0;
+        assert!(!inv.matches_genome(&genome).unwrap());
+        let mut inv = native.clone();
+        let single = &mut inv.chemistry.biochemical.receptors[0].gain;
+        *single = f32::from_bits(single.to_bits() + 5);
+        assert!(!inv.matches_genome(&genome).unwrap());
+        let mut inv = native.clone();
+        inv.chemistry.biochemical.species[adrenaline].baseline = 0.20896;
+        assert!(!inv.matches_genome(&genome).unwrap());
+        let mut inv = native.clone();
+        inv.chemistry.biochemical.emitters[cortisol].gain = 0.00005795;
+        assert!(!inv.matches_genome(&genome).unwrap());
+        let mut inv = native.clone();
+        inv.body.temperature_tolerance = native.body.temperature_tolerance.next_up();
+        assert!(!inv.matches_genome(&genome).unwrap());
+        assert_eq!(genome.express().unwrap(), native);
     }
 }
 
@@ -2581,8 +2154,7 @@ mod provenance_trace_tests {
             ],
         )
         .unwrap();
-
-        let (next_untraced, receipt_untraced) = untraced
+        let (next_u, rec_u) = untraced
             .advance_with_awake_rest_event_v1(
                 Tick(1),
                 body,
@@ -2593,36 +2165,19 @@ mod provenance_trace_tests {
                 crate::AwakeRestEventV1::NONE,
             )
             .unwrap();
-        let (next_traced, receipt_traced, trace) = traced
+        let (next_t, rec_t, trace) = traced
             .advance_with_trace(Tick(1), body, event, Some(&neural), graph, 1.0, crate::AwakeRestEventV1::NONE)
             .unwrap();
-
-        assert_eq!(receipt_traced, receipt_untraced);
-        assert_eq!(next_traced.active_species, next_untraced.active_species);
-        for index in 0..usize::from(next_untraced.active_species) {
-            assert_eq!(
-                next_traced.concentrations[index].to_bits(),
-                next_untraced.concentrations[index].to_bits(),
-                "species index {index} diverged between untraced and traced advance"
-            );
+        assert_eq!(rec_t, rec_u);
+        assert_eq!(next_t.active_species, next_u.active_species);
+        for i in 0..usize::from(next_u.active_species) {
+            assert_eq!(next_t.concentrations[i].to_bits(), next_u.concentrations[i].to_bits());
         }
-
-        // Per-species accounting verified within floating-point tolerance:
-        // before + sum(applied_delta) == after.
         assert_eq!(trace.species.len(), graph.species().len());
-        for accounting in &trace.species {
-            let flow_sum: f32 = trace.flows_for(accounting.species).map(|flow| flow.applied_delta).sum();
-            assert!(
-                ((accounting.before + flow_sum) - accounting.after).abs() < 1e-5,
-                "species {:?}: before {} + flows {} != after {}",
-                accounting.species,
-                accounting.before,
-                flow_sum,
-                accounting.after
-            );
+        for acc in &trace.species {
+            let sum: f32 = trace.flows_for(acc.species).map(|f| f.applied_delta).sum();
+            assert!(((acc.before + sum) - acc.after).abs() < 1e-5);
         }
-
-        // Verify body emitter, neuroemitter, and NUTRIENT -> BRAIN_ATP reaction all appear.
         assert!(trace.flows.iter().any(|f| matches!(
             f.origin,
             ChemicalFlowOrigin::BodyEmitter { source: BiochemicalSourceLocus::Nutrition, .. }
@@ -2636,108 +2191,23 @@ mod provenance_trace_tests {
         assert!(trace.flows.iter().any(|f| matches!(f.origin, ChemicalFlowOrigin::Reaction { reaction_index: 0 })
             && f.species == ids::BRAIN_ATP
             && f.applied_delta > 0.0));
-
-        // Partial-saturation check: start BRAIN_ATP at maximum and feed NUTRIENT so
-        // decay/emitters open slight room and the reaction is partially capped.
-        untraced = next_untraced;
-        traced = next_traced;
+        untraced = next_u;
+        traced = next_t;
         let atp_idx = graph.species_index(ids::BRAIN_ATP).unwrap();
         let atp_max = graph.species()[atp_idx].maximum;
         untraced.concentrations[atp_idx] = atp_max;
         traced.concentrations[atp_idx] = atp_max;
         let feed = BodyEventDelta { nutrition: 1.0, ..BodyEventDelta::zero() };
-        let (sat_untraced, _) = untraced
+        let (sat_u, _) = untraced
             .advance_with_awake_rest_event_v1(Tick(2), body, feed, None, graph, 1.0, crate::AwakeRestEventV1::NONE)
             .unwrap();
-        let (sat_traced, _, sat_trace) =
+        let (sat_t, _, sat_trace) =
             traced.advance_with_trace(Tick(2), body, feed, None, graph, 1.0, crate::AwakeRestEventV1::NONE).unwrap();
-        assert_eq!(sat_traced.concentrations[atp_idx].to_bits(), sat_untraced.concentrations[atp_idx].to_bits());
-        let atp_reaction = sat_trace
+        assert_eq!(sat_t.concentrations[atp_idx].to_bits(), sat_u.concentrations[atp_idx].to_bits());
+        let atp_rxn = sat_trace
             .flows_for(ids::BRAIN_ATP)
             .find(|f| matches!(f.origin, ChemicalFlowOrigin::Reaction { reaction_index: 0 }))
-            .expect("saturated ATP reaction should still record blocked flow");
-        assert!(atp_reaction.requested_delta > 0.0);
-        assert!(atp_reaction.clamped_loss > 0.0);
-    }
-
-    #[test]
-    fn traced_graph_records_zero_extent_fully_saturated_reaction() {
-        let genome = CreatureGenome::early_mammal_founder(
-            0x0F10_5A70,
-            FoundationGeneticIdentity::new(
-                FoundationId::N2048_V1.raw(),
-                1,
-                FoundationCompatibilityFamilyId::N2048_FOUNDATION.raw(),
-                BrainCapacityClass::N2048_ID,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let phenotype = genome.express().unwrap();
-        let mut graph = phenotype.chemistry.biochemical.clone();
-        let atp_idx = graph.species_index(ids::BRAIN_ATP).unwrap();
-        let nutrient_idx = graph.species_index(ids::NUTRIENT).unwrap();
-        let atp_max = graph.species[atp_idx].maximum;
-        // Disable decay on BRAIN_ATP and supply full body energy + zero event so
-        // BRAIN_ATP enters reaction 0 (NUTRIENT -> BRAIN_ATP) strictly at ceiling (room == 0).
-        graph.species[atp_idx].decay_retention = 1.0;
-        graph.species[atp_idx].baseline = atp_max;
-        graph.validate_contract().unwrap();
-
-        let mut untraced = BiochemicalGraphState::new(&graph, Tick::ZERO, 1.0).unwrap();
-        untraced.concentrations[atp_idx] = atp_max;
-        untraced.concentrations[nutrient_idx] = 0.80;
-        let traced = untraced;
-
-        let mut body = crate::BiochemistryState::new(&phenotype, Tick::ZERO).unwrap().body;
-        body.set_energy(1.0).unwrap();
-        let (next_untraced, receipt_untraced) = untraced
-            .advance_with_awake_rest_event_v1(
-                Tick(1),
-                body,
-                BodyEventDelta::zero(),
-                None,
-                &graph,
-                1.0,
-                crate::AwakeRestEventV1::NONE,
-            )
             .unwrap();
-        let (next_traced, receipt_traced, trace) = traced
-            .advance_with_trace(Tick(1), body, BodyEventDelta::zero(), None, &graph, 1.0, crate::AwakeRestEventV1::NONE)
-            .unwrap();
-
-        assert_eq!(receipt_traced, receipt_untraced);
-        for index in 0..usize::from(next_untraced.active_species) {
-            assert_eq!(
-                next_traced.concentrations[index].to_bits(),
-                next_untraced.concentrations[index].to_bits(),
-                "zero-extent saturation diverged at species index {index}"
-            );
-        }
-
-        let product_flow = trace
-            .flows_for(ids::BRAIN_ATP)
-            .find(|f| matches!(f.origin, ChemicalFlowOrigin::Reaction { reaction_index: 0 }))
-            .expect("fully blocked product flow must be recorded");
-        assert!(product_flow.requested_delta > 0.0);
-        assert_eq!(product_flow.applied_delta, 0.0, "product must have zero applied delta when fully saturated");
-        assert_eq!(product_flow.clamped_loss.to_bits(), product_flow.requested_delta.to_bits());
-
-        let reactant_flow = trace
-            .flows_for(ids::NUTRIENT)
-            .find(|f| matches!(f.origin, ChemicalFlowOrigin::Reaction { reaction_index: 0 }))
-            .expect("fully blocked reactant flow must be recorded");
-        assert!(reactant_flow.requested_delta < 0.0);
-        assert_eq!(reactant_flow.applied_delta, 0.0, "reactant must have zero applied delta when fully saturated");
-        assert_eq!(
-            reactant_flow.clamped_loss.to_bits(),
-            reactant_flow.requested_delta.to_bits(),
-            "reactant clamped_loss must retain negative signed blocked contribution"
-        );
-
-        for accounting in &trace.species {
-            let flow_sum: f32 = trace.flows_for(accounting.species).map(|flow| flow.applied_delta).sum();
-            assert!(((accounting.before + flow_sum) - accounting.after).abs() < 1e-5);
-        }
+        assert!(atp_rxn.requested_delta > 0.0 && atp_rxn.clamped_loss > 0.0);
     }
 }

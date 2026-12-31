@@ -6,8 +6,9 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    BrainGenome, CanonicalDigestBuilder, DevelopmentState, FoundationSectionPolicy, LifetimePlasticityBand,
-    N2048FoundationLayoutV1, PlasticityReceptorProfile, ScaffoldContractError, SchemaKind, SchemaVersions, Validate,
+    reject_if, BrainGenome, CanonicalDigestBuilder, ContractError, ContractError::PhenotypeCompile, ContractResult,
+    DevelopmentState, FoundationSectionPolicy, LifetimePlasticityBand, N2048FoundationLayoutV1,
+    PlasticityReceptorProfile, SchemaKind, SchemaVersions, Validate,
 };
 
 use super::{BrainCapacityClass, BrainPhenotype, CompiledProjection, CompiledSynapse, CompiledSynapseKind};
@@ -33,15 +34,17 @@ struct ReplayCaptureCandidate {
     global_synapse_id: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct PlasticityReceptorPlan {
-    eligibility_decay: f32,
-    learning_rate: f32,
-    sleep_replay_rate: f32,
-    normalization_rate: f32,
-    receptor_profile: PlasticityReceptorProfile,
-    fast_weight_min: f32,
-    fast_weight_max: f32,
+validated_record! {
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+    pub struct PlasticityReceptorPlan {
+        eligibility_decay: f32,
+        learning_rate: f32,
+        sleep_replay_rate: f32,
+        normalization_rate: f32,
+        receptor_profile: PlasticityReceptorProfile,
+        fast_weight_min: f32,
+        fast_weight_max: f32,
+    } => validate_contract
 }
 
 impl PlasticityReceptorPlan {
@@ -54,7 +57,7 @@ impl PlasticityReceptorPlan {
         receptor_profile: PlasticityReceptorProfile,
         fast_weight_min: f32,
         fast_weight_max: f32,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         let value = Self {
             eligibility_decay,
             learning_rate,
@@ -68,11 +71,8 @@ impl PlasticityReceptorPlan {
         Ok(value)
     }
     copy_getters! {
-        eligibility_decay: f32,
-        learning_rate: f32,
-        sleep_replay_rate: f32,
-        normalization_rate: f32,
-        receptor_profile: PlasticityReceptorProfile,
+        eligibility_decay: f32, learning_rate: f32, sleep_replay_rate: f32,
+        normalization_rate: f32, receptor_profile: PlasticityReceptorProfile,
     }
     pub const fn fast_weight_bounds(&self) -> (f32, f32) {
         (self.fast_weight_min, self.fast_weight_max)
@@ -80,69 +80,35 @@ impl PlasticityReceptorPlan {
     pub const fn is_delta_enabled(&self) -> bool {
         self.learning_rate != 0.0 || self.normalization_rate != 0.0 || self.sleep_replay_rate != 0.0
     }
-    pub(super) fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        let values = [
-            self.eligibility_decay,
-            self.learning_rate,
-            self.sleep_replay_rate,
-            self.normalization_rate,
-            self.fast_weight_min,
-            self.fast_weight_max,
-        ];
-        if values.into_iter().any(|value| !value.is_finite()) {
-            return Err(ScaffoldContractError::NonFiniteFloat);
-        }
-        if !(0.0..=1.0).contains(&self.eligibility_decay)
-            || !(0.0..=1.0).contains(&self.learning_rate)
-            || !(0.0..=1.0).contains(&self.sleep_replay_rate)
-            || !(0.0..=1.0).contains(&self.normalization_rate)
-            || !(-8.0..=8.0).contains(&self.fast_weight_min)
-            || !(-8.0..=8.0).contains(&self.fast_weight_max)
-            || self.fast_weight_min >= self.fast_weight_max
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
-    }
-    fn write_canonical(&self, digest: &mut CanonicalDigestBuilder) -> Result<(), ScaffoldContractError> {
-        digest.write_f32(self.eligibility_decay)?;
-        digest.write_f32(self.learning_rate)?;
-        digest.write_f32(self.sleep_replay_rate)?;
-        digest.write_f32(self.normalization_rate)?;
-        for weight in self.receptor_profile.weights() {
-            digest.write_f32(*weight)?;
-        }
-        digest.write_f32(self.fast_weight_min)?;
-        digest.write_f32(self.fast_weight_max)
-    }
-}
-
-impl<'de> Deserialize<'de> for PlasticityReceptorPlan {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct Wire {
-            eligibility_decay: f32,
-            learning_rate: f32,
-            sleep_replay_rate: f32,
-            normalization_rate: f32,
-            receptor_profile: PlasticityReceptorProfile,
-            fast_weight_min: f32,
-            fast_weight_max: f32,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        Self::try_new(
-            wire.eligibility_decay,
-            wire.learning_rate,
-            wire.sleep_replay_rate,
-            wire.normalization_rate,
-            wire.receptor_profile,
-            wire.fast_weight_min,
-            wire.fast_weight_max,
+    pub(super) fn validate_contract(&self) -> ContractResult<()> {
+        bail_if!(
+            [
+                self.eligibility_decay,
+                self.learning_rate,
+                self.sleep_replay_rate,
+                self.normalization_rate,
+                self.fast_weight_min,
+                self.fast_weight_max,
+            ]
+            .into_iter()
+            .any(|v| !v.is_finite()),
+            ContractError::NonFiniteFloat
+        );
+        reject_if(
+            !(0.0..=1.0).contains(&self.eligibility_decay)
+                || !(0.0..=1.0).contains(&self.learning_rate)
+                || !(0.0..=1.0).contains(&self.sleep_replay_rate)
+                || !(0.0..=1.0).contains(&self.normalization_rate)
+                || !(-8.0..=8.0).contains(&self.fast_weight_min)
+                || !(-8.0..=8.0).contains(&self.fast_weight_max)
+                || self.fast_weight_min >= self.fast_weight_max,
+            ContractError::ScalarOutOfRange,
         )
-        .map_err(D::Error::custom)
+    }
+    fn write_canonical(&self, d: &mut CanonicalDigestBuilder) -> ContractResult<()> {
+        d.write_f32s(&[self.eligibility_decay, self.learning_rate, self.sleep_replay_rate, self.normalization_rate])?;
+        d.write_f32s(self.receptor_profile.weights())?;
+        d.write_f32s(&[self.fast_weight_min, self.fast_weight_max])
     }
 }
 
@@ -164,7 +130,7 @@ impl ReplayCapturePlan {
         samples_per_event: u16,
         event_capacity: u32,
         sample_capacity: u32,
-    ) -> Result<Self, ScaffoldContractError> {
+    ) -> ContractResult<Self> {
         let mut value = Self {
             schema_version: SchemaVersions::CURRENT.learning.raw(),
             global_synapse_ids,
@@ -177,80 +143,57 @@ impl ReplayCapturePlan {
         value.canonical_digest = value.recompute_digest();
         Ok(value)
     }
-    pub const fn schema_version(&self) -> u16 {
-        self.schema_version
-    }
-    pub fn global_synapse_ids(&self) -> &[u32] {
-        &self.global_synapse_ids
-    }
     copy_getters! {
-        samples_per_event: u16,
-        event_capacity: u32,
-        sample_capacity: u32,
-        canonical_digest: [u64; 4],
+        schema_version: u16, samples_per_event: u16, event_capacity: u32,
+        sample_capacity: u32, canonical_digest: [u64; 4],
     }
-    pub fn validate_against(
-        &self,
-        phenotype: &BrainPhenotype,
-        capacity: &BrainCapacityClass,
-    ) -> Result<(), ScaffoldContractError> {
+    slice_getters! { global_synapse_ids: &[u32] }
+    pub fn validate_against(&self, phenotype: &BrainPhenotype, capacity: &BrainCapacityClass) -> ContractResult<()> {
         self.validate_local()?;
         capacity.validate_contract()?;
-        if phenotype.brain_class_id() != capacity.id()
-            || self.event_capacity > capacity.execution().max_replay_events()
-            || self.sample_capacity > capacity.execution().max_replay_eligibility_samples()
-            || self.global_synapse_ids.len() as u32 != phenotype.budgets().global.replay_capture_synapse_count
-            || self.global_synapse_ids.iter().any(|id| {
-                phenotype
-                    .synapses()
-                    .get(*id as usize)
-                    .and_then(|synapse| phenotype.plasticity_receptors().get(usize::from(synapse.receptor_index())))
-                    .is_none_or(|receptor| !receptor.is_delta_enabled())
-            })
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+        reject_if(
+            phenotype.brain_class_id() != capacity.id()
+                || self.event_capacity > capacity.execution().max_replay_events()
+                || self.sample_capacity > capacity.execution().max_replay_eligibility_samples()
+                || self.global_synapse_ids.len() as u32 != phenotype.budgets().global.replay_capture_synapse_count
+                || self.global_synapse_ids.iter().any(|id| {
+                    phenotype
+                        .synapses()
+                        .get(*id as usize)
+                        .and_then(|synapse| phenotype.plasticity_receptors().get(usize::from(synapse.receptor_index())))
+                        .is_none_or(|receptor| !receptor.is_delta_enabled())
+                }),
+            PhenotypeCompile,
+        )
     }
-    pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    pub fn validate_contract(&self) -> ContractResult<()> {
         self.validate_local()
     }
-    fn validate_shape(&self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != SchemaVersions::CURRENT.learning.raw()
-            || self.global_synapse_ids.is_empty()
-            || self.global_synapse_ids.len() > MAX_REPLAY_CAPTURE_SYNAPSES as usize
-            || self.global_synapse_ids.windows(2).any(|pair| pair[0] >= pair[1])
-            || usize::from(self.samples_per_event) != self.global_synapse_ids.len()
-            || self.event_capacity == 0
-            || self.event_capacity > 65_536
-            || self.sample_capacity
-                != self
-                    .event_capacity
-                    .checked_mul(u32::from(self.samples_per_event))
-                    .ok_or(ScaffoldContractError::PhenotypeCompile)?
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+    fn validate_shape(&self) -> ContractResult<()> {
+        reject_if(
+            self.schema_version != SchemaVersions::CURRENT.learning.raw()
+                || self.global_synapse_ids.is_empty()
+                || self.global_synapse_ids.len() > MAX_REPLAY_CAPTURE_SYNAPSES as usize
+                || self.global_synapse_ids.windows(2).any(|pair| pair[0] >= pair[1])
+                || usize::from(self.samples_per_event) != self.global_synapse_ids.len()
+                || self.event_capacity == 0
+                || self.event_capacity > 65_536
+                || self.sample_capacity
+                    != self.event_capacity.checked_mul(u32::from(self.samples_per_event)).ok_or(PhenotypeCompile)?,
+            PhenotypeCompile,
+        )
     }
-    fn validate_local(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_local(&self) -> ContractResult<()> {
         self.validate_shape()?;
-        if self.canonical_digest != self.recompute_digest() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+        reject_if(self.canonical_digest != self.recompute_digest(), PhenotypeCompile)
     }
     fn recompute_digest(&self) -> [u64; 4] {
-        let mut digest = CanonicalDigestBuilder::new(REPLAY_CAPTURE_DOMAIN);
-        digest.write_u16(self.schema_version);
-        digest.write_sequence_len(self.global_synapse_ids.len());
-        for id in &self.global_synapse_ids {
-            digest.write_u32(*id);
-        }
-        digest.write_u16(self.samples_per_event);
-        digest.write_u32(self.event_capacity);
-        digest.write_u32(self.sample_capacity);
-        digest.finish256()
+        let mut d = CanonicalDigestBuilder::new(REPLAY_CAPTURE_DOMAIN);
+        d.write_u16(self.schema_version);
+        d.write_u32_seq(&self.global_synapse_ids);
+        d.write_u16(self.samples_per_event);
+        d.write_u32s(&[self.event_capacity, self.sample_capacity]);
+        d.finish256()
     }
 }
 
@@ -268,11 +211,7 @@ validated_record! {
 }
 
 impl SleepConsolidationPlan {
-    pub fn try_new_v1(
-        staging_rate: f32,
-        weight_limit: f32,
-        fast_decay_rate: f32,
-    ) -> Result<Self, ScaffoldContractError> {
+    pub fn try_new_v1(staging_rate: f32, weight_limit: f32, fast_decay_rate: f32) -> ContractResult<Self> {
         let mut value = Self {
             schema_version: SchemaVersions::CURRENT.sleep_consolidation.raw(),
             staging_rate,
@@ -295,38 +234,31 @@ impl SleepConsolidationPlan {
         replay_consume_policy_raw: u16,
         canonical_digest: [u64; 4],
     }
-    pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
+    pub fn validate_contract(&self) -> ContractResult<()> {
         self.validate_fields()?;
-        if self.canonical_digest != self.recompute_digest()? {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
+        reject_if(self.canonical_digest != self.recompute_digest()?, PhenotypeCompile)
     }
-    fn validate_fields(&self) -> Result<(), ScaffoldContractError> {
+    fn validate_fields(&self) -> ContractResult<()> {
         crate::require_current_version(SchemaKind::SleepConsolidation, self.schema_version)?;
         if ![self.staging_rate, self.weight_limit, self.fast_decay_rate].into_iter().all(f32::is_finite) {
-            return Err(ScaffoldContractError::NonFiniteFloat);
+            return Err(ContractError::NonFiniteFloat);
         }
-        if !(0.0..=1.0).contains(&self.staging_rate)
-            || !(0.0..=8.0).contains(&self.weight_limit)
-            || self.weight_limit == 0.0
-            || !(0.0..=1.0).contains(&self.fast_decay_rate)
-            || self.eligibility_reset_policy_raw != 1
-            || self.replay_consume_policy_raw != 1
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
-        Ok(())
+        reject_if(
+            !(0.0..=1.0).contains(&self.staging_rate)
+                || !(0.0..=8.0).contains(&self.weight_limit)
+                || self.weight_limit == 0.0
+                || !(0.0..=1.0).contains(&self.fast_decay_rate)
+                || self.eligibility_reset_policy_raw != 1
+                || self.replay_consume_policy_raw != 1,
+            ContractError::ScalarOutOfRange,
+        )
     }
-    fn recompute_digest(&self) -> Result<[u64; 4], ScaffoldContractError> {
-        let mut digest = CanonicalDigestBuilder::new(SLEEP_PLAN_DOMAIN);
-        digest.write_u16(self.schema_version);
-        digest.write_f32(self.staging_rate)?;
-        digest.write_f32(self.weight_limit)?;
-        digest.write_f32(self.fast_decay_rate)?;
-        digest.write_u16(self.eligibility_reset_policy_raw);
-        digest.write_u16(self.replay_consume_policy_raw);
-        Ok(digest.finish256())
+    fn recompute_digest(&self) -> ContractResult<[u64; 4]> {
+        let mut d = CanonicalDigestBuilder::new(SLEEP_PLAN_DOMAIN);
+        d.write_u16(self.schema_version);
+        d.write_f32s(&[self.staging_rate, self.weight_limit, self.fast_decay_rate])?;
+        d.write_u16s(&[self.eligibility_reset_policy_raw, self.replay_consume_policy_raw]);
+        Ok(d.finish256())
     }
 }
 
@@ -343,7 +275,7 @@ pub(super) fn compile_learning_plans(
     capacity: &BrainCapacityClass,
     projections: &[CompiledProjection],
     synapses: &mut [CompiledSynapse],
-) -> Result<CompiledLearningPlans, ScaffoldContractError> {
+) -> ContractResult<CompiledLearningPlans> {
     genome.plasticity_parameters().validate_contract()?;
     let parameters = genome.plasticity_parameters();
     let (fast_min, fast_max) = parameters.fast_bounds();
@@ -368,7 +300,7 @@ pub(super) fn compile_learning_plans(
     let mut replay_candidates = Vec::new();
     for projection in projections {
         let (start, len) = projection.synapse_range();
-        let end = start.checked_add(len).ok_or(ScaffoldContractError::PhenotypeCompile)?;
+        let end = start.checked_add(len).ok_or(PhenotypeCompile)?;
         let section_policy = n2048_section_policy(capacity, projection);
         let developmental_multiplier = critical_period_multiplier(development, projection);
         for (local, synapse) in synapses[start as usize..end as usize].iter_mut().enumerate() {
@@ -402,10 +334,10 @@ pub(super) fn compile_learning_plans(
                 )?
             };
             let receptor_index = if let Some(index) = receptors.iter().position(|row| *row == receptor) {
-                u16::try_from(index).map_err(|_| ScaffoldContractError::PhenotypeCompile)?
+                u16::try_from(index).map_err(|_| PhenotypeCompile)?
             } else {
                 receptors.push(receptor);
-                u16::try_from(receptors.len() - 1).map_err(|_| ScaffoldContractError::PhenotypeCompile)?
+                u16::try_from(receptors.len() - 1).map_err(|_| PhenotypeCompile)?
             };
             synapse.set_receptor_index(receptor_index);
             if receptor.is_delta_enabled() {
@@ -420,15 +352,11 @@ pub(super) fn compile_learning_plans(
         }
     }
     let event_capacity = capacity.execution().max_replay_events();
-    let max_per_event = capacity
-        .execution()
-        .max_replay_eligibility_samples()
-        .checked_div(event_capacity)
-        .ok_or(ScaffoldContractError::PhenotypeCompile)? as usize;
+    let max_per_event =
+        capacity.execution().max_replay_eligibility_samples().checked_div(event_capacity).ok_or(PhenotypeCompile)?
+            as usize;
     let capture_count = replay_candidates.len().min(MAX_REPLAY_CAPTURE_SYNAPSES as usize).min(max_per_event);
-    if capture_count == 0 {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
+    bail_if!(capture_count == 0, PhenotypeCompile);
     let mut capture_buckets = BTreeMap::<ReplayCaptureGroup, Vec<_>>::new();
     for candidate in replay_candidates {
         capture_buckets.entry(candidate.group).or_default().push(candidate);
@@ -451,15 +379,12 @@ pub(super) fn compile_learning_plans(
                 }
             }
         }
-        if !added {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
+        bail_if!(!added, PhenotypeCompile);
         depth += 1;
     }
     capture_ids.sort_unstable();
-    let samples_per_event = u16::try_from(capture_ids.len()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
-    let sample_capacity =
-        event_capacity.checked_mul(u32::from(samples_per_event)).ok_or(ScaffoldContractError::PhenotypeCompile)?;
+    let samples_per_event = u16::try_from(capture_ids.len()).map_err(|_| PhenotypeCompile)?;
+    let sample_capacity = event_capacity.checked_mul(u32::from(samples_per_event)).ok_or(PhenotypeCompile)?;
     let replay = ReplayCapturePlan::try_new(capture_ids, samples_per_event, event_capacity, sample_capacity)?;
     let sleep = SleepConsolidationPlan::try_new_v1(
         parameters.sleep_staging_rate(),
@@ -561,66 +486,13 @@ pub(super) fn compute_plasticity_plan_digest(
     receptors: &[PlasticityReceptorPlan],
     replay: &ReplayCapturePlan,
     sleep: &SleepConsolidationPlan,
-) -> Result<[u64; 4], ScaffoldContractError> {
-    let mut digest = CanonicalDigestBuilder::new(PLASTICITY_PLAN_DOMAIN);
-    digest.write_sequence_len(receptors.len());
-    for receptor in receptors {
-        receptor.validate_contract()?;
-        receptor.write_canonical(&mut digest)?;
-    }
-    for word in replay.canonical_digest() {
-        digest.write_u64(word);
-    }
-    for word in sleep.canonical_digest() {
-        digest.write_u64(word);
-    }
-    Ok(digest.finish256())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn founder_choice_readouts_use_signed_consequences_without_removing_predictive_recurrence() {
-        let capacity = BrainCapacityClass::n2048();
-        let genome = BrainGenome::scaffold(0x5A7E_0004, capacity.id());
-        let development =
-            DevelopmentState::new(genome.id, crate::Tick::ZERO, crate::NormalizedScalar::new(1.0).unwrap());
-        let phenotype = super::super::PhenotypeCompiler::compile_testing_procedural_baseline(
-            &genome,
-            &capacity,
-            &development,
-            crate::SensorProfile::GroundedTerrainVisionV1,
-        )
-        .unwrap();
-        let signed = crate::ActionCandidateCreditProfileV1::SignedChoiceReadouts.receptor_profile();
-        let surprise_with_injury =
-            crate::NeuromodulatoryFrame::try_new([1.0, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
-        assert!(signed.project(&surprise_with_injury).unwrap() < 0.0);
-        assert!(genome.plasticity_parameters().receptor_profile().project(&surprise_with_injury).unwrap() > 0.0);
-        let mut choice_count = 0;
-        for synapse in phenotype.synapses() {
-            let receptor = phenotype.plasticity_receptors()[usize::from(synapse.receptor_index())];
-            match synapse.kind() {
-                CompiledSynapseKind::Decoder(c)
-                    if matches!(
-                        c.head(),
-                        super::super::DecoderHeadKind::ActionCandidate | super::super::DecoderHeadKind::MemoryContext
-                    ) =>
-                {
-                    assert_eq!(receptor.receptor_profile(), signed);
-                    choice_count += 1;
-                }
-                CompiledSynapseKind::Recurrent => {
-                    assert_eq!(receptor.receptor_profile(), genome.plasticity_parameters().receptor_profile());
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(choice_count, 3_072 + 4_096);
-        let wire = serde_json::to_vec(&genome).unwrap();
-        let restored: BrainGenome = serde_json::from_slice(&wire).unwrap();
-        assert_eq!(restored.plasticity_parameters(), genome.plasticity_parameters());
-    }
+) -> ContractResult<[u64; 4]> {
+    let mut d = CanonicalDigestBuilder::new(PLASTICITY_PLAN_DOMAIN);
+    d.try_write_seq(receptors, |d, r| {
+        r.validate_contract()?;
+        r.write_canonical(d)
+    })?;
+    d.write_u64s(&replay.canonical_digest());
+    d.write_u64s(&sleep.canonical_digest());
+    Ok(d.finish256())
 }

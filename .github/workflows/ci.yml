@@ -152,12 +152,26 @@ jobs:
           $files = powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_production_voxel.ps1 -DryRun
           if ($LASTEXITCODE -ne 0) { throw 'Package preflight failed' }
           foreach ($file in @(
+            'Play Qualia.cmd',
+            'README_PACKAGE.md',
             'crates/alife_game_app/assets/landscape/island-v2/first-light.png',
-            'crates/alife_game_app/assets/creatures/hearthling/hearthling.glb',
-            'crates/alife_game_app/assets/shaders/hearthling_fur.wesl',
+            'crates/alife_game_app/assets/landscape/island-v2/props/studio.glb',
+            'crates/alife_game_app/assets/landscape/island-v2/props/egg_incubator_cradle.glb',
+            'crates/alife_game_app/assets/shaders/living_clay.wesl',
+            'crates/bevy_ferracotta/src/editor/fonts/FiraSans-License.txt',
+            'crates/ferracotta/assets/creatures/Nova.png',
             'crates/alife_gpu_backend/shaders/closed_loop_abi.wgsl'
           )) {
             if ($files -cnotcontains "Would copy file: $file") { throw "Package omits $file" }
+          }
+          $runner = 'scripts/run_windows_production_voxel_package.ps1'
+          $new = powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -DryRun -NewGame -Seed 240824 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $new -notmatch '--new-game --seed 240824' -or $new -match '--population|--founder') {
+            throw "Unexpected default Island command $new"
+          }
+          $resume = powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -DryRun -ResumeSeed 240824 -RunMode headless-max -UiSettings 'test space/ux.json' | Out-String
+          if ($LASTEXITCODE -ne 0 -or $resume -notmatch '--resume-seed 240824' -or $resume -notmatch '--run-mode headless-max' -or $resume -match '--new-game|--population|--founder') {
+            throw "Unexpected resume command $resume"
           }
       - name: Decode and reject zstd KTX2 through the production Bevy image path
         run: cargo test --locked -p alife_game_app --features production-voxel-frontend --test bevy_texture_decode
@@ -173,50 +187,6 @@ jobs:
         run: python3 scripts/test_hearthling_skin_bounds.py
       - name: Strict production frontend library and test Clippy
         run: cargo clippy --locked -p alife_game_app --features production-voxel-frontend --lib --tests -- -D warnings
-
-  training-continuity:
-    name: Training checkpoint continuity
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Install workspace Rust toolchain
-        run: rustup toolchain install --no-self-update
-      - name: Check training CLI
-        run: cargo check --locked -p alife_game_app --features foundation-training --bin train_n2048_care
-      - name: Strict foundation-training Clippy
-        run: cargo clippy --locked -p alife_game_app --features foundation-training --all-targets -- -D warnings
-      - name: Adaptive game exploration shader and host CPU contracts
-        run: cargo test --locked -p alife_gpu_backend --all-targets --features training-rollout
-      - name: Foundation founder refresh and continuation CPU tests
-        run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::founder_refresh_tests::'
-      - name: Group-50 native admission and replay CPU contracts
-        run: 'cargo test --locked -p alife_game_app --features foundation-training --lib foundation_training_cycle::group::'
-      - name: Compile opt-in residual critic hardware fixture
-        run: cargo check --locked -p alife_training --features gpu-tests --lib --tests
-      - name: Compile opt-in training hardware fixtures
-        run: cargo check --locked -p alife_game_app --features foundation-training,gpu-tests --all-targets
-      - name: Exact cached replay compiler private-state and RAM admission contracts
-        run: |
-          cargo test --locked -p alife_training --features receipt-lineage --lib backend_handoff::tests -- --test-threads=1
-          cargo test --locked -p alife_training --features receipt-lineage --lib trainer::tests -- --test-threads=1
-
-  training-output-preservation:
-    name: Training output preservation
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Install workspace Rust toolchain
-        run: rustup toolchain install --no-self-update
-      - name: Check training CLI
-        run: cargo check --locked -p alife_game_app --features foundation-training --bin train_n2048_care
 
   rust:
     name: Rust workspace validation

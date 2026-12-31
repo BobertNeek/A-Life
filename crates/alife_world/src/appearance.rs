@@ -3,7 +3,7 @@
 //! The production renderer may project these small integer genes into meshes,
 //! colors, and markings, but this module stays Bevy- and renderer-free.
 
-use alife_core::{GenomeId, OrganismId, ScaffoldContractError};
+use alife_core::{ContractError, GenomeId, OrganismId};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 
 pub const CREATURE_APPEARANCE_SCHEMA_VERSION: u16 = 2;
@@ -59,9 +59,9 @@ pub struct CreaturePartFamilyId(pub u16);
 
 impl CreaturePartFamilyId {
     pub const INVALID: Self = Self(u16::MAX);
-    pub const fn validate(self) -> Result<(), ScaffoldContractError> {
+    pub const fn validate(self) -> alife_core::ContractResult<()> {
         if self.0 == Self::INVALID.0 {
-            Err(ScaffoldContractError::InvalidId)
+            Err(ContractError::InvalidId)
         } else {
             Ok(())
         }
@@ -103,7 +103,7 @@ impl CreaturePartSources {
             (CreaturePartSlotKey::Tail, self.tail),
         ]
     }
-    pub fn validate(self) -> Result<(), ScaffoldContractError> {
+    pub fn validate(self) -> alife_core::ContractResult<()> {
         for (_, family) in self.iter_slots() {
             family.validate()?;
         }
@@ -225,8 +225,7 @@ impl Default for CreatureAppearanceGenome {
 
 impl CreatureAppearanceGenome {
     pub fn sex(self) -> AppearanceSex {
-        // Old saves have no sex marker. Use their immutable cosmetic genes,
-        // preserving the original bytes when a legacy creature is saved again.
+        // When the marker is absent, use the immutable cosmetic genes.
         self.birth_sex.unwrap_or_else(|| {
             AppearanceSex::at_conception(u64::from(u32::from_le_bytes([
                 self.ear_muzzle_trait,
@@ -311,20 +310,20 @@ impl CreatureAppearanceGenome {
             birth_sex: Some(AppearanceSex::at_conception(mutation_seed)),
         }
     }
-    pub fn validate(self) -> Result<(), ScaffoldContractError> {
-        if self.schema_version != CREATURE_APPEARANCE_SCHEMA_VERSION
-            || self.species_archetype >= CREATURE_APPEARANCE_SPECIES_COUNT
-            || self.palette_family >= CREATURE_APPEARANCE_GENE_BUCKETS
-            || self.fur_pattern >= CREATURE_APPEARANCE_GENE_BUCKETS
-            || self.marking_density >= CREATURE_APPEARANCE_GENE_BUCKETS
-            || self.accessory_trait >= CREATURE_APPEARANCE_GENE_BUCKETS
-            || self.ear_muzzle_trait >= CREATURE_APPEARANCE_GENE_BUCKETS
-            || self.tail_trait >= CREATURE_APPEARANCE_GENE_BUCKETS
-            || self.body_mass_trait >= CREATURE_APPEARANCE_GENE_BUCKETS
-            || !self.bipedal_caveman_furry
-        {
-            return Err(ScaffoldContractError::ScalarOutOfRange);
-        }
+    pub fn validate(self) -> alife_core::ContractResult<()> {
+        bail_if!(
+            self.schema_version != CREATURE_APPEARANCE_SCHEMA_VERSION
+                || self.species_archetype >= CREATURE_APPEARANCE_SPECIES_COUNT
+                || self.palette_family >= CREATURE_APPEARANCE_GENE_BUCKETS
+                || self.fur_pattern >= CREATURE_APPEARANCE_GENE_BUCKETS
+                || self.marking_density >= CREATURE_APPEARANCE_GENE_BUCKETS
+                || self.accessory_trait >= CREATURE_APPEARANCE_GENE_BUCKETS
+                || self.ear_muzzle_trait >= CREATURE_APPEARANCE_GENE_BUCKETS
+                || self.tail_trait >= CREATURE_APPEARANCE_GENE_BUCKETS
+                || self.body_mass_trait >= CREATURE_APPEARANCE_GENE_BUCKETS
+                || !self.bipedal_caveman_furry,
+            ContractError::ScalarOutOfRange
+        );
         self.part_sources.validate()?;
         Ok(())
     }

@@ -4,6 +4,9 @@ use alife_core::Vec3f;
 use serde::Deserialize;
 use std::sync::OnceLock;
 
+/// Shared by the body, station clearance, hand grip and the awakening mesh.
+pub const CLAY_BALL_RADIUS: f32 = 0.18;
+
 #[derive(Debug, Deserialize)]
 pub struct IslandPlacement {
     pub id: String,
@@ -38,6 +41,16 @@ impl IslandPlacement {
             "honey_melon_vine" => Some(FoodVariety::HoneyMelon),
             _ => None,
         }
+    }
+    pub(crate) fn food_drop(&self) -> Option<(FoodVariety, Vec3f)> {
+        let mut at = self.at();
+        if let Some(food) = self.food() {
+            return Some((food, at));
+        }
+        let food = self.growing_food()?;
+        at.x += 0.6 * self.yaw.cos();
+        at.z += 0.6 * self.yaw.sin();
+        Some((food, at))
     }
     pub fn care(&self) -> Option<IslandCareKind> {
         IslandCareKind::from_asset(&self.kind)

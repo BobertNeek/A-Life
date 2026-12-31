@@ -1,19 +1,24 @@
-//! The satchel is a projection of the island's stored objects. A slot refers
-//! to an entity ID, never to an index that could change on a save or a load.
+//! The satchel is a projection of the island's stored objects keyed by entity ID.
 use super::*;
 use crate::player_settings::GameAction;
 
 const SLOTS: usize = 6;
 const GAP: f32 = 9.;
-const INTRO: &str = "Drag food, tools, toys or clay balls onto the satchel.";
+const PANEL_PAD: f32 = 12.;
+const PANEL_BORDER: f32 = 1.5;
+const CELL_HEIGHT: f32 = 58.;
+const CELL_GAP: f32 = 6.;
 const EMPTY: &str = "Stored clay balls wait here without awakening.";
 
 #[derive(Default)]
 pub(super) struct Drawer {
     pub open: bool,
     page: usize,
+    per_page: usize,
+    reveal: Option<WorldEntityId>,
     message: Option<&'static str>,
     reader: MessageCursor<ActionRequest>,
+    pub(super) taken: Option<(WorldEntityId, &'static str)>,
 }
 
 #[derive(Component)]
@@ -38,7 +43,7 @@ struct Info(usize);
 struct Icon(usize);
 #[derive(Component)]
 struct Swatch(usize, usize);
-#[derive(Component, Clone, Copy, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 enum Button {
     Bag,
     Close,
@@ -56,14 +61,81 @@ pub(super) struct Event {
 struct Entry {
     id: WorldEntityId,
     label: String,
-    detail: &'static str,
+    detail: String,
     icon: Handle<Image>,
     colours: Option<[[u8; 3]; 3]>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    width: f32,
+    columns: usize,
+    rows: usize,
+    cell_width: f32,
+}
+
+struct Page {
+    count: usize,
+    index: usize,
+    total: usize,
+    visible: Vec<Entry>,
+}
+
+fn panel_layout(world: &mut World, dock: Vec2) -> Layout {
+    let viewport = menu::ui_layout_size(world);
+    let safe_bottom = dock_bottom(world, viewport);
+    let width = (dock.x - 4.).min(482.);
+    let columns = if width < 430. { 1 } else { 2 };
+    let chars_per_line = ((width - 2. * (PANEL_PAD + PANEL_BORDER)).max(1.) / 8.5).floor().max(1.) as usize;
+    let chrome =
+        2. * (PANEL_BORDER + PANEL_PAD) + 27. + 2. * GAP + 57_usize.div_ceil(chars_per_line).max(2) as f32 * 18.;
+    let available = viewport.y - (safe_bottom + 1.5 + dock.y + GAP) - safe_bottom;
+    let rows = ((available - chrome + CELL_GAP) / (CELL_HEIGHT + CELL_GAP)).floor().clamp(1., 3.) as usize;
+    Layout { width, columns, rows, cell_width: (width - 28. - (columns - 1) as f32 * CELL_GAP) / columns as f32 }
+}
+
+pub(in crate::production_voxel_renderer) fn food_detail(
+    variety: alife_world::FoodVariety,
+    stage: alife_world::FoodStage,
+    bites: u8,
+    count_suffix: &str,
+) -> String {
+    use alife_world::{FoodStage, FoodVariety};
+    if matches!(variety, FoodVariety::VenomPuffShroom | FoodVariety::SpoiledFood) {
+        return "Causes discomfort".into();
+    }
+    let age = match stage {
+        FoodStage::Fresh => "Fresh",
+        FoodStage::Aging => "Aging",
+        FoodStage::Spoiled | FoodStage::Composted => return "Spoiled".into(),
+    };
+    format!("{age} · {bites} {}{count_suffix}", if bites == 1 { "bite" } else { "bites" })
+}
+
+pub(in crate::production_voxel_renderer) fn food_name(variety: alife_world::FoodVariety) -> &'static str {
+    use alife_world::FoodVariety::*;
+    match variety {
+        Root | SweetRoot => "Sweet root",
+        Fruit | LanternPear => "Lantern pear",
+        Sunberry => "Sunberry",
+        SunFig => "Sun fig",
+        GoldenPeach => "Golden peach",
+        HoneyMelon => "Honey melon",
+        LotusBulb => "Lotus bulb",
+        Seed | MeadowSeed => "Meadow seed",
+        HearthAcorn => "Hearth acorn",
+        PineNut => "Pine nut",
+        GoldenChantrelle => "Golden chanterelle",
+        SalveMoss => "Salve moss",
+        AlpineStarBerry => "Star berry",
+        VenomPuffShroom => "Venom puff",
+        SpoiledFood => "Spoiled food",
+    }
+}
+
 fn entry(world: &World, item: &alife_world::StoredItem) -> Entry {
     use alife_world::island_dressing::IslandCareKind as Care;
-    use alife_world::FoodVariety::*;
+    use alife_world::FoodVariety::{Fruit, LanternPear};
     let ball = item.egg.as_ref().and_then(|e| e.form.as_deref());
     let colours = ball.map(|bp| {
         let coat = bp.variants.as_ref().map_or(&bp.coat, |v| &v.baby.coat);
@@ -71,43 +143,36 @@ fn entry(world: &World, item: &alife_world::StoredItem) -> Entry {
     });
     let (label, detail, icon) = match item.care.map(|c| c.kind) {
         Some(Care::Egg) => {
-            (ball.map(|b| b.name.as_str()).filter(|n| !n.is_empty()).unwrap_or("Clay ball"), "Awakening paused", "clay")
+            (ball.map(|b| b.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Clay ball"), "Awakening paused", "clay")
         }
         Some(Care::Doll) => ("Woven doll", "Toy", "toy"),
         Some(Care::BellWheel) => ("Bell wheel", "Toy", "toy"),
         Some(Care::LeafBoat) => ("Leaf boat", "Toy", "toy"),
         Some(Care::Lantern) => ("Camp lantern", "Tool", "tool"),
         Some(Care::Nest) => ("Woven nest", "Tool", "tool"),
+        None if item.object.kind == WorldObjectKind::Ball
+            && alife_world::is_player_plaything_label(&item.object.label) =>
+        {
+            ("Offered ball", "Care dock toy", "toy")
+        }
         _ if item.object.kind == WorldObjectKind::Ball => ("Stitched ball", "Toy", "toy"),
         _ if item.object.kind == WorldObjectKind::Food => {
-            let name = match item.food.map(|f| f.visible_variety()) {
-                Some(Root | SweetRoot) => "Sweet root",
-                Some(Fruit | LanternPear) => "Lantern pear",
-                Some(Sunberry) => "Sunberry",
-                Some(SunFig) => "Sun fig",
-                Some(GoldenPeach) => "Golden peach",
-                Some(HoneyMelon) => "Honey melon",
-                Some(LotusBulb) => "Lotus bulb",
-                Some(Seed | MeadowSeed) => "Meadow seed",
-                Some(HearthAcorn) => "Hearth acorn",
-                Some(PineNut) => "Pine nut",
-                Some(GoldenChantrelle) => "Golden chanterelle",
-                Some(SalveMoss) => "Salve moss",
-                Some(AlpineStarBerry) => "Star berry",
-                Some(VenomPuffShroom) => "Venom puff",
-                Some(SpoiledFood) => "Spoiled food",
-                None => "Food",
-            };
-            (name, "Food", if name == "Lantern pear" { "pick" } else { "food" })
+            let v = item.food.map(|f| f.visible_variety());
+            (v.map_or("Food", food_name), "Food", if matches!(v, Some(Fruit | LanternPear)) { "pick" } else { "food" })
         }
         _ => (item.object.label.as_str(), "Tool", "tool"),
     };
-    let label = if label.chars().count() > 17 {
-        format!("{}…", label.chars().take(16).collect::<String>())
-    } else {
-        label.to_owned()
-    };
-    Entry { id: item.object.id, label, detail, icon: relief(world, icon), colours }
+    let mut title = if item.egg.is_some() { format!("#{} ", item.object.id.raw()) } else { String::new() };
+    let room = 17_usize.saturating_sub(title.len());
+    let mut name = label.trim().chars().map(|c| if c.is_control() { ' ' } else { c });
+    title.extend(name.by_ref().take(room));
+    if room > 0 && name.next().is_some() {
+        title.pop();
+        title.push('…');
+    }
+    let detail =
+        item.food.map_or_else(|| detail.to_owned(), |f| food_detail(f.visible_variety(), f.stage, f.bites_left, ""));
+    Entry { id: item.object.id, label: title, detail, icon: relief(world, icon), colours }
 }
 
 pub(super) fn spawn(world: &mut World, root: Entity) {
@@ -115,25 +180,26 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
         .spawn((
             Bag,
             Button::Bag,
-            Name::new("Hand inventory"),
+            Name::new("Hand satchel"),
             key_frame(),
             ChildOf(root),
-            skin::label(Role::Button, "Open inventory or store the held item"),
+            skin::label(Role::Button, "Open satchel or store the held item"),
         ))
         .id();
     world.get_mut::<Node>(id).unwrap().margin.left = px(7);
     world.spawn((key_face(relief(world, "satchel")), ChildOf(id)));
     hotkey_badge(world, id, GameAction::Inventory);
-    skin::tooltip(world, id, "Inventory", false);
+    skin::tooltip(world, id, "Satchel", false);
 
     let panel = world
         .spawn((
             Panel,
+            DockPopup,
             ChildOf(root),
             UiPointer::None,
             FocusPolicy::Block,
-            Name::new("Inventory drawer"),
-            skin::label(Role::Group, "Hand inventory"),
+            Name::new("Satchel drawer"),
+            skin::label(Role::Group, "Satchel"),
             BackgroundColor(skin::PANEL),
             BorderColor::all(skin::BRONZE),
             skin::shadow(),
@@ -145,9 +211,9 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
                 bottom: px(HEIGHT + GAP),
                 width: px(480),
                 flex_direction: FlexDirection::Column,
-                padding: UiRect::all(px(12)),
-                row_gap: px(9),
-                ..skin::border(1.5, 15.)
+                padding: UiRect::all(px(PANEL_PAD)),
+                row_gap: px(GAP),
+                ..skin::border(PANEL_BORDER, 15.)
             },
         ))
         .id();
@@ -158,13 +224,13 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
             Node { width: percent(100), align_items: AlignItems::Center, column_gap: px(6), ..default() },
         ))
         .id();
-    world.spawn((Title, skin::text("Inventory", 17.), ChildOf(top), Node { flex_grow: 1., ..default() }));
+    world.spawn((Title, skin::text("Satchel", 17.), ChildOf(top), Node { flex_grow: 1., ..default() }));
     for (btn, text, label) in [
         (Button::Previous, "‹", "Previous page"),
         (Button::Next, "›", "Next page"),
         (Button::Close, "×", "Close inventory"),
     ] {
-        let id = world
+        let b = world
             .spawn((
                 btn,
                 ChildOf(top),
@@ -176,14 +242,20 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
                 BorderColor::all(skin::SEAM),
             ))
             .id();
-        world.spawn((skin::text(text, 18.), ChildOf(id)));
+        world.spawn((skin::text(text, 18.), ChildOf(b)));
     }
     let rows = world
         .spawn((
             Rows,
             ChildOf(panel),
             skin::decoration(),
-            Node { width: percent(100), flex_wrap: FlexWrap::Wrap, row_gap: px(6), column_gap: px(6), ..default() },
+            Node {
+                width: percent(100),
+                flex_wrap: FlexWrap::Wrap,
+                row_gap: px(CELL_GAP),
+                column_gap: px(CELL_GAP),
+                ..default()
+            },
         ))
         .id();
     for i in 0..SLOTS {
@@ -199,7 +271,7 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
                 Node {
                     display: Display::None,
                     width: px(222),
-                    height: px(58),
+                    height: px(CELL_HEIGHT),
                     padding: UiRect::all(px(5)),
                     column_gap: px(8),
                     align_items: AlignItems::Center,
@@ -223,7 +295,7 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
             .id();
         world.spawn((NameOf(i), ChildOf(text), skin::text("", 14.), TextLayout::no_wrap()));
         let detail = world.spawn((Info(i), ChildOf(text), skin::text("", 12.), TextLayout::no_wrap())).id();
-        world.entity_mut(detail).insert(TextColor(Color::srgb_u8(219, 179, 140)));
+        world.entity_mut(detail).insert(TextColor(skin::BRONZE));
         let samples = world.spawn((ChildOf(text), skin::decoration(), Node { column_gap: px(2), ..default() })).id();
         for j in 0..3 {
             world.spawn((
@@ -235,56 +307,103 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
             ));
         }
     }
-    world.spawn((Empty, ChildOf(panel), skin::text(INTRO, 14.)));
+    world.spawn((Empty, ChildOf(panel), skin::text("Right-click an item, then click the satchel to store it.", 14.)));
     let hint = world.spawn((Hint, ChildOf(panel), skin::text(EMPTY, 13.))).id();
-    world.entity_mut(hint).insert(TextColor(Color::srgb_u8(223, 184, 146)));
+    world.entity_mut(hint).insert(TextColor(skin::BRONZE));
 }
 
-#[cfg(feature = "gpu-runtime")]
+fn take_hint(scene: &alife_world::HeadlessWorld, id: WorldEntityId) -> Option<&'static str> {
+    use alife_world::FoodVariety::{Fruit, LanternPear};
+    let object = scene.entity(id)?;
+    match object.kind {
+        WorldObjectKind::Ball
+            if scene.island_care(id).is_none() && alife_world::is_player_plaything_label(&object.label) =>
+        {
+            Some("Click clear ground to set it down. Shift + right-drag the ball, then release to roll.")
+        }
+        WorldObjectKind::Food
+            if scene.ecology().orchard_beds.iter().any(|b| b.last_fruit == Some(id) && !b.offered)
+                && scene.island_food(id).is_none_or(|f| matches!(f.visible_variety(), Fruit | LanternPear))
+                && scene.organism_registry().iter().any(|r| r.lifecycle().is_alive()) =>
+        {
+            Some("Set it down near a creature. Select them, then click the pear beside the satchel.")
+        }
+        #[cfg(feature = "production-voxel-frontend")]
+        WorldObjectKind::Token if scene.island_dressing_state()?.eggs.get(&id.raw())?.hatch_at != Tick::ZERO => {
+            let v = scene.village_snapshot();
+            let kiln = alife_world::sanctuary::Building::Kiln.asset();
+            v.pieces
+                .iter()
+                .any(|(&n, p)| p.kind == kiln && v.progress(n) >= 1.)
+                .then_some("It can’t awaken while held. Click the Kiln to load it or the Studio to edit it.")
+        }
+        _ => None,
+    }
+}
+
+fn take_failure(scene: &alife_world::HeadlessWorld, id: WorldEntityId, error: GameAppShellError) -> &'static str {
+    use alife_core::ContractError::{InvalidActionDecision, InvalidBounds, InvalidId};
+    match error {
+        GameAppShellError::Core(InvalidActionDecision)
+            if scene.player_held_object().is_some() || scene.led_creature().is_some() =>
+        {
+            "Free your hand before taking an item."
+        }
+        GameAppShellError::Core(InvalidActionDecision)
+            if scene.object_count() >= scene.ecology().config.max_world_objects =>
+        {
+            "Island full. Store loose items in the satchel."
+        }
+        GameAppShellError::Core(InvalidBounds) => "Find some clear ground and try again.",
+        GameAppShellError::Core(InvalidId)
+            if !scene.island_dressing_state().is_some_and(|s| s.satchel.contains_key(&id.raw())) =>
+        {
+            "Item no longer stored. Reopen the satchel."
+        }
+        _ => "Couldn’t take this item. It’s still in the satchel.",
+    }
+}
+
 fn transfer(world: &mut World, id: WorldEntityId, taking: bool) -> Result<(), &'static str> {
     let point =
         world.get_resource::<god_hand::HandInteraction>().and_then(|h| h.ground).map(|p| Vec3f::new(p.x, p.y, p.z));
-    let Some(mut r) = world.get_non_send_mut::<ProductionGpuBrainRuntimeResource>() else {
+    let Some(mut r) = world.get_non_send_mut::<BrainRuntime>() else {
         return Err("The island is busy. Try again in a moment.");
     };
     if taking {
-        if r.runtime.world().player_held_object().is_some() || r.runtime.world().led_creature().is_some() {
-            return Err("Free your hand before taking an item.");
-        }
-        r.runtime.take_stored_item(id, point).map_err(|_| "Find some clear ground and try again.")?;
+        r.runtime.take_stored_item(id, point).map_err(|e| take_failure(r.runtime.world(), id, e))?;
+        let hint = take_hint(r.runtime.world(), id);
         world.resource_mut::<god_hand::HandInteraction>().pin(id);
+        world.resource_mut::<State>().drawer.taken = hint.map(|text| (id, text));
     } else {
         if !r.runtime.world().can_store_held_item(id) {
             return Err("Only loose food, tools, toys and clay balls fit here.");
         }
         r.runtime.store_held_item(id).map_err(|_| "This item could not be stored.")?;
         world.resource_mut::<god_hand::HandInteraction>().stored();
-        let mut selection = world.resource_mut::<Fvr03ProductionVoxelSelectionResource>();
-        if selection.hovered.is_some_and(|s| s.stable_id == Some(id)) {
-            selection.hovered = None;
+        let mut sel = world.resource_mut::<VoxelSelection>();
+        if sel.hovered.is_some_and(|s| s.stable_id == Some(id)) {
+            sel.hovered = None;
         }
-        if selection.selected.is_some_and(|s| s.stable_id == Some(id)) {
-            selection.selected = None;
+        if sel.selected.is_some_and(|s| s.stable_id == Some(id)) {
+            sel.selected = None;
         }
     }
-    let _ = world.try_resource_scope(|world, mut frame: Mut<LiveBrainPresentationFrameResource>| {
-        frame.refresh_world_objects(world.non_send::<ProductionGpuBrainRuntimeResource>().runtime.world());
+    let _ = world.try_resource_scope(|world, mut frame: Mut<PresentationFrames>| {
+        frame.refresh_world_objects(world.non_send::<BrainRuntime>().runtime.world());
     });
     Ok(())
-}
-
-#[cfg(not(feature = "gpu-runtime"))]
-fn transfer(_: &mut World, _: WorldEntityId, _: bool) -> Result<(), &'static str> {
-    Err("Inventory is available on the island.")
 }
 
 pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
     let open = world.resource::<State>().drawer.open;
     let mut over = open && world.query_filtered::<&UiPointer, With<Panel>>().iter(world).any(|p| *p != UiPointer::None);
-    let mut on_bag = false;
-    let mut action = None;
-    for (&btn, pointer) in world.query::<(&Button, &UiPointer)>().iter(world) {
-        if (btn == Button::Bag || open) && *pointer != UiPointer::None {
+    let (mut on_bag, mut action) = (false, None);
+    for (&btn, pointer, node) in world.query::<(&Button, &UiPointer, Option<&Node>)>().iter(world) {
+        if (btn == Button::Bag || open)
+            && node.is_none_or(|n| n.display != Display::None)
+            && *pointer != UiPointer::None
+        {
             on_bag |= btn == Button::Bag;
             over = true;
             if click && *pointer == UiPointer::Pressed {
@@ -292,7 +411,7 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
             }
         }
     }
-    let mut buttons = world.query::<(Entity, &Button)>();
+    let mut buttons = world.query::<(Entity, &Button, Option<&Node>)>();
     let request = world.resource_scope(|world, mut state: Mut<State>| {
         let events = world.get_resource::<Messages<ActionRequest>>()?;
         let mut last = None;
@@ -300,7 +419,12 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
             if req.0.action == AccessibleAction::Click {
                 last = buttons
                     .iter(world)
-                    .find_map(|(e, &b)| (e.to_bits() == req.0.target_node.0 && (open || b == Button::Bag)).then_some(b))
+                    .find_map(|(e, &b, n)| {
+                        (e.to_bits() == req.0.target_node.0
+                            && (open || b == Button::Bag)
+                            && n.is_none_or(|n| n.display != Display::None))
+                        .then_some(b)
+                    })
                     .or(last);
             }
         }
@@ -314,34 +438,38 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
     }
     let keys = world.get_resource::<ButtonInput<KeyCode>>();
     let shortcut = keys.is_some_and(|k| {
-        settings_runtime::is_action_just_pressed(
-            world.get_resource::<settings_runtime::PlayerSettingsState>(),
-            k,
-            GameAction::Inventory,
-        )
+        !ux_input::system_chord(k)
+            && settings_runtime::is_action_just_pressed(world.get_resource(), k, GameAction::Inventory)
     });
-    let held = world.get_resource::<god_hand::HandInteraction>().and_then(|h| h.held);
-    let drop_on_bag =
-        held.is_some() && on_bag && world.resource::<ButtonInput<MouseButton>>().just_released(MouseButton::Left);
+    let hand = world.get_resource::<god_hand::HandInteraction>();
+    let held = hand.and_then(|h| h.held);
+    let drop_on_bag = hand.is_some_and(god_hand::HandInteraction::dragging_item)
+        && on_bag
+        && !world.resource::<State>().release_gate
+        && world.resource::<ButtonInput<MouseButton>>().just_released(MouseButton::Left);
     action = action.or(request);
     if shortcut || drop_on_bag {
         action = Some(Button::Bag);
     }
-    if open && keys.is_some_and(|k| k.just_pressed(KeyCode::Escape)) {
+    let escape = open && keys.is_some_and(|k| k.just_pressed(KeyCode::Escape));
+    if escape {
         world.resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::Escape);
         action = Some(Button::Close);
     }
-    if open && !over && click && action.is_none() {
+    let dismissed = open && !over && click && action.is_none();
+    if dismissed {
         world.resource_mut::<State>().drawer.open = false;
     }
     if let Some(cmd) = action {
-        let mut show = true;
-        let mut message = None;
+        let (mut show, mut message, mut reveal) = (true, None, None);
         match cmd {
             Button::Bag => {
                 if let Some(id) = held {
                     message = Some(match transfer(world, id, false) {
-                        Ok(()) => "Stored. Select an item to take it back.",
+                        Ok(()) => {
+                            reveal = Some(id);
+                            "Stored. Select an item to take it back."
+                        }
                         Err(reason) => reason,
                     });
                 } else {
@@ -355,60 +483,95 @@ pub(super) fn collect(world: &mut World, blocked: bool, click: bool) -> Event {
                 Err(reason) => message = Some(reason),
             },
         }
-        let drawer = &mut world.resource_mut::<State>().drawer;
-        drawer.open = show;
-        drawer.message = message;
+        let mut dock = world.resource_mut::<State>();
+        if show || matches!(cmd, Button::Take(_)) {
+            dock.hand_focus = None;
+            dock.framing = None;
+        }
+        let drawer = &mut dock.drawer;
+        (drawer.open, drawer.message, drawer.reveal) = (show, message, reveal);
         drawer.page = match cmd {
             Button::Previous => drawer.page.saturating_sub(1),
             Button::Next => drawer.page.saturating_add(1),
-            _ => 0,
+            _ => drawer.page,
         };
     }
-    Event { captured: over || action.is_some(), acted: action.is_some() }
+    Event { captured: dismissed || over || (action.is_some() && !escape), acted: action.is_some() }
 }
 
-pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
-    let drawer = &world.resource::<State>().drawer;
-    let (open, page, message) = (drawer.open && !hidden, drawer.page, drawer.message);
-    let width = (dock.x - 4.).min(482.);
-    let columns = if width < 430. { 1 } else { 2 };
-    let per_page = 3 * columns;
-    for mut n in world.query_filtered::<&mut Node, With<Panel>>().iter_mut(world) {
-        set_display_if_changed(&mut n, if open { Display::Flex } else { Display::None });
-        if n.width != px(width) || n.bottom != px(dock.y + GAP) {
-            n.width = px(width);
-            n.bottom = px(dock.y + GAP);
+fn sync_panel(world: &mut World, dock: Vec2, open: bool) -> Option<Layout> {
+    let layout = open.then(|| panel_layout(world, dock));
+    let mut just_closed = false;
+    for (mut n, mut ptr) in world.query_filtered::<(&mut Node, &mut UiPointer), With<Panel>>().iter_mut(world) {
+        if let Some(l) = layout {
+            set_display_if_changed(&mut n, Display::Flex);
+            if n.width != px(l.width) || n.bottom != px(dock.y + GAP) {
+                n.width = px(l.width);
+                n.bottom = px(dock.y + GAP);
+            }
+        } else if n.display != Display::None {
+            n.display = Display::None;
+            ptr.set_if_neq(UiPointer::None);
+            just_closed = true;
         }
     }
-    if !open {
-        return;
+    if just_closed {
+        for mut ptr in
+            world.query_filtered::<&mut UiPointer, (Or<(With<Button>, With<Cell>)>, Without<Bag>)>().iter_mut(world)
+        {
+            ptr.set_if_neq(UiPointer::None);
+        }
     }
-    #[cfg(feature = "gpu-runtime")]
-    let stored = world
-        .get_non_send::<ProductionGpuBrainRuntimeResource>()
-        .and_then(|r| r.runtime.world().island_dressing_state())
-        .map(|s| &s.satchel);
-    #[cfg(not(feature = "gpu-runtime"))]
-    let stored: Option<&BTreeMap<u64, alife_world::StoredItem>> = None;
+    layout
+}
+
+fn project_page(
+    world: &World,
+    stored: Option<&BTreeMap<u64, alife_world::StoredItem>>,
+    drawer: &Drawer,
+    per_page: usize,
+) -> Page {
     let count = stored.map_or(0, BTreeMap::len);
-    let pages = count.div_ceil(per_page).max(1);
-    let page = page.min(pages - 1);
-    let visible: Vec<_> = stored
+    let total = count.div_ceil(per_page).max(1);
+    let reveal_page =
+        drawer.reveal.and_then(|id| stored?.keys().rev().position(|&k| k == id.raw())).map(|slot| slot / per_page);
+    let index = if let Some(target) = reveal_page {
+        target
+    } else if drawer.per_page > 0 && drawer.per_page != per_page {
+        drawer.page.saturating_mul(drawer.per_page) / per_page
+    } else {
+        drawer.page
+    }
+    .min(total - 1);
+    let visible = stored
         .into_iter()
         .flat_map(|s| s.values().rev())
-        .skip(page * per_page)
+        .skip(index * per_page)
         .take(per_page)
         .map(|s| entry(world, s))
         .collect();
-    if world.resource::<State>().drawer.page != page {
-        world.resource_mut::<State>().drawer.page = page;
+    Page { count, index, total, visible }
+}
+
+fn apply_page(world: &mut World, layout: Layout, page: &Page) {
+    let per_page = layout.rows * layout.columns;
+    let (message, reveal, same_page) = {
+        let d = &world.resource::<State>().drawer;
+        (d.message, d.reveal, d.page == page.index && d.per_page == per_page)
+    };
+    if reveal.is_some() || !same_page {
+        let d = &mut world.resource_mut::<State>().drawer;
+        (d.page, d.per_page, d.reveal) = (page.index, per_page, None);
     }
-    let title =
-        if pages > 1 { format!("Inventory    {} / {}", page + 1, pages) } else { format!("Inventory    {count}") };
+    let title = if page.total > 1 {
+        format!("Satchel    {} / {}", page.index + 1, page.total)
+    } else {
+        format!("Satchel    {}", page.count)
+    };
     let held = world.get_resource::<god_hand::HandInteraction>().is_some_and(|h| h.held.is_some());
     let hint = message.unwrap_or(if held {
         "Select the satchel to store the held item."
-    } else if count == 0 {
+    } else if page.count == 0 {
         EMPTY
     } else {
         "Select an item to hold it, then click where it should go."
@@ -420,30 +583,30 @@ pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
         set_text_if_changed(&mut text, hint);
     }
     for mut n in world.query_filtered::<&mut Node, With<Empty>>().iter_mut(world) {
-        set_display_if_changed(&mut n, if count == 0 { Display::Flex } else { Display::None });
+        set_display_shown(&mut n, page.count == 0);
     }
     for mut n in world.query_filtered::<&mut Node, With<Rows>>().iter_mut(world) {
-        set_display_if_changed(&mut n, if count == 0 { Display::None } else { Display::Flex });
+        set_display_shown(&mut n, page.count != 0);
     }
-    let cell_width = (width - 28. - (columns - 1) as f32 * 6.) / columns as f32;
     let mut assignments = vec![];
-    for (entity, slot, cmd, mut node, mut a11y) in
-        world.query::<(Entity, &Cell, Option<&Button>, &mut Node, &mut AccessibilityNode)>().iter_mut(world)
+    for (entity, slot, cmd, mut node, mut ptr, mut a11y) in world
+        .query::<(Entity, &Cell, Option<&Button>, &mut Node, &mut UiPointer, &mut AccessibilityNode)>()
+        .iter_mut(world)
     {
-        let next = visible.get(slot.0);
-        set_display_if_changed(&mut node, if next.is_some() { Display::Flex } else { Display::None });
-        if node.width != px(cell_width) {
-            node.width = px(cell_width);
+        let next = page.visible.get(slot.0);
+        set_display_shown(&mut node, next.is_some());
+        if next.is_none() {
+            ptr.set_if_neq(UiPointer::None);
+        }
+        if node.width != px(layout.cell_width) {
+            node.width = px(layout.cell_width);
         }
         if let Some(item) = next {
-            let label = format!("Take {}. {}.", item.label, item.detail);
-            if a11y.label() != Some(label.as_str()) {
-                a11y.set_label(label);
-            }
+            set_a11y_label(&mut a11y, &format!("Take {}. {}.", item.label, item.detail));
         }
-        let next = next.map(|item| Button::Take(item.id));
-        if cmd.copied() != next {
-            assignments.push((entity, next));
+        let next_cmd = next.map(|item| Button::Take(item.id));
+        if cmd.copied() != next_cmd {
+            assignments.push((entity, next_cmd));
         }
     }
     for (e, next) in assignments {
@@ -453,41 +616,79 @@ pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
             world.entity_mut(e).remove::<Button>();
         }
     }
-    for (cmd, ptr, mut bg, mut border, mut n) in world
-        .query_filtered::<(&Button, &UiPointer, &mut BackgroundColor, &mut BorderColor, &mut Node), Without<Bag>>()
+    for (cmd, mut ptr, mut bg, mut border, mut n) in world
+        .query_filtered::<(&Button, &mut UiPointer, &mut BackgroundColor, &mut BorderColor, &mut Node), Without<Bag>>()
         .iter_mut(world)
     {
         if matches!(cmd, Button::Next | Button::Previous) {
-            let valid = if *cmd == Button::Next { page + 1 < pages } else { page > 0 };
-            set_display_if_changed(&mut n, if valid { Display::Flex } else { Display::None });
+            let valid = if *cmd == Button::Next { page.index + 1 < page.total } else { page.index > 0 };
+            set_display_shown(&mut n, valid);
+            if !valid {
+                ptr.set_if_neq(UiPointer::None);
+            }
         }
-        bg.set_if_neq(BackgroundColor(skin::button_color(*ptr, false)));
-        border.set_if_neq(BorderColor::all(if *ptr == UiPointer::None { skin::SEAM } else { skin::AMBER }));
+        paint_surface(
+            &mut bg,
+            &mut border,
+            skin::button_color(*ptr, false),
+            if *ptr == UiPointer::None { skin::SEAM } else { skin::AMBER },
+        );
     }
     for (slot, mut text) in world.query::<(&NameOf, &mut Text)>().iter_mut(world) {
-        if let Some(item) = visible.get(slot.0) {
+        if let Some(item) = page.visible.get(slot.0) {
             set_text_if_changed(&mut text, &item.label);
         }
     }
     for (slot, mut text) in world.query::<(&Info, &mut Text)>().iter_mut(world) {
-        if let Some(item) = visible.get(slot.0) {
-            set_text_if_changed(&mut text, item.detail);
+        if let Some(item) = page.visible.get(slot.0) {
+            set_text_if_changed(&mut text, &item.detail);
         }
     }
     for (slot, mut img) in world.query::<(&Icon, &mut ImageNode)>().iter_mut(world) {
-        if let Some(item) = visible.get(slot.0) {
-            if img.image != item.icon {
-                img.image = item.icon.clone();
-            }
+        if let Some(item) = page.visible.get(slot.0) {
+            set_image_if_changed(&mut img, &item.icon);
         }
     }
     for (s, mut bg, mut n) in world.query::<(&Swatch, &mut BackgroundColor, &mut Node)>().iter_mut(world) {
-        if let Some(colours) = visible.get(s.0).and_then(|e| e.colours) {
+        let colours = page.visible.get(s.0).and_then(|e| e.colours);
+        set_display_shown(&mut n, colours.is_some());
+        if let Some(colours) = colours {
             let [r, g, b] = colours[s.1];
             bg.set_if_neq(BackgroundColor(Color::srgb_u8(r, g, b)));
-            set_display_if_changed(&mut n, Display::Flex);
-        } else {
-            set_display_if_changed(&mut n, Display::None);
         }
     }
+}
+
+pub(super) fn sync(world: &mut World, dock: Vec2, hidden: bool) {
+    if let Some((id, _)) = world.resource::<State>().drawer.taken {
+        if hidden || world.get_resource::<god_hand::HandInteraction>().and_then(|h| h.held) != Some(id) {
+            world.resource_mut::<State>().drawer.taken = None;
+        }
+    }
+    #[cfg(feature = "production-voxel-frontend")]
+    if hidden
+        && world.resource::<State>().drawer.open
+        && world.get_resource::<shaper::Tray>().is_some_and(|t| t.active())
+    {
+        world.resource_mut::<State>().drawer.open = false;
+    }
+    let open = world.resource::<State>().drawer.open && !hidden;
+    let Some(layout) = sync_panel(world, dock, open) else { return };
+    if world.get_non_send::<BrainRuntime>().is_none() {
+        if let Some(message) = world.resource::<State>().drawer.message {
+            for mut text in world.query_filtered::<&mut Text, With<Hint>>().iter_mut(world) {
+                set_text_if_changed(&mut text, message);
+            }
+        }
+        return;
+    }
+    let page = {
+        let stored = world
+            .get_non_send::<BrainRuntime>()
+            .and_then(|r| r.runtime.world().island_dressing_state())
+            .map(|s| &s.satchel);
+        project_page(world, stored, &world.resource::<State>().drawer, layout.rows * layout.columns)
+    };
+
+    apply_page(world, layout, &page);
 }

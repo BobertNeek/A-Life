@@ -3,9 +3,9 @@ use super::*;
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::NoFrustumCulling,
-    mesh::{Indices, PrimitiveTopology},
-    pbr::{Material, MaterialPlugin},
-    render::render_resource::{AsBindGroup, ShaderType},
+    mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology},
+    pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin},
+    render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError},
     shader::ShaderRef,
 };
 
@@ -43,6 +43,15 @@ impl Material for Shower {
     }
     fn enable_prepass() -> bool {
         false
+    }
+    fn specialize(
+        _: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        _: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        materials::strip_unshadowed_view_shader_defs(descriptor);
+        Ok(())
     }
 }
 
@@ -103,11 +112,10 @@ pub(super) fn spawn(world: &mut World, surface: &alife_world::TerrainSurface) {
         NoFrustumCulling,
         NotShadowCaster,
         bevy::picking::Pickable::IGNORE,
-        Fvr04ProductionRuntimeSceneRoot,
+        RuntimeSceneRoot,
     ));
 }
 
-#[cfg(feature = "gpu-runtime")]
 pub(super) fn move_pavilion(world: &mut World, p: Vec3) {
     for (_, rain) in world.resource_mut::<Assets<Shower>>().iter_mut() {
         rain.cover.pavilion = Vec4::new(p.x, p.z, p.y + 3.26, p.y + 5.71);

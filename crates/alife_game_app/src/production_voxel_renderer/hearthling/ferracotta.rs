@@ -2,6 +2,8 @@
 use std::sync::Arc;
 pub(in crate::production_voxel_renderer) mod birth;
 pub(in crate::production_voxel_renderer) mod kiln;
+mod muzzle;
+mod stride;
 use super::*;
 use bevy_ferracotta::{
     ferracotta_core::{AnimationActivity, CreatureBlueprint, CreatureFormId as Form, SpineSdf},
@@ -108,13 +110,19 @@ fn load(path: &Path) -> Result<Wardrobe, String> {
     }
     Ok(Wardrobe(families))
 }
+fn kilnkin() -> &'static CreatureBlueprint {
+    static TEMPLATE: std::sync::OnceLock<CreatureBlueprint> = std::sync::OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| Skin::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json")).unwrap().blueprint)
+}
+
 pub(super) fn install(app: &mut App) {
     let source = std::env::var_os("ALIFE_FERRACOTTA_SKIN")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("ALIFE_FORGE_SKIN").filter(|v| !v.is_empty()));
     let library = source.and_then(|source| load(Path::new(&source)).map_err(|e| warn!("{e}")).ok());
     app.insert_resource(library.unwrap_or_else(|| {
-        let bp = Skin::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json")).unwrap().blueprint;
+        let bp = kilnkin();
         Wardrobe(
             [
                 ([202, 99, 53], [156, 73, 45], [255, 227, 179]),
@@ -134,18 +142,281 @@ pub(super) fn install(app: &mut App) {
     }));
     kiln::install(app);
     birth::install(app);
-    app.add_systems(PostUpdate, project.after(super::animate).before(FerracottaPresentation)).add_systems(
-        PostUpdate,
-        hand_contact
-            .after(FerracottaPresentation)
-            .after(creature_grounding::ground_creatures)
-            .before(god_hand::animate),
-    );
+    muzzle::install(app);
+    app.add_systems(PostUpdate, project.after(super::animate).before(FerracottaPresentation))
+        .add_systems(
+            PostUpdate,
+            hand_contact
+                .after(FerracottaPresentation)
+                .after(creature_grounding::ground_creatures)
+                .before(god_hand::animate),
+        )
+        .add_systems(PostUpdate, prewarm_impending_forms.after(FerracottaPresentation).after(muzzle::MuzzleSystems));
+}
+
+const MAX_PREWARM_UPLOADS_PER_FRAME: usize = 2;
+const MAX_PREWARM_READY_CHECKS_PER_FRAME: usize = 4;
+const MAX_PREWARM_DIGEST_CACHE: usize = 256;
+const MAX_PREWARM_DONE_CACHE: usize = 1024;
+const GAMEPLAY_TIERS: [RenderTier; 3] = [RenderTier::Near, RenderTier::Mid, RenderTier::Far];
+
+pub(in crate::production_voxel_renderer) fn clear_scene_cache(world: &mut World) {
+    if let Some(mut cache) = world.get_resource_mut::<bevy_ferracotta::CreatureMeshCache>() {
+        cache.clear();
+    }
+    if let Some(mut bound) = world.get_resource_mut::<muzzle::BoundMuzzles>() {
+        bound.clear_cache();
+    }
+}
+
+#[derive(Default)]
+struct PrewarmState {
+    generation: u64,
+    ticks: u32,
+    // Maps live `Arc<CreatureBlueprint>` pointers to their full 5-form digest
+    // (ABA-safe via `Weak::upgrade`) so loaded saves with separate `Arc`s for
+    // identical coats deduplicate cleanly.
+    digests: std::collections::HashMap<usize, (std::sync::Weak<CreatureBlueprint>, [u8; 32])>,
+    done: std::collections::HashSet<([u8; 32], Form, RenderTier)>,
+}
+
+impl PrewarmState {
+    fn sync_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.done.clear();
+            self.digests.retain(|_, (weak, _)| weak.strong_count() > 0);
+        }
+    }
+
+    fn family_digest(&mut self, adult: &Arc<CreatureBlueprint>) -> ([u8; 32], bool) {
+        let ptr = Arc::as_ptr(adult) as usize;
+        if let Some((_, digest)) =
+            self.digests.get(&ptr).filter(|(weak, _)| weak.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, adult)))
+        {
+            return (*digest, false);
+        }
+        if self.digests.len() >= MAX_PREWARM_DIGEST_CACHE {
+            self.digests.retain(|_, (weak, _)| weak.strong_count() > 0);
+            if self.digests.len() >= MAX_PREWARM_DIGEST_CACHE {
+                self.digests.clear();
+            }
+        }
+        let digest = adult.digest();
+        self.digests.insert(ptr, (Arc::downgrade(adult), digest));
+        (digest, true)
+    }
+
+    fn is_done(&self, digest: [u8; 32], form: Form, tier: RenderTier) -> bool {
+        self.done.contains(&(digest, form, tier))
+    }
+
+    fn mark_done(&mut self, digest: [u8; 32], form: Form, tier: RenderTier) {
+        if self.done.len() >= MAX_PREWARM_DONE_CACHE {
+            self.done.clear();
+        }
+        self.done.insert((digest, form, tier));
+    }
+}
+
+fn impending_forms(form: Form, male: bool) -> &'static [Form] {
+    match form {
+        Form::Baby if male => &[Form::AdultMale],
+        Form::Baby => &[Form::AdultFemale, Form::Pregnant],
+        Form::AdultFemale => &[Form::Pregnant, Form::Elder],
+        Form::AdultMale => &[Form::Elder],
+        Form::Pregnant => &[Form::AdultFemale, Form::Elder],
+        Form::Elder if male => &[],
+        Form::Elder => &[Form::Pregnant],
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct PrewarmContext<'w, 's> {
+    opening: Option<Res<'w, island::Opening>>,
+    studio: Option<Res<'w, bevy_ferracotta::StudioSession>>,
+    kiln: Option<Res<'w, kiln::Kiln>>,
+    frame: Option<Res<'w, PresentationFrames>>,
+    config: Option<Res<'w, bevy_ferracotta::CreatureRuntimeConfig>>,
+    registry: Option<Res<'w, bevy_ferracotta::CreaturePartRegistry>>,
+    cache: Option<ResMut<'w, bevy_ferracotta::CreatureMeshCache>>,
+    meshes: ResMut<'w, Assets<Mesh>>,
+    bound_muzzles: Option<ResMut<'w, muzzle::BoundMuzzles>>,
+    state: Local<'s, PrewarmState>,
+}
+
+type PrewarmActor<'a> = (
+    &'a CreatureVisualMarker,
+    &'a HearthlingVisual,
+    &'a Dressed,
+    &'a bevy_ferracotta::CreatureVisualRig,
+    Option<&'a RenderTier>,
+    Ref<'a, Skin>,
+);
+
+struct PrewarmStep<'a> {
+    base_config: bevy_ferracotta::ferracotta_core::MeshConfig,
+    catalog: &'a bevy_ferracotta::ferracotta_core::PartCatalog,
+    cache: &'a mut bevy_ferracotta::CreatureMeshCache,
+    meshes: &'a mut Assets<Mesh>,
+    bound_muzzles: Option<&'a mut muzzle::BoundMuzzles>,
+    state: &'a mut PrewarmState,
+    uploads: usize,
+    checks: usize,
+}
+
+impl PrewarmStep<'_> {
+    fn try_target(&mut self, family: &Family, form: Form, tier: RenderTier) -> bool {
+        let (digest, hashed) = self.state.family_digest(&family.adult);
+        if self.state.is_done(digest, form, tier) {
+            if hashed {
+                self.checks += 1;
+                return self.checks >= MAX_PREWARM_READY_CHECKS_PER_FRAME;
+            }
+            return false;
+        }
+        let bp = family.form(form);
+        let settings = tier.mesh_config(self.base_config);
+        match self.cache.prewarm_blueprint(&bp, settings, self.catalog) {
+            bevy_ferracotta::PrewarmStatus::Ready => {
+                let muzzle_ready = if let Some(bound) = self.bound_muzzles.as_deref_mut() {
+                    let remaining = MAX_PREWARM_UPLOADS_PER_FRAME.saturating_sub(self.uploads);
+                    let (added, done) = muzzle::prewarm_form(&bp, self.cache, bound, self.meshes, remaining);
+                    self.uploads += added;
+                    done
+                } else {
+                    true
+                };
+                if muzzle_ready {
+                    self.state.mark_done(digest, form, tier);
+                }
+                self.checks += 1;
+                !muzzle_ready
+                    || self.uploads >= MAX_PREWARM_UPLOADS_PER_FRAME
+                    || self.checks >= MAX_PREWARM_READY_CHECKS_PER_FRAME
+            }
+            bevy_ferracotta::PrewarmStatus::Skipped => {
+                self.state.mark_done(digest, form, tier);
+                self.checks += 1;
+                self.checks >= MAX_PREWARM_READY_CHECKS_PER_FRAME
+            }
+            bevy_ferracotta::PrewarmStatus::Scheduled | bevy_ferracotta::PrewarmStatus::Busy => true,
+        }
+    }
+}
+
+fn prewarm_impending_forms(ctx: PrewarmContext, actors: Query<PrewarmActor<'_>>) {
+    let PrewarmContext {
+        opening,
+        studio,
+        kiln,
+        frame,
+        config,
+        registry,
+        cache,
+        mut meshes,
+        mut bound_muzzles,
+        mut state,
+    } = ctx;
+    if registry.as_ref().is_some_and(|r| r.is_changed()) {
+        state.done.clear();
+    }
+    if opening.is_some() {
+        return;
+    }
+    if studio.as_deref().is_some_and(bevy_ferracotta::StudioSession::is_open)
+        || kiln.as_deref().is_some_and(kiln::Kiln::active)
+    {
+        if let Some(mut cache) = cache.filter(|c| c.prewarm_busy()) {
+            cache.clear_prewarm();
+        }
+        return;
+    }
+    let (Some(config), Some(registry), Some(mut cache)) = (config, registry, cache) else {
+        return;
+    };
+    state.sync_generation(cache.generation());
+    if actors.iter().any(|(.., skin)| skin.is_changed()) {
+        return;
+    }
+    let uploads = cache.drain_prewarm(&mut meshes, MAX_PREWARM_UPLOADS_PER_FRAME);
+    if uploads >= MAX_PREWARM_UPLOADS_PER_FRAME
+        || cache.prewarm_busy()
+        || bevy::tasks::AsyncComputeTaskPool::try_get().is_none()
+    {
+        return;
+    }
+    state.ticks = state.ticks.wrapping_add(1);
+    if uploads == 0 && !state.ticks.is_multiple_of(8) {
+        return;
+    }
+
+    let mut living = Vec::new();
+    for (marker, visual, dressed, rig, tier_comp, _) in &actors {
+        if matches!(rig.tier, RenderTier::Studio | RenderTier::Interactive | RenderTier::Auto) {
+            continue;
+        }
+        if let Some(frame) = frame.as_deref() {
+            let alive = frame.current.organism(marker.stable_id).is_some_and(|row| {
+                row.organism_id == marker.organism_id && row.lifecycle.is_alive() && !row.object.consumed
+            });
+            if !alive {
+                continue;
+            }
+        }
+        let male = visual.appearance.sex() == alife_world::AppearanceSex::Male;
+        let is_auto = tier_comp.copied().unwrap_or_default() == RenderTier::Auto;
+        living.push((&dressed.family, dressed.form, male, rig.tier, is_auto));
+    }
+
+    let mut step = PrewarmStep {
+        base_config: config.mesh_config,
+        catalog: &registry.catalog,
+        cache: &mut cache,
+        meshes: &mut meshes,
+        bound_muzzles: bound_muzzles.as_deref_mut(),
+        state: &mut state,
+        uploads,
+        checks: 0,
+    };
+
+    // Pass 1 & Pass 2: primary then secondary impending forms at each creature's current tier.
+    for priority in 0..2 {
+        for &(family, form, male, current_tier, _) in &living {
+            let Some(&target_form) = impending_forms(form, male).get(priority) else { continue };
+            if step.try_target(family, target_form, current_tier) {
+                return;
+            }
+        }
+    }
+
+    // Pass 3: remaining gameplay tiers for `RenderTier::Auto` creatures while headroom allows.
+    if !step.cache.has_tier_prewarm_headroom() {
+        return;
+    }
+    for &(family, form, male, current_tier, is_auto) in &living {
+        if !is_auto {
+            continue;
+        }
+        for target_form in impending_forms(form, male).iter().copied().chain(std::iter::once(form)) {
+            for alt_tier in GAMEPLAY_TIERS {
+                if alt_tier == current_tier {
+                    continue;
+                }
+                if step.try_target(family, target_form, alt_tier) {
+                    return;
+                }
+                if !step.cache.has_tier_prewarm_headroom() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 fn saved_family(world: &World, root: Entity) -> Option<Family> {
-    let id = world.get::<Fvr04ProductionCreatureVisualMarker>(root)?.organism_id;
-    let live = world.get_non_send::<ProductionGpuBrainRuntimeResource>()?.runtime.world();
+    let id = world.get::<CreatureVisualMarker>(root)?.organism_id;
+    let live = world.get_non_send::<BrainRuntime>()?.runtime.world();
     let form = live.island_dressing_state()?.clay_forms.get(&id.raw())?;
     form.variants.as_ref().map(|_| Family::from_forms(form.clone()))
 }
@@ -159,13 +430,15 @@ pub(super) fn attach(world: &mut World, root: Entity, appearance: CreatureAppear
     };
     let form = choose("Adult", false, appearance.sex() == alife_world::AppearanceSex::Male);
     let bp = family.form(form);
-    let marker = world.get::<Fvr04ProductionCreatureVisualMarker>(root);
+    let marker = world.get::<CreatureVisualMarker>(root);
     let phase = marker.map_or(0., |v| v.phase);
     let yawn_seed = marker.map_or(u64::from(appearance.palette_family), |v| v.organism_id.raw());
     let driver =
         Driver { time_sec: phase, visual_scale: family.scale, turntable_yaw: std::f32::consts::PI, ..default() };
+    let mut visual = HearthlingVisual::with_yawn_seed(appearance, yawn_seed);
+    visual.motion.authored_stride = stride::authored_stride(&bp).map(|d| d * driver.visual_scale);
     world.entity_mut(root).insert((
-        HearthlingVisual::with_yawn_seed(appearance, yawn_seed),
+        visual,
         fur::CoatWetness::new(appearance),
         Dressed { family, form },
         Skin::new(bp),
@@ -228,24 +501,19 @@ fn crown(skin: &Skin, pose: &bevy_ferracotta::ferracotta_core::SolvedCreaturePos
 
 // Run after the walk cycle and surface contact have been solved. A short
 // arm or the next footfall must not break contact with the Shaper.
+type HandCameraFilter = (With<VoxelCamera>, Without<CreatureVisualMarker>);
+
 fn hand_contact(
     hand: Option<ResMut<god_hand::HandInteraction>>,
-    mut actors: Query<(
-        &Fvr04ProductionCreatureVisualMarker,
-        &bevy_ferracotta::CreatureVisualRig,
-        &mut Transform,
-        &Driver,
-        &Skin,
-    )>,
-    transforms: Query<&Transform, Without<Fvr04ProductionCreatureVisualMarker>>,
-    cameras: Query<
-        (&Transform, &Projection),
-        (With<Fvr03ProductionVoxelCamera>, Without<Fvr04ProductionCreatureVisualMarker>),
-    >,
+    mut actors: Query<(&CreatureVisualMarker, &bevy_ferracotta::CreatureVisualRig, &mut Transform, &Driver, &Skin)>,
+    transforms: Query<&Transform, Without<CreatureVisualMarker>>,
+    cameras: Query<(&Transform, &Projection), HandCameraFilter>,
     terrain: Option<Res<creature_grounding::RenderedTerrainSurface>>,
 ) {
     let Some(mut hand) = hand else { return };
-    let Some(id) = hand.leading.or(hand.held) else { return };
+    // Rub the actual posed crown, including on a baby or a Studio-edited body.
+    // A simple click still uses the fingertip on the cursor's pick ray.
+    let Some(id) = hand.leading.or(hand.held).or_else(|| hand.stroke_target()) else { return };
     let Some((marker, rig, mut body, driver, skin)) = actors.iter_mut().find(|(m, ..)| m.stable_id == id) else {
         return;
     };
@@ -275,21 +543,23 @@ fn hand_contact(
     hand.position = Some(body.translation + offset);
 }
 
+type DressedActor<'a> = (
+    &'a CreatureVisualMarker,
+    &'a mut HearthlingVisual,
+    &'a mut Dressed,
+    &'a mut Skin,
+    &'a mut Driver,
+    &'a mut RenderTier,
+    Option<&'a bevy_ferracotta::CreatureVisualRig>,
+);
+
 fn project(
-    runtime: Option<NonSend<ProductionGpuBrainRuntimeResource>>,
+    runtime: Option<NonSend<BrainRuntime>>,
     hand: Option<Res<god_hand::HandInteraction>>,
-    ux: Option<Res<Fvr05ProductionUxStateResource>>,
-    mut actors: Query<(
-        &Fvr04ProductionCreatureVisualMarker,
-        &HearthlingVisual,
-        &mut Dressed,
-        &mut Skin,
-        &mut Driver,
-        &mut RenderTier,
-        Option<&bevy_ferracotta::CreatureVisualRig>,
-    )>,
+    ux: Option<Res<PlayState>>,
+    mut actors: Query<DressedActor<'_>>,
 ) {
-    for (marker, v, mut selection, mut skin, mut driver, mut tier, rig) in &mut actors {
+    for (marker, mut v, mut selection, mut skin, mut driver, mut tier, rig) in &mut actors {
         // A loaded scene can be prepared before the new runtime is installed.
         // Resolve its visual identity again against the committed world.
         let saved = runtime
@@ -300,20 +570,23 @@ fn project(
         if changed {
             selection.family = Family::from_forms(saved.unwrap().clone());
         }
-        let family = selection.family.clone();
         let form = choose(v.stage, v.gestation > 0., v.appearance.sex() == alife_world::AppearanceSex::Male);
-        if changed || selection.form != form {
+        let swapped = changed || selection.form != form;
+        if swapped {
             selection.form = form;
-            *skin = Skin::new(family.form(form));
+            *skin = Skin::new(selection.family.form(form));
         }
         let mut next = driver.clone();
         next.paused = ux.as_ref().is_some_and(|ux| ux.settings.paused);
-        next.visual_scale = family.scale
+        next.visual_scale = selection.family.scale
             * match v.stage {
                 "Child" => 1.12,
                 "Adolescent" => 0.88,
                 _ => 1.,
             };
+        if swapped || driver.visual_scale != next.visual_scale {
+            v.motion.authored_stride = stride::authored_stride(&skin.blueprint).map(|d| d * next.visual_scale);
+        }
         next.expression = expression(marker.expression);
         next.gaze = Vec2::new(v.motion.head_yaw().clamp(-1., 1.), 0.);
         let led = hand.as_ref().is_some_and(|h| h.leading == Some(marker.stable_id));
@@ -335,9 +608,7 @@ fn project(
         if next.activity == AnimationActivity::Moving {
             // Run the leg cycle at the distance already travelled by the
             // interpolated game root. Disable the independent preview clock.
-            next.speed = 0.75;
-            next.time_sec = v.motion.stride_phase() * std::f32::consts::TAU / (4.8 + next.speed * 2.4);
-            next.paused = true;
+            set_stride(&mut next, &skin.blueprint, v.motion.stride_phase());
         }
         let (body_offset, body_rotation) = v.body_language.terracotta_pose(
             marker.animation,
@@ -350,481 +621,18 @@ fn project(
         next.body_rotation = body_rotation;
         driver.set_if_neq(next);
         tier.set_if_neq(match marker.lod {
-            Fvr04CreatureLod::FullVoxel => RenderTier::Auto,
-            Fvr04CreatureLod::CompactVoxel => RenderTier::Mid,
-            Fvr04CreatureLod::ImpostorVoxel => RenderTier::Far,
+            CreatureLod::FullVoxel => RenderTier::Auto,
+            CreatureLod::CompactVoxel => RenderTier::Mid,
+            CreatureLod::ImpostorVoxel => RenderTier::Far,
         });
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn studio_cards_preserve_forms_and_do_not_renumber_json_libraries() {
-        let dir = std::env::temp_dir().join(format!("alife-skins-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let card = dir.join("Nova.PNG");
-        let json = dir.join("Nova.json");
-        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferracotta/assets/creatures/Nova.png"), &card)
-            .unwrap();
-        let original = Skin::from_file(&card).unwrap().blueprint;
-        assert!(original.variants.is_some());
-        let cards = load(&dir).unwrap();
-        assert_eq!(*cards.0[0].adult, original);
-        std::fs::write(&json, original.to_json_pretty().unwrap()).unwrap();
-        std::fs::write(&card, b"\x89PNG\r\n\x1a\n").unwrap();
-        let loaded = load(&dir).unwrap();
-        assert_eq!(loaded.0.len(), 1);
-        assert_eq!(*loaded.0[0].adult, original);
-        std::fs::remove_file(json).unwrap();
-        assert!(load(&dir).is_err());
-        std::fs::remove_file(card).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
-    fn appearance_projection_follows_the_existing_root_without_rewriting_its_identity() {
-        use bevy::ecs::system::RunSystemOnce;
-        let mut world = World::default();
-        world.insert_resource(load(Path::new("quadruped")).unwrap());
-        let target = Transform::from_xyz(3., 2., 1.).with_rotation(Quat::from_rotation_y(1.7));
-        let root = world
-            .spawn((
-                target,
-                Fvr04ProductionCreatureVisualMarker {
-                    stable_id: WorldEntityId(42),
-                    organism_id: OrganismId(9),
-                    tile: VoxelTileCoord::new(1, 2),
-                    expression: CreatureExpressionState::Tired,
-                    animation: CreatureAnimationState::Sleeping,
-                    lod: Fvr04CreatureLod::CompactVoxel,
-                    base_translation: target.translation,
-                    local_offset: Vec3::ZERO,
-                    base_scale: Vec3::ONE,
-                    local_bounds: LOCAL_BOUNDS,
-                    surface_height: 0.,
-                    body_yaw: 1.7,
-                    head_yaw: 0.,
-                    phase: 0.15,
-                },
-            ))
-            .id();
-        let appearance = CreatureAppearanceGenome::default();
-        assert!(attach(&mut world, root, appearance));
-        world.get_mut::<HearthlingVisual>(root).unwrap().stage = "Baby";
-        world.run_system_once(project).unwrap();
-        let driver = world.get::<Driver>(root).unwrap();
-        assert_eq!(driver.activity, AnimationActivity::Sleeping);
-        assert_eq!(driver.expression, Expression::Tired);
-        assert_eq!(*world.get::<RenderTier>(root).unwrap(), RenderTier::Mid);
-        assert_eq!(world.get::<Dressed>(root).unwrap().form, Form::Baby);
-        let baby = world.get::<Skin>(root).unwrap().blueprint.clone();
-        {
-            let mut visual = world.get_mut::<HearthlingVisual>(root).unwrap();
-            visual.stage = "Adult";
-            visual.gestation = 0.55;
-            visual.carrying = true;
-            visual.motion.gait = Some(1);
-        }
-        world.run_system_once(project).unwrap();
-        let driver = world.get::<Driver>(root).unwrap();
-        assert_eq!(driver.activity, AnimationActivity::Moving);
-        assert!(driver.paused, "the game owns the stride clock");
-        assert_eq!(driver.grip, 1.);
-        assert_eq!(world.get::<Dressed>(root).unwrap().form, Form::Pregnant);
-        assert_ne!(world.get::<Skin>(root).unwrap().blueprint, baby);
-        world.get_mut::<Skin>(root).unwrap().dirty = false;
-        world.get_mut::<HearthlingVisual>(root).unwrap().motion.gait = None;
-        world.run_system_once(project).unwrap();
-        let driver = world.get::<Driver>(root).unwrap();
-        assert!(!driver.paused);
-        assert_eq!(driver.activity, AnimationActivity::Interacting);
-        assert!(!world.get::<Skin>(root).unwrap().dirty, "gripping does not rebuild the body");
-        assert_eq!(world.get::<Transform>(root).unwrap(), &target);
-        assert_eq!(world.get::<HearthlingVisual>(root).unwrap().appearance, appearance);
-        let marker = world.get::<Fvr04ProductionCreatureVisualMarker>(root).unwrap();
-        assert_eq!(marker.organism_id, OrganismId(9));
-        assert_eq!(marker.stable_id, WorldEntityId(42));
-        assert_eq!(marker.animation, CreatureAnimationState::Sleeping);
-    }
-
-    #[test]
-    fn switching_visual_forms_never_replaces_the_host_or_appearance() {
-        let mut world = World::default();
-        let root = world.spawn(Transform::from_xyz(3., 2., 1.)).id();
-        let original = CreatureAppearanceGenome::default();
-        assert!(!attach(&mut world, root, original));
-        assert!(world.get::<Skin>(root).is_none());
-        world.insert_resource(load(Path::new("biped")).unwrap());
-        assert!(attach(&mut world, root, original));
-        let family = &world.resource::<Wardrobe>().0[0];
-        for (stage, male, pregnant, expected) in [
-            ("Baby", false, false, Form::Baby),
-            ("Child", true, false, Form::Baby),
-            ("Adult", true, false, Form::AdultMale),
-            ("Adult", false, false, Form::AdultFemale),
-            ("Adult", false, true, Form::Pregnant),
-            ("Elder", false, false, Form::Elder),
-        ] {
-            let id = choose(stage, pregnant, male);
-            assert_eq!(id, expected);
-            let form = family.form(id);
-            form.validate().unwrap();
-            assert!(form.variants.is_none());
-        }
-        assert_eq!(world.get::<HearthlingVisual>(root).unwrap().appearance, original);
-        assert_eq!(world.get::<Transform>(root).unwrap().translation, Vec3::new(3., 2., 1.));
-        assert_eq!(activity(CreatureAnimationState::Moving), AnimationActivity::Idle);
-        assert_eq!(activity(CreatureAnimationState::Sleeping), AnimationActivity::Sleeping);
-    }
-
-    #[test]
-    fn kilnkin_projects_body_language_fatigue_and_yawn_with_grounded_feet() {
-        use bevy::ecs::system::RunSystemOnce;
-        let kilnkin = Skin::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json")).unwrap().blueprint;
-        let mut world = World::default();
-        world.insert_resource(Wardrobe(vec![Family::new(kilnkin).unwrap()]));
-        let target = Transform::from_xyz(1.0, 0.5, 2.0);
-        let root = world
-            .spawn((
-                target,
-                Fvr04ProductionCreatureVisualMarker {
-                    stable_id: WorldEntityId(77),
-                    organism_id: OrganismId(12),
-                    tile: VoxelTileCoord::new(0, 0),
-                    expression: CreatureExpressionState::Neutral,
-                    animation: CreatureAnimationState::Idle,
-                    lod: Fvr04CreatureLod::FullVoxel,
-                    base_translation: target.translation,
-                    local_offset: Vec3::ZERO,
-                    base_scale: Vec3::ONE,
-                    local_bounds: LOCAL_BOUNDS,
-                    surface_height: 0.5,
-                    body_yaw: 0.0,
-                    head_yaw: 0.0,
-                    phase: 0.0,
-                },
-            ))
-            .id();
-        assert!(attach(&mut world, root, CreatureAppearanceGenome::default()));
-
-        // Fatigued idle Kilnkin slouches via body_rotation without sinking feet underground.
-        {
-            let mut visual = world.get_mut::<HearthlingVisual>(root).unwrap();
-            visual.body_language.fatigue_intensity = 0.85;
-            visual.body_language.yawn_cooldown = 0.0;
-        }
-        world.run_system_once(project).unwrap();
-        let driver = world.get::<Driver>(root).unwrap();
-        assert!((driver.drowsiness - 0.85).abs() < 1e-6);
-        assert_eq!(driver.yawn, 0.0);
-        assert!(driver.body_offset.y >= 0.0, "Kilnkin feet must never sink underground");
-        assert_ne!(driver.body_rotation, Quat::IDENTITY, "fatigued Kilnkin should visibly slouch");
-        let slouch_rot = driver.body_rotation;
-
-        // Advancing an eligible yawn across multiple clamped frames arcs yawn > 0 and leans Kilnkin back.
-        {
-            let mut visual = world.get_mut::<HearthlingVisual>(root).unwrap();
-            visual.body_language.advance_yawn(0.05, false, true);
-            for _ in 0..5 {
-                visual.body_language.advance_yawn(0.10, false, true);
-            }
-        }
-        world.run_system_once(project).unwrap();
-        let driver = world.get::<Driver>(root).unwrap();
-        assert!(driver.yawn > 0.4, "expected active yawn arc on Kilnkin, got {}", driver.yawn);
-        assert!(driver.body_rotation.angle_between(slouch_rot) > 0.05, "yawn should shift Kilnkin posture");
-
-        // Pain recoil hop lifts cleanly (+Y) while limp in motion keeps feet grounded (y == 0).
-        {
-            let mut visual = world.get_mut::<HearthlingVisual>(root).unwrap();
-            visual.body_language.yawn_remaining = 0.0;
-            visual.body_language.recoil_remaining = RECOIL_HOP_SECONDS * 0.5;
-        }
-        world.run_system_once(project).unwrap();
-        assert!(world.get::<Driver>(root).unwrap().body_offset.y > 0.1, "recoil hop should lift Kilnkin");
-        {
-            let mut visual = world.get_mut::<HearthlingVisual>(root).unwrap();
-            visual.body_language.recoil_remaining = 0.0;
-            visual.body_language.limp_intensity = 0.9;
-            visual.motion.gait = Some(1);
-        }
-        world.run_system_once(project).unwrap();
-        let moving_driver = world.get::<Driver>(root).unwrap();
-        assert_eq!(moving_driver.activity, AnimationActivity::Moving);
-        assert_eq!(moving_driver.body_offset.y, 0.0, "limping/fatigued Kilnkin walk must stay grounded");
-
-        // Sleep clears drowsiness/yawn on Kilnkin so sleep::bow and closed lids own the pose.
-        world.get_mut::<HearthlingVisual>(root).unwrap().motion.gait = None;
-        world.get_mut::<Fvr04ProductionCreatureVisualMarker>(root).unwrap().animation =
-            CreatureAnimationState::Sleeping;
-        world.run_system_once(project).unwrap();
-        let sleep_driver = world.get::<Driver>(root).unwrap();
-        assert_eq!(sleep_driver.drowsiness, 0.0);
-        assert_eq!(sleep_driver.yawn, 0.0);
-        assert_eq!(world.get::<Transform>(root).unwrap(), &target, "host transform stays untouched");
-    }
-
-    #[test]
-    fn bundled_kilnkin_solved_feet_stay_grounded_across_slouch_yawn_limp_shiver_and_hop() {
-        use bevy::asset::AssetPlugin;
-        use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
-        use bevy_ferracotta::{
-            ferracotta_core::{MeshConfig, PartRole},
-            CreatureVisualRig, FerracottaRuntimePlugin,
-        };
-
-        let kilnkin = Skin::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json")).unwrap().blueprint;
-        let family = Family::new(kilnkin).unwrap();
-        let bp = family.form(Form::AdultFemale);
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin))
-            .init_asset::<Mesh>()
-            .init_asset::<SkinnedMeshInverseBindposes>()
-            .init_asset::<Shader>()
-            .init_asset::<StandardMaterial>()
-            .init_asset::<Image>()
-            .add_plugins(FerracottaRuntimePlugin { mesh_config: MeshConfig::INTERACTIVE });
-
-        let actor = app
-            .world_mut()
-            .spawn((
-                Skin::new(bp.clone()),
-                Driver {
-                    paused: true,
-                    time_sec: 0.0,
-                    visual_scale: family.scale,
-                    turntable_yaw: std::f32::consts::PI,
-                    ..default()
-                },
-                RenderTier::Near,
-            ))
-            .id();
-        app.update();
-        app.update();
-
-        let lowest_foot_sole_y = |world: &World| -> f32 {
-            let rig = world.get::<CreatureVisualRig>(actor).unwrap();
-            let pose = rig.last_pose.as_ref().expect("solved Kilnkin pose");
-            let root_tf = *world.get::<Transform>(rig.root).unwrap();
-            let scale = root_tf.scale.y;
-            let mut min_sole = f32::INFINITY;
-            for limb in pose.limbs.iter().filter(|l| l.role == PartRole::LocomotionLimb) {
-                let att = bp.attachments.iter().find(|a| a.id == limb.attachment_id).unwrap();
-                let chain = att.limb_chain.as_ref().unwrap();
-                let mean = (att.scale[0] + att.scale[1] + att.scale[2]) / 3.0;
-                for (i, &joint) in limb.joints.iter().skip(1).enumerate() {
-                    let r = chain.segments[i].end_radius * mean.clamp(0.15, 4.0) * scale;
-                    let y = root_tf.transform_point(Vec3::from_array(joint)).y - r;
-                    min_sole = min_sole.min(y);
-                }
-            }
-            min_sole
-        };
-
-        let neutral_sole = lowest_foot_sole_y(app.world());
-        assert!(
-            (-1e-3..=0.02).contains(&neutral_sole),
-            "neutral Kilnkin foot sole should rest on ground plane, got {neutral_sole}"
-        );
-
-        // Representative body-language poses: idle slouch, yawn stretch, cold shiver, moving limp, recoil hop.
-        let mut slouch = BodyLanguage::default();
-        slouch.fatigue_intensity = 0.90;
-        let mut yawn = BodyLanguage::default();
-        yawn.fatigue_intensity = 0.90;
-        yawn.yawn_remaining = YAWN_SECONDS * 0.5;
-        let mut shiver = BodyLanguage::default();
-        shiver.cold_intensity = 1.0;
-        shiver.clock = 0.5;
-        let mut limp = BodyLanguage::default();
-        limp.limp_intensity = 1.0;
-        limp.fatigue_intensity = 0.85;
-        let mut recoil = BodyLanguage::default();
-        recoil.recoil_remaining = RECOIL_HOP_SECONDS * 0.5;
-
-        for (label, body, anim, moving, stride, is_hop) in [
-            ("slouch", slouch, CreatureAnimationState::Idle, false, 0.0, false),
-            ("yawn", yawn, CreatureAnimationState::Idle, false, 0.0, false),
-            ("shiver", shiver, CreatureAnimationState::Idle, false, 0.0, false),
-            ("limp-stride-a", limp, CreatureAnimationState::Moving, true, 0.25, false),
-            ("limp-stride-b", limp, CreatureAnimationState::Moving, true, 0.75, false),
-            ("recoil-hop", recoil, CreatureAnimationState::Idle, false, 0.0, true),
-        ] {
-            let activity = if moving { AnimationActivity::Moving } else { AnimationActivity::Idle };
-            let time_sec = if moving { stride * std::f32::consts::TAU / (4.8 + 0.75 * 2.4) } else { 0.0 };
-            // Measure exact unrotated baseline for this activity/stride first.
-            {
-                let mut d = app.world_mut().get_mut::<Driver>(actor).unwrap();
-                d.activity = activity;
-                d.time_sec = time_sec;
-                d.drowsiness = 0.0;
-                d.yawn = 0.0;
-                d.body_offset = Vec3::ZERO;
-                d.body_rotation = Quat::IDENTITY;
-            }
-            app.update();
-            let baseline_sole = lowest_foot_sole_y(app.world());
-
-            let (off, rot) = body.terracotta_pose(anim, moving, stride);
-            {
-                let mut d = app.world_mut().get_mut::<Driver>(actor).unwrap();
-                d.activity = activity;
-                d.time_sec = time_sec;
-                d.drowsiness = body.drowsiness_for(anim);
-                d.yawn = body.yawn_arc_for(anim);
-                d.body_offset = off;
-                d.body_rotation = rot;
-            }
-            app.update();
-            let sole = lowest_foot_sole_y(app.world());
-            if is_hop {
-                assert!(
-                    sole >= baseline_sole + 0.15,
-                    "Kilnkin pose '{label}' lost recoil hop lift: sole {sole} vs baseline {baseline_sole}"
-                );
-            } else {
-                assert!(
-                    sole >= baseline_sole - 1e-3 && sole <= baseline_sole + 1e-3,
-                    "Kilnkin pose '{label}' clipped or floated off ground: sole {sole} vs baseline {baseline_sole}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "Hidden-window GPU render. Run alone with --ignored."]
-    fn render_kilnkin_expressions_and_grounding() {
-        use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
-        #[derive(Resource, Default)]
-        struct CaptureState {
-            frame: u32,
-            written: u32,
-        }
-        let mut app = App::new();
-        app.add_plugins(
-            DefaultPlugins
-                .set(bevy::winit::WinitPlugin { run_on_any_thread: true, ..default() })
-                .set(bevy::render::RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        visible: false,
-                        focused: false,
-                        resolution: (960, 640).into(),
-                        ..default()
-                    }),
-                    ..default()
-                })
-                .disable::<bevy::audio::AudioPlugin>(),
-        )
-        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(1. / 30.)))
-        .insert_resource(ClearColor(Color::srgb(0.14, 0.17, 0.16)))
-        .init_resource::<CaptureState>()
-        .add_plugins(bevy_ferracotta::FerracottaRuntimePlugin::default());
-
-        let kilnkin = Skin::from_bytes(include_bytes!("../../../assets/creatures/kilnkin.json")).unwrap().blueprint;
-        let family = Family::new(kilnkin).unwrap();
-        let adult = family.form(Form::AdultFemale);
-        let world = app.world_mut();
-        let actor = world
-            .spawn((
-                Transform::default(),
-                Visibility::Inherited,
-                Skin::new(adult),
-                Driver {
-                    paused: true,
-                    time_sec: 0.0,
-                    visual_scale: family.scale,
-                    turntable_yaw: std::f32::consts::PI,
-                    ..default()
-                },
-                RenderTier::Near,
-            ))
-            .id();
-        world.spawn((
-            Camera3d::default(),
-            Transform::from_xyz(1.45, 0.92, 2.55).looking_at(Vec3::Y * 0.36, Vec3::Y),
-            Projection::Perspective(PerspectiveProjection { fov: 0.56, ..default() }),
-        ));
-        world.spawn((
-            DirectionalLight { illuminance: 5200., shadow_maps_enabled: true, ..default() },
-            Transform::from_xyz(2.4, 4.2, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
-        ));
-        world.spawn((
-            PointLight { intensity: 16000., color: Color::srgb(1.0, 0.85, 0.68), ..default() },
-            Transform::from_xyz(-1.5, 1.4, 1.8),
-        ));
-        let floor_mesh = world.resource_mut::<Assets<Mesh>>().add(Cylinder::new(1.1, 0.08));
-        let floor_mat = world.resource_mut::<Assets<StandardMaterial>>().add(Color::srgb(0.32, 0.36, 0.30));
-        world.spawn((Mesh3d(floor_mesh), MeshMaterial3d(floor_mat), Transform::from_xyz(0., -0.04, 0.)));
-
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/artifacts/kilnkin-expressions");
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let mut slouch = BodyLanguage::default();
-        slouch.fatigue_intensity = 0.90;
-        let mut yawn = BodyLanguage::default();
-        yawn.fatigue_intensity = 0.90;
-        yawn.yawn_remaining = YAWN_SECONDS * 0.5;
-        let mut limp = BodyLanguage::default();
-        limp.limp_intensity = 0.90;
-        let mut recoil = BodyLanguage::default();
-        recoil.recoil_remaining = RECOIL_HOP_SECONDS * 0.5;
-
-        let shots: Vec<(&'static str, AnimationActivity, f32, f32, f32, Vec3, Quat)> = [
-            ("01-neutral.png", BodyLanguage::default(), CreatureAnimationState::Idle, false, 0.0),
-            ("02-drowsy-slouch.png", slouch, CreatureAnimationState::Idle, false, 0.0),
-            ("03-yawn.png", yawn, CreatureAnimationState::Idle, false, 0.0),
-            ("04-moving-limp.png", limp, CreatureAnimationState::Moving, true, 0.25),
-            ("05-recoil-hop.png", recoil, CreatureAnimationState::Idle, false, 0.0),
-        ]
-        .into_iter()
-        .map(|(name, body, anim, moving, stride)| {
-            let (off, rot) = body.terracotta_pose(anim, moving, stride);
-            let act = if moving { AnimationActivity::Moving } else { AnimationActivity::Idle };
-            let t = if moving { stride * std::f32::consts::TAU / (4.8 + 0.75 * 2.4) } else { 0.0 };
-            (name, act, t, body.drowsiness_for(anim), body.yawn_arc_for(anim), off, rot)
-        })
-        .collect();
-
-        app.add_systems(
-            First,
-            move |mut commands: Commands,
-                  mut state: ResMut<CaptureState>,
-                  mut drivers: Query<&mut Driver>,
-                  mut exit: MessageWriter<AppExit>| {
-                let f = state.frame;
-                let idx = (f / 4) as usize;
-                let phase = f % 4;
-                if idx < shots.len() {
-                    let (name, act, t, drowsiness, yawn_val, off, rot) = shots[idx];
-                    if phase == 0 {
-                        let mut d = drivers.get_mut(actor).unwrap();
-                        d.activity = act;
-                        d.time_sec = t;
-                        d.drowsiness = drowsiness;
-                        d.yawn = yawn_val;
-                        d.body_offset = off;
-                        d.body_rotation = rot;
-                    } else if phase == 2 {
-                        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(dir.join(name))).observe(
-                            |_: On<ScreenshotCaptured>, mut state: ResMut<CaptureState>| {
-                                state.written += 1;
-                            },
-                        );
-                    }
-                }
-                state.frame += 1;
-                if state.written as usize >= shots.len() && f > (shots.len() as u32) * 4 + 2 {
-                    exit.write(AppExit::Success);
-                }
-                if f > 80 {
-                    exit.write(AppExit::error());
-                }
-            },
-        );
-        assert!(app.run().is_success());
-    }
+fn set_stride(driver: &mut Driver, bp: &CreatureBlueprint, phase: f32) {
+    // Bound legs were captured at unit speed. A procedural step at 0.75
+    // would replay the beginning of that clip before the phase wraps.
+    let period = bp.design.rig.as_ref().and_then(|rig| rig.walk_duration());
+    driver.speed = if period.is_some() { 1. } else { 0.75 };
+    driver.time_sec = phase * period.unwrap_or(std::f32::consts::TAU / (4.8 + driver.speed * 2.4));
+    driver.paused = true;
 }

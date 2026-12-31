@@ -32,9 +32,9 @@ Walk, Run, Walk forward, Run forward, Walk backwards, Sneak, Sidestep left, Side
 
 Jump up, Jump forward, Hop, Land, Sit down, Stand up, Lie down, Wake up, Turn left, Turn right, Full-body stretch, Crouch, Rise from crouch.
 
-**Interaction**
+**Selected interactions**
 
-Reach forward left, Reach forward right, Reach overhead, Reach low, Grab left, Grab right, Pick up with both paws, Lift overhead, Carry hold, Put down, Release left, Release right, Eat and chew, Drink, Push, Pull, Throw underhand, Dig, Sniff, Groom face.
+Reach forward left, Reach forward right, Reach overhead, Reach low, Grab left, Grab right, Pick up with both paws, Lift overhead, Carry hold, Put down, Release left, Release right, Eat and chew, Push, Pull, Throw underhand, Dig, Sniff, Groom face.
 
 **Gesture**
 

@@ -3,44 +3,33 @@
 //! Acquired weights and KV contents are never passed to this module.
 
 use super::*;
-use alife_core::{CompiledSynapseKind, LobeKind, NeuralAllocationV1};
-
-const INVALID: ScaffoldContractError = ScaffoldContractError::InvalidSparseProjectionSchema;
+use alife_core::{CompiledSynapseKind, LobeKind, NeuralAllocationV1, MAX_DENDRITIC_BRANCHES_PER_NEURON};
 
 pub(super) fn build_branches(
     brain: &BrainPhenotype,
     inherited: DendriticBranchSet,
-) -> Result<DendriticBranchSet, ScaffoldContractError> {
+) -> alife_core::ContractResult<DendriticBranchSet> {
     let capacity = usize::from(brain.cognitive_architecture().dendritic_branch_capacity());
     let original = inherited.branches().len();
-    if original > capacity {
-        return Err(INVALID);
-    }
+    bail_if!(original > capacity, ERR_SPARSE);
     // New Standard2048 lives fill the space above the actual template.
-    // A small imported brain can grow without crossing an arbitrary threshold.
-    // Other capacity classes retain their own scaffold contracts.
-    if brain.brain_class_id() != BrainCapacityClass::N2048_ID {
-        return Ok(inherited);
-    }
-    let extra = capacity - original;
-    if extra == 0 {
+    if brain.brain_class_id() != BrainCapacityClass::N2048_ID || capacity == original {
         return Ok(inherited);
     }
     inherited.validate_for_neuron_count(brain.neuron_count())?;
     let count = brain.neuron_count() as usize;
-    let mut incoming = vec![Vec::new(); count];
-    let mut used = vec![0; count];
+    let (mut incoming, mut used) = (vec![Vec::new(); count], vec![0; count]);
     for branch in inherited.branches() {
         used[branch.target as usize] += 1;
     }
     let expression = alife_core::phenotype::RecurrentExpression::for_brain(brain);
-    for (i, synapse) in brain.synapses().iter().enumerate() {
-        if matches!(synapse.kind(), CompiledSynapseKind::Recurrent) && !expression.withdrawn(i) {
-            incoming[synapse.target() as usize].push(synapse.source());
+    for (i, s) in brain.synapses().iter().enumerate() {
+        if matches!(s.kind(), CompiledSynapseKind::Recurrent) && !expression.withdrawn(i) {
+            incoming[s.target() as usize].push(s.source());
         }
     }
     let mut branches = inherited.branches().to_vec();
-    let mut remaining = extra;
+    let mut remaining = capacity - original;
     for pass in 0..MAX_DENDRITIC_BRANCHES_PER_NEURON {
         // Spread the first additions across the brain before reusing a target.
         for i in 0..count {
@@ -64,28 +53,23 @@ pub(super) fn build_branches(
             }
         }
     }
-    Err(INVALID)
+    Err(ERR_SPARSE)
 }
 
 pub(super) fn append_regional_connections(
     brain: &BrainPhenotype,
     edges: &mut Vec<GpuV11SparseEdge>,
-) -> Result<(), ScaffoldContractError> {
+) -> alife_core::ContractResult<()> {
     use LobeKind::*;
     let architecture = brain.cognitive_architecture();
     let allocation = architecture.allocation();
-    let width = u32::from(architecture.motor_head_width());
-    let heads = u32::from(architecture.motor_head_count());
+    let (width, heads) = (u32::from(architecture.motor_head_width()), u32::from(architecture.motor_head_count()));
     if brain.brain_class_id() != BrainCapacityClass::N2048_ID || (!allocation.has_regional_changes() && width == 8) {
         return Ok(());
     }
-    let region = |kind| brain.lobe_layout().region(kind).filter(|r| r.enabled).ok_or(INVALID);
-    let reserve = region(FlexibleReserve)?;
-    let temporal = region(TemporalPredictive)?;
-    let motor = region(ActionPlanning)?;
-    if reserve.len < 96 || width * heads > motor.len {
-        return Err(INVALID);
-    }
+    let region = |kind| brain.lobe_layout().region(kind).filter(|r| r.enabled).ok_or(ERR_SPARSE);
+    let (reserve, temporal, motor) = (region(FlexibleReserve)?, region(TemporalPredictive)?, region(ActionPlanning)?);
+    bail_if!(reserve.len < 96 || width * heads > motor.len, ERR_SPARSE);
     let expression = alife_core::phenotype::RecurrentExpression::for_brain(brain);
     let recurrent: Vec<_> = brain
         .synapses()
@@ -106,9 +90,7 @@ pub(super) fn append_regional_connections(
     let mut append = |source, target, weight, route| {
         edges.push(GpuV11SparseEdge { source, target, weight, route });
     };
-    // A recruited relay receives and sends for the selected lobe. A
-    // returning native site feeds the reserve. Its former projections are
-    // disabled at compilation by RecurrentExpression, even under throttling.
+    // A recruited relay receives and sends for the selected lobe. A returning native site feeds the reserve.
     for (pool, (kind, change)) in [
         (PerceptualIntegration, allocation.sensory),
         (MultimodalAssociation, allocation.association),
@@ -122,17 +104,16 @@ pub(super) fn append_regional_connections(
         }
         let sites = alife_core::phenotype::RecurrentExpression::regional_sites(brain.synapses(), kind);
         let base = reserve.start + pool as u32 * NeuralAllocationV1::SITES_PER_REGION as u32;
+        let route = u32::from(kind.raw());
         for index in 0..u32::from(change.unsigned_abs()) {
-            let site = *sites.get(index as usize).ok_or(INVALID)?;
-            let relay = base + index;
-            let route = u32::from(kind.raw());
+            let (site, relay) = (*sites.get(index as usize).ok_or(ERR_SPARSE)?, base + index);
             if occupied.insert((site, relay)) {
                 append(site, relay, 0.5, if change > 0 { route } else { u32::from(FlexibleReserve.raw()) });
             }
             if change > 0 {
                 if let Some(target) = (0..temporal.len)
                     .map(|i| temporal.start + (site * 17 + i) % temporal.len)
-                    .find(|&target| occupied.insert((relay, target)))
+                    .find(|&t| occupied.insert((relay, t)))
                 {
                     append(relay, target, 0.25, route);
                 }
@@ -140,8 +121,7 @@ pub(super) fn append_regional_connections(
         }
     }
 
-    // Change the number of transmitting pairs across routes without moving
-    // the trained arrays. Never reconnect a retired source or motor site.
+    // Change the number of transmitting pairs across routes without moving the trained arrays.
     let mut remaining = allocation.recurrent_edges.max(0) as usize;
     for i in (0..101).flat_map(|start| (start..recurrent.len()).step_by(101)) {
         if remaining == 0 {
@@ -157,36 +137,27 @@ pub(super) fn append_regional_connections(
         append(s.source(), target, 0.125_f32.copysign(s.genetic_weight()), route);
         remaining -= 1;
     }
-    if remaining != 0 {
-        return Err(INVALID);
-    }
+    bail_if!(remaining != 0, ERR_SPARSE);
 
     // Narrower heads retire incoming connections in RecurrentExpression.
     if width > 8 {
         let sites = alife_core::phenotype::RecurrentExpression::planning_sites(brain.synapses());
+        let route = u32::from(ActionPlanning.raw());
         for index in 8 * heads..width * heads {
             let site = sites[index as usize];
-            let route = u32::from(ActionPlanning.raw());
-            // Each new planning cell gets a predictive input and a
-            // lateral readout, including cells on previously empty tiles.
-            // If a dense imported graph already supplies every possible
-            // connection, preserve those paths without duplicating them.
             if let Some(input) = (0..temporal.len)
                 .map(|i| temporal.start + (index * 17 + i) % temporal.len)
-                .find(|&source| occupied.insert((source, site)))
+                .find(|&src| occupied.insert((src, site)))
             {
                 append(input, site, 0.5, route);
             }
             if let Some(output) = (0..8)
                 .map(|step| sites[((index + step * heads) % (8 * heads)) as usize])
-                .find(|&target| occupied.insert((site, target)))
+                .find(|&t| occupied.insert((site, t)))
             {
                 append(site, output, 0.125, route);
             }
         }
     }
-    if edges.len() > MAX_VNEXT_SPARSE_EDGES {
-        return Err(INVALID);
-    }
-    Ok(())
+    alife_core::reject_if(edges.len() > alife_core::dendritic::max_vnext_sparse_edges(brain.neuron_count()), ERR_SPARSE)
 }

@@ -1,13 +1,15 @@
 //! Physical examples within shared categories. These recipes are construction
 //! data, never semantic labels or desirability scores supplied to the brain.
 use crate::{GroundedPhysicalProperties, HeadlessWorld, WorldEditorSpawnSpec, WorldObject, WorldObjectKind};
-use alife_core::{OrganismId, ScaffoldContractError, Vec3f, WorldEntityId};
+use alife_core::{ContractError, ContractResult, OrganismId, Vec3f, WorldEntityId};
 use serde::{Deserialize, Serialize};
 
 /// Bounded pool of persistent, reusable physical playthings offered by the Hand.
 pub const PLAYER_PLAYTHING_LABELS: [&str; 4] =
     ["player-plaything", "player-plaything-2", "player-plaything-3", "player-plaything-4"];
 const PLAYER_PLAYTHING_PROTECT_RADIUS: f32 = 2.0;
+const BALL_RADIUS: f32 = 0.3;
+const TABLE_RADIUS: f32 = 0.5;
 
 pub fn is_player_plaything_label(label: &str) -> bool {
     let normalized = label.trim().to_ascii_lowercase();
@@ -164,18 +166,30 @@ impl FoodVariety {
     }
 }
 
+enum PlaythingOffer<'a> {
+    Reuse(&'a WorldObject),
+    Spawn(&'static str),
+}
+
 impl HeadlessWorld {
     /// A planted harvest and a direct offering use the same existing physical food recipes.
-    pub fn spawn_player_food(
+    pub fn spawn_player_food(&mut self, position: Vec3f, variety: FoodVariety) -> ContractResult<WorldEntityId> {
+        let id = self.spawn_food_variety(position, variety)?;
+        self.record_last_player_gift(id);
+        Ok(id)
+    }
+
+    /// Natural island food sources share the physical recipe without claiming player gift provenance.
+    pub(crate) fn spawn_food_variety(
         &mut self,
         position: Vec3f,
         variety: FoodVariety,
-    ) -> Result<WorldEntityId, ScaffoldContractError> {
+    ) -> ContractResult<WorldEntityId> {
         let variety = if self.island_climate().is_some() { variety.island_recipe() } else { variety };
         let label = (0..=self.object_count())
             .map(|suffix| format!("player-food-t{}-{suffix}", self.tick().raw()))
             .find(|label| self.entity_id(label).is_none())
-            .ok_or(ScaffoldContractError::InvalidId)?;
+            .ok_or(ContractError::InvalidId)?;
         let id = self.editor_spawn_object(WorldEditorSpawnSpec {
             label,
             kind: WorldObjectKind::Food,
@@ -191,10 +205,10 @@ impl HeadlessWorld {
     }
 
     /// Saved objects keep the resulting values; loading never reruns recipes.
-    pub fn set_food_variety(&mut self, id: WorldEntityId, variety: FoodVariety) -> Result<(), ScaffoldContractError> {
-        let object = self.entity(id).ok_or(ScaffoldContractError::InvalidId)?;
+    pub fn set_food_variety(&mut self, id: WorldEntityId, variety: FoodVariety) -> ContractResult<()> {
+        let object = self.entity(id).ok_or(ContractError::InvalidId)?;
         if object.kind != WorldObjectKind::Food || object.consumed || object.carried_by.is_some() {
-            return Err(ScaffoldContractError::InvalidActionDecision);
+            return Err(ContractError::InvalidActionDecision);
         }
         let physical = variety.physical(object.grounded_physical);
         self.set_grounded_physical_properties(id, physical)?;
@@ -203,12 +217,7 @@ impl HeadlessWorld {
         self.record_island_food(id, variety);
         Ok(())
     }
-    pub fn spawn_toy(
-        &mut self,
-        label: &str,
-        position: Vec3f,
-        movable: bool,
-    ) -> Result<WorldEntityId, ScaffoldContractError> {
+    pub fn spawn_toy(&mut self, label: &str, position: Vec3f, movable: bool) -> ContractResult<WorldEntityId> {
         self.editor_spawn_object(WorldEditorSpawnSpec {
             label: label.into(),
             kind: if movable { WorldObjectKind::Ball } else { WorldObjectKind::ActivityToy },
@@ -216,97 +225,114 @@ impl HeadlessWorld {
             position,
             nutrition: 0.0,
             hazard_pain: 0.0,
-            radius: if movable { 0.3 } else { 0.5 },
+            radius: if movable { BALL_RADIUS } else { TABLE_RADIUS },
             token_id: None,
         })
     }
 
-    /// Whether a bounded persistent plaything can be reused or spawned for
-    /// `recipient` without stealing a toy from another living creature or the Hand.
-    pub fn can_offer_player_play(&self, recipient: Option<OrganismId>) -> bool {
-        let mut has_unspawned = false;
-        for label in PLAYER_PLAYTHING_LABELS {
-            match self.entity_id(label).and_then(|id| self.entity(id)) {
-                Some(toy) if plaything_is_reusable(self, toy, recipient) => return true,
-                Some(_) => {}
-                None => has_unspawned = true,
+    fn play_recipient(&self, id: OrganismId) -> Option<&WorldObject> {
+        self.organism_registry()
+            .get(id)
+            .filter(|record| record.lifecycle().is_alive())
+            .and_then(|record| self.entity(record.world_entity_id()))
+    }
+
+    fn plaything_offer(&self, actor: Option<&WorldObject>) -> Option<PlaythingOffer<'_>> {
+        let free = self.ecology().config.max_world_objects.saturating_sub(self.object_count());
+        let table = usize::from(self.entity_id("player-activity-toy").is_none());
+        if free < table {
+            return None;
+        }
+
+        // Only loose world objects can be reused. Equal distances keep slot order.
+        let live = PLAYER_PLAYTHING_LABELS.map(|label| self.entity_id(label));
+        let recipient = actor.and_then(|o| o.organism_id);
+        let distance = |toy: &WorldObject| actor.map_or(0.0, |o| vec3_distance(o.position, toy.position));
+        let reusable = live
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.entity(id))
+            .filter(|toy| plaything_is_reusable(self, toy, recipient))
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        if let Some(toy) = reusable {
+            return Some(PlaythingOffer::Reuse(toy));
+        }
+        if free == table {
+            return None;
+        }
+
+        // Packing frees world capacity but reserves the label for unpacking.
+        // Count identities separately because a slot can occur more than once.
+        let mut occupied = live.map(|id| id.is_some());
+        let mut count = live.iter().flatten().count();
+        if let Some(dressing) = self.island_dressing_state() {
+            for item in dressing.satchel.values() {
+                if let Some(slot) = PLAYER_PLAYTHING_LABELS.iter().position(|&label| label == item.object.label) {
+                    occupied[slot] = true;
+                    count += 1;
+                }
             }
         }
-        has_unspawned && self.object_count() < self.ecology().config.max_world_objects
+        if count >= PLAYER_PLAYTHING_LABELS.len() {
+            return None;
+        }
+        let slot = occupied.iter().position(|&taken| !taken)?;
+        Some(PlaythingOffer::Spawn(PLAYER_PLAYTHING_LABELS[slot]))
+    }
+
+    /// Check pool and world capacity. The offer still needs a safe physical landing.
+    pub fn can_offer_player_play(&self, recipient: Option<OrganismId>) -> bool {
+        let actor = match recipient {
+            Some(id) => {
+                let Some(actor) = self.play_recipient(id) else { return false };
+                Some(actor)
+            }
+            None => None,
+        };
+        self.plaything_offer(actor).is_some()
     }
 
     /// Offer a bounded, persistent/reusable physical plaything to `organism`
     /// without stealing any toy carried, held, or actively near another living
     /// creature. This supplies physical inspection/contact only; it never sets
     /// intent, chemical reward, or social relationship.
-    pub fn offer_player_play(&mut self, organism: OrganismId) -> Result<WorldEntityId, ScaffoldContractError> {
-        let object = self
-            .organism_registry()
-            .get(organism)
-            .filter(|record| record.lifecycle().is_alive())
-            .and_then(|record| self.entity(record.world_entity_id()))
-            .ok_or(ScaffoldContractError::InvalidId)?;
-        let actor_position = object.position;
-        let actor_yaw = object.body_yaw;
-        let ground = |world: &HeadlessWorld, mut p: Vec3f, radius: f32| -> Result<Vec3f, ScaffoldContractError> {
-            if let Some(terrain) = world.terrain() {
-                let mut limits = terrain.limits();
-                limits.body_radius = radius;
-                let surface = terrain.surface();
-                if !surface.walkable_with(p.x, p.z, limits) {
-                    return Err(ScaffoldContractError::InvalidActionDecision);
-                }
-                p.y = surface.height(p.x, p.z).ok_or(ScaffoldContractError::InvalidId)?;
-            }
-            Ok(p)
+    pub fn offer_player_play(&mut self, organism: OrganismId) -> ContractResult<WorldEntityId> {
+        let actor = self.play_recipient(organism).ok_or(ContractError::InvalidId)?;
+        let offer = self.plaything_offer(Some(actor)).ok_or(ContractError::InvalidActionDecision)?;
+        let moving = match offer {
+            PlaythingOffer::Reuse(toy) => Some(toy.id),
+            PlaythingOffer::Spawn(_) => None,
         };
-        let position = ground(
-            self,
-            Vec3f::new(
-                actor_position.x + 1.5 * actor_yaw.cos(),
-                actor_position.y,
-                actor_position.z + 1.5 * actor_yaw.sin(),
-            ),
-            0.3,
-        )?;
+        let position = self
+            .plaything_site(
+                actor.position,
+                [1.5 * actor.body_yaw.cos(), 1.5 * actor.body_yaw.sin()],
+                BALL_RADIUS,
+                moving,
+            )
+            .ok_or(ContractError::InvalidActionDecision)?;
         let mut staged = self.clone();
-        let reusable = PLAYER_PLAYTHING_LABELS
-            .into_iter()
-            .enumerate()
-            .filter_map(|(slot, label)| {
-                let id = staged.entity_id(label)?;
-                let toy = staged.entity(id)?;
-                plaything_is_reusable(&staged, toy, Some(organism)).then_some((
-                    vec3_distance(actor_position, toy.position),
-                    slot,
-                    label,
-                    id,
-                    toy.kind,
-                    toy.token_id,
-                ))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let toy = if let Some((_, _, label, id, kind, token_id)) = reusable {
-            if kind == WorldObjectKind::Token && token_id == Some(1) {
+        let toy = match offer {
+            PlaythingOffer::Reuse(toy) if toy.kind == WorldObjectKind::Token => {
                 // Explicitly replace the old development prop on a new player
                 // offer; ordinary save/load leaves identities untouched.
-                staged.editor_remove_object(id)?;
-                staged.spawn_toy(label, position, true)?
-            } else {
-                staged.editor_move_object(id, position)?;
-                id
+                staged.editor_remove_object(toy.id)?;
+                staged.spawn_toy(&toy.label, position, true)?
             }
-        } else if let Some(label) = PLAYER_PLAYTHING_LABELS.into_iter().find(|label| staged.entity_id(label).is_none())
-        {
-            staged.spawn_toy(label, position, true)?
-        } else {
-            return Err(ScaffoldContractError::InvalidActionDecision);
+            PlaythingOffer::Reuse(toy) => {
+                staged.editor_move_object(toy.id, position)?;
+                toy.id
+            }
+            PlaythingOffer::Spawn(label) => staged.spawn_toy(label, position, true)?,
         };
         // The activity toy has a persistent fixed location after placement.
         if staged.entity_id("player-activity-toy").is_none() {
-            let station_position = ground(&staged, Vec3f::new(position.x + 1.5, position.y, position.z + 1.5), 0.5)?;
+            let station_position = staged
+                .plaything_site(position, [1.5, 1.5], TABLE_RADIUS, None)
+                .ok_or(ContractError::InvalidActionDecision)?;
             staged.spawn_toy("player-activity-toy", station_position, false)?;
         }
+        staged.record_last_player_gift(toy);
         *self = staged;
         Ok(toy)
     }
