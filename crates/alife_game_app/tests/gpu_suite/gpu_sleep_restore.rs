@@ -20,7 +20,7 @@ use alife_game_app::{
 use alife_gpu_backend::GpuClosedLoopBackend;
 use alife_runtime::{GpuAuthoritativeSession, GpuSessionConsumerKind};
 use alife_world::persistence::{
-    AssetManifest, ExactCognitiveCheckpointState, PortableSaveFile, GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION,
+    AssetManifest, ExactCognitiveCheckpointState, PortableSaveFile,
     V11_EXACT_COGNITIVE_STATE_SCHEMA_VERSION,
 };
 use alife_world::TrackedObjectRegistry;
@@ -102,37 +102,12 @@ fn awake_checkpoint_restores_every_mutable_gpu_bank_exactly() {
         structural_edit_receipts: Vec::new(),
         last_sleep_report: None,
         runtime_cognition: None,
-        private_semantic_prior: None,
         private_training_sampling: None,
     };
     canonical_write.attach_exact_cognitive_state(&store, &canonical_exact).unwrap();
     let mut canonical_manifest = AssetManifest::empty();
     merge_gpu_checkpoint_manifest_entries(&mut canonical_manifest, canonical_write.manifest_entries.clone()).unwrap();
     canonical_manifest.validate_with_root(&asset_root).unwrap();
-
-    let mut missing_exact_v5 = canonical_write.save_state.clone();
-    missing_exact_v5.schema_version = GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION;
-    missing_exact_v5.live_structural_topology = None;
-    missing_exact_v5.exact_cognitive_state = None;
-    let mut missing_exact_target = GpuAuthoritativeSession::new(
-        GpuClosedLoopBackend::new_test_session().expect("required Vulkan adapter"),
-        GpuSessionConsumerKind::Challenge,
-    );
-    assert!(
-        store.restore_brain(&mut missing_exact_target, &canonical_manifest, &missing_exact_v5,).is_err(),
-        "shape-valid v5 without exact cognitive topology authority must fail closed"
-    );
-
-    let mut explicit_canonical_v5 = canonical_write.save_state.clone();
-    explicit_canonical_v5.schema_version = GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION;
-    explicit_canonical_v5.live_structural_topology = None;
-    let mut canonical_v5_target = GpuAuthoritativeSession::new(
-        GpuClosedLoopBackend::new_test_session().expect("required Vulkan adapter"),
-        GpuSessionConsumerKind::Challenge,
-    );
-    store
-        .restore_brain(&mut canonical_v5_target, &canonical_manifest, &explicit_canonical_v5)
-        .expect("explicitly canonical v5 exact cognitive state remains readable");
 
     let structural_target = phenotype.candidate_decoder().motor_start();
     let structural_source = (structural_target + 1) % phenotype.neuron_count();
@@ -185,13 +160,6 @@ fn awake_checkpoint_restores_every_mutable_gpu_bank_exactly() {
     let mut target = GpuAuthoritativeSession::new(
         GpuClosedLoopBackend::new_test_session().expect("required Vulkan adapter"),
         GpuSessionConsumerKind::Challenge,
-    );
-    let mut forged_legacy = write.save_state.clone();
-    forged_legacy.schema_version = GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION;
-    forged_legacy.live_structural_topology = None;
-    assert!(
-        store.restore_brain(&mut target, &manifest, &forged_legacy).is_err(),
-        "a structurally divergent v6 checkpoint must not become implicit v5 state"
     );
     let restored = store.restore_brain(&mut target, &manifest, &write.save_state).unwrap();
     assert_eq!(restored.sleep, SleepState::awake_at(Tick::ZERO));

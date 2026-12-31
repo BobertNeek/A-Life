@@ -285,27 +285,6 @@ fn habitat_authority_round_trips_with_membership_and_transfer_provenance() {
 }
 
 #[test]
-fn legacy_save_without_habitats_defaults_every_creature_to_wild() {
-    let save = PortableSaveFile::from_headless_world(
-        "legacy-habitat-default",
-        &fixture_world(),
-        RuntimeConfig::deterministic_default(4242, BrainScaleTier::Nano512),
-        fixture_manifest(),
-        vec![fixture_creature()],
-    )
-    .unwrap();
-    let mut legacy = serde_json::to_value(save).unwrap();
-    legacy["world"].as_object_mut().unwrap().remove("habitats");
-    let loaded = PortableSaveFile::from_json_str(&legacy.to_string()).unwrap();
-    loaded.validate_with_asset_root(temp_root("legacy_habitat_default")).unwrap();
-    let membership = loaded.world.habitats.membership(OrganismId(1)).unwrap();
-    assert_eq!(membership.habitat_id, HabitatId::DEFAULT_WILD);
-    assert_eq!(membership.origin_tick, Tick::ZERO);
-    assert!(loaded.world.habitats.transfers().is_empty());
-    assert!(serde_json::to_value(&loaded).unwrap()["world"].get("habitats").is_some());
-}
-
-#[test]
 fn current_world_objects_reject_tampered_or_partial_tracking_identity() {
     let save = PortableSaveFile::from_headless_world(
         "grounded-tamper-rejection",
@@ -318,7 +297,7 @@ fn current_world_objects_reject_tampered_or_partial_tracking_identity() {
     let current = serde_json::to_value(&save).unwrap();
     let mut tampered = current.clone();
     tampered["world"]["objects"][0]["tracking_key"][0] = serde_json::json!(0);
-    assert!(PortableSaveFile::from_json_str(&tampered.to_string()).is_err());
+    assert!(PortableSaveFile::from_json_str(&tampered.to_string()).unwrap().validate_in_memory_contract().is_err());
     // Current saves require all gaze and opacity fields.
     for field in ["body_yaw", "head_yaw", "optical_opacity"] {
         let mut partial_gaze = current.clone();

@@ -526,7 +526,6 @@ fn birth_checkpoint(
     exact.predictor = learned.predictor.for_promoted_founder();
     exact.dendritic_branches = learned.dendritic_branches;
     exact.structural_plasticity = learned.structural_plasticity.for_promoted_founder();
-    exact.private_semantic_prior = None;
     exact.private_training_sampling = None;
     cloned.attach_exact_cognitive_state(store, &exact)?;
     Ok(cloned)

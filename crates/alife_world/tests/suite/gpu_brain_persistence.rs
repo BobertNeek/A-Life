@@ -11,7 +11,7 @@ use alife_world::persistence::{
     AssetKind, AssetManifest, AssetManifestEntry, AssetPresence, GpuBackendProvenanceSave, GpuBrainAssetRef,
     GpuBrainSaveState, GpuSleepAssetState, MemorySidecarSaveState, NeuralGpuBackendApi, PortableAssetDigest,
     ThrottleReplaySaveState, TopologySidecarSaveSummary, GPU_BACKEND_PROVENANCE_SAVE_SCHEMA_VERSION,
-    GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION,
+    GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION,
 };
 use alife_world::TrackedObjectRegistry;
 
@@ -80,7 +80,6 @@ fn r06_exact_cognitive_checkpoint_preserves_acquired_predictor_and_rejects_legac
         structural_edit_receipts: Vec::new(),
         last_sleep_report: None,
         runtime_cognition: None,
-        private_semantic_prior: None,
         private_training_sampling: None,
     };
     let encoded = checkpoint.encode().unwrap();
@@ -234,14 +233,14 @@ fn save_for_sleep(sleep: SleepState) -> GpuBrainSaveState {
             | ConsolidationState::Completed { .. }
     );
     GpuBrainSaveState {
-        schema_version: GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION,
+        schema_version: GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION,
         organism_id,
         phenotype_hash: PhenotypeHash([1, 2, 3, 4]),
         capacity_class_id: BrainCapacityClass::n512().id(),
         sensor_profile,
         immutable_phenotype: asset("immutable-phenotype"),
         phenotype_compiler_inputs: asset("compiler-inputs"),
-        live_structural_topology: None,
+        live_structural_topology: Some(asset("live-structural-topology")),
         legacy_nano512_compatibility_receipt: None,
         active_weight_generation: if committed { 10 } else { 9 },
         active_weight_bank: if committed { 1 } else { 0 },

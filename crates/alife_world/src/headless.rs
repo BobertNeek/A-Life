@@ -4069,7 +4069,6 @@ impl HeadlessWorld {
             organism_records,
             external_actor_ids,
             voxel_backend: None,
-            habitat_authority_was_missing: false,
         }
     }
     pub(crate) fn from_save_state(state: &crate::WorldSaveState) -> Result<Self, ScaffoldContractError> {

@@ -7,8 +7,6 @@ use alife_world::{PersistentVoxelWorldSaveState, PersistentVoxelWorldSnapshot};
 use crate::prelude::*;
 use crate::*;
 
-mod profile_words;
-
 pub const PRODUCTION_VOXEL_COMMAND: &str = "production-voxel";
 pub const PRODUCTION_VOXEL_WINDOW_TITLE: &str = "A-Life Voxel Frontend";
 pub const PRODUCTION_VOXEL_RENDERER_PROFILE: &str = "internal-layered-grid";
@@ -255,20 +253,6 @@ impl Fvr05ProductionOverlayKind {
     }
 }
 
-fn deserialize_enabled_overlays<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<Fvr05ProductionOverlayKind>, D::Error> {
-    Ok(Vec::<String>::deserialize(deserializer)?
-        .into_iter()
-        .filter_map(|name| match name.as_str() {
-            "Resources" => Some(Fvr05ProductionOverlayKind::Resources),
-            "Danger" => Some(Fvr05ProductionOverlayKind::Danger),
-            "ChunkBoundaries" => Some(Fvr05ProductionOverlayKind::ChunkBoundaries),
-            _ => None,
-        })
-        .collect())
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Fvr05ProductionInspectorTab {
     Creature,
@@ -303,7 +287,7 @@ pub struct Fvr05ProductionUxSettings {
     pub selected_profile: ProductionFrontendProfileId,
     pub preferred_profile_for_next_launch: ProductionFrontendProfileId,
     pub active_inspector_tab: Fvr05ProductionInspectorTab,
-    #[serde(deserialize_with = "deserialize_enabled_overlays")]
+    #[serde(default)]
     pub enabled_overlays: Vec<Fvr05ProductionOverlayKind>,
     pub camera_mode: String,
     pub paused: bool,
@@ -325,11 +309,7 @@ pub struct Fvr05ProductionUxSettings {
     pub backend_descriptor: String,
     pub validation_receipt: String,
     /// Trusted novel word bindings (`129..=192`) scoped by authoritative `save_id`.
-    #[serde(
-        default,
-        deserialize_with = "profile_words::strict",
-        skip_serializing_if = "std::collections::BTreeMap::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub speech_word_bindings_by_save: std::collections::BTreeMap<String, Vec<alife_core::SurfaceTokenBinding>>,
 }
 
@@ -473,23 +453,14 @@ impl Fvr05ProductionUxSettings {
 
     /// Preferences are optional. Only the admitted world supplies runtime paths
     /// and a failed read must not discard speech bindings held by the session.
-    pub(crate) fn load_or_recover(path: &Path, mut fallback: Self) -> (Self, Option<String>) {
-        let mut read = || -> Result<Self, GameAppShellError> {
+    pub(crate) fn load_or_recover(path: &Path, fallback: Self) -> (Self, Option<String>) {
+        let read = || -> Result<Self, GameAppShellError> {
             let metadata = fs::symlink_metadata(path)?;
             if is_reparse_point(&metadata) || !metadata.is_file() {
                 return Err(invalid("interface settings path must be a regular file"));
             }
-            let text = fs::read_to_string(path)?;
-            let mut settings = match Self::from_json_str(&text) {
-                Ok(settings) => settings,
-                Err(error) => {
-                    fallback.merge_speech_bindings(&profile_words::recover(&text))?;
-                    return Err(error);
-                }
-            };
+            let mut settings = Self::from_json_str(&fs::read_to_string(path)?)?;
             settings.refresh_runtime_context(&fallback);
-            // Headless is a command for this session. Replaying it from a
-            // profile on startup or Load would silently close the window.
             if settings.playback_mode() == ProductionRunMode::HeadlessMaxSpeed {
                 settings.run_mode = Some(fallback.playback_mode());
             }
@@ -509,8 +480,10 @@ impl Fvr05ProductionUxSettings {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
-    // Never pick a winner for conflicting words or token IDs across sessions.
-    fn merge_speech_bindings(&mut self, other: &profile_words::Dictionaries) -> Result<(), GameAppShellError> {
+    fn merge_speech_bindings(
+        &mut self,
+        other: &std::collections::BTreeMap<String, Vec<alife_core::SurfaceTokenBinding>>,
+    ) -> Result<(), GameAppShellError> {
         if other.is_empty() || other == &self.speech_word_bindings_by_save {
             return Ok(());
         }
@@ -528,73 +501,39 @@ impl Fvr05ProductionUxSettings {
         Ok(())
     }
 
-    fn read_prior_profile(path: &Path) -> Result<(profile_words::Dictionaries, Option<Vec<u8>>), GameAppShellError> {
+    fn read_prior_speech_bindings(
+        path: &Path,
+    ) -> Result<std::collections::BTreeMap<String, Vec<alife_core::SurfaceTokenBinding>>, GameAppShellError> {
         match fs::symlink_metadata(path) {
             Ok(m) if is_reparse_point(&m) || !m.is_file() => {
                 return Err(invalid("interface settings path must be a regular file"));
             }
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Default::default(), None)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
             Err(e) => return Err(e.into()),
         }
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Default::default(), None)),
-            Err(e) => return Err(e.into()),
-        };
-        let text = std::str::from_utf8(&bytes).ok();
-        if let Some(prior) = text.and_then(|s| Self::from_json_str(s).ok()) {
-            return Ok((prior.speech_word_bindings_by_save, None));
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(Self::from_json_str(&text).map(|p| p.speech_word_bindings_by_save).unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(e.into()),
         }
-        Ok((text.map(profile_words::recover).unwrap_or_default(), Some(bytes)))
     }
 
     #[cfg(all(feature = "bevy-app", feature = "gpu-runtime"))]
     pub(crate) fn recover_speech_bindings(&mut self, path: &Path) -> Result<(), GameAppShellError> {
-        self.merge_speech_bindings(&Self::read_prior_profile(path)?.0)
-    }
-
-    // Atomic replacement changes the profile's file identity. Hold a stable
-    // sibling from the read through publication. The OS releases it on exit.
-    fn lock_profile(
-        path: &Path,
-    ) -> Result<(fs::File, profile_words::Dictionaries, Option<Vec<u8>>), GameAppShellError> {
-        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        let lock_path = path.with_added_extension("lock");
-        match fs::symlink_metadata(&lock_path) {
-            Ok(m) if is_reparse_point(&m) || !m.is_file() => {
-                return Err(invalid("interface settings lock path must be a regular file"));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
-        match lock.try_lock() {
-            Ok(()) => {
-                let (words, invalid_bytes) = Self::read_prior_profile(path)?;
-                Ok((lock, words, invalid_bytes))
-            }
-            Err(fs::TryLockError::WouldBlock) => Err(invalid("Another session is saving this profile. Retry Save.")),
-            Err(fs::TryLockError::Error(error)) => Err(error.into()),
-        }
+        self.merge_speech_bindings(&Self::read_prior_speech_bindings(path)?)
     }
 
     #[cfg(any(feature = "bevy-app", test))]
     pub(crate) fn write_profile(&mut self, path: &Path, cleared_save: Option<&str>) -> Result<(), GameAppShellError> {
         self.validate()?;
-        let (_lock, mut prior, invalid_bytes) = Self::lock_profile(path)?;
+        let mut prior = Self::read_prior_speech_bindings(path)?;
         if let Some(id) = cleared_save {
             prior.remove(id);
         }
         let mut next = self.clone();
         next.merge_speech_bindings(&prior)?;
         let json = serde_json::to_string_pretty(&next)?;
-        if let Some(bytes) = invalid_bytes {
-            preserve_invalid_profile(path, &bytes)?;
-        }
         alife_storage::write_atomic(path, json.as_bytes())?;
         *self = next;
         Ok(())
@@ -602,55 +541,12 @@ impl Fvr05ProductionUxSettings {
 
     /// Explicitly replace the complete file. Live sessions use write_profile.
     pub fn to_json_file(&self, path: impl AsRef<Path>) -> Result<(), GameAppShellError> {
-        let path = path.as_ref();
         let json = self.to_json_string_pretty()?;
-        let (_lock, _, invalid_bytes) = Self::lock_profile(path)?;
-        if let Some(bytes) = invalid_bytes {
-            preserve_invalid_profile(path, &bytes)?;
-        }
-        alife_storage::write_atomic(path, json.as_bytes())?;
+        alife_storage::write_atomic(path.as_ref(), json.as_bytes())?;
         Ok(())
     }
     pub fn overlay_labels(&self) -> Vec<&'static str> {
         self.enabled_overlays.iter().map(|o| o.label()).collect()
-    }
-}
-
-// Preserve even non-UTF8 input. An occupied or partial backup from an earlier
-// attempt is evidence of its own and must not block the next checkpoint.
-fn preserve_invalid_profile(path: &Path, bytes: &[u8]) -> Result<(), GameAppShellError> {
-    let base = path.with_added_extension(format!("invalid-{}", blake3::hash(bytes)));
-    let mut backup = base.clone();
-    let mut suffix = 0u64;
-    loop {
-        match fs::symlink_metadata(&backup) {
-            Ok(m) => {
-                if m.is_file() && !is_reparse_point(&m) && fs::read(&backup).is_ok_and(|prior| prior == bytes) {
-                    return Ok(());
-                }
-                suffix += 1;
-                backup = base.with_added_extension(suffix.to_string());
-                continue;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        match alife_storage::write_new_atomic(&backup, bytes) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                let existing = fs::symlink_metadata(&backup);
-                if existing.is_err() && e.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(e.into());
-                }
-                if existing.is_ok_and(|m| m.is_file() && !is_reparse_point(&m))
-                    && fs::read(&backup).is_ok_and(|prior| prior == bytes)
-                {
-                    return Ok(());
-                }
-                suffix += 1;
-                backup = base.with_added_extension(suffix.to_string());
-            }
-        }
     }
 }
 
@@ -2175,14 +2071,13 @@ mod tests {
     }
 
     #[test]
-    fn fvr05_ux_settings_roundtrip_preserves_profile_and_migrates_old_options() {
+    fn fvr05_ux_settings_roundtrip_preserves_profile_and_modes() {
         let (fixture, launch) = fvr05_test_launch();
         let settings = Fvr05ProductionUxSettings::default_for_launch(
             &launch,
             &fvr05_test_diagnostics(&launch),
             &fvr05_test_save_metadata(),
         );
-        let json = settings.to_json_string_pretty().unwrap();
         let path = fixture.0.join("ux_settings_roundtrip.json");
         settings.to_json_file(&path).unwrap();
         let rt = Fvr05ProductionUxSettings::from_json_file(&path).unwrap();
@@ -2190,16 +2085,6 @@ mod tests {
         assert_eq!(rt.active_inspector_tab, Fvr05ProductionInspectorTab::Creature);
         assert!(rt.enabled_overlays.contains(&Fvr05ProductionOverlayKind::ChunkBoundaries));
         assert_eq!(rt.playback_mode(), crate::ProductionRunMode::OneX);
-        let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
-        legacy["enabled_overlays"] = serde_json::json!(["Resources", "Age", "Neural", "ChunkBoundaries"]);
-        legacy.as_object_mut().unwrap().remove("run_mode");
-        legacy["simulation_speed"] = serde_json::json!(3.0);
-        let migrated = Fvr05ProductionUxSettings::from_json_str(&legacy.to_string()).unwrap();
-        assert_eq!(
-            migrated.enabled_overlays,
-            vec![Fvr05ProductionOverlayKind::Resources, Fvr05ProductionOverlayKind::ChunkBoundaries]
-        );
-        assert_eq!(migrated.playback_mode(), crate::ProductionRunMode::MaxSpeed);
         for mode in [
             crate::ProductionRunMode::OneX,
             crate::ProductionRunMode::TwoX,
@@ -2287,52 +2172,6 @@ mod tests {
     }
 
     #[test]
-    fn recovered_profile_preserves_session_learning_and_malformed_evidence() {
-        let (fixture, mut current) = profile_fixture();
-        let path = fixture.0.join("profile.json");
-        current.speech_word_bindings_by_save.insert("other-save".into(), vec![word("glimmer", 140)]);
-        assert_eq!(Fvr05ProductionUxSettings::load_or_recover(&path, current.clone()), (current.clone(), None));
-        let mut invalid = serde_json::to_value(&current).unwrap();
-        invalid["simulation_speed"] = serde_json::json!(-1);
-        for bytes in [b"{".to_vec(), vec![0xff], serde_json::to_vec(&invalid).unwrap()] {
-            fs::write(&path, &bytes).unwrap();
-            let (fallback, notice) = Fvr05ProductionUxSettings::load_or_recover(&path, current.clone());
-            assert_eq!(fallback, current);
-            assert!(notice.unwrap().contains("profile.json"));
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-            let backup = path.with_added_extension(format!("invalid-{}", blake3::hash(&bytes)));
-            assert!(!backup.exists());
-            fallback.to_json_file(&path).unwrap();
-            assert_eq!(fs::read(&backup).unwrap(), bytes);
-            assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), current);
-        }
-        let mut disk = current.clone();
-        disk.paused = true;
-        disk.runtime_save_path = "stale-world.json".into();
-        disk.speech_word_bindings_by_save.clear();
-        disk.to_json_file(&path).unwrap();
-        assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), disk);
-        let (refreshed, warning) = Fvr05ProductionUxSettings::load_or_recover(&path, current.clone());
-        current.paused = true;
-        assert_eq!(refreshed, current);
-        assert!(warning.is_none());
-
-        // A conflicting evidence file survives, and the next checkpoint
-        // can still back up the damaged profile. Reuse an exact backup.
-        let broken = b"bad profile";
-        let backup = path.with_added_extension(format!("invalid-{}", blake3::hash(broken)));
-        fs::write(&backup, b"keep").unwrap();
-        for _ in 0..2 {
-            fs::write(&path, broken).unwrap();
-            current.to_json_file(&path).unwrap();
-            assert_eq!(fs::read(&backup).unwrap(), b"keep");
-            assert_eq!(fs::read(backup.with_added_extension("1")).unwrap(), broken);
-            assert!(!backup.with_added_extension("2").exists());
-            assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), current);
-        }
-    }
-
-    #[test]
     fn profile_recovery_merges_only_compatible_words_and_keeps_live_paths() {
         let (fixture, mut current) = profile_fixture();
         let path = fixture.0.join("profile.json");
@@ -2361,94 +2200,6 @@ mod tests {
         assert_eq!(current.speech_word_bindings_by_save["b"], [word("saffy", 140)]);
         assert_ne!(current.runtime_save_path, disk.runtime_save_path);
         assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), current);
-    }
-
-    #[test]
-    fn profile_recovery_stale_sessions_merge_under_the_same_nonblocking_lock() {
-        let (fixture, mut a) = profile_fixture();
-        let path = fixture.0.join("new/profile.json");
-        a.to_json_file(&path).unwrap();
-        let mut b = Fvr05ProductionUxSettings::from_json_file(&path).unwrap();
-        b.speech_word_bindings_by_save.insert("world".into(), vec![word("glimmer", 140)]);
-        b.write_profile(&path, None).unwrap();
-        a.paused = true;
-        let lock = fs::OpenOptions::new().read(true).write(true).open(path.with_added_extension("lock")).unwrap();
-        lock.try_lock().unwrap();
-        assert!(a.write_profile(&path, None).is_err());
-        assert!(a.to_json_file(&path).is_err());
-        assert!(a.speech_word_bindings_by_save.is_empty());
-        assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), b);
-        drop(lock);
-        a.write_profile(&path, None).unwrap();
-        assert!(a.paused);
-        assert_eq!(a.speech_word_bindings_by_save, b.speech_word_bindings_by_save);
-        assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), a);
-    }
-
-    #[test]
-    fn profile_recovery_invalid_preferences_keep_words_on_cold_start_and_stale_save() {
-        let (fixture, empty) = profile_fixture();
-        let path = fixture.0.join("profile.json");
-        let mut expected = empty.clone();
-        expected.speech_word_bindings_by_save.insert("world".into(), vec![word("glimmer", 140)]);
-        let mut damaged = serde_json::to_value(&expected).unwrap();
-        damaged["runtime_save_path"] = serde_json::json!("stale.json");
-        damaged["paused"] = serde_json::json!(true);
-        for speed in [serde_json::json!(-1), serde_json::json!("broken")] {
-            damaged["simulation_speed"] = speed;
-            let bytes = serde_json::to_vec_pretty(&damaged).unwrap();
-            fs::write(&path, &bytes).unwrap();
-            let (loaded, notice) = Fvr05ProductionUxSettings::load_or_recover(&path, empty.clone());
-            assert!(notice.is_some());
-            assert_eq!(loaded, expected);
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-            let backup = path.with_added_extension(format!("invalid-{}", blake3::hash(&bytes)));
-            assert!(!backup.exists());
-            let mut conflict = empty.clone();
-            conflict.speech_word_bindings_by_save.insert("world".into(), vec![word("saffy", 140)]);
-            assert!(conflict.write_profile(&path, None).is_err());
-            assert_eq!(fs::read(&path).unwrap(), bytes);
-            // A second session never saw these words at startup.
-            let mut stale = empty.clone();
-            stale.write_profile(&path, None).unwrap();
-            assert_eq!(stale, expected);
-            assert_eq!(fs::read(&backup).unwrap(), bytes);
-            assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn profile_recovery_isolates_invalid_worlds_and_rejects_foreign_dictionaries() {
-        let (fixture, empty) = profile_fixture();
-        let path = fixture.0.join("profile.json");
-        let mut profile = serde_json::to_value(&empty).unwrap();
-        let mut expected = empty.clone();
-        expected.speech_word_bindings_by_save.insert("ok".into(), vec![word("glimmer", 140)]);
-        let check = |text: &str, wanted: &Fvr05ProductionUxSettings| {
-            assert!(Fvr05ProductionUxSettings::from_json_str(text).is_err());
-            fs::write(&path, text).unwrap();
-            let (loaded, notice) = Fvr05ProductionUxSettings::load_or_recover(&path, empty.clone());
-            assert!(notice.is_some());
-            assert_eq!(&loaded, wanted);
-        };
-        profile["speech_word_bindings_by_save"] = serde_json::json!({
-            "ok": [word("glimmer", 140)],
-            "token": [word("saffy", 140), word("glimmer", 140)],
-            "surface": [word("glimmer", 140), word("glimmer", 141)],
-            "invalid": [word("glimmer", 128)],
-            "malformed": "broken",
-            " ": [word("saffy", 141)]
-        });
-        check(&profile.to_string(), &expected);
-        profile["speech_word_bindings_by_save"] = serde_json::json!({
-            "ok": [word("glimmer", 140)], "repeat": [word("saffy", 141)]
-        });
-        check(&profile.to_string().replace(r#""repeat":"#, r#""repeat":[],"repeat":"#), &expected);
-        profile["schema_version"] = serde_json::json!(999);
-        check(&profile.to_string(), &empty);
-        profile["schema_version"] = serde_json::json!(FVR05_PRODUCTION_UX_SCHEMA_VERSION);
-        profile["schema"] = serde_json::json!("foreign");
-        check(&profile.to_string(), &empty);
     }
 
     #[test]
@@ -2653,66 +2404,6 @@ mod tests {
         launch.app_launch.save_path = dot_variant.clone();
         let settings = Fvr05ProductionUxSettings::default_for_launch(&launch, &fvr05_test_diagnostics(&launch), &meta);
         assert_eq!(PathBuf::from(settings.runtime_save_path), dot_variant);
-    }
-
-    #[test]
-    fn write_profile_is_transactional_on_conflict_and_budget_failures() {
-        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
-        let path = scratch.path().join("profile.json");
-        let (_fixture, empty) = profile_fixture();
-        let mut expected = empty.clone();
-        expected.speech_word_bindings_by_save.insert("world".into(), vec![word("glimmer", 140)]);
-        let mut damaged = serde_json::to_value(&expected).unwrap();
-        damaged["simulation_speed"] = serde_json::json!(-1);
-        let damaged_bytes = serde_json::to_vec_pretty(&damaged).unwrap();
-        fs::write(&path, &damaged_bytes).unwrap();
-        let backup = path.with_added_extension(format!("invalid-{}", blake3::hash(&damaged_bytes)));
-
-        // A rejected merge conflict must leave both profile.json and .invalid-* untouched.
-        let mut conflict = empty.clone();
-        conflict.speech_word_bindings_by_save.insert("world".into(), vec![word("saffy", 140)]);
-        let before_conflict = conflict.clone();
-        assert!(conflict.write_profile(&path, None).is_err());
-        assert_eq!(conflict, before_conflict);
-        assert_eq!(fs::read(&path).unwrap(), damaged_bytes);
-        assert!(!backup.exists());
-
-        // Write a valid profile, then tighten the output budget so the next
-        // atomic replacement fails during staging without mutating `self` or disk.
-        let valid = expected.clone();
-        valid.to_json_file(&path).unwrap();
-        let original_bytes = fs::read(&path).unwrap();
-        let tight = alife_storage::TemporaryDirectory::new().unwrap();
-        let tight_path = tight.path().join("profile.json");
-        fs::write(&tight_path, &original_bytes).unwrap();
-        let budget = alife_storage::OutputBudget::register(tight.path(), original_bytes.len() as u64 + 64).unwrap();
-        let mut stale = empty.clone();
-        stale.paused = true;
-        let before_stale = stale.clone();
-        let err = stale.write_profile(&tight_path, None).unwrap_err();
-        assert!(matches!(err, GameAppShellError::Io(ref io) if io.kind() == std::io::ErrorKind::StorageFull));
-        assert_eq!(stale, before_stale);
-        assert_eq!(fs::read(&tight_path).unwrap(), original_bytes);
-        assert_eq!(budget.usage().unwrap().used, original_bytes.len() as u64);
-        assert!(fs::read_dir(tight.path()).unwrap().all(|entry| {
-            let name = entry.unwrap().file_name();
-            !name.to_string_lossy().contains(".alife-atomic-")
-        }));
-
-        #[cfg(unix)]
-        {
-            let link_dir = alife_storage::TemporaryDirectory::new().unwrap();
-            let target = link_dir.path().join("real.json");
-            valid.to_json_file(&target).unwrap();
-            let link = link_dir.path().join("profile.json");
-            std::os::unix::fs::symlink(&target, &link).unwrap();
-            let (recovered, notice) = Fvr05ProductionUxSettings::load_or_recover(&link, empty.clone());
-            assert_eq!(recovered, empty);
-            assert!(notice.is_some());
-            let mut candidate = empty.clone();
-            assert!(candidate.write_profile(&link, None).is_err());
-            assert_eq!(Fvr05ProductionUxSettings::from_json_file(&target).unwrap(), valid);
-        }
     }
 
     #[test]

@@ -381,8 +381,7 @@ pub fn merge_gpu_checkpoint_manifest_entries(
 /// Removes stale entries emitted by the GPU checkpoint writer while preserving
 /// every asset referenced by the current save and every entry owned elsewhere.
 pub fn retain_current_gpu_checkpoint_manifest_entries(save: &mut PortableSaveFile) {
-    let mut keep: BTreeSet<&str> =
-        save.generated_weight_asset_refs.iter().chain(&save.etf_prototype_asset_refs).map(String::as_str).collect();
+    let mut keep: BTreeSet<&str> = BTreeSet::new();
     for c in &save.creatures {
         keep.extend(c.weights.generated_weight_asset_id.as_deref());
         if let Some(g) = &c.composite_genetics {

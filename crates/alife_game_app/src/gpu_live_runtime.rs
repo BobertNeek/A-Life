@@ -1063,7 +1063,6 @@ struct ExactCognitiveHostSnapshotV1 {
     last_sleep_work: Option<SleepWorkReceipt>,
     structural_edit_receipts: Vec<alife_core::StructuralEditBatch>,
     last_sleep_report: Option<alife_core::SleepConsolidationReport>,
-    private_semantic_prior: Option<Vec<u8>>,
     private_training_sampling: Option<Vec<u8>>,
 }
 
@@ -1468,7 +1467,6 @@ impl ExactCognitiveHostSnapshotV1 {
             structural_edit_receipts: self.structural_edit_receipts,
             last_sleep_report: self.last_sleep_report,
             runtime_cognition: self.approximate_cache.checkpoint(),
-            private_semantic_prior: self.private_semantic_prior,
             private_training_sampling: self.private_training_sampling,
         };
         state.validate()?;
@@ -4832,7 +4830,6 @@ impl GpuLiveBrainRuntime {
             (PassiveLifeStatistics, ResidentNeuralReceptors, std::sync::Arc<[alife_core::MotorChannel]>);
         struct PrecomputedBatchResident {
             organism_id: OrganismId,
-            private_semantic_prior: Option<Vec<u8>>,
             authority: ResidentAuthorityPlan,
             next_sequence: u64,
             sleep_scheduler: GpuSleepScheduler,
@@ -5175,7 +5172,6 @@ impl GpuLiveBrainRuntime {
                                 })();
                                 Ok(PrecomputedBatchResident {
                                     organism_id,
-                                    private_semantic_prior: exact_cognitive_state.private_semantic_prior.clone(),
                                     authority,
                                     next_sequence,
                                     sleep_scheduler,
@@ -5549,7 +5545,6 @@ impl GpuLiveBrainRuntime {
             last_sleep_work: resident.last_sleep_work.clone(),
             structural_edit_receipts: resident.last_structural_edit_receipts.clone(),
             last_sleep_report: resident.last_sleep_report.clone(),
-            private_semantic_prior: None,
             private_training_sampling: None,
         })
     }

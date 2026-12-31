@@ -15,7 +15,7 @@ use alife_core::{
     TopologySidecar, Validate, MAX_CANDIDATES_PER_REGION, MAX_REGIONS_PER_STATE, MAX_REPLAY_CAPTURE_SYNAPSES,
     MAX_STRUCTURAL_EDGES,
 };
-use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::TrackedObjectRegistrySaveState;
 
@@ -25,7 +25,6 @@ use super::{
 };
 
 pub const GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION: u16 = 6;
-pub const GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION: u16 = 5;
 pub const GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION: u16 = 2;
 pub const MEMORY_SIDECAR_SAVE_SCHEMA_VERSION: u16 = 1;
 pub const TOPOLOGY_SIDECAR_SAVE_SCHEMA_VERSION: u16 = 1;
@@ -66,9 +65,6 @@ pub struct ExactCognitiveCheckpointState {
     /// The next live tick reuses these values until the creature's next refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_cognition: Option<alife_core::RuntimeCognitionCheckpoint>,
-    /// Bounded provider-private resume state. Never inherited into a founder.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub private_semantic_prior: Option<Vec<u8>>,
     /// Opaque, bounded training-only sampling provenance. Gameplay preserves it
     /// without enabling training exploration; the training runtime validates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,9 +88,6 @@ impl ExactCognitiveCheckpointState {
                 expected: V11_EXACT_COGNITIVE_STATE_SCHEMA_VERSION,
                 actual: self.schema_version,
             });
-        }
-        if self.private_semantic_prior.as_ref().is_some_and(|bytes| bytes.len() > 16_384) {
-            return Err(PersistenceError::Contract(ScaffoldContractError::InvalidSparseProjectionSchema));
         }
         if self.private_training_sampling.as_ref().is_some_and(|bytes| bytes.len() > 4096) {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidDecisionEvidence));
@@ -875,7 +868,7 @@ impl GpuSleepAssetState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuBrainSaveState {
     pub schema_version: u16,
     pub organism_id: OrganismId,
@@ -910,7 +903,9 @@ pub struct GpuBrainSaveState {
     pub memory: MemorySidecarSaveState,
     pub topology: TopologySidecarSaveSummary,
     pub tracked_objects: TrackedObjectRegistrySaveState,
+    #[serde(default)]
     pub language_grounding: LanguageGroundingLedger,
+    #[serde(default)]
     pub life_statistics: Option<PassiveLifeStatistics>,
     pub sleep: SleepState,
     pub sleep_assets: GpuSleepAssetState,
@@ -924,17 +919,14 @@ pub struct GpuBrainSaveState {
 
 impl GpuBrainSaveState {
     pub fn validate(&self) -> Result<(), PersistenceError> {
-        if !matches!(
-            self.schema_version,
-            GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION | GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION
-        ) {
+        if self.schema_version != GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION {
             return Err(PersistenceError::SchemaVersion {
                 schema: "alife.gpu_brain_save_state.v6",
                 expected: GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION,
                 actual: self.schema_version,
             });
         }
-        if (self.schema_version == GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION) != self.live_structural_topology.is_some() {
+        if self.live_structural_topology.is_none() {
             return Err(PersistenceError::Contract(ScaffoldContractError::InvalidSparseProjectionSchema));
         }
         self.organism_id.validate()?;
@@ -1165,112 +1157,6 @@ impl GpuBrainSaveState {
             }
         }
         Ok(())
-    }
-}
-
-#[derive(Deserialize)]
-struct GpuBrainSaveStateWire {
-    schema_version: u16,
-    organism_id: OrganismId,
-    phenotype_hash: PhenotypeHash,
-    capacity_class_id: BrainClassId,
-    sensor_profile: SensorProfileIdentity,
-    immutable_phenotype: GpuBrainAssetRef,
-    phenotype_compiler_inputs: GpuBrainAssetRef,
-    #[serde(default)]
-    live_structural_topology: Option<GpuBrainAssetRef>,
-    legacy_nano512_compatibility_receipt: Option<LegacyNano512CompatibilityReceipt>,
-    active_weight_generation: u64,
-    active_weight_bank: u8,
-    active_eligibility_bank: u8,
-    learning_transaction_generation: u64,
-    lifetime_weights: GpuBrainAssetRef,
-    fast_weights: GpuBrainAssetRef,
-    eligibility: GpuBrainAssetRef,
-    replay_journal: GpuBrainAssetRef,
-    replay_journal_generation: u64,
-    replay_journal_cursor: u32,
-    replay_journal_event_count: u32,
-    activation_state: GpuBrainAssetRef,
-    neuron_homeostasis: GpuBrainAssetRef,
-    checkpoint_tick: Tick,
-    last_learning_replay_key: Option<OutcomeCreditReplayKey>,
-    pending_eligibility: Option<PendingEligibilityCheckpoint>,
-    pending_experience_transaction: Option<GpuBrainAssetRef>,
-    #[serde(default)]
-    exact_cognitive_state: Option<GpuBrainAssetRef>,
-    memory: MemorySidecarSaveState,
-    topology: TopologySidecarSaveSummary,
-    tracked_objects: TrackedObjectRegistrySaveState,
-    #[serde(default)]
-    language_grounding: LanguageGroundingLedger,
-    #[serde(default)]
-    life_statistics: Option<PassiveLifeStatistics>,
-    sleep: SleepState,
-    sleep_assets: GpuSleepAssetState,
-    backend_provenance: GpuBackendProvenanceSave,
-    runtime_profile_id: u16,
-    runtime_profile_digest: [u64; 4],
-    activity_policy_version: u16,
-    activity_policy_digest: [u64; 4],
-    throttle_replay: ThrottleReplaySaveState,
-}
-
-impl From<GpuBrainSaveStateWire> for GpuBrainSaveState {
-    fn from(wire: GpuBrainSaveStateWire) -> Self {
-        Self {
-            schema_version: wire.schema_version,
-            organism_id: wire.organism_id,
-            phenotype_hash: wire.phenotype_hash,
-            capacity_class_id: wire.capacity_class_id,
-            sensor_profile: wire.sensor_profile,
-            immutable_phenotype: wire.immutable_phenotype,
-            phenotype_compiler_inputs: wire.phenotype_compiler_inputs,
-            live_structural_topology: wire.live_structural_topology,
-            legacy_nano512_compatibility_receipt: wire.legacy_nano512_compatibility_receipt,
-            active_weight_generation: wire.active_weight_generation,
-            active_weight_bank: wire.active_weight_bank,
-            active_eligibility_bank: wire.active_eligibility_bank,
-            learning_transaction_generation: wire.learning_transaction_generation,
-            lifetime_weights: wire.lifetime_weights,
-            fast_weights: wire.fast_weights,
-            eligibility: wire.eligibility,
-            replay_journal: wire.replay_journal,
-            replay_journal_generation: wire.replay_journal_generation,
-            replay_journal_cursor: wire.replay_journal_cursor,
-            replay_journal_event_count: wire.replay_journal_event_count,
-            activation_state: wire.activation_state,
-            neuron_homeostasis: wire.neuron_homeostasis,
-            checkpoint_tick: wire.checkpoint_tick,
-            last_learning_replay_key: wire.last_learning_replay_key,
-            pending_eligibility: wire.pending_eligibility,
-            pending_experience_transaction: wire.pending_experience_transaction,
-            exact_cognitive_state: wire.exact_cognitive_state,
-            memory: wire.memory,
-            topology: wire.topology,
-            tracked_objects: wire.tracked_objects,
-            language_grounding: wire.language_grounding,
-            life_statistics: wire.life_statistics,
-            sleep: wire.sleep,
-            sleep_assets: wire.sleep_assets,
-            backend_provenance: wire.backend_provenance,
-            runtime_profile_id: wire.runtime_profile_id,
-            runtime_profile_digest: wire.runtime_profile_digest,
-            activity_policy_version: wire.activity_policy_version,
-            activity_policy_digest: wire.activity_policy_digest,
-            throttle_replay: wire.throttle_replay,
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for GpuBrainSaveState {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = Self::from(GpuBrainSaveStateWire::deserialize(deserializer)?);
-        value.validate().map_err(D::Error::custom)?;
-        Ok(value)
     }
 }
 

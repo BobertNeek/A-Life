@@ -29,8 +29,7 @@ use alife_world::persistence::{
     PortableEligibilityBanksV1, PortableNeuronHomeostasisV1, PortableReplayJournalV1, PortableThrottleCheckpoint,
     RetainedLearningRecoverySaveState, ThrottleReplaySaveInput, ThrottleReplaySaveState, TopologySidecarSaveSummary,
     GPU_BACKEND_PROVENANCE_SAVE_SCHEMA_VERSION, GPU_BRAIN_HOMEOSTASIS_LANES_PER_NEURON,
-    GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION, GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION,
-    GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION, GPU_BRAIN_WEIGHT_LAYER_FAST, GPU_BRAIN_WEIGHT_LAYER_LIFETIME,
+    GPU_BRAIN_PORTABLE_ASSET_SCHEMA_VERSION, GPU_BRAIN_SAVE_STATE_SCHEMA_VERSION, GPU_BRAIN_WEIGHT_LAYER_FAST, GPU_BRAIN_WEIGHT_LAYER_LIFETIME,
     THROTTLE_REPLAY_SAVE_SCHEMA_VERSION,
 };
 use alife_world::{
@@ -2012,18 +2011,6 @@ impl GpuCheckpointRestore<'_> {
                     ScaffoldContractError::InvalidSparseProjectionSchema
                 );
                 Some(topo)
-            }
-            None if state.schema_version == GPU_BRAIN_SAVE_STATE_LEGACY_SCHEMA_VERSION => {
-                let canonical = GpuV11Checkpoint::canonical_for_phenotype(&phenotype)?;
-                let exact = exact_cognitive_state.as_ref().ok_or(ScaffoldContractError::MissingPhaseData)?;
-                fail_if!(
-                    exact.structural_plasticity.connection_count() != 0
-                        || !exact.structural_edit_receipts.is_empty()
-                        || exact.dendritic_branches != canonical.dendritic_branches
-                        || exact.structural_plasticity != canonical.structural,
-                    ScaffoldContractError::InvalidSparseProjectionSchema
-                );
-                None
             }
             None => return Err(ScaffoldContractError::InvalidSparseProjectionSchema.into()),
         };
