@@ -437,11 +437,7 @@ pub struct FoundationId(u64);
 
 impl FoundationId {
     pub const N512_V1: Self = Self(0x004E_3531_325F_5631);
-    pub const N512_READOUT_CANDIDATE_V1: Self = Self(0x4E35_3132_5243_0001);
     pub const N2048_V1: Self = Self(0x4E32_3034_385F_5631);
-    pub const N2048_EXPERIMENTAL_GRAPH_V1: Self = Self(0x4E32_3034_3845_0001);
-    pub const N2048_EXPERIMENTAL_ANCHORED_V2: Self = Self(0x4E32_3034_3845_0002);
-    pub const N2048_EXPERIMENTAL_SIGNED_MOTOR_V3: Self = Self(0x4E32_3034_3845_0003);
     pub const fn raw(self) -> u64 {
         self.0
     }
@@ -463,9 +459,6 @@ pub struct FoundationCompatibilityFamilyId(u64);
 impl FoundationCompatibilityFamilyId {
     pub const N512_FOUNDATION: Self = Self(0x4E35_3132_5F00_FA11);
     pub const N2048_FOUNDATION: Self = Self(0x4E32_3034_385F_FA11);
-    pub const N2048_EXPERIMENTAL_GRAPH: Self = Self(0x4E32_3034_3845_FA11);
-    pub const N2048_EXPERIMENTAL_ANCHORED: Self = Self(0x4E32_3034_3845_FA12);
-    pub const N2048_EXPERIMENTAL_SIGNED_MOTOR: Self = Self(0x4E32_3034_3845_FA13);
     pub const fn raw(self) -> u64 {
         self.0
     }
@@ -640,30 +633,10 @@ impl FoundationManifest {
         weight_asset: FoundationWeightAssetRef,
     ) -> Result<Self, ScaffoldContractError> {
         let selection = phenotype.foundation_abi();
-        let experimental = selection.n2048_experimental_graph().is_some();
-        let selected_layout_digest = if experimental {
-            layout_digest(phenotype.lobe_layout())
-        } else {
-            selection.canonical_v2().ok_or(ScaffoldContractError::PhenotypeCompile)?.layout_digest()
-        };
+        let selected_layout_digest =
+            selection.canonical_v2().ok_or(ScaffoldContractError::PhenotypeCompile)?.layout_digest();
         let training_stage = TrainingStageManifest::bootstrap();
-        let (foundation_id, compatibility_family_id) = if experimental {
-            if selection.n2048_experimental_graph().is_some_and(|r| r.is_signed_motor_v3()) {
-                (
-                    FoundationId::N2048_EXPERIMENTAL_SIGNED_MOTOR_V3,
-                    FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_SIGNED_MOTOR,
-                )
-            } else if selection.n2048_experimental_graph().is_some_and(|r| r.is_anchored_v2()) {
-                (
-                    FoundationId::N2048_EXPERIMENTAL_ANCHORED_V2,
-                    FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_ANCHORED,
-                )
-            } else {
-                (FoundationId::N2048_EXPERIMENTAL_GRAPH_V1, FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_GRAPH)
-            }
-        } else {
-            foundation_identity_for_class(phenotype.brain_class_id())?
-        };
+        let (foundation_id, compatibility_family_id) = foundation_identity_for_class(phenotype.brain_class_id())?;
         Ok(Self {
             schema_version: 1,
             foundation_id,
@@ -701,31 +674,11 @@ impl FoundationManifest {
     }
     pub fn validate_against(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
         let selection = phenotype.foundation_abi();
-        let experimental = selection.n2048_experimental_graph().is_some();
-        let selected_layout_digest = if experimental {
-            layout_digest(phenotype.lobe_layout())
-        } else {
-            selection.canonical_v2().ok_or(ScaffoldContractError::PhenotypeCompile)?.layout_digest()
-        };
+        let selected_layout_digest =
+            selection.canonical_v2().ok_or(ScaffoldContractError::PhenotypeCompile)?.layout_digest();
         self.training_stage.validate()?;
         self.promotion_receipt.validate(self.training_stage)?;
-        let (foundation_id, compatibility_family_id) = if experimental {
-            if selection.n2048_experimental_graph().is_some_and(|r| r.is_signed_motor_v3()) {
-                (
-                    FoundationId::N2048_EXPERIMENTAL_SIGNED_MOTOR_V3,
-                    FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_SIGNED_MOTOR,
-                )
-            } else if selection.n2048_experimental_graph().is_some_and(|r| r.is_anchored_v2()) {
-                (
-                    FoundationId::N2048_EXPERIMENTAL_ANCHORED_V2,
-                    FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_ANCHORED,
-                )
-            } else {
-                (FoundationId::N2048_EXPERIMENTAL_GRAPH_V1, FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_GRAPH)
-            }
-        } else {
-            foundation_identity_for_class(self.capacity_class_id)?
-        };
+        let (foundation_id, compatibility_family_id) = foundation_identity_for_class(self.capacity_class_id)?;
         if self.schema_version != 1
             || self.foundation_id != foundation_id
             || self.foundation_version != FoundationVersion::V1
@@ -794,74 +747,6 @@ impl FoundationWeightAsset {
             && self.weights.len() == other.weights.len()
             && self.weights.iter().zip(other.weights.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
     }
-    pub const fn is_n2048_signed_motor_v3(&self) -> bool {
-        self.manifest.foundation_id.raw() == FoundationId::N2048_EXPERIMENTAL_SIGNED_MOTOR_V3.raw()
-    }
-    pub const fn uses_n2048_anchored_sensor_layout(&self) -> bool {
-        self.is_n2048_anchored_v2() || self.is_n2048_signed_motor_v3()
-    }
-    pub const fn is_n2048_anchored_v2(&self) -> bool {
-        self.manifest.foundation_id.raw() == FoundationId::N2048_EXPERIMENTAL_ANCHORED_V2.raw()
-    }
-    pub const fn is_n2048_experimental_graph(&self) -> bool {
-        self.manifest.foundation_id.raw() == FoundationId::N2048_EXPERIMENTAL_GRAPH_V1.raw()
-            || self.uses_n2048_anchored_sensor_layout()
-    }
-    pub const fn is_nano512_readout_candidate(&self) -> bool {
-        self.manifest.foundation_id.raw() == FoundationId::N512_READOUT_CANDIDATE_V1.raw()
-    }
-    pub(crate) fn nano512_readout_source(profile: SensorProfile) -> Result<BrainPhenotype, ScaffoldContractError> {
-        let source = Self::builtin_nano512_v1(profile)?;
-        Ok(crate::PhenotypeCompiler::compile_fixed_legacy_nano512_compatibility_asset(profile, &source)?
-            .into_runtime_parts()
-            .0)
-    }
-
-    /// Unpromoted prior on the fixed playable Nano512 graph. Only candidate
-    /// readout genes may change. Personal state has no representation here.
-    pub fn from_nano512_readout_candidate(
-        phenotype: &BrainPhenotype,
-        weights: Vec<f32>,
-        training_stage: TrainingStageManifest,
-    ) -> Result<Self, ScaffoldContractError> {
-        let baseline = Self::nano512_readout_source(phenotype.sensor_profile())?;
-        if phenotype != &baseline
-            || weights.len() != baseline.synapses().len()
-            || weights.iter().any(|w| !w.is_finite())
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        for (synapse, weight) in baseline.synapses().iter().zip(&weights) {
-            let trainable = matches!(synapse.kind(), crate::CompiledSynapseKind::Decoder(c)
-                if c.head() == crate::DecoderHeadKind::ActionCandidate);
-            if !trainable && weight.to_bits() != synapse.genetic_weight().to_bits() {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-        }
-        training_stage.validate()?;
-        let source = Self::builtin_nano512_v1(phenotype.sensor_profile())?;
-        let mut provenance = domain_hasher(b"alife.nano512.fixed-readout-candidate.v1");
-        for byte in source.digest().bytes() {
-            provenance.write_u8(*byte);
-        }
-        for word in baseline.phenotype_hash().0 {
-            provenance.write_u64(word);
-        }
-        let mut manifest = source.manifest.clone();
-        manifest.sensor_profile = phenotype.sensor_profile();
-        manifest.foundation_id = FoundationId::N512_READOUT_CANDIDATE_V1;
-        manifest.layout_digest = layout_digest(baseline.lobe_layout());
-        manifest.route_abi_digest = baseline.route_abi_digest();
-        manifest.plasticity_abi_digest = baseline.plasticity_abi_digest();
-        manifest.address_map_digest = baseline.persistent_address_map().digest();
-        manifest.action_decoder_digest = baseline.candidate_decoder().canonical_digest();
-        manifest.training_stage = training_stage;
-        manifest.promotion_receipt =
-            FoundationPromotionReceipt::new(training_stage.digest(), None, Blake3Digest::from_hasher(provenance));
-        let digest = compute_weight_asset_digest(&manifest, &weights)?;
-        manifest.weight_asset = FoundationWeightAssetRef { digest, weight_count: weights.len() as u32 };
-        Ok(Self { manifest, weights: std::sync::Arc::from(weights), digest })
-    }
     pub fn builtin_nano512_v1(sensor_profile: SensorProfile) -> Result<Self, ScaffoldContractError> {
         let bytes: &[u8] = match sensor_profile {
             SensorProfile::PrivilegedAffordanceV1 => include_bytes!(concat!(
@@ -919,9 +804,6 @@ impl FoundationWeightAsset {
         weights: Vec<f32>,
         training_stage: TrainingStageManifest,
     ) -> Result<Self, ScaffoldContractError> {
-        if phenotype.legacy_foundation_compatibility_abi().is_some() {
-            return Self::from_nano512_readout_candidate(phenotype, weights, training_stage);
-        }
         Self::from_weights_with_provenance(
             phenotype,
             weights,
@@ -985,22 +867,7 @@ impl FoundationWeightAsset {
         self.manifest.weight_asset()
     }
     pub fn validate_against(&self, phenotype: &BrainPhenotype) -> Result<(), ScaffoldContractError> {
-        if let crate::FoundationAbiSelection::Nano512ActionCreditCandidateV2(candidate) = phenotype.foundation_abi() {
-            self.validate_self_contained()?;
-            if self != &candidate.asset()? {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-            let (expected, _) = crate::PhenotypeCompiler::compile_nano512_action_credit_candidate(candidate)?;
-            if phenotype != &expected {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-        } else if self.is_nano512_readout_candidate() {
-            self.validate_self_contained()?;
-            let (expected, _) = crate::PhenotypeCompiler::compile_nano512_readout_candidate(self)?;
-            if phenotype != &expected {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-        } else if let Some(descriptor) = phenotype.migrated_n2048_foundation_v1() {
+        if let Some(descriptor) = phenotype.migrated_n2048_foundation_v1() {
             descriptor.validate_source_asset(self)?;
             descriptor.validate_for_phenotype(phenotype)?;
         } else if let Some(descriptor) = phenotype.legacy_foundation_compatibility_abi() {
@@ -1012,17 +879,7 @@ impl FoundationWeightAsset {
         } else {
             self.manifest.validate_against(phenotype)?;
         }
-        let expected_weight_count = match phenotype.foundation_abi() {
-            crate::FoundationAbiSelection::Nano512ActionCreditCandidateV2(candidate)
-                if candidate.cognitive_channel_extension().is_some() =>
-            {
-                self.weights.len().checked_add(crate::COGNITIVE_CHANNEL_TOTAL_SYNAPSES as usize)
-            }
-            _ => Some(self.weights.len()),
-        };
-        if expected_weight_count != Some(phenotype.synapses().len())
-            || self.weights.iter().any(|weight| !weight.is_finite())
-        {
+        if self.weights.len() != phenotype.synapses().len() || self.weights.iter().any(|weight| !weight.is_finite()) {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         let digest = compute_weight_asset_digest(&self.manifest, &self.weights)?;
@@ -1085,31 +942,9 @@ impl FoundationWeightAsset {
     pub(crate) fn validate_self_contained(&self) -> Result<(), ScaffoldContractError> {
         self.manifest.training_stage.validate()?;
         self.manifest.promotion_receipt.validate(self.manifest.training_stage)?;
-        let (foundation_id, compatibility_family_id) = if self.is_n2048_experimental_graph() {
-            if self.manifest.capacity_class_id != BrainCapacityClass::N2048_ID
-                || self.manifest.layout_digest != layout_digest(&N2048FoundationLayoutV1::lobe_layout())
-                || self.weights.len() != 32768
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-            if self.is_n2048_signed_motor_v3() {
-                (
-                    FoundationId::N2048_EXPERIMENTAL_SIGNED_MOTOR_V3,
-                    FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_SIGNED_MOTOR,
-                )
-            } else if self.is_n2048_anchored_v2() {
-                (
-                    FoundationId::N2048_EXPERIMENTAL_ANCHORED_V2,
-                    FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_ANCHORED,
-                )
-            } else {
-                (FoundationId::N2048_EXPERIMENTAL_GRAPH_V1, FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_GRAPH)
-            }
-        } else {
-            foundation_identity_for_class(self.manifest.capacity_class_id)?
-        };
+        let (foundation_id, compatibility_family_id) = foundation_identity_for_class(self.manifest.capacity_class_id)?;
         if self.manifest.schema_version != 1
-            || (self.manifest.foundation_id != foundation_id && !self.is_nano512_readout_candidate())
+            || self.manifest.foundation_id != foundation_id
             || self.manifest.foundation_version != FoundationVersion::V1
             || self.manifest.compatibility_family_id != compatibility_family_id
             || self.weights.is_empty()
@@ -1122,14 +957,6 @@ impl FoundationWeightAsset {
         let digest = compute_weight_asset_digest(&self.manifest, &self.weights)?;
         if digest != self.digest || digest != self.manifest.weight_asset.digest {
             return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        if self.is_nano512_readout_candidate() {
-            let baseline = Self::nano512_readout_source(self.manifest.sensor_profile)?;
-            let expected =
-                Self::from_nano512_readout_candidate(&baseline, self.weights.to_vec(), self.manifest.training_stage)?;
-            if self != &expected {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
         }
         Ok(())
     }
@@ -1158,7 +985,6 @@ impl FoundationAbiBinding {
         capacity.validate_contract()?;
         let layout = match capacity.id() {
             BrainCapacityClass::N2048_ID => N2048FoundationLayoutV1::lobe_layout(),
-            BrainCapacityClass::N4096_RESEARCH_ID => crate::N4096ResearchLayoutV1::lobe_layout()?,
             _ => LobeLayout::reference_for_neuron_count(capacity.execution().max_neurons())?,
         };
         Ok(Self {

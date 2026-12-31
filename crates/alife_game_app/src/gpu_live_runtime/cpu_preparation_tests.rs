@@ -153,33 +153,20 @@ impl OwnerFixture {
 }
 
 fn canonical_slots(count: usize) -> Vec<GpuBrainSlot> {
-    let asset = FoundationWeightAsset::decode_canonical(include_bytes!(
-        "../../../../assets/founders/scaled-choice-nociceptive-v1/candidate.alife-foundation"
-    ))
-    .unwrap();
-    let m = asset.manifest();
-    let identity = FoundationGeneticIdentity::new(
-        m.foundation_id().raw(),
-        m.foundation_version().raw() as u16,
-        m.compatibility_family_id().raw(),
-        m.capacity_class_id(),
+    let asset = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedTerrainVisionV1).unwrap();
+    let cap = BrainCapacityClass::n2048();
+    let genome = BrainGenome::scaffold(42, cap.id());
+    let dev = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
+    let phenotype = PhenotypeCompiler::compile_from_foundation_asset(
+        &genome,
+        &cap,
+        &dev,
+        SensorProfile::GroundedTerrainVisionV1,
+        &asset,
     )
     .unwrap();
-    let ext = alife_core::CognitiveChannelExtensionV1::try_new_v1(
-        identity,
-        alife_core::ActionCandidateCreditProfileV1::SignedChoiceReadouts,
-    )
-    .unwrap();
-    let candidate = alife_core::Nano512ActionCreditCandidateV2::new_with_cognitive_extension(&asset, ext).unwrap();
-    let (phenotype, _) = PhenotypeCompiler::compile_nano512_action_credit_candidate(&candidate).unwrap();
-    let mut bucket = alife_gpu_backend::GpuClassBucketPlan::new(BrainCapacityClass::n512(), count as u32).unwrap();
-    (0..count)
-        .map(|i| {
-            let slot = bucket.insert_phenotype(i as u32, 1, &phenotype).unwrap();
-            assert_eq!(slot.decoder_input_stride(), 54);
-            slot
-        })
-        .collect()
+    let mut bucket = alife_gpu_backend::GpuClassBucketPlan::new(cap, count as u32).unwrap();
+    (0..count).map(|i| bucket.insert_phenotype(i as u32, 1, &phenotype).unwrap()).collect()
 }
 
 fn assert_same_trace(actual: &CpuPreparationOutcome, expected: &CpuPreparationOutcome) {

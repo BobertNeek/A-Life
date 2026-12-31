@@ -12,88 +12,6 @@ use super::{BrainCapacityClass, BrainPhenotype, PhenotypeCompilerInputs};
 pub struct PhenotypeCompiler;
 
 impl PhenotypeCompiler {
-    /// Explicit fresh research graph. This does not reinterpret V1 weights.
-    pub fn compile_n2048_experimental_graph(
-        genome: BrainGenome,
-        development: DevelopmentState,
-        sensor_profile: SensorProfile,
-    ) -> Result<(BrainPhenotype, PhenotypeCompilerInputs), ScaffoldContractError> {
-        let capacity = BrainCapacityClass::n2048();
-        let inputs = PhenotypeCompilerInputs::try_new_with_foundation_selection(
-            genome,
-            &capacity,
-            development,
-            sensor_profile,
-            crate::FoundationAbiSelection::N2048ExperimentalGraphV1(crate::N2048ExperimentalGraphV1::fresh(
-                sensor_profile,
-            )?),
-        )?;
-        Ok((Self::compile_validated(&inputs, &capacity)?, inputs))
-    }
-    pub fn compile_n2048_anchored_v2_graph(
-        genome: BrainGenome,
-        development: DevelopmentState,
-        sensor_profile: SensorProfile,
-    ) -> Result<(BrainPhenotype, PhenotypeCompilerInputs), ScaffoldContractError> {
-        let capacity = BrainCapacityClass::n2048();
-        let inputs = PhenotypeCompilerInputs::try_new_with_foundation_selection(
-            genome,
-            &capacity,
-            development,
-            sensor_profile,
-            crate::FoundationAbiSelection::N2048ExperimentalGraphV2(
-                crate::N2048ExperimentalGraphV1::fresh_anchored_v2(sensor_profile)?,
-            ),
-        )?;
-        Ok((Self::compile_validated(&inputs, &capacity)?, inputs))
-    }
-
-    /// Explicit fresh V3 founder; never migrates an acquired life or optimizer.
-    pub fn compile_n2048_signed_motor_v3_graph(
-        genome: BrainGenome,
-        development: DevelopmentState,
-        sensor_profile: SensorProfile,
-    ) -> Result<(BrainPhenotype, PhenotypeCompilerInputs), ScaffoldContractError> {
-        let capacity = BrainCapacityClass::n2048();
-        let inputs = PhenotypeCompilerInputs::try_new_with_foundation_selection(
-            genome,
-            &capacity,
-            development,
-            sensor_profile,
-            crate::FoundationAbiSelection::N2048ExperimentalGraphV3(
-                crate::N2048ExperimentalGraphV1::fresh_signed_motor_v3(sensor_profile)?,
-            ),
-        )?;
-        Ok((Self::compile_validated(&inputs, &capacity)?, inputs))
-    }
-    pub fn compile_n2048_experimental_foundation_candidate(
-        genome: BrainGenome,
-        development: DevelopmentState,
-        asset: FoundationWeightAsset,
-    ) -> Result<(BrainPhenotype, PhenotypeCompilerInputs), ScaffoldContractError> {
-        let capacity = BrainCapacityClass::n2048();
-        let inputs = PhenotypeCompilerInputs::try_new_with_foundation_selection(
-            genome,
-            &capacity,
-            development,
-            asset.manifest().sensor_profile(),
-            if asset.is_n2048_signed_motor_v3() {
-                crate::FoundationAbiSelection::N2048ExperimentalGraphV3(crate::N2048ExperimentalGraphV1::for_asset(
-                    &asset,
-                )?)
-            } else if asset.is_n2048_anchored_v2() {
-                crate::FoundationAbiSelection::N2048ExperimentalGraphV2(crate::N2048ExperimentalGraphV1::for_asset(
-                    &asset,
-                )?)
-            } else {
-                crate::FoundationAbiSelection::N2048ExperimentalGraphV1(crate::N2048ExperimentalGraphV1::for_asset(
-                    &asset,
-                )?)
-            },
-        )?;
-        Ok((Self::compile_validated(&inputs, &capacity)?, inputs))
-    }
-
     /// Exact, explicit training candidate admission. Builtin compilation and its
     /// inherited coordinate variation retain their existing behavior.
     pub fn compile_n2048_foundation_candidate(
@@ -111,71 +29,6 @@ impl PhenotypeCompiler {
         )?;
         let phenotype = Self::compile_validated(&inputs, &capacity)?;
         Ok((phenotype, inputs))
-    }
-    pub fn compile_nano512_action_credit_candidate(
-        candidate: &crate::Nano512ActionCreditCandidateV2,
-    ) -> Result<(BrainPhenotype, PhenotypeCompilerInputs), ScaffoldContractError> {
-        let result = Self::compile_nano512_action_credit_candidate_unchecked(candidate)?;
-        result.0.validate_against(&BrainCapacityClass::n512())?;
-        Ok(result)
-    }
-    pub(crate) fn compile_nano512_action_credit_candidate_unchecked(
-        candidate: &crate::Nano512ActionCreditCandidateV2,
-    ) -> Result<(BrainPhenotype, PhenotypeCompilerInputs), ScaffoldContractError> {
-        let asset = candidate.asset()?;
-        let (baseline, source_inputs) = Self::compile_nano512_readout_candidate_unchecked(&asset)?;
-        let parameters = source_inputs
-            .genome()
-            .plasticity_parameters()
-            .with_action_candidate_credit_profile(candidate.action_profile())?;
-        let genome = source_inputs.genome().clone().with_plasticity_parameters(parameters)?;
-        let selection = crate::FoundationAbiSelection::Nano512ActionCreditCandidateV2(candidate.clone());
-        let inputs = match candidate.cognitive_channel_extension() {
-            Some(extension) => PhenotypeCompilerInputs::try_new_with_foundation_selection_and_cognitive_extension(
-                genome,
-                &BrainCapacityClass::n512(),
-                source_inputs.development().clone(),
-                candidate.source().sensor_profile(),
-                selection,
-                *extension,
-            )?,
-            None => PhenotypeCompilerInputs::try_new_with_foundation_selection(
-                genome,
-                &BrainCapacityClass::n512(),
-                source_inputs.development().clone(),
-                candidate.source().sensor_profile(),
-                selection,
-            )?,
-        };
-        Ok((baseline.with_action_credit_candidate(&inputs)?, inputs))
-    }
-
-    /// Explicit opt-in admission; this does not change New Game defaults.
-    pub fn compile_nano512_readout_candidate(
-        foundation: &FoundationWeightAsset,
-    ) -> Result<(BrainPhenotype, PhenotypeCompilerInputs), ScaffoldContractError> {
-        let result = Self::compile_nano512_readout_candidate_unchecked(foundation)?;
-        result.0.validate_against(&BrainCapacityClass::n512())?;
-        Ok(result)
-    }
-    pub(crate) fn compile_nano512_readout_candidate_unchecked(
-        foundation: &FoundationWeightAsset,
-    ) -> Result<(BrainPhenotype, PhenotypeCompilerInputs), ScaffoldContractError> {
-        let selection = crate::FoundationAbiSelection::Nano512ReadoutCandidateV1(
-            crate::Nano512ReadoutCandidateV1::new(foundation)?,
-        );
-        let profile = foundation.manifest().sensor_profile();
-        let builtin = FoundationWeightAsset::builtin_nano512_v1(profile)?;
-        let (baseline, source_inputs, _) =
-            Self::compile_fixed_legacy_nano512_compatibility_asset(profile, &builtin)?.into_runtime_parts();
-        let inputs = PhenotypeCompilerInputs::try_new_with_foundation_selection(
-            source_inputs.genome().clone(),
-            &BrainCapacityClass::n512(),
-            source_inputs.development().clone(),
-            profile,
-            selection,
-        )?;
-        Ok((baseline.with_nano512_readout_candidate(&inputs, foundation)?, inputs))
     }
     pub fn compile_fixed_legacy_nano512_compatibility_asset(
         sensor_profile: SensorProfile,
@@ -196,32 +49,9 @@ impl PhenotypeCompiler {
         inputs: &PhenotypeCompilerInputs,
         capacity: &BrainCapacityClass,
     ) -> Result<BrainPhenotype, ScaffoldContractError> {
-        if let Some(recipe) = inputs.foundation_abi().n2048_experimental_graph() {
-            inputs.validate_against(capacity)?;
-            return match recipe.asset()? {
-                Some(asset) => super::construction::compile_with_foundation_asset(inputs, capacity, &asset),
-                None => super::construction::compile(inputs, capacity),
-            };
-        }
         if let Some(asset) = inputs.n2048_candidate_asset() {
             inputs.validate_against(capacity)?;
             return super::construction::compile_with_foundation_asset(inputs, capacity, asset);
-        }
-        if let crate::FoundationAbiSelection::Nano512ActionCreditCandidateV2(candidate) = inputs.foundation_abi() {
-            inputs.validate_against(capacity)?;
-            let (phenotype, expected_inputs) = Self::compile_nano512_action_credit_candidate(candidate)?;
-            if inputs != &expected_inputs {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-            return Ok(phenotype);
-        }
-        if let crate::FoundationAbiSelection::Nano512ReadoutCandidateV1(candidate) = inputs.foundation_abi() {
-            inputs.validate_against(capacity)?;
-            let (phenotype, expected_inputs) = Self::compile_nano512_readout_candidate(&candidate.asset()?)?;
-            if inputs != &expected_inputs {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-            return Ok(phenotype);
         }
         if let Some(descriptor) = inputs.legacy_foundation_compatibility_abi() {
             let foundation = FoundationWeightAsset::builtin_nano512_v1(descriptor.sensor_profile())?;

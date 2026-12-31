@@ -289,10 +289,10 @@ fn homologous_chemistry_and_brain_settings_recombine_and_survive_extreme_mutatio
 
 #[test]
 fn reproductive_threshold_and_temperature_tolerance_modulate_chemistry_symmetrically_and_roundtrip() {
-    use alife_core::{BiochemistryState, BodyEventDelta, N2048ExperimentalGraphV1, SensorChannelKind, SensorProfile};
+    use alife_core::{BiochemistryState, BodyEventDelta, SensorChannelKind};
     let baseline_genome = early_mammal(0xE10_7001);
     let baseline = baseline_genome.express().unwrap();
-    // Baseline founder keeps N2048 Interoception receptor_count == 16 and anchored digest intact.
+    // Baseline founder keeps N2048 Interoception receptor_count == 16.
     let n2048_founder =
         CreatureGenome::early_mammal_founder(0xE10_7002, foundation(20, 7, BrainCapacityClass::N2048_ID))
             .unwrap()
@@ -306,12 +306,6 @@ fn reproductive_threshold_and_temperature_tolerance_modulate_chemistry_symmetric
         .find(|gene| gene.kind == SensorChannelKind::Interoception)
         .unwrap();
     assert_eq!(intero_gene.receptor_count, 16);
-    assert_eq!(
-        N2048ExperimentalGraphV1::fresh_anchored_v2(SensorProfile::GroundedObjectSlotsV1)
-            .unwrap()
-            .selected_recipe_digest(),
-        N2048ExperimentalGraphV1::anchored_recipe_digest()
-    );
     // 1. Symmetric genetic modulation of reproductive_threshold (low < baseline < high).
     let mut low_repro_genome = baseline_genome.clone();
     low_repro_genome.chemistry.reproductive_threshold = ContinuousLocus::mean(0.30, 0.30).unwrap();

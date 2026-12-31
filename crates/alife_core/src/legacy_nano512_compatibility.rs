@@ -66,25 +66,12 @@ impl ProductionRuntimePath {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "abi_selection", content = "contract")]
 pub enum FoundationAbiSelection {
-    N2048ExperimentalGraphV1(crate::N2048ExperimentalGraphV1),
-    N2048ExperimentalGraphV2(crate::N2048ExperimentalGraphV1),
     CanonicalV2(FoundationAbiBinding),
     LegacyNano512CompatibilityV1(LegacyNano512CompatibilityAbiDescriptor),
     MigratedN2048FoundationV1(MigratedN2048FoundationV1Descriptor),
-    Nano512ReadoutCandidateV1(crate::Nano512ReadoutCandidateV1),
-    Nano512ActionCreditCandidateV2(crate::Nano512ActionCreditCandidateV2),
-    N2048ExperimentalGraphV3(crate::N2048ExperimentalGraphV1),
 }
 
 impl FoundationAbiSelection {
-    pub const fn n2048_experimental_graph(&self) -> Option<&crate::N2048ExperimentalGraphV1> {
-        match self {
-            Self::N2048ExperimentalGraphV1(recipe)
-            | Self::N2048ExperimentalGraphV2(recipe)
-            | Self::N2048ExperimentalGraphV3(recipe) => Some(recipe),
-            _ => None,
-        }
-    }
     pub(crate) fn legacy_nano512(descriptor: LegacyNano512CompatibilityAbiDescriptor) -> Self {
         Self::LegacyNano512CompatibilityV1(descriptor)
     }
@@ -94,37 +81,19 @@ impl FoundationAbiSelection {
     pub const fn canonical_v2(&self) -> Option<&FoundationAbiBinding> {
         match self {
             Self::CanonicalV2(binding) => Some(binding),
-            Self::N2048ExperimentalGraphV1(_)
-            | Self::N2048ExperimentalGraphV2(_)
-            | Self::N2048ExperimentalGraphV3(_) => None,
-            Self::LegacyNano512CompatibilityV1(_)
-            | Self::MigratedN2048FoundationV1(_)
-            | Self::Nano512ReadoutCandidateV1(_)
-            | Self::Nano512ActionCreditCandidateV2(_) => None,
+            Self::LegacyNano512CompatibilityV1(_) | Self::MigratedN2048FoundationV1(_) => None,
         }
     }
     pub const fn legacy_nano512_compatibility_v1(&self) -> Option<&LegacyNano512CompatibilityAbiDescriptor> {
         match self {
-            Self::CanonicalV2(_) => None,
-            Self::N2048ExperimentalGraphV1(_)
-            | Self::N2048ExperimentalGraphV2(_)
-            | Self::N2048ExperimentalGraphV3(_) => None,
             Self::LegacyNano512CompatibilityV1(descriptor) => Some(descriptor),
-            Self::MigratedN2048FoundationV1(_)
-            | Self::Nano512ReadoutCandidateV1(_)
-            | Self::Nano512ActionCreditCandidateV2(_) => None,
+            Self::CanonicalV2(_) | Self::MigratedN2048FoundationV1(_) => None,
         }
     }
     pub const fn migrated_n2048_foundation_v1(&self) -> Option<&MigratedN2048FoundationV1Descriptor> {
         match self {
             Self::MigratedN2048FoundationV1(descriptor) => Some(descriptor),
-            Self::N2048ExperimentalGraphV1(_)
-            | Self::N2048ExperimentalGraphV2(_)
-            | Self::N2048ExperimentalGraphV3(_) => None,
-            Self::CanonicalV2(_)
-            | Self::LegacyNano512CompatibilityV1(_)
-            | Self::Nano512ReadoutCandidateV1(_)
-            | Self::Nano512ActionCreditCandidateV2(_) => None,
+            Self::CanonicalV2(_) | Self::LegacyNano512CompatibilityV1(_) => None,
         }
     }
     pub(crate) fn validate_against(
@@ -133,41 +102,7 @@ impl FoundationAbiSelection {
         sensor_profile: SensorProfile,
     ) -> Result<(), ScaffoldContractError> {
         match self {
-            Self::Nano512ActionCreditCandidateV2(candidate) => {
-                candidate.asset()?;
-                candidate.validate_cognitive_extension()?;
-                if capacity.id() != BrainCapacityClass::N512_ID || candidate.source().sensor_profile() != sensor_profile
-                {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
-                Ok(())
-            }
-            Self::Nano512ReadoutCandidateV1(candidate) => {
-                candidate.asset()?;
-                if capacity.id() != BrainCapacityClass::N512_ID || candidate.sensor_profile() != sensor_profile {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
-                Ok(())
-            }
             Self::CanonicalV2(binding) => binding.validate_against(capacity),
-            Self::N2048ExperimentalGraphV1(recipe) => {
-                if recipe.is_anchored_v2() || recipe.is_signed_motor_v3() {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
-                recipe.validate_against(capacity, sensor_profile)
-            }
-            Self::N2048ExperimentalGraphV3(recipe) => {
-                if !recipe.is_signed_motor_v3() {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
-                recipe.validate_against(capacity, sensor_profile)
-            }
-            Self::N2048ExperimentalGraphV2(recipe) => {
-                if !recipe.is_anchored_v2() {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
-                recipe.validate_against(capacity, sensor_profile)
-            }
             Self::LegacyNano512CompatibilityV1(descriptor) => {
                 descriptor.validate_contract()?;
                 if capacity.id() != BrainCapacityClass::N512_ID || descriptor.sensor_profile() != sensor_profile {
@@ -186,73 +121,41 @@ impl FoundationAbiSelection {
     }
     pub(crate) fn language_codebook(&self) -> LanguageCodebookV1 {
         match self {
-            Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => {
-                LanguageCodebookV1::canonical()
-            }
             Self::CanonicalV2(binding) => binding.language_codebook().clone(),
-            Self::N2048ExperimentalGraphV1(_)
-            | Self::N2048ExperimentalGraphV2(_)
-            | Self::N2048ExperimentalGraphV3(_) => LanguageCodebookV1::canonical(),
-            Self::LegacyNano512CompatibilityV1(_) => LanguageCodebookV1::canonical(),
-            Self::MigratedN2048FoundationV1(_) => LanguageCodebookV1::canonical(),
+            Self::LegacyNano512CompatibilityV1(_) | Self::MigratedN2048FoundationV1(_) => LanguageCodebookV1::canonical(),
         }
     }
     pub const fn capacity_class_id(&self) -> crate::BrainClassId {
         match self {
-            Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => BrainCapacityClass::N512_ID,
             Self::CanonicalV2(binding) => binding.capacity_class_id(),
-            Self::N2048ExperimentalGraphV1(_)
-            | Self::N2048ExperimentalGraphV2(_)
-            | Self::N2048ExperimentalGraphV3(_) => BrainCapacityClass::N2048_ID,
             Self::LegacyNano512CompatibilityV1(_) => BrainCapacityClass::N512_ID,
             Self::MigratedN2048FoundationV1(_) => BrainCapacityClass::N2048_ID,
         }
     }
     pub const fn foundation_id(&self) -> Option<FoundationId> {
         match self {
-            Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => {
-                Some(FoundationId::N512_READOUT_CANDIDATE_V1)
-            }
             Self::CanonicalV2(binding) => binding.foundation_id(),
-            Self::N2048ExperimentalGraphV1(_) => Some(FoundationId::N2048_EXPERIMENTAL_GRAPH_V1),
-            Self::N2048ExperimentalGraphV2(_) => Some(FoundationId::N2048_EXPERIMENTAL_ANCHORED_V2),
-            Self::N2048ExperimentalGraphV3(_) => Some(FoundationId::N2048_EXPERIMENTAL_SIGNED_MOTOR_V3),
             Self::LegacyNano512CompatibilityV1(descriptor) => Some(descriptor.source_foundation_id),
             Self::MigratedN2048FoundationV1(descriptor) => Some(descriptor.source_foundation_id),
         }
     }
     pub const fn foundation_version(&self) -> Option<FoundationVersion> {
         match self {
-            Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => Some(FoundationVersion::V1),
             Self::CanonicalV2(binding) => binding.foundation_version(),
-            Self::N2048ExperimentalGraphV1(_)
-            | Self::N2048ExperimentalGraphV2(_)
-            | Self::N2048ExperimentalGraphV3(_) => Some(FoundationVersion::V1),
             Self::LegacyNano512CompatibilityV1(descriptor) => Some(descriptor.source_foundation_version),
             Self::MigratedN2048FoundationV1(descriptor) => Some(descriptor.source_foundation_version),
         }
     }
     pub const fn compatibility_family_id(&self) -> Option<FoundationCompatibilityFamilyId> {
         match self {
-            Self::Nano512ReadoutCandidateV1(_) | Self::Nano512ActionCreditCandidateV2(_) => {
-                Some(FoundationCompatibilityFamilyId::N512_FOUNDATION)
-            }
             Self::CanonicalV2(binding) => binding.compatibility_family_id(),
-            Self::N2048ExperimentalGraphV1(_) => Some(FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_GRAPH),
-            Self::N2048ExperimentalGraphV2(_) => Some(FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_ANCHORED),
-            Self::N2048ExperimentalGraphV3(_) => Some(FoundationCompatibilityFamilyId::N2048_EXPERIMENTAL_SIGNED_MOTOR),
             Self::LegacyNano512CompatibilityV1(descriptor) => Some(descriptor.source_compatibility_family_id),
             Self::MigratedN2048FoundationV1(descriptor) => Some(descriptor.source_compatibility_family_id),
         }
     }
     pub fn foundation_weight_asset(&self) -> Option<FoundationWeightAssetRef> {
         match self {
-            Self::Nano512ActionCreditCandidateV2(candidate) => Some(candidate.source().asset_ref()),
-            Self::Nano512ReadoutCandidateV1(candidate) => Some(candidate.asset_ref()),
             Self::CanonicalV2(binding) => binding.foundation_weight_asset(),
-            Self::N2048ExperimentalGraphV1(recipe)
-            | Self::N2048ExperimentalGraphV2(recipe)
-            | Self::N2048ExperimentalGraphV3(recipe) => recipe.asset_ref(),
             Self::LegacyNano512CompatibilityV1(descriptor) => Some(descriptor.source_weight_asset),
             Self::MigratedN2048FoundationV1(descriptor) => Some(descriptor.source_weight_asset),
         }
@@ -267,37 +170,6 @@ impl FoundationAbiSelection {
     }
     pub(crate) fn write_canonical(&self, digest: &mut CanonicalDigestBuilder) {
         match self {
-            Self::N2048ExperimentalGraphV1(recipe) => {
-                digest.write_u8(6);
-                recipe.write_canonical(digest);
-            }
-            Self::N2048ExperimentalGraphV3(recipe) => {
-                digest.write_u8(8);
-                recipe.write_canonical(digest);
-            }
-            Self::N2048ExperimentalGraphV2(recipe) => {
-                digest.write_u8(7);
-                recipe.write_canonical(digest);
-            }
-            Self::Nano512ActionCreditCandidateV2(candidate) => {
-                digest.write_u8(5);
-                digest.write_sequence_len(candidate.source().bytes().len());
-                for byte in candidate.source().bytes() {
-                    digest.write_u8(*byte);
-                }
-                digest.write_u8(candidate.action_profile().raw());
-                if let Some(extension) = candidate.cognitive_channel_extension() {
-                    digest.write_some();
-                    extension.write_canonical(digest);
-                }
-            }
-            Self::Nano512ReadoutCandidateV1(candidate) => {
-                digest.write_u8(4);
-                digest.write_sequence_len(candidate.bytes().len());
-                for byte in candidate.bytes() {
-                    digest.write_u8(*byte);
-                }
-            }
             Self::CanonicalV2(binding) => {
                 digest.write_u8(1);
                 digest.write_u16(binding.capacity_class_id().raw());

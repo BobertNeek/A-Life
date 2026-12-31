@@ -370,32 +370,6 @@ fn captured_sleep_covers_queued_target(queued: SleepState, captured: SleepState)
         )
 }
 
-#[cfg(all(test, feature = "gpu-tests"))]
-pub(crate) fn experimental_software_roundtrip_smoke(
-    runtime: &mut GpuLiveBrainRuntime,
-    root: &std::path::Path,
-    seed: u64,
-) -> Result<(), GameAppShellError> {
-    runtime.finish_checkpoint_publication(std::time::Duration::from_secs(90))?;
-    let expected = runtime.world.canonical_signature_digest()?;
-    let save = runtime.capture_portable_checkpoint()?;
-    let path = root.join("experimental-roundtrip.json");
-    GpuDurableSaveManifest::publish_snapshot(&path, root, &save)?;
-    let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(path, root)?;
-    let mut restored = GpuLiveBrainRuntime::restore_loaded_save(
-        runtime.new_staging_like_live()?,
-        manifest,
-        loaded,
-        seed,
-        BrainScaleTier::Standard2048,
-    )?;
-    assert_eq!(restored.world.canonical_signature_digest()?, expected);
-    assert_eq!(restored.world.tick(), Tick(1));
-    restored.tick()?;
-    assert_eq!(restored.world.tick(), Tick(2));
-    Ok(())
-}
-
 fn resident_authority_plan_from_record(
     record: &WorldOrganismRecord,
     organism_id: OrganismId,
@@ -410,45 +384,16 @@ fn resident_authority_plan_from_record(
     }
     let development = admission.phenotype.development_state_at(admission.age)?;
     let genome = admission.phenotype.brain_genome.clone();
-    let (phenotype, compiler_inputs, legacy_nano512_compatibility_receipt) = if let Some(candidate) = admission
-        .genome
-        .nano512_readout_candidate
-        .as_ref()
-        .or_else(|| admission.genome.nano512_action_credit_candidate_v2.as_ref().map(|c| c.source()))
+    let (phenotype, compiler_inputs, legacy_nano512_compatibility_receipt) = if let Some(asset) =
+        &admission.genome.n2048_foundation_candidate
     {
-        let body = &admission.phenotype;
-        let source = &admission.genome;
-        if candidate.sensor_profile() != sensor_profile
-            || body.foundation != source.foundation
-            || body.source_genome_id != source.id
-            || body.lineage_id != source.lineage_id
-            || body.genetic_provenance != source.provenance
-            || body.brain_genome.id != source.id
-            || body.brain_genome.lineage_id != Some(source.lineage_id)
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        let (phenotype, compiler_inputs) = if let Some(configured) = &source.nano512_action_credit_candidate_v2 {
-            PhenotypeCompiler::compile_nano512_action_credit_candidate(configured)?
-        } else {
-            PhenotypeCompiler::compile_nano512_readout_candidate(&candidate.asset()?)?
-        };
-        (phenotype, compiler_inputs, None)
-    } else if let Some(asset) = &admission.genome.n2048_foundation_candidate {
         if asset.manifest().sensor_profile() != sensor_profile {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         let capacity = BrainCapacityClass::n2048();
         let construction = foundation_construction_development(&genome, &capacity, &development)?;
-        let (phenotype, compiler_inputs) = if asset.is_n2048_experimental_graph() {
-            PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
-                genome.clone(),
-                construction,
-                asset.clone(),
-            )?
-        } else {
-            PhenotypeCompiler::compile_n2048_foundation_candidate(genome.clone(), construction, asset.clone())?
-        };
+        let (phenotype, compiler_inputs) =
+            PhenotypeCompiler::compile_n2048_foundation_candidate(genome.clone(), construction, asset.clone())?;
         (phenotype, compiler_inputs, None)
     } else if selects_legacy_nano512_compatibility_from_record(&admission)? {
         let foundation = FoundationWeightAsset::builtin_nano512_v1(sensor_profile)?;
@@ -755,8 +700,6 @@ fn try_fast_verified_n2048_resident_authority(
         || checkpoint.phenotype.sensor_profile() != sensor_profile
         || checkpoint.phenotype_hash != checkpoint.phenotype.phenotype_hash()
         || checkpoint.legacy_nano512_compatibility_receipt.is_some()
-        || admission.genome.nano512_readout_candidate.is_some()
-        || admission.genome.nano512_action_credit_candidate_v2.is_some()
     {
         return Ok(None);
     }
@@ -770,35 +713,13 @@ fn try_fast_verified_n2048_resident_authority(
         if asset.manifest().sensor_profile() != sensor_profile {
             return Ok(None);
         }
-        if asset.is_n2048_experimental_graph() {
-            let selection = if asset.is_n2048_signed_motor_v3() {
-                alife_core::N2048ExperimentalGraphV1::for_asset(asset)
-                    .map(alife_core::FoundationAbiSelection::N2048ExperimentalGraphV3)
-            } else if asset.is_n2048_anchored_v2() {
-                alife_core::N2048ExperimentalGraphV1::for_asset(asset)
-                    .map(alife_core::FoundationAbiSelection::N2048ExperimentalGraphV2)
-            } else {
-                alife_core::N2048ExperimentalGraphV1::for_asset(asset)
-                    .map(alife_core::FoundationAbiSelection::N2048ExperimentalGraphV1)
-            };
-            selection.and_then(|sel| {
-                PhenotypeCompilerInputs::try_new_with_foundation_selection(
-                    genome.clone(),
-                    &capacity,
-                    construction,
-                    asset.manifest().sensor_profile(),
-                    sel,
-                )
-            })
-        } else {
-            PhenotypeCompilerInputs::try_new_with_n2048_candidate(
-                genome.clone(),
-                &capacity,
-                construction,
-                asset.manifest().sensor_profile(),
-                asset.clone(),
-            )
-        }
+        PhenotypeCompilerInputs::try_new_with_n2048_candidate(
+            genome.clone(),
+            &capacity,
+            construction,
+            asset.manifest().sensor_profile(),
+            asset.clone(),
+        )
     } else if genome.brain_class_id == BrainCapacityClass::N2048_ID
         && !selects_legacy_nano512_compatibility_from_record(&admission)?
     {
@@ -3388,25 +3309,6 @@ fn archive_foundation_asset_bytes(resident: &ResidentCognition) -> Result<Option
     if let Some(asset) = resident.compiler_inputs.n2048_candidate_asset() {
         asset.validate_against(&resident.phenotype)?;
         return Ok(Some(asset.encode_canonical()?));
-    }
-    if let Some(recipe) = resident.phenotype.foundation_abi().n2048_experimental_graph() {
-        let asset = recipe.asset()?.ok_or(ScaffoldContractError::PhenotypeCompile)?;
-        asset.validate_against(&resident.phenotype)?;
-        return Ok(Some(asset.encode_canonical()?));
-    }
-    if let alife_core::FoundationAbiSelection::Nano512ActionCreditCandidateV2(candidate) =
-        resident.phenotype.foundation_abi()
-    {
-        let foundation = candidate.asset()?;
-        foundation.validate_against(&resident.phenotype)?;
-        return Ok(Some(foundation.encode_canonical()?));
-    }
-    if let alife_core::FoundationAbiSelection::Nano512ReadoutCandidateV1(candidate) =
-        resident.phenotype.foundation_abi()
-    {
-        let foundation = candidate.asset()?;
-        foundation.validate_against(&resident.phenotype)?;
-        return Ok(Some(foundation.encode_canonical()?));
     }
     let Some(expected_digest) = resident.phenotype.foundation_abi().foundation_payload_digest() else {
         return Ok(None);

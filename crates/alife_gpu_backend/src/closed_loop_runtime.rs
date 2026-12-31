@@ -1330,20 +1330,6 @@ impl GpuLiveTopologyCheckpointV1 {
         Self::compile_for_capacity(phenotype, checkpoint, capacity)
     }
 
-    /// Device-free research projection. No admission, selection or gameplay path.
-    #[cfg(feature = "training-rollout")]
-    pub fn recompile_n4096_research(
-        phenotype: &BrainPhenotype,
-        checkpoint: GpuV11Checkpoint,
-    ) -> Result<Self, ScaffoldContractError> {
-        if checkpoint.dendritic_branches.branches().len()
-            > usize::from(phenotype.cognitive_architecture().dendritic_branch_capacity())
-        {
-            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
-        }
-        Self::compile_for_capacity(phenotype, checkpoint, BrainCapacityClass::n4096_research())
-    }
-
     fn compile_for_capacity(
         phenotype: &BrainPhenotype,
         checkpoint: GpuV11Checkpoint,
@@ -3628,14 +3614,10 @@ impl GpuClosedLoopBackend {
             return Err(ScaffoldContractError::BrainOwnershipMismatch);
         }
         let class_id = phenotype.brain_class_id();
-        let capacity = if allow_research {
-            if class_id != BrainCapacityClass::N4096_RESEARCH_ID {
-                return Err(ScaffoldContractError::UnsupportedProductionBrainClass);
-            }
-            capacity_for_gpu_class(class_id)?
-        } else {
-            capacity_for_promoted_class(class_id)?
-        };
+        if allow_research {
+            return Err(ScaffoldContractError::UnsupportedProductionBrainClass);
+        }
+        let capacity = capacity_for_promoted_class(class_id)?;
         validate_required_gpu_layout_version(u32::from(capacity.execution().gpu_layout_version()))?;
         phenotype.validate_against(&capacity).map_err(|_| ScaffoldContractError::GpuLayoutMismatch)?;
         self.runtime_budget.validate_for(capacity.execution())?;

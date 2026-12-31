@@ -39,7 +39,6 @@ impl PrenatalCircuit {
     fn changed(self, child: &CreatureGenome) -> bool {
         child.provenance.ordinary_birth
             && child.foundation.brain_class_id == BrainCapacityClass::N2048_ID
-            && !child.n2048_foundation_candidate.as_ref().is_some_and(|a| a.is_n2048_experimental_graph())
             && child.provenance.mutations.iter().any(|m| brain_index(m).is_some_and(|i| self.monitors(i)))
     }
 

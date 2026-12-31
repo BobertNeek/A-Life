@@ -29,8 +29,5 @@ mod topological_map;
 #[path = "suite/v11_cognitive_contracts.rs"]
 mod v11_cognitive_contracts;
 
-#[path = "suite/n2048_experimental_graph.rs"]
-mod n2048_experimental_graph;
-
 #[path = "suite/cpu_neural_evidence.rs"]
 mod cpu_neural_evidence;

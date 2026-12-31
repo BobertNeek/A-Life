@@ -52,15 +52,11 @@ pub enum NewGameFounderSelection {
     BuiltinNano512,
     BuiltinStandard2048,
     RenderBenchmarkNano512,
-    ScaledChoiceNociceptiveV1,
     #[cfg(feature = "gpu-runtime")]
     DurableLearnedFounder {
         manifest_path: PathBuf,
     },
     N2048Candidate {
-        asset_path: PathBuf,
-    },
-    N2048ExperimentalCandidate {
         asset_path: PathBuf,
     },
 }
@@ -86,42 +82,17 @@ impl NewGameFounderSelection {
             "builtin-nano512" => Ok(Self::BuiltinNano512),
             "builtin-standard2048" | "builtin-n2048" => Ok(Self::BuiltinStandard2048),
             "render-benchmark-nano512" => Ok(Self::RenderBenchmarkNano512),
-            "scaled-choice-nociceptive-v1" => Ok(Self::ScaledChoiceNociceptiveV1),
             #[cfg(feature = "gpu-runtime")]
             _ if value.strip_prefix("breed:").is_some_and(|path| !path.is_empty()) => {
                 Ok(Self::DurableLearnedFounder { manifest_path: PathBuf::from(&value["breed:".len()..]) })
             }
             _ => value
-                .strip_prefix("n2048-experimental:")
+                .strip_prefix("n2048:")
                 .filter(|p| !p.is_empty())
-                .map(|p| Self::N2048ExperimentalCandidate { asset_path: PathBuf::from(p) })
-                .or_else(|| {
-                    value
-                        .strip_prefix("n2048:")
-                        .filter(|p| !p.is_empty())
-                        .map(|p| Self::N2048Candidate { asset_path: PathBuf::from(p) })
-                })
+                .map(|p| Self::N2048Candidate { asset_path: PathBuf::from(p) })
                 .ok_or_else(|| invalid_launch("unknown New Game founder selection")),
         }
     }
-}
-
-fn scaled_choice_candidate() -> Result<alife_core::Nano512ActionCreditCandidateV2, GameAppShellError> {
-    let asset = FoundationWeightAsset::decode_canonical(include_bytes!(
-        "../../../assets/founders/scaled-choice-nociceptive-v1/candidate.alife-foundation"
-    ))?;
-    if asset.digest().bytes()
-        != &[
-            104, 116, 104, 6, 37, 197, 185, 216, 126, 151, 243, 186, 126, 206, 183, 220, 47, 7, 179, 138, 47, 30, 187,
-            63, 130, 249, 2, 104, 54, 17, 237, 82,
-        ]
-    {
-        return Err(invalid_launch("bundled founder candidate digest mismatch"));
-    }
-    Ok(alife_core::Nano512ActionCreditCandidateV2::new(
-        &asset,
-        alife_core::ActionCandidateCreditProfileV1::SignedChoiceReadouts,
-    )?)
 }
 
 #[derive(Debug, Clone)]
@@ -211,23 +182,9 @@ fn stage_new_game(
             sensor_profile = config.sensor_profile;
             let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
             if rendered_cohort {
-                alife_world::create_canonical_rendered_performance_cohort(&config, &foundation, None)?
+                alife_world::create_canonical_rendered_performance_cohort(&config, &foundation)?
             } else {
                 create_canonical_new_game(&config, &foundation)?
-            }
-        }
-        NewGameFounderSelection::ScaledChoiceNociceptiveV1 => {
-            let candidate = scaled_choice_candidate()?;
-            config.sensor_profile = candidate.source().sensor_profile();
-            sensor_profile = config.sensor_profile;
-            if rendered_cohort {
-                alife_world::create_canonical_rendered_performance_cohort(
-                    &config,
-                    &FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?,
-                    Some(&candidate),
-                )?
-            } else {
-                alife_world::create_canonical_new_game_with_nociceptive_candidate(&config, &candidate)?
             }
         }
         NewGameFounderSelection::BuiltinStandard2048 => {
@@ -236,7 +193,7 @@ fn stage_new_game(
             sensor_profile = config.sensor_profile;
             let foundation = FoundationWeightAsset::builtin_n2048_v1(config.sensor_profile)?;
             if rendered_cohort {
-                alife_world::create_canonical_rendered_performance_cohort(&config, &foundation, None)?
+                alife_world::create_canonical_rendered_performance_cohort(&config, &foundation)?
             } else {
                 alife_world::create_canonical_new_game_builtin_n2048(&config, &foundation)?
             }
@@ -265,20 +222,13 @@ fn stage_new_game(
             sensor_profile = SensorProfile::GroundedObjectSlotsV1;
             alife_world::create_canonical_render_benchmark(request.world_seed)?
         }
-        NewGameFounderSelection::N2048Candidate { ref asset_path }
-        | NewGameFounderSelection::N2048ExperimentalCandidate { ref asset_path } => {
+        NewGameFounderSelection::N2048Candidate { ref asset_path } => {
             config.brain_class = BrainScaleTier::Standard2048;
             let asset = FoundationWeightAsset::decode_canonical(&fs::read(asset_path)?)?;
             config.sensor_profile = asset.manifest().sensor_profile();
             sensor_profile = config.sensor_profile;
-            let experimental = matches!(founder, NewGameFounderSelection::N2048ExperimentalCandidate { .. });
             if rendered_cohort {
-                if experimental != asset.is_n2048_experimental_graph() {
-                    return Err(alife_core::ScaffoldContractError::PhenotypeCompile.into());
-                }
-                alife_world::create_canonical_rendered_performance_cohort(&config, &asset, None)?
-            } else if experimental {
-                alife_world::create_canonical_new_game_with_n2048_experimental_candidate(&config, &asset)?
+                alife_world::create_canonical_rendered_performance_cohort(&config, &asset)?
             } else {
                 alife_world::create_canonical_new_game_with_n2048_candidate(&config, &asset)?
             }
@@ -994,53 +944,6 @@ mod tests {
         assert!(!lineage_archive_root(&path).unwrap().exists());
         assert!(!scratch.path().join("gpu-brain").exists());
     }
-
-    #[test]
-    fn anchored_v2_founder_runs_and_restores_on_offline_software_vulkan() {
-        let seed = 246_810;
-        let candidate = FoundationWeightAsset::decode_canonical(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../assets/foundations/experimental-anchored-v2-research.alife-foundation"
-        )))
-        .unwrap();
-        assert!(candidate.is_n2048_experimental_graph());
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("alife-anchored-v2-software-{}-{nonce}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let candidate_path = root.join("candidate.alife-foundation");
-        fs::write(&candidate_path, candidate.encode_canonical().unwrap()).unwrap();
-        let mut config = RuntimeConfig::deterministic_default(seed, BrainScaleTier::Nano512);
-        config.features.gpu_backend_enabled = true;
-        let launch = CanonicalNewGameLaunchRequest {
-            world_seed: seed,
-            population: 1,
-            disable_age_death: true,
-            save_path: root.join("world.json"),
-            asset_root: root.clone(),
-            config,
-            assets: AssetManifest::empty(),
-        };
-        let mut runtime = create_canonical_new_game_runtime_using_backend(
-            launch,
-            NewGameFounderSelection::N2048ExperimentalCandidate { asset_path: candidate_path },
-            false,
-            false,
-            || {
-                let backend =
-                    GpuClosedLoopBackend::new_software_vulkan_runtime_test(GpuRuntimeProfile::production_v1())?;
-                assert!(backend.is_software_runtime_test());
-                assert_eq!(format!("{:?}", backend.software_runtime_test_adapter_info().unwrap().device_type), "Cpu");
-                Ok(backend)
-            },
-        )
-        .unwrap()
-        .runtime;
-        runtime.tick().unwrap();
-        assert_eq!(runtime.world_tick_for_test(), Tick(1));
-        crate::gpu_live_runtime::experimental_software_roundtrip_smoke(&mut runtime, &root, seed).unwrap();
-        drop(runtime);
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }
 
 #[cfg(test)]
@@ -1169,14 +1072,6 @@ mod cpu_sensory_profile_tests {
         )
         .unwrap();
         assert_eq!(benchmark.sensor_profile, SensorProfile::GroundedObjectSlotsV1);
-
-        let scaled = stage_new_game(
-            request_for(240_905, 1, BrainScaleTier::Nano512),
-            NewGameFounderSelection::ScaledChoiceNociceptiveV1,
-            false,
-        )
-        .unwrap();
-        assert_eq!(scaled.sensor_profile, SensorProfile::GroundedObjectSlotsV1);
 
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let tmp = std::env::temp_dir().join(format!("alife-candidate-profile-{}-{nonce}", std::process::id()));

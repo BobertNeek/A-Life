@@ -918,10 +918,6 @@ pub struct CreatureGenome {
     pub conception_seed: u64,
     pub foundation: FoundationGeneticIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nano512_readout_candidate: Option<crate::Nano512ReadoutCandidateV1>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nano512_action_credit_candidate_v2: Option<crate::Nano512ActionCreditCandidateV2>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n2048_foundation_candidate: Option<crate::FoundationWeightAsset>,
     /// Sensory coordinates inherited with a trained V1 policy. Bare foundations
     /// and genomes without a checkpoint use their individual scaffold layout.
@@ -1083,31 +1079,6 @@ impl CreatureGenome {
         self.validate_contract()?;
         Ok(self)
     }
-
-    /// Attach an explicit, sanitized fixed-graph prior to a fresh genome.
-    pub fn with_nano512_readout_candidate(
-        mut self,
-        asset: &crate::FoundationWeightAsset,
-    ) -> Result<Self, ScaffoldContractError> {
-        self.validate_contract()?;
-        let candidate = crate::Nano512ReadoutCandidateV1::new(asset)?;
-        self.foundation = candidate.genetic_identity();
-        self.nano512_readout_candidate = Some(candidate);
-        self.nano512_action_credit_candidate_v2 = None;
-        self.validate_contract()?;
-        Ok(self)
-    }
-    pub fn with_nano512_action_credit_candidate(
-        mut self,
-        candidate: crate::Nano512ActionCreditCandidateV2,
-    ) -> Result<Self, ScaffoldContractError> {
-        self.validate_contract()?;
-        self.foundation = candidate.source().genetic_identity();
-        self.nano512_readout_candidate = None;
-        self.nano512_action_credit_candidate_v2 = Some(candidate);
-        self.validate_contract()?;
-        Ok(self)
-    }
     pub fn early_mammal_founder(
         species_seed: u64,
         foundation: FoundationGeneticIdentity,
@@ -1127,8 +1098,6 @@ impl CreatureGenome {
             lineage_id: LineageId(nonzero_mix(species_seed ^ 0xE10_0002)),
             conception_seed: species_seed,
             foundation,
-            nano512_readout_candidate: None,
-            nano512_action_credit_candidate_v2: None,
             n2048_foundation_candidate: None,
             n2048_sensor_layout_seed: None,
             compact_development_prior: None,
@@ -1235,30 +1204,11 @@ impl CreatureGenome {
         Ok(genome)
     }
 
-    /// Anchored V2 or signed-motor V3 founders may carry different inherited
-    /// weights within the same immutable policy/family and structural identity.
-    /// A V1 dependency may be rebound only within its exact learned coordinates
-    /// and hereditary weight payload.
     pub fn compatible_n2048_foundation_assets(&self, other: &Self) -> bool {
         if self.n2048_sensor_layout_seed != other.n2048_sensor_layout_seed {
             return false;
         }
         match (&self.n2048_foundation_candidate, &other.n2048_foundation_candidate) {
-            (Some(a), Some(b))
-                if a.uses_n2048_anchored_sensor_layout()
-                    && b.uses_n2048_anchored_sensor_layout()
-                    && a.manifest().foundation_id() == b.manifest().foundation_id()
-                    && a.manifest().compatibility_family_id() == b.manifest().compatibility_family_id() =>
-            {
-                let x = a.manifest();
-                let y = b.manifest();
-                x.sensor_profile() == y.sensor_profile()
-                    && x.layout_digest() == y.layout_digest()
-                    && x.route_abi_digest() == y.route_abi_digest()
-                    && x.address_map_digest() == y.address_map_digest()
-                    && x.training_stage() == y.training_stage()
-                    && a.weights().len() == b.weights().len()
-            }
             (Some(a), Some(b)) if a.same_n2048_founder_coordinates(b) => true,
             (a, b) => a == b,
         }
@@ -1279,8 +1229,6 @@ impl CreatureGenome {
         paternal.validate_contract()?;
         if conception_seed == 0
             || !maternal.compatible_n2048_foundation_assets(paternal)
-            || maternal.nano512_readout_candidate != paternal.nano512_readout_candidate
-            || maternal.nano512_action_credit_candidate_v2 != paternal.nano512_action_credit_candidate_v2
             || maternal.foundation.compatibility_family_id != paternal.foundation.compatibility_family_id
             || maternal.foundation.brain_class_id != paternal.foundation.brain_class_id
             || maternal.expressed_brain_class()? != paternal.expressed_brain_class()?
@@ -1318,25 +1266,19 @@ impl CreatureGenome {
         let reproduction = recombine_reproduction(&maternal.reproduction, &paternal.reproduction, &mut context)?;
         let predisposition =
             recombine_predisposition(&maternal.predisposition, &paternal.predisposition, &mut context)?;
-        // Reserve the same weight budget as before kin scent was journalled.
-        let remaining_weight_records = SHARED_MUTATION_BUDGET
-            .checked_sub(context.mutations.len())
-            .ok_or(ScaffoldContractError::MutationOverflow)?;
         let id = GenomeId(nonzero_mix(mixed_seed ^ context.rng.next_u64() ^ 0xC41D_6E00_0000_0001));
         let lineage_id = if maternal.lineage_id == paternal.lineage_id {
             maternal.lineage_id
         } else {
             LineageId(nonzero_mix(maternal.lineage_id.0 ^ paternal.lineage_id.0.rotate_left(29) ^ conception_seed))
         };
-        let mut genome = Self {
+        let genome = Self {
             schema_version: CREATURE_GENOME_SCHEMA_VERSION,
             id,
             parent_genome_ids: vec![maternal.id, paternal.id],
             lineage_id,
             conception_seed,
             foundation,
-            nano512_readout_candidate: maternal.nano512_readout_candidate.clone(),
-            nano512_action_credit_candidate_v2: maternal.nano512_action_credit_candidate_v2.clone(),
             n2048_foundation_candidate: maternal.n2048_foundation_candidate.clone(),
             n2048_sensor_layout_seed: maternal.n2048_sensor_layout_seed,
             compact_development_prior: crate::CompactDevelopmentPriorV1::blend(
@@ -1358,122 +1300,6 @@ impl CreatureGenome {
             predisposition,
         };
         genome.validate_contract()?;
-        if let Some(asset) =
-            maternal.n2048_foundation_candidate.as_ref().filter(|a| a.uses_n2048_anchored_sensor_layout())
-        {
-            let profile = asset.manifest().sensor_profile();
-            let compile_child = if asset.is_n2048_signed_motor_v3() {
-                crate::PhenotypeCompiler::compile_n2048_signed_motor_v3_graph
-            } else {
-                crate::PhenotypeCompiler::compile_n2048_anchored_v2_graph
-            };
-            let compile_parent = |parent: &Self| -> Result<crate::BrainPhenotype, ScaffoldContractError> {
-                let expressed = parent.express()?;
-                let age = Tick::new(u64::from(expressed.development.maturation_duration_ticks));
-                let development = expressed.development_state_at(age)?;
-                let inherited =
-                    parent.n2048_foundation_candidate.as_ref().ok_or(ScaffoldContractError::PhenotypeCompile)?;
-                Ok(crate::PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
-                    expressed.brain_genome,
-                    development,
-                    inherited.clone(),
-                )?
-                .0)
-            };
-            let left = compile_parent(maternal)?;
-            let right = compile_parent(paternal)?;
-            let expressed = genome.express()?;
-            let age = Tick::new(u64::from(expressed.development.maturation_duration_ticks));
-            let development = expressed.development_state_at(age)?;
-            let (child, _) = compile_child(expressed.brain_genome, development, profile)?;
-            let same_coordinates = |parent: &crate::BrainPhenotype| {
-                parent.route_abi_digest() == child.route_abi_digest()
-                    && parent.persistent_address_map().digest() == child.persistent_address_map().digest()
-                    && parent.synapses().len() == child.synapses().len()
-                    && parent.synapses().iter().zip(child.synapses()).all(|(a, b)| {
-                        a.source() == b.source()
-                            && a.target() == b.target()
-                            && a.route_index() == b.route_index()
-                            && a.kind() == b.kind()
-                    })
-            };
-            if !same_coordinates(&left) || !same_coordinates(&right) {
-                return Err(ScaffoldContractError::IncompatibleGeneticClass);
-            }
-            let paternal_asset =
-                paternal.n2048_foundation_candidate.as_ref().ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            // Inherit one genetic value per verified matching coordinate. These
-            // are founder-genome values, never learned lifetime or fast state.
-            let mut inherited_weights: Vec<f32> = asset
-                .weights()
-                .iter()
-                .zip(paternal_asset.weights())
-                .map(|(a, b)| if a.to_bits() == b.to_bits() || context.rng.next_u64() & 1 == 0 { *a } else { *b })
-                .collect();
-            // Randomize the examination order: when the bounded provenance
-            // budget is exhausted, every coordinate still has a fair chance.
-            let mut mutation_order: Vec<usize> = (0..inherited_weights.len()).collect();
-            let record_limit = genome.provenance.mutations.len() + remaining_weight_records;
-            if context.settings.mutation_rate > 0.0 && remaining_weight_records > 0 {
-                for i in (1..mutation_order.len()).rev() {
-                    let bound = (i as u64) + 1;
-                    let threshold = bound.wrapping_neg() % bound;
-                    let pick = loop {
-                        let r = context.rng.next_u64();
-                        if r >= threshold {
-                            break (r % bound) as usize;
-                        }
-                    };
-                    mutation_order.swap(i, pick);
-                }
-            }
-            for index in mutation_order {
-                let before = inherited_weights[index];
-                let mut after = before;
-                if genome.provenance.mutations.len() < record_limit
-                    && context.rng.next_unit() < context.settings.mutation_rate
-                {
-                    let signed = context.rng.next_unit().mul_add(2.0, -1.0);
-                    after = before + signed * context.settings.max_mutation_delta;
-                    validate_finite(after)?;
-                    let synapse = &child.synapses()[index];
-                    let projection = child
-                        .projections()
-                        .iter()
-                        .find(|p| p.route_index() == synapse.route_index())
-                        .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-                    after = match child.genetic_weight_sign_policy(synapse.kind(), projection.projection_type()) {
-                        crate::GeneticWeightSignPolicy::StrictNegative => -after.abs().max(f32::MIN_POSITIVE),
-                        crate::GeneticWeightSignPolicy::Nonnegative => after.abs(),
-                        _ => after,
-                    };
-                    if before.to_bits() != after.to_bits() {
-                        genome.provenance.mutations.push(MutationRecord::GeneticWeight {
-                            index: u16::try_from(index).map_err(|_| ScaffoldContractError::MutationOverflow)?,
-                            before,
-                            after,
-                        });
-                    }
-                }
-                inherited_weights[index] = after;
-            }
-            // Mutation provenance participates in the child's compiled ABI.
-            // Recompile after recording it, and never bind weights if those
-            // records changed the structural coordinates.
-            let expressed = genome.express()?;
-            let age = Tick::new(u64::from(expressed.development.maturation_duration_ticks));
-            let development = expressed.development_state_at(age)?;
-            let (child_with_mutations, _) = compile_child(expressed.brain_genome, development, profile)?;
-            if !same_coordinates(&child_with_mutations) {
-                return Err(ScaffoldContractError::IncompatibleGeneticClass);
-            }
-            genome.n2048_foundation_candidate = Some(crate::FoundationWeightAsset::from_trained_weights(
-                &child_with_mutations,
-                inherited_weights,
-                asset.manifest().training_stage(),
-            )?);
-            genome.validate_contract()?;
-        }
         genome.bind_newborn_foundation()
     }
 
@@ -1883,11 +1709,6 @@ fn express_brain_genome(
     .clamp(0.0, 1.0);
     genome = genome.with_cognitive_architecture(architecture.with_sleep_trigger(sleep_threshold)?)?;
     genome = genome.with_plasticity_parameters(source.brain.expressed_learning(source.conception_seed)?)?;
-    if let Some(candidate) = &source.nano512_action_credit_candidate_v2 {
-        let parameters =
-            genome.plasticity_parameters().with_action_candidate_credit_profile(candidate.action_profile())?;
-        genome = genome.with_plasticity_parameters(parameters)?;
-    }
     genome.id = source.id;
     genome.innate_priority = InnatePriorityGenes {
         reflex_strength: source.predisposition.reflex_strength.expressed()?,
@@ -3320,9 +3141,7 @@ impl Validate for CreatureGenome {
         if let Some(asset) = &self.n2048_foundation_candidate {
             asset.encode_canonical()?;
             let manifest = asset.manifest();
-            if self.nano512_readout_candidate.is_some()
-                || self.nano512_action_credit_candidate_v2.is_some()
-                || self.foundation.brain_class_id != BrainCapacityClass::N2048_ID
+            if self.foundation.brain_class_id != BrainCapacityClass::N2048_ID
                 || manifest.capacity_class_id() != BrainCapacityClass::N2048_ID
                 || manifest.foundation_id().raw() != self.foundation.foundation_id
                 || manifest.foundation_version().raw() != u32::from(self.foundation.version)
@@ -3330,23 +3149,6 @@ impl Validate for CreatureGenome {
             {
                 return Err(ScaffoldContractError::PhenotypeCompile);
             }
-        }
-        match (&self.nano512_readout_candidate, &self.nano512_action_credit_candidate_v2) {
-            (Some(_), Some(_)) => return Err(ScaffoldContractError::PhenotypeCompile),
-            (Some(candidate), None) => {
-                if self.foundation != candidate.genetic_identity() {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
-            }
-            (None, Some(candidate)) => {
-                if self.foundation != candidate.source().genetic_identity() {
-                    return Err(ScaffoldContractError::PhenotypeCompile);
-                }
-            }
-            (None, None) if self.foundation.foundation_id == crate::FoundationId::N512_READOUT_CANDIDATE_V1.raw() => {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-            (None, None) => {}
         }
         self.provenance.validate_contract()?;
         if self.provenance.conception_seed != self.conception_seed

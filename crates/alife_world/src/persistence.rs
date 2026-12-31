@@ -1325,25 +1325,13 @@ impl PortableSaveFile {
             expressed.development_state_at(Tick::new(u64::from(expressed.development.maturation_duration_ticks)))?;
         let capacity = BrainCapacityClass::production_for_id(creature_genome.foundation.brain_class_id)?;
         let profile = composite_birth_profile(&creature_genome, &foundation)?;
-        let phenotype = if foundation.is_n2048_experimental_graph() {
-            if capacity.id() != BrainCapacityClass::N2048_ID || foundation.manifest().sensor_profile() != profile {
-                return Err(ScaffoldContractError::PhenotypeCompile.into());
-            }
-            PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
-                expressed.brain_genome.clone(),
-                development.clone(),
-                foundation.clone(),
-            )?
-            .0
-        } else {
-            PhenotypeCompiler::compile_from_foundation_asset(
-                &expressed.brain_genome,
-                &capacity,
-                &development,
-                profile,
-                &foundation,
-            )?
-        };
+        let phenotype = PhenotypeCompiler::compile_from_foundation_asset(
+            &expressed.brain_genome,
+            &capacity,
+            &development,
+            profile,
+            &foundation,
+        )?;
         if phenotype.phenotype_hash() != reference.phenotype_hash {
             return Err(PersistenceError::InvalidConfig {
                 field: "creature.composite_genetics.phenotype_hash",

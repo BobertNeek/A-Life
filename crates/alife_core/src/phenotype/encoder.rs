@@ -157,65 +157,17 @@ impl SensorEncoderPlan {
         inputs: &PhenotypeCompilerInputs,
     ) -> Result<(), ScaffoldContractError> {
         self.validate_against(phenotype)?;
-        let expected =
-            if inputs.foundation_abi().n2048_experimental_graph().is_some_and(|r| r.uses_anchored_sensor_layout()) {
-                super::io_compile::compile_anchored_encoder_v2(
-                    inputs.genome(),
-                    inputs.development(),
-                    phenotype.lobe_layout(),
-                    self.sensor_profile,
-                )?
-            } else {
-                super::io_compile::compile_encoder(
-                    inputs.genome(),
-                    inputs.development(),
-                    phenotype.lobe_layout(),
-                    self.sensor_profile,
-                )?
-            };
+        let expected = super::io_compile::compile_encoder(
+            inputs.genome(),
+            inputs.development(),
+            phenotype.lobe_layout(),
+            self.sensor_profile,
+        )?;
         if self == &expected {
             Ok(())
         } else {
             Err(ScaffoldContractError::PhenotypeCompile)
         }
-    }
-    pub(super) fn validate_n2048_growth(
-        &self,
-        phenotype: &BrainPhenotype,
-        source: &BrainPhenotype,
-        source_inputs: &PhenotypeCompilerInputs,
-    ) -> Result<(), ScaffoldContractError> {
-        let source_capacity = super::BrainCapacityClass::n2048();
-        source_inputs.validate_against(&source_capacity)?;
-        source.validate_against(&source_capacity)?;
-        if source.compiler_inputs_digest() != source_inputs.canonical_digest()
-            || source.lobe_layout() != &crate::N2048FoundationLayoutV1::lobe_layout()
-            || phenotype.brain_class_id() != super::BrainCapacityClass::N4096_RESEARCH_ID
-            || phenotype.lobe_layout() != &super::N4096ResearchLayoutV1::lobe_layout()?
-        {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        source.sensor_encoder().validate_against_inputs(source, source_inputs)?;
-        self.validate_against(phenotype)?;
-        let assignments = source
-            .sensor_encoder()
-            .assignments()
-            .iter()
-            .map(|assignment| {
-                let mut mapped = *assignment;
-                mapped.target_neuron = super::migration::remap_packed_neuron(
-                    assignment.target_neuron(),
-                    source.lobe_layout(),
-                    phenotype.lobe_layout(),
-                )?;
-                Ok(mapped)
-            })
-            .collect::<Result<Vec<_>, ScaffoldContractError>>()?;
-        let expected = Self::try_new(source.sensor_profile(), assignments)?;
-        if self != &expected {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        Ok(())
     }
     fn validate_shape(&self) -> Result<(), ScaffoldContractError> {
         if self.schema_version != ENCODER_SCHEMA_VERSION

@@ -209,86 +209,6 @@ impl BrainPhenotype {
     fn validate_decoded(&self) -> Result<(), ScaffoldContractError> {
         self.validate_against(&BrainCapacityClass::supported_for_id(self.brain_class_id)?)
     }
-    pub(super) fn with_action_credit_candidate(
-        mut self,
-        inputs: &PhenotypeCompilerInputs,
-    ) -> Result<Self, ScaffoldContractError> {
-        if let Some(extension) = inputs.cognitive_channel_extension() {
-            extension.validate_contract()?;
-            let start = u32::try_from(self.synapses.len()).map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
-            let receipt = super::construction::append_cognitive_channel(
-                inputs.genome(),
-                &self.lobe_layout,
-                &mut self.projections,
-                &mut self.synapses,
-                crate::UpdateCadence::Hot5To15Hz,
-                crate::BiologicalPriority::High,
-            )?;
-            let count = receipt.memory_decoder_synapses;
-            self.budgets.routes.push(receipt);
-            self.budgets.global.memory_decoder_synapses = self
-                .budgets
-                .global
-                .memory_decoder_synapses
-                .checked_add(count)
-                .ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            self.budgets.global.total_synapses =
-                self.budgets.global.total_synapses.checked_add(count).ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            self.budgets.global.immutable_payload_words = self.budgets.global.total_synapses;
-            self.budgets.global.decoder_input_lanes = crate::COGNITIVE_CHANNEL_LANE_END;
-            let plan = crate::CognitiveChannelPlanV1::try_new_v1(start)?;
-            self.cognitive_decoder = Some(AuxiliaryDecoderPlan::try_new(
-                DecoderHeadKind::CognitiveContext,
-                crate::COGNITIVE_CHANNEL_LANE_COUNT,
-                crate::COGNITIVE_CHANNEL_FAMILY_COUNT as u16,
-                start,
-                count,
-            )?);
-            self.cognitive_channel_plan = Some(plan);
-        }
-        let learning = super::learning::compile_learning_plans(
-            inputs.genome(),
-            inputs.development(),
-            &BrainCapacityClass::n512(),
-            &self.projections,
-            &mut self.synapses,
-        )?;
-        self.plasticity_receptors = learning.receptors;
-        self.replay_capture_plan = learning.replay;
-        self.budgets.global.replay_capture_synapse_count =
-            u32::try_from(self.replay_capture_plan.global_synapse_ids().len())
-                .map_err(|_| ScaffoldContractError::PhenotypeCompile)?;
-        self.sleep_consolidation_plan = learning.sleep;
-        self.plasticity_plan_digest = learning.digest;
-        self.foundation_abi_selection = inputs.foundation_abi_selection().clone();
-        self.compiler_inputs_digest = inputs.canonical_digest();
-        self.persistent_address_map =
-            PersistentAddressMap::compile(&self.lobe_layout, &self.projections, &self.synapses)?;
-        (self.route_abi_digest, self.plasticity_abi_digest) = compute_abi_digests(
-            &BrainCapacityClass::n512(),
-            &self.foundation_abi_selection,
-            &self.projections,
-            &self.synapses,
-        );
-        self.phenotype_hash = self.recompute_phenotype_hash()?;
-        Ok(self)
-    }
-    pub(super) fn with_nano512_readout_candidate(
-        mut self,
-        inputs: &PhenotypeCompilerInputs,
-        asset: &crate::FoundationWeightAsset,
-    ) -> Result<Self, ScaffoldContractError> {
-        if self.synapses.len() != asset.weights().len() {
-            return Err(ScaffoldContractError::PhenotypeCompile);
-        }
-        self.foundation_abi_selection = inputs.foundation_abi_selection().clone();
-        self.compiler_inputs_digest = inputs.canonical_digest();
-        for (synapse, weight) in self.synapses.iter_mut().zip(asset.weights()) {
-            synapse.set_genetic_weight(*weight);
-        }
-        self.phenotype_hash = self.recompute_phenotype_hash()?;
-        Ok(self)
-    }
     copy_getters! {
         schema_version: u16,
         brain_class_id: BrainClassId,
@@ -410,7 +330,6 @@ impl BrainPhenotype {
         sleep_consolidation_plan: SleepConsolidationPlan,
         plasticity_plan_digest: [u64; 4],
         budgets: CompiledBudgets,
-        growth_source: Option<(&BrainPhenotype, &PhenotypeCompilerInputs)>,
     ) -> Result<Self, ScaffoldContractError> {
         let mut value = Self::try_new_assembled(
             inputs,
@@ -430,7 +349,6 @@ impl BrainPhenotype {
             sleep_consolidation_plan,
             plasticity_plan_digest,
             budgets,
-            growth_source,
         )?;
         value.finalize_and_validate(capacity)?;
         Ok(value)
@@ -454,7 +372,6 @@ impl BrainPhenotype {
         sleep_consolidation_plan: SleepConsolidationPlan,
         plasticity_plan_digest: [u64; 4],
         budgets: CompiledBudgets,
-        growth_source: Option<(&BrainPhenotype, &PhenotypeCompilerInputs)>,
     ) -> Result<Self, ScaffoldContractError> {
         inputs.validate_against(capacity)?;
         let persistent_address_map = PersistentAddressMap::compile(&lobe_layout, &projections, &synapses)?;
@@ -519,12 +436,7 @@ impl BrainPhenotype {
             budgets,
             phenotype_hash: PhenotypeHash([0; 4]),
         };
-        match growth_source {
-            Some((source, source_inputs)) => {
-                value.sensor_encoder.validate_n2048_growth(&value, source, source_inputs)?
-            }
-            None => value.sensor_encoder.validate_against_inputs(&value, inputs)?,
-        }
+        value.sensor_encoder.validate_against_inputs(&value, inputs)?;
         Ok(value)
     }
     pub(super) fn finalize_and_validate(&mut self, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
@@ -659,9 +571,6 @@ impl BrainPhenotype {
     pub fn validate_against(&self, capacity: &BrainCapacityClass) -> Result<(), ScaffoldContractError> {
         capacity.validate_contract()?;
         self.foundation_abi_selection.validate_against(capacity, self.sensor_profile)?;
-        if self.foundation_abi_selection.n2048_experimental_graph().is_some() {
-            super::topology_compile::validate_n2048_experimental_coordinates(self, capacity)?;
-        }
         self.language_codebook.validate_contract()?;
         let execution = capacity.execution();
         if self.schema_version != PHENOTYPE_SCHEMA_VERSION
@@ -764,20 +673,9 @@ impl BrainPhenotype {
                 {
                     return Err(ScaffoldContractError::PhenotypeCompile);
                 }
-                // Only a completely silent, upper-to-upper research slot
-                // can be zero on a strictly inhibitory route. Preserve the
-                // production and inherited lower-half sign contracts.
-                let dormant_inhibitory = self.brain_class_id == BrainCapacityClass::N4096_RESEARCH_ID
-                    && projection.projection_type() == crate::ProjectionType::LateralInhibition
-                    && synapse.source() >= source_region.start + source_region.len / 2
-                    && synapse.target() >= target_region.start + target_region.len / 2
-                    && synapse.genetic_weight().to_bits() == 0
-                    && synapse.alpha().to_bits() == 0
-                    && synapse.receptor_index() == 0;
-                if !dormant_inhibitory
-                    && !self
-                        .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
-                        .accepts(synapse.genetic_weight())
+                if !self
+                    .genetic_weight_sign_policy(synapse.kind(), projection.projection_type())
+                    .accepts(synapse.genetic_weight())
                 {
                     return Err(ScaffoldContractError::PhenotypeCompile);
                 }
@@ -891,7 +789,6 @@ impl BrainPhenotype {
             &self.sleep_consolidation_plan,
         )?;
         let n2048 = capacity.id() == BrainCapacityClass::N2048_ID;
-        let n4096 = capacity.id() == BrainCapacityClass::N4096_RESEARCH_ID;
         let cognitive_count = self.cognitive_decoder.as_ref().map_or(0, AuxiliaryDecoderPlan::decoder_synapse_count);
         if candidate_count.checked_add(speech_count) != Some(self.budgets.global.action_decoder_synapses)
             || memory_count.checked_add(cognitive_count) != Some(self.budgets.global.memory_decoder_synapses)
@@ -900,11 +797,7 @@ impl BrainPhenotype {
                 && (candidate_count != crate::N2048FoundationLayoutV1::CANDIDATE_DECODER_SYNAPSE_COUNT
                     || speech_count != crate::N2048FoundationLayoutV1::SPEECH_DECODER_SYNAPSE_COUNT
                     || memory_count != crate::N2048FoundationLayoutV1::MEMORY_DECODER_SYNAPSE_COUNT))
-            || (n4096
-                && (candidate_count != super::N4096ResearchLayoutV1::CANDIDATE_DECODER_SYNAPSE_COUNT
-                    || speech_count != super::N4096ResearchLayoutV1::SPEECH_DECODER_SYNAPSE_COUNT
-                    || memory_count != super::N4096ResearchLayoutV1::MEMORY_DECODER_SYNAPSE_COUNT))
-            || (!n2048 && !n4096 && self.speech_decoder.is_some())
+            || (!n2048 && self.speech_decoder.is_some())
             || (self.cognitive_decoder.is_some() != self.cognitive_channel_plan.is_some())
             || self.cognitive_decoder.as_ref().is_some_and(|plan| plan.validate_against(self).is_err())
             || self.route_abi_digest != route_abi_digest
@@ -922,19 +815,6 @@ impl BrainPhenotype {
         }
         if let Some(descriptor) = self.foundation_abi_selection.migrated_n2048_foundation_v1() {
             descriptor.validate_for_phenotype(self)?;
-        }
-        if let FoundationAbiSelection::Nano512ActionCreditCandidateV2(candidate) = &self.foundation_abi_selection {
-            let (expected, _) = super::PhenotypeCompiler::compile_nano512_action_credit_candidate_unchecked(candidate)?;
-            if self != &expected {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-        }
-        if let FoundationAbiSelection::Nano512ReadoutCandidateV1(candidate) = &self.foundation_abi_selection {
-            let (expected, _) =
-                super::PhenotypeCompiler::compile_nano512_readout_candidate_unchecked(&candidate.asset()?)?;
-            if self != &expected {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
         }
         Ok(())
     }

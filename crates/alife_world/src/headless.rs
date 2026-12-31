@@ -2684,8 +2684,6 @@ impl HeadlessWorld {
         let first_expressed_brain_class = first.genome().expressed_brain_class()?;
         let second_expressed_brain_class = second.genome().expressed_brain_class()?;
         if !first.genome().compatible_n2048_foundation_assets(second.genome())
-            || first.genome().nano512_readout_candidate != second.genome().nano512_readout_candidate
-            || first.genome().nano512_action_credit_candidate_v2 != second.genome().nano512_action_credit_candidate_v2
             || first.genome().foundation.compatibility_family_id != second.genome().foundation.compatibility_family_id
             || first.genome().foundation.brain_class_id != second.genome().foundation.brain_class_id
             || first_expressed_brain_class != second_expressed_brain_class

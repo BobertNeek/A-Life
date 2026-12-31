@@ -58,18 +58,13 @@ fn new_game_base_save_matches_every_canonical_founder() {
     assert_eq!(staged.save_path, phase3_request(6).save_path);
     staged.save.validate_with_asset_root(&staged.asset_root).unwrap();
 
-    use alife_core::{
-        ActionCandidateCreditProfileV1, BiochemicalDriveChannel, BiochemicalSourceLocus, BiochemicalTargetLocus,
-        FoundationId, OrganismId,
-    };
+    use alife_core::FoundationId;
     use alife_game_app::{stage_phase3_new_game_with_founder, NewGameFounderSelection};
     assert_eq!(staged.save.config.brain_class, BrainScaleTier::Standard2048);
     let mut staged_records: Vec<_> = staged.world.organism_registry().iter().collect();
     staged_records.sort_by_key(|r| r.organism_id().raw());
     let shared_weights = staged_records[0].genome().n2048_foundation_candidate.as_ref().unwrap().weights();
     for record in &staged_records {
-        assert!(record.genome().nano512_action_credit_candidate_v2.is_none());
-        assert!(record.genome().nano512_readout_candidate.is_none());
         assert_eq!(record.genome().foundation.foundation_id, FoundationId::N2048_V1.raw());
         assert_eq!(record.genome().n2048_foundation_candidate.as_ref().unwrap().weights(), shared_weights);
         assert_eq!(record.genome().brain.construction.n2048_germline_branches, Some(512));
@@ -87,126 +82,6 @@ fn new_game_base_save_matches_every_canonical_founder() {
     for record in n512_staged.world.organism_registry().iter() {
         assert_eq!(record.genome().foundation.foundation_id, FoundationId::N512_V1.raw());
     }
-    let mut candidate_request = phase3_request(1);
-    candidate_request.disable_age_death = true;
-    let candidate =
-        stage_phase3_new_game_with_founder(candidate_request, NewGameFounderSelection::ScaledChoiceNociceptiveV1)
-            .unwrap();
-    // Exercise the actual save representation, not a separately rebuilt genome.
-    let decoded: alife_world::PortableSaveFile =
-        serde_json::from_slice(&serde_json::to_vec(&candidate.save).unwrap()).unwrap();
-    let restored = decoded.restore_headless_world().unwrap();
-    assert!(decoded.world.disable_age_death);
-    assert!(restored.age_death_disabled());
-    assert_eq!(restored.canonical_signature_digest().unwrap(), candidate.world.canonical_signature_digest().unwrap());
-    let original = candidate.world.organism_registry().get(OrganismId(1)).unwrap();
-    let record = restored.organism_registry().get(OrganismId(1)).unwrap();
-    assert_eq!(record, original);
-    let configured = record.genome().nano512_action_credit_candidate_v2.as_ref().unwrap();
-    assert!(record.genome().nano512_readout_candidate.is_none());
-    assert_eq!(configured.action_profile(), ActionCandidateCreditProfileV1::SignedChoiceReadouts);
-    let candidate_asset = configured.asset().unwrap();
-    let manifest = candidate_asset.manifest();
-    let historical_bytes = include_bytes!(
-        "../../../../assets/founders/scaled-choice-nociceptive-v1/historical/2026-09-08-scaled-choice-32416/candidate.alife-foundation"
-    );
-    assert_eq!(historical_bytes.len(), 7673);
-    assert_eq!(
-        blake3::hash(historical_bytes).to_hex().as_str(),
-        "570e3faa82f1f6fccdf1018b7736e057dce4c700d3b549e49747982dce4d0c77"
-    );
-    // Strict current admission rejects the archived obsolete ABI. These fixed
-    // offsets inspect only the fully pinned source file, not a legacy parser.
-    assert!(alife_core::FoundationWeightAsset::decode_canonical(historical_bytes).is_err());
-    assert_eq!(
-        &historical_bytes[7641..7673],
-        &[
-            162, 205, 184, 109, 162, 15, 136, 4, 200, 120, 232, 83, 105, 194, 153, 231, 150, 181, 202, 200, 230, 97,
-            59, 164, 174, 244, 52, 65, 167, 166, 238, 30,
-        ]
-    );
-    assert_eq!(&historical_bytes[441..445], &1799_u32.to_le_bytes());
-    let historical_weights: Vec<_> = historical_bytes[445..7641]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|bytes| f32::from_bits(u32::from_le_bytes(*bytes)))
-        .collect();
-    assert_eq!(candidate_asset.weights().len(), 1799);
-    assert_eq!(historical_weights.len(), 1799);
-    for (old, current) in historical_weights.iter().zip(candidate_asset.weights()) {
-        assert_eq!(old.to_bits(), current.to_bits());
-    }
-    assert_eq!(&historical_bytes[36..68], manifest.layout_digest().bytes());
-    assert_eq!(&historical_bytes[166..198], manifest.route_abi_digest().bytes());
-    assert_eq!(&historical_bytes[198..230], manifest.plasticity_abi_digest().bytes());
-    assert_eq!(&historical_bytes[230..262], manifest.address_map_digest().bytes());
-    assert_eq!(manifest.training_stage(), alife_core::TrainingStageManifest::bootstrap());
-    assert_eq!(manifest.training_stage().curriculum_version(), 0);
-    assert_eq!(manifest.training_stage().evaluation_version(), 0);
-    assert_eq!(manifest.training_stage().completed_stage_count(), 0);
-    assert!(!manifest.promotion_receipt().is_promoted());
-    // Reconstruct with the current strict fixed-graph constructor. Equality
-    // checks decoder/provenance bindings, not just a self-consistent old digest.
-    let builtin = alife_core::FoundationWeightAsset::builtin_nano512_v1(manifest.sensor_profile()).unwrap();
-    let baseline = alife_core::PhenotypeCompiler::compile_fixed_legacy_nano512_compatibility_asset(
-        manifest.sensor_profile(),
-        &builtin,
-    )
-    .unwrap()
-    .into_runtime_parts()
-    .0;
-    let rebuilt = alife_core::FoundationWeightAsset::from_nano512_readout_candidate(
-        &baseline,
-        historical_weights,
-        alife_core::TrainingStageManifest::bootstrap(),
-    )
-    .unwrap();
-    assert_eq!(candidate_asset, rebuilt);
-    assert_ne!(candidate_asset.digest().bytes(), &historical_bytes[7641..7673]);
-    let current_bytes = candidate_asset.encode_canonical().unwrap();
-    assert_eq!(current_bytes.len(), historical_bytes.len());
-    let changed_ranges = [100..132, 262..306, 306..405, 405..437, 7641..7673];
-    for (offset, (old, current)) in historical_bytes.iter().zip(&current_bytes).enumerate() {
-        if !changed_ranges.iter().any(|range| range.contains(&offset)) {
-            assert_eq!(old, current, "unexpected changed wire byte at {offset}");
-        }
-    }
-    assert_eq!(alife_core::FoundationWeightAsset::decode_canonical(&current_bytes).unwrap(), rebuilt);
-    assert_eq!(
-        record.genome().foundation,
-        alife_core::FoundationGeneticIdentity::new(
-            manifest.foundation_id().raw(),
-            manifest.foundation_version().raw() as u16,
-            manifest.compatibility_family_id().raw(),
-            manifest.capacity_class_id(),
-        )
-        .unwrap()
-    );
-    assert_eq!(
-        configured.asset().unwrap().digest().bytes(),
-        &[
-            104, 116, 104, 6, 37, 197, 185, 216, 126, 151, 243, 186, 126, 206, 183, 220, 47, 7, 179, 138, 47, 30, 187,
-            63, 130, 249, 2, 104, 54, 17, 237, 82,
-        ]
-    );
-    let graph = record.genome().chemistry.graph.expressed();
-    let pain = graph
-        .receptors()
-        .iter()
-        .find(|receptor| receptor.target == BiochemicalTargetLocus::Drive(BiochemicalDriveChannel::Pain))
-        .unwrap()
-        .source;
-    assert_eq!(
-        graph
-            .emitters()
-            .iter()
-            .find(|emitter| emitter.source == BiochemicalSourceLocus::Damage && emitter.target == pain)
-            .unwrap()
-            .developmental_expression_floor,
-        1.0
-    );
-    decoded.validate_with_asset_root(&candidate.asset_root).unwrap();
 }
 
 #[cfg(feature = "gpu-tests")]

@@ -78,8 +78,6 @@ mod development_prior;
 pub use development_prior::CompactDevelopmentPriorV1;
 pub mod learning;
 mod legacy_nano512_compatibility;
-mod n2048_experimental_graph;
-mod nano512_readout_candidate;
 pub use cognitive_channel::{
     CognitiveChannelExtensionV1, CognitiveChannelPlanV1, COGNITIVE_CHANNEL_EXTENSION_SCHEMA_VERSION,
     COGNITIVE_CHANNEL_FAMILY_COUNT, COGNITIVE_CHANNEL_LANE_COUNT, COGNITIVE_CHANNEL_LANE_END,
@@ -94,8 +92,6 @@ pub use factorized_selection::{
     VOCAL_CHANNEL_FLAG_PROMPTED_V1, VOCAL_CHANNEL_PAYLOAD_MAGIC_V1,
 };
 pub use genome::ActionCandidateCreditProfileV1;
-pub use n2048_experimental_graph::N2048ExperimentalGraphV1;
-pub use nano512_readout_candidate::{Nano512ActionCreditCandidateV2, Nano512ReadoutCandidateV1};
 pub mod lobe;
 pub mod math;
 pub mod memory;
@@ -307,12 +303,12 @@ pub use phenotype::{
     BrainPhenotype, CandidateDecoderFamilyPlan, CandidateDecoderPlan, CompiledBudgets, CompiledProjection,
     CompiledSynapse, CompiledSynapseKind, DecoderHeadKind, DecoderSynapseCoordinate, FoundationWeightApplication,
     GeneticWeightSignPolicy, GlobalPhenotypeBudgetReceipt, MemoryChannelPlan, N2048LivePolicyProvenanceV1,
-    N2048LivePolicyTransition, N4096ResearchLayoutV1, N512FounderFoundationProjection, N512FounderProjectionReceipt,
+    N2048LivePolicyTransition, N512FounderFoundationProjection, N512FounderProjectionReceipt,
     N512FrozenAbiRecipe, NeuronDynamics, PersistentAddressMap, PersistentDecoderAddress, PersistentDecoderAddressEntry,
     PersistentNeuronAddress, PersistentNeuronAddressEntry, PersistentProjectionAddress,
     PersistentProjectionAddressEntry, PersistentProjectionRole, PersistentSynapseAddress,
-    PersistentSynapseAddressEntry, PhenotypeCompiler, PhenotypeCompilerInputs, PhenotypeGrowthMigration,
-    PhenotypeGrowthReceipt, PhenotypeHash, PlasticityReceptorPlan, ReplayCapturePlan, RouteBudgetReceipt,
+    PersistentSynapseAddressEntry, PhenotypeCompiler, PhenotypeCompilerInputs,
+    PhenotypeHash, PlasticityReceptorPlan, ReplayCapturePlan, RouteBudgetReceipt,
     SensorEncoderAssignment, SensorEncoderPlan, SensorEncoderSourceGroup, SleepConsolidationPlan,
     MAX_REPLAY_CAPTURE_SYNAPSES, REQUIRED_GPU_FEATURE_MASK,
 };

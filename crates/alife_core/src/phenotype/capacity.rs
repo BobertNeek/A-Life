@@ -210,7 +210,6 @@ impl BrainCapacityClass {
     pub const N512_ID: BrainClassId = BrainClassId(1);
     pub const N1024_ID: BrainClassId = BrainClassId(2);
     pub const N2048_ID: BrainClassId = BrainClassId(3);
-    pub const N4096_RESEARCH_ID: BrainClassId = BrainClassId(4);
     pub const fn n512() -> Self {
         Self {
             id: Self::N512_ID,
@@ -242,22 +241,6 @@ impl BrainCapacityClass {
             ),
         }
     }
-    pub const fn n4096_research() -> Self {
-        const STRUCTURAL_RESERVE: u32 = crate::MAX_STRUCTURAL_EDGES as u32;
-        Self {
-            id: Self::N4096_RESEARCH_ID,
-            execution: BrainExecutionBudget::production(
-                4_096,
-                65_536 + STRUCTURAL_RESERVE,
-                49_152 + STRUCTURAL_RESERVE,
-                8_192,
-                8_192,
-                384,
-                256,
-                16_384,
-            ),
-        }
-    }
     pub fn production_for_id(id: BrainClassId) -> Result<Self, ScaffoldContractError> {
         match id {
             Self::N512_ID => Ok(Self::n512()),
@@ -267,16 +250,11 @@ impl BrainCapacityClass {
         }
     }
 
-    /// Returns every GPU layout understood by this build, including explicitly
-    /// unpromoted research classes.
     pub fn supported_for_id(id: BrainClassId) -> Result<Self, ScaffoldContractError> {
-        match id {
-            Self::N4096_RESEARCH_ID => Ok(Self::n4096_research()),
-            _ => Self::production_for_id(id),
-        }
+        Self::production_for_id(id)
     }
-    pub const fn supported_classes() -> [Self; 4] {
-        [Self::n512(), Self::n1024(), Self::n2048(), Self::n4096_research()]
+    pub const fn supported_classes() -> [Self; 3] {
+        Self::production_classes()
     }
     pub const fn production_classes() -> [Self; 3] {
         [Self::n512(), Self::n1024(), Self::n2048()]

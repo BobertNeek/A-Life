@@ -238,7 +238,6 @@ pub const GPU_ACTIVE_SIDE_DIAGNOSTIC_LANE: u32 = 3;
 const GPU_PERCEPTION_HEADER_WORDS: usize = 16;
 pub(crate) const GPU_SELECTOR_DIAGNOSTIC_RECORD_WORDS: usize = 29;
 const GPU_SELECTOR_DIAGNOSTIC_REQUEST_WORDS: usize = 3;
-const GPU_SELECTOR_DIAGNOSTIC_MAX_REQUESTED_CANDIDATES: usize = 8;
 const GPU_CANDIDATE_RECORD_WORDS: usize = 8;
 const WORKGROUP_SIZE: u32 = 64;
 const GPU_REQUIRED_MAX_BUFFER_WORDS: usize = 268_435_456 / 4;
@@ -287,50 +286,6 @@ pub(crate) struct GpuDecodeMappedRecordsDiagnostic {
     pub(crate) expected_words: Option<usize>,
     pub(crate) actual_words: Option<usize>,
     pub(crate) selection_failure: Option<GpuSelectionValidationFailure>,
-}
-
-#[cfg(test)]
-fn selector_diagnostic_sparse_block(
-    family_synapse_counts: &[u32],
-    requested_candidate_indices: &[u16],
-) -> Result<Vec<u32>, GpuClosedLoopError> {
-    if requested_candidate_indices.is_empty()
-        || requested_candidate_indices.len() > GPU_SELECTOR_DIAGNOSTIC_MAX_REQUESTED_CANDIDATES
-        || requested_candidate_indices.windows(2).any(|window| window[0] >= window[1])
-    {
-        return Err(GpuClosedLoopError::MalformedUpload);
-    }
-    let control_words = 1_usize
-        .checked_add(
-            requested_candidate_indices
-                .len()
-                .checked_mul(GPU_SELECTOR_DIAGNOSTIC_REQUEST_WORDS)
-                .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-        )
-        .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    let mut block = Vec::with_capacity(control_words);
-    block.push(u32::try_from(requested_candidate_indices.len()).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?);
-    let mut detail_offset = control_words;
-    for &candidate_index in requested_candidate_indices {
-        let synapse_count =
-            *family_synapse_counts.get(usize::from(candidate_index)).ok_or(GpuClosedLoopError::MalformedUpload)?;
-        if synapse_count == 0 {
-            return Err(GpuClosedLoopError::MalformedUpload);
-        }
-        block.push(u32::from(candidate_index));
-        block.push(u32::try_from(detail_offset).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?);
-        block.push(synapse_count);
-        detail_offset = detail_offset
-            .checked_add(
-                usize::try_from(synapse_count)
-                    .map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?
-                    .checked_mul(GPU_SELECTOR_DIAGNOSTIC_RECORD_WORDS)
-                    .ok_or(GpuClosedLoopError::ArithmeticOverflow)?,
-            )
-            .ok_or(GpuClosedLoopError::ArithmeticOverflow)?;
-    }
-    block.resize(detail_offset, u32::MAX);
-    Ok(block)
 }
 
 pub const CLOSED_LOOP_ENCODE_WGSL: &str = concat!(
@@ -504,10 +459,6 @@ impl DispatchValidationCache {
 
     fn mark_validated(&self, max_neurons: u32) {
         self.0.store(max_neurons, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn invalidate(&self) {
-        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -2930,15 +2881,6 @@ impl GpuClosedLoopPipelines {
         batch: &GpuActiveBatchUpload,
     ) -> Result<GpuValidatedClassBatch, GpuClosedLoopError> {
         self.decode_validate_mapped_records_inner(buffers, batch, None)
-    }
-
-    pub(crate) fn decode_validate_mapped_records_with_diagnostic(
-        &mut self,
-        buffers: &GpuFixedClassArenaBuffers,
-        batch: &GpuActiveBatchUpload,
-        diagnostic: &mut GpuDecodeMappedRecordsDiagnostic,
-    ) -> Result<GpuValidatedClassBatch, GpuClosedLoopError> {
-        self.decode_validate_mapped_records_inner(buffers, batch, Some(diagnostic))
     }
 
     fn decode_validate_mapped_records_inner(

@@ -2,10 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    BrainCapacityClass, BrainPhenotype, LobeKind, NeuralReceptorClass, NeuralReceptorFrame, ScaffoldContractError,
-    Tick, Validate,
-};
+use crate::{BrainPhenotype, LobeKind, NeuralReceptorClass, NeuralReceptorFrame, ScaffoldContractError, Tick, Validate};
 
 /// Phenotype-compiled neural expression for each biochemical receptor class.
 /// Chemistry cannot set these gains.
@@ -20,20 +17,7 @@ impl NeuralReceptorPhenotype {
             return Err(ScaffoldContractError::PhenotypeCompile);
         }
         let neurons = phenotype.neuron_count().max(1) as f32;
-        let n4096_research = phenotype.brain_class_id() == BrainCapacityClass::N4096_RESEARCH_ID;
-        // Research growth doubles every lobe with a dormant upper half while
-        // keeping NeuralAllocationV1 transfers in inherited N2048 site counts.
-        // Measure lobe shares over the inherited active half so lossless
-        // N2048 -> N4096 growth preserves biochemical receptor expression.
-        let share = |kind: LobeKind| {
-            if n4096_research {
-                let dormant = phenotype.lobe_layout().region(kind).map_or(0, |region| region.len / 2);
-                let active = phenotype.functional_region_len(kind).saturating_sub(dormant);
-                active as f32 / (neurons * 0.5)
-            } else {
-                phenotype.functional_region_len(kind) as f32 / neurons
-            }
-        };
+        let share = |kind: LobeKind| phenotype.functional_region_len(kind) as f32 / neurons;
         let receptor_count = phenotype.plasticity_receptors().len().max(1) as f32;
         let appetitive = phenotype
             .plasticity_receptors()

@@ -304,7 +304,7 @@ fn run_graphical(_: &ProductionVoxelLaunchConfig) -> Result<alife_game_app::Prod
 
 fn help() -> String {
     format!(
-        "{PRODUCTION_VOXEL_COMMAND} [--manifest PATH] [--scenario ID] [--resume-seed N | --new-game --seed N [--founder certified-standard2048|certified-hearthkin|certified-bramblekin|builtin-standard2048|builtin-nano512|scaled-choice-nociceptive-v1|n2048:<path>|n2048-experimental:<path>] [--disable-age-death|--enable-age-death]] [--profile PROFILE] [--population N] [--resolution WIDTHxHEIGHT] [--brain-policy gpu-required] [--graphics-backend auto|vulkan|dx12|existing] [--require-gpu] [--ui-settings PATH] [--developer-overlay] [--run-mode 1x|max|headless-max] [--record-performance] [--smoke-seconds N] [--dry-run]\n{VALIDATE_PRODUCTION_ASSETS_COMMAND}\nNew Game enables gradual organ aging. Use --disable-age-death when starting an age-protected world. Loading preserves its saved setting.\nprofiles: MinimumSettings30x30, MinSpecComfort1080p, Balanced1080p, HighSpecScaleUp, ResearchScale"
+        "{PRODUCTION_VOXEL_COMMAND} [--manifest PATH] [--scenario ID] [--resume-seed N | --new-game --seed N [--founder certified-standard2048|certified-hearthkin|certified-bramblekin|builtin-standard2048|builtin-nano512|n2048:<path>] [--disable-age-death|--enable-age-death]] [--profile PROFILE] [--population N] [--resolution WIDTHxHEIGHT] [--brain-policy gpu-required] [--graphics-backend auto|vulkan|dx12|existing] [--require-gpu] [--ui-settings PATH] [--developer-overlay] [--run-mode 1x|max|headless-max] [--record-performance] [--smoke-seconds N] [--dry-run]\n{VALIDATE_PRODUCTION_ASSETS_COMMAND}\nNew Game enables gradual organ aging. Use --disable-age-death when starting an age-protected world. Loading preserves its saved setting.\nprofiles: MinimumSettings30x30, MinSpecComfort1080p, Balanced1080p, HighSpecScaleUp, ResearchScale"
     )
 }
 
@@ -368,7 +368,7 @@ mod tests {
             "--seed",
             "240824",
             "--founder",
-            "scaled-choice-nociceptive-v1",
+            "builtin-standard2048",
             "--disable-age-death",
         ]
         .map(str::to_string);
@@ -383,8 +383,8 @@ mod tests {
             &["--new-game", "--seed", "240824", "--enable-age-death", "--disable-age-death"].map(str::to_string)
         )
         .is_err());
-        assert_eq!(candidate.new_game_founder, alife_game_app::NewGameFounderSelection::ScaledChoiceNociceptiveV1);
-        assert!(parse_launch(&["--founder", "scaled-choice-nociceptive-v1"].map(str::to_string)).is_err());
+        assert_eq!(candidate.new_game_founder, alife_game_app::NewGameFounderSelection::BuiltinStandard2048);
+        assert!(parse_launch(&["--founder", "builtin-standard2048"].map(str::to_string)).is_err());
         assert!(parse_launch(&["--new-game", "--seed", "240824", "--founder", "unknown"].map(str::to_string)).is_err());
     }
 

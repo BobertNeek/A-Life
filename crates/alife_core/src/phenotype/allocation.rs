@@ -97,39 +97,6 @@ impl RecurrentExpression {
         {
             return Self::default();
         }
-        if class == BrainCapacityClass::N4096_RESEARCH_ID {
-            // Site ranking and deterministic pruning depend on the original
-            // graph's degrees and row order. Reserve rows must not participate.
-            let mut inverse = vec![None; super::N4096ResearchLayoutV1::NEURON_COUNT as usize];
-            for (old, new) in super::N4096ResearchLayoutV1::neuron_anchors().into_iter().enumerate() {
-                inverse[new as usize] = Some(old as u32);
-            }
-            let mut original = Vec::new();
-            let mut ids = Vec::new();
-            for (id, s) in synapses.iter().enumerate() {
-                if !matches!(s.kind(), CompiledSynapseKind::Recurrent) {
-                    continue;
-                }
-                let original_id = |n: u32| inverse.get(n as usize).copied().flatten();
-                if let (Some(src), Some(dst)) = (original_id(s.source()), original_id(s.target())) {
-                    ids.push(id);
-                    original.push(CompiledSynapse::new(
-                        src,
-                        dst,
-                        s.genetic_weight(),
-                        s.alpha(),
-                        s.route_index(),
-                        s.kind(),
-                    ));
-                }
-            }
-            let old = Self::compile(BrainCapacityClass::N2048_ID, allocation, heads, width, &original);
-            let mut withdrawn = vec![false; synapses.len()];
-            for (i, id) in ids.into_iter().enumerate() {
-                withdrawn[id] = old.withdrawn(i);
-            }
-            return Self { withdrawn };
-        }
         if class != BrainCapacityClass::N2048_ID {
             return Self::default();
         }

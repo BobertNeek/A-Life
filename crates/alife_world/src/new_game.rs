@@ -78,7 +78,7 @@ pub fn create_canonical_new_game(
     foundation: &FoundationWeightAsset,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     validate_phase3_inputs(config, foundation)?;
-    create_new_game_inner(config, foundation, None, false)
+    create_new_game_inner(config, foundation, false)
 }
 
 /// Isolated renderer load fixture using ordinary, independently admitted founders.
@@ -86,7 +86,7 @@ pub fn create_canonical_render_benchmark(world_seed: u64) -> Result<CanonicalNew
     let mut config = CanonicalNewGameConfig::phase3(world_seed, PHASE3_DEFAULT_POPULATION)?;
     config.founder_count = 50;
     let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
-    create_new_game_inner(&config, &foundation, None, false)
+    create_new_game_inner(&config, &foundation, false)
 }
 
 #[cfg(test)]
@@ -111,7 +111,6 @@ pub fn create_canonical_new_game_builtin_n2048(
     create_new_game_with_identity_and_research(
         config,
         foundation,
-        None,
         false,
         1,
         None,
@@ -232,25 +231,10 @@ pub fn apply_founding_chemistry_breed(
     Ok(())
 }
 
-/// Explicit N2048 experiment using the same ecology and inherited physiology.
-/// The asset remains bound into each genome for archive and exact restore.
-pub fn create_canonical_new_game_with_n2048_experimental_candidate(
-    config: &CanonicalNewGameConfig,
-    foundation: &FoundationWeightAsset,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    if !foundation.is_n2048_experimental_graph() {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
-    create_n2048_candidate_inner(config, foundation)
-}
-
 pub fn create_canonical_new_game_with_n2048_candidate(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    if foundation.is_n2048_experimental_graph() {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
     create_n2048_candidate_inner(config, foundation)
 }
 
@@ -280,9 +264,8 @@ impl CheckpointBrain<'_> {
         if source.brain_class_id != BrainCapacityClass::N2048_ID {
             return Err(ScaffoldContractError::IncompatibleGeneticClass);
         }
-        if !foundation.is_n2048_experimental_graph() {
-            genome.n2048_sensor_layout_seed = Some(source.seeds.sensor_layout_seed);
-        }
+        let _ = foundation;
+        genome.n2048_sensor_layout_seed = Some(source.seeds.sensor_layout_seed);
         if let Some(donor) = donor {
             inherit_brain_loci(&mut genome, donor);
         } else {
@@ -375,7 +358,6 @@ pub fn create_canonical_new_game_with_n2048_germline_and_breeds(
     create_new_game_with_identity_and_research(
         config,
         foundation,
-        None,
         false,
         1,
         Some(CheckpointBrain { source, donor, wiring: wiring.as_ref() }),
@@ -389,7 +371,7 @@ fn create_n2048_candidate_inner(
     foundation: &FoundationWeightAsset,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     validate_n2048_inputs(config, foundation)?;
-    create_new_game_inner(config, foundation, None, false)
+    create_new_game_inner(config, foundation, false)
 }
 
 fn validate_builtin_n2048_inputs(
@@ -403,7 +385,6 @@ fn validate_builtin_n2048_inputs(
     let builtin = FoundationWeightAsset::builtin_n2048_v1(config.sensor_profile)?;
     if config.founder_seed_base == 0
         || *config != expected
-        || foundation.is_n2048_experimental_graph()
         || foundation.manifest().capacity_class_id() != BrainCapacityClass::N2048_ID
         || foundation != &builtin
     {
@@ -437,19 +418,15 @@ fn validate_n2048_inputs(
 pub fn create_canonical_rendered_performance_cohort(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
-    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     CanonicalNewGameConfig::rendered_performance(config.world_seed, config.founder_count)?;
     let single = CanonicalNewGameConfig { founder_count: 1, ..*config };
     let attach_n2048_candidate = match config.brain_class {
         BrainScaleTier::Nano512 => {
             validate_phase3_inputs(&single, foundation)?;
-            if candidate.is_some_and(|asset| asset.source().sensor_profile() != config.sensor_profile) {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
             false
         }
-        BrainScaleTier::Standard2048 if candidate.is_none() => {
+        BrainScaleTier::Standard2048 => {
             if foundation.manifest().sensor_profile() != config.sensor_profile {
                 validate_builtin_n2048_inputs(&single, foundation)?;
                 false
@@ -463,7 +440,6 @@ pub fn create_canonical_rendered_performance_cohort(
     create_new_game_with_identity_and_research(
         config,
         foundation,
-        candidate,
         false,
         1,
         None,
@@ -481,10 +457,7 @@ pub fn create_canonical_foundation_training_group(
     foundation: &FoundationWeightAsset,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     let mut config = CanonicalNewGameConfig::phase3(world_seed, 1)?;
-    if foundation.is_n2048_experimental_graph()
-        || founder_seed_base == 0
-        || foundation.manifest().capacity_class_id() != BrainCapacityClass::N2048_ID
-    {
+    if founder_seed_base == 0 || foundation.manifest().capacity_class_id() != BrainCapacityClass::N2048_ID {
         return Err(ScaffoldContractError::PhenotypeCompile);
     }
     foundation.encode_canonical()?;
@@ -492,30 +465,15 @@ pub fn create_canonical_foundation_training_group(
     config.founder_seed_base = founder_seed_base;
     config.brain_class = BrainScaleTier::Standard2048;
     config.sensor_profile = foundation.manifest().sensor_profile();
-    create_new_game_inner(&config, foundation, None, true)
-}
-
-/// Explicit experimental founder: candidate cognition and inherited pain sensing
-/// from birth. This does not change builtin admission or copy acquired state.
-pub fn create_canonical_new_game_with_nociceptive_candidate(
-    config: &CanonicalNewGameConfig,
-    candidate: &alife_core::Nano512ActionCreditCandidateV2,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
-    validate_phase3_inputs(config, &foundation)?;
-    if candidate.source().sensor_profile() != config.sensor_profile {
-        return Err(ScaffoldContractError::PhenotypeCompile);
-    }
-    create_new_game_inner(config, &foundation, Some(candidate), false)
+    create_new_game_inner(&config, foundation, true)
 }
 
 fn create_new_game_inner(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
-    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
     training_group: bool,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    create_new_game_with_identity(config, foundation, candidate, training_group, 1)
+    create_new_game_with_identity(config, foundation, training_group, 1)
 }
 
 /// Explicit offline new individual, with the usual newborn biology/ecology.
@@ -530,20 +488,18 @@ pub fn create_canonical_training_new_life(
     }
     // Apply the ordinary candidate admission before allocating a new identity.
     create_canonical_new_game_with_n2048_candidate(config, foundation)?;
-    create_new_game_with_identity(config, foundation, None, false, organism_id.raw())
+    create_new_game_with_identity(config, foundation, false, organism_id.raw())
 }
 
 fn create_new_game_with_identity(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
-    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
     training_group: bool,
     first_organism_id: u64,
 ) -> Result<CanonicalNewGame, ScaffoldContractError> {
     create_new_game_with_identity_and_research(
         config,
         foundation,
-        candidate,
         training_group,
         first_organism_id,
         None,
@@ -556,7 +512,6 @@ fn create_new_game_with_identity(
 fn create_new_game_with_identity_and_research(
     config: &CanonicalNewGameConfig,
     foundation: &FoundationWeightAsset,
-    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
     training_group: bool,
     first_organism_id: u64,
     checkpoint: Option<CheckpointBrain<'_>>,
@@ -604,7 +559,6 @@ fn create_new_game_with_identity_and_research(
         config,
         foundation_identity,
         foundation,
-        candidate,
         checkpoint,
         attach_n2048_candidate,
         breeds,
@@ -945,7 +899,6 @@ fn build_single_founder_slot(
     config: &CanonicalNewGameConfig,
     foundation_identity: FoundationGeneticIdentity,
     foundation: &FoundationWeightAsset,
-    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
     checkpoint: Option<CheckpointBrain<'_>>,
     attach_n2048_candidate: bool,
     breeds: FoundingBreedPlan,
@@ -953,9 +906,6 @@ fn build_single_founder_slot(
     let mut genome = fresh_founder_genome(meta.founder_seed, foundation_identity)?;
     if let Some(breed) = breeds.breed_for_slot(meta.slot) {
         apply_founding_chemistry_breed(&mut genome, breed, config.world_seed)?;
-    }
-    if let Some(candidate) = candidate {
-        genome = genome.with_nano512_action_credit_candidate(candidate.clone())?;
     }
     if config.brain_class == BrainScaleTier::Standard2048 && attach_n2048_candidate {
         genome = genome.with_n2048_foundation_candidate(foundation.clone())?;
@@ -976,7 +926,6 @@ fn build_founder_slots(
     config: &CanonicalNewGameConfig,
     foundation_identity: FoundationGeneticIdentity,
     foundation: &FoundationWeightAsset,
-    candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
     checkpoint: Option<CheckpointBrain<'_>>,
     attach_n2048_candidate: bool,
     breeds: FoundingBreedPlan,
@@ -992,7 +941,6 @@ fn build_founder_slots(
                     config,
                     foundation_identity,
                     foundation,
-                    candidate,
                     checkpoint,
                     attach_n2048_candidate,
                     breeds,
@@ -1017,7 +965,6 @@ fn build_founder_slots(
                 config,
                 foundation_identity,
                 foundation,
-                candidate,
                 checkpoint,
                 attach_n2048_candidate,
                 breeds,
@@ -1106,7 +1053,6 @@ mod parallel_founder_staging_tests {
                     &config,
                     donor.foundation,
                     foundation,
-                    None,
                     Some(origin),
                     true,
                     breeds,
@@ -1214,7 +1160,6 @@ mod parallel_founder_staging_tests {
             &config,
             foundation_identity,
             &foundation,
-            None,
             None,
             false,
             FoundingBreedPlan::None,

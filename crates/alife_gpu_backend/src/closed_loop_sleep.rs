@@ -1668,7 +1668,7 @@ fn inherited_sleep_journal_hashes_identically_in_native_and_doubled_arenas() {
         })
         .collect::<Vec<_>>();
     let expected = replay_reset_digest(2, 0, 0, events, samples, &[], &[], &spans).unwrap();
-    for class in [source, BrainCapacityClass::n4096_research()] {
+    for class in [source] {
         let arena = GpuFixedClassArenaPlan::new(class, 2, 512 * 1024 * 1024).unwrap();
         let ranges = arena.slot_ranges(1).unwrap();
         let mut words = vec![0; ranges.mutable_state_words.len()];

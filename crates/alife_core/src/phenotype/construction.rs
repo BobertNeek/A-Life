@@ -51,18 +51,9 @@ fn compile_inner(
     } else {
         super::layout_compile::compile_layout(genome, development, capacity.execution().max_neurons())?
     };
-    let encoder = if inputs.foundation_abi().n2048_experimental_graph().is_some_and(|r| r.uses_anchored_sensor_layout())
-    {
-        super::io_compile::compile_anchored_encoder_v2(genome, development, &layout, inputs.sensor_profile())?
-    } else {
-        super::io_compile::compile_encoder(genome, development, &layout, inputs.sensor_profile())?
-    };
-    let (mut projections, mut synapses, mut receipts) = if inputs.foundation_abi().n2048_experimental_graph().is_some()
-    {
-        super::topology_compile::compile_n2048_experimental(genome, &layout, capacity)?
-    } else {
-        super::topology_compile::compile_recurrent(genome, &layout, capacity)?
-    };
+    let encoder = super::io_compile::compile_encoder(genome, development, &layout, inputs.sensor_profile())?;
+    let (mut projections, mut synapses, mut receipts) =
+        super::topology_compile::compile_recurrent(genome, &layout, capacity)?;
     let decoders = super::io_compile::compile_decoders(
         genome,
         development,
@@ -144,16 +135,7 @@ fn compile_inner(
         }
         compose_weights(inputs, asset, overlay_seed, &projections, &mut synapses)?;
     }
-    // When non-legacy foundation weights will immediately overwrite the
-    // procedural synapses, defer the full phenotype hash and validation pass
-    // until `with_foundation_weights` authenticates the final weighted plan.
-    // Nano512 readout/action-credit assets validate against the full pre-weight
-    // phenotype value, so they keep the immediate finalization path.
-    let defer_final_validation = foundation.is_some_and(|asset| {
-        legacy.is_none()
-            && !matches!(inputs.foundation_abi(), crate::FoundationAbiSelection::Nano512ActionCreditCandidateV2(_))
-            && !asset.is_nano512_readout_candidate()
-    });
+    let defer_final_validation = foundation.is_some() && legacy.is_none();
     let mut plan = BrainPhenotype::try_new_assembled(
         inputs,
         capacity,
@@ -172,7 +154,6 @@ fn compile_inner(
         learning.sleep,
         learning.digest,
         budgets,
-        None,
     )?;
     if !defer_final_validation {
         plan.finalize_and_validate(capacity)?;
@@ -198,8 +179,7 @@ pub(super) fn compose_weights(
     synapses: &mut [super::CompiledSynapse],
 ) -> Result<(), ScaffoldContractError> {
     let legacy = inputs.legacy_foundation_compatibility_abi().is_some();
-    let exact = !legacy
-        && (inputs.n2048_candidate_asset().is_some() || inputs.foundation_abi().n2048_experimental_graph().is_some());
+    let exact = !legacy && inputs.n2048_candidate_asset().is_some();
     let builtin = legacy || inputs.migrated_n2048_foundation_v1().is_some();
     let seed = overlay_seed.unwrap_or(inputs.genome().genetic_prior_seed);
     for (global_index, (synapse, &weight)) in synapses.iter_mut().zip(asset.weights()).enumerate() {

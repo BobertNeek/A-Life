@@ -9,22 +9,12 @@ pub const MAX_DENDRITIC_BRANCHES: usize = 4096;
 pub const MAX_DENDRITIC_BRANCHES_PER_NEURON: usize = 16;
 pub const MAX_VNEXT_SPARSE_EDGES: usize = 1024;
 
-/// The unqualified limits are part of the existing production ABI. Only the
-/// frozen research layout gets the extra storage, including during restore.
-pub const fn max_dendritic_branches(neuron_count: u32) -> usize {
-    if neuron_count == crate::N4096ResearchLayoutV1::NEURON_COUNT {
-        2 * MAX_DENDRITIC_BRANCHES
-    } else {
-        MAX_DENDRITIC_BRANCHES
-    }
+pub const fn max_dendritic_branches(_neuron_count: u32) -> usize {
+    MAX_DENDRITIC_BRANCHES
 }
 
-pub const fn max_vnext_sparse_edges(neuron_count: u32) -> usize {
-    if neuron_count == crate::N4096ResearchLayoutV1::NEURON_COUNT {
-        2 * MAX_VNEXT_SPARSE_EDGES
-    } else {
-        MAX_VNEXT_SPARSE_EDGES
-    }
+pub const fn max_vnext_sparse_edges(_neuron_count: u32) -> usize {
+    MAX_VNEXT_SPARSE_EDGES
 }
 
 pub const VNEXT_KV_DIM: usize = 16;
@@ -305,13 +295,10 @@ impl<'de> Deserialize<'de> for DendriticBranchSet {
             branches: Vec<DendriticBranch>,
         }
         let wire = Wire::deserialize(deserializer)?;
-        // The v1 wire record has no class tag. Bound it by the largest
-        // supported shape here, and by its owner at the validation boundary.
         if !wire.branches.is_sorted_by_key(|branch| branch.target) {
             return Err(D::Error::custom("dendritic branches are not canonical"));
         }
-        Self::bounded(wire.branches, max_dendritic_branches(crate::N4096ResearchLayoutV1::NEURON_COUNT))
-            .map_err(D::Error::custom)
+        Self::bounded(wire.branches, MAX_DENDRITIC_BRANCHES).map_err(D::Error::custom)
     }
 }
 
@@ -509,7 +496,6 @@ impl InheritedNeuralWiring {
     pub fn validate(&self, class: crate::BrainClassId, capacity: u16) -> Result<(), ScaffoldContractError> {
         let count = match class {
             crate::BrainCapacityClass::N2048_ID => 2048,
-            crate::BrainCapacityClass::N4096_RESEARCH_ID => crate::N4096ResearchLayoutV1::NEURON_COUNT,
             _ => return Err(ScaffoldContractError::InvalidSparseProjectionSchema),
         };
         if self.dendritic_branches.branches().len() > usize::from(capacity) {

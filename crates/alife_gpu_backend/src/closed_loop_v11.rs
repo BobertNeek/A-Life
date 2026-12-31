@@ -183,63 +183,6 @@ impl GpuV11Checkpoint {
     pub fn canonical_for_phenotype(phenotype: &BrainPhenotype) -> Result<Self, ScaffoldContractError> {
         Ok(GpuV11CausalState::for_phenotype(phenotype)?.checkpoint())
     }
-
-    /// Remap the actual live graph and preserve the order of dendritic taps.
-    pub fn transport_growth_topology(&self, anchors: &[u32], target_count: u32) -> Result<Self, ScaffoldContractError> {
-        use alife_core::{N2048FoundationLayoutV1, N4096ResearchLayoutV1};
-        if self.neuron_count != N2048FoundationLayoutV1::NEURON_COUNT
-            || target_count != N4096ResearchLayoutV1::NEURON_COUNT
-            || self.pending_lifetime_synapse.is_some()
-            || self.vnext_kv_scratchpad.len() != if self.vnext_config.kv_scratchpad_enabled { VNEXT_KV_LEN } else { 0 }
-            || self.sparse_spans.iter().any(|span| span.edges.is_empty())
-            || self.sparse_spans.windows(2).any(|pair| pair[0].target >= pair[1].target)
-            || self
-                .sparse_spans
-                .iter()
-                .flat_map(|s| &s.edges)
-                .map(|e| (e.source, e.target, e.weight.to_bits()))
-                .ne(self.structural.connections().map(|(s, t, w)| (s, t, w.to_bits())))
-        {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
-        if GpuV11CausalState::restore(self.clone())?.checkpoint() != *self {
-            return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
-        }
-        let wiring = N4096ResearchLayoutV1::transport_wiring(
-            anchors,
-            &self.dendritic_branches,
-            self.vnext_config,
-            &self.vnext_sparse_edges,
-        )?;
-        let structural = self
-            .structural
-            .remap_growth_anchors(anchors, target_count)
-            .map_err(|_| ScaffoldContractError::InvalidSparseProjectionSchema)?;
-        let map = |index: u32| anchors[index as usize];
-        let sparse_spans = self
-            .sparse_spans
-            .iter()
-            .map(|span| GpuV11SparseSpan {
-                target: map(span.target),
-                edges: span
-                    .edges
-                    .iter()
-                    .map(|edge| GpuV11SparseEdge { source: map(edge.source), target: map(edge.target), ..*edge })
-                    .collect(),
-            })
-            .collect();
-        let grown = Self {
-            neuron_count: target_count,
-            dendritic_branches: wiring.dendritic_branches,
-            vnext_config: wiring.vnext_config,
-            vnext_sparse_edges: wiring.vnext_sparse_edges,
-            structural,
-            sparse_spans,
-            ..self.clone()
-        };
-        GpuV11CausalState::restore(grown.clone())?;
-        Ok(grown)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

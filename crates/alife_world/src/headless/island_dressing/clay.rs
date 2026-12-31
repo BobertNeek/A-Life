@@ -25,11 +25,7 @@ fn bind_studio_foundation(
     mut genome: alife_core::CreatureGenome,
     template: &alife_core::CreatureGenome,
 ) -> Result<alife_core::CreatureGenome, ScaffoldContractError> {
-    if let Some(candidate) = &template.nano512_action_credit_candidate_v2 {
-        genome = genome.with_nano512_action_credit_candidate(candidate.clone())?;
-    } else if let Some(candidate) = &template.nano512_readout_candidate {
-        genome = genome.with_nano512_readout_candidate(&candidate.asset()?)?;
-    } else if let Some(asset) = &template.n2048_foundation_candidate {
+    if let Some(asset) = &template.n2048_foundation_candidate {
         genome = genome.with_n2048_foundation_candidate(asset.clone())?;
         genome.n2048_sensor_layout_seed = template.n2048_sensor_layout_seed;
         crate::new_game::inherit_brain_loci(&mut genome, template);

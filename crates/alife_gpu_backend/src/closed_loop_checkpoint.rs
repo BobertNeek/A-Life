@@ -18,8 +18,8 @@ use bytemuck::Zeroable;
 
 use crate::closed_loop_buffers::{GpuClassBucketPlan, GpuFixedClassArenaPlan, GpuFixedSlotUpload};
 use crate::closed_loop_runtime::{
-    apply_v11_state, capacity_for_gpu_class, capacity_for_promoted_class, validate_required_gpu_layout_version,
-    ClassBucketRuntime, ResidentBrainSlot,
+    apply_v11_state, capacity_for_promoted_class, validate_required_gpu_layout_version, ClassBucketRuntime,
+    ResidentBrainSlot,
 };
 use crate::{
     build_sleep_upload, eligibility_reset_digest, map_gpu_contract_error, pack_candidate_index_and_family,
@@ -642,117 +642,6 @@ impl GpuBrainCheckpointSnapshot {
         self.parts
     }
 
-    /// Transport a sealed neural checkpoint into a checked larger layout. The
-    /// target template may come from a freshly initialized research slot or a
-    /// detached plan of the same shape. Unmapped state must be exactly zero.
-    #[cfg(feature = "training-rollout")]
-    pub fn transport_growth_anchors(
-        &self,
-        target: &Self,
-        growth: &alife_core::PhenotypeGrowthReceipt,
-        source_phenotype: &BrainPhenotype,
-        target_phenotype: &BrainPhenotype,
-        source_topology: &GpuLiveTopologyCheckpointV1,
-        target_topology: &GpuLiveTopologyCheckpointV1,
-    ) -> Result<Self, ScaffoldContractError> {
-        use alife_core::LearningSequenceGuard;
-
-        self.validate()?;
-        target.validate()?;
-        let old = &self.parts;
-        let template = &target.parts;
-        let fail = || ScaffoldContractError::ConsolidationGenerationMismatch;
-        if old.organism_id != template.organism_id
-            || old.checkpoint_tick != template.checkpoint_tick
-            || old.phenotype_hash != growth.source_hash
-            || template.phenotype_hash != growth.target_hash
-            || !growth.language_codebook_preserved
-            || old.pending_eligibility.is_some()
-            || template.pending_eligibility.is_some()
-            || template.last_learning_replay_key.is_some()
-            || template.replay_journal_event_count != 0
-            || old.activation_a_bits.len() != source_phenotype.neuron_count() as usize
-            || template.activation_a_bits.len() != target_phenotype.neuron_count() as usize
-            || old.lifetime_bank_0_bits.len() != source_topology.total_synapse_count as usize
-            || template.lifetime_bank_0_bits.len() != target_topology.total_synapse_count as usize
-            || old.recurrent_eligibility_bank_0_bits.len() != source_topology.recurrent_synapse_count as usize
-            || template.recurrent_eligibility_bank_0_bits.len() != target_topology.recurrent_synapse_count as usize
-            || old.replay_events.len() != source_phenotype.replay_capture_plan().event_capacity() as usize
-            || old.replay_events.len() != template.replay_events.len()
-            || old.replay_samples.len() != template.replay_samples.len()
-            || old.replay_spans.len() != template.replay_spans.len()
-        {
-            return Err(fail());
-        }
-        let neurons = &growth.source_to_target_neurons;
-        let synapses =
-            gpu_growth_synapse_anchors(growth, source_phenotype, target_phenotype, source_topology, target_topology)?;
-        let old_recurrent = old.recurrent_eligibility_bank_0_bits.len();
-        let next_recurrent = template.recurrent_eligibility_bank_0_bits.len();
-        let (recurrent, decoder) = synapses.split_at_checked(old_recurrent).ok_or_else(fail)?;
-        let next_decoder = decoder
-            .iter()
-            .map(|&index| {
-                usize::try_from(index)
-                    .ok()
-                    .and_then(|index| index.checked_sub(next_recurrent))
-                    .and_then(|index| u32::try_from(index).ok())
-                    .ok_or_else(fail)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut next_homeostasis = Vec::with_capacity(template.neuron_homeostasis_bits.len());
-        for &index in neurons {
-            let pair = index.checked_mul(2).ok_or_else(fail)?;
-            next_homeostasis.extend([pair, pair + 1]);
-        }
-        let mut parts = old.clone();
-        parts.phenotype_hash = template.phenotype_hash;
-        let mut learning = LearningSequenceGuard::restore_validated(
-            old.organism_id,
-            old.phenotype_hash,
-            old.last_learning_replay_key,
-        )?;
-        learning.rebind_phenotype(old.phenotype_hash, template.phenotype_hash)?;
-        parts.last_learning_replay_key = learning.last_committed();
-        macro_rules! remap {
-            ($field:ident, $map:expr) => {
-                parts.$field = growth_plane(&old.$field, &template.$field, $map)?;
-            };
-        }
-        remap!(activation_a_bits, neurons);
-        remap!(activation_b_bits, neurons);
-        remap!(neuron_homeostasis_bits, &next_homeostasis);
-        remap!(lifetime_bank_0_bits, &synapses);
-        remap!(lifetime_bank_1_bits, &synapses);
-        remap!(fast_bank_0_bits, &synapses);
-        remap!(fast_bank_1_bits, &synapses);
-        remap!(recurrent_eligibility_bank_0_bits, recurrent);
-        remap!(recurrent_eligibility_bank_1_bits, recurrent);
-        remap!(decoder_eligibility_bank_0_bits, &next_decoder);
-        remap!(decoder_eligibility_bank_1_bits, &next_decoder);
-        for span in &mut parts.replay_spans {
-            span.local_synapse_id = *synapses.get(span.local_synapse_id as usize).ok_or_else(fail)?;
-        }
-        parts.replay_spans.sort_by_key(|span| span.local_synapse_id);
-        if parts
-            .replay_spans
-            .iter()
-            .map(|s| s.local_synapse_id)
-            .ne(template.replay_spans.iter().map(|s| s.local_synapse_id))
-        {
-            return Err(fail());
-        }
-        let span_len = old.replay_events.len();
-        for (slot, span) in parts.replay_spans.iter_mut().enumerate() {
-            let source = span.sample_start as usize;
-            let target = slot * span_len;
-            parts.replay_samples[target..target + span_len]
-                .copy_from_slice(&old.replay_samples[source..source + span_len]);
-            span.sample_start = u32::try_from(target).map_err(|_| fail())?;
-        }
-        Self::try_from_parts(parts)
-    }
-
     fn validate(&self) -> Result<(), ScaffoldContractError> {
         validate_checkpoint_parts(&self.parts)?;
         if self.canonical_digest != checkpoint_digest(&self.parts)? {
@@ -760,132 +649,6 @@ impl GpuBrainCheckpointSnapshot {
         }
         Ok(())
     }
-}
-
-#[cfg(feature = "training-rollout")]
-fn growth_plane(old: &[u32], template: &[u32], map: &[u32]) -> Result<Vec<u32>, ScaffoldContractError> {
-    let fail = || ScaffoldContractError::ConsolidationGenerationMismatch;
-    if old.len() != map.len() || old.len() > template.len() {
-        return Err(fail());
-    }
-    let mut new = template.to_vec();
-    let mut bound = vec![false; template.len()];
-    for (&value, &target) in old.iter().zip(map) {
-        let index = target as usize;
-        let slot = bound.get_mut(index).ok_or_else(fail)?;
-        if std::mem::replace(slot, true) {
-            return Err(fail());
-        }
-        new[index] = value;
-    }
-    if new.iter().zip(bound).any(|(&value, inherited)| !inherited && value != 0) {
-        return Err(fail());
-    }
-    Ok(new)
-}
-
-#[cfg(all(test, feature = "training-rollout"))]
-#[test]
-fn research_growth_plane_rejects_aliases_and_nonzero_reserve() {
-    let active = [0x8000_0000, 0x3f80_0000];
-    assert_eq!(growth_plane(&active, &[0; 4], &[1, 3]).unwrap(), vec![0, active[0], 0, active[1]]);
-    assert!(growth_plane(&active, &[1, 0, 0, 0], &[1, 3]).is_err());
-    assert!(growth_plane(&active, &[0; 4], &[2, 2]).is_err());
-    assert!(growth_plane(&active, &[0; 4], &[1, u32::MAX]).is_err());
-}
-
-#[cfg(feature = "training-rollout")]
-fn gpu_growth_synapse_anchors(
-    growth: &alife_core::PhenotypeGrowthReceipt,
-    source_phenotype: &BrainPhenotype,
-    target_phenotype: &BrainPhenotype,
-    source: &GpuLiveTopologyCheckpointV1,
-    target: &GpuLiveTopologyCheckpointV1,
-) -> Result<Vec<u32>, ScaffoldContractError> {
-    use std::collections::{BTreeMap, VecDeque};
-
-    use crate::GpuPhenotypeUpload;
-
-    let invalid = || ScaffoldContractError::InvalidSparseProjectionSchema;
-    source.validate_for_capacity(&BrainCapacityClass::n2048())?;
-    target.validate_for_capacity(&BrainCapacityClass::n4096_research())?;
-    growth.validate_embedding(source_phenotype, target_phenotype)?;
-    if source.v11_checkpoint.dendritic_branches.branches().len()
-        > usize::from(source_phenotype.cognitive_architecture().dendritic_branch_capacity())
-        || *source
-            != GpuLiveTopologyCheckpointV1::recompile_for_phenotype(source_phenotype, source.v11_checkpoint.clone())?
-        || *target
-            != GpuLiveTopologyCheckpointV1::recompile_n4096_research(target_phenotype, target.v11_checkpoint.clone())?
-        || source.v11_checkpoint.transport_growth_topology(&growth.source_to_target_neurons, target.neuron_count)?
-            != target.v11_checkpoint
-        || source.phenotype_hash != growth.source_hash
-        || target.phenotype_hash != growth.target_hash
-        || source.phenotype_hash != source_phenotype.phenotype_hash()
-        || target.phenotype_hash != target_phenotype.phenotype_hash()
-    {
-        return Err(invalid());
-    }
-    let anchor = |index: u32| growth.source_to_target_neurons.get(index as usize).copied().ok_or_else(invalid);
-    let mut target_edges = BTreeMap::<_, VecDeque<u32>>::new();
-    for (neuron, bounds) in target.target_offsets.windows(2).enumerate() {
-        for index in bounds[0]..bounds[1] {
-            let i = index as usize;
-            target_edges
-                .entry((
-                    neuron as u32,
-                    target.source_indices[i],
-                    target.route_indices[i],
-                    target.genetic_weight_bits[i],
-                    target.alpha_bits[i],
-                ))
-                .or_default()
-                .push_back(index);
-        }
-    }
-    let mut mapped = vec![u32::MAX; source.total_synapse_count as usize];
-    for (neuron, bounds) in source.target_offsets.windows(2).enumerate() {
-        for index in bounds[0]..bounds[1] {
-            let i = index as usize;
-            mapped[i] = target_edges
-                .get_mut(&(
-                    anchor(neuron as u32)?,
-                    anchor(source.source_indices[i])?,
-                    source.route_indices[i],
-                    source.genetic_weight_bits[i],
-                    source.alpha_bits[i],
-                ))
-                .and_then(VecDeque::pop_front)
-                .ok_or_else(invalid)?;
-        }
-    }
-    let old_upload = GpuPhenotypeUpload::try_from(source_phenotype).map_err(map_gpu_contract_error)?;
-    let new_upload = GpuPhenotypeUpload::try_from(target_phenotype).map_err(map_gpu_contract_error)?;
-    let old_base = old_upload.source_indices.len() as u32;
-    let new_base = new_upload.source_indices.len() as u32;
-    let old_shift = source.recurrent_synapse_count.checked_sub(old_base).ok_or_else(invalid)?;
-    let new_shift = target.recurrent_synapse_count.checked_sub(new_base).ok_or_else(invalid)?;
-    for (canonical, &old_local) in old_upload.canonical_to_local_synapse.iter().enumerate() {
-        if old_local < old_base {
-            continue;
-        }
-        let target_canonical = *growth.source_to_target_synapses.get(canonical).ok_or_else(invalid)?;
-        let new_local = *new_upload.canonical_to_local_synapse.get(target_canonical as usize).ok_or_else(invalid)?;
-        if new_local < new_base {
-            return Err(invalid());
-        }
-        let old_index = (old_local + old_shift) as usize;
-        let new_index = (new_local + new_shift) as usize;
-        if source.genetic_weight_bits.get(old_index) != target.genetic_weight_bits.get(new_index)
-            || source.alpha_bits.get(old_index) != target.alpha_bits.get(new_index)
-        {
-            return Err(invalid());
-        }
-        *mapped.get_mut(old_index).ok_or_else(invalid)? = new_index as u32;
-    }
-    if mapped.contains(&u32::MAX) {
-        return Err(invalid());
-    }
-    Ok(mapped)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -916,7 +679,6 @@ pub struct GpuBrainBatchRestoreItem {
 enum DirectRestoreTopology {
     Fresh,
     Live(Box<GpuLiveTopologyCheckpointV1>),
-    ResearchV11(Option<Box<GpuV11Checkpoint>>),
 }
 
 struct DirectRestoreInput {
@@ -2089,33 +1851,6 @@ impl GpuClosedLoopBackend {
         )
     }
 
-    pub fn restore_research_brain(
-        &mut self,
-        organism_id: OrganismId,
-        phenotype: BrainPhenotype,
-        request: GpuBrainRestoreRequest,
-    ) -> Result<GpuBrainRestoreReceipt, ScaffoldContractError> {
-        self.restore_research_brain_with_topology(organism_id, phenotype, None, request)
-    }
-
-    pub fn restore_research_brain_with_topology(
-        &mut self,
-        organism_id: OrganismId,
-        phenotype: BrainPhenotype,
-        topology: Option<GpuV11Checkpoint>,
-        request: GpuBrainRestoreRequest,
-    ) -> Result<GpuBrainRestoreReceipt, ScaffoldContractError> {
-        self.restore_brain_direct(
-            DirectRestoreInput {
-                organism_id,
-                phenotype,
-                topology: DirectRestoreTopology::ResearchV11(topology.map(Box::new)),
-                request,
-            },
-            true,
-        )
-    }
-
     /// Plans slot placement and compiles all restore uploads in parallel on CPU
     /// workers without mutating GPU or resident state. Item-level failures stop
     /// the valid prefix and are extracted by consuming the batch via
@@ -2420,7 +2155,7 @@ impl GpuClosedLoopBackend {
                 if organism_id != parts.organism_id
                     || phenotype.phenotype_hash() != parts.phenotype_hash
                     || phenotype.neuron_count() as usize != parts.activation_a_bits.len()
-                    || (allow_research && phenotype.brain_class_id() != BrainCapacityClass::N4096_RESEARCH_ID)
+                    || allow_research
                 {
                     return Err(ScaffoldContractError::BrainOwnershipMismatch);
                 }
@@ -2438,14 +2173,7 @@ impl GpuClosedLoopBackend {
                     return Err(ScaffoldContractError::BrainOwnershipMismatch);
                 }
                 let class_id = phenotype.brain_class_id();
-                let capacity = if allow_research {
-                    if class_id != BrainCapacityClass::N4096_RESEARCH_ID {
-                        return Err(ScaffoldContractError::UnsupportedProductionBrainClass);
-                    }
-                    capacity_for_gpu_class(class_id)?
-                } else {
-                    capacity_for_promoted_class(class_id)?
-                };
+                let capacity = capacity_for_promoted_class(class_id)?;
                 validate_required_gpu_layout_version(u32::from(capacity.execution().gpu_layout_version()))?;
                 phenotype.validate_against(&capacity).map_err(|_| ScaffoldContractError::GpuLayoutMismatch)?;
                 self.runtime_budget.validate_for(capacity.execution())?;
@@ -3188,17 +2916,6 @@ fn build_direct_restore_slot(
             let v11 = GpuV11CausalState::restore(live_topology.v11_checkpoint.clone())?;
             (v11, Some(live_topology), true)
         }
-        DirectRestoreTopology::ResearchV11(Some(v11_checkpoint)) => {
-            if v11_checkpoint.neuron_count != phenotype.neuron_count()
-                || v11_checkpoint.dendritic_branches.branches().len()
-                    > usize::from(phenotype.cognitive_architecture().dendritic_branch_capacity())
-            {
-                return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
-            }
-            let v11 = GpuV11CausalState::restore(*v11_checkpoint)?;
-            (v11, None, true)
-        }
-        DirectRestoreTopology::ResearchV11(None) => (GpuV11CausalState::for_phenotype(&phenotype)?, None, false),
     };
     let upload =
         plan.prepare_slot_upload(placement.slot, placement.generation, &phenotype).map_err(map_gpu_contract_error)?;

@@ -37,7 +37,7 @@ fn birth_life_checkpoint_and_reopen_roundtrip() {
     assert_eq!(lib.latest_manifest_for("run-1", org).unwrap(), Some(birth));
 
     let mut stats = PassiveLifeStatistics::new(org, Tick::ZERO).unwrap();
-    stats.record_death(Tick::new(50)).unwrap();
+    stats.finalize(Tick::new(50), "old_age").unwrap();
     let stats_bytes = serde_json::to_vec(&stats).unwrap();
     let receipt = lib
         .archive_life(LifeArchiveInput {

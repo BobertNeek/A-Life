@@ -54,8 +54,7 @@ fn small_visible_food_within_tactile_contact_radius_exposes_slot_contact_chemist
         let mut indexed = world.clone();
         let tick = Tick::ZERO;
         let homeostasis = HomeostaticSnapshot::baseline(tick);
-        let (frame, availability) =
-            canonical.perception_frame_with_availability_v1(ORGANISM, profile, homeostasis).unwrap();
+        let frame = canonical.perception_frame(ORGANISM, tick, profile, homeostasis).unwrap();
         let index = indexed.build_perception_batch_index().unwrap();
         let indexed_draft =
             indexed.perception_frame_draft_indexed(ORGANISM, tick, profile, homeostasis, &index).unwrap();
@@ -81,9 +80,6 @@ fn small_visible_food_within_tactile_contact_radius_exposes_slot_contact_chemist
         assert_eq!(candidate.features.0[CANDIDATE_CONTACT_LANE], 1.0);
         assert_eq!(candidate.features.0[CANDIDATE_CHEMICAL_LANES], chemical);
         assert!((candidate.features.0[CANDIDATE_TEMPERATURE_LANE] - temperature).abs() < 1e-6);
-
-        assert_eq!(availability.sources().len(), 1);
-        assert_eq!(availability.sources()[0].known_groups(), 7 | 8 | 16);
     }
 }
 
@@ -101,8 +97,8 @@ fn outside_contact_radius_never_leaks_source_chemistry_or_temperature_but_keeps_
             0.5,
         );
         let homeostasis = HomeostaticSnapshot::baseline(Tick::ZERO);
-        let (frame, availability) = world
-            .perception_frame_with_availability_v1(ORGANISM, SensorProfile::GroundedTerrainVisionV1, homeostasis)
+        let frame = world
+            .perception_frame(ORGANISM, Tick::ZERO, SensorProfile::GroundedTerrainVisionV1, homeostasis)
             .unwrap();
         assert_eq!(frame.sensory().channels.tactile_contact[0], 0.0, "distance {distance_x}");
         assert_eq!(frame.sensory().channels.tactile_contact[3], 0.0, "distance {distance_x}");
@@ -121,7 +117,6 @@ fn outside_contact_radius_never_leaks_source_chemistry_or_temperature_but_keeps_
         assert_eq!(candidate.features.0[CANDIDATE_CONTACT_LANE], 0.0);
         assert_eq!(candidate.features.0[CANDIDATE_CHEMICAL_LANES], [0.0; 3]);
         assert_eq!(candidate.features.0[CANDIDATE_TEMPERATURE_LANE], 0.0);
-        assert_eq!(availability.sources()[0].known_groups(), 7);
     }
 }
 

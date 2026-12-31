@@ -3413,64 +3413,6 @@ impl GpuFixedClassArenaBuffers {
         Ok(())
     }
 
-    pub(crate) fn record_slot_upload(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        upload: &GpuFixedSlotUpload,
-        staging: &mut Vec<wgpu::Buffer>,
-    ) -> Result<(), GpuClosedLoopError> {
-        use wgpu::util::DeviceExt;
-        self.validate_slot_upload(upload)?;
-
-        let mut record_copy = |label: &'static str, target: &wgpu::Buffer, target_offset: u64, contents: &[u8]| {
-            if contents.is_empty() {
-                return Ok(());
-            }
-            let size = u64::try_from(contents.len()).map_err(|_| GpuClosedLoopError::ArithmeticOverflow)?;
-            let source = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage: wgpu::BufferUsages::COPY_SRC,
-            });
-            encoder.copy_buffer_to_buffer(&source, 0, target, target_offset, size);
-            staging.push(source);
-            Ok(())
-        };
-
-        record_copy(
-            "closed-loop-runtime-curated-brain-slot-upload",
-            &self.brain_slots,
-            upload.ranges.brain_slot_bytes.start,
-            bytemuck::bytes_of(upload.record()),
-        )?;
-        record_copy(
-            "closed-loop-runtime-curated-phenotype-identity-upload",
-            &self.phenotype_identities,
-            upload.ranges.identity_bytes.start,
-            bytemuck::bytes_of(upload.identity()),
-        )?;
-        record_copy(
-            "closed-loop-runtime-curated-immutable-plan-upload",
-            &self.immutable_plan_words,
-            u64::from(upload.ranges.immutable_plan_words.start) * 4,
-            bytemuck::cast_slice(&upload.immutable_plan_words),
-        )?;
-        record_copy(
-            "closed-loop-runtime-curated-immutable-weight-upload",
-            &self.immutable_weight_words,
-            u64::from(upload.ranges.immutable_weight_words.start) * 4,
-            bytemuck::cast_slice(&upload.immutable_weight_words),
-        )?;
-        record_copy(
-            "closed-loop-runtime-curated-mutable-state-upload",
-            &self.mutable_state_words,
-            u64::from(upload.ranges.mutable_state_words.start) * 4,
-            bytemuck::cast_slice(&upload.mutable_state_words),
-        )?;
-        Ok(())
-    }
-
     pub(crate) fn write_mutable_slot_upload(
         &self,
         queue: &wgpu::Queue,
@@ -3693,17 +3635,6 @@ impl GpuFixedClassArenaBuffers {
         for (offset, value) in offsets.into_iter().zip(values) {
             queue.write_buffer(&self.mutable_state_words, u64::from(offset) * 4, bytemuck::bytes_of(&value));
         }
-        Ok(())
-    }
-
-    pub(crate) fn record_mutable_slot_reset(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        ranges: &GpuFixedSlotRanges,
-    ) -> Result<(), GpuClosedLoopError> {
-        self.validate_ranges(ranges)?;
-        let bytes = words_to_bytes(ranges.mutable_state_words.clone())?;
-        encoder.clear_buffer(&self.mutable_state_words, bytes.start, Some(bytes.end - bytes.start));
         Ok(())
     }
 

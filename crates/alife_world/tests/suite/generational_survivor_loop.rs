@@ -16,7 +16,7 @@ use alife_core::{
     PhenotypeCompiler, SensorProfile, Tick, TrainingStageManifest, Vec3f, WorldEntityId,
 };
 use alife_world::{
-    create_canonical_new_game, create_canonical_new_game_with_n2048_experimental_candidate,
+    create_canonical_new_game, create_canonical_new_game_with_n2048_candidate,
     persistence::{
         AssetManifest, CreatureMindSaveSummary, CreatureSaveState, LearningTraceSaveSummary, PortableAssetDigest,
         PortableSaveFile, RuntimeConfig, WeightLayerSaveSummary,
@@ -869,22 +869,17 @@ fn gardens_sanctuary_live_birth_three_generations_mortality_and_determinism() {
     assert!(!after_death.organism_registry().get(doomed).unwrap().lifecycle().is_alive());
 }
 
-fn anchored_n2048_game(founders: u16) -> alife_world::CanonicalNewGame {
+fn canonical_n2048_game(founders: u16) -> alife_world::CanonicalNewGame {
     let seed = 2_026_120_903;
     let sensor_profile = SensorProfile::GroundedTerrainVisionV1;
-
-    // Compile a real N2048 anchored-v2 foundation asset in-memory (no external files needed).
-    let prototype_identity = FoundationGeneticIdentity::new(10, 1, 7, BrainCapacityClass::N2048_ID).unwrap();
+    let cap = BrainCapacityClass::n2048();
+    let prototype_identity = FoundationGeneticIdentity::new(10, 1, 7, cap.id()).unwrap();
     let prototype_genome = CreatureGenome::early_mammal_founder(seed, prototype_identity).unwrap();
     let prototype_phenotype = prototype_genome.express().unwrap();
     let adult_age = Tick::new(u64::from(prototype_phenotype.development.maturation_duration_ticks));
     let prototype_dev = prototype_phenotype.development_state_at(adult_age).unwrap();
-    let (compiled_n2048, _) = PhenotypeCompiler::compile_n2048_anchored_v2_graph(
-        prototype_phenotype.brain_genome,
-        prototype_dev,
-        sensor_profile,
-    )
-    .unwrap();
+    let compiled_n2048 =
+        PhenotypeCompiler::compile(&prototype_phenotype.brain_genome, &cap, &prototype_dev, sensor_profile).unwrap();
     let trained_weights: Vec<f32> = compiled_n2048.synapses().iter().map(|s| s.genetic_weight()).collect();
     let foundation = FoundationWeightAsset::from_trained_weights(
         &compiled_n2048,
@@ -896,40 +891,12 @@ fn anchored_n2048_game(founders: u16) -> alife_world::CanonicalNewGame {
     let mut config = CanonicalNewGameConfig::phase3(seed, founders).unwrap();
     config.brain_class = BrainScaleTier::Standard2048;
     config.sensor_profile = sensor_profile;
-    create_canonical_new_game_with_n2048_experimental_candidate(&config, &foundation).unwrap()
-}
-
-#[test]
-fn kin_scent_history_preserves_the_saturated_weight_mutation_stream() {
-    use alife_core::{ContinuousLocus, KinScentLoci, MutationRecord, KIN_SCENT_CHANNELS, MAX_MUTATION_RECORDS};
-
-    let game = anchored_n2048_game(2);
-    let mut parents: Vec<_> = game.world.organism_registry().iter().map(|r| r.genome().clone()).collect();
-    parents.sort_by_key(|p| p.id.raw());
-    for parent in &mut parents {
-        parent.kin_scent = Some(KinScentLoci::homozygous([0.5; KIN_SCENT_CHANNELS]).unwrap());
-        parent.reproduction.mutation_rate = ContinuousLocus::mean(1.0, 1.0).unwrap();
-    }
-    let child = CreatureGenome::reproduce(&parents[0], &parents[1], 712605).unwrap();
-    assert_eq!(child.provenance.kin_scent_mutations().count(), 2 * KIN_SCENT_CHANNELS);
-    assert_eq!(child.provenance.mutations.len(), MAX_MUTATION_RECORDS);
-    let inherited = parents[0].n2048_foundation_candidate.as_ref().unwrap().weights();
-    let stored = child.n2048_foundation_candidate.as_ref().unwrap().weights();
-    let mut indices = Vec::new();
-    for record in &child.provenance.mutations {
-        if let MutationRecord::GeneticWeight { index, before, after } = *record {
-            assert_eq!((before, after), (inherited[usize::from(index)], stored[usize::from(index)]));
-            indices.push(index);
-        }
-    }
-    // Before scent was journalled the shuffled stream reached these same two endpoints.
-    assert_eq!((indices.len(), indices.first(), indices.last()), (3407, Some(&25774), Some(&16170)));
-    assert_eq!(inherited.iter().zip(stored).filter(|(a, b)| a.to_bits() != b.to_bits()).count(), indices.len());
+    create_canonical_new_game_with_n2048_candidate(&config, &foundation).unwrap()
 }
 
 #[test]
 fn n2048_diploid_reproduction_preserves_foundation_and_compiles_across_three_generations() {
-    let game = anchored_n2048_game(4);
+    let game = canonical_n2048_game(4);
     let mut world = game.world;
     let mut appearances: BTreeMap<u64, (GenomeId, CreatureAppearanceGenome)> =
         game.creatures.iter().map(|c| (c.organism_id.raw(), (c.genome_id, c.appearance))).collect();
@@ -993,7 +960,7 @@ fn n2048_diploid_reproduction_preserves_foundation_and_compiles_across_three_gen
 
             // Compile the inherited + mutated N2048 brain cleanly!
             let dev = DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.0).unwrap());
-            let (compiled, _) = PhenotypeCompiler::compile_n2048_experimental_foundation_candidate(
+            let (compiled, _) = PhenotypeCompiler::compile_n2048_foundation_candidate(
                 record.phenotype().brain_genome.clone(),
                 dev,
                 asset.clone(),

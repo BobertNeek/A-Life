@@ -416,7 +416,7 @@ pub(super) fn capture_player_view(
             "follow_focus": island.as_deref().and_then(|a| a.follow_focus).map(|v| v.to_array()),
         })),
         "selected_object": selection.selected.and_then(|s| s.stable_id).map(WorldEntityId::raw),
-        "hearthling_lod_counts": [0_u32; 3],
+        "hearthling_lod_counts": [0, 0, 0],
         "hand": hand.as_ref().map(|h| serde_json::json!({
             "review_pointer": review_pointer.as_ref().map(|p| p.0.to_array()),
             "ground": h.ground.map(|p| p.to_array()),

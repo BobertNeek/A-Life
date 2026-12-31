@@ -279,19 +279,8 @@ impl PhenotypeCompilerInputs {
         self.genome.validate_contract()?;
         self.development.validate_contract()?;
         self.foundation_abi_selection.validate_against(capacity, self.sensor_profile)?;
-        if let Some(extension) = self.cognitive_channel_extension {
-            extension.validate_contract()?;
-            let selected_extension = match &self.foundation_abi_selection {
-                FoundationAbiSelection::Nano512ActionCreditCandidateV2(candidate) => {
-                    candidate.cognitive_channel_extension()
-                }
-                _ => None,
-            };
-            if self.foundation_abi_selection.capacity_class_id() != crate::BrainCapacityClass::N512_ID
-                || selected_extension != Some(&extension)
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
+        if self.cognitive_channel_extension.is_some() {
+            return Err(ScaffoldContractError::PhenotypeCompile);
         }
         validate_weight_application(&self.foundation_abi_selection, self.foundation_weight_application)?;
         if let Some(provenance) = self.live_policy {
