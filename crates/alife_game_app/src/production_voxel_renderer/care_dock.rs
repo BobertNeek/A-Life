@@ -373,7 +373,7 @@ fn key_width(width: f32) -> f32 {
 fn key_face(image: Handle<Image>) -> impl Bundle {
     (
         ImageNode::new(image),
-        Node { width: percent(100), height: percent(100), flex_shrink: 0., ..default() },
+        Node { width: percent(79), height: percent(79), flex_shrink: 0., ..default() },
         skin::decoration(),
     )
 }
@@ -383,7 +383,7 @@ fn key_frame() -> impl Bundle {
         ReliefKey,
         UiPointer::None,
         FocusPolicy::Block,
-        Node { border_radius: BorderRadius::all(px(13)), ..skin::button(KEY, KEY) },
+        Node { align_items: AlignItems::FlexStart, border_radius: BorderRadius::all(px(6)), ..skin::button(KEY, KEY) },
         BackgroundColor(Color::NONE),
         BorderColor::all(Color::NONE),
     )
@@ -423,11 +423,10 @@ fn hotkey_badge(world: &mut World, button: Entity, action: crate::player_setting
             Badge,
             ChildOf(button),
             skin::decoration(),
-            BackgroundColor(Color::srgba_u8(25, 15, 16, 241)),
+            BackgroundColor(Color::NONE),
             Node {
                 position_type: PositionType::Absolute,
-                bottom: px(-2),
-                right: px(-1),
+                bottom: px(-1),
                 min_width: px(14),
                 justify_content: JustifyContent::Center,
                 padding: UiRect::axes(px(3), px(1)),
@@ -435,7 +434,7 @@ fn hotkey_badge(world: &mut World, button: Entity, action: crate::player_setting
             },
         ))
         .id();
-    world.spawn((skin::text(key, 10.0), Hotkey(action), ChildOf(badge)));
+    world.spawn((skin::text(key, 12.0), Hotkey(action), ChildOf(badge)));
 }
 
 fn spawn_feed_picker(world: &mut World, parent: Entity) {
@@ -471,7 +470,7 @@ fn spawn_feed_picker(world: &mut World, parent: Entity) {
     world.spawn((
         FeedHint,
         Text::new(RETARGET),
-        TextColor(skin::IVORY),
+        TextColor(skin::INK),
         TextFont::from_font_size(14.),
         TextLayout::justify(Justify::Center),
         hint,
@@ -550,10 +549,10 @@ pub(super) fn spawn(world: &mut World) {
             BackgroundGradient::from(LinearGradient::new(
                 LinearGradient::TO_BOTTOM,
                 vec![
-                    ColorStop::new(Color::srgba_u8(144, 86, 54, 102), percent(0)),
-                    ColorStop::new(Color::srgba_u8(54, 34, 34, 25), percent(25)),
-                    ColorStop::new(Color::srgba_u8(9, 4, 10, 106), percent(94)),
-                    ColorStop::new(Color::srgba_u8(157, 78, 40, 105), percent(100)),
+                    ColorStop::new(Color::srgba_u8(255, 251, 228, 159), percent(0)),
+                    ColorStop::new(Color::srgba_u8(255, 247, 225, 46), percent(25)),
+                    ColorStop::new(Color::srgba_u8(180, 116, 50, 29), percent(94)),
+                    ColorStop::new(Color::srgba_u8(150, 83, 28, 57), percent(100)),
                 ],
             )),
             GlobalZIndex(60),
@@ -1385,7 +1384,7 @@ pub(super) fn sync(world: &mut World) {
                 skin::AMBER
             }
         } else if *i != UiPointer::None {
-            skin::IVORY
+            skin::INK
         } else {
             skin::SEAM
         }));
@@ -1540,15 +1539,7 @@ pub(super) fn sync(world: &mut World) {
 fn sync_keys(world: &mut World, width: f32) {
     let state = world.resource::<State>();
     let (feed, garden, drawer) = (state.feed_open, state.garden_armed, state.drawer.open);
-    let reduced = world
-        .get_resource::<settings_runtime::PlayerSettingsState>()
-        .is_some_and(|s| s.live_preview().accessibility.reduced_motion);
-    let ease = if reduced {
-        1.
-    } else {
-        world.get_resource::<Time<bevy::time::Real>>().map_or(1., |t| 1. - (-27. * t.delta_secs()).exp())
-    };
-    for (action, garden_key, bag, pointer, mut node, mut border, mut tf) in world
+    for (action, garden_key, bag, pointer, mut node, mut border, mut bg) in world
         .query_filtered::<(
             Option<&Action>,
             Has<super::orchard::GardenTool>,
@@ -1556,7 +1547,7 @@ fn sync_keys(world: &mut World, width: f32) {
             &UiPointer,
             &mut Node,
             &mut BorderColor,
-            &mut UiTransform,
+            &mut BackgroundColor,
         ), With<ReliefKey>>()
         .iter_mut(world)
     {
@@ -1565,18 +1556,18 @@ fn sync_keys(world: &mut World, width: f32) {
             node.height = px(width);
         }
         let lit = (feed && action == Some(&Action::Food)) || (garden_key && garden) || (bag && drawer);
-        let (lift, scale, rim) = match *pointer {
-            UiPointer::Pressed => (1.5, 0.93, skin::AMBER),
-            UiPointer::Hovered => (-3., 1.045, skin::IVORY),
-            _ if lit => (-1., 1., skin::AMBER),
-            _ => (0., 1., Color::NONE),
+        let fill = if lit || *pointer != UiPointer::None { skin::button_color(*pointer, lit) } else { Color::NONE };
+        bg.set_if_neq(BackgroundColor(fill));
+        let rim = if lit {
+            BorderColor::all(skin::BRONZE)
+        } else {
+            let mut rim = BorderColor::all(Color::NONE);
+            if !bag {
+                rim.right = skin::SEAM;
+            }
+            rim
         };
-        border.set_if_neq(BorderColor::all(rim));
-        let dest = if reduced { 1. } else { scale };
-        let scale = tf.scale.x + (dest - tf.scale.x) * ease;
-        let current = if let Val::Px(y) = tf.translation.y { y } else { 0. };
-        let y = if reduced { 0. } else { current + (lift - current) * ease };
-        tf.set_if_neq(UiTransform { scale: Vec2::splat(scale), translation: bevy::ui::Val2::px(0., y), ..default() });
+        border.set_if_neq(rim);
     }
     for mut node in world.query_filtered::<&mut Node, With<Badge>>().iter_mut(world) {
         set_display_if_changed(&mut node, if width < 41. { Display::None } else { Display::Flex });
@@ -1596,7 +1587,7 @@ fn apply_feedback(
                 Evidence::Rejected | Evidence::NoToyAvailable | Evidence::ToyNotPlaced | Evidence::RollRejected => {
                     Some(("failed", skin::CORAL))
                 }
-                Evidence::Unavailable | Evidence::Asleep | Evidence::Unnoticed => Some(("unavailable", skin::IVORY)),
+                Evidence::Unavailable | Evidence::Asleep | Evidence::Unnoticed => Some(("unavailable", skin::INK)),
                 Evidence::Queued => Some(("pending", skin::AMBER)),
                 Evidence::Received | Evidence::Placed(_) | Evidence::Rolled(_) => Some(("placement", skin::SAGE)),
                 Evidence::None => None,

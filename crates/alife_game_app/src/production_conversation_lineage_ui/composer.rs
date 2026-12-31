@@ -3,8 +3,7 @@
 use super::*;
 use crate::production_voxel_renderer::ui_kit::UiPointer;
 use crate::production_voxel_renderer::{
-    menu,
-    sanctuary_ink::{self as ink, bevel},
+    menu, parchment as ink,
     ui_kit::{self, a11y, hidden_decor, set_display_if_changed, set_text_if_changed},
 };
 use accesskit::{Action as AccessibleAction, ActionData, Live, Role, Toggled};
@@ -158,7 +157,7 @@ pub(crate) fn spawn(world: &mut World) {
         .collect();
 
     let (mut root_node, root_bg, root_border, root_fp) =
-        ui_kit::panel(ink::GLASS, bevel(true), 3.0, 18.0, 6.0, 6.0, 6.0);
+        ui_kit::panel(ink::PAPER, BorderColor::all(ink::WALNUT), 3.0, 18.0, 6.0, 6.0, 6.0);
     root_node.position_type = PositionType::Absolute;
     root_node.left = Val::Px(INSET);
     root_node.right = Val::Px(INSET);
@@ -213,7 +212,7 @@ pub(crate) fn spawn(world: &mut World) {
                     ..default()
                 },
                 BackgroundColor(ink::WELL),
-                bevel(true),
+                BorderColor::all(ink::WALNUT),
                 a11y(Role::Button, label),
                 ChildOf(toolbar),
             ))
@@ -221,13 +220,13 @@ pub(crate) fn spawn(world: &mut World) {
         let g = spawn_icon(world, btn, icons[icon].clone(), if control == Control::Send { 24. } else { 32. });
         world.entity_mut(g).insert(Glyph(control));
         if control == Control::Send {
-            world.spawn((SubmitLabel, ui_kit::live_label("Say", 15., ink::PORCELAIN), hidden_decor(), ChildOf(btn)));
+            world.spawn((SubmitLabel, ui_kit::live_label("Say", 15., ink::INK), hidden_decor(), ChildOf(btn)));
         }
     }
 
     world.spawn((
         AddressLabel,
-        ui_kit::live_label("", 14.0, ink::PORCELAIN),
+        ui_kit::live_label("", 14.0, ink::INK),
         TextLayout::no_wrap(),
         Node {
             min_width: px(0.),
@@ -274,8 +273,8 @@ pub(crate) fn spawn(world: &mut World) {
             Control::KeepDraft,
             UiPointer::None,
             FocusPolicy::Block,
-            BackgroundColor(Color::srgb(0.16, 0.26, 0.25)),
-            bevel(true),
+            BackgroundColor(ink::WELL),
+            BorderColor::all(ink::WALNUT),
             a11y(Role::Button, "Keep draft and return to the island to select another speaking spot"),
             Node {
                 display: Display::None,
@@ -289,7 +288,7 @@ pub(crate) fn spawn(world: &mut World) {
             ChildOf(palette),
         ))
         .id();
-    world.spawn((ui_kit::live_label("Keep draft", 15., ink::PORCELAIN), hidden_decor(), ChildOf(keep)));
+    world.spawn((ui_kit::live_label("Keep draft", 15., ink::INK), hidden_decor(), ChildOf(keep)));
     let mut vp = ui_kit::column(0.0);
     vp.width = Val::Percent(100.0);
     vp.flex_grow = 1.0;
@@ -302,7 +301,7 @@ pub(crate) fn spawn(world: &mut World) {
             Name::new("Scrollable speech draft"),
             vp,
             ScrollPosition::default(),
-            BackgroundColor(Color::srgb(0.025, 0.040, 0.050)),
+            BackgroundColor(ink::PAPER),
             ChildOf(root),
         ))
         .id();
@@ -314,8 +313,8 @@ pub(crate) fn spawn(world: &mut World) {
                 WordButton,
                 UiPointer::None,
                 FocusPolicy::Block,
-                BackgroundColor(Color::srgb(0.16, 0.26, 0.25)),
-                bevel(true),
+                BackgroundColor(ink::WELL),
+                BorderColor::all(ink::WALNUT),
                 a11y(Role::Button, w.token()),
                 Node {
                     width: Val::Px(96.0),
@@ -330,7 +329,7 @@ pub(crate) fn spawn(world: &mut World) {
             ))
             .id();
         spawn_icon(world, btn, icons[w.token()].clone(), 21.0);
-        world.spawn((WordLabel, ui_kit::live_label(w.token(), 15.0, ink::PORCELAIN), hidden_decor(), ChildOf(btn)));
+        world.spawn((WordLabel, ui_kit::live_label(w.token(), 15.0, ink::INK), hidden_decor(), ChildOf(btn)));
     }
 
     let mut ea = a11y(
@@ -342,7 +341,7 @@ pub(crate) fn spawn(world: &mut World) {
     world.spawn((
         Name::new("A-Life player Hand speech entry"),
         ProductionSpeechEntryPanel,
-        ui_kit::live_label("|", 18.0, ink::PORCELAIN),
+        ui_kit::live_label("|", 18.0, ink::INK),
         TextLayout::linebreak(bevy::text::LineBreak::WordOrCharacter),
         Node { width: Val::Percent(100.0), flex_shrink: 0.0, ..default() },
         ea,
@@ -354,7 +353,7 @@ pub(crate) fn spawn(world: &mut World) {
     world.spawn((
         Help,
         Name::new("Speech keyboard help"),
-        ui_kit::live_label(HELP, 15.0, ink::PORCELAIN),
+        ui_kit::live_label(HELP, 15.0, ink::INK),
         Node { width: Val::Percent(100.0), display: Display::None, flex_shrink: 0.0, ..default() },
         a11y(Role::Label, HELP),
         Pickable::IGNORE,
@@ -832,11 +831,10 @@ pub(crate) fn adapt(world: &mut World) {
         (help, selected, naming, cue, err, unchanged, data)
     };
     for (ctrl, interaction, mut border) in world.query::<(&Control, &UiPointer, &mut BorderColor)>().iter_mut(world) {
-        border.set_if_neq(bevel(
-            *interaction != UiPointer::Pressed
-                && !(*ctrl == Control::Address && selected)
-                && !(*ctrl == Control::Help && help),
-        ));
+        let pressed = *interaction == UiPointer::Pressed
+            || (*ctrl == Control::Address && selected)
+            || (*ctrl == Control::Help && help);
+        border.set_if_neq(BorderColor::all(if pressed { ink::INK } else { ink::STONE }));
     }
     if unchanged {
         sync_focus(world, true, help);
@@ -918,12 +916,12 @@ pub(crate) fn adapt(world: &mut World) {
     let empty = draft.trim().is_empty();
     // The arrow on its own looks like an exit. Keep the verb when space runs short.
     let icon_space = submit_icon_space(pw);
-    let disabled = Color::srgb(0.55, 0.61, 0.61);
+    let disabled = ink::WALNUT;
     for (mut label, mut color) in
         world.query_filtered::<(&mut Text, &mut TextColor), With<SubmitLabel>>().iter_mut(world)
     {
         set_text_if_changed(&mut label, if naming { "OK" } else { "Say" });
-        color.set_if_neq(TextColor(if empty { disabled } else { ink::PORCELAIN }));
+        color.set_if_neq(TextColor(if empty { disabled } else { ink::INK }));
     }
     for (ctrl, mut a, mut node) in world.query::<(&Control, &mut AccessibilityNode, &mut Node)>().iter_mut(world) {
         let needs_spot = cue == SpeechInputCue::MissingSpot && !empty;
@@ -974,7 +972,7 @@ pub(crate) fn adapt(world: &mut World) {
                     img.image = h.clone();
                 }
             }
-            let c = if glyph.0 == Control::Send && empty { disabled } else { Color::WHITE };
+            let c = if glyph.0 == Control::Send && empty { disabled } else { ink::INK };
             if img.color != c {
                 img.color = c;
             }

@@ -1238,8 +1238,8 @@ fn mount_worlds(
                                     AccessibilityNode(lbl),
                                 ))
                                 .with_child((
-                                    ImageNode::new(img.clone()).with_color(paper::INK),
-                                    Node { width: Val::Px(16.0), height: Val::Px(16.0), ..default() },
+                                    ImageNode::new(img.clone()),
+                                    Node { width: Val::Px(20.0), height: Val::Px(20.0), ..default() },
                                 ));
                         }
                     });

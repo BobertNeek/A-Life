@@ -2134,6 +2134,7 @@ fn spawn_production_scene_from_save_inner(
     app.insert_resource(ProductionRuntimeLoadRequest::default());
     configure_production_voxel_presentation_schedule(app);
     install_focus_pause(app);
+    parchment::install_book_face(app);
 
     app.add_systems(
         bevy::prelude::PostUpdate,

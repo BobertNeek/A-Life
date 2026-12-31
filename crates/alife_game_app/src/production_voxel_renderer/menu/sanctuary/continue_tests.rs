@@ -130,9 +130,12 @@ fn assert_main_hint(app: &mut App, action: Action, label: &str, hint: &str) {
     assert_eq!(access.label(), Some(label));
     assert_eq!(access.description(), Some(hint));
     assert!(children.iter().any(|e| world.get::<Text>(e).is_some_and(|t| t.0 == label)));
-    assert!(children.iter().any(|e| {
-        world.get::<MainHint>(e).is_some_and(|h| h.0 == action) && world.get::<Text>(e).is_some_and(|t| t.0 == hint)
-    }));
+    assert_eq!(
+        matches!(action, Action::Play | Action::Continue),
+        children.iter().any(|e| {
+            world.get::<MainHint>(e).is_some_and(|h| h.0 == action) && world.get::<Text>(e).is_some_and(|t| t.0 == hint)
+        })
+    );
 }
 
 #[test]
@@ -201,7 +204,7 @@ fn play_describes_the_live_world_even_with_a_launcher_save_on_disk() {
         base.insert_resource(LiveBrainPresentationFrameResource::from_authoritative_world(&game).unwrap());
         base.world_mut().resource_mut::<MenuState>().nursery_intro = true;
         let mut app = menu_with_shelf(base, root, &current);
-        assert_opening_tip(&mut app, Some("Click a creature to see its needs.\nClick the apple to choose food."));
+        assert_opening_tip(&mut app, Some("Select a creature. Use the apple to feed it."));
         assert_main_hint(&mut app, Action::Play, "Play", hint);
         assert_main_hint(&mut app, Action::Continue, "Continue", "Reload last save");
         let mut settings = test_state(root);

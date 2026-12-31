@@ -31,8 +31,8 @@ use crate::{
         StickResponseCurve, SubtitleColor, SubtitleSize, SubtitlesMode, TonemappingMode, UiTextSize, VSyncMode,
     },
     production_voxel_renderer::{
+        parchment as ink,
         sanctuary_audio::{AudioCue, AudioEventQueue},
-        sanctuary_ink as ink,
         settings_runtime::{
             bindable_to_gamepad_button, gamepad_button_to_bindable, keycode_to_bindable, ActiveInputKind,
             DetectedMonitorInfo, PlayerSettingsState, CAPTURE_BUTTONS,
@@ -55,16 +55,16 @@ pub(crate) enum SettingApplyMode {
 impl SettingApplyMode {
     const fn label(self) -> &'static str {
         match self {
-            Self::LivePreview => "Applies Live",
-            Self::RequiresApply => "Requires Apply",
-            Self::RestartRequired => "Restart Required",
+            Self::LivePreview => "Live preview",
+            Self::RequiresApply => "Apply to save",
+            Self::RestartRequired => "Restart needed",
         }
     }
     const fn color(self) -> Color {
         match self {
-            Self::LivePreview => Color::srgb(0.53, 0.86, 0.76),
-            Self::RequiresApply => Color::srgb(0.95, 0.78, 0.42),
-            Self::RestartRequired => Color::srgb(0.95, 0.48, 0.38),
+            Self::LivePreview => ink::MOSS,
+            Self::RequiresApply => ink::WALNUT,
+            Self::RestartRequired => ink::RUST,
         }
     }
 }
@@ -248,7 +248,7 @@ macro_rules! setting_rows {
 setting_rows! {
     Display => [
         DisplayMode => Control::DisplayMode, RequiresApply, [Low, Low, Low],
-            "Display Mode", "Windowed mode across OS monitors. Borderless Windowed switches seamlessly; Exclusive Fullscreen locks video mode.";
+            "Display Mode", "Use a window, fill the desktop, or choose exclusive fullscreen to set the refresh rate.";
         Monitor => Control::Monitor, RequiresApply, [Low, Low, Low],
             "Display Monitor", "Selects which connected display hosts the Sanctuary window.";
         Resolution => Control::Resolution, RequiresApply, [High, Low, Medium],
@@ -266,9 +266,9 @@ setting_rows! {
         BackgroundFpsLimit => choice!(display.background_fps_limit, BackgroundFpsLimit), LivePreview, [Low, Low, Low],
             "Background FPS Limit", "Limits frame rate while unfocused or Alt-Tabbed to save power.";
         Brightness => Control::Slider(slider!(display.brightness_percent, 0, 100, 1, 5)), LivePreview, [Low, Low, Low],
-            "Brightness / Gamma", "Adjusts midtone gamma and exposure using live ColorGrading. Use the 3-swatch calibration chart to tune darks and highlights.";
+            "Brightness", "Adjust until you can distinguish all three shades below.";
         SafeArea => Control::Slider(slider!(display.safe_area_percent, 85, 100, 1, 1)), LivePreview, [Low, Low, Low],
-            "Safe Area / Screen Bounds", "Insets corner HUD panels, Status Bar, Care Dock, and performance overlays inward from display edges (85%-100%).";
+            "Safe area", "Move the controls inward if your screen cuts off the edges.";
     ],
     Graphics => [
         GraphicsPreset => Control::GraphicsPreset, RequiresApply, [High, Medium, Medium],
@@ -300,13 +300,13 @@ setting_rows! {
         Tonemapping => choice!(graphics.tonemapping, TonemappingMode), RequiresApply, [Low, Low, Low],
             "Tonemapping", "Selects HDR-to-display filmic tone curve (TonyMcMapface, ACES Fitted, AgX, Reinhard, None).";
         Vignette => Control::Toggle(toggle!(graphics.vignette)), LivePreview, [Low, Low, Low],
-            "Edge Vignette", "Adds a gentle, tactile dark perimeter frame around the viewport edges.";
+            "Edge Vignette", "Darken the edges of the view.";
     ],
     Audio => [
         MasterVolume => audio_bus!(master_volume, master_muted), LivePreview, [Low, Low, Low],
-            "Master Volume", "Overall gain applied across every Sanctuary audio bus. Includes quick Mute toggle.";
+            "Master Volume", "Adjust all game sounds together.";
         MusicVolume => audio_bus!(music_volume, music_muted), LivePreview, [Low, Low, Low],
-            "Music Volume", "Controls the gentle procedural pentatonic sanctuary bed.";
+            "Music Volume", "Set the volume of the island music.";
         SfxVolume => audio_bus!(sfx_volume, sfx_muted), LivePreview, [Low, Low, Low],
             "SFX Volume", "Controls creature care touches, pebbles, shutter clicks, and save chimes.";
         VoiceVolume => audio_bus!(voice_volume, voice_muted), LivePreview, [Low, Low, Low],
@@ -505,6 +505,7 @@ pub(crate) struct SettingsUiState {
     last_cursor: Option<Vec2>,
     pub scroll_y: f32,
     pub dragging_slider: Option<SettingId>,
+    scroll_drag: Option<(f32, f32)>,
     pub active_modal: Option<SettingsModal>,
     pub release_gate: bool,
     pub gp_repeat_timer: f32,
@@ -528,6 +529,7 @@ impl Default for SettingsUiState {
             last_cursor: None,
             scroll_y: 0.0,
             dragging_slider: None,
+            scroll_drag: None,
             active_modal: None,
             release_gate: true,
             gp_repeat_timer: 0.0,
@@ -554,6 +556,7 @@ impl SettingsUiState {
             self.scroll_y = 0.0;
             self.hovered_row = None;
             self.dragging_slider = None;
+            self.scroll_drag = None;
             self.focus_zone = FocusZone::Rows;
         }
     }
@@ -617,6 +620,36 @@ struct SettingsBannerText;
 struct SettingsBodySplit;
 #[derive(Component)]
 struct SettingsRowsViewport;
+
+#[derive(Component)]
+struct SettingsScrollThumb;
+
+/// The thumb follows the measured content. Wrapped bindings and text scaling
+/// can make a row several lines tall.
+fn scroll_geometry(height: f32, extent: f32, scroll: f32) -> (f32, f32) {
+    let track = (height - 16.).max(0.);
+    let thumb = (track * height / (height + extent).max(1.)).max(20.).min(track);
+    let travel = (track - thumb).max(0.);
+    (thumb, 8. + travel * (scroll / extent.max(1.)).clamp(0., 1.))
+}
+
+fn sync_scroll_thumb(world: &mut World) {
+    let Some(view) = world.query_filtered::<&ComputedNode, With<SettingsRowsViewport>>().iter(world).next() else {
+        return;
+    };
+    let height = view.size().y * view.inverse_scale_factor();
+    let extent = view.content_size().y * view.inverse_scale_factor() - height;
+    let (length, top) = scroll_geometry(height, extent, world.resource::<SettingsUiState>().scroll_y);
+    for mut n in world.query_filtered::<&mut Node, With<SettingsScrollThumb>>().iter_mut(world) {
+        set_display_if_changed(&mut n, if extent > 1. && length > 0. { Display::Flex } else { Display::None });
+        if n.top != px(top) {
+            n.top = px(top);
+        }
+        if n.height != px(length) {
+            n.height = px(length);
+        }
+    }
+}
 #[derive(Component)]
 struct SettingsInspectorPane;
 #[derive(Component)]
@@ -627,6 +660,9 @@ struct SettingsInspectorDesc;
 struct SettingsInspectorImpact;
 #[derive(Component)]
 struct SettingsInspectorHardware;
+
+#[derive(Component)]
+struct InspectorFor(SettingsTab);
 #[derive(Component)]
 struct SettingsCalibSwatch(usize);
 #[derive(Component)]
@@ -680,6 +716,9 @@ struct SettingsFooterBtn(FooterAction, usize);
 struct SettingsFooterBtnLabel(FooterAction);
 #[derive(Component)]
 struct SettingsLegendText;
+
+#[derive(Component)]
+struct SettingsHeading;
 #[derive(Component)]
 struct SettingsModalOverlay;
 #[derive(Component)]
@@ -726,8 +765,8 @@ fn btn_node(height: f32) -> Node {
     Node {
         height: Val::Px(height),
         padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
-        border: UiRect::all(Val::Px(2.0)),
-        border_radius: BorderRadius::all(Val::Px(8.0)),
+        border: UiRect::all(Val::Px(1.0)),
+        border_radius: BorderRadius::all(Val::Px(5.0)),
         justify_content: JustifyContent::Center,
         align_items: AlignItems::Center,
         flex_shrink: 0.0,
@@ -764,10 +803,10 @@ fn spawn_labeled_btn(
             accessibility,
             btn_node(height),
             BackgroundColor(bg),
-            ink::bevel(true),
+            BorderColor::all(ink::STONE),
         ))
         .with_children(|b| {
-            b.spawn((lbl_extra, txt_bundle(text, font_px, ink::PORCELAIN)));
+            b.spawn((lbl_extra, txt_bundle(text, font_px, ink::INK)));
         });
 }
 
@@ -787,6 +826,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
             },
         ))
         .with_children(|root| {
+            ink::heading(root, SettingsHeading, ink::text("Settings", 23.0));
             // Top tab bar
             root.spawn((
                 Name::new("Settings Tabs"),
@@ -794,6 +834,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                 SettingsAccessNode,
                 acc_node(Role::TabList, "Settings Categories"),
                 Node {
+                    justify_content: JustifyContent::Center,
                     width: Val::Percent(100.0),
                     flex_direction: FlexDirection::Row,
                     flex_wrap: FlexWrap::Wrap,
@@ -825,7 +866,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                 acc_node(Role::GenericContainer, "Settings Notice"),
                 Text::new(""),
                 TextFont::from_font_size(11.5),
-                TextColor(Color::srgb(0.96, 0.80, 0.42)),
+                TextColor(ink::WALNUT),
                 Node { display: Display::None, flex_shrink: 0.0, ..default() },
             ));
 
@@ -858,21 +899,36 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                         ScrollPosition(Vec2::ZERO),
                         Node {
                             flex_grow: 1.8,
-                            flex_basis: Val::Percent(64.0),
+                            flex_basis: Val::Percent(69.0),
                             height: Val::Percent(100.0),
                             min_height: Val::Px(48.0),
                             flex_direction: FlexDirection::Column,
                             row_gap: Val::Px(4.0),
-                            padding: UiRect::all(Val::Px(6.0)),
-                            border: UiRect::all(Val::Px(2.0)),
+                            padding: UiRect { right: px(15), ..UiRect::all(px(6)) },
+                            border: UiRect::all(Val::Px(1.0)),
                             border_radius: BorderRadius::all(Val::Px(12.0)),
                             overflow: Overflow::scroll_y(),
                             ..default()
                         },
-                        BackgroundColor(Color::srgba(0.055, 0.095, 0.125, 0.86)),
-                        ink::bevel(false),
+                        BackgroundColor(ink::PAPER),
+                        BorderColor::all(ink::STONE),
                     ))
                     .with_children(|list| {
+                        list.spawn((
+                            Name::new("Settings scrollbar"),
+                            SettingsScrollThumb,
+                            bevy::ui::IgnoreScroll(BVec2::TRUE),
+                            UiPointer::None,
+                            FocusPolicy::Block,
+                            Node {
+                                display: Display::None,
+                                position_type: PositionType::Absolute,
+                                right: px(3),
+                                width: px(9),
+                                ..ink::border(0., 5.)
+                            },
+                            BackgroundColor(ink::STONE),
+                        ));
                         for idx in 0..MAX_ROWS_POOL {
                             spawn_setting_row(list, idx);
                         }
@@ -887,25 +943,25 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                         acc_node(Role::Region, "Setting Description & Performance Impact"),
                         Node {
                             flex_grow: 1.0,
-                            flex_basis: Val::Percent(36.0),
+                            flex_basis: Val::Percent(31.0),
                             flex_direction: FlexDirection::Column,
                             row_gap: Val::Px(6.0),
                             padding: UiRect::all(Val::Px(10.0)),
-                            border: UiRect::all(Val::Px(2.0)),
+                            border: UiRect::all(Val::Px(1.0)),
                             border_radius: BorderRadius::all(Val::Px(12.0)),
                             overflow: Overflow::clip(),
                             ..default()
                         },
-                        BackgroundColor(Color::srgba(0.075, 0.125, 0.155, 0.90)),
-                        ink::bevel(false),
+                        BackgroundColor(ink::WELL),
+                        BorderColor::all(ink::STONE),
                     ))
                     .with_children(|insp| {
-                        insp.spawn((SettingsInspectorTitle, txt_bundle("Display Mode", 14.0, ink::JADE)));
+                        insp.spawn((SettingsInspectorTitle, txt_bundle("Display Mode", 14.0, ink::MOSS)));
                         insp.spawn((
                             SettingsInspectorImpact,
-                            txt_bundle("GPU: Low | CPU: Low | VRAM: Low", 11.5, Color::srgb(0.95, 0.80, 0.44)),
+                            txt_bundle("GPU: Low | CPU: Low | VRAM: Low", 11.5, ink::WALNUT),
                         ));
-                        insp.spawn((SettingsInspectorDesc, txt_bundle("", 12.0, ink::PORCELAIN)));
+                        insp.spawn((SettingsInspectorDesc, txt_bundle("", 12.0, ink::INK)));
 
                         let swatch_strip = Node {
                             width: Val::Percent(100.0),
@@ -921,6 +977,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                         // Luma 3-swatch chart
                         insp.spawn((
                             SettingsAccessNode,
+                            InspectorFor(SettingsTab::Display),
                             acc_node(Role::GenericContainer, "Brightness Reference"),
                             swatch_strip.clone(),
                             BackgroundColor(Color::srgb(0.03, 0.04, 0.04)),
@@ -946,6 +1003,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                         // Colorblind 4-swatch chart
                         insp.spawn((
                             SettingsAccessNode,
+                            InspectorFor(SettingsTab::Accessibility),
                             acc_node(Role::GenericContainer, "Palette Preview"),
                             swatch_strip,
                             BackgroundColor(Color::srgb(0.05, 0.08, 0.09)),
@@ -964,12 +1022,13 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                                         border_radius: BorderRadius::all(Val::Px(3.0)),
                                         ..default()
                                     },
-                                    BackgroundColor(ink::JADE),
+                                    BackgroundColor(ink::MOSS),
                                 ));
                             }
                         });
                         // Live Subtitle Card Preview
                         insp.spawn((
+                            InspectorFor(SettingsTab::Interface),
                             SettingsSubPreviewBox,
                             SettingsAccessNode,
                             acc_node(Role::GenericContainer, "Subtitle Preview"),
@@ -984,15 +1043,16 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                             border,
                         ))
                         .with_children(|p| {
-                            p.spawn((SettingsSubPreviewText, txt_bundle("", 11.5, ink::PORCELAIN)));
+                            p.spawn((SettingsSubPreviewText, txt_bundle("", 11.5, ink::INK)));
                         });
                         insp.spawn((
+                            InspectorFor(SettingsTab::Graphics),
                             SettingsInspectorHardware,
                             SettingsAccessNode,
                             acc_node(Role::GenericContainer, "Hardware Info"),
                             Text::new(""),
                             TextFont::from_font_size(10.5),
-                            TextColor(Color::srgb(0.66, 0.76, 0.76)),
+                            TextColor(ink::WALNUT),
                         ));
                     });
             });
@@ -1019,9 +1079,9 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                 footer.spawn((
                     SettingsLegendText,
                     txt_bundle(
-                        "Q/E Tabs | Arrows/WASD Nav & Adjust | Enter Select | Esc Back",
+                        "Q/E  Tabs    Wheel  Scroll    Arrows  Adjust    Enter  Select    Esc  Back",
                         12.0,
-                        Color::srgb(0.15, 0.22, 0.22),
+                        ink::WALNUT,
                     ),
                 ));
                 footer
@@ -1080,7 +1140,7 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                     align_items: AlignItems::Center,
                     ..default()
                 },
-                BackgroundColor(Color::srgba(0.03, 0.06, 0.09, 0.78)),
+                BackgroundColor(Color::srgba_u8(46, 35, 26, 128)),
                 GlobalZIndex(125),
             ))
             .with_children(|overlay| {
@@ -1101,12 +1161,12 @@ pub(super) fn mount(panel: &mut ChildSpawner) {
                             row_gap: Val::Px(10.0),
                             ..default()
                         },
-                        BackgroundColor(ink::GLASS),
-                        ink::bevel(true),
+                        BackgroundColor(ink::PAPER),
+                        BorderColor::all(ink::STONE),
                     ))
                     .with_children(|dialog| {
-                        dialog.spawn((SettingsModalTitle, SettingsModalNode, txt_bundle("Confirm", 15.0, ink::JADE)));
-                        dialog.spawn((SettingsModalBody, SettingsModalNode, txt_bundle("", 12.5, ink::PORCELAIN)));
+                        dialog.spawn((SettingsModalTitle, SettingsModalNode, txt_bundle("Confirm", 15.0, ink::MOSS)));
+                        dialog.spawn((SettingsModalBody, SettingsModalNode, txt_bundle("", 12.5, ink::INK)));
                         dialog
                             .spawn((
                                 SettingsModalNode,
@@ -1160,8 +1220,7 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
             width: Val::Percent(100.0),
             min_height: Val::Px(36.0),
             padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
-            border: UiRect::all(Val::Px(2.0)),
-            border_radius: BorderRadius::all(Val::Px(8.0)),
+            border: UiRect::bottom(Val::Px(1.0)),
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Wrap,
             justify_content: JustifyContent::SpaceBetween,
@@ -1172,7 +1231,7 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
             ..default()
         },
         BackgroundColor(ink::WELL),
-        BorderColor::all(Color::srgba(0.25, 0.38, 0.40, 0.45)),
+        BorderColor::all(ink::STONE),
     ))
     .with_children(|row| {
         row.spawn((
@@ -1182,12 +1241,8 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
             Node { flex_shrink: 1.0, ..row_inline(6.0, false) },
         ))
         .with_children(|left| {
-            left.spawn((SettingsRowLabel(idx), SettingsRowMember(idx), txt_bundle("", 12.5, ink::PORCELAIN)));
-            left.spawn((
-                SettingsRowBadge(idx),
-                SettingsRowMember(idx),
-                txt_bundle("", 10.0, Color::srgb(0.95, 0.78, 0.42)),
-            ));
+            left.spawn((SettingsRowLabel(idx), SettingsRowMember(idx), txt_bundle("", 14.0, ink::INK)));
+            left.spawn((SettingsRowBadge(idx), SettingsRowMember(idx), txt_bundle("", 10.0, ink::WALNUT)));
         });
 
         row.spawn((
@@ -1217,7 +1272,7 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                                 (SettingsRowValueText(idx), SettingsRowMember(idx)),
                                 acc_node(Role::Button, a11y_lbl),
                                 26.0,
-                                ink::GLASS,
+                                ink::PAPER,
                                 (txt, 12.0),
                             );
                         } else {
@@ -1227,7 +1282,7 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                                 SettingsRowMember(idx),
                                 acc_node(Role::Button, a11y_lbl),
                                 26.0,
-                                ink::GLASS,
+                                ink::PAPER,
                                 (txt, 12.0),
                             );
                         }
@@ -1241,7 +1296,7 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                     SettingsRowMember(idx),
                     SettingsAccessNode,
                     acc_node(Role::GenericContainer, ""),
-                    row_inline(6.0, true),
+                    row_inline(12.0, true),
                 ))
                 .with_children(|wrap| {
                     wrap.spawn((
@@ -1251,7 +1306,7 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                         TextLayout::no_wrap().with_justify(Justify::Right),
                         Text::new(""),
                         TextFont::from_font_size(12.0),
-                        TextColor(ink::PORCELAIN),
+                        TextColor(ink::INK),
                         Pickable::IGNORE,
                     ));
                     wrap.spawn((
@@ -1262,26 +1317,50 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                         FocusPolicy::Block,
                         acc_node(Role::Slider, "Slider"),
                         Node {
-                            width: Val::Px(116.0),
-                            height: Val::Px(14.0),
-                            border: UiRect::all(Val::Px(1.5)),
-                            border_radius: BorderRadius::all(Val::Px(7.0)),
-                            overflow: Overflow::clip(),
+                            width: px(126),
+                            height: px(26),
+                            margin: UiRect::right(px(4)),
+                            align_items: AlignItems::Center,
                             ..default()
                         },
-                        BackgroundColor(Color::srgb(0.05, 0.09, 0.11)),
-                        BorderColor::all(Color::srgb(0.35, 0.50, 0.50)),
                     ))
                     .with_children(|track| {
-                        track.spawn((
-                            SettingsSliderFill(idx),
-                            SettingsRowMember(idx),
-                            SettingsAccessNode,
-                            acc_node(Role::GenericContainer, ""),
-                            Node { width: Val::Percent(50.0), height: Val::Percent(100.0), ..default() },
-                            BackgroundColor(ink::JADE),
-                            Pickable::IGNORE,
-                        ));
+                        // Keep the whole row-height hit target. Only the painted rail
+                        // is thin, and the thumb never intercepts drag events.
+                        track
+                            .spawn((
+                                Node { width: percent(100), height: px(8), ..ink::border(1., 4.) },
+                                BackgroundColor(ink::WELL),
+                                BorderColor::all(ink::WALNUT),
+                                ink::decoration(),
+                            ))
+                            .with_children(|rail| {
+                                rail.spawn((
+                                    SettingsSliderFill(idx),
+                                    Node {
+                                        width: percent(50),
+                                        height: percent(100),
+                                        align_items: AlignItems::Center,
+                                        ..ink::border(0., 4.)
+                                    },
+                                    BackgroundColor(ink::SAGE),
+                                    ink::decoration(),
+                                ))
+                                .with_children(|fill| {
+                                    fill.spawn((
+                                        Node {
+                                            position_type: PositionType::Absolute,
+                                            right: px(-7),
+                                            width: px(14),
+                                            height: px(14),
+                                            ..ink::border(1.5, 7.)
+                                        },
+                                        BackgroundColor(ink::PAPER),
+                                        BorderColor::all(ink::WALNUT),
+                                        ink::decoration(),
+                                    ));
+                                });
+                            });
                     });
                     wrap.spawn((
                         SettingsRowMuteBtn(idx),
@@ -1291,15 +1370,11 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                         FocusPolicy::Block,
                         acc_node(Role::Switch, "Mute Bus"),
                         Node { width: Val::Px(66.0), ..btn_node(24.0) },
-                        BackgroundColor(ink::GLASS),
-                        ink::bevel(true),
+                        BackgroundColor(ink::PAPER),
+                        BorderColor::all(ink::STONE),
                     ))
                     .with_children(|b| {
-                        b.spawn((
-                            SettingsRowMuteText(idx),
-                            SettingsRowMember(idx),
-                            txt_bundle("Mute", 10.5, ink::PORCELAIN),
-                        ));
+                        b.spawn((SettingsRowMuteText(idx), SettingsRowMember(idx), txt_bundle("Mute", 12.0, ink::INK)));
                     });
                 });
 
@@ -1322,7 +1397,7 @@ fn spawn_setting_row(list: &mut ChildSpawner, idx: usize) {
                             (SettingsRowBindText { index: idx, slot }, SettingsRowMember(idx)),
                             acc_node(Role::Button, a11y_lbl),
                             24.0,
-                            ink::GLASS,
+                            ink::PAPER,
                             (txt, 11.0),
                         );
                     }
@@ -1701,6 +1776,7 @@ pub(super) fn handle_input(world: &mut World) {
         discard_settings_input(world);
         let mut ui = world.resource_mut::<SettingsUiState>();
         ui.dragging_slider = None;
+        ui.scroll_drag = None;
         ui.capture_back_pad = None;
         ui.capture_back_hold_secs = 0.0;
         ui.gp_repeat_timer = 0.0;
@@ -1951,6 +2027,7 @@ pub(super) fn handle_input(world: &mut World) {
             ui.selected_footer = index;
             ui.focus_zone = FocusZone::Footer;
             ui.dragging_slider = None;
+            ui.scroll_drag = None;
             trigger_footer(action, &mut settings, &mut ui, &mut audio, &mut exit_to_main);
         } else if let Some((tab, click)) = tab_request {
             ui.select_tab(tab);
@@ -1960,6 +2037,19 @@ pub(super) fn handle_input(world: &mut World) {
                 }
             }
         } else {
+            if let Some((_, view, _)) = measured {
+                let height = view.size().y * units;
+                let (length, _) = scroll_geometry(height, max_scroll, original_scroll);
+                let travel = height - 16. - length;
+                if pressed_control::<SettingsScrollThumb>(world, left_pressed).is_some() {
+                    ui.scroll_drag = cursor.map(|p| (p.y, original_scroll));
+                }
+                if let (Some((start, scroll)), Some(p)) = (ui.scroll_drag, cursor) {
+                    if travel > 0. && (left_down || left_released) {
+                        ui.scroll_y = (scroll + (p.y - start) * units * max_scroll / travel).clamp(0., max_scroll);
+                    }
+                }
+            }
             // Slider drag
             if let Some(idx) = slider_pressed_row {
                 if let Some(&id) = current_rows.get(idx) {
@@ -1989,6 +2079,7 @@ pub(super) fn handle_input(world: &mut World) {
             }
             if !left_down {
                 ui.dragging_slider = None;
+                ui.scroll_drag = None;
             }
             if wheel_lines.abs() > 0.1 && ui.dragging_slider.is_none() {
                 ui.scroll_y = (ui.scroll_y - wheel_lines).clamp(0.0, max_scroll);
@@ -2118,6 +2209,7 @@ fn handle_modal_input(
     dt: f32,
 ) {
     ui.dragging_slider = None;
+    ui.scroll_drag = None;
     let mut close_modal = false;
     let modal_acc_focus = acc_reqs.iter().find_map(|&(t, a, _)| {
         (a == AccessibleAction::Focus).then(|| requested_control::<SettingsModalBtn>(world, t).map(|b| b.0)).flatten()
@@ -2616,7 +2708,7 @@ fn modal_view(
     match modal {
         SettingsModal::UnsavedChanges { selected } => (
             "Unsaved Changes",
-            "You have unapplied settings changes. Apply before leaving?".into(),
+            "Apply your changes before leaving?".into(),
             [Some("Apply Changes"), Some("Discard"), Some("Cancel")],
             selected,
         ),
@@ -2639,7 +2731,7 @@ fn modal_view(
         ),
         SettingsModal::ConfirmResetAll { selected } => (
             "Reset All Settings?",
-            "Restore every setting across all 8 tabs to hardware defaults?".into(),
+            "Restore the defaults for all tabs?".into(),
             [Some("Reset All"), Some("Cancel"), None],
             selected,
         ),
@@ -2775,6 +2867,7 @@ pub(super) fn sync_and_adapt(world: &mut World, viewport: Vec2) {
     }
 
     world.remove_resource::<SettingsHidden>();
+    sync_scroll_thumb(world);
     let hovered_button = world
         .query_filtered::<(Entity, &UiPointer), Or<(With<SettingsTabBtn>, With<SettingsFooterBtn>)>>()
         .iter(world)
@@ -2916,6 +3009,9 @@ fn sync_open_settings(
                 node.set_label(lbl);
                 if m.kind == ControlKind::Toggle && sb.dir == 0 {
                     node.set_toggled(if val_str == "On" { Toggled::True } else { Toggled::False });
+                } else {
+                    // A pooled toggle can become a stepper or action after changing tabs.
+                    node.clear_toggled();
                 }
             } else if slider_opt.is_some() {
                 if !matches!(m.kind, ControlKind::Slider | ControlKind::AudioBus) {
@@ -2967,7 +3063,7 @@ fn sync_open_settings(
         32.0
     };
     ui.last_panel_size =
-        Vec2::new((viewport.x - 24.0).clamp(288.0, 1060.0), (viewport.y - bottom - 24.0).clamp(184.0, 640.0));
+        Vec2::new((viewport.x - 24.0).clamp(288.0, 940.0), (viewport.y - bottom - 24.0).clamp(184.0, 640.0));
 
     for (mut node, split_opt, insp_opt, scroll_opt, legend_opt) in
         world
@@ -2995,17 +3091,17 @@ fn sync_open_settings(
                 node.max_height = Val::Px(if tiny { 64.0 } else { 96.0 });
                 node.padding = UiRect::all(Val::Px(if tiny { 4.0 } else { 6.0 }));
             } else {
-                node.flex_basis = Val::Percent(36.0);
+                node.flex_basis = Val::Percent(31.0);
                 node.flex_grow = 1.0;
                 node.max_height = Val::Auto;
                 node.padding = UiRect::all(Val::Px(10.0));
             }
         } else if scroll_opt.is_some() {
-            node.flex_basis = if compact { Val::Auto } else { Val::Percent(64.0) };
+            node.flex_basis = if compact { Val::Auto } else { Val::Percent(69.0) };
         } else if legend_opt.is_some() {
             set_display_if_changed(
                 &mut node,
-                if viewport.x < 480.0 || viewport.y < 300.0 { Display::None } else { Display::Flex },
+                if viewport.x < 480.0 || viewport.y < 380.0 { Display::None } else { Display::Flex },
             );
         }
     }
@@ -3013,26 +3109,37 @@ fn sync_open_settings(
         sp.0.y = ui.scroll_y;
     }
 
+    for mut node in world.query_filtered::<&mut Node, With<SettingsHeading>>().iter_mut(world) {
+        set_display_if_changed(&mut node, if compact { Display::None } else { Display::Flex });
+    }
+
     // 3. Tabs & Banner
-    let focus_border = if high_contrast { Color::WHITE } else { ink::JADE };
+    let focus_border = if high_contrast { ink::INK } else { ink::WALNUT };
     for (btn, int, mut node, mut bg, mut border) in world
         .query::<(&SettingsTabBtn, &UiPointer, &mut Node, &mut BackgroundColor, &mut BorderColor)>()
         .iter_mut(world)
     {
-        node.height = Val::Px(if tiny { 20.0 } else { 28.0 });
+        node.height = Val::Px(if tiny {
+            20.0
+        } else if compact {
+            28.0
+        } else {
+            32.0
+        });
+        node.flex_grow = if compact { 0. } else { 1. };
         node.padding = UiRect::axes(Val::Px(if tiny { 4.0 } else { 8.0 }), Val::Px(if tiny { 1.0 } else { 3.0 }));
         let active_tab = btn.0 == ui.tab;
         bg.set_if_neq(BackgroundColor(if active_tab {
-            Color::srgb(0.10, 0.34, 0.31)
+            ink::GOLD
         } else if *int == UiPointer::Hovered {
-            Color::srgb(0.16, 0.28, 0.30)
+            ink::HOVER
         } else {
             ink::WELL
         }));
-        border.set_if_neq(if active_tab { BorderColor::all(focus_border) } else { ink::bevel(true) });
+        border.set_if_neq(BorderColor::all(if active_tab { focus_border } else { ink::STONE }));
     }
     for mut font in world.query_filtered::<&mut TextFont, With<SettingsTabBtnLabel>>().iter_mut(world) {
-        font.font_size = bevy::text::FontSize::Px(if tiny { 9.5 } else { 11.5 * text_scale });
+        font.font_size = bevy::text::FontSize::Px(if tiny { 9.5 } else { 13.5 * text_scale });
     }
 
     let save_err = settings_opt.and_then(|s| s.save_error_notice.as_deref());
@@ -3073,21 +3180,21 @@ fn sync_open_settings(
         }
         let focused = ui.focus_zone == FocusZone::Rows && ui.selected_row == row.0;
         bg.set_if_neq(BackgroundColor(if focused {
-            Color::srgb(0.14, 0.24, 0.28)
+            ink::HOVER
         } else if *int != UiPointer::None {
-            Color::srgb(0.11, 0.19, 0.22)
-        } else {
             ink::WELL
+        } else {
+            Color::NONE
         }));
-        border.set_if_neq(BorderColor::all(if focused { focus_border } else { Color::srgba(0.28, 0.40, 0.42, 0.45) }));
+        border.set_if_neq(BorderColor::all(if focused { focus_border } else { ink::STONE }));
     }
     for (lbl, mut text, mut font, mut color) in
         world.query::<(&SettingsRowLabel, &mut Text, &mut TextFont, &mut TextColor)>().iter_mut(world)
     {
         if let Some(&sid) = rows.get(lbl.0) {
             set_text_if_changed(&mut text, meta(sid).title);
-            font.font_size = bevy::text::FontSize::Px(if tiny { 10.5 } else { 12.5 * text_scale });
-            color.set_if_neq(TextColor(if high_contrast { Color::WHITE } else { ink::PORCELAIN }));
+            font.font_size = bevy::text::FontSize::Px(if tiny { 10.5 } else { 14.0 * text_scale });
+            color.set_if_neq(TextColor(if high_contrast { Color::BLACK } else { ink::INK }));
         }
     }
     for (badge, mut text, mut color) in world.query::<(&SettingsRowBadge, &mut Text, &mut TextColor)>().iter_mut(world)
@@ -3130,7 +3237,7 @@ fn sync_open_settings(
         if let Some(&sid) = rows.get(vt.0) {
             let lbl = settings_opt.map_or_else(String::new, |s| value_label(s, sid));
             set_text_if_changed(&mut text, &lbl);
-            color.set_if_neq(TextColor(if lbl == "On" { ink::JADE } else { ink::PORCELAIN }));
+            color.set_if_neq(TextColor(if lbl == "On" { ink::MOSS } else { ink::INK }));
         }
     }
     for (sw, mut n) in world.query::<(&SettingsRowSliderWrap, &mut Node)>().iter_mut(world) {
@@ -3163,7 +3270,7 @@ fn sync_open_settings(
         if let Some(&sid) = rows.get(mt.0) {
             let muted = audio_bus_muted(active, sid).unwrap_or(false);
             set_text_if_changed(&mut text, if muted { "Unmute" } else { "Mute" });
-            color.set_if_neq(TextColor(if muted { Color::srgb(0.96, 0.50, 0.42) } else { ink::PORCELAIN }));
+            color.set_if_neq(TextColor(if muted { ink::RUST } else { ink::INK }));
         }
     }
     for (bw, mut n) in world.query::<(&SettingsRowBindWrap, &mut Node)>().iter_mut(world) {
@@ -3188,7 +3295,7 @@ fn sync_open_settings(
                 && ((k == ControlKind::Keybind && ui.sub_slot == bb.slot)
                     || (k == ControlKind::GamepadBind
                         && ((bb.slot == 0 && ui.sub_slot != 2) || (bb.slot == 2 && ui.sub_slot == 2))));
-            border.set_if_neq(if sub_focused { BorderColor::all(ink::JADE) } else { ink::bevel(true) });
+            border.set_if_neq(if sub_focused { BorderColor::all(ink::MOSS) } else { BorderColor::all(ink::STONE) });
         }
     }
     let prompt_style = settings_opt.map_or(ControllerPromptStyle::Xbox, PlayerSettingsState::effective_prompt_style);
@@ -3216,21 +3323,44 @@ fn sync_open_settings(
         }
     }
 
+    // The performance estimate only applies to graphics and display controls.
+    for mut node in world.query_filtered::<&mut Node, With<SettingsInspectorImpact>>().iter_mut(world) {
+        set_display_if_changed(
+            &mut node,
+            if matches!(ui.tab, SettingsTab::Graphics | SettingsTab::Display) && !compact {
+                Display::Flex
+            } else {
+                Display::None
+            },
+        );
+    }
+
     // 5. Inspector, Calibration Swatches, Subtitle Preview & Hardware
+    // Keep the relevant preview next to the selected setting. Hide hardware
+    // information and calibration strips on unrelated pages.
+    for (scope, mut node, mut access) in
+        world.query::<(&InspectorFor, &mut Node, &mut AccessibilityNode)>().iter_mut(world)
+    {
+        let shown = scope.0 == ui.tab && !compact;
+        set_display_if_changed(&mut node, if shown { Display::Flex } else { Display::None });
+        if !shown {
+            access.set_hidden();
+        }
+    }
     let inspect_id = rows.get(ui.hovered_row.unwrap_or(ui.selected_row)).copied().unwrap_or(SettingId::DisplayMode);
     let im = meta(inspect_id);
     for (mut t, mut f) in
         world.query_filtered::<(&mut Text, &mut TextFont), With<SettingsInspectorTitle>>().iter_mut(world)
     {
-        set_text_if_changed(&mut t, &format!("{}  [{}]", im.title, im.apply_mode.label()));
-        f.font_size = bevy::text::FontSize::Px(if tiny { 11.0 } else { 13.5 * text_scale });
+        set_text_if_changed(&mut t, &format!("{}   ·   {}", im.title, im.apply_mode.label()));
+        f.font_size = bevy::text::FontSize::Px(if tiny { 11.0 } else { 16.0 * text_scale });
     }
     for (mut t, mut c) in
         world.query_filtered::<(&mut Text, &mut TextColor), With<SettingsInspectorImpact>>().iter_mut(world)
     {
         set_text_if_changed(
             &mut t,
-            &format!("Impact — GPU: {} | CPU: {} | VRAM: {}", im.gpu.short(), im.cpu.short(), im.vram.short()),
+            &format!("GPU  {}      CPU  {}      VRAM  {}", im.gpu.short(), im.cpu.short(), im.vram.short()),
         );
         c.set_if_neq(TextColor(im.apply_mode.color()));
     }
@@ -3238,7 +3368,7 @@ fn sync_open_settings(
         world.query_filtered::<(&mut Text, &mut TextFont), With<SettingsInspectorDesc>>().iter_mut(world)
     {
         set_text_if_changed(&mut t, im.description);
-        f.font_size = bevy::text::FontSize::Px(if tiny { 9.5 } else { 11.5 * text_scale });
+        f.font_size = bevy::text::FontSize::Px(if tiny { 9.5 } else { 13.5 * text_scale });
     }
     let bright_offset = ((f32::from(active.display.brightness_percent) - 50.0) / 50.0) * 0.14;
     for (sw, mut bg) in world.query::<(&SettingsCalibSwatch, &mut BackgroundColor)>().iter_mut(world) {
@@ -3299,7 +3429,7 @@ fn sync_open_settings(
         } else if tiny {
             "Q/E Tabs | Enter Act | Esc Back".into()
         } else {
-            "Q/E Tabs | Arrows/WASD Nav & Adjust | Enter Select | Esc Back".into()
+            "Q/E  Tabs    Wheel  Scroll    Arrows  Adjust    Enter  Select    Esc  Back".into()
         };
         set_text_if_changed(&mut leg, &next);
     }
@@ -3311,13 +3441,13 @@ fn sync_open_settings(
         node.padding = UiRect::axes(Val::Px(if tiny { 5.0 } else { 8.0 }), Val::Px(if tiny { 1.0 } else { 3.0 }));
         let focused = ui.focus_zone == FocusZone::Footer && ui.selected_footer == fbtn.1;
         bg.set_if_neq(BackgroundColor(if fbtn.0 == FooterAction::Apply && dirty {
-            Color::srgb(0.18, 0.42, 0.36)
+            ink::GOLD
         } else if *int == UiPointer::Hovered || focused {
-            Color::srgb(0.16, 0.27, 0.30)
+            ink::HOVER
         } else {
             ink::WELL
         }));
-        border.set_if_neq(BorderColor::all(if focused { focus_border } else { Color::srgb(0.32, 0.46, 0.46) }));
+        border.set_if_neq(BorderColor::all(if focused { focus_border } else { ink::STONE }));
     }
     for (lbl, mut text, mut font) in
         world.query::<(&SettingsFooterBtnLabel, &mut Text, &mut TextFont)>().iter_mut(world)
@@ -3337,7 +3467,7 @@ fn sync_open_settings(
                 FooterAction::Back => "Back",
             },
         );
-        font.font_size = bevy::text::FontSize::Px(if tiny { 10.0 } else { 12.5 * text_scale });
+        font.font_size = bevy::text::FontSize::Px(if tiny { 10.0 } else { 14.0 * text_scale });
     }
     for mut node in world.query_filtered::<&mut Node, With<SettingsModalOverlay>>().iter_mut(world) {
         set_display_if_changed(&mut node, if ui.active_modal.is_some() { Display::Flex } else { Display::None });
@@ -3356,12 +3486,8 @@ fn sync_open_settings(
                 &mut node,
                 if labels.get(b.0).copied().flatten().is_some() { Display::Flex } else { Display::None },
             );
-            bg.set_if_neq(BackgroundColor(if b.0 == *selected { Color::srgb(0.18, 0.36, 0.36) } else { ink::WELL }));
-            border.set_if_neq(BorderColor::all(if b.0 == *selected {
-                ink::JADE
-            } else {
-                Color::srgb(0.35, 0.45, 0.45)
-            }));
+            bg.set_if_neq(BackgroundColor(if b.0 == *selected { ink::GOLD } else { ink::WELL }));
+            border.set_if_neq(BorderColor::all(if b.0 == *selected { ink::MOSS } else { ink::STONE }));
         }
         for (bl, mut t) in world.query::<(&SettingsModalBtnLabel, &mut Text)>().iter_mut(world) {
             if let Some(lbl) = labels.get(bl.0).copied().flatten() {
@@ -3562,6 +3688,81 @@ mod tests {
         w.query::<&mut Window>().single_mut(w).unwrap().resolution.set(680.0, 420.0);
         w.run_system_cached(adapt_layout).unwrap();
         assert_eq!(w.get::<Node>(panel).unwrap().width, Val::Px(656.0));
+    }
+
+    #[test]
+    fn scroll_thumb_follows_measured_content_including_wrapped_rows() {
+        let (length, start) = scroll_geometry(300., 900., 0.);
+        let (_, last) = scroll_geometry(300., 900., 900.);
+        assert_eq!(start, 8.);
+        assert_eq!(last + length, 292.);
+        assert_eq!(scroll_geometry(300., 900., 450.).1, (start + last) * 0.5);
+        assert_eq!(scroll_geometry(300., 0., 0.), (284., 8.));
+        assert_eq!(scroll_geometry(0., 0., 0.), (0., 8.));
+    }
+
+    #[test]
+    fn switching_tabs_refreshes_the_pooled_controls_and_only_shows_relevant_previews() {
+        let dir = TempDir::new("tab-pool");
+        let mut app = settings_test_app(&dir.0);
+        for tab in SettingsTab::ALL.into_iter().chain([SettingsTab::Display]) {
+            let w = app.world_mut();
+            w.resource_mut::<SettingsUiState>().select_tab(tab);
+            sync_and_adapt(w, Vec2::new(1280., 720.));
+            let rows = rows_for_tab(tab);
+            let mut count = 0;
+            for (button, access) in w.query::<(&SettingsRowStepBtn, &AccessibilityNode)>().iter(w) {
+                let kind = rows.get(button.index).map(|id| meta(*id).kind);
+                let visible = kind.is_some_and(|k| show_step_button(k, button.dir));
+                assert_eq!(!access.is_hidden(), visible);
+                if visible {
+                    assert_eq!(access.toggled().is_some(), kind == Some(ControlKind::Toggle));
+                    count += 1;
+                }
+            }
+            assert_eq!(
+                count,
+                rows.iter()
+                    .map(|id| match meta(*id).kind {
+                        ControlKind::Stepper => 3usize,
+                        ControlKind::Toggle | ControlKind::Action => 1,
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+            );
+            for (scope, node, access) in w.query::<(&InspectorFor, &Node, &AccessibilityNode)>().iter(w) {
+                assert_eq!(node.display != Display::None, scope.0 == tab);
+                assert_eq!(access.is_hidden(), scope.0 != tab);
+            }
+        }
+    }
+
+    #[test]
+    fn applied_setting_values_survive_reopening_each_tab() {
+        let dir = TempDir::new("apply-and-reopen");
+        for tab in SettingsTab::ALL {
+            for &id in rows_for_tab(tab) {
+                if matches!(meta(id).kind, ControlKind::Keybind | ControlKind::GamepadBind | ControlKind::Action) {
+                    continue;
+                }
+                let mut state = test_settings_state(&dir.0);
+                let mut ui = SettingsUiState::default();
+                ui.select_tab(tab);
+                adjust_setting(&mut state, &mut ui, id, 1, &mut None);
+                if !state.is_dirty() {
+                    adjust_setting(&mut state, &mut ui, id, -1, &mut None);
+                }
+                let changed = value_label(&state, id);
+                if state.apply_draft().unwrap() {
+                    state.confirm_display_changes().unwrap();
+                }
+                let (loaded, notice) =
+                    PlayerSettings::load_or_recover(&state.path, None, None, None, state.default_profile);
+                assert!(notice.is_none(), "{id:?}: {notice:?}");
+                state.draft = loaded;
+                assert_eq!(value_label(&state, id), changed, "{tab:?} {id:?}");
+            }
+        }
     }
 
     #[test]

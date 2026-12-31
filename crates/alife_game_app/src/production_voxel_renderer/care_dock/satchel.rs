@@ -324,7 +324,7 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
             .id();
         world.spawn((NameOf(i), ChildOf(text), skin::text("", 14.), TextLayout::no_wrap()));
         let detail = world.spawn((Info(i), ChildOf(text), skin::text("", 12.), TextLayout::no_wrap())).id();
-        world.entity_mut(detail).insert(TextColor(Color::srgb_u8(219, 179, 140)));
+        world.entity_mut(detail).insert(TextColor(skin::BRONZE));
         let samples = world.spawn((ChildOf(text), skin::decoration(), Node { column_gap: px(2), ..default() })).id();
         for j in 0..3 {
             world.spawn((
@@ -338,7 +338,7 @@ pub(super) fn spawn(world: &mut World, root: Entity) {
     }
     world.spawn((Empty, ChildOf(panel), skin::text(INTRO, 14.)));
     let hint = world.spawn((Hint, ChildOf(panel), skin::text(EMPTY, 13.))).id();
-    world.entity_mut(hint).insert(TextColor(Color::srgb_u8(223, 184, 146)));
+    world.entity_mut(hint).insert(TextColor(skin::BRONZE));
 }
 
 // Only a successful take reaches here. A held fruit cannot pass orchard_offering

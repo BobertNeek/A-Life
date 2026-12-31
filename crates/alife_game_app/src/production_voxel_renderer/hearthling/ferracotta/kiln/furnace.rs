@@ -1,6 +1,6 @@
 //! Isolated turntable. The kiln, lighting and moving ball are rendered in 3D.
 use super::*;
-use crate::production_voxel_renderer::ui_kit::a11y;
+use crate::production_voxel_renderer::{parchment as paper, ui_kit::a11y};
 use bevy::{
     a11y::{AccessibilityNode, ActionRequest},
     camera::{
@@ -627,16 +627,16 @@ fn setup(world: &mut World) -> View {
                 row_gap: px(9),
                 ..default()
             },
-            BackgroundColor(bg),
+            BackgroundColor(paper::PAPER.with_alpha(1.0)),
             FocusPolicy::Block,
             GlobalZIndex(30000),
         ))
         .id();
-    let cream = Color::srgb_u8(255, 237, 201);
+    let heading = paper::INK;
     world.spawn((
         Text::new("Kiln"),
         TextFont::from(fonts.bold.clone()).with_font_size(26.),
-        TextColor(cream),
+        TextColor(heading),
         ChildOf(ui),
     ));
     world.spawn((
@@ -644,7 +644,7 @@ fn setup(world: &mut World) -> View {
         ImageNode::new(image),
         ChildOf(ui),
     ));
-    let label = mount_controls(world, ui, &fonts, cream, bg);
+    let label = mount_controls(world, ui, &fonts, heading, paper::WELL);
     View { root, ui, camera, oven, disk, shot: default(), ball, lamp, label, shown: None, sparks }
 }
 
@@ -660,7 +660,7 @@ const BUTTONS: [(Control, &str, f32); 8] = [
     (Control::Close, "Close", 63.),
 ];
 
-fn mount_controls(world: &mut World, ui: Entity, fonts: &StudioFonts, cream: Color, bg: Color) -> Entity {
+fn mount_controls(world: &mut World, ui: Entity, fonts: &StudioFonts, heading: Color, bg: Color) -> Entity {
     let panel = world
         .spawn((
             Node {
@@ -684,7 +684,7 @@ fn mount_controls(world: &mut World, ui: Entity, fonts: &StudioFonts, cream: Col
             TextLayout::justify(Justify::Center),
             Node { max_width: percent(100), ..default() },
             TextFont::from(fonts.regular.clone()).with_font_size(16.),
-            TextColor(cream),
+            TextColor(heading),
             ChildOf(panel),
         ))
         .id();
@@ -706,7 +706,7 @@ fn mount_controls(world: &mut World, ui: Entity, fonts: &StudioFonts, cream: Col
                     justify_content: JustifyContent::Center,
                     ..default()
                 },
-                BorderColor::all(cream),
+                BorderColor::all(paper::WALNUT),
                 BackgroundColor(bg),
                 ChildOf(row),
             ))
@@ -715,7 +715,7 @@ fn mount_controls(world: &mut World, ui: Entity, fonts: &StudioFonts, cream: Col
             ButtonText(action),
             Text::new(text),
             TextFont::from(fonts.bold.clone()).with_font_size(if width < 50. { 25. } else { 16. }),
-            TextColor(cream),
+            TextColor(heading),
             bevy::picking::Pickable::IGNORE,
             ChildOf(btn),
         ));
@@ -829,13 +829,13 @@ fn sync_controls(world: &mut World, screen: &Screen, status: Entity) {
         }
         let hot = enabled && *hover != UiPointer::None;
         bg.0 = if hot {
-            Color::srgb_u8(151, 70, 29)
+            paper::GOLD
         } else if enabled && matches!(control, Control::Fire | Control::Load) {
-            Color::srgb_u8(123, 49, 20)
+            paper::HOVER
         } else {
-            Color::srgb_u8(47, 33, 32)
+            paper::WELL
         };
-        *border = BorderColor::all(if enabled { Color::srgb_u8(222, 144, 79) } else { Color::srgb_u8(71, 51, 47) });
+        *border = BorderColor::all(if enabled { paper::WALNUT } else { paper::STONE });
     }
     // Leave the buttons in place between steps so a second click on
     // Load can never land on Unload or Fire as the view changes.
@@ -843,7 +843,7 @@ fn sync_controls(world: &mut World, screen: &Screen, status: Entity) {
         if firing && button.0 == Control::Close && text.0 != "Skip" {
             text.0 = "Skip".into();
         }
-        let ink = if screen.enabled(button.0) { Color::srgb_u8(255, 237, 201) } else { Color::srgb_u8(161, 143, 128) };
+        let ink = if screen.enabled(button.0) { paper::INK } else { Color::srgb_u8(125, 106, 88) };
         color.set_if_neq(TextColor(ink));
     }
 }

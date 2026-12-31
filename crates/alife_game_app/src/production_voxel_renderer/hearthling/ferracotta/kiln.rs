@@ -336,6 +336,25 @@ fn at_station(w: &HeadlessWorld, piece: u64) -> Option<WorldEntityId> {
 pub(super) fn install(app: &mut App) {
     crate::production_voxel_renderer::shaper::install(app);
     let mut template = StudioTemplate::default();
+    // The island owns its workshop palette. Keep the kiln lighting and the
+    // artist's preview materials independent of the editor controls.
+    template.theme = bevy_ferracotta::StudioTheme {
+        text: [46, 35, 26],
+        muted: [90, 60, 40],
+        ink: [240, 222, 191],
+        panel: [251, 238, 214],
+        rim: [90, 60, 40],
+        button: [252, 242, 223],
+        recess: [231, 211, 180],
+        border: [184, 151, 112],
+        accent: [140, 75, 27],
+        highlight: [66, 36, 17],
+        active: [244, 199, 126],
+        hover: [245, 215, 169],
+        warning: [147, 51, 30],
+        glow: 0,
+        ..bevy_ferracotta::StudioTheme::kiln()
+    };
     template.rules.initial_form = Some(Form::Baby);
     template.rules.alternate_accept =
         Some(("Create ball".into(), "Make a new clay ball at this Studio. Keep the original unchanged.".into()));
