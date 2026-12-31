@@ -58,11 +58,28 @@ pub(crate) fn verify_publish_target_matches_owned_store(
     if !is_owned_store_directory(asset_root) {
         return Ok(());
     }
-    let expected = owned_world_asset_root(save_path)?;
+    // New Game publishes to .<name>.phase3-staging before the final rename.
+    let owner = save_path
+        .file_name()
+        .and_then(|name| name.to_str()?.strip_prefix('.')?.strip_suffix(".phase3-staging"))
+        .map(|name| save_path.with_file_name(name));
+    let expected = owned_world_asset_root(owner.as_deref().unwrap_or(save_path))?;
     let actual_canon = fs::canonicalize(asset_root)?;
     let err = || invalid("refusing to publish save into another world's owned asset store");
     bail_if!(actual_canon != fs::canonicalize(&expected).map_err(|_| err())?, err());
     Ok(())
+}
+
+#[test]
+fn staging_can_publish_only_to_its_own_store() {
+    let scratch = alife_storage::TemporaryDirectory::new().unwrap();
+    let root = scratch.path();
+    let init = |name| initialize_owned_world_asset_root(&root.join(name), root, &AssetManifest::empty()).unwrap();
+    let (a, b) = (init("a.json"), init("b.json"));
+    let stage = root.join(".a.json.phase3-staging");
+    verify_publish_target_matches_owned_store(&stage, &a).unwrap();
+    assert!(verify_publish_target_matches_owned_store(&stage, &b).is_err());
+    assert!(verify_publish_target_matches_owned_store(&root.join(".a.json"), &a).is_err());
 }
 
 fn init_owned_dir(target: &Path, created: bool, source: &Path, manifests: &[&AssetManifest]) -> Res<()> {

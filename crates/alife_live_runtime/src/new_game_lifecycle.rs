@@ -728,6 +728,7 @@ mod tests {
             let mut cfg = crate::AppShellLaunchConfig::from_p34_fixture_root(root)
                 .with_brain_policy(PolicyBackend::NeuralClosedLoopGpu);
             cfg.save_path = root.join("island.json");
+            cfg.asset_root = alife_runtime::resolve_save_asset_root(&cfg.save_path, root);
             let mut runtime = GpuLiveBrainRuntime::from_p34_launch(test_backend().unwrap(), &cfg).unwrap();
             let state = fingerprint(&mut runtime);
             runtime.tick().unwrap();
@@ -741,13 +742,16 @@ mod tests {
     fn verify_restart(founder: NewGameFounderSelection, tier: BrainScaleTier) {
         let scratch = alife_storage::TemporaryDirectory::new().unwrap();
         let root = scratch.path();
+        let save_path = root.join("island.json");
+        let owned =
+            alife_runtime::initialize_owned_world_asset_root(&save_path, root, &AssetManifest::empty()).unwrap();
         let NewGameStage { mut game, sensor_profile, promotion } = stage_new_game(
             CanonicalNewGameLaunchRequest {
                 world_seed: 21419,
                 population: 4,
                 disable_age_death: true,
-                save_path: root.join("island.json"),
-                asset_root: root.to_owned(),
+                save_path,
+                asset_root: owned.clone(),
                 config: gpu_new_game_config_for_tier(21419, tier),
                 assets: AssetManifest::empty(),
             },
@@ -761,7 +765,7 @@ mod tests {
         let launch = admit_staged_new_game(game, sensor_profile, promotion, false, test_backend).unwrap();
         let live = launch.runtime.world_snapshot();
         expected.replace_headless_world_snapshot(&live).unwrap();
-        expected.validate_with_asset_root(root).unwrap();
+        expected.validate_with_asset_root(&owned).unwrap();
         assert!(expected.world.disable_age_death && launch.exact_save.world == expected.world);
         assert_eq!(launch.exact_save.creatures.len(), 4);
         assert!(launch
@@ -769,7 +773,7 @@ mod tests {
             .creatures
             .iter()
             .all(|c| c.gpu_brain.as_ref().is_some_and(|b| b.exact_cognitive_state.is_some())));
-        let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(&launch.save_path, root).unwrap();
+        let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(&launch.save_path, &owned).unwrap();
         assert!(manifest.published_journal_len(&loaded).unwrap() == 0 && loaded.save == launch.exact_save);
         assert!(!staging_save_path(&launch.save_path).unwrap().exists());
 

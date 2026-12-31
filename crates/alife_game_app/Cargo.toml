@@ -111,6 +111,7 @@ bevy-app = [
     "bevy/bevy_ui_render",
     "bevy/mesh_picking",
     "bevy/png",
+    "bevy/jpeg",
     "bevy/tonemapping_luts",
     "bevy/ui_picking",
     # Use Bevy's pure-Rust zstd decoder (shared with bevy_ferracotta, no C zstd-sys build).
