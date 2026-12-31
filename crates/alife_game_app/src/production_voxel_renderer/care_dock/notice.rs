@@ -494,7 +494,7 @@ pub(super) fn spawn(world: &mut World) {
     world.spawn((
         Caption,
         Text::default(),
-        TextColor(skin::IVORY),
+        TextColor(skin::INK),
         TextFont::from_font_size(15.),
         TextLayout::justify(Justify::Center),
         label,

@@ -16,6 +16,7 @@ use bevy::{
 
 mod garden_shaper;
 mod live_shaper;
+mod menus;
 mod navigate;
 mod player;
 mod revisit;
@@ -672,6 +673,10 @@ fn checksum(value: &impl serde::Serialize) -> String {
 #[test]
 #[ignore = "Requires a fresh QUALIA_CARE_RUN, a real GPU and an isolated process. Run again with QUALIA_CARE_RELOAD=1."]
 fn care_walkthrough() {
+    run_walkthrough(walk);
+}
+
+fn run_walkthrough<T: Default + Send + Sync + 'static>(driver: fn(&mut World, Local<T>)) {
     let folder = PathBuf::from(std::env::var_os("QUALIA_CARE_RUN").expect("provide a new absolute run directory"));
     assert!(folder.is_absolute());
     let reload = std::env::var("QUALIA_CARE_RELOAD").as_deref() == Ok("1");
@@ -725,7 +730,7 @@ fn care_walkthrough() {
         .add_systems(First, send_input.before(PickingSystems::Input))
         .add_systems(
             Update,
-            walk.after(ProductionVoxelPresentationSet::Input).before(ProductionVoxelPresentationSet::LiveGpuTick),
+            driver.after(ProductionVoxelPresentationSet::Input).before(ProductionVoxelPresentationSet::LiveGpuTick),
         )
         .add_systems(Last, |mut windows: Query<&mut Window, With<PrimaryWindow>>| {
             let mut primary = windows.single_mut().unwrap();

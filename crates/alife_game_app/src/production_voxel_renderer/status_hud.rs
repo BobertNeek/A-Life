@@ -1448,7 +1448,7 @@ fn sync_panels(
             live.interface.show_status_bar,
             live.interface.show_creature_panel,
             skin::PANEL.with_alpha(skin::PANEL.alpha() * op),
-            if live.accessibility.high_contrast_mode { Color::WHITE } else { skin::BRONZE },
+            if live.accessibility.high_contrast_mode { skin::INK } else { skin::BRONZE },
         )
     } else {
         let hc = world.resource::<Fvr05ProductionUxStateResource>().settings.preferences.high_contrast;
@@ -1456,7 +1456,7 @@ fn sync_panels(
             true,
             true,
             if hc { skin::PANEL.with_alpha(1.0) } else { skin::PANEL },
-            if hc { skin::IVORY } else { skin::BRONZE },
+            if hc { skin::INK } else { skin::BRONZE },
         )
     };
 
@@ -1751,7 +1751,7 @@ pub(super) fn sync(world: &mut World) {
             if icon.image != weather_icon {
                 icon.image = weather_icon.clone();
             }
-            icon.color = if climate.is_some() { skin::IVORY } else { skin::SEAM };
+            icon.color = if climate.is_some() { skin::INK } else { skin::SEAM };
         }
         for mut badge in world.query_filtered::<&mut AccessibilityNode, With<WeatherBadge>>().iter_mut(world) {
             badge.set_label(weather);
@@ -1950,7 +1950,7 @@ pub(super) fn sync(world: &mut World) {
             }
         }
         let at_end = matches!(ctrl, Control::GuideUp | Control::GuideDown) && acc.is_disabled();
-        let bg = if at_end || (*ctrl == Control::Urgent && *i == UiPointer::None) { skin::PANEL } else { skin::button_color(*i, active) };
+        let bg = if at_end || (*ctrl == Control::Urgent && *i == UiPointer::None) { skin::PANEL } else if !active && *i == UiPointer::None && parent.is_some_and(|p| Some(p.parent()) == strip) { Color::NONE } else { skin::button_color(*i, active) };
         color.set_if_neq(BackgroundColor(bg));
         let rim = match ctrl {
             Control::Urgent => skin::CORAL,
@@ -2058,7 +2058,7 @@ pub(super) fn spawn_portrait(world: &mut World) {
         },
         RenderTarget::Image(texture.clone().into()),
         Projection::Perspective(PerspectiveProjection { fov: PORTRAIT_FOV, near: 0.08, far: 2.6, ..default() }),
-        AmbientLight { color: skin::IVORY, brightness: 720.0, ..default() },
+        AmbientLight { color: Color::srgb_u8(255, 236, 201), brightness: 720.0, ..default() },
         Msaa::Off,
     ));
     for mut icon in world.query_filtered::<&mut ImageNode, With<Portrait>>().iter_mut(world) {

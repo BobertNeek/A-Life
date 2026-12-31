@@ -22,7 +22,7 @@ pub(super) fn spawn(world: &mut World) {
                 align_items: AlignItems::Center,
                 ..skin::border(3., RADIUS)
             },
-            BorderColor::all(skin::IVORY),
+            BorderColor::all(skin::INK),
             BoxShadow::new(skin::PANEL, px(0), px(0), px(2), px(1)),
             GlobalZIndex(24),
             Visibility::Hidden,
@@ -196,7 +196,7 @@ fn paint(world: &mut World, center: Option<Vec2>, stalled: bool) {
         if let Some(center) = center {
             let p = center - Vec2::splat(RADIUS);
             t.set_if_neq(UiTransform::from_translation(bevy::ui::Val2::px(p.x, p.y)));
-            border.set_if_neq(BorderColor::all(if stalled { skin::CORAL } else { skin::IVORY }));
+            border.set_if_neq(BorderColor::all(if stalled { skin::CORAL } else { skin::INK }));
             vis.set_if_neq(Visibility::Inherited);
         } else {
             vis.set_if_neq(Visibility::Hidden);

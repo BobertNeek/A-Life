@@ -1046,7 +1046,7 @@ fn opening_tip(world: &World, heading: &str) -> Option<&'static str> {
     Some(if settings.is_some_and(|s| !s.interface.show_care_dock) {
         "Click a creature to see its needs."
     } else {
-        "Click a creature to see its needs.\nClick the apple to choose food."
+        "Select a creature. Use the apple to feed it."
     })
 }
 
@@ -1269,6 +1269,7 @@ fn spawn_ui(world: &mut World) {
             .with_children(|root| {
                 root.spawn((
                     MenuPanel(screen),
+                    super::hud_skin::shadow(),
                     accessible(Role::Dialog, title),
                     panel_node(),
                     BackgroundColor(paper::PAPER),
@@ -1282,12 +1283,7 @@ fn spawn_ui(world: &mut World) {
                             return;
                         }
                         Screen::Main => {
-                            panel.spawn((
-                                SaveHeading(screen),
-                                paper::text("Sanctuary", 20.0),
-                                Node { width: Val::Percent(100.0), ..default() },
-                                TextLayout::justify(Justify::Center),
-                            ));
+                            paper::heading(panel, (), (SaveHeading(screen), paper::text("Sanctuary", 23.0)));
                             #[cfg(feature = "gpu-runtime")]
                             panel.spawn((
                                 OpeningTip,
@@ -1378,7 +1374,9 @@ fn spawn_ui(world: &mut World) {
                                 }
                                 if !screen.illustrated() {
                                     b.spawn(paper::text(label, 16.0));
-                                    if let Some(description) = hint {
+                                    if let Some(description) =
+                                        hint.filter(|_| matches!(action, Action::Play | Action::Continue))
+                                    {
                                         b.spawn((MainHint(action), paper::text(description, 13.0)))
                                             .insert(TextColor(paper::WALNUT));
                                     }
@@ -2328,12 +2326,12 @@ struct MainLayout {
 
 impl MainLayout {
     fn fit(safe: Vec2, text_scale: f32) -> Self {
-        // Three rows with hints, three plain rows and up to three lines for
+        // One row with hints, five plain rows and up to three lines for
         // the save warning. Tighten gaps and padding before shrinking text.
         let inner = (safe - Vec2::splat(4.0)).max(Vec2::ONE); // panel border
-        let compact_height = 76.0 + 3.0 * (44.0 + 27.0) + 6.0 * 3.0 + 2.0 * 4.0;
+        let compact_height = 76.0 + 44.0 + 5.0 * 27.0 + 6.0 * 3.0 + 2.0 * 4.0;
         let scale = text_scale.min(inner.x / 336.0).min(inner.y / compact_height);
-        let extra = 3.0 * (12.0 + 14.0) + 6.0 * 6.0 + 2.0 * 8.0;
+        let extra = 12.0 + 5.0 * 14.0 + 6.0 * 6.0 + 2.0 * 8.0;
         let space = ((inner.y / scale - compact_height) / extra).clamp(0.0, 1.0);
         Self {
             scale,
@@ -2448,7 +2446,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
         } else if let Some(panel) = panel {
             match panel.0 {
                 Screen::Settings => {
-                    node.width = Val::Px((size.x - 24.0 - inset_x * 2.0).clamp(288.0, 1060.0));
+                    node.width = Val::Px((size.x - 24.0 - inset_x * 2.0).clamp(288.0, 940.0));
                     node.height = Val::Px((size.y - 24.0 - inset_y * 2.0).clamp(184.0, 640.0));
                     node.padding = UiRect::all(Val::Px(if size.y < 360.0 || size.x < 480.0 { 6.0 } else { 14.0 }));
                     node.flex_direction = FlexDirection::Column; node.flex_wrap = FlexWrap::NoWrap;
@@ -2516,7 +2514,7 @@ fn apply_layout(world: &mut World, size: Vec2) {
                 }
                 Screen::Main => {
                     node.width = Val::Px(main.button_width());
-                    node.height = Val::Px(if main_hint(b.action).is_some() { main.hint_height } else { main.plain_height });
+                    node.height = Val::Px(if matches!(b.action, Action::Play | Action::Continue) { main.hint_height } else { main.plain_height });
                 }
                 _ => {
                     node.height = Val::Px(if size.y < 300.0 { 32.0 } else { 46.0 });
@@ -2624,7 +2622,7 @@ mod tests {
                 let layout = MainLayout::fit(safe, 1.18);
                 let frame = 4.0 + 2.0 * layout.padding;
                 let width = frame + 2.0 * layout.button_width() + layout.gap;
-                let rows = 3.0 * (layout.hint_height + layout.plain_height);
+                let rows = layout.hint_height + 5.0 * layout.plain_height;
                 let height = frame + rows + 6.0 * layout.gap + 3.0 * 24.0 * layout.scale;
                 assert!(width <= layout.width + 4.01 && layout.width + 4.0 <= safe.x + 0.01);
                 // Title plus two lines of guidance share the warning's height budget.

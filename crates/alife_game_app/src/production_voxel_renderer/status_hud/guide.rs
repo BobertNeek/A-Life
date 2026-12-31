@@ -87,7 +87,7 @@ pub(super) fn spawn(world: &mut World) {
         Body,
         Text::default(),
         TextFont::from_font_size(15.),
-        TextColor(skin::IVORY),
+        TextColor(skin::INK),
         TextLayout::linebreak(bevy::text::LineBreak::WordOrCharacter),
         Node { width: percent(100), ..default() },
         FocusPolicy::Pass,
