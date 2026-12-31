@@ -227,8 +227,9 @@ impl GpuClosedLoopBackend {
                 .expect("preflight bucket exists")
                 .pipelines
                 .begin_prepared_batch(prepared);
+            #[allow(unused_mut)]
             match result {
-                Ok(#[allow(unused_mut)] mut active) => {
+                Ok(mut active) => {
                     #[cfg(feature = "training-rollout")]
                     if let Some(configs) = sampling {
                         let capacity = self

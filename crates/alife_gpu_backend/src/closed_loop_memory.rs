@@ -477,8 +477,6 @@ fn memory_records_match_context(
     records: &[GpuCandidateMemoryRecord],
     block: &alife_core::PerceptionContextBlock,
 ) -> bool {
-    let tail = block.research_drive_deltas().map_or(0, |rows| rows.len() * Large::DRIVE_COUNT);
-    let context = &block.values()[..block.values().len() - tail];
     records
         .iter()
         .flat_map(|row| {
@@ -489,7 +487,7 @@ fn memory_records_match_context(
                 (row.source_counts_packed >> 16) as f32,
             ])
         })
-        .eq(context.iter().copied())
+        .eq(block.values().iter().copied())
 }
 
 /// One finalized candidate-local retrieval row. It contains no raw entity ID.

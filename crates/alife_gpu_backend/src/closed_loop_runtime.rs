@@ -26,9 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use alife_core::{
-    ActionId, ActionTarget, Blake3Digest, BrainActivityPolicyV1, BrainCapacityClass, BrainClassId,
-    BrainDispatchIdentity, BrainPhenotype, BrainWorkCounters, BrainWorkReceipt, CandidateActionFamily,
-    CanonicalDigestBuilder, CoactivationEvidence, Confidence, DendriticBranchSet, ExperiencePatch,
+    BrainActivityPolicyV1, BrainCapacityClass, BrainClassId, BrainDispatchIdentity, BrainPhenotype, BrainWorkCounters,
+    BrainWorkReceipt, CanonicalDigestBuilder, CoactivationEvidence, Confidence, DendriticBranchSet, ExperiencePatch,
     FinalizedMemoryRecall, GpuPressureSample, GpuPressureSampleInput, LearningCommitToken, LearningSequenceGuard,
     NeuralActionSelection, NeuralReceptorFrame, NeuralThrottleDecision, NeuralThrottleLevel, OrganismId,
     OutcomeCreditPacket, PerceptionBaseDigest, PerceptionFrame, PerceptionFrameDigest, PhenotypeHash,

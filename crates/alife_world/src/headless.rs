@@ -6685,13 +6685,6 @@ impl HeadlessWorld {
             biology_after,
         })
     }
-    fn validate_registered_motor_bundle(
-        &self,
-        bundle: &MotorCommandBundle,
-        world_entity_id: WorldEntityId,
-    ) -> Result<Tick, HeadlessMotorTransactionError> {
-        self.validate_motor_subject(bundle, world_entity_id, false)
-    }
     fn validate_motor_subject(
         &self,
         bundle: &MotorCommandBundle,
