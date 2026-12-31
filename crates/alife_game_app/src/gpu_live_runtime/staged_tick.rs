@@ -41,14 +41,6 @@ impl GpuLiveBrainRuntime {
         }
         let measure = self.performance_measurement_enabled;
         let preamble_started = measure.then(Instant::now);
-        let curated_first = match self.curated_first_tick_residency_gate() {
-            Ok(receipt) => receipt.and_then(|r| r.ordered_residents.first().cloned()),
-            Err(error) => {
-                self.backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
-                return Err(error);
-            }
-        };
-        let curated_first_tick = curated_first.is_some();
         self.retire_dead_organisms()?;
         #[cfg(feature = "hot-weight-workbench")]
         self.training.recent_activity.retain(|id, _| self.handles.contains_key(id));
@@ -119,24 +111,21 @@ impl GpuLiveBrainRuntime {
         let mut journaled_recovery_edges = Vec::new();
         let mut sleep_journal_neural_authority_updates = BTreeMap::new();
         let mut completed_promotions = Vec::new();
-        let scheduled_handles = if let Some(first) = curated_first {
-            vec![(first.organism_id.raw(), first.handle, WorldEntityId(first.opaque_target_identity.raw()))]
-        } else {
-            self.handles
-                .iter()
-                .map(|(&raw, &handle)| {
-                    let oid = OrganismId(raw);
-                    let rec =
-                        self.world.organism_registry().get(oid).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-                    let wid = rec.world_entity_id();
-                    let obj = self.world.entity(wid).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-                    if obj.kind != WorldObjectKind::Agent || obj.organism_id != Some(oid) {
-                        return Err(ScaffoldContractError::BrainOwnershipMismatch);
-                    }
-                    Ok::<_, ScaffoldContractError>((raw, handle, wid))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        let scheduled_handles = self
+            .handles
+            .iter()
+            .map(|(&raw, &handle)| {
+                let oid = OrganismId(raw);
+                let rec =
+                    self.world.organism_registry().get(oid).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                let wid = rec.world_entity_id();
+                let obj = self.world.entity(wid).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+                if obj.kind != WorldObjectKind::Agent || obj.organism_id != Some(oid) {
+                    return Err(ScaffoldContractError::BrainOwnershipMismatch);
+                }
+                Ok::<_, ScaffoldContractError>((raw, handle, wid))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let available_threads = thread::available_parallelism().map_or(1, usize::from);
         let workers = preparation_worker_count(scheduled_handles.len(), available_threads);
         let audited_cognition = self.uses_audited_cognition();
@@ -245,7 +234,6 @@ impl GpuLiveBrainRuntime {
                             structural_edits_enabled: self.sleep_structural_edits_enabled,
                             reserve_structural_edits: self.reserve_structural_edits,
                             memory: self.memories.get_mut(&raw).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?,
-                            staged_memories_rollback: &mut self.staged_memories_rollback,
                             predictor: &mut resident.predictor,
                             topology: self
                                 .topologies
@@ -717,7 +705,6 @@ impl GpuLiveBrainRuntime {
         for (oid, mem, receipt) in memory_commits {
             let prev = self.memories.insert(oid.raw(), mem);
             debug_assert!(prev.is_some());
-            self.staged_memories_rollback.record_replaced(oid.raw(), prev);
             self.last_memory_compaction_receipts.push(receipt);
             if self.restored_replay_patches.iter().any(|p| p.header().organism_id == oid) {
                 std::sync::Arc::make_mut(&mut self.restored_replay_patches).retain(|p| p.header().organism_id != oid);
@@ -745,8 +732,6 @@ impl GpuLiveBrainRuntime {
                 })?;
             add_ns(&mut self.performance_metrics.neural_input_rows_wall_ns, rows_t0.map_or(0, elapsed_ns));
             let val_t0 = measure.then(Instant::now);
-            #[cfg(all(test, not(feature = "hot-weight-workbench")))]
-            let trace_inputs = locomotion_trace::enabled().then(|| memory_inputs.clone());
             let memory_batch = GpuClosedLoopMemoryBatchInput::try_new(memory_inputs)?;
             add_ns(&mut self.performance_metrics.neural_input_batch_validation_wall_ns, val_t0.map_or(0, elapsed_ns));
             let inference_rows = u64::try_from(batch.len()).unwrap_or(u64::MAX);
@@ -760,9 +745,7 @@ impl GpuLiveBrainRuntime {
             };
             let inf_t0 = measure.then(Instant::now);
             let submit_before = measure.then(|| self.backend.inference_submit_wall_ns());
-            #[cfg(all(test, not(feature = "hot-weight-workbench")))]
-            let gpu_ticks = locomotion_trace::infer(self, &batch, &memory_batch, trace_inputs)?;
-            #[cfg(not(any(test, feature = "hot-weight-workbench")))]
+            #[cfg(not(feature = "hot-weight-workbench"))]
             let gpu_ticks = self.backend.tick_memory_batch(&memory_batch).map_err(|e| {
                 GameAppShellError::InvalidProductionFrontend { message: format!("neural execution failed: {e}") }
             })?;
@@ -906,7 +889,7 @@ impl GpuLiveBrainRuntime {
         for s in awake_summaries {
             summaries_by_organism.insert(s.organism_id.raw(), s);
         }
-        if summaries_by_organism.len() != if curated_first_tick { 1 } else { self.handles.len() } {
+        if summaries_by_organism.len() != self.handles.len() {
             return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
         }
 
@@ -918,10 +901,6 @@ impl GpuLiveBrainRuntime {
             &sleeping_body_contacts,
             measure,
         )?;
-        #[cfg(any(test, feature = "gpu-tests"))]
-        if std::mem::take(&mut self.forced_late_advance_failure) {
-            return Err(ScaffoldContractError::NonMonotonicTick.into());
-        }
         if measure {
             add_ns(&mut self.performance_metrics.world_authority_advance_wall_ns, auth_t.world_advance_ns);
             add_ns(&mut self.performance_metrics.world_ecology_wall_ns, auth_t.ecology_ns);

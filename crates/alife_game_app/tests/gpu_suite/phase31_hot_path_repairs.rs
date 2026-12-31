@@ -249,27 +249,6 @@ fn assert_manual_fails_with_persistence(runtime: &mut GpuLiveBrainRuntime, desti
 }
 
 #[test]
-fn phase31_irreversible_tick_failure_settles_a_queued_manual_save() {
-    let CanonicalRuntimeFixture { root, mut runtime, .. } = canonical_runtime(31_119, 1);
-    runtime.tick().unwrap();
-    let tick = runtime.world_tick_for_test();
-    let destination = root.join("pending-manual.json");
-    runtime.request_manual_checkpoint(destination.clone()).unwrap();
-    assert!(matches!(runtime.manual_checkpoint_status(), GpuManualCheckpointStatus::Queued { .. }));
-    runtime.force_late_advance_failure_for_test();
-    assert!(matches!(runtime.tick(), Err(GameAppShellError::Core(ScaffoldContractError::NonMonotonicTick))));
-    assert_eq!(runtime.world_tick_for_test(), tick);
-    assert!(runtime.session_authority().ensure_neural_actions_available().is_err());
-    let failure = runtime.manual_checkpoint_status().clone();
-    assert!(matches!(&failure, GpuManualCheckpointStatus::Failed { destination: actual, message }
-        if actual == &destination && !message.is_empty()));
-    assert!(runtime.request_manual_checkpoint(root.join("cannot-retry.json")).is_err());
-    assert_eq!(runtime.manual_checkpoint_status(), &failure);
-    drop(runtime);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn phase31_failed_capture_decode_immediately_reports_the_manual_destination() {
     let CanonicalRuntimeFixture { root, save_path, mut runtime, .. } = canonical_runtime(31_111, 1);
     runtime.tick().unwrap();

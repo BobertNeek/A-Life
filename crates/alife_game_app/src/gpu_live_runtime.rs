@@ -80,14 +80,14 @@ use alife_core::{
     EnvironmentalRegime, ExperiencePatch, ExperienceSequenceId, FinalizedMemoryRecall, FoundationCompatibilityFamilyId,
     FoundationGeneticIdentity, FoundationId, FoundationVersion, FoundationWeightApplication, FoundationWeightAsset,
     HomeostaticParameters, HomeostaticSnapshot, JointMotorCondition, LanguageGroundingLedger,
-    LegacyNano512CompatibilityReceipt, LineageId, MemoryBankConfig, MemoryCompactionCheckpoint,
-    MemoryCompactionReceipt, MemoryRecallReceipt, MemorySidecarState, MemoryUpdateReceipt, MotorCommandBundle,
-    N512FounderFoundationProjection, NeuralActionSelection, NeuralEmission, NeuralEmissionClass, NeuralEmissionFrame,
-    NeuralReceptorEffects, NeuralReceptorFrame, NormalizedScalar, OrganismId, PassiveLifeEvent, PassiveLifeStatistics,
-    PerceptionFrame, PhenotypeCompiler, PhenotypeCompilerInputs, PostActionOutcome, PreActionSnapshot,
-    PredictionTargetReceipt, ScaffoldContractError, SensorProfile, SensorProfileIdentity, SensoryAbiVersion,
-    SignedValence, SleepConsolidationConfig, SleepConsolidator, SleepPhase, SleepState, SleepTransition, Tick,
-    TopologicalMapConfig, TopologyObservationReceipt, TopologySidecar, Validate, Vec3f, WorldEntityId,
+    LegacyNano512CompatibilityReceipt, MemoryBankConfig, MemoryCompactionCheckpoint, MemoryCompactionReceipt,
+    MemoryRecallReceipt, MemorySidecarState, MemoryUpdateReceipt, MotorCommandBundle, NeuralActionSelection,
+    NeuralEmission, NeuralEmissionClass, NeuralEmissionFrame, NeuralReceptorEffects, NeuralReceptorFrame,
+    NormalizedScalar, OrganismId, PassiveLifeEvent, PassiveLifeStatistics, PerceptionFrame, PhenotypeCompiler,
+    PhenotypeCompilerInputs, PostActionOutcome, PreActionSnapshot, PredictionTargetReceipt, ScaffoldContractError,
+    SensorProfile, SensorProfileIdentity, SensoryAbiVersion, SignedValence, SleepConsolidationConfig,
+    SleepConsolidator, SleepPhase, SleepState, SleepTransition, Tick, TopologicalMapConfig,
+    TopologyObservationReceipt, TopologySidecar, Validate, Vec3f, WorldEntityId,
 };
 #[cfg(test)]
 use alife_core::{NeuralReceptorPhenotype, SemanticStateVector};
@@ -96,10 +96,9 @@ use alife_gpu_backend::GpuExactPopulationCaptureMetricsV1;
 use alife_gpu_backend::{
     decode_exact_population_sleep_replay, GpuActivityRuntimeSnapshot, GpuAuthorityReceiptV1, GpuBrainHandle,
     GpuClosedLoopBackend, GpuClosedLoopMemoryBatchInput, GpuClosedLoopMemoryTickInput, GpuClosedLoopTick,
-    GpuCompactCheckpointAuthorityV1, GpuCuratedResidencyCohort, GpuCuratedResidencyEntry, GpuCuratedResidencyOutcome,
-    GpuCuratedResidencyReceipt, GpuCuratedResidencyTargetIdentity, GpuExactPopulationCapturePollV1,
-    GpuExactPopulationCaptureTicketV1, GpuExactPopulationCaptureV1, GpuLearningReceipt, GpuMemoryContextUpload,
-    GpuV11WorkReceipt, PendingEligibilityDiscardReceipt, PendingEligibilityIdentity, PendingEligibilityReceipt,
+    GpuCompactCheckpointAuthorityV1, GpuExactPopulationCapturePollV1, GpuExactPopulationCaptureTicketV1,
+    GpuExactPopulationCaptureV1, GpuLearningReceipt, GpuMemoryContextUpload, GpuV11WorkReceipt,
+    PendingEligibilityDiscardReceipt, PendingEligibilityIdentity, PendingEligibilityReceipt,
     GPU_CLOSED_LOOP_TICK_READBACK_BYTES, GPU_FAST_PLASTICITY_COMMIT_BYTES,
 };
 use alife_runtime::{
@@ -119,20 +118,13 @@ use alife_world::{
     HabitatOperationRequest, HabitatPermissionReceipt, HeadlessWorld, HeadlessWorldSignatureDigest,
     WorldEditorSpawnSpec, WorldObjectKind, WorldOrganismAdmissionSnapshot, WorldOrganismRecord,
 };
-use thiserror::Error;
 
 use crate::{
-    curated_founder_materializer::{materialize_curated_founder_bundle, CuratedFounderMaterializationError},
-    curated_founder_staging::{
-        CuratedFounderDurableOperation, CuratedFounderDurableOperationAttempt, CuratedFounderDurablePublicationReceipt,
-        CuratedFounderPublicationStatus, CuratedFounderSaveState, CuratedFounderStagingError,
-    },
-    merge_gpu_checkpoint_manifest_entries, plan_curated_founder_reset, AppShellLaunchConfig, CuratedFounderAgentInput,
-    CuratedFounderResetError, CuratedFounderResetRequest, GameAppShellError, GpuBrainAuthorityTelemetry,
+    merge_gpu_checkpoint_manifest_entries, AppShellLaunchConfig, GameAppShellError, GpuBrainAuthorityTelemetry,
     GpuBrainCheckpointWrite, GpuBrainSidecarCapture, GpuCheckpointAssetStore, GpuDurableSaveManifest,
     GpuLoadedSaveManifest, GpuSleepConsolidationDriver, GpuSleepScheduleEvent, GpuSleepScheduler, LiveBrainCausalStage,
-    LiveBrainTickSummary, LiveCognitivePresentationSnapshot, RetainedLearningCapture, CURATED_FOUNDER_RESET_POLICY,
-    G03_LIVE_BRAIN_LOOP_SCHEMA, G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
+    LiveBrainTickSummary, LiveCognitivePresentationSnapshot, RetainedLearningCapture, G03_LIVE_BRAIN_LOOP_SCHEMA,
+    G03_LIVE_BRAIN_LOOP_SCHEMA_VERSION,
 };
 
 mod resident_arc_serde {
@@ -239,654 +231,52 @@ struct ResidentCognition {
     last_sleep_report: Option<alife_core::SleepConsolidationReport>,
 }
 
-struct StagedLiveAuthority {
-    world: HeadlessWorld,
-    residents: BTreeMap<u64, ResidentCognition>,
-}
-
 type CompiledBirthResult = Result<(alife_core::BrainPhenotype, ResidentCognition), GameAppShellError>;
 
-#[derive(Debug, Default)]
-enum StagedSealedPatchesRollback {
-    #[default]
-    Inactive,
-    Clean {
-        original_len: usize,
-    },
-    EvictedFrontOne {
-        original_len: usize,
-        evicted_patch: Box<ExperiencePatch>,
-    },
-    EvictedFrontPrefix {
-        original_len: usize,
-        evicted: Vec<ExperiencePatch>,
-    },
-    Evicted {
-        original_len: usize,
-        evicted: Vec<(usize, ExperiencePatch)>,
-    },
-    FullSnapshot(Vec<ExperiencePatch>),
-}
-
-#[derive(Debug, Default)]
-struct StagedMemoriesRollback {
-    active: bool,
-    observations: Vec<(u64, alife_core::MemorySidecarObservationUndo)>,
-    // Replacements are rare. Record their position in the observation log
-    // instead of reserving a full replacement slot for every owner every tick.
-    replacements: Vec<(usize, u64, Option<MemorySidecarState>)>,
-}
-
-impl StagedMemoriesRollback {
-    fn begin(&mut self) {
-        self.commit();
-        self.active = true;
-    }
-
-    fn commit(&mut self) {
-        self.active = false;
-        self.observations.clear();
-        self.replacements.clear();
-    }
-
-    fn record_observation_undo(&mut self, raw: u64, undo: alife_core::MemorySidecarObservationUndo) {
-        if self.active {
-            self.observations.push((raw, undo));
-        }
-    }
-
-    fn record_replaced(&mut self, raw: u64, previous: Option<MemorySidecarState>) {
-        if self.active {
-            self.replacements.push((self.observations.len(), raw, previous));
-        }
-    }
-
-    fn restore(&mut self, memories: &mut BTreeMap<u64, MemorySidecarState>) {
-        let mut rewind = |start, memories: &mut BTreeMap<u64, MemorySidecarState>| {
-            for (raw, undo) in self.observations.drain(start..).rev() {
-                if let Some(memory) = memories.get_mut(&raw) {
-                    memory.restore_observation_undo(undo);
-                }
-            }
-        };
-        for (start, raw, previous) in self.replacements.drain(..).rev() {
-            rewind(start, memories);
-            if let Some(previous) = previous {
-                memories.insert(raw, previous);
-            } else {
-                memories.remove(&raw);
-            }
-        }
-        rewind(0, memories);
-        self.active = false;
-    }
-}
-
-#[derive(Debug, Default)]
-enum StagedLastSealedPatchesRollback {
-    #[default]
-    Inactive,
-    Clean {
-        original_len: usize,
-        replaced: Vec<(usize, ExperiencePatch)>,
-    },
-    FullSnapshot(Vec<ExperiencePatch>),
-}
-
-fn materialize_staged_last_sealed_patches_rollback(
-    rollback: &mut StagedLastSealedPatchesRollback,
-    patches: &[ExperiencePatch],
-) {
-    match std::mem::take(rollback) {
-        StagedLastSealedPatchesRollback::Inactive => {}
-        StagedLastSealedPatchesRollback::Clean { original_len, replaced } => {
-            let end = original_len.min(patches.len());
-            let mut snapshot = patches[..end].to_vec();
-            for (idx, prev) in replaced.into_iter().rev() {
-                if idx < snapshot.len() {
-                    snapshot[idx] = prev;
-                }
-            }
-            *rollback = StagedLastSealedPatchesRollback::FullSnapshot(snapshot);
-        }
-        StagedLastSealedPatchesRollback::FullSnapshot(snapshot) => {
-            *rollback = StagedLastSealedPatchesRollback::FullSnapshot(snapshot);
-        }
-    }
-}
-
-fn restore_staged_last_sealed_patches(
-    rollback: &mut StagedLastSealedPatchesRollback,
-    patches: &mut Vec<ExperiencePatch>,
-) {
-    match std::mem::take(rollback) {
-        StagedLastSealedPatchesRollback::Inactive => {}
-        StagedLastSealedPatchesRollback::Clean { original_len, replaced } => {
-            patches.truncate(original_len);
-            for (idx, prev) in replaced.into_iter().rev() {
-                if idx < patches.len() {
-                    patches[idx] = prev;
-                }
-            }
-        }
-        StagedLastSealedPatchesRollback::FullSnapshot(snapshot) => {
-            *patches = snapshot;
-        }
-    }
-}
-
-fn materialize_staged_sealed_patches_rollback(rollback: &mut StagedSealedPatchesRollback, patches: &[ExperiencePatch]) {
-    match std::mem::take(rollback) {
-        StagedSealedPatchesRollback::Inactive => {}
-        StagedSealedPatchesRollback::Clean { original_len } => {
-            let end = original_len.min(patches.len());
-            *rollback = StagedSealedPatchesRollback::FullSnapshot(patches[..end].to_vec());
-        }
-        StagedSealedPatchesRollback::EvictedFrontOne { original_len, evicted_patch } => {
-            let retained_original = original_len.saturating_sub(1).min(patches.len());
-            let mut snapshot = Vec::with_capacity(retained_original.saturating_add(1));
-            snapshot.push(*evicted_patch);
-            snapshot.extend(patches[..retained_original].iter().cloned());
-            *rollback = StagedSealedPatchesRollback::FullSnapshot(snapshot);
-        }
-        StagedSealedPatchesRollback::EvictedFrontPrefix { original_len, mut evicted } => {
-            let retained_original = original_len.saturating_sub(evicted.len()).min(patches.len());
-            evicted.reserve(retained_original);
-            evicted.extend(patches[..retained_original].iter().cloned());
-            *rollback = StagedSealedPatchesRollback::FullSnapshot(evicted);
-        }
-        StagedSealedPatchesRollback::Evicted { original_len, evicted } => {
-            let retained_original = original_len.saturating_sub(evicted.len()).min(patches.len());
-            let mut snapshot = Vec::with_capacity(original_len);
-            let mut retained_iter = patches[..retained_original].iter();
-            let mut evicted_iter = evicted.into_iter().peekable();
-            for idx in 0..original_len {
-                if evicted_iter.peek().is_some_and(|(e_idx, _)| *e_idx == idx) {
-                    snapshot.push(evicted_iter.next().expect("peeked evicted patch").1);
-                } else if let Some(patch) = retained_iter.next() {
-                    snapshot.push(patch.clone());
-                }
-            }
-            *rollback = StagedSealedPatchesRollback::FullSnapshot(snapshot);
-        }
-        StagedSealedPatchesRollback::FullSnapshot(snapshot) => {
-            *rollback = StagedSealedPatchesRollback::FullSnapshot(snapshot);
-        }
-    }
-}
-
-/// Retains the host replay patch window. Production keeps only patches
-/// that can still correspond to the backend's bounded replay ring, while
-/// diagnostic profiles retain the full sealed history.
+/// Retains the host replay patch window matching each resident's bounded replay ring.
 fn retain_bounded_replay_patches(
     residents: &BTreeMap<u64, ResidentCognition>,
     patches: &mut Vec<ExperiencePatch>,
     cached_counts: &mut Option<BTreeMap<u64, usize>>,
-    rollback: &mut StagedSealedPatchesRollback,
     additions: &[ExperiencePatch],
 ) {
     if patches.is_empty() && additions.is_empty() {
         *cached_counts = Some(BTreeMap::new());
         return;
     }
-    if residents.len() == 1 {
-        if let Some((&only_raw, resident)) = residents.iter().next() {
-            let capacity = resident.phenotype.replay_capture_plan().event_capacity() as usize;
-            if capacity > 0
-                && cached_counts.as_ref().is_some_and(|counts| {
-                    counts.len() <= 1
-                        && counts.keys().all(|&raw| raw == only_raw)
-                        && counts.get(&only_raw).copied().unwrap_or(0) == patches.len()
-                })
-                && additions.iter().all(|patch| patch.header().organism_id.raw() == only_raw)
-            {
-                if additions.is_empty() && patches.len() <= capacity {
-                    return;
-                }
-                if additions.len() == 1 && patches.len() < capacity {
-                    patches.push(additions[0].clone());
-                    if let Some(counts) = cached_counts.as_mut() {
-                        *counts.entry(only_raw).or_default() += 1;
-                    }
-                    return;
-                }
-                if additions.len() == 1
-                    && patches.len() == capacity
-                    && matches!(
-                        *rollback,
-                        StagedSealedPatchesRollback::Inactive | StagedSealedPatchesRollback::Clean { .. }
-                    )
-                {
-                    let evicted = patches.remove(0);
-                    if let StagedSealedPatchesRollback::Clean { original_len } = *rollback {
-                        if original_len == capacity {
-                            *rollback = StagedSealedPatchesRollback::EvictedFrontOne {
-                                original_len,
-                                evicted_patch: Box::new(evicted),
-                            };
-                        } else {
-                            let retained_original = original_len.saturating_sub(1).min(patches.len());
-                            let mut snapshot = Vec::with_capacity(original_len);
-                            if original_len > 0 {
-                                snapshot.push(evicted);
-                            }
-                            snapshot.extend(patches[..retained_original].iter().cloned());
-                            *rollback = StagedSealedPatchesRollback::FullSnapshot(snapshot);
-                        }
-                    }
-                    patches.push(additions[0].clone());
-                    return;
-                }
-            }
-        }
-    }
     if additions.is_empty() {
         if let Some(counts) = cached_counts.as_ref() {
-            let already_bounded = counts.iter().all(|(&raw, &count)| {
+            if counts.iter().all(|(&raw, &count)| {
                 residents
                     .get(&raw)
-                    .is_some_and(|resident| count <= resident.phenotype.replay_capture_plan().event_capacity() as usize)
-            });
-            if already_bounded {
-                return;
-            }
-        } else {
-            let mut counts_by_organism = BTreeMap::<u64, usize>::new();
-            let mut already_bounded = true;
-            for patch in patches.iter() {
-                let raw = patch.header().organism_id.raw();
-                let Some(resident) = residents.get(&raw) else {
-                    already_bounded = false;
-                    break;
-                };
-                let capacity = resident.phenotype.replay_capture_plan().event_capacity() as usize;
-                let count = counts_by_organism.entry(raw).or_default();
-                *count += 1;
-                if *count > capacity {
-                    already_bounded = false;
-                    break;
-                }
-            }
-            if already_bounded {
-                *cached_counts = Some(counts_by_organism);
+                    .is_some_and(|r| count <= r.phenotype.replay_capture_plan().event_capacity() as usize)
+            }) {
                 return;
             }
         }
     }
-    // Fast FIFO path when cached per-organism counts are valid and every
-    // existing resident is present: either no eviction is needed (warm-up) or
-    // the exact overflow matches a contiguous prefix at the front of `patches`.
-    if !additions.is_empty() {
-        if let Some(counts) = cached_counts.as_mut() {
-            let existing_valid = counts.keys().all(|raw| residents.contains_key(raw));
-            if existing_valid {
-                let mut add_counts = BTreeMap::<u64, usize>::new();
-                let mut all_additions_fit = true;
-                for patch in additions {
-                    let raw = patch.header().organism_id.raw();
-                    let Some(resident) = residents.get(&raw) else {
-                        all_additions_fit = false;
-                        break;
-                    };
-                    let cap = resident.phenotype.replay_capture_plan().event_capacity() as usize;
-                    let cnt = add_counts.entry(raw).or_default();
-                    *cnt += 1;
-                    if *cnt > cap {
-                        all_additions_fit = false;
-                        break;
-                    }
-                }
-                if all_additions_fit {
-                    let mut overflow = BTreeMap::<u64, usize>::new();
-                    let mut total_overflow = 0_usize;
-                    for (&raw, &added) in &add_counts {
-                        let cap = residents[&raw].phenotype.replay_capture_plan().event_capacity() as usize;
-                        let current = counts.get(&raw).copied().unwrap_or(0);
-                        let over = current.saturating_add(added).saturating_sub(cap);
-                        if over > 0 {
-                            overflow.insert(raw, over);
-                            total_overflow = total_overflow.saturating_add(over);
-                        }
-                    }
-                    if total_overflow == 0 {
-                        patches.extend(additions.iter().cloned());
-                        for (raw, added) in add_counts {
-                            *counts.entry(raw).or_default() += added;
-                        }
-                        return;
-                    }
-                    let rollback_allows_prefix = match *rollback {
-                        StagedSealedPatchesRollback::Inactive => true,
-                        StagedSealedPatchesRollback::Clean { original_len } => total_overflow <= original_len,
-                        _ => false,
-                    };
-                    if rollback_allows_prefix && total_overflow <= patches.len() {
-                        let mut remaining = overflow;
-                        let mut prefix_matches = true;
-                        for patch in &patches[..total_overflow] {
-                            let raw = patch.header().organism_id.raw();
-                            if let Some(rem) = remaining.get_mut(&raw) {
-                                if *rem == 0 {
-                                    prefix_matches = false;
-                                    break;
-                                }
-                                *rem -= 1;
-                            } else {
-                                prefix_matches = false;
-                                break;
-                            }
-                        }
-                        if prefix_matches && remaining.values().all(|&rem| rem == 0) {
-                            let evicted: Vec<ExperiencePatch> = patches.drain(0..total_overflow).collect();
-                            if let StagedSealedPatchesRollback::Clean { original_len } = *rollback {
-                                *rollback = StagedSealedPatchesRollback::EvictedFrontPrefix { original_len, evicted };
-                            }
-                            patches.extend(additions.iter().cloned());
-                            for (raw, added) in add_counts {
-                                let cap = residents[&raw].phenotype.replay_capture_plan().event_capacity() as usize;
-                                let entry = counts.entry(raw).or_default();
-                                *entry = (*entry + added).min(cap);
-                            }
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut retained_count_by_organism = BTreeMap::<u64, usize>::new();
-    let mut keep_additions = vec![false; additions.len()];
-    for (idx, patch) in additions.iter().enumerate().rev() {
-        let raw = patch.header().organism_id.raw();
-        let Some(resident) = residents.get(&raw) else {
-            continue;
-        };
-        let capacity = resident.phenotype.replay_capture_plan().event_capacity() as usize;
-        let count = retained_count_by_organism.entry(raw).or_default();
-        if *count < capacity {
-            *count += 1;
-            keep_additions[idx] = true;
-        }
-    }
-    let mut keep_patches = vec![false; patches.len()];
-    let mut any_evicted = false;
+    patches.extend(additions.iter().cloned());
+    let mut kept_counts = BTreeMap::<u64, usize>::new();
+    let mut keep = vec![false; patches.len()];
     for (idx, patch) in patches.iter().enumerate().rev() {
         let raw = patch.header().organism_id.raw();
-        let Some(resident) = residents.get(&raw) else {
-            any_evicted = true;
-            continue;
-        };
-        let capacity = resident.phenotype.replay_capture_plan().event_capacity() as usize;
-        let count = retained_count_by_organism.entry(raw).or_default();
-        if *count < capacity {
+        let Some(resident) = residents.get(&raw) else { continue };
+        let cap = resident.phenotype.replay_capture_plan().event_capacity() as usize;
+        let count = kept_counts.entry(raw).or_default();
+        if *count < cap {
             *count += 1;
-            keep_patches[idx] = true;
-        } else {
-            any_evicted = true;
+            keep[idx] = true;
         }
     }
-    if !any_evicted {
-        for (idx, patch) in additions.iter().enumerate() {
-            if keep_additions[idx] {
-                patches.push(patch.clone());
-            }
-        }
-        *cached_counts = Some(retained_count_by_organism);
-        return;
-    }
-    if matches!(*rollback, StagedSealedPatchesRollback::Inactive | StagedSealedPatchesRollback::Clean { .. }) {
-        let original_len_opt = match *rollback {
-            StagedSealedPatchesRollback::Clean { original_len } => Some(original_len),
-            _ => None,
-        };
-        let old_patches = std::mem::take(patches);
-        let mut next_patches = Vec::with_capacity(old_patches.len().saturating_add(additions.len()));
-        let mut evicted = Vec::new();
-        for (idx, patch) in old_patches.into_iter().enumerate() {
-            if keep_patches[idx] {
-                next_patches.push(patch);
-            } else if let Some(original_len) = original_len_opt {
-                if idx < original_len {
-                    evicted.push((idx, patch));
-                }
-            }
-        }
-        for (idx, patch) in additions.iter().enumerate() {
-            if keep_additions[idx] {
-                next_patches.push(patch.clone());
-            }
-        }
-        *patches = next_patches;
-        *cached_counts = Some(retained_count_by_organism);
-        if let Some(original_len) = original_len_opt {
-            if !evicted.is_empty() {
-                *rollback = StagedSealedPatchesRollback::Evicted { original_len, evicted };
-            }
-        }
-        return;
-    }
-    materialize_staged_sealed_patches_rollback(rollback, patches);
-    let old_patches = std::mem::take(patches);
-    let mut next_patches = Vec::with_capacity(old_patches.len().saturating_add(additions.len()));
-    for (idx, patch) in old_patches.into_iter().enumerate() {
-        if keep_patches[idx] {
-            next_patches.push(patch);
-        }
-    }
-    for (idx, patch) in additions.iter().enumerate() {
-        if keep_additions[idx] {
-            next_patches.push(patch.clone());
-        }
-    }
-    *patches = next_patches;
-    *cached_counts = Some(retained_count_by_organism);
-}
-
-fn restore_staged_sealed_patches(
-    rollback: &mut StagedSealedPatchesRollback,
-    patches: &mut Vec<ExperiencePatch>,
-    original_len: usize,
-) {
-    match std::mem::take(rollback) {
-        StagedSealedPatchesRollback::Inactive | StagedSealedPatchesRollback::Clean { .. } => {
-            patches.truncate(original_len);
-        }
-        StagedSealedPatchesRollback::EvictedFrontOne { original_len, evicted_patch } => {
-            patches.truncate(original_len.saturating_sub(1));
-            patches.insert(0, *evicted_patch);
-        }
-        StagedSealedPatchesRollback::EvictedFrontPrefix { original_len, mut evicted } => {
-            let retained_original = original_len.saturating_sub(evicted.len()).min(patches.len());
-            patches.truncate(retained_original);
-            evicted.reserve(retained_original);
-            evicted.append(patches);
-            *patches = evicted;
-        }
-        StagedSealedPatchesRollback::Evicted { original_len, evicted } => {
-            let retained_original = original_len.saturating_sub(evicted.len()).min(patches.len());
-            patches.truncate(retained_original);
-            let retained = std::mem::take(patches);
-            let mut restored = Vec::with_capacity(original_len);
-            let mut retained_iter = retained.into_iter();
-            let mut evicted_iter = evicted.into_iter().peekable();
-            for idx in 0..original_len {
-                if evicted_iter.peek().is_some_and(|(e_idx, _)| *e_idx == idx) {
-                    restored.push(evicted_iter.next().expect("peeked evicted patch").1);
-                } else if let Some(patch) = retained_iter.next() {
-                    restored.push(patch);
-                }
-            }
-            *patches = restored;
-        }
-        StagedSealedPatchesRollback::FullSnapshot(sealed_patches) => {
-            *patches = sealed_patches;
-        }
-    }
-}
-
-// Cognitive sidecars share the enclosing world/resident transaction. Persistence
-// workers cannot be rolled back: after acceptance their queues retain ownership.
-struct StagedSleepAuthority {
-    topologies: BTreeMap<u64, std::sync::Arc<TopologySidecar>>,
-    restored_replay_patches: std::sync::Arc<Vec<ExperiencePatch>>,
-    sealed_patches_len: usize,
-    sealed_patch_count: usize,
-    retained_learning: BTreeMap<u64, RetainedLearningRecovery>,
-    sleep_journal_neural_authorities: BTreeMap<u64, SleepJournalNeuralAuthority>,
-    // Learned global heads may advance between periodic exact snapshots. Before
-    // a sleep journal can bind a request to those heads, establish a new exact
-    // private epoch; do not reuse the older packet's phenotype identity.
-    live_policy_exact_base_required: bool,
-    pending_recovery_sleep_edges: BTreeMap<u64, PendingRecoverySleepEdge>,
-    pending_exact_sleep_journal_entries: Vec<GpuSleepTransactionJournalEntryV2>,
-    pending_sleep_journal_entries: Vec<GpuSleepTransactionJournalEntryV2>,
-    exact_checkpoint_waiting_for_sleep_journal: bool,
-}
-
-impl StagedSleepAuthority {
-    fn capture(runtime: &mut GpuLiveBrainRuntime) -> Self {
-        let sealed_patches_len = runtime.sealed_patches.len();
-        runtime.staged_sealed_patches_rollback =
-            StagedSealedPatchesRollback::Clean { original_len: sealed_patches_len };
-        runtime.staged_memories_rollback.begin();
-        runtime.staged_last_sealed_patches_rollback = StagedLastSealedPatchesRollback::Clean {
-            original_len: runtime.last_sealed_patches.len(),
-            replaced: Vec::new(),
-        };
-        Self {
-            topologies: runtime.topologies.clone(),
-            restored_replay_patches: runtime.restored_replay_patches.clone(),
-            sealed_patches_len,
-            sealed_patch_count: runtime.sealed_patch_count,
-            retained_learning: runtime.retained_learning.clone(),
-            sleep_journal_neural_authorities: runtime.sleep_journal_neural_authorities.clone(),
-            live_policy_exact_base_required: runtime.live_policy_exact_base_required,
-            pending_recovery_sleep_edges: runtime.pending_recovery_sleep_edges.clone(),
-            pending_exact_sleep_journal_entries: runtime.pending_exact_sleep_journal_entries.clone(),
-            pending_sleep_journal_entries: runtime.pending_sleep_journal_entries.clone(),
-            exact_checkpoint_waiting_for_sleep_journal: runtime.exact_checkpoint_waiting_for_sleep_journal,
-        }
-    }
-
-    fn restore(self, runtime: &mut GpuLiveBrainRuntime) {
-        runtime.staged_memories_rollback.restore(&mut runtime.memories);
-        runtime.topologies = self.topologies;
-        runtime.restored_replay_patches = self.restored_replay_patches;
-        restore_staged_sealed_patches(
-            &mut runtime.staged_sealed_patches_rollback,
-            &mut runtime.sealed_patches,
-            self.sealed_patches_len,
-        );
-        runtime.sealed_patch_counts = None;
-        restore_staged_last_sealed_patches(
-            &mut runtime.staged_last_sealed_patches_rollback,
-            &mut runtime.last_sealed_patches,
-        );
-        runtime.sealed_patch_count = self.sealed_patch_count;
-        runtime.retained_learning = self.retained_learning;
-        if !runtime.post_irreversible_gpu_commit_fail_stop_armed {
-            runtime.sleep_journal_neural_authorities = self.sleep_journal_neural_authorities;
-            runtime.live_policy_exact_base_required = self.live_policy_exact_base_required;
-            runtime.pending_recovery_sleep_edges = self.pending_recovery_sleep_edges;
-            runtime.pending_exact_sleep_journal_entries = self.pending_exact_sleep_journal_entries;
-            runtime.pending_sleep_journal_entries = self.pending_sleep_journal_entries;
-            runtime.exact_checkpoint_waiting_for_sleep_journal = self.exact_checkpoint_waiting_for_sleep_journal;
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct RollbackCloneSample {
-    total_wall_ns: u64,
-    world_task_ns: u64,
-    residents_task_ns: u64,
-    resident_rows: u64,
-    world_object_rows: u64,
-}
-
-impl StagedLiveAuthority {
-    fn begin(
-        world: &HeadlessWorld,
-        residents: &BTreeMap<u64, ResidentCognition>,
-        measure_wall_time: bool,
-    ) -> (Self, RollbackCloneSample) {
-        let total_started = measure_wall_time.then(Instant::now);
-        let ((staged_world, world_task_ns), (staged_residents, residents_task_ns)) = if residents.len() >= 4 {
-            rayon::join(
-                || {
-                    let world_started = measure_wall_time.then(Instant::now);
-                    let w = world.clone();
-                    (w, world_started.map_or(0, elapsed_ns))
-                },
-                || {
-                    let residents_started = measure_wall_time.then(Instant::now);
-                    let r = residents.clone();
-                    (r, residents_started.map_or(0, elapsed_ns))
-                },
-            )
-        } else {
-            let world_started = measure_wall_time.then(Instant::now);
-            let w = world.clone();
-            let w_ns = world_started.map_or(0, elapsed_ns);
-            let residents_started = measure_wall_time.then(Instant::now);
-            let r = residents.clone();
-            let r_ns = residents_started.map_or(0, elapsed_ns);
-            ((w, w_ns), (r, r_ns))
-        };
-        let total_wall_ns = total_started.map_or(0, elapsed_ns);
-        let sample = RollbackCloneSample {
-            total_wall_ns,
-            world_task_ns,
-            residents_task_ns,
-            resident_rows: u64::try_from(residents.len()).unwrap_or(u64::MAX),
-            world_object_rows: u64::try_from(world.object_count()).unwrap_or(u64::MAX),
-        };
-        (Self { world: staged_world, residents: staged_residents }, sample)
-    }
-}
-
-fn retire_staged_authority(staged: StagedLiveAuthority) {
-    use std::sync::{mpsc, OnceLock};
-    static RECYCLER: OnceLock<mpsc::SyncSender<StagedLiveAuthority>> = OnceLock::new();
-    let tx = RECYCLER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<StagedLiveAuthority>(2);
-        let _ = std::thread::Builder::new().name("alife-rollback-drop".into()).spawn(move || {
-            while let Ok(old) = rx.recv() {
-                drop(old);
-            }
+    if keep.iter().any(|&k| !k) {
+        let mut idx = 0;
+        patches.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
         });
-        tx
-    });
-    if let Err(mpsc::TrySendError::Full(old) | mpsc::TrySendError::Disconnected(old)) = tx.try_send(staged) {
-        drop(old);
     }
-}
-
-trait LiveAuthorityOwner {
-    fn world_and_residents(&mut self) -> (&mut HeadlessWorld, &mut BTreeMap<u64, ResidentCognition>);
-}
-
-fn tick_with_sleep_progress_inner<O, T, E>(
-    owner: &mut O,
-    measure_clone_wall_time: bool,
-    staged_tick: impl FnOnce(&mut O) -> Result<T, E>,
-) -> (Result<T, E>, RollbackCloneSample)
-where
-    O: LiveAuthorityOwner,
-{
-    let (staged, clone_sample) = {
-        let (world, residents) = owner.world_and_residents();
-        StagedLiveAuthority::begin(world, residents, measure_clone_wall_time)
-    };
-    let result = staged_tick(owner);
-    if result.is_err() {
-        let (world, residents) = owner.world_and_residents();
-        *world = staged.world;
-        *residents = staged.residents;
-    } else {
-        retire_staged_authority(staged);
-    }
-    (result, clone_sample)
+    *cached_counts = Some(kept_counts);
 }
 
 #[derive(Debug, Clone)]
@@ -2730,7 +2120,6 @@ struct AuthoritativeSleepContext<'a> {
     structural_edits_enabled: bool,
     reserve_structural_edits: bool,
     memory: &'a mut MemorySidecarState,
-    staged_memories_rollback: &'a mut StagedMemoriesRollback,
     predictor: &'a mut GroundedSuccessorPredictor,
     topology: &'a mut std::sync::Arc<TopologySidecar>,
     restored_replay_patches: &'a [ExperiencePatch],
@@ -2831,7 +2220,6 @@ fn run_authoritative_sleep_transaction_with_evidence(
     evidence: &SleepReplayEvidence,
 ) -> Result<SleepWorkReceipt, ScaffoldContractError> {
     let consolidator = SleepConsolidator::for_scheduled_work(sleep_config, state, tick)?;
-    context.staged_memories_rollback.record_replaced(context.organism_id_raw, Some(context.memory.clone()));
     context.memory.run_bounded_sleep_transaction(
         &consolidator,
         homeostasis,
@@ -3144,7 +2532,6 @@ fn ordered_sidecars<'a, T>(records: &'a mut BTreeMap<u64, T>) -> impl FnMut(Orga
 fn observe_sealed_memory_fields(
     residents: &mut BTreeMap<u64, ResidentCognition>,
     memories: &mut BTreeMap<u64, MemorySidecarState>,
-    staged_memories_rollback: &mut StagedMemoriesRollback,
     last_memory_update_receipts: &mut Vec<MemoryUpdateReceipt>,
     last_memory_observation_errors: &mut Vec<(OrganismId, ScaffoldContractError)>,
     audited: bool,
@@ -3162,12 +2549,12 @@ fn observe_sealed_memory_fields(
         id
     };
     let observe = |memory: Option<&mut MemorySidecarState>, patch: &ExperiencePatch| {
-        memory.ok_or(ScaffoldContractError::BrainOwnershipMismatch)?.observe_sealed_patch_with_undo(patch, !audited)
+        let memory = memory.ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
+        if audited { memory.observe_sealed_patch(patch) } else { memory.observe_sealed_patch_runtime(patch) }
     };
     let mut record = |id: OrganismId, result| {
         updates.push(match result {
-            Ok((receipt, undo)) => {
-                staged_memories_rollback.record_observation_undo(id.raw(), undo);
+            Ok(receipt) => {
                 last_memory_update_receipts.push(receipt);
                 true
             }
@@ -3577,437 +2964,10 @@ fn record_optional_elapsed_ns(field: &mut u64, started: Option<Instant>) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-pub(crate) enum CuratedFounderGpuResidencyState {
-    NotStarted,
-    Pending,
-    Committed,
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct CuratedFounderGpuResidencyPlanEntry {
-    final_population_slot: u32,
-    world_entity_id: WorldEntityId,
-    organism_id: OrganismId,
-    lineage_id: LineageId,
-    archive_birth_manifest_digest: Blake3Digest,
-    projection: N512FounderFoundationProjection,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct CuratedFounderGpuResidencyPlan {
-    state: CuratedFounderGpuResidencyState,
-    final_save_digest: String,
-    candidate_world_signature: HeadlessWorldSignatureDigest,
-    world_seed: u64,
-    world_tick: Tick,
-    source_run_identity: String,
-    entries: Vec<CuratedFounderGpuResidencyPlanEntry>,
-    fingerprint: [u64; 4],
-}
-
-impl CuratedFounderGpuResidencyPlan {
-    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-    fn from_accepted_operation(
-        operation: &CuratedFounderDurableOperation,
-        publication: &CuratedFounderDurablePublicationReceipt,
-    ) -> Self {
-        let archive_identities = publication.archive_receipt_identities();
-        let entries = operation
-            .accepted_bundle()
-            .entries
-            .iter()
-            .map(|accepted| {
-                let archived = archive_identities
-                    .iter()
-                    .find(|row| row.2 == accepted.plan_entry.organism_id)
-                    .expect("validated durable publication contains every accepted founder");
-                CuratedFounderGpuResidencyPlanEntry {
-                    final_population_slot: accepted.plan_entry.final_population_slot,
-                    world_entity_id: accepted.plan_entry.world_entity_id,
-                    organism_id: accepted.plan_entry.organism_id,
-                    lineage_id: accepted.plan_entry.lineage_id,
-                    archive_birth_manifest_digest: archived.4,
-                    projection: accepted.projection.clone(),
-                }
-            })
-            .collect::<Vec<_>>();
-        let mut plan = Self {
-            state: CuratedFounderGpuResidencyState::NotStarted,
-            final_save_digest: publication
-                .final_save_digest()
-                .expect("published curated founder receipt has a final save digest")
-                .to_string(),
-            candidate_world_signature: publication.candidate_world_signature(),
-            world_seed: publication.candidate_world_seed(),
-            world_tick: publication.candidate_world_tick(),
-            source_run_identity: publication.archive_source_run().to_string(),
-            entries,
-            fingerprint: [0; 4],
-        };
-        plan.fingerprint = curated_founder_gpu_residency_plan_fingerprint(&plan);
-        plan
-    }
-}
-
-fn curated_founder_gpu_residency_plan_fingerprint(plan: &CuratedFounderGpuResidencyPlan) -> [u64; 4] {
-    let mut digest = CanonicalDigestBuilder::new(b"alife.curated-founder.gpu-residency-plan.v1");
-    digest.write_utf8(&plan.final_save_digest);
-    digest.write_u16(plan.candidate_world_signature.schema_version);
-    for word in plan.candidate_world_signature.words {
-        digest.write_u64(word);
-    }
-    digest.write_u64(plan.world_seed);
-    digest.write_u64(plan.world_tick.raw());
-    digest.write_utf8(&plan.source_run_identity);
-    digest.write_sequence_len(plan.entries.len());
-    for entry in &plan.entries {
-        digest.write_u32(entry.final_population_slot);
-        digest.write_u64(entry.world_entity_id.raw());
-        digest.write_u64(entry.organism_id.raw());
-        digest.write_u64(entry.lineage_id.raw());
-        digest.write_bytes(entry.archive_birth_manifest_digest.bytes());
-        let projection = &entry.projection;
-        let foundation = projection.foundation();
-        digest.write_u64(foundation.foundation_id);
-        digest.write_u16(foundation.version);
-        digest.write_u64(foundation.compatibility_family_id);
-        digest.write_u16(foundation.brain_class_id.raw());
-        digest.write_u16(projection.sensor_profile().raw());
-        digest.write_bytes(projection.foundation_asset_digest().bytes());
-        for word in projection.receipt().phenotype_hash().0 {
-            digest.write_u64(word);
-        }
-        for word in projection.receipt().digest() {
-            digest.write_u64(word);
-        }
-        digest.write_bytes(projection.frozen_abi().address_map_digest().bytes());
-    }
-    digest.finish256()
-}
-
-#[derive(Debug, Error)]
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-pub(crate) enum CuratedFounderResetRuntimeError {
-    #[error("curated founder reset requires the runtime-owned durable save boundary")]
-    MissingDurability,
-    #[error("curated founder reset requires the already-attached lineage archive")]
-    MissingLineageArchive,
-    #[error("curated founder reset requires the attached lineage archive source run ID")]
-    MissingLineageRunId,
-    #[error("no retained curated founder operation is available for same-process retry")]
-    NoRetainedOperation,
-    #[error("a curated founder operation is retained; retry it before starting another reset")]
-    RetainedOperationPending,
-    #[error("a curated founder GPU residency plan is retained; recover it before starting another reset")]
-    RetainedResidencyPlanPending,
-    #[error("the retained curated founder GPU residency plan changed during retry")]
-    ResidencyPlanMismatch,
-    #[error("curated founder reset plan rejected before archive commit: {0}")]
-    Plan(#[from] CuratedFounderResetError),
-    #[error("curated founder reset bundle rejected before archive commit: {0}")]
-    Materialization(#[from] CuratedFounderMaterializationError),
-    #[error("curated founder reset staging rejected before archive commit: {0}")]
-    PreCommit(#[from] CuratedFounderStagingError),
-    #[error("curated founder reset durable publication refresh failed after publication: {error}")]
-    DurableRefresh {
-        evidence: CuratedFounderResetRuntimeEvidence,
-        #[source]
-        error: GameAppShellError,
-    },
-    #[error("curated founder reset GPU checkpoint notification failed after publication: {error}")]
-    DurableCheckpointNotification {
-        evidence: CuratedFounderResetRuntimeEvidence,
-        #[source]
-        error: GameAppShellError,
-    },
-    #[error("curated founder GPU residency remains retryable before submission: {error}")]
-    GpuResidencyPreSubmit {
-        #[source]
-        error: ScaffoldContractError,
-    },
-    #[error("curated founder GPU residency is unknown after submission: {error}")]
-    GpuResidencyUnknown {
-        evidence: Option<CuratedFounderResetRuntimeEvidence>,
-        #[source]
-        error: ScaffoldContractError,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-pub(crate) struct CuratedFounderResetAttempt {
-    publication: CuratedFounderDurableOperationAttempt,
-    gpu_residency: CuratedFounderGpuResidencyState,
-}
-
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-impl CuratedFounderResetAttempt {
-    pub(crate) const fn publication_status(&self) -> CuratedFounderPublicationStatus {
-        self.publication.status()
-    }
-
-    pub(crate) const fn save_state(&self) -> CuratedFounderSaveState {
-        self.publication.save_state()
-    }
-
-    pub(crate) const fn gpu_residency_state(&self) -> CuratedFounderGpuResidencyState {
-        self.gpu_residency
-    }
-
-    pub(crate) fn receipt(&self) -> &crate::curated_founder_staging::CuratedFounderDurablePublicationReceipt {
-        self.publication.receipt()
-    }
-
-    pub(crate) fn expected_save_digest(&self) -> Option<&str> {
-        self.publication.expected_save_digest()
-    }
-
-    pub(crate) fn actual_save_digest(&self) -> Option<&str> {
-        self.publication.actual_save_digest()
-    }
-
-    pub(crate) fn proposed_save_digest(&self) -> &str {
-        self.publication.proposed_save_digest()
-    }
-
-    pub(crate) fn cause(&self) -> Option<&str> {
-        self.publication.cause()
-    }
-
-    pub(crate) fn archive_receipt_count(&self) -> usize {
-        self.receipt().archive_receipt_count()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-pub(crate) struct CuratedFounderResetRuntimeEvidence {
-    pub(crate) status: CuratedFounderPublicationStatus,
-    pub(crate) save_state: CuratedFounderSaveState,
-    pub(crate) gpu_residency: CuratedFounderGpuResidencyState,
-    pub(crate) expected_save_digest: Option<String>,
-    pub(crate) actual_save_digest: Option<String>,
-    pub(crate) proposed_save_digest: String,
-    pub(crate) cause: Option<String>,
-    pub(crate) archive_count: usize,
-}
-
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-impl CuratedFounderResetRuntimeEvidence {
-    fn from_attempt(result: &CuratedFounderResetAttempt) -> Self {
-        Self {
-            status: result.publication_status(),
-            save_state: result.save_state(),
-            gpu_residency: result.gpu_residency_state(),
-            expected_save_digest: result.expected_save_digest().map(str::to_string),
-            actual_save_digest: result.actual_save_digest().map(str::to_string),
-            proposed_save_digest: result.proposed_save_digest().to_string(),
-            cause: result.cause().map(str::to_string),
-            archive_count: result.archive_receipt_count(),
-        }
-    }
-}
-
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-pub(crate) type CuratedFounderResetRuntimeResult =
-    Result<CuratedFounderResetRuntimeEvidence, CuratedFounderResetRuntimeError>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-pub(crate) struct LiveAgentResetIntent {
-    pub(crate) final_agents: Vec<CuratedFounderAgentInput>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-pub(crate) enum CuratedFounderResetDispatchRejection {
-    MultipleCommands,
-    RetainedOperationPending,
-    RetainedResidencyPlanPending,
-    Runtime { message: String },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
 pub(crate) enum CuratedFounderResetDispatchResult {
     Idle,
-    PreCommitRejected {
-        rejection: CuratedFounderResetDispatchRejection,
-    },
-    Published {
-        status: CuratedFounderPublicationStatus,
-        save_state: CuratedFounderSaveState,
-        gpu_residency: CuratedFounderGpuResidencyState,
-        proposed_save_digest: String,
-        archive_count: usize,
-    },
-    Conflict {
-        expected_save_digest: String,
-        actual_save_digest: String,
-        proposed_save_digest: String,
-        archive_count: usize,
-        save_state: CuratedFounderSaveState,
-        gpu_residency: CuratedFounderGpuResidencyState,
-        retryable: bool,
-    },
-    Unknown {
-        cause: String,
-        proposed_save_digest: String,
-        archive_count: usize,
-        save_state: CuratedFounderSaveState,
-        gpu_residency: CuratedFounderGpuResidencyState,
-        retryable: bool,
-    },
-}
-
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-pub(crate) trait CuratedFounderResetRuntimePort {
-    #[allow(clippy::result_large_err)]
-    fn dispatch_attempt(&mut self, intent: LiveAgentResetIntent) -> CuratedFounderResetRuntimeResult;
-
-    #[allow(clippy::result_large_err)]
-    fn dispatch_retry(&mut self) -> CuratedFounderResetRuntimeResult;
-}
-
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-pub(crate) fn project_curated_founder_reset_result(
-    result: CuratedFounderResetRuntimeResult,
-) -> CuratedFounderResetDispatchResult {
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => return project_curated_founder_reset_runtime_error(error),
-    };
-
-    match result.status {
-        CuratedFounderPublicationStatus::Published | CuratedFounderPublicationStatus::AlreadyApplied => {
-            CuratedFounderResetDispatchResult::Published {
-                status: result.status,
-                save_state: result.save_state,
-                gpu_residency: result.gpu_residency,
-                proposed_save_digest: result.proposed_save_digest,
-                archive_count: result.archive_count,
-            }
-        }
-        CuratedFounderPublicationStatus::ArchiveCommittedSaveConflict => CuratedFounderResetDispatchResult::Conflict {
-            expected_save_digest: result
-                .expected_save_digest
-                .expect("conflict runtime evidence has an expected save digest"),
-            actual_save_digest: result.actual_save_digest.expect("conflict runtime evidence has an actual save digest"),
-            proposed_save_digest: result.proposed_save_digest,
-            archive_count: result.archive_count,
-            save_state: result.save_state,
-            gpu_residency: result.gpu_residency,
-            retryable: true,
-        },
-        CuratedFounderPublicationStatus::ArchiveCommittedSaveFailure => CuratedFounderResetDispatchResult::Unknown {
-            cause: result.cause.expect("unknown runtime evidence has a publication cause"),
-            proposed_save_digest: result.proposed_save_digest,
-            archive_count: result.archive_count,
-            save_state: result.save_state,
-            gpu_residency: result.gpu_residency,
-            retryable: true,
-        },
-    }
-}
-
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-fn project_curated_founder_reset_runtime_error(
-    error: CuratedFounderResetRuntimeError,
-) -> CuratedFounderResetDispatchResult {
-    match error {
-        CuratedFounderResetRuntimeError::RetainedOperationPending => {
-            CuratedFounderResetDispatchResult::PreCommitRejected {
-                rejection: CuratedFounderResetDispatchRejection::RetainedOperationPending,
-            }
-        }
-        CuratedFounderResetRuntimeError::RetainedResidencyPlanPending => {
-            CuratedFounderResetDispatchResult::PreCommitRejected {
-                rejection: CuratedFounderResetDispatchRejection::RetainedResidencyPlanPending,
-            }
-        }
-        CuratedFounderResetRuntimeError::DurableRefresh { evidence, error } => project_post_publication_failure(
-            evidence,
-            "durable publication refresh",
-            error,
-            CuratedFounderSaveState::Unknown,
-            false,
-            "manual recovery is required",
-        ),
-        CuratedFounderResetRuntimeError::DurableCheckpointNotification { evidence, error } => {
-            let save_state = evidence.save_state;
-            project_post_publication_failure(
-                evidence,
-                "durable checkpoint notification",
-                error,
-                save_state,
-                false,
-                "manual recovery is required",
-            )
-        }
-        error @ (CuratedFounderResetRuntimeError::MissingDurability
-        | CuratedFounderResetRuntimeError::MissingLineageArchive
-        | CuratedFounderResetRuntimeError::MissingLineageRunId
-        | CuratedFounderResetRuntimeError::NoRetainedOperation
-        | CuratedFounderResetRuntimeError::ResidencyPlanMismatch
-        | CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { .. }
-        | CuratedFounderResetRuntimeError::Plan(_)
-        | CuratedFounderResetRuntimeError::Materialization(_)
-        | CuratedFounderResetRuntimeError::PreCommit(_)) => CuratedFounderResetDispatchResult::PreCommitRejected {
-            rejection: CuratedFounderResetDispatchRejection::Runtime { message: error.to_string() },
-        },
-        CuratedFounderResetRuntimeError::GpuResidencyUnknown { evidence, error } => {
-            let (proposed_save_digest, archive_count, save_state) = evidence.map_or_else(
-                || (String::new(), 0, CuratedFounderSaveState::Unknown),
-                |evidence| (evidence.proposed_save_digest, evidence.archive_count, evidence.save_state),
-            );
-            CuratedFounderResetDispatchResult::Unknown {
-                cause: error.to_string(),
-                proposed_save_digest,
-                archive_count,
-                save_state,
-                gpu_residency: CuratedFounderGpuResidencyState::Unknown,
-                retryable: false,
-            }
-        }
-    }
-}
-
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-fn project_post_publication_failure(
-    evidence: CuratedFounderResetRuntimeEvidence,
-    phase: &str,
-    error: GameAppShellError,
-    save_state: CuratedFounderSaveState,
-    retryable: bool,
-    recovery: &str,
-) -> CuratedFounderResetDispatchResult {
-    let publication = match evidence.status {
-        CuratedFounderPublicationStatus::Published => "published",
-        CuratedFounderPublicationStatus::AlreadyApplied => "already-applied",
-        CuratedFounderPublicationStatus::ArchiveCommittedSaveConflict => "archive-committed-conflict",
-        CuratedFounderPublicationStatus::ArchiveCommittedSaveFailure => "archive-committed-save-failure",
-    };
-    CuratedFounderResetDispatchResult::Unknown {
-        cause: format!("{phase} failed after {publication} durable publication: {error}; {recovery}"),
-        proposed_save_digest: evidence.proposed_save_digest,
-        archive_count: evidence.archive_count,
-        save_state,
-        gpu_residency: evidence.gpu_residency,
-        retryable,
-    }
-}
-
-impl CuratedFounderResetRuntimePort for GpuLiveBrainRuntime {
-    fn dispatch_attempt(&mut self, intent: LiveAgentResetIntent) -> CuratedFounderResetRuntimeResult {
-        self.attempt_live_agent_reset(intent).map(|result| CuratedFounderResetRuntimeEvidence::from_attempt(&result))
-    }
-
-    fn dispatch_retry(&mut self) -> CuratedFounderResetRuntimeResult {
-        self.retry_curated_founder_reset().map(|result| CuratedFounderResetRuntimeEvidence::from_attempt(&result))
-    }
 }
 
 /// Measured manipulation evidence bound to one sealed patch. App-only and
@@ -4125,7 +3085,6 @@ pub struct GpuLiveBrainRuntime {
     residents: BTreeMap<u64, ResidentCognition>,
     appearances: CreatureAppearanceCache,
     memories: BTreeMap<u64, MemorySidecarState>,
-    staged_memories_rollback: StagedMemoriesRollback,
     topologies: BTreeMap<u64, std::sync::Arc<TopologySidecar>>,
     sleep_journal_neural_authorities: BTreeMap<u64, SleepJournalNeuralAuthority>,
     live_policy_exact_base_required: bool,
@@ -4154,11 +3113,9 @@ pub struct GpuLiveBrainRuntime {
     schedule_sleep: bool,
     sealed_patches: Vec<ExperiencePatch>,
     sealed_patch_counts: Option<BTreeMap<u64, usize>>,
-    staged_sealed_patches_rollback: StagedSealedPatchesRollback,
     sealed_patch_count: usize,
     restored_replay_patches: std::sync::Arc<Vec<ExperiencePatch>>,
     last_sealed_patches: Vec<ExperiencePatch>,
-    staged_last_sealed_patches_rollback: StagedLastSealedPatchesRollback,
     observe_sidecars: bool,
     retain_sealed_patch_history: bool,
     last_learning_receipts: Vec<GpuLearningReceipt>,
@@ -4193,11 +3150,6 @@ pub struct GpuLiveBrainRuntime {
     paused_completed_sleep_permit: Option<Box<DurableCompletedCheckpointPermitV1>>,
     lineage_library: Option<LineageLibrary>,
     lineage_run_id: Option<String>,
-    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-    retained_curated_founder_operation: Option<CuratedFounderDurableOperation>,
-    retained_curated_founder_gpu_residency_plan: Option<CuratedFounderGpuResidencyPlan>,
-    retained_curated_founder_gpu_residency_receipt: Option<GpuCuratedResidencyReceipt>,
-    curated_first_tick_pending: bool,
     archive_learned_capture_policy: ArchiveLearnedCapturePolicy,
     archive_birth_manifests: BTreeMap<u64, Blake3Digest>,
     archive_retirement_receipts: BTreeMap<u64, ArchiveRetirementReceipt>,
@@ -4206,8 +3158,6 @@ pub struct GpuLiveBrainRuntime {
     forced_retirement_post_receipt_failure: bool,
     #[cfg(test)]
     retirement_backend_removal_count: usize,
-    #[cfg(any(test, feature = "gpu-tests"))]
-    forced_late_advance_failure: bool,
 }
 
 pub const PLAYER_RESOURCE_PLACEMENT_SCHEMA_VERSION: u16 = 1;
@@ -4271,179 +3221,6 @@ pub(crate) struct LiveRuntimeSaveAuthorityView {
     pub deterministic_seed: u64,
     pub sensor_profile: SensorProfile,
     pub organism_ids: Vec<OrganismId>,
-}
-
-impl LiveAuthorityOwner for GpuLiveBrainRuntime {
-    fn world_and_residents(&mut self) -> (&mut HeadlessWorld, &mut BTreeMap<u64, ResidentCognition>) {
-        (&mut self.world, &mut self.residents)
-    }
-}
-
-#[cfg(feature = "bevy-app")]
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct CuratedFirstGpuActionTestEvidence {
-    pub receipt: alife_gpu_backend::GpuCuratedResidencyReceipt,
-    pub summary: LiveBrainTickSummary,
-    pub post_action_world: HeadlessWorld,
-    pub pre_action_position: Vec3f,
-    pub selected_world_entity_id: WorldEntityId,
-    pub selected_organism_id: OrganismId,
-    pub residency_gate_rejections: u8,
-    pub gpu_selection_count: u64,
-    pub sealed_patch_count: usize,
-}
-
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-type CuratedFounderDurableRefresh = fn(&mut GpuLiveCheckpointDurability, &str) -> Result<(), GameAppShellError>;
-
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-fn curated_founder_gpu_residency_state(
-    retained_plan: &Option<CuratedFounderGpuResidencyPlan>,
-) -> CuratedFounderGpuResidencyState {
-    retained_plan.as_ref().map(|plan| plan.state).unwrap_or(CuratedFounderGpuResidencyState::NotStarted)
-}
-
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-#[allow(clippy::result_large_err)]
-fn attempt_curated_founder_reset_with_owned_authorities(
-    checkpoint_durability: &mut Option<GpuLiveCheckpointDurability>,
-    lineage_library: &mut Option<LineageLibrary>,
-    lineage_run_id: Option<&str>,
-    world: &mut HeadlessWorld,
-    retained_operation: &mut Option<CuratedFounderDurableOperation>,
-    retained_plan: &mut Option<CuratedFounderGpuResidencyPlan>,
-    request: Option<CuratedFounderResetRequest>,
-) -> Result<CuratedFounderResetAttempt, CuratedFounderResetRuntimeError> {
-    attempt_curated_founder_reset_with_owned_authorities_and_refresh(
-        checkpoint_durability,
-        lineage_library,
-        lineage_run_id,
-        world,
-        retained_operation,
-        retained_plan,
-        request,
-        |durability, expected_digest| durability.refresh_published(expected_digest).map(|_| ()),
-    )
-}
-
-#[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-#[allow(clippy::result_large_err)]
-// Keep the separately owned world, persistence, archive, and retry authorities explicit.
-#[allow(clippy::too_many_arguments)]
-fn attempt_curated_founder_reset_with_owned_authorities_and_refresh(
-    checkpoint_durability: &mut Option<GpuLiveCheckpointDurability>,
-    lineage_library: &mut Option<LineageLibrary>,
-    lineage_run_id: Option<&str>,
-    world: &mut HeadlessWorld,
-    retained_operation: &mut Option<CuratedFounderDurableOperation>,
-    retained_plan: &mut Option<CuratedFounderGpuResidencyPlan>,
-    request: Option<CuratedFounderResetRequest>,
-    refresh_published: CuratedFounderDurableRefresh,
-) -> Result<CuratedFounderResetAttempt, CuratedFounderResetRuntimeError> {
-    if checkpoint_durability.is_none() {
-        return Err(CuratedFounderResetRuntimeError::MissingDurability);
-    }
-    if lineage_library.is_none() {
-        return Err(CuratedFounderResetRuntimeError::MissingLineageArchive);
-    }
-    if retained_operation.is_some() && request.is_some() {
-        return Err(CuratedFounderResetRuntimeError::RetainedOperationPending);
-    }
-    if retained_plan.is_some() && request.is_some() {
-        return Err(CuratedFounderResetRuntimeError::RetainedResidencyPlanPending);
-    }
-
-    let (operation, operation_was_retained) = match retained_operation.take() {
-        Some(operation) => (operation, true),
-        None => {
-            let request = request.ok_or(CuratedFounderResetRuntimeError::NoRetainedOperation)?;
-            let archive_run_id = lineage_run_id.ok_or(CuratedFounderResetRuntimeError::MissingLineageRunId)?;
-            let plan = plan_curated_founder_reset(&request)?;
-            let bundle = materialize_curated_founder_bundle(&plan)?;
-            let durability = checkpoint_durability.as_ref().expect("durability presence was checked above");
-            let lineage_library = lineage_library.as_ref().expect("lineage archive presence was checked above");
-            let operation = CuratedFounderDurableOperation::bind_and_stage(
-                &plan,
-                bundle,
-                &durability.durable_manifest,
-                world,
-                lineage_library,
-                archive_run_id,
-            )?;
-            (operation, false)
-        }
-    };
-
-    let publication = {
-        let durability = checkpoint_durability.as_ref().expect("durability presence was checked above");
-        let lineage_library = lineage_library.as_ref().expect("lineage archive presence was checked above");
-        match operation.attempt(&durability.durable_manifest, lineage_library, world) {
-            Ok(publication) => publication,
-            Err(error) => {
-                if operation_was_retained {
-                    *retained_operation = Some(operation);
-                }
-                return Err(error.into());
-            }
-        }
-    };
-
-    if publication.retains_operation() {
-        *retained_operation = Some(operation);
-        return Ok(CuratedFounderResetAttempt {
-            publication,
-            gpu_residency: curated_founder_gpu_residency_state(retained_plan),
-        });
-    }
-
-    let final_save_digest = match publication.final_save_digest() {
-        Some(digest) => digest,
-        None => {
-            *retained_operation = None;
-            let result = CuratedFounderResetAttempt {
-                publication,
-                gpu_residency: curated_founder_gpu_residency_state(retained_plan),
-            };
-            return Err(CuratedFounderResetRuntimeError::DurableRefresh {
-                evidence: CuratedFounderResetRuntimeEvidence::from_attempt(&result),
-                error: GameAppShellError::InvalidProductionFrontend {
-                    message: "curated founder success omitted its verified final save digest".to_string(),
-                },
-            });
-        }
-    };
-
-    let next_plan = CuratedFounderGpuResidencyPlan::from_accepted_operation(&operation, publication.receipt());
-    if let Some(existing_plan) = retained_plan.as_ref() {
-        if existing_plan.fingerprint != next_plan.fingerprint {
-            *retained_operation = Some(operation);
-            return Err(CuratedFounderResetRuntimeError::ResidencyPlanMismatch);
-        }
-    } else {
-        *retained_plan = Some(next_plan);
-    }
-
-    if let Err(error) = refresh_published(
-        checkpoint_durability.as_mut().expect("durability presence was checked above"),
-        final_save_digest,
-    ) {
-        *retained_operation = None;
-        if let Some(plan) = retained_plan.as_mut() {
-            plan.state = CuratedFounderGpuResidencyState::Unknown;
-        }
-        let result =
-            CuratedFounderResetAttempt { publication, gpu_residency: CuratedFounderGpuResidencyState::Unknown };
-        return Err(CuratedFounderResetRuntimeError::DurableRefresh {
-            evidence: CuratedFounderResetRuntimeEvidence::from_attempt(&result),
-            error,
-        });
-    }
-
-    let plan = retained_plan.as_mut().expect("published curated founder reset has an exact GPU residency plan");
-    plan.state = CuratedFounderGpuResidencyState::Pending;
-    let result = CuratedFounderResetAttempt { publication, gpu_residency: CuratedFounderGpuResidencyState::Pending };
-    Ok(result)
 }
 
 const LINEAGE_SOURCE_RUN_DOMAIN: &[u8] = b"alife.production.lineage-source-run.v1";
@@ -5505,329 +4282,6 @@ impl GpuLiveBrainRuntime {
             .is_some_and(|durability| durability.durable_manifest.is_owned_reclamation_active())
     }
 
-    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-    #[allow(clippy::result_large_err)]
-    fn build_live_agent_reset_request(
-        &self,
-        intent: LiveAgentResetIntent,
-    ) -> Result<CuratedFounderResetRequest, CuratedFounderResetRuntimeError> {
-        let durability =
-            self.checkpoint_durability.as_ref().ok_or(CuratedFounderResetRuntimeError::MissingDurability)?;
-        let source_run_identity =
-            self.lineage_run_id.clone().ok_or(CuratedFounderResetRuntimeError::MissingLineageRunId)?;
-        let target_population = u32::try_from(intent.final_agents.len()).map_err(|_| {
-            CuratedFounderResetRuntimeError::Plan(CuratedFounderResetError::AgentCountMismatch {
-                expected: u32::MAX,
-                actual: intent.final_agents.len(),
-            })
-        })?;
-        let foundation_asset = FoundationWeightAsset::builtin_nano512_v1(self.sensor_profile)
-            .map_err(|_| CuratedFounderResetRuntimeError::Plan(CuratedFounderResetError::FoundationMismatch))?;
-        let foundation_manifest = foundation_asset.manifest();
-        let foundation = FoundationGeneticIdentity::new(
-            foundation_manifest.foundation_id().raw(),
-            foundation_manifest.foundation_version().raw() as u16,
-            foundation_manifest.compatibility_family_id().raw(),
-            BrainCapacityClass::N512_ID,
-        )
-        .map_err(|_| CuratedFounderResetRuntimeError::Plan(CuratedFounderResetError::FoundationMismatch))?;
-        let save = &durability.published.save;
-        Ok(CuratedFounderResetRequest {
-            policy_label: Some(CURATED_FOUNDER_RESET_POLICY.to_string()),
-            source_save_identity: save.save_id.clone(),
-            source_save_label: format!("durable-save:{}", save.save_id),
-            source_save_seed: save.deterministic_seed,
-            world_seed: save.world.seed,
-            restored_tick: save.world.tick,
-            target_population,
-            sensor_profile: self.sensor_profile,
-            foundation,
-            foundation_content_digest: foundation_asset.digest(),
-            source_run_identity,
-            final_agents: intent.final_agents,
-        })
-    }
-
-    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn attempt_live_agent_reset(
-        &mut self,
-        intent: LiveAgentResetIntent,
-    ) -> Result<CuratedFounderResetAttempt, CuratedFounderResetRuntimeError> {
-        let request = self.build_live_agent_reset_request(intent)?;
-        self.attempt_curated_founder_reset(request)
-    }
-
-    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn attempt_curated_founder_reset(
-        &mut self,
-        request: CuratedFounderResetRequest,
-    ) -> Result<CuratedFounderResetAttempt, CuratedFounderResetRuntimeError> {
-        let result = attempt_curated_founder_reset_with_owned_authorities(
-            &mut self.checkpoint_durability,
-            &mut self.lineage_library,
-            self.lineage_run_id.as_deref(),
-            &mut self.world,
-            &mut self.retained_curated_founder_operation,
-            &mut self.retained_curated_founder_gpu_residency_plan,
-            Some(request),
-        )?;
-        self.note_curated_founder_durable_checkpoint(&result)?;
-        if self
-            .retained_curated_founder_gpu_residency_plan
-            .as_ref()
-            .is_some_and(|plan| matches!(plan.state, CuratedFounderGpuResidencyState::Pending))
-        {
-            let receipt = self.commit_retained_curated_founder_gpu_residency(Some(&result))?;
-            self.retained_curated_founder_gpu_residency_receipt = Some(receipt);
-            self.curated_first_tick_pending = true;
-        }
-        Ok(result)
-    }
-
-    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn retry_curated_founder_reset(
-        &mut self,
-    ) -> Result<CuratedFounderResetAttempt, CuratedFounderResetRuntimeError> {
-        let result = attempt_curated_founder_reset_with_owned_authorities(
-            &mut self.checkpoint_durability,
-            &mut self.lineage_library,
-            self.lineage_run_id.as_deref(),
-            &mut self.world,
-            &mut self.retained_curated_founder_operation,
-            &mut self.retained_curated_founder_gpu_residency_plan,
-            None,
-        )?;
-        self.note_curated_founder_durable_checkpoint(&result)?;
-        if self
-            .retained_curated_founder_gpu_residency_plan
-            .as_ref()
-            .is_some_and(|plan| matches!(plan.state, CuratedFounderGpuResidencyState::Pending))
-        {
-            let receipt = self.commit_retained_curated_founder_gpu_residency(Some(&result))?;
-            self.retained_curated_founder_gpu_residency_receipt = Some(receipt);
-            self.curated_first_tick_pending = true;
-        }
-        Ok(result)
-    }
-
-    /// Publishes prepared resident and sidecar maps after GPU residency completes.
-    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn commit_retained_curated_founder_gpu_residency(
-        &mut self,
-        publication: Option<&CuratedFounderResetAttempt>,
-    ) -> Result<GpuCuratedResidencyReceipt, CuratedFounderResetRuntimeError> {
-        let plan = self
-            .retained_curated_founder_gpu_residency_plan
-            .as_ref()
-            .ok_or(CuratedFounderResetRuntimeError::NoRetainedOperation)?
-            .clone();
-        if !matches!(plan.state, CuratedFounderGpuResidencyState::Pending)
-            || curated_founder_gpu_residency_plan_fingerprint(&plan) != plan.fingerprint
-        {
-            return Err(CuratedFounderResetRuntimeError::ResidencyPlanMismatch);
-        }
-
-        let mut candidate_residents = BTreeMap::new();
-        let mut candidate_appearances = CreatureAppearanceCache::default();
-        if let Some(durability) = &self.checkpoint_durability {
-            candidate_appearances
-                .seed_saved(&durability.published.save.creatures)
-                .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?;
-        }
-        let mut candidate_memories = BTreeMap::new();
-        let mut candidate_topologies = BTreeMap::new();
-        let mut candidate_archive_birth_manifests = BTreeMap::new();
-        let mut candidate_handle_keys = Vec::with_capacity(plan.entries.len());
-        let mut ordered_entries = Vec::with_capacity(plan.entries.len());
-        let profile_identity = SensorProfileIdentity {
-            profile_id: self.sensor_profile.into(),
-            profile_schema_version: 1,
-            sensory_abi_version: SensoryAbiVersion::CURRENT.raw(),
-        };
-        for entry in &plan.entries {
-            let record = self.world.organism_registry().get(entry.organism_id).ok_or(
-                CuratedFounderResetRuntimeError::GpuResidencyPreSubmit {
-                    error: ScaffoldContractError::BrainOwnershipMismatch,
-                },
-            )?;
-            candidate_appearances
-                .admit(record)
-                .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?;
-            entry
-                .projection
-                .validate()
-                .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?;
-            if entry.projection.sensor_profile() != self.sensor_profile {
-                return Err(CuratedFounderResetRuntimeError::GpuResidencyPreSubmit {
-                    error: ScaffoldContractError::SensorProfileMismatch,
-                });
-            }
-            let phenotype = entry.projection.compiled_phenotype().clone();
-            let capacity = BrainCapacityClass::production_for_id(phenotype.brain_class_id())
-                .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?;
-            let compiler_inputs = entry
-                .projection
-                .compiler_inputs()
-                .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?;
-            let verified = PhenotypeCompiler::compile_validated(&compiler_inputs, &capacity)
-                .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?;
-            if verified != phenotype
-                || verified.phenotype_hash() != entry.projection.receipt().phenotype_hash()
-                || phenotype.foundation_abi().foundation_payload_digest()
-                    != Some(entry.projection.foundation_asset_digest())
-            {
-                return Err(CuratedFounderResetRuntimeError::GpuResidencyPreSubmit {
-                    error: ScaffoldContractError::PhenotypeCompile,
-                });
-            }
-            let resident = ResidentCognition {
-                neural_receptors: ResidentNeuralReceptors::compile(&phenotype)
-                    .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?,
-                factorized_motor_channels: phenotype
-                    .candidate_decoder()
-                    .factorized_motor_channels(&phenotype)
-                    .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?
-                    .into(),
-                phenotype: std::sync::Arc::new(phenotype.clone()),
-                genome: std::sync::Arc::new(entry.projection.source_brain_genome().clone()),
-                verified_source_phenotype: None,
-                development: entry.projection.runtime_development_state().clone(),
-                compiler_inputs: std::sync::Arc::new(compiler_inputs),
-                legacy_nano512_compatibility_receipt: None,
-                homeostasis: HomeostaticSnapshot::baseline(plan.world_tick),
-                sleep_scheduler: GpuSleepScheduler::new(
-                    sleep_consolidation_config_for(&phenotype)
-                        .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?,
-                )
-                .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?,
-                next_sequence: 1,
-                language_grounding: LanguageGroundingLedger::default(),
-                life_statistics: PassiveLifeStatistics::new(entry.organism_id, plan.world_tick)
-                    .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?,
-                attention_hysteresis: alife_core::HysteresisState::default(),
-                predictor: predictor_for_phenotype(&phenotype)
-                    .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?,
-                approximate_cache: Default::default(),
-                last_cognitive_context: None,
-                last_selected_motor_bundle: None,
-                last_cognitive_work: CognitiveWorkReceipt::zero(),
-                last_sleep_work: None,
-                last_structural_edit_receipts: Vec::new(),
-                last_sleep_report: None,
-            };
-            let raw = entry.organism_id.raw();
-            if candidate_residents.insert(raw, resident).is_some()
-                || candidate_archive_birth_manifests.insert(raw, entry.archive_birth_manifest_digest).is_some()
-            {
-                return Err(CuratedFounderResetRuntimeError::GpuResidencyPreSubmit {
-                    error: ScaffoldContractError::BrainOwnershipMismatch,
-                });
-            }
-            candidate_handle_keys.push(raw);
-            candidate_memories.insert(
-                raw,
-                Self::new_memory_sidecar(entry.organism_id, &candidate_residents[&raw].phenotype)
-                    .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?,
-            );
-            candidate_topologies.insert(
-                raw,
-                std::sync::Arc::new(
-                    TopologySidecar::new_profiled(entry.organism_id, profile_identity, TopologicalMapConfig::default())
-                        .map_err(|error| CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error })?,
-                ),
-            );
-            ordered_entries.push(GpuCuratedResidencyEntry {
-                organism_id: entry.organism_id,
-                opaque_target_identity: GpuCuratedResidencyTargetIdentity::new(entry.world_entity_id.raw()),
-                phenotype,
-                exact_phenotype_hash: entry.projection.receipt().phenotype_hash(),
-                exact_foundation_hash: entry.projection.foundation_asset_digest(),
-            });
-        }
-        let cohort = GpuCuratedResidencyCohort {
-            expected_old_generation: self.backend.curated_residency_generation(),
-            new_generation_fingerprint: plan.fingerprint,
-            ordered_entries,
-        };
-        candidate_appearances.retain_organisms(&candidate_handle_keys.iter().copied().collect());
-        let outcome = self.backend.replace_curated_cohort(&cohort);
-        let receipt = match outcome {
-            GpuCuratedResidencyOutcome::Committed(receipt) => receipt,
-            GpuCuratedResidencyOutcome::PreSubmitFailure { error, .. } => {
-                return Err(CuratedFounderResetRuntimeError::GpuResidencyPreSubmit { error });
-            }
-            GpuCuratedResidencyOutcome::Unknown { error, .. } => {
-                if let Some(plan) = self.retained_curated_founder_gpu_residency_plan.as_mut() {
-                    plan.state = CuratedFounderGpuResidencyState::Unknown;
-                }
-                return Err(CuratedFounderResetRuntimeError::GpuResidencyUnknown {
-                    evidence: publication.map(CuratedFounderResetRuntimeEvidence::from_attempt),
-                    error,
-                });
-            }
-        };
-        let candidate_handles = candidate_handle_keys
-            .into_iter()
-            .zip(receipt.ordered_residents.iter().map(|resident| resident.handle))
-            .collect();
-        self.handles = candidate_handles;
-        self.residents = candidate_residents;
-        self.appearances = candidate_appearances;
-        self.memories = candidate_memories;
-        self.topologies = candidate_topologies;
-        self.retained_learning.clear();
-        self.archive_birth_manifests = candidate_archive_birth_manifests;
-        if let Some(plan) = self.retained_curated_founder_gpu_residency_plan.as_mut() {
-            plan.state = CuratedFounderGpuResidencyState::Committed;
-        }
-        Ok(receipt)
-    }
-
-    #[cfg_attr(not(feature = "bevy-app"), allow(dead_code))]
-    #[allow(clippy::result_large_err)]
-    fn note_curated_founder_durable_checkpoint(
-        &mut self,
-        result: &CuratedFounderResetAttempt,
-    ) -> Result<(), CuratedFounderResetRuntimeError> {
-        if !matches!(
-            result.publication_status(),
-            CuratedFounderPublicationStatus::Published | CuratedFounderPublicationStatus::AlreadyApplied
-        ) {
-            return Ok(());
-        }
-        let durability =
-            self.checkpoint_durability.as_ref().ok_or(CuratedFounderResetRuntimeError::MissingDurability)?;
-        let durable_reference = match durability.durable_reference() {
-            Ok(reference) => reference,
-            Err(error) => {
-                self.retained_curated_founder_operation = None;
-                if let Some(plan) = self.retained_curated_founder_gpu_residency_plan.as_mut() {
-                    plan.state = CuratedFounderGpuResidencyState::Unknown;
-                }
-                let mut evidence = CuratedFounderResetRuntimeEvidence::from_attempt(result);
-                evidence.gpu_residency = CuratedFounderGpuResidencyState::Unknown;
-                return Err(CuratedFounderResetRuntimeError::DurableCheckpointNotification { evidence, error });
-            }
-        };
-        if let Err(error) = self.backend.note_durable_checkpoint(durable_reference) {
-            self.retained_curated_founder_operation = None;
-            if let Some(plan) = self.retained_curated_founder_gpu_residency_plan.as_mut() {
-                plan.state = CuratedFounderGpuResidencyState::Unknown;
-            }
-            let mut evidence = CuratedFounderResetRuntimeEvidence::from_attempt(result);
-            evidence.gpu_residency = CuratedFounderGpuResidencyState::Unknown;
-            return Err(CuratedFounderResetRuntimeError::DurableCheckpointNotification {
-                evidence,
-                error: error.into(),
-            });
-        }
-        Ok(())
-    }
-
     pub fn new(
         backend: GpuClosedLoopBackend,
         world: HeadlessWorld,
@@ -5852,187 +4306,6 @@ impl GpuLiveBrainRuntime {
             sensor_profile,
             GpuLiveRuntimeConstructionOptions::production(),
         )
-    }
-
-    #[cfg(feature = "bevy-app")]
-    #[doc(hidden)]
-    pub fn run_curated_first_gpu_action_for_test(
-        save_path: impl AsRef<std::path::Path>,
-    ) -> Result<CuratedFirstGpuActionTestEvidence, GameAppShellError> {
-        let invalid = |message: &str| GameAppShellError::InvalidProductionFrontend { message: message.to_string() };
-        let save = PortableSaveFile::from_json_file(save_path.as_ref())?;
-        let world = save.restore_headless_world()?;
-        let backend = GpuClosedLoopBackend::new_required(alife_gpu_backend::GpuRuntimeProfile::production_v1())
-            .map_err(|error| GameAppShellError::NeuralBackendUnavailable { message: error.to_string() })?;
-        let mut runtime = Self::new_causal_acceptance_profiled(
-            backend,
-            world,
-            save.deterministic_seed,
-            save.config.brain_class,
-            SensorProfile::PrivilegedAffordanceV1,
-        )?;
-        let bindings = runtime.world.organism_entity_ids();
-        if bindings.len() < 2 {
-            return Err(invalid("curated first-tick test seam requires two registered organisms"));
-        }
-        let foundation_asset = FoundationWeightAsset::builtin_nano512_v1(runtime.sensor_profile)
-            .map_err(|error| invalid(&error.to_string()))?;
-        let foundation_manifest = foundation_asset.manifest();
-        let foundation = FoundationGeneticIdentity::new(
-            foundation_manifest.foundation_id().raw(),
-            foundation_manifest.foundation_version().raw() as u16,
-            foundation_manifest.compatibility_family_id().raw(),
-            BrainCapacityClass::N512_ID,
-        )
-        .map_err(|error| invalid(&error.to_string()))?;
-        let final_agents = bindings
-            .iter()
-            .take(2)
-            .enumerate()
-            .map(|(slot, (organism_id, world_entity_id))| CuratedFounderAgentInput {
-                world_entity_id: *world_entity_id,
-                organism_id: Some(*organism_id),
-                final_population_slot: u32::try_from(slot).expect("the two-row test cohort fits in a population slot"),
-                legacy_genome_id: None,
-            })
-            .collect::<Vec<_>>();
-        let source_run_identity = format!("task-3.2b4c-test-seam:{}", save.save_id);
-        let founder_plan = plan_curated_founder_reset(&CuratedFounderResetRequest {
-            policy_label: Some(CURATED_FOUNDER_RESET_POLICY.to_string()),
-            source_save_identity: save.save_id.clone(),
-            source_save_label: format!("test-save:{}", save.save_id),
-            source_save_seed: save.deterministic_seed,
-            world_seed: save.world.seed,
-            restored_tick: runtime.world.tick(),
-            target_population: 2,
-            sensor_profile: runtime.sensor_profile,
-            foundation,
-            foundation_content_digest: foundation_asset.digest(),
-            source_run_identity: source_run_identity.clone(),
-            final_agents,
-        })
-        .map_err(|error| invalid(&error.to_string()))?;
-        let bundle = materialize_curated_founder_bundle(&founder_plan).map_err(|error| invalid(&error.to_string()))?;
-        // Mirror durable staging. The CPU biology and the new GPU slots must
-        // describe the very same founders when the first tick reconciles them.
-        for entry in &bundle.entries {
-            runtime.world.replace_organism_record_exact(
-                WorldOrganismRecord::newborn(
-                    entry.plan_entry.organism_id,
-                    entry.plan_entry.world_entity_id,
-                    entry.genome.clone(),
-                    entry.phenotype.clone(),
-                    founder_plan.restored_tick,
-                )
-                .map_err(|error| invalid(&error.to_string()))?,
-            )?;
-        }
-        let mut plan = CuratedFounderGpuResidencyPlan {
-            state: CuratedFounderGpuResidencyState::Pending,
-            final_save_digest: format!("test-save-digest:{}", save.save_id),
-            candidate_world_signature: runtime.world.canonical_signature_digest()?,
-            world_seed: save.world.seed,
-            world_tick: runtime.world.tick(),
-            source_run_identity,
-            entries: bundle
-                .entries
-                .into_iter()
-                .map(|entry| {
-                    let mut digest_bytes = [0; 32];
-                    digest_bytes[..4].copy_from_slice(&entry.plan_entry.final_population_slot.to_le_bytes());
-                    CuratedFounderGpuResidencyPlanEntry {
-                        final_population_slot: entry.plan_entry.final_population_slot,
-                        world_entity_id: entry.plan_entry.world_entity_id,
-                        organism_id: entry.plan_entry.organism_id,
-                        lineage_id: entry.plan_entry.lineage_id,
-                        archive_birth_manifest_digest: Blake3Digest::from_bytes(digest_bytes),
-                        projection: entry.projection,
-                    }
-                })
-                .collect(),
-            fingerprint: [0; 4],
-        };
-        plan.fingerprint = curated_founder_gpu_residency_plan_fingerprint(&plan);
-
-        runtime.curated_first_tick_pending = true;
-        let baseline_tick = runtime.world.tick();
-        let baseline_handles = runtime.handles.clone();
-        let baseline_resident_keys = runtime.residents.keys().copied().collect::<Vec<_>>();
-        let baseline_memory_keys = runtime.memories.keys().copied().collect::<Vec<_>>();
-        let baseline_topology_keys = runtime.topologies.keys().copied().collect::<Vec<_>>();
-        let mut residency_gate_rejections: u8 = 0;
-        let mut record_rejection = |runtime: &Self| -> Result<(), GameAppShellError> {
-            if runtime.curated_first_tick_residency_gate().is_ok()
-                || runtime.world.tick() != baseline_tick
-                || runtime.handles != baseline_handles
-                || runtime.residents.keys().copied().collect::<Vec<_>>() != baseline_resident_keys
-                || runtime.memories.keys().copied().collect::<Vec<_>>() != baseline_memory_keys
-                || runtime.topologies.keys().copied().collect::<Vec<_>>() != baseline_topology_keys
-            {
-                return Err(invalid("curated first-tick residency rejection mutated runtime state"));
-            }
-            residency_gate_rejections = residency_gate_rejections.saturating_add(1);
-            Ok(())
-        };
-
-        runtime.retained_curated_founder_gpu_residency_plan = None;
-        runtime.retained_curated_founder_gpu_residency_receipt = None;
-        record_rejection(&runtime)?;
-
-        let mut invalid_plan = plan.clone();
-        runtime.curated_first_tick_pending = false;
-        invalid_plan.state = CuratedFounderGpuResidencyState::NotStarted;
-        runtime.retained_curated_founder_gpu_residency_plan = Some(invalid_plan.clone());
-        record_rejection(&runtime)?;
-
-        invalid_plan.state = CuratedFounderGpuResidencyState::Pending;
-        runtime.retained_curated_founder_gpu_residency_plan = Some(invalid_plan.clone());
-        record_rejection(&runtime)?;
-
-        invalid_plan.state = CuratedFounderGpuResidencyState::Unknown;
-        runtime.retained_curated_founder_gpu_residency_plan = Some(invalid_plan);
-        record_rejection(&runtime)?;
-
-        runtime.retained_curated_founder_gpu_residency_plan = Some(plan);
-        let receipt =
-            runtime.commit_retained_curated_founder_gpu_residency(None).map_err(|error| invalid(&error.to_string()))?;
-        runtime.retained_curated_founder_gpu_residency_receipt = Some(receipt.clone());
-        runtime.curated_first_tick_pending = true;
-
-        let mut mismatched_receipt = receipt.clone();
-        mismatched_receipt.generation_fingerprint[0] ^= 1;
-        runtime.retained_curated_founder_gpu_residency_receipt = Some(mismatched_receipt);
-        if runtime.curated_first_tick_residency_gate().is_ok() || runtime.world.tick() != baseline_tick {
-            return Err(invalid("mismatched curated first-tick receipt was admitted"));
-        }
-        residency_gate_rejections = residency_gate_rejections.saturating_add(1);
-        runtime.retained_curated_founder_gpu_residency_receipt = Some(receipt.clone());
-
-        let first_resident =
-            receipt.ordered_residents.first().ok_or_else(|| invalid("curated first-tick receipt is empty"))?;
-        let selected_world_entity_id = WorldEntityId(first_resident.opaque_target_identity.raw());
-        let selected_organism_id = first_resident.organism_id;
-        let pre_action_position = runtime
-            .world
-            .entity(selected_world_entity_id)
-            .ok_or_else(|| invalid("receipt-bound world object is absent"))?
-            .position;
-        let selection_before = runtime.backend.completed_selection_count();
-        let summary =
-            runtime.tick()?.into_iter().next().ok_or_else(|| invalid("curated first tick returned no summary"))?;
-        let gpu_selection_count = runtime.backend.completed_selection_count().saturating_sub(selection_before);
-        let sealed_patch_count = runtime.sealed_patch_count();
-        Ok(CuratedFirstGpuActionTestEvidence {
-            receipt,
-            summary,
-            post_action_world: runtime.world_snapshot(),
-            pre_action_position,
-            selected_world_entity_id,
-            selected_organism_id,
-            residency_gate_rejections,
-            gpu_selection_count,
-            sealed_patch_count,
-        })
     }
 
     /// Creates a production GPU runtime whose immutable genetic archives are
@@ -6317,7 +4590,6 @@ impl GpuLiveBrainRuntime {
             residents: BTreeMap::new(),
             appearances: CreatureAppearanceCache::default(),
             memories: BTreeMap::new(),
-            staged_memories_rollback: StagedMemoriesRollback::default(),
             topologies: BTreeMap::new(),
             sleep_journal_neural_authorities: BTreeMap::new(),
             live_policy_exact_base_required: false,
@@ -6345,11 +4617,9 @@ impl GpuLiveBrainRuntime {
             schedule_sleep: options.schedule_sleep,
             sealed_patches: Vec::new(),
             sealed_patch_counts: Some(BTreeMap::new()),
-            staged_sealed_patches_rollback: StagedSealedPatchesRollback::Inactive,
             sealed_patch_count: 0,
             restored_replay_patches: Default::default(),
             last_sealed_patches: Vec::new(),
-            staged_last_sealed_patches_rollback: StagedLastSealedPatchesRollback::Inactive,
             observe_sidecars: options.observe_sidecars,
             retain_sealed_patch_history: options.retain_sealed_patch_history,
             last_learning_receipts: Vec::new(),
@@ -6384,10 +4654,6 @@ impl GpuLiveBrainRuntime {
             paused_completed_sleep_permit: None,
             lineage_library,
             lineage_run_id,
-            retained_curated_founder_operation: None,
-            retained_curated_founder_gpu_residency_plan: None,
-            retained_curated_founder_gpu_residency_receipt: None,
-            curated_first_tick_pending: false,
             archive_learned_capture_policy,
             archive_birth_manifests: BTreeMap::new(),
             archive_retirement_receipts: BTreeMap::new(),
@@ -6396,8 +4662,6 @@ impl GpuLiveBrainRuntime {
             forced_retirement_post_receipt_failure: false,
             #[cfg(test)]
             retirement_backend_removal_count: 0,
-            #[cfg(any(test, feature = "gpu-tests"))]
-            forced_late_advance_failure: false,
         };
         Ok(runtime)
     }
@@ -7512,8 +5776,7 @@ impl GpuLiveBrainRuntime {
             self.backend.remove_brain(handle)?;
             self.handles.remove(&raw);
             self.residents.remove(&raw);
-            let previous_memory = self.memories.remove(&raw);
-            self.staged_memories_rollback.record_replaced(raw, previous_memory);
+            self.memories.remove(&raw);
             self.topologies.remove(&raw);
         }
 
@@ -7608,8 +5871,7 @@ impl GpuLiveBrainRuntime {
                 }
                 self.handles.insert(raw, handle);
                 self.residents.insert(raw, resident);
-                let previous_memory = self.memories.insert(raw, memory);
-                self.staged_memories_rollback.record_replaced(raw, previous_memory);
+                self.memories.insert(raw, memory);
                 self.topologies.insert(raw, std::sync::Arc::new(topology));
             }
             live_cursor = batch_end;
@@ -7820,8 +6082,7 @@ impl GpuLiveBrainRuntime {
             self.handles.remove(&raw);
         }
         self.residents.remove(&raw);
-        let previous_memory = self.memories.remove(&raw);
-        self.staged_memories_rollback.record_replaced(raw, previous_memory);
+        self.memories.remove(&raw);
         self.training_sampling_resume.remove(&raw);
         self.topologies.remove(&raw);
         self.retained_learning.remove(&raw);
@@ -8017,69 +6278,6 @@ impl GpuLiveBrainRuntime {
         Ok(true)
     }
 
-    fn curated_first_tick_residency_gate(&self) -> Result<Option<&GpuCuratedResidencyReceipt>, GameAppShellError> {
-        let reject = || GameAppShellError::InvalidProductionFrontend {
-            message: "curated first tick residency receipt is absent or mismatched".to_string(),
-        };
-        let Some(plan) = self.retained_curated_founder_gpu_residency_plan.as_ref() else {
-            return if self.curated_first_tick_pending || self.retained_curated_founder_gpu_residency_receipt.is_some() {
-                Err(reject())
-            } else {
-                Ok(None)
-            };
-        };
-        if plan.state != CuratedFounderGpuResidencyState::Committed {
-            return Err(reject());
-        }
-        if !self.curated_first_tick_pending {
-            return Ok(None);
-        }
-        if curated_founder_gpu_residency_plan_fingerprint(plan) != plan.fingerprint
-            || plan.world_tick > self.world.tick()
-        {
-            return Err(reject());
-        }
-        let receipt = self.retained_curated_founder_gpu_residency_receipt.as_ref().ok_or_else(reject)?;
-        if !receipt.submission_completed
-            || receipt.generation_fingerprint != plan.fingerprint
-            || receipt.backend_hardware_generation != self.backend.hardware_receipt().generation
-            || receipt.ordered_residents.len() != plan.entries.len()
-            || self.handles.len() != receipt.ordered_residents.len()
-            || self.residents.len() != receipt.ordered_residents.len()
-            || self.memories.len() != receipt.ordered_residents.len()
-            || self.topologies.len() != receipt.ordered_residents.len()
-            || receipt.ordered_residents.is_empty()
-        {
-            return Err(reject());
-        }
-
-        let world_bindings = self.world.organism_entity_ids();
-        for (entry, resident) in plan.entries.iter().zip(&receipt.ordered_residents) {
-            let world_entity_id = WorldEntityId(resident.opaque_target_identity.raw());
-            if world_entity_id.validate().is_err()
-                || resident.organism_id != entry.organism_id
-                || resident.opaque_target_identity.raw() != entry.world_entity_id.raw()
-                || resident.exact_phenotype_hash != entry.projection.receipt().phenotype_hash()
-                || resident.exact_foundation_hash != entry.projection.foundation_asset_digest()
-                || !world_bindings.iter().any(|(organism_id, bound_entity_id)| {
-                    *organism_id == resident.organism_id && *bound_entity_id == world_entity_id
-                })
-            {
-                return Err(reject());
-            }
-            let Some(handle) = self.handles.get(&resident.organism_id.raw()) else {
-                return Err(reject());
-            };
-            if *handle != resident.handle
-                || handle.organism_id() != resident.organism_id
-                || handle.phenotype_hash() != resident.exact_phenotype_hash
-            {
-                return Err(reject());
-            }
-        }
-        Ok(Some(receipt))
-    }
-
     pub fn tick(&mut self) -> Result<Vec<LiveBrainTickSummary>, GameAppShellError> {
         Ok(match self.tick_outcome()? {
             GpuLiveTickOutcome::Progressed(summaries) => summaries,
@@ -8269,12 +6467,7 @@ impl GpuLiveBrainRuntime {
             };
             self.next_shader_poll = Some(Instant::now() + std::time::Duration::from_millis(delay_ms));
         }
-        let world_tick_before = self.world.tick().raw();
-        let measure_clone_wall_time = self.performance_measurement_enabled;
-        let staged_sleep = StagedSleepAuthority::capture(self);
-        let (result, clone_sample) = tick_with_sleep_progress_inner(self, measure_clone_wall_time, |runtime| {
-            runtime.tick_with_sleep_progress_staged(&mut progress)
-        });
+        let result = self.tick_with_sleep_progress_staged(&mut progress);
         if result.is_err() {
             #[cfg(feature = "hot-weight-workbench")]
             {
@@ -8282,36 +6475,7 @@ impl GpuLiveBrainRuntime {
                 self.training.recent_activity.clear();
                 self.training.terminal_biology.clear();
             }
-            staged_sleep.restore(self);
-        } else {
-            self.staged_sealed_patches_rollback = StagedSealedPatchesRollback::Inactive;
-            self.staged_memories_rollback.commit();
-            self.staged_last_sealed_patches_rollback = StagedLastSealedPatchesRollback::Inactive;
         }
-        self.performance_metrics.rollback_clone_calls = self.performance_metrics.rollback_clone_calls.saturating_add(1);
-        if measure_clone_wall_time {
-            self.performance_metrics.rollback_clone_wall_ns =
-                self.performance_metrics.rollback_clone_wall_ns.saturating_add(clone_sample.total_wall_ns);
-            self.performance_metrics.rollback_world_clone_task_ns =
-                self.performance_metrics.rollback_world_clone_task_ns.saturating_add(clone_sample.world_task_ns);
-            self.performance_metrics.rollback_residents_clone_task_ns = self
-                .performance_metrics
-                .rollback_residents_clone_task_ns
-                .saturating_add(clone_sample.residents_task_ns);
-        }
-        self.performance_metrics.rollback_resident_rows =
-            self.performance_metrics.rollback_resident_rows.saturating_add(clone_sample.resident_rows);
-        self.performance_metrics.rollback_world_object_rows =
-            self.performance_metrics.rollback_world_object_rows.saturating_add(clone_sample.world_object_rows);
-        if result.is_ok() && self.world.tick().raw() > world_tick_before {
-            self.performance_metrics.rollback_clone_progress_calls =
-                self.performance_metrics.rollback_clone_progress_calls.saturating_add(1);
-        } else {
-            self.performance_metrics.rollback_clone_zero_progress_calls =
-                self.performance_metrics.rollback_clone_zero_progress_calls.saturating_add(1);
-        }
-        // Host staging can restore the world and resident maps, but it cannot
-        // undo a committed GPU learning or sleep-promotion transaction.
         if result.is_err() && self.post_irreversible_gpu_commit_fail_stop_armed {
             self.backend.fail_stop(GpuSessionFailStopCause::CheckpointRestoreFailed);
         }
@@ -8422,19 +6586,11 @@ impl GpuLiveBrainRuntime {
             &self.residents,
             &mut self.sealed_patches,
             &mut self.sealed_patch_counts,
-            &mut self.staged_sealed_patches_rollback,
             additions,
         );
     }
 
     pub(super) fn retain_live_last_sealed_patches(&mut self) {
-        if self.last_sealed_patches.iter().all(|patch| self.handles.contains_key(&patch.header().organism_id.raw())) {
-            return;
-        }
-        materialize_staged_last_sealed_patches_rollback(
-            &mut self.staged_last_sealed_patches_rollback,
-            &self.last_sealed_patches,
-        );
         self.last_sealed_patches.retain(|patch| self.handles.contains_key(&patch.header().organism_id.raw()));
     }
 
@@ -10172,8 +8328,6 @@ impl GpuLiveBrainRuntime {
         if sealed.is_empty() {
             return Ok(Vec::new());
         }
-        let curated_first_tick_succeeded =
-            self.curated_first_tick_pending && sealed.len() == 1 && sealed[0].patch.outcome().success;
         let learning_batch = sealed
             .iter()
             .map(|selection| (selection.handle, &selection.patch, &selection.neural_receptors))
@@ -10204,7 +8358,6 @@ impl GpuLiveBrainRuntime {
                 let residents = &mut self.residents;
                 let memories = &mut self.memories;
                 let topologies = &mut self.topologies;
-                let staged_memories_rollback = &mut self.staged_memories_rollback;
                 let last_memory_update_receipts = &mut self.last_memory_update_receipts;
                 let last_memory_observation_errors = &mut self.last_memory_observation_errors;
                 let last_topology_observations = &mut self.last_topology_observations;
@@ -10215,7 +8368,6 @@ impl GpuLiveBrainRuntime {
                         let mem = observe_sealed_memory_fields(
                             residents,
                             memories,
-                            staged_memories_rollback,
                             last_memory_update_receipts,
                             last_memory_observation_errors,
                             audited,
@@ -10322,7 +8474,6 @@ impl GpuLiveBrainRuntime {
             let memory_updates = observe_sealed_memory_fields(
                 &mut self.residents,
                 &mut self.memories,
-                &mut self.staged_memories_rollback,
                 &mut self.last_memory_update_receipts,
                 &mut self.last_memory_observation_errors,
                 audited,
@@ -10449,21 +8600,11 @@ impl GpuLiveBrainRuntime {
         for patch in committed_patches {
             let organism_id = patch.header().organism_id;
             if let Some(index) = last_patch_index_by_organism.get(&organism_id.raw()).copied() {
-                let previous = std::mem::replace(&mut self.last_sealed_patches[index], patch);
-                if let StagedLastSealedPatchesRollback::Clean { original_len, replaced } =
-                    &mut self.staged_last_sealed_patches_rollback
-                {
-                    if index < *original_len {
-                        replaced.push((index, previous));
-                    }
-                }
+                self.last_sealed_patches[index] = patch;
             } else {
                 last_patch_index_by_organism.insert(organism_id.raw(), self.last_sealed_patches.len());
                 self.last_sealed_patches.push(patch);
             }
-        }
-        if curated_first_tick_succeeded {
-            self.curated_first_tick_pending = false;
         }
         Ok(summaries)
     }
@@ -10864,11 +9005,6 @@ impl GpuLiveBrainRuntime {
     pub(crate) fn world_mut(&mut self) -> &mut HeadlessWorld {
         &mut self.world
     }
-
-    #[cfg(any(test, feature = "gpu-tests"))]
-    pub fn force_late_advance_failure_for_test(&mut self) {
-        self.forced_late_advance_failure = true;
-    }
 }
 
 fn validate_candidate_newborn(
@@ -11159,10 +9295,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::{
-        curated_founder_materializer::materialize_curated_founder_bundle, plan_curated_founder_reset,
-        CuratedFounderAgentInput, CuratedFounderResetRequest, CURATED_FOUNDER_RESET_POLICY,
-    };
     use alife_archive::{LineageLibrary, LineageLibraryConfig};
     #[cfg(feature = "gpu-tests")]
     use alife_core::{ActionTarget, CandidateActionFamily, OutcomeCreditPacket, PreActionBrainEvidence};
@@ -11949,393 +10081,11 @@ mod tests {
                 .unwrap()
         );
 
-        let before_tick = runtime.world.tick();
-        let before_objects = runtime.world.object_snapshots();
-        let before_records = runtime.world.organism_registry().iter().cloned().collect::<Vec<_>>();
-        let before_resident = runtime.residents.get(&organism_id.raw()).unwrap().clone();
-        let before_sealed_patches = runtime.sealed_patches().to_vec();
-        let before_latest_patches = runtime.last_sealed_patches.clone();
-        let before_memories = runtime.memories.clone();
-        let before_topologies = runtime.topologies.clone();
-        let sealed_before_failure = runtime.sealed_patch_count();
-        runtime.force_late_advance_failure_for_test();
-        let result = runtime.tick();
-        assert!(matches!(result, Err(GameAppShellError::Core(ScaffoldContractError::NonMonotonicTick))));
-        assert_eq!(runtime.last_learning_receipts().len(), 1);
-        // Host authority rolls back after the irreversible device commit.
-        // Further neural actions must stop instead of reusing the old sequence.
-        assert_eq!(runtime.sealed_patch_count(), sealed_before_failure);
-        assert_eq!(runtime.sealed_patches(), before_sealed_patches.as_slice());
-        assert_eq!(runtime.last_sealed_patches, before_latest_patches);
-        assert_eq!(runtime.memories, before_memories);
-        assert_eq!(runtime.topologies, before_topologies);
-        assert!(runtime.backend.ensure_neural_actions_available().is_err());
-        assert_eq!(runtime.world.tick(), before_tick);
-        assert_eq!(runtime.world.object_snapshots(), before_objects);
-        assert_eq!(runtime.world.organism_registry().iter().cloned().collect::<Vec<_>>(), before_records);
-        let resident = runtime.residents.get(&organism_id.raw()).unwrap();
-        assert_eq!(resident.genome, before_resident.genome);
-        assert_eq!(resident.phenotype, before_resident.phenotype);
-        assert_eq!(resident.homeostasis, before_resident.homeostasis);
-        assert_eq!(resident.development, before_resident.development);
-        assert_eq!(resident.next_sequence, before_resident.next_sequence);
-
-        let projected =
-            project_curated_founder_reset_runtime_error(CuratedFounderResetRuntimeError::GpuResidencyUnknown {
-                evidence: Some(CuratedFounderResetRuntimeEvidence {
-                    status: CuratedFounderPublicationStatus::Published,
-                    save_state: CuratedFounderSaveState::Verified,
-                    gpu_residency: CuratedFounderGpuResidencyState::Pending,
-                    expected_save_digest: Some("old-save".to_string()),
-                    actual_save_digest: Some("old-save".to_string()),
-                    proposed_save_digest: "published-save".to_string(),
-                    cause: None,
-                    archive_count: 2,
-                }),
-                error: ScaffoldContractError::NeuralBackendUnavailable,
-            });
-
-        assert!(matches!(
-            projected,
-            CuratedFounderResetDispatchResult::Unknown {
-                proposed_save_digest,
-                archive_count: 2,
-                save_state: CuratedFounderSaveState::Verified,
-                gpu_residency: CuratedFounderGpuResidencyState::Unknown,
-                retryable: false,
-                ..
-            } if proposed_save_digest == "published-save"
-        ));
-
         fs::remove_dir_all(asset_root).unwrap();
     }
 
     #[cfg(feature = "gpu-tests")]
     struct NoProgressSleepDriver;
-
-    const CURATED_RUNTIME_WORLD_SEED: u64 = 0xA11F_E3E2_3C3A_0001;
-    const CURATED_RUNTIME_WORLD_ENTITY_IDS: [u64; 3] = [1, 2, 3];
-    const CURATED_RUNTIME_ORGANISM_IDS: [u64; 3] = [101, 202, 303];
-
-    struct CuratedRuntimeAuthorityFixture {
-        request: CuratedFounderResetRequest,
-        source_save: PortableSaveFile,
-        world: HeadlessWorld,
-        durable_root: PathBuf,
-        durable_save_path: PathBuf,
-        asset_root: PathBuf,
-        archive_root: PathBuf,
-        durability: Option<GpuLiveCheckpointDurability>,
-        lineage_library: Option<LineageLibrary>,
-        archive_run_id: String,
-    }
-
-    impl Drop for CuratedRuntimeAuthorityFixture {
-        fn drop(&mut self) {
-            let _ = self.lineage_library.take();
-            let _ = self.durability.take();
-            let _ = fs::remove_dir_all(&self.durable_root);
-            let _ = fs::remove_dir_all(&self.archive_root);
-        }
-    }
-
-    fn curated_runtime_request() -> CuratedFounderResetRequest {
-        let sensor_profile = SensorProfile::PrivilegedAffordanceV1;
-        let foundation_asset = FoundationWeightAsset::builtin_nano512_v1(sensor_profile).unwrap();
-        let foundation_manifest = foundation_asset.manifest();
-        let foundation = FoundationGeneticIdentity::new(
-            foundation_manifest.foundation_id().raw(),
-            foundation_manifest.foundation_version().raw() as u16,
-            foundation_manifest.compatibility_family_id().raw(),
-            BrainCapacityClass::N512_ID,
-        )
-        .unwrap();
-        let final_agents = (0..3)
-            .rev()
-            .map(|slot| CuratedFounderAgentInput {
-                world_entity_id: WorldEntityId(CURATED_RUNTIME_WORLD_ENTITY_IDS[slot as usize]),
-                organism_id: Some(OrganismId(CURATED_RUNTIME_ORGANISM_IDS[slot as usize])),
-                final_population_slot: slot,
-                legacy_genome_id: None,
-            })
-            .collect();
-        CuratedFounderResetRequest {
-            policy_label: Some(CURATED_FOUNDER_RESET_POLICY.to_string()),
-            source_save_identity: "save-curated-runtime".to_string(),
-            source_save_label: "runtime authority fixture".to_string(),
-            source_save_seed: CURATED_RUNTIME_WORLD_SEED,
-            world_seed: CURATED_RUNTIME_WORLD_SEED,
-            restored_tick: Tick::ZERO,
-            target_population: 3,
-            sensor_profile,
-            foundation,
-            foundation_content_digest: foundation_asset.digest(),
-            source_run_identity: "curated-runtime-source".to_string(),
-            final_agents,
-        }
-    }
-
-    fn archive_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-        fn visit(root: &Path, current: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
-            for entry in fs::read_dir(current).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    visit(root, &path, files);
-                } else {
-                    files.insert(path.strip_prefix(root).unwrap().to_path_buf(), fs::read(path).unwrap());
-                }
-            }
-        }
-        let mut files = BTreeMap::new();
-        visit(root, root, &mut files);
-        files
-    }
-
-    fn registry_snapshot(world: &HeadlessWorld) -> Vec<Vec<u8>> {
-        let mut records =
-            world.organism_registry().iter().map(|record| serde_json::to_vec(record).unwrap()).collect::<Vec<_>>();
-        records.sort();
-        records
-    }
-
-    struct CuratedRuntimeAuthoritySnapshot {
-        world_signature: alife_world::HeadlessWorldSignatureDigest,
-        registry: Vec<Vec<u8>>,
-        save: Vec<u8>,
-        archive: BTreeMap<PathBuf, Vec<u8>>,
-        archive_count: Option<u64>,
-    }
-
-    fn authority_snapshot(fixture: &CuratedRuntimeAuthorityFixture) -> CuratedRuntimeAuthoritySnapshot {
-        let archive_count = fixture.lineage_library.as_ref().map(|library| library.manifest_count().unwrap());
-        CuratedRuntimeAuthoritySnapshot {
-            world_signature: fixture.world.canonical_signature_digest().unwrap(),
-            registry: registry_snapshot(&fixture.world),
-            save: fs::read(&fixture.durable_save_path).unwrap(),
-            archive: archive_snapshot(&fixture.archive_root),
-            archive_count,
-        }
-    }
-
-    fn assert_authority_unchanged(before: CuratedRuntimeAuthoritySnapshot, fixture: &CuratedRuntimeAuthorityFixture) {
-        let after = authority_snapshot(fixture);
-        assert_eq!(after.world_signature, before.world_signature);
-        assert_eq!(after.registry, before.registry);
-        assert_eq!(after.save, before.save);
-        assert_eq!(after.archive, before.archive);
-        if let (Some(before_count), Some(after_count)) = (before.archive_count, after.archive_count) {
-            assert_eq!(after_count, before_count);
-        }
-    }
-
-    fn curated_runtime_authority_fixture(label: &str) -> CuratedRuntimeAuthorityFixture {
-        let mut request = curated_runtime_request();
-        let mut source_world = HeadlessScenarioBuilder::new(CURATED_RUNTIME_WORLD_SEED)
-            .agent("runtime-founder-0", OrganismId(CURATED_RUNTIME_ORGANISM_IDS[0]), Vec3f::ZERO)
-            .agent("runtime-founder-1", OrganismId(CURATED_RUNTIME_ORGANISM_IDS[1]), Vec3f::new(1.0, 0.0, 0.0))
-            .agent("runtime-founder-2", OrganismId(CURATED_RUNTIME_ORGANISM_IDS[2]), Vec3f::new(2.0, 0.0, 0.0))
-            .build()
-            .unwrap();
-        request.restored_tick = source_world.try_advance_tick().unwrap();
-        let source_save = PortableSaveFile::from_headless_world(
-            "save-curated-runtime",
-            &source_world,
-            RuntimeConfig::deterministic_default(CURATED_RUNTIME_WORLD_SEED, BrainScaleTier::Nano512),
-            AssetManifest::empty(),
-            Vec::new(),
-        )
-        .unwrap();
-        let world = source_save.restore_headless_world().unwrap();
-        let suffix = format!("{}-{label}", std::process::id());
-        let archive_root = std::env::temp_dir().join(format!("alife-curated-runtime-archive-{suffix}"));
-        let durable_root = std::env::temp_dir().join(format!("alife-curated-runtime-durable-{suffix}"));
-        let _ = fs::remove_dir_all(&archive_root);
-        let _ = fs::remove_dir_all(&durable_root);
-        fs::create_dir_all(&durable_root).unwrap();
-        let lineage_library = LineageLibrary::open(LineageLibraryConfig::profile_default(&archive_root)).unwrap();
-        let asset_root = std::env::current_dir().unwrap();
-        let durable_save_path = durable_root.join("live-save.json");
-        GpuDurableSaveManifest::publish_snapshot(&durable_save_path, &asset_root, &source_save).unwrap();
-        let (durable_manifest, published) =
-            GpuDurableSaveManifest::open_loaded(&durable_save_path, &asset_root).unwrap();
-        let store = GpuCheckpointAssetStore::new(asset_root.clone()).unwrap();
-        CuratedRuntimeAuthorityFixture {
-            request,
-            source_save,
-            world,
-            durable_root,
-            durable_save_path,
-            asset_root,
-            archive_root,
-            durability: Some(GpuLiveCheckpointDurability {
-                store,
-                durable_manifest,
-                published,
-                sleep_journal_entry_count: 0,
-                pending_restore: Default::default(),
-                legacy_journal_source: None,
-            }),
-            lineage_library: Some(lineage_library),
-            archive_run_id: "curated-runtime-archive".to_string(),
-        }
-    }
-
-    fn seed_retained_operation(
-        fixture: &CuratedRuntimeAuthorityFixture,
-        retained_operation: &mut Option<CuratedFounderDurableOperation>,
-    ) -> String {
-        let plan = plan_curated_founder_reset(&fixture.request).unwrap();
-        let bundle = materialize_curated_founder_bundle(&plan).unwrap();
-        let durability = fixture.durability.as_ref().unwrap();
-        let lineage_library = fixture.lineage_library.as_ref().unwrap();
-        let stage = |bundle| {
-            CuratedFounderDurableOperation::bind_and_stage(
-                &plan,
-                bundle,
-                &durability.durable_manifest,
-                &fixture.world,
-                lineage_library,
-                &fixture.archive_run_id,
-            )
-        };
-        let before = authority_snapshot(fixture);
-        let mut changed = bundle.clone();
-        let entry = &mut changed.entries[0];
-        assert_eq!(entry.biochemistry.development.age_ticks, Tick::ZERO);
-        entry.biochemistry.body.debit_energy_pro_rata(0.05).unwrap();
-        entry.biochemistry.validate_against(&entry.phenotype).unwrap();
-        assert!(matches!(stage(changed), Err(CuratedFounderStagingError::BundleMismatch { slot: Some(0), .. })));
-        let mut changed = bundle.clone();
-        changed.entries[0].genome.foundation.version = if plan.foundation.version == 1 { 2 } else { 1 };
-        assert!(matches!(stage(changed), Err(CuratedFounderStagingError::BundleMismatch { slot: Some(0), .. })));
-        assert_authority_unchanged(before, fixture);
-        let operation = stage(bundle).unwrap();
-        let proposed = operation.proposed_save_digest().to_string();
-        *retained_operation = Some(operation);
-        proposed
-    }
-
-    #[allow(clippy::result_large_err)]
-    fn run_curated_runtime_authority(
-        fixture: &mut CuratedRuntimeAuthorityFixture,
-        retained_operation: &mut Option<CuratedFounderDurableOperation>,
-        request: Option<CuratedFounderResetRequest>,
-    ) -> Result<CuratedFounderResetAttempt, CuratedFounderResetRuntimeError> {
-        let archive_run_id = fixture.archive_run_id.clone();
-        let mut retained_plan = None;
-        attempt_curated_founder_reset_with_owned_authorities(
-            &mut fixture.durability,
-            &mut fixture.lineage_library,
-            Some(&archive_run_id),
-            &mut fixture.world,
-            retained_operation,
-            &mut retained_plan,
-            request,
-        )
-    }
-
-    #[test]
-    fn independent_copy_can_retry_only_after_verified_rollback_and_live_revalidation() {
-        let f = curated_runtime_authority_fixture("copy-rollback");
-        let durable = f.durability.as_ref().unwrap();
-        let copy = f.durable_root.join("separate.json");
-        let error = |rollback_verified| alife_runtime::GpuRuntimeError::GpuCheckpointAuthorityPostCommitValidation {
-            committed_generation: 2,
-            last_known_good_generation: 1,
-            rollback_verified,
-            message: "copy did not validate".to_owned(),
-        };
-        assert!(durable.manual_copy_failure_is_recoverable(&copy, &error(true)));
-        assert!(!durable.manual_copy_failure_is_recoverable(&copy, &error(false)));
-        assert!(!durable.manual_copy_failure_is_recoverable(&f.durable_save_path, &error(true)));
-        GpuDurableSaveManifest::publish_snapshot(&f.durable_save_path, &f.asset_root, &f.source_save).unwrap();
-        assert!(!durable.manual_copy_failure_is_recoverable(&copy, &error(true)));
-    }
-
-    #[test]
-    fn curated_reset_missing_owned_authority_fails_before_archive_save_or_world_mutation() {
-        let mut fixture = curated_runtime_authority_fixture("missing-durability");
-        let before = authority_snapshot(&fixture);
-        let mut missing_durability = None;
-        let mut retained_operation = None;
-        let mut retained_plan = None;
-        let archive_run_id = fixture.archive_run_id.clone();
-        let request = fixture.request.clone();
-        let error = attempt_curated_founder_reset_with_owned_authorities(
-            &mut missing_durability,
-            &mut fixture.lineage_library,
-            Some(&archive_run_id),
-            &mut fixture.world,
-            &mut retained_operation,
-            &mut retained_plan,
-            Some(request),
-        )
-        .unwrap_err();
-        assert!(matches!(error, CuratedFounderResetRuntimeError::MissingDurability));
-        assert!(retained_operation.is_none());
-        assert_authority_unchanged(before, &fixture);
-
-        let mut fixture = curated_runtime_authority_fixture("missing-archive");
-        let before = authority_snapshot(&fixture);
-        let mut durability = fixture.durability.take();
-        let mut missing_library = None;
-        let mut retained_operation = None;
-        let mut retained_plan = None;
-        let archive_run_id = fixture.archive_run_id.clone();
-        let request = fixture.request.clone();
-        let error = attempt_curated_founder_reset_with_owned_authorities(
-            &mut durability,
-            &mut missing_library,
-            Some(&archive_run_id),
-            &mut fixture.world,
-            &mut retained_operation,
-            &mut retained_plan,
-            Some(request),
-        )
-        .unwrap_err();
-        assert!(matches!(error, CuratedFounderResetRuntimeError::MissingLineageArchive));
-        assert!(retained_operation.is_none());
-        assert_authority_unchanged(before, &fixture);
-    }
-
-    #[test]
-    fn curated_reset_post_archive_failure_retains_unknown_receipt_and_retries_exact_operation() {
-        let mut fixture = curated_runtime_authority_fixture("failure-retry");
-        let mut retained_operation = None;
-        let proposed = seed_retained_operation(&fixture, &mut retained_operation);
-        let old_world_signature = fixture.world.canonical_signature_digest().unwrap();
-        let old_registry = registry_snapshot(&fixture.world);
-        let durable_root = fixture.durable_root.clone();
-        fs::remove_dir_all(&durable_root).unwrap();
-
-        let failure = run_curated_runtime_authority(&mut fixture, &mut retained_operation, None).unwrap();
-        assert_eq!(failure.publication_status(), CuratedFounderPublicationStatus::ArchiveCommittedSaveFailure);
-        assert_eq!(failure.save_state(), CuratedFounderSaveState::Unknown);
-        assert_eq!(failure.gpu_residency_state(), CuratedFounderGpuResidencyState::NotStarted);
-        assert_eq!(failure.proposed_save_digest(), proposed);
-        assert!(failure.cause().is_some());
-        assert_eq!(failure.receipt().archive_receipt_count(), 3);
-        assert!(retained_operation.is_some());
-        assert_eq!(fixture.world.canonical_signature_digest().unwrap(), old_world_signature);
-        assert_eq!(registry_snapshot(&fixture.world), old_registry);
-        let archive_after_failure = archive_snapshot(fixture.lineage_library.as_ref().unwrap().root());
-        let archive_count_after_failure = fixture.lineage_library.as_ref().unwrap().manifest_count().unwrap();
-        assert_eq!(archive_count_after_failure, 3);
-
-        fs::create_dir_all(&durable_root).unwrap();
-        GpuDurableSaveManifest::publish_snapshot(&fixture.durable_save_path, &fixture.asset_root, &fixture.source_save)
-            .unwrap();
-        let retry = run_curated_runtime_authority(&mut fixture, &mut retained_operation, None).unwrap();
-        assert!(matches!(
-            retry.publication_status(),
-            CuratedFounderPublicationStatus::Published | CuratedFounderPublicationStatus::AlreadyApplied
-        ));
-        assert_eq!(retry.save_state(), CuratedFounderSaveState::Verified);
-        assert_eq!(retry.proposed_save_digest(), proposed);
-        assert!(retained_operation.is_none());
-        assert_eq!(fixture.lineage_library.as_ref().unwrap().manifest_count().unwrap(), 3);
-        assert_eq!(archive_snapshot(fixture.lineage_library.as_ref().unwrap().root()), archive_after_failure);
-    }
 
     #[test]
     fn n2048_gpu_birth_uses_foundation_bound_compiler_inputs() {
@@ -12721,6 +10471,3 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
-
-#[cfg(test)]
-mod replay_rollback_tests;

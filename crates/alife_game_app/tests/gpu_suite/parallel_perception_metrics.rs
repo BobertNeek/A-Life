@@ -322,7 +322,6 @@ fn disabled_measurement_keeps_all_timings_zero_while_tracking_parallel_counters(
     let delta = fixture.runtime.performance_metrics().delta_from(before);
     assert!(delta.all_timing_fields_zero(), "disabled measurement must not populate any clock-timed field: {delta:?}");
     assert_eq!(delta.tick_calls, 2);
-    assert_eq!(delta.rollback_clone_calls, 2);
     assert_eq!(delta.perception_grounded_organisms, 16);
     assert_eq!(delta.preparation_cpu_organisms, 16);
     assert_eq!(delta.inference_batches, 2);
@@ -381,9 +380,6 @@ fn parallel_and_serial_populated_worlds_report_non_zero_perception_and_cpu_metri
         assert!(delta.preparation_attention_context_task_ns > 0, "pop={population}: {delta:?}");
         assert!(delta.preparation_topology_concept_task_ns > 0, "pop={population}: {delta:?}");
         assert!(delta.preparation_gpu_upload_task_ns > 0, "pop={population}: {delta:?}");
-        assert!(delta.rollback_clone_wall_ns > 0, "pop={population}: {delta:?}");
-        assert!(delta.rollback_world_clone_task_ns > 0, "pop={population}: {delta:?}");
-        assert!(delta.rollback_residents_clone_task_ns > 0, "pop={population}: {delta:?}");
 
         // No double counts in wall-time decompositions or leaf stages.
         assert!(

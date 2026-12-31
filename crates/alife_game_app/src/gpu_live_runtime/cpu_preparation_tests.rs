@@ -249,43 +249,6 @@ fn one_owner_early_or_late_failure_does_not_corrupt_other_rows_or_hysteresis() {
 }
 
 #[test]
-fn preparation_panics_roll_back_the_real_staged_tick_wrapper() {
-    struct TestAuthority {
-        world: HeadlessWorld,
-        residents: BTreeMap<u64, ResidentCognition>,
-    }
-    impl LiveAuthorityOwner for TestAuthority {
-        fn world_and_residents(&mut self) -> (&mut HeadlessWorld, &mut BTreeMap<u64, ResidentCognition>) {
-            (&mut self.world, &mut self.residents)
-        }
-    }
-    let fixtures: Vec<_> = (0..8).map(|i| OwnerFixture::new(1 + i * 3)).collect();
-    let slots = canonical_slots(fixtures.len());
-    let jobs: Vec<_> = fixtures.iter().zip(&slots).map(|(f, s)| f.job(s)).collect();
-    let mut authority = TestAuthority {
-        world: HeadlessScenarioBuilder::new(8).food("food", Vec3f::ZERO, 0.8).build().unwrap(),
-        residents: BTreeMap::new(),
-    };
-    let initial = authority.world.canonical_signature_digest().unwrap();
-    for panic_row in [0, 4] {
-        let mut faults = visits(jobs.len());
-        faults.panic_row = Some(panic_row);
-        let continuation = AtomicUsize::new(0);
-        let (result, _) = tick_with_sleep_progress_inner(&mut authority, false, |owner| {
-            owner.world.try_advance_tick().unwrap();
-            assert_ne!(owner.world.canonical_signature_digest().unwrap(), initial);
-            let prepared = prepare_cpu_rows_inner(&jobs, 2, false, &faults)?;
-            continuation.fetch_add(1, Ordering::Relaxed);
-            Ok::<_, ScaffoldContractError>(prepared.len())
-        });
-        assert_eq!(result, Err(ScaffoldContractError::InvalidDecisionEvidence));
-        assert_eq!(continuation.load(Ordering::Relaxed), 0);
-        assert_eq!(authority.world.tick(), Tick::ZERO);
-        assert_eq!(authority.world.canonical_signature_digest().unwrap(), initial);
-    }
-}
-
-#[test]
 fn run_parallel_map_with_chunk_local_preserves_order_and_accumulates_all_items() {
     for len in [0usize, 1, 2, 3, 4, 7, 16, 50] {
         let items: Vec<u64> = (1..=len as u64).collect();

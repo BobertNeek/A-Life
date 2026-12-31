@@ -42,11 +42,8 @@ use bevy::{
 use crate::bevy_shell::{LiveBrainPresentationFrame, LiveBrainPresentationFrameResource};
 #[cfg(feature = "gpu-runtime")]
 use crate::bevy_shell::{
-    ProductionCuratedFounderResetCommand, ProductionCuratedFounderResetResultResource,
     ProductionGpuBrainAuthorityResource, ProductionGpuBrainRuntimeResource, ProductionGpuBrainTickScheduleResource,
 };
-#[cfg(feature = "gpu-runtime")]
-use crate::gpu_live_runtime::CuratedFounderResetRuntimePort;
 use crate::terrain_mesh::{build_production_terrain_meshes, TerrainMeshBuild};
 use crate::{creature_root_pose, grounded_root_height, CreatureVisualBounds, LiveBrainTickSummary};
 #[cfg(feature = "gpu-runtime")]
@@ -2026,40 +2023,6 @@ fn apply_production_runtime_load(world: &mut World) {
     }
 }
 
-#[cfg(feature = "gpu-runtime")]
-pub(crate) fn dispatch_production_curated_founder_reset_core<R: CuratedFounderResetRuntimePort>(
-    commands: &[ProductionCuratedFounderResetCommand],
-    runtime: &mut R,
-    result: &mut ProductionCuratedFounderResetResultResource,
-) {
-    if commands.len() != 1 {
-        result.outcome = crate::gpu_live_runtime::CuratedFounderResetDispatchResult::PreCommitRejected {
-            rejection: crate::gpu_live_runtime::CuratedFounderResetDispatchRejection::MultipleCommands,
-        };
-        return;
-    }
-    let runtime_result = match &commands[0] {
-        ProductionCuratedFounderResetCommand::Attempt(intent) => runtime.dispatch_attempt(intent.clone()),
-        ProductionCuratedFounderResetCommand::Retry => runtime.dispatch_retry(),
-    };
-    result.outcome = crate::gpu_live_runtime::project_curated_founder_reset_result(runtime_result);
-}
-
-#[cfg(feature = "gpu-runtime")]
-fn dispatch_production_curated_founder_reset(
-    mut commands: MessageReader<ProductionCuratedFounderResetCommand>,
-    mut runtime: NonSendMut<ProductionGpuBrainRuntimeResource>,
-    mut result: ResMut<ProductionCuratedFounderResetResultResource>,
-    mut ux: ResMut<Fvr05ProductionUxStateResource>,
-) {
-    let pending: Vec<_> = commands.read().cloned().collect();
-    if pending.is_empty() {
-        return;
-    }
-    ux.pending_food_move = None;
-    dispatch_production_curated_founder_reset_core(&pending, &mut runtime.runtime, &mut result);
-}
-
 pub fn spawn_fvr03_production_voxel_scene(
     app: &mut App,
     summary: &ProductionVoxelLaunchSummary,
@@ -2340,17 +2303,9 @@ fn spawn_production_scene_from_save_inner(
             apply_production_runtime_load
                 .in_set(ProductionVoxelPresentationSet::Input)
                 .after(handle_fvr05_production_ux_input)
-                .after(dispatch_production_curated_founder_reset)
                 .before(ProductionVoxelPresentationSet::LiveGpuTick),
         );
         crate::install_production_conversation_lineage_ui(app, summary);
-        app.add_systems(
-            Update,
-            dispatch_production_curated_founder_reset
-                .in_set(ProductionVoxelPresentationSet::Input)
-                .after(crate::production_conversation_lineage_ui::handle_production_conversation_lineage_input)
-                .before(ProductionVoxelPresentationSet::LiveGpuTick),
-        );
     }
     if summary.record_performance && !summary.dry_run {
         #[cfg(feature = "gpu-runtime")]
@@ -6593,109 +6548,6 @@ mod tests {
             w.run_schedule(Update);
             assert_eq!(w.resource::<Fvr04ProductionCreatureFollowResource>().target_stable_id, Some(tired));
         }
-    }
-
-    #[cfg(feature = "gpu-runtime")]
-    #[test]
-    fn production_curated_reset_dispatch_orders_input_before_live_gpu_tick() {
-        use crate::curated_founder_staging::{
-            CuratedFounderPublicationStatus as PubSt, CuratedFounderSaveState as SaveSt,
-        };
-        use crate::gpu_live_runtime::{
-            CuratedFounderGpuResidencyState as ResSt, CuratedFounderResetDispatchRejection,
-            CuratedFounderResetDispatchResult as DispRes, CuratedFounderResetRuntimeError as RtErr,
-            CuratedFounderResetRuntimeEvidence as Ev, CuratedFounderResetRuntimeResult, LiveAgentResetIntent,
-        };
-        #[derive(Resource, Default)]
-        struct Order(Vec<&'static str>);
-        #[derive(Resource)]
-        struct Port(std::collections::VecDeque<CuratedFounderResetRuntimeResult>, Vec<&'static str>);
-        impl CuratedFounderResetRuntimePort for Port {
-            fn dispatch_attempt(&mut self, _: LiveAgentResetIntent) -> CuratedFounderResetRuntimeResult {
-                self.1.push("attempt");
-                self.0.pop_front().unwrap()
-            }
-            fn dispatch_retry(&mut self) -> CuratedFounderResetRuntimeResult {
-                self.1.push("retry");
-                self.0.pop_front().unwrap()
-            }
-        }
-        let ev = |status, save_state, proposed: &str, count| Ev {
-            status,
-            save_state,
-            gpu_residency: ResSt::Pending,
-            expected_save_digest: (status == PubSt::ArchiveCommittedSaveConflict).then(|| "exp".into()),
-            actual_save_digest: (status == PubSt::ArchiveCommittedSaveConflict).then(|| "act".into()),
-            proposed_save_digest: proposed.into(),
-            cause: (status == PubSt::ArchiveCommittedSaveFailure).then(|| "unknown".into()),
-            archive_count: count,
-        };
-        let intent = || LiveAgentResetIntent {
-            final_agents: vec![crate::CuratedFounderAgentInput {
-                world_entity_id: WorldEntityId(7),
-                organism_id: Some(OrganismId(11)),
-                final_population_slot: 0,
-                legacy_genome_id: None,
-            }],
-        };
-        let mut app = App::new();
-        app.add_message::<ProductionCuratedFounderResetCommand>()
-            .insert_resource(ProductionCuratedFounderResetResultResource::default())
-            .insert_resource(Order::default())
-            .insert_resource(Port(
-                std::collections::VecDeque::from([
-                    Ok(ev(PubSt::ArchiveCommittedSaveConflict, SaveSt::Conflict, "p1", 3)),
-                    Err(RtErr::DurableRefresh {
-                        evidence: ev(PubSt::Published, SaveSt::Verified, "p2", 4),
-                        error: GameAppShellError::InvalidProductionFrontend { message: "refresh".into() },
-                    }),
-                ]),
-                Vec::new(),
-            ));
-        configure_production_voxel_presentation_schedule(&mut app);
-        app.add_systems(
-            Update,
-            (
-                (|mut cmds: MessageReader<ProductionCuratedFounderResetCommand>,
-                  mut p: ResMut<Port>,
-                  mut r: ResMut<ProductionCuratedFounderResetResultResource>,
-                  mut o: ResMut<Order>| {
-                    let v: Vec<_> = cmds.read().cloned().collect();
-                    if !v.is_empty() {
-                        o.0.push("dispatch");
-                        dispatch_production_curated_founder_reset_core(&v, &mut *p, &mut r);
-                    }
-                })
-                .in_set(ProductionVoxelPresentationSet::Input)
-                .before(ProductionVoxelPresentationSet::LiveGpuTick),
-                (|mut o: ResMut<Order>| o.0.push("tick")).in_set(ProductionVoxelPresentationSet::LiveGpuTick),
-            ),
-        );
-
-        app.world_mut().write_message(ProductionCuratedFounderResetCommand::Attempt(intent()));
-        app.update();
-        assert_eq!(app.world().resource::<Order>().0, vec!["dispatch", "tick"]);
-        assert!(matches!(
-            app.world().resource::<ProductionCuratedFounderResetResultResource>().outcome,
-            DispRes::Conflict { retryable: true, .. }
-        ));
-
-        // Multiple commands in one frame rejected pre-commit
-        app.world_mut().write_message(ProductionCuratedFounderResetCommand::Attempt(intent()));
-        app.world_mut().write_message(ProductionCuratedFounderResetCommand::Retry);
-        app.update();
-        assert_eq!(
-            app.world().resource::<ProductionCuratedFounderResetResultResource>().outcome,
-            DispRes::PreCommitRejected { rejection: CuratedFounderResetDispatchRejection::MultipleCommands }
-        );
-
-        // Durable refresh error maps to non-retryable Unknown
-        app.world_mut().write_message(ProductionCuratedFounderResetCommand::Retry);
-        app.update();
-        assert!(matches!(
-            app.world().resource::<ProductionCuratedFounderResetResultResource>().outcome,
-            DispRes::Unknown { retryable: false, archive_count: 4, .. }
-        ));
     }
 
     #[cfg(feature = "gpu-runtime")]

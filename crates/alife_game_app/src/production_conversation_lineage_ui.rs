@@ -7,13 +7,13 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use alife_archive::{LineageGenomeDisplayAbi, LineageLibrary, LineageLibraryConfig, ResolvedFounder};
+use alife_archive::{LineageGenomeDisplayAbi, LineageLibrary, LineageLibraryConfig};
 use alife_core::{
-    ArchiveCheckpointDisposition, ArchiveCheckpointRetention, Blake3Digest, BrainCapacityClass, BrainClassId,
-    FoundationWeightAsset, FounderMode, FounderSelection, GenomeId, LanguageCodebookV1, LanguageTokenId, LineageId,
-    MetricReading, N512FounderFoundationProjection, OrganismId, PassiveLifeStatistics, PassiveMetricKind,
-    PolicyBackend, ScaffoldContractError, SensorProfile, SpeechTranslationInput, SpeechTranslationReceipt,
-    SpeechTranslationRequest, SurfaceTokenBinding, Tick, UtteranceId, UtteranceSourceKind, Vec3f, WorldEntityId,
+    ArchiveCheckpointDisposition, ArchiveCheckpointRetention, Blake3Digest, BrainClassId, FounderMode,
+    FounderSelection, GenomeId, LanguageCodebookV1, LanguageTokenId, LineageId, MetricReading, OrganismId,
+    PassiveLifeStatistics, PassiveMetricKind, PolicyBackend, ScaffoldContractError, SensorProfile,
+    SpeechTranslationInput, SpeechTranslationReceipt, SpeechTranslationRequest, SurfaceTokenBinding, Tick, UtteranceId,
+    UtteranceSourceKind, Vec3f, WorldEntityId,
 };
 use alife_semantic::{
     BoundedSpeechTranslator, LlamaCppSpeechTranslationConfig, LlamaCppSpeechTranslator, TranslationAssistance,
@@ -30,22 +30,16 @@ use bevy::{
     input::{keyboard::KeyboardInput, ButtonState},
     prelude::{
         default, App, BackgroundColor, ButtonInput, ChildOf, Color, Component, DetectChanges, DetectChangesMut, Entity,
-        FlexDirection, FlexWrap, GlobalZIndex, KeyCode, MessageReader, MessageWriter, Name, Node, NonSend, NonSendMut,
-        ParamSet, PositionType, Query, Res, ResMut, Resource, Text, Text2d, TextColor, TextFont, Transform, UiRect,
-        Update, Val, Vec2, Vec3, Visibility, With, Without, World,
+        FlexDirection, FlexWrap, GlobalZIndex, KeyCode, MessageReader, Name, Node, NonSend, NonSendMut, ParamSet,
+        PositionType, Query, Res, ResMut, Resource, Text, Text2d, TextColor, TextFont, Transform, UiRect, Update, Val,
+        Vec2, Vec3, Visibility, With, Without, World,
     },
 };
 
 #[cfg(test)]
-#[cfg(test)]
 use crate::speech_presentation::named_addressee;
 use crate::{
-    bevy_shell::{
-        LiveBrainPresentationFrameResource, ProductionCuratedFounderResetCommand,
-        ProductionCuratedFounderResetResultResource, ProductionGpuBrainRuntimeResource,
-    },
-    curated_founder_reset::CuratedFounderAgentInput,
-    gpu_live_runtime::{CuratedFounderGpuResidencyState, CuratedFounderResetDispatchResult, LiveAgentResetIntent},
+    bevy_shell::{LiveBrainPresentationFrameResource, ProductionGpuBrainRuntimeResource},
     player_settings::{GameAction, SubtitlesMode},
     production_voxel_renderer::{
         care_dock, menu,
@@ -1115,282 +1109,6 @@ fn spawn_ui(world: &mut World, layout: LineageLabLayout) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LineageResetMappingError {
-    CohortSize { actual: usize },
-    ArchiveOpen { reason: String },
-    ArchiveManifest { digest: Blake3Digest, reason: String },
-    FounderMode { digest: Blake3Digest },
-    SensorProfileMismatch { digest: Blake3Digest },
-    FoundationMismatch { digest: Blake3Digest, field: &'static str },
-    MissingLiveAgent { organism_id: OrganismId },
-    AmbiguousLiveAgent { organism_id: OrganismId, count: usize },
-    NonAgentBinding { organism_id: OrganismId },
-    MissingOrganismBinding { world_entity_id: WorldEntityId },
-    DuplicateWorldEntityId { world_entity_id: WorldEntityId },
-    DuplicateOrganismId { organism_id: OrganismId },
-    NoLiveAgents,
-    ArchiveCohort { reason: String },
-    RuntimeCompatibility { reason: String },
-    PopulationOverflow,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RuntimeSaveAuthority {
-    save_id: String,
-    deterministic_seed: u64,
-    sensor_profile: SensorProfile,
-}
-
-fn runtime_save_authority(rt: &GpuLiveBrainRuntime) -> Result<RuntimeSaveAuthority, LineageResetMappingError> {
-    use LineageResetMappingError as E;
-    let auth = rt.live_save_authority_view().map_err(|e| E::RuntimeCompatibility {
-        reason: format!("current GPU runtime authority is unavailable: {e}"),
-    })?;
-    let mut cur = BTreeSet::new();
-    for obj in rt.world().object_snapshot_map().values().filter(|o| o.kind == WorldObjectKind::Agent) {
-        let organism_id = obj.organism_id.ok_or(E::MissingOrganismBinding { world_entity_id: obj.id })?;
-        if !cur.insert(organism_id.raw()) {
-            return Err(E::AmbiguousLiveAgent { organism_id, count: 2 });
-        }
-    }
-    if cur.is_empty() {
-        return Err(E::NoLiveAgents);
-    }
-    if auth.organism_ids.len() != cur.len() {
-        return Err(E::RuntimeCompatibility {
-            reason: format!(
-                "current runtime authority has {} creatures for {} current Agents",
-                auth.organism_ids.len(),
-                cur.len()
-            ),
-        });
-    }
-    let mut saved = BTreeSet::new();
-    for org in auth.organism_ids {
-        if !cur.contains(&org.raw()) {
-            return Err(E::RuntimeCompatibility {
-                reason: format!(
-                    "runtime authority contains organism {} absent from the current Agent world",
-                    org.raw()
-                ),
-            });
-        }
-        if !saved.insert(org.raw()) {
-            return Err(E::RuntimeCompatibility {
-                reason: format!("current runtime authority contains duplicate organism {}", org.raw()),
-            });
-        }
-    }
-    if saved != cur {
-        return Err(E::RuntimeCompatibility {
-            reason: "current runtime save does not cover every current Agent".into(),
-        });
-    }
-    Ok(RuntimeSaveAuthority {
-        save_id: auth.save_id,
-        deterministic_seed: auth.deterministic_seed,
-        sensor_profile: auth.sensor_profile,
-    })
-}
-
-fn map_lineage_cohort(
-    root: &Path,
-    cohort: &[FounderSelection],
-    world: &HeadlessWorld,
-    target_save_id: &str,
-    deterministic_seed: u64,
-    sensor_profile: SensorProfile,
-) -> Result<LiveAgentResetIntent, LineageResetMappingError> {
-    use LineageResetMappingError as E;
-    if !founder_cohort_ready(cohort) {
-        return Err(E::CohortSize { actual: cohort.len() });
-    }
-    if let Some(s) = cohort.iter().find(|s| s.mode != FounderMode::GeneticFounder) {
-        return Err(E::FounderMode { digest: s.source_manifest_digest });
-    }
-    let lib = LineageLibrary::open(LineageLibraryConfig::profile_default(root))
-        .map_err(|e| E::ArchiveOpen { reason: e.to_string() })?;
-    let f_asset = FoundationWeightAsset::builtin_nano512_v1(sensor_profile)
-        .map_err(|e| E::RuntimeCompatibility { reason: format!("checked Nano512 foundation is unavailable: {e}") })?;
-    let f_bytes = f_asset.encode_canonical().map_err(|e| E::RuntimeCompatibility {
-        reason: format!("checked Nano512 foundation cannot be encoded: {e}"),
-    })?;
-    let resolved = lib
-        .resolve_founder_cohort(target_save_id, deterministic_seed, cohort)
-        .map_err(|e| E::ArchiveCohort { reason: e.to_string() })?;
-    let snapshots = world.object_snapshot_map();
-    let mut bindings = Vec::with_capacity(cohort.len());
-    for founder in &resolved.founders {
-        let digest = founder.selection.source_manifest_digest;
-        if founder.selection.mode != FounderMode::GeneticFounder {
-            return Err(E::FounderMode { digest });
-        }
-        validate_resolved_genetic_founder(&lib, founder, sensor_profile, &f_asset, &f_bytes)?;
-        let organism_id = founder.manifest.genetic.organism_id;
-        let mut matching = snapshots.values().filter(|o| o.organism_id == Some(organism_id));
-        let agent = matching.next().ok_or(E::MissingLiveAgent { organism_id })?;
-        let count = 1 + matching.count();
-        if count > 1 {
-            return Err(E::AmbiguousLiveAgent { organism_id, count });
-        }
-        if agent.kind != WorldObjectKind::Agent {
-            return Err(E::NonAgentBinding { organism_id });
-        }
-        bindings.push((agent.id, organism_id));
-    }
-    ordered_live_agent_intent(bindings)
-}
-
-fn validate_resolved_genetic_founder(
-    lib: &LineageLibrary,
-    founder: &ResolvedFounder,
-    sensor_profile: SensorProfile,
-    expected_foundation: &FoundationWeightAsset,
-    expected_bytes: &[u8],
-) -> Result<(), LineageResetMappingError> {
-    use LineageResetMappingError as E;
-    let digest = founder.selection.source_manifest_digest;
-    let mm = |field| E::FoundationMismatch { digest, field };
-    let me = |msg: &str, e: &dyn std::fmt::Display| E::ArchiveManifest { digest, reason: format!("{msg}: {e}") };
-    let g = &founder.manifest.genetic;
-    if g.sensor_profile != sensor_profile {
-        return Err(E::SensorProfileMismatch { digest });
-    }
-    if g.brain_class_id != BrainCapacityClass::N512_ID || founder.genome.brain_class_id != BrainCapacityClass::N512_ID {
-        return Err(mm("architecture/brain class"));
-    }
-    let cap = BrainCapacityClass::production_for_id(g.brain_class_id).map_err(|_| mm("architecture/brain class"))?;
-    let fb = founder.foundation_bytes.as_deref().ok_or_else(|| mm("foundation asset presence"))?;
-    let f = FoundationWeightAsset::decode_canonical(fb).map_err(|e| me("foundation asset is invalid", &e))?;
-    if fb != expected_bytes || &f != expected_foundation {
-        return Err(mm("exact checked Nano512 foundation payload"));
-    }
-    let fm = f.manifest();
-    if g.foundation_id != Some(fm.foundation_id())
-        || g.foundation_version != Some(fm.foundation_version())
-        || g.compatibility_family_id != Some(fm.compatibility_family_id())
-        || g.foundation_payload_digest != Some(f.digest())
-    {
-        return Err(mm("foundation identity/version/compatibility/payload"));
-    }
-    let expressed = lib
-        .load_creature_genome(&founder.manifest)
-        .map_err(|e| me("archived composite founder genotype is invalid", &e))?
-        .express()
-        .map_err(|e| me("archived composite founder cannot express", &e))?;
-    if expressed.brain_genome != founder.genome {
-        return Err(mm("composite/source brain genome"));
-    }
-    let proj = N512FounderFoundationProjection::compile(&expressed, sensor_profile, &f)
-        .map_err(|e| me("archived genetic founder cannot project against Nano512", &e))?;
-    let pheno = proj.compiled_phenotype();
-    pheno.validate_against(&cap).map_err(|e| me("compiled genetic founder phenotype is invalid", &e))?;
-    f.validate_against(pheno).map_err(|_| mm("foundation ABI/route/plasticity/address-map contract"))?;
-    let abi = pheno.foundation_abi();
-    if g.genome_id != founder.genome.id
-        || g.lineage_id != founder.genome.lineage_id
-        || g.phenotype_hash != pheno.phenotype_hash()
-        || g.foundation_id != abi.foundation_id()
-        || g.foundation_version != abi.foundation_version()
-        || g.compatibility_family_id != abi.compatibility_family_id()
-        || g.foundation_payload_digest != abi.foundation_payload_digest()
-        || g.persistent_address_map_digest != pheno.persistent_address_map().digest()
-        || g.language_codebook_id != pheno.language_codebook().id()
-        || g.language_codebook_digest != pheno.language_codebook().canonical_digest()
-    {
-        return Err(mm("manifest phenotype/ABI/address-map/language compatibility"));
-    }
-    Ok(())
-}
-
-fn map_lineage_enter_command(
-    root: &Path,
-    cohort: &[FounderSelection],
-    world: &HeadlessWorld,
-    save_id: &str,
-    seed: u64,
-    profile: SensorProfile,
-) -> Result<ProductionCuratedFounderResetCommand, LineageResetMappingError> {
-    map_lineage_cohort(root, cohort, world, save_id, seed, profile).map(ProductionCuratedFounderResetCommand::Attempt)
-}
-
-fn map_current_live_command(
-    world: &HeadlessWorld,
-) -> Result<ProductionCuratedFounderResetCommand, LineageResetMappingError> {
-    let bindings = world
-        .object_snapshot_map()
-        .values()
-        .filter(|o| o.kind == WorldObjectKind::Agent)
-        .map(|o| {
-            o.organism_id
-                .map(|id| (o.id, id))
-                .ok_or(LineageResetMappingError::MissingOrganismBinding { world_entity_id: o.id })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if bindings.is_empty() {
-        return Err(LineageResetMappingError::NoLiveAgents);
-    }
-    ordered_live_agent_intent(bindings).map(ProductionCuratedFounderResetCommand::Attempt)
-}
-
-fn ordered_live_agent_intent(
-    mut bindings: Vec<(WorldEntityId, OrganismId)>,
-) -> Result<LiveAgentResetIntent, LineageResetMappingError> {
-    let (mut wids, mut oids) = (BTreeSet::new(), BTreeSet::new());
-    for &(wid, oid) in &bindings {
-        if !wids.insert(wid.raw()) {
-            return Err(LineageResetMappingError::DuplicateWorldEntityId { world_entity_id: wid });
-        }
-        if !oids.insert(oid.raw()) {
-            return Err(LineageResetMappingError::DuplicateOrganismId { organism_id: oid });
-        }
-    }
-    bindings.sort_unstable_by(|a, b| a.0.raw().cmp(&b.0.raw()).then_with(|| a.1.raw().cmp(&b.1.raw())));
-    let final_agents = bindings
-        .into_iter()
-        .enumerate()
-        .map(|(slot, (world_entity_id, organism_id))| {
-            Ok(CuratedFounderAgentInput {
-                world_entity_id,
-                organism_id: Some(organism_id),
-                final_population_slot: u32::try_from(slot).map_err(|_| LineageResetMappingError::PopulationOverflow)?,
-                legacy_genome_id: None,
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(LiveAgentResetIntent { final_agents })
-}
-
-fn retry_command_if_available(r: &CuratedFounderResetDispatchResult) -> Option<ProductionCuratedFounderResetCommand> {
-    matches!(
-        r,
-        CuratedFounderResetDispatchResult::Conflict { retryable: true, .. }
-            | CuratedFounderResetDispatchResult::Unknown { retryable: true, .. }
-    )
-    .then_some(ProductionCuratedFounderResetCommand::Retry)
-}
-
-fn curated_founder_reset_status(r: &CuratedFounderResetDispatchResult) -> String {
-    let res = |s| match s {
-        CuratedFounderGpuResidencyState::NotStarted => "Not started",
-        CuratedFounderGpuResidencyState::Pending => "Pending",
-        CuratedFounderGpuResidencyState::Committed => "Committed",
-        CuratedFounderGpuResidencyState::Unknown => "Unknown",
-    };
-    let ret = |b| if b { "Retry [T] available" } else { "Retry unavailable" };
-    match r {
-        CuratedFounderResetDispatchResult::Idle => "Curated reset: idle".into(),
-        CuratedFounderResetDispatchResult::PreCommitRejected { rejection } => format!("Curated reset rejected before durable publication: {rejection:?}; live reset not claimed"),
-        CuratedFounderResetDispatchResult::Published { status, save_state, gpu_residency, .. } => format!("Durable publication verified ({status:?}; save {save_state:?}); GPU residency {}; live reset not claimed", res(*gpu_residency)),
-        CuratedFounderResetDispatchResult::Conflict { expected_save_digest, actual_save_digest, proposed_save_digest, retryable, gpu_residency, .. } => format!("Durable publication conflict (expected {expected_save_digest}, actual {actual_save_digest}, proposed {proposed_save_digest}); GPU residency {}; {}", res(*gpu_residency), ret(*retryable)),
-        CuratedFounderResetDispatchResult::Unknown { cause, proposed_save_digest, retryable, gpu_residency, .. } => format!("Durable publication state unknown ({cause}; proposed {proposed_save_digest}); GPU residency {}; {}", res(*gpu_residency), ret(*retryable)),
-    }
-}
-
-fn lineage_mapping_rejection_status(e: &LineageResetMappingError) -> String {
-    format!("Archive selection cannot construct a live reset ({e:?}); use V for current live Agents")
-}
-
 #[allow(clippy::too_many_arguments, reason = "Bevy injects independent ECS system parameters.")]
 pub(crate) fn handle_production_conversation_lineage_input(
     keyboard: Res<ButtonInput<KeyCode>>,
@@ -1401,8 +1119,6 @@ pub(crate) fn handle_production_conversation_lineage_input(
     menu: Option<Res<menu::MenuState>>,
     dock: Option<ResMut<care_dock::State>>,
     mut settings: Option<ResMut<PlayerSettingsState>>,
-    reset_result: Res<ProductionCuratedFounderResetResultResource>,
-    mut reset_commands: MessageWriter<ProductionCuratedFounderResetCommand>,
     mut runtime: NonSendMut<ProductionGpuBrainRuntimeResource>,
     mut speech_worker: NonSendMut<ProductionSpeechTranslationWorker>,
     mut composer_input: ResMut<composer::InputState>,
@@ -1459,15 +1175,7 @@ pub(crate) fn handle_production_conversation_lineage_input(
     if state.lineage_open {
         key_messages.clear();
         if keyboard.get_just_pressed().next().is_some() {
-            handle_lineage_input(
-                &keyboard,
-                &selection,
-                &creatures,
-                &mut runtime.runtime,
-                &mut state,
-                &reset_result,
-                &mut reset_commands,
-            );
+            handle_lineage_input(&keyboard, &selection, &creatures, &mut runtime.runtime, &mut state);
         }
         return;
     }
@@ -2079,8 +1787,6 @@ fn handle_lineage_input(
     creatures: &Fvr04ProductionCreatureSceneResource,
     rt: &mut GpuLiveBrainRuntime,
     state: &mut ProductionConversationLineageUiState,
-    reset_result: &ProductionCuratedFounderResetResultResource,
-    reset_cmds: &mut MessageWriter<ProductionCuratedFounderResetCommand>,
 ) {
     if kb.just_pressed(KeyCode::Escape) || kb.just_pressed(KeyCode::KeyY) {
         state.lineage_open = false;
@@ -2141,48 +1847,6 @@ fn handle_lineage_input(
                 state.status = "Lineage Library refreshed".into();
             }
             Err(e) => state.status = format!("Lineage refresh failed: {e}"),
-        }
-    }
-    if kb.just_pressed(KeyCode::KeyT) {
-        if let Some(cmd) = retry_command_if_available(&reset_result.outcome) {
-            reset_cmds.write(cmd);
-            state.status = "Curated reset retry submitted; durable result remains authoritative".into();
-        } else {
-            state.status = "Retry is unavailable until the typed result marks it retryable".into();
-        }
-        return;
-    }
-    if kb.just_pressed(KeyCode::KeyV) {
-        match runtime_save_authority(rt).and_then(|_| map_current_live_command(rt.world())) {
-            Ok(cmd) => {
-                reset_cmds.write(cmd);
-                state.status =
-                    "Current live-Agent reset submitted; durable publication and GPU residency are pending".into();
-            }
-            Err(e) => state.status = lineage_mapping_rejection_status(&e),
-        }
-        return;
-    }
-    if kb.just_pressed(KeyCode::Enter) {
-        if !founder_cohort_ready(&state.cohort) {
-            state.status = format!("Founder cohort needs {MIN_COHORT_SIZE}-{MAX_COHORT_SIZE} distinct creatures");
-            return;
-        }
-        match runtime_save_authority(rt).and_then(|a| {
-            map_lineage_enter_command(
-                &state.lineage_root,
-                &state.cohort,
-                rt.world(),
-                &a.save_id,
-                a.deterministic_seed,
-                a.sensor_profile,
-            )
-        }) {
-            Ok(cmd) => {
-                reset_cmds.write(cmd);
-                state.status = "Lineage selection mapped to current live Agents; durable publication and GPU residency are pending".into();
-            }
-            Err(e) => state.status = lineage_mapping_rejection_status(&e),
         }
     }
 }
@@ -2433,7 +2097,6 @@ fn sync_production_lineage_laboratory_ui(
     layout: Res<LineageLabLayout>,
     selection: Res<Fvr03ProductionVoxelSelectionResource>,
     creatures: Res<Fvr04ProductionCreatureSceneResource>,
-    reset_result: Res<ProductionCuratedFounderResetResultResource>,
     runtime: NonSend<ProductionGpuBrainRuntimeResource>,
     mut roots: Query<&mut Visibility, (With<ProductionLineageLibraryPanel>, Without<LineageLabTextRole>)>,
     mut texts: Query<(&LineageLabTextRole, &mut Text, &mut Visibility), With<LineageLabTextRole>>,
@@ -2446,7 +2109,7 @@ fn sync_production_lineage_laboratory_ui(
         }
         return;
     }
-    if !state.is_changed() && !selection.is_changed() && !creatures.is_changed() && !reset_result.is_changed() {
+    if !state.is_changed() && !selection.is_changed() && !creatures.is_changed() {
         return;
     }
     for mut vis in &mut roots {
@@ -2459,7 +2122,6 @@ fn sync_production_lineage_laboratory_ui(
     let win_start = cursor.saturating_add(1).saturating_sub(vis_count);
     let selected = state.current_row();
     let world = runtime.runtime.world();
-    let reset_status = curated_founder_reset_status(&reset_result.outcome);
     let hab_res =
         selected_organism(&selection, &creatures).map(|id| habitat_lab_view(world, id, state.habitat_focus_id));
     let hv = hab_res.as_ref().and_then(|r| r.as_ref().ok());
@@ -2656,7 +2318,7 @@ fn sync_production_lineage_laboratory_ui(
                     format!("{}  {who}\nGenetic Founder", slot + 1).into()
                 },
             ),
-            LineageLabTextRole::Footer => format!("{LINEAGE_FOOTER_KEYS}\n{}\n{reset_status}", state.status).into(),
+            LineageLabTextRole::Footer => format!("{LINEAGE_FOOTER_KEYS}\n{}", state.status).into(),
             LineageLabTextRole::ListRow(_) => unreachable!(),
         };
         set_text_if_changed(&mut text, &next);
@@ -2754,9 +2416,7 @@ pub(crate) fn default_lineage_root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        curated_founder_staging::CuratedFounderSaveState, gpu_live_runtime::compile_gpu_components_from_genome,
-    };
+    use crate::gpu_live_runtime::compile_gpu_components_from_genome;
     use alife_archive::GeneticArchiveInput;
     use alife_core::{
         BrainGenome, CreatureGenome, DevelopmentState, FoundationGeneticIdentity, NormalizedScalar, PhenotypeHash,
@@ -2979,146 +2639,5 @@ mod tests {
             })
         );
         assert_eq!(w.habitat_authority().transfers().len(), before);
-    }
-
-    #[test]
-    fn lineage_founder_validation_and_enter_mapping_enforce_live_bindings() {
-        let root = temp_root("founder-enter");
-        let (ids, p) = ([4_003, 4_001, 4_002, 4_004], SensorProfile::PrivilegedAffordanceV1);
-        let (n512, n512_f) = (BrainCapacityClass::n512(), FoundationWeightAsset::builtin_nano512_v1(p).unwrap());
-        let (n2048, n2048_f) = (
-            BrainCapacityClass::production_for_id(BrainCapacityClass::N2048_ID).unwrap(),
-            FoundationWeightAsset::builtin_n2048_v1(p).unwrap(),
-        );
-        let bytes = n512_f.encode_canonical().unwrap();
-        let mut lib = LineageLibrary::open(LineageLibraryConfig::profile_default(&root)).unwrap();
-        let digests: Vec<_> =
-            ids.iter().map(|&r| archive_record(&mut lib, OrganismId::new(r).unwrap(), &n512, &n512_f, p)).collect();
-        let mm_digest = archive_record(&mut lib, OrganismId::new(ids[0]).unwrap(), &n2048, &n2048_f, p);
-
-        let f = lib
-            .resolve_founder_cohort(
-                "t",
-                913_777,
-                &[FounderSelection { source_manifest_digest: digests[0], mode: FounderMode::GeneticFounder }],
-            )
-            .unwrap()
-            .founders
-            .remove(0);
-        assert_eq!(lib.load_creature_genome(&f.manifest).unwrap().express().unwrap().brain_genome, f.genome);
-        validate_resolved_genetic_founder(&lib, &f, p, &n512_f, &bytes).unwrap();
-        let mut ws = f.clone();
-        ws.genome = BrainGenome::scaffold(LEGACY_NANO512_V1_COORDINATE_SEED, n512.id());
-        ws.genome.id = f.genome.id;
-        ws.genome.lineage_id = f.genome.lineage_id;
-        assert!(matches!(
-            validate_resolved_genetic_founder(&lib, &ws, p, &n512_f, &bytes),
-            Err(LineageResetMappingError::FoundationMismatch { field: "composite/source brain genome", .. })
-        ));
-        let mut wh = f.clone();
-        wh.manifest.genetic.phenotype_hash = PhenotypeHash([1, 2, 3, 4]);
-        assert!(matches!(
-            validate_resolved_genetic_founder(&lib, &wh, p, &n512_f, &bytes),
-            Err(LineageResetMappingError::FoundationMismatch {
-                field: "manifest phenotype/ABI/address-map/language compatibility",
-                ..
-            })
-        ));
-        let mut nc = f.clone();
-        nc.manifest.genetic.composite_genome_asset = None;
-        assert!(matches!(
-            validate_resolved_genetic_founder(&lib, &nc, p, &n512_f, &bytes),
-            Err(LineageResetMappingError::ArchiveManifest { .. })
-        ));
-        drop(lib);
-
-        let mut ui = ProductionConversationLineageUiState { lineage_root: root.clone(), ..default() };
-        ui.ensure_lineage_loaded();
-        assert_eq!(ui.current_row().unwrap().organism_id.raw(), 4_001);
-        ui.lineage_data_filter = LineageDataFilter::LearnedCheckpoints;
-        ui.rebuild_lineage_index();
-        assert!(ui.current_row().is_none());
-
-        let mk_w = |os: &[u64]| {
-            os.iter()
-                .enumerate()
-                .fold(HeadlessScenarioBuilder::new(913_777), |b, (i, &r)| {
-                    b.agent(&format!("lineage-agent-{i}"), OrganismId::new(r).unwrap(), Vec3f::new(i as f32, 0., 0.))
-                })
-                .build()
-                .unwrap()
-        };
-        let w = mk_w(&ids);
-        let sels: Vec<_> = digests
-            .iter()
-            .map(|&d| FounderSelection { source_manifest_digest: d, mode: FounderMode::GeneticFounder })
-            .collect();
-        let ProductionCuratedFounderResetCommand::Attempt(intent) =
-            map_lineage_enter_command(&root, &sels, &w, "save", 913_777, p).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(intent.final_agents.iter().map(|a| a.organism_id.unwrap().raw()).collect::<Vec<_>>(), ids);
-        assert_eq!(
-            intent.final_agents.iter().map(|a| a.final_population_slot).collect::<Vec<_>>(),
-            (0..4).collect::<Vec<_>>()
-        );
-        assert!(intent.final_agents.iter().all(|a| a.legacy_genome_id.is_none()));
-        assert!(matches!(
-            map_lineage_enter_command(&root, &sels, &mk_w(&ids[..3]), "save", 913_777, p),
-            Err(LineageResetMappingError::MissingLiveAgent { .. })
-        ));
-        let mut bm = sels.clone();
-        bm[0].mode = FounderMode::GeneticOffspring { mutation_seed: 1 };
-        assert!(matches!(
-            map_lineage_enter_command(&root, &bm, &w, "save", 913_777, p),
-            Err(LineageResetMappingError::FounderMode { .. })
-        ));
-        let mut dp = sels.clone();
-        dp[1] = dp[0].clone();
-        assert!(matches!(
-            map_lineage_enter_command(&root, &dp, &w, "save", 913_777, p),
-            Err(LineageResetMappingError::DuplicateWorldEntityId { .. }
-                | LineageResetMappingError::DuplicateOrganismId { .. })
-        ));
-        assert!(matches!(
-            map_lineage_enter_command(&root, &sels, &w, "save", 913_777, SensorProfile::GroundedObjectSlotsV1),
-            Err(LineageResetMappingError::SensorProfileMismatch { .. })
-        ));
-        let mut fm = sels.clone();
-        fm[0].source_manifest_digest = mm_digest;
-        assert!(matches!(
-            map_lineage_enter_command(&root, &fm, &w, "save", 913_777, p),
-            Err(LineageResetMappingError::FoundationMismatch { .. })
-        ));
-        assert!(matches!(
-            map_current_live_command(
-                &HeadlessScenarioBuilder::new(913_778).food("f", Vec3f::ZERO, 1.0).build().unwrap()
-            ),
-            Err(LineageResetMappingError::NoLiveAgents)
-        ));
-        let ProductionCuratedFounderResetCommand::Attempt(live) = map_current_live_command(&w).unwrap() else {
-            panic!()
-        };
-        assert_eq!(live.final_agents, intent.final_agents);
-
-        let unk = |retryable| CuratedFounderResetDispatchResult::Unknown {
-            cause: "conflict".into(),
-            proposed_save_digest: "p".into(),
-            archive_count: 4,
-            save_state: CuratedFounderSaveState::Unknown,
-            gpu_residency: CuratedFounderGpuResidencyState::Pending,
-            retryable,
-        };
-        assert_eq!(retry_command_if_available(&unk(true)), Some(ProductionCuratedFounderResetCommand::Retry));
-        let st = curated_founder_reset_status(&unk(true));
-        assert!(
-            st.contains("Durable publication")
-                && st.contains("GPU residency Pending")
-                && st.contains("Retry [T] available")
-                && !st.contains("live reset complete")
-        );
-        assert_eq!(retry_command_if_available(&unk(false)), None);
-        fs::remove_dir_all(root).unwrap();
     }
 }

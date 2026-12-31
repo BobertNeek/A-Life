@@ -1,9 +1,12 @@
 //! Production Bevy shell for the canonical Vulkan voxel frontend.
 
 #[cfg(feature = "gpu-runtime")]
-mod cold_recovery;
-#[cfg(feature = "gpu-runtime")]
-pub use cold_recovery::run_production_voxel_player_window;
+pub fn run_production_voxel_player_window(
+    launch: &ProductionVoxelLaunchConfig,
+) -> Result<Option<ProductionVoxelLaunchSummary>, GameAppShellError> {
+    let launch = crate::production_voxel_frontend::resolve_saved_world_scale_profile(launch);
+    run_production_voxel_frontend_window(&launch).map(Some)
+}
 
 #[cfg(feature = "gpu-runtime")]
 mod live_tick_worker;
@@ -450,10 +453,7 @@ pub(crate) struct ProductionTickProfile {
 
 #[cfg(feature = "gpu-runtime")]
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
-pub(crate) enum ProductionCuratedFounderResetCommand {
-    Attempt(crate::gpu_live_runtime::LiveAgentResetIntent),
-    Retry,
-}
+pub(crate) enum ProductionCuratedFounderResetCommand {}
 
 #[cfg(feature = "gpu-runtime")]
 #[derive(Debug, Clone, PartialEq, Eq, Resource)]
@@ -822,10 +822,6 @@ fn prepare_production_gpu_runtime_launch_at(
             Ok((durable, published, asset_root.to_path_buf()))
         }
     };
-    let legacy_path = runtime_save_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(format!("{}_runtime_save.json", profile_id.label()));
     let existing_verified = match existing_runtime_assets {
         Some(existing_assets) => open_existing_verified_runtime_save(&runtime_save_path, &existing_assets)?
             .map(|verified| (verified, existing_assets)),
@@ -843,65 +839,9 @@ fn prepare_production_gpu_runtime_launch_at(
             ResumeAge::Older => None,
             ResumeAge::Current => {
                 let population = checked_runtime_population(&loaded.save, profile_id)?;
-                // Share the immutable generation until the preset has been dropped.
-                // Never reopen a pointer that another writer may already have advanced.
                 let scene = RuntimeScene { generation: loaded.clone(), population };
                 Some((manifest, loaded, existing_runtime_assets, scene))
             }
-        }
-    } else if !launch.dry_run && !crate::production_voxel_frontend::same_path_identity(&runtime_save_path, &legacy_path)
-    {
-        let legacy_assets = if copy_from_owned {
-            distinct_owned_store(&legacy_path)
-        } else {
-            Some(crate::resolve_save_asset_root(&legacy_path, asset_root))
-        };
-        let legacy_verified = match legacy_assets {
-            Some(assets) => open_existing_verified_runtime_save(&legacy_path, &assets)?.map(|v| (v, assets)),
-            None => None,
-        };
-        if let Some((
-            VerifiedRuntimeSave { manifest: legacy_manifest, loaded: legacy_loaded, journal_len },
-            legacy_assets,
-        )) = legacy_verified
-        {
-            if resume_age(source, &legacy_loaded.save) == ResumeAge::Current {
-                let population = checked_runtime_population(&legacy_loaded.save, profile_id)?;
-                let journal = (journal_len > 0)
-                    .then(|| legacy_manifest.load_sleep_transaction_journal(&legacy_loaded))
-                    .transpose()?;
-                legacy_loaded.save.restore_headless_world()?;
-                let (durable, published, target_assets) = if copy_from_owned {
-                    let static_manifest = static_manifest.as_ref().expect("loaded static manifest for owned copy");
-                    let mut materialized = crate::materialize_owned_copy_assets(
-                        &runtime_save_path,
-                        &legacy_assets,
-                        &[static_manifest, &legacy_loaded.save.assets],
-                    )?;
-                    let target_assets = materialized.asset_root().to_path_buf();
-                    let (durable, published) = crate::GpuDurableSaveManifest::publish_snapshot_loaded(
-                        &runtime_save_path,
-                        &target_assets,
-                        &legacy_loaded.save,
-                    )?;
-                    materialized.disarm();
-                    (durable, published, target_assets)
-                } else {
-                    publish_into_runtime_save(&legacy_loaded.save)?
-                };
-                let loaded = if let Some(journal) = journal {
-                    durable.publish_sleep_transaction_journal_profiled(&published, &journal, false)?.published
-                } else {
-                    published
-                };
-                // Migration published this exact snapshot. Reuse the legacy copy.
-                let scene = RuntimeScene { generation: legacy_loaded, population };
-                Some((durable, loaded, target_assets, scene))
-            } else {
-                None
-            }
-        } else {
-            None
         }
     } else {
         None
@@ -2190,129 +2130,6 @@ mod production_schedule_regression_tests {
             .is_err()),
             Err(err) => assert_eq!(err.raw_os_error(), Some(1314)),
         }
-    }
-
-    #[test]
-    fn load_existing_legacy_migration_verifies_authority_journal_and_preserves_compatibility() {
-        let fixture_root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../alife_world/tests/fixtures/production_voxel");
-        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
-        let asset_root = scratch.path().join("assets_root");
-        let mut source = crate::tests::fixtures::current_scene_save(&fixture_root, 1);
-        source.world.tick = alife_core::Tick::new(10);
-        copy_scene_assets(&fixture_root, &asset_root, &source);
-        let mut legacy_current = source.clone();
-        legacy_current.world.tick = alife_core::Tick::new(15);
-
-        let mut launch =
-            crate::ProductionVoxelLaunchConfig::default_from_manifest(crate::default_environment_manifest_path())
-                .unwrap();
-        launch.world_source = crate::ProductionWorldSource::LoadExisting;
-        launch.dry_run = false;
-        let profile = crate::ProductionFrontendProfileId::MinSpecComfort1080p;
-
-        // Case A: damaged GPU authority save or journal on legacy_path must fail
-        // without creating or laundering into runtime_save_path.
-        let case_a = scratch.path().join("case_a");
-        let legacy_a = case_a.join("MinSpecComfort1080p_runtime_save.json");
-        let target_a = case_a.join("MinSpecComfort1080p_scoped_runtime_save.json");
-        crate::GpuDurableSaveManifest::publish_snapshot(&legacy_a, &asset_root, &legacy_current).unwrap();
-        let header: serde_json::Value = serde_json::from_slice(&std::fs::read(&legacy_a).unwrap()).unwrap();
-        let save_artifact = case_a.join(header["gpu_checkpoint_authority"]["save"]["file_name"].as_str().unwrap());
-        let journal_artifact =
-            case_a.join(header["gpu_checkpoint_authority"]["journal"]["file_name"].as_str().unwrap());
-
-        let orig_save = std::fs::read(&save_artifact).unwrap();
-        let mut bad_save = orig_save.clone();
-        bad_save[0] ^= 1;
-        std::fs::write(&save_artifact, &bad_save).unwrap();
-        assert_eq!(alife_world::PortableSaveFile::from_json_file(&legacy_a).unwrap(), legacy_current);
-        assert!(super::prepare_production_gpu_runtime_launch_at(
-            &launch,
-            target_a.clone(),
-            profile,
-            &asset_root,
-            &source,
-        )
-        .is_err());
-        assert!(!target_a.exists());
-        std::fs::write(&save_artifact, &orig_save).unwrap();
-
-        let orig_journal = std::fs::read(&journal_artifact).unwrap();
-        let mut bad_journal = orig_journal.clone();
-        bad_journal[0] ^= 1;
-        std::fs::write(&journal_artifact, &bad_journal).unwrap();
-        assert!(super::prepare_production_gpu_runtime_launch_at(
-            &launch,
-            target_a.clone(),
-            profile,
-            &asset_root,
-            &source,
-        )
-        .is_err());
-        assert!(!target_a.exists());
-        std::fs::write(&journal_artifact, &orig_journal).unwrap();
-
-        // Case B: corrupt legacy sidecar journal fails; removing it allows normal migration.
-        let case_b = scratch.path().join("case_b");
-        std::fs::create_dir_all(&case_b).unwrap();
-        let legacy_b = case_b.join("MinSpecComfort1080p_runtime_save.json");
-        let target_b = case_b.join("MinSpecComfort1080p_scoped_runtime_save.json");
-        let sidecar_b = case_b.join(".MinSpecComfort1080p_runtime_save.json.sleep-journal-v2.json");
-        legacy_current.to_json_file(&legacy_b).unwrap();
-        std::fs::write(&sidecar_b, b"{corrupt").unwrap();
-        assert!(super::prepare_production_gpu_runtime_launch_at(
-            &launch,
-            target_b.clone(),
-            profile,
-            &asset_root,
-            &source,
-        )
-        .is_err());
-        assert!(!target_b.exists());
-
-        std::fs::remove_file(&sidecar_b).unwrap();
-        let (_, scene, migrated) =
-            super::prepare_production_gpu_runtime_launch_at(&launch, target_b.clone(), profile, &asset_root, &source)
-                .unwrap();
-        assert_eq!(scene.unwrap().generation.into_save(), legacy_current);
-        assert_eq!(migrated.unwrap().1.save, legacy_current);
-        assert!(target_b.is_file());
-
-        // Case C ignores a valid save from a different world.
-        let case_c = scratch.path().join("case_c");
-        std::fs::create_dir_all(&case_c).unwrap();
-        let legacy_c = case_c.join("MinSpecComfort1080p_runtime_save.json");
-        let target_c = case_c.join("MinSpecComfort1080p_scoped_runtime_save.json");
-        let mut foreign = legacy_current.clone();
-        foreign.save_id = "foreign-world".into();
-        foreign.to_json_file(&legacy_c).unwrap();
-        let (_, _, published) =
-            super::prepare_production_gpu_runtime_launch_at(&launch, target_c.clone(), profile, &asset_root, &source)
-                .unwrap();
-        assert_eq!(published.unwrap().1.save, source);
-
-        // Case D: broken player_hold on legacy_path must fail without creating target.
-        let case_d = scratch.path().join("case_d");
-        std::fs::create_dir_all(&case_d).unwrap();
-        let legacy_d = case_d.join("MinSpecComfort1080p_runtime_save.json");
-        let target_d = case_d.join("MinSpecComfort1080p_scoped_runtime_save.json");
-        let mut bad_hold = legacy_current;
-        let mut world = bad_hold.restore_headless_world().unwrap();
-        let held_entity = world.organism_entity_ids()[0].1;
-        world.begin_player_hold(held_entity).unwrap();
-        bad_hold.replace_headless_world_snapshot(&world).unwrap();
-        bad_hold.world.player_hold.as_mut().unwrap().object_id = alife_core::WorldEntityId(999_999);
-        bad_hold.to_json_file(&legacy_d).unwrap();
-        assert!(super::prepare_production_gpu_runtime_launch_at(
-            &launch,
-            target_d.clone(),
-            profile,
-            &asset_root,
-            &source,
-        )
-        .is_err());
-        assert!(!target_d.exists());
     }
 
     #[test]

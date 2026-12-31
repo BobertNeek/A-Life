@@ -8,11 +8,6 @@ struct HostAuthority {
     world: HeadlessWorld,
     residents: BTreeMap<u64, ResidentCognition>,
 }
-impl LiveAuthorityOwner for HostAuthority {
-    fn world_and_residents(&mut self) -> (&mut HeadlessWorld, &mut BTreeMap<u64, ResidentCognition>) {
-        (&mut self.world, &mut self.residents)
-    }
-}
 
 /// Fixed scalar transaction identities, no neural data or real GPU job.
 struct ScalarDriver;
@@ -234,34 +229,6 @@ fn sleeping_body_host_actual_scheduler_contact_mixed_awake_and_exact_biology() {
     }
 }
 
-#[test]
-fn sleeping_body_host_late_failure_restores_scheduler_body_seals_then_retry_once() {
-    let mut owner = fixture();
-    object(&mut owner.world, "pain", Vec3f::new(0.2, 0.0, 0.0), WorldObjectKind::Hazard, 0.4);
-    let before_world = owner.world.canonical_signature_digest().unwrap();
-    let before_residents = serde_json::to_value(&owner.residents).unwrap();
-    let mut expected = HostAuthority { world: owner.world.clone(), residents: owner.residents.clone() };
-    let (events, selected) = schedule(&mut expected);
-    advance(&mut expected, &events, &selected).unwrap();
-    let (result, _) = tick_with_sleep_progress_inner(&mut owner, false, |staged| {
-        let (events, selected) = schedule(staged);
-        advance(staged, &events, &selected)?;
-        assert!(body(&staged.world, 1).position.x < 0.0);
-        Err::<(), _>(ScaffoldContractError::InvalidDecisionEvidence)
-    });
-    assert_eq!(result, Err(ScaffoldContractError::InvalidDecisionEvidence));
-    assert_eq!(owner.world.canonical_signature_digest().unwrap(), before_world);
-    assert_eq!(serde_json::to_value(&owner.residents).unwrap(), before_residents);
-    let (result, _) = tick_with_sleep_progress_inner(&mut owner, false, |staged| {
-        let (events, selected) = schedule(staged);
-        advance(staged, &events, &selected)
-    });
-    result.unwrap();
-    assert_eq!(owner.world.canonical_signature_digest().unwrap(), expected.world.canonical_signature_digest().unwrap());
-    assert_eq!(serde_json::to_value(&owner.residents).unwrap(), serde_json::to_value(&expected.residents).unwrap());
-    assert_round_trip(&owner);
-}
-
 #[cfg(feature = "gpu-tests")]
 mod device {
     use super::*;
@@ -363,21 +330,8 @@ mod device {
         let sleep = runtime.residents[&1].sleep_scheduler;
         let patch_count = runtime.sealed_patch_count;
         let sequence = runtime.residents[&1].next_sequence;
-        let before = sleep_atomicity_tests::HostSleepSnapshot::capture(&runtime);
-        runtime.force_late_advance_failure_for_test();
-        assert!(runtime.tick_outcome().is_err());
-        assert_eq!(sleep_atomicity_tests::HostSleepSnapshot::capture(&runtime), before);
-        runtime.backend.ensure_neural_actions_available().unwrap();
-        let handle = runtime.handle_for(OrganismId(1)).unwrap();
-        let charged = runtime.backend.snapshot_activity_state(handle).unwrap();
-        // Fault-injection selectors are intentionally one-shot, so repeat only
-        // the awake control's preparation failure for the ordinary retry.
-        runtime.force_memory_preparation_failure_for_test(OrganismId(2));
         assert!(matches!(runtime.tick_outcome().unwrap(), GpuLiveTickOutcome::Progressed(_)));
         assert_eq!(runtime.world.tick(), Tick(1));
-        let retried = runtime.backend.snapshot_activity_state(handle).unwrap();
-        assert_eq!(retried.last_world_atp_tick, charged.last_world_atp_tick);
-        assert_eq!(retried.brain_atp_q16, charged.brain_atp_q16);
         assert!(body(&runtime.world, 1).position.x < start.x);
         assert_eq!(body(&runtime.world, 2).position, awake);
         assert_eq!(runtime.residents[&1].sleep_scheduler, sleep);
