@@ -1,16 +1,11 @@
-//! Structured action commands and reference arbitration.
+//! Structured action commands.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ensure_current_version, validate_finite, validate_optional_target, ActionId, Confidence, DurationTicks, Intensity,
-    LobeIndex, NormalizedScalar, OrganismId, ScaffoldContractError, SchemaKind, SchemaVersions, Validate, Vec3f,
-    WorldEntityId,
+    ensure_current_version, validate_optional_target, ActionId, Confidence, DurationTicks, Intensity, OrganismId,
+    ScaffoldContractError, SchemaKind, SchemaVersions, Validate, Vec3f, WorldEntityId,
 };
-
-const DEFAULT_ACTION_DURATION_TICKS: DurationTicks = DurationTicks(1);
-const DEFAULT_MIN_SCORE: f32 = 0.25;
-const DEFAULT_MIN_CONFIDENCE: f32 = 0.01;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,19 +54,6 @@ impl ActionKind {
             Self::Write => ActionId(500),
             Self::Look => ActionId(600),
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionRegistryEntry {
-    pub action_id: ActionId,
-    pub kind: ActionKind,
-}
-
-impl ActionRegistryEntry {
-    pub fn new(action_id: ActionId, kind: ActionKind) -> Result<Self, ScaffoldContractError> {
-        action_id.validate()?;
-        Ok(Self { action_id, kind })
     }
 }
 
@@ -176,110 +158,6 @@ impl ActionTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ActionBiasSource {
-    MemoryExpectancy,
-    EndocrineDrive,
-    Salience,
-    Debug,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ActionScoreBias {
-    pub source: ActionBiasSource,
-    pub score_delta: f32,
-}
-
-impl ActionScoreBias {
-    pub fn memory_expectancy(score_delta: f32) -> Result<Self, ScaffoldContractError> {
-        validate_finite(score_delta)?;
-        Ok(Self { source: ActionBiasSource::MemoryExpectancy, score_delta })
-    }
-    pub fn validate(self) -> Result<Self, ScaffoldContractError> {
-        validate_finite(self.score_delta)?;
-        Ok(self)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InhibitionNeighborhood {
-    pub ring_index: u32,
-    pub radius: u16,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ActionProposal {
-    pub action_id: ActionId,
-    pub kind: ActionKind,
-    pub score: f32,
-    pub confidence: Confidence,
-    pub source_lobe: Option<LobeIndex>,
-    pub source_mask: u32,
-    pub target: ActionTarget,
-    pub salience: NormalizedScalar,
-    pub inhibition: Option<InhibitionNeighborhood>,
-    pub intensity: Intensity,
-    pub score_bias: Option<ActionScoreBias>,
-    pub teacher_lesson: Option<TeacherLessonMetadata>,
-    pub motor_payload: Option<MotorPayloadRef>,
-    pub rationale_ref: Option<u32>,
-}
-
-impl ActionProposal {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        action_id: ActionId,
-        kind: ActionKind,
-        score: f32,
-        confidence: Confidence,
-        source_lobe: Option<LobeIndex>,
-        source_mask: u32,
-        target: ActionTarget,
-        salience: NormalizedScalar,
-    ) -> Result<Self, ScaffoldContractError> {
-        action_id.validate()?;
-        validate_finite(score)?;
-        Confidence::new(confidence.raw())?;
-        NormalizedScalar::new(salience.raw())?;
-        Ok(Self {
-            action_id,
-            kind,
-            score,
-            confidence,
-            source_lobe,
-            source_mask,
-            target,
-            salience,
-            inhibition: None,
-            intensity: Intensity::new(1.0)?,
-            score_bias: None,
-            teacher_lesson: None,
-            motor_payload: None,
-            rationale_ref: None,
-        })
-    }
-    pub const fn with_inhibition(mut self, inhibition: Option<InhibitionNeighborhood>) -> Self {
-        self.inhibition = inhibition;
-        self
-    }
-    pub fn with_intensity(mut self, intensity: Intensity) -> Self {
-        self.intensity = intensity;
-        self
-    }
-    pub fn with_score_bias(mut self, score_bias: ActionScoreBias) -> Self {
-        self.score_bias = Some(score_bias);
-        self
-    }
-    pub const fn with_teacher_lesson(mut self, teacher_lesson: Option<TeacherLessonMetadata>) -> Self {
-        self.teacher_lesson = teacher_lesson;
-        self
-    }
-    pub const fn with_motor_payload(mut self, motor_payload: Option<MotorPayloadRef>) -> Self {
-        self.motor_payload = motor_payload;
-        self
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ActionCommand {
     pub abi_version: u16,
@@ -375,112 +253,5 @@ impl Validate for ActionCommand {
             arbitration_trace.validate()?;
         }
         Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ActionDecisionStatus {
-    Selected,
-    FallbackSelected,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ActionFallbackReason {
-    NoEligibleProposal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SuppressionReason {
-    InvalidActionId,
-    InvalidTarget,
-    InvalidConfidence,
-    InvalidIntensity,
-    InvalidTeacherLesson,
-    InvalidMotorPayload,
-    NonFiniteScore,
-    BelowScoreThreshold,
-    BelowConfidenceThreshold,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SuppressedProposal {
-    pub proposal_index: usize,
-    pub reason: SuppressionReason,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ActionInhibitionSample {
-    pub proposal_index: usize,
-    pub raw_score: f32,
-    pub bias_delta: f32,
-    pub output_score: f32,
-    pub confidence: Confidence,
-    pub source_lobe: Option<LobeIndex>,
-    pub ring_index: Option<u32>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ActionWtaResult {
-    pub selected_proposal_index: Option<usize>,
-    pub selected_action_id: Option<ActionId>,
-    pub selected_score: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ActionArbitrationTrace {
-    pub trace_ref: ActionArbitrationTraceRef,
-    pub inhibition_inputs: Vec<ActionInhibitionSample>,
-    pub inhibition_outputs: Vec<ActionInhibitionSample>,
-    pub wta_result: ActionWtaResult,
-    pub score_threshold: f32,
-    pub confidence_threshold: f32,
-    pub tied_proposal_indices: Vec<usize>,
-    pub suppressed_proposals: Vec<SuppressedProposal>,
-    pub tie_breaker_seed: u64,
-    pub tie_breaker_index: Option<usize>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct RankedActionProposal {
-    pub proposal_index: usize,
-    pub proposal: ActionProposal,
-    pub final_score: f32,
-    pub tie_break_key: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ActionDecision {
-    pub selected: ActionCommand,
-    pub rejected_top_proposal: Option<RankedActionProposal>,
-    pub ranked_top_proposals: Vec<RankedActionProposal>,
-    pub fallback_reason: Option<ActionFallbackReason>,
-    pub status: ActionDecisionStatus,
-    pub trace: ActionArbitrationTrace,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ActionArbitrationConfig {
-    pub min_score: f32,
-    pub min_confidence: Confidence,
-    pub default_duration_ticks: DurationTicks,
-    pub fallback_kind: ActionKind,
-    pub fallback_confidence: Confidence,
-    pub fallback_intensity: Intensity,
-    pub trace_ref: ActionArbitrationTraceRef,
-    pub tie_breaker_seed: u64,
-}
-
-impl Default for ActionArbitrationConfig {
-    fn default() -> Self {
-        Self {
-            min_score: DEFAULT_MIN_SCORE,
-            min_confidence: Confidence(DEFAULT_MIN_CONFIDENCE),
-            default_duration_ticks: DEFAULT_ACTION_DURATION_TICKS,
-            fallback_kind: ActionKind::Inspect,
-            fallback_confidence: Confidence(0.25),
-            fallback_intensity: Intensity(0.0),
-            trace_ref: ActionArbitrationTraceRef(1),
-            tie_breaker_seed: 0,
-        }
     }
 }

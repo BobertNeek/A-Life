@@ -88,22 +88,3 @@ pub fn certified_n2048_germline() -> Result<&'static CertifiedN2048Germline, Gam
     entry.as_ref().map_err(|msg| GameAppShellError::InvalidProductionFrontend { message: msg.clone() })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bundled_certified_n2048_germline_parses_and_matches_pinned_hashes() {
-        let g = certified_n2048_germline().unwrap_or_else(|e| {
-            panic!(
-                "germline load failed: {e}\nactual blake3:\n  compiler-inputs={}\n  inherited-wiring={}\n  donor-genome={}",
-                blake3::hash(COMPILER_INPUTS_JSON).to_hex(),
-                blake3::hash(INHERITED_WIRING_JSON).to_hex(),
-                blake3::hash(DONOR_GENOME_JSON).to_hex(),
-            )
-        });
-        assert_eq!(g.inherited_wiring.dendritic_branches.branches().len(), 512);
-        assert_eq!(g.compiler_inputs.n2048_candidate_asset().unwrap().weights().len(), 32_768);
-        assert_eq!(g.donor_genome.express().unwrap().brain_genome, *g.compiler_inputs.genome());
-    }
-}

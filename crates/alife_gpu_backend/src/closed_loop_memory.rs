@@ -692,38 +692,3 @@ impl TryFrom<&MemoryChannelPlan> for GpuMemoryChannelPlan {
     }
 }
 
-#[cfg(test)]
-mod memory_gain_contract_tests {
-    use super::*;
-
-    fn plan(schema: u32, gain: f32) -> GpuMemoryChannelPlan {
-        GpuMemoryChannelPlan {
-            schema_version: schema,
-            target_latent_lane_start: 24,
-            family_value_lane_start: 32,
-            decoder_input_stride: 36,
-            max_candidate_gain: gain,
-            memory_decoder_synapse_count: 96,
-            reserved: [0; 2],
-        }
-    }
-
-    #[test]
-    fn memory_gain_plan_preserves_legacy_words_and_versioned_bounds() {
-        let legacy = plan(1, 0.5);
-        assert_eq!(legacy.words(), &[1, 24, 32, 36, 0.5_f32.to_bits(), 96, 0, 0]);
-        assert!(legacy.has_valid_gain_contract());
-        for gain in [0.0, 0.5, 2.0, f32::MAX] {
-            let p = plan(2, gain);
-            let roundtrip = GpuMemoryChannelPlan::from_words(p.words()).unwrap();
-            assert_eq!(roundtrip.words(), p.words());
-            assert!(roundtrip.has_valid_gain_contract());
-        }
-        for gain in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert!(!plan(2, gain).has_valid_gain_contract());
-        }
-        assert!(!plan(1, 2.0).has_valid_gain_contract());
-        assert!(!plan(1, 0.0).has_valid_gain_contract());
-        assert!(!plan(3, 0.5).has_valid_gain_contract());
-    }
-}

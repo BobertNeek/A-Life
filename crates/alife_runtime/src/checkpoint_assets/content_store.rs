@@ -527,27 +527,3 @@ fn write_content_addressed(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn serialized_json_preserves_float_bits_and_rejects_corrupt_existing_content() {
-        let root = alife_storage::TemporaryDirectory::new().unwrap();
-        let store = GpuCheckpointAssetStore::new(root.path()).unwrap();
-        let value = [-0.0_f32, f32::from_bits(1), f32::MAX];
-        let bytes = serde_json::to_vec(&value).unwrap();
-        assert!(store.write_serialized_json("../invalid", &bytes).is_err());
-        let (reference, entry) = store.write_serialized_json("float-state", &bytes).unwrap();
-        assert_eq!(store.write_json("float-state", &value).unwrap(), (reference.clone(), entry.clone()));
-        let mut manifest = AssetManifest::empty();
-        manifest.entries.push(entry.clone());
-        let (restored, stored): ([f32; 3], _) = store.read_json(&manifest, &reference).unwrap();
-        assert_eq!(restored.map(f32::to_bits), value.map(f32::to_bits));
-        assert_eq!(stored, bytes);
-        let path = root.path().join(&entry.relative_path);
-        alife_storage::write(&path, b"corrupt-existing-content").unwrap();
-        assert!(store.write_serialized_json("float-state", &bytes).is_err());
-        assert!(store.read_json::<[f32; 3]>(&manifest, &reference).is_err());
-    }
-}

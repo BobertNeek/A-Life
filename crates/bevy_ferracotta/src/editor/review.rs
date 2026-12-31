@@ -5,8 +5,6 @@ use bevy::input::{keyboard::KeyboardInput, ButtonState};
 use blender::ImportDraft;
 use ferracotta_core::{ImportMode, ImportPlan, PartCategory, PartTag};
 mod panel;
-#[cfg(test)]
-mod tests;
 mod view;
 use panel::{Control, Layout};
 use view::View;

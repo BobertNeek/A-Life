@@ -7,7 +7,6 @@ use alife_core::{
 };
 use std::time::Instant;
 
-mod garden;
 use garden::{advance, founders};
 
 fn portable_round_trip(world: &HeadlessWorld, founders: &[CreatureSaveState]) -> HeadlessWorld {

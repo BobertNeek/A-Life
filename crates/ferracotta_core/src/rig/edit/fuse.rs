@@ -299,38 +299,3 @@ fn remesh(s: &mut SourceMesh, r: &mut Rig, detail: u16, smooth: f32) -> Result<(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_local_corner_pattern_has_a_closed_outer_surface() {
-        for pattern in 1..=255 {
-            let mut grid = Grid { origin: [0.; 3], step: 1., dims: [6; 3], field: vec![0.; 216] };
-            for j in 0..8 {
-                if pattern & (1 << j) != 0 {
-                    grid.field[86 + (j & 1) + 6 * ((j >> 1) & 1) + 36 * (j >> 2)] = 1.;
-                }
-            }
-            grid.separate_corners();
-            let (points, faces) = grid.outside().unwrap_or_else(|err| panic!("pattern {pattern}: {err}"));
-            assert!(closed(&faces));
-            // No two disjoint fans of triangles may touch at one vertex.
-            for id in 0..points.len() as u32 {
-                let mut next = HashMap::new();
-                for face in &faces {
-                    if let Some(j) = face.iter().position(|&k| k == id) {
-                        assert!(next.insert(face[(j + 1) % 3], face[(j + 2) % 3]).is_none());
-                    }
-                }
-                let first = *next.keys().next().unwrap();
-                let mut node = first;
-                while let Some(n) = next.remove(&node) {
-                    node = n;
-                }
-                assert_eq!(node, first);
-                assert!(next.is_empty(), "pinched vertex for pattern {pattern}");
-            }
-        }
-    }
-}

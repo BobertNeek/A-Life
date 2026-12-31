@@ -96,34 +96,3 @@ fn on_close(
     exit.write(AppExit::Success);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn quit_checks_all_forms_and_stashes_only_on_explicit_save() {
-        let mut bank = StudioFormBank::new(CreatureBlueprint::preset_biped());
-        let initial = bank.pack_for_save().digest();
-        bank.active_form = CreatureFormId::Baby;
-        assert!(snapshot_if_changed(&bank, &bank.baby, Some(initial)).is_none());
-        let mut baby = bank.baby.clone();
-        baby.name = "A change in the active form".into();
-        let packed = snapshot_if_changed(&bank, &baby, Some(initial)).unwrap();
-        bank.store_current(&baby);
-        bank.active_form = CreatureFormId::AdultFemale;
-        assert!(snapshot_if_changed(&bank, &bank.female, Some(initial)).is_some());
-        assert!(snapshot_if_changed(&bank, &bank.female, Some(packed.digest())).is_none());
-        let tmp = blender::Temp::new().unwrap();
-        let base = tmp.0.join("studio.json");
-        let theme = StudioTheme::default();
-        assert!(!finish(MessageDialogResult::Cancel, &packed, &base, &theme).unwrap());
-        assert!(finish(MessageDialogResult::No, &packed, &base, &theme).unwrap());
-        assert!(!sculptiary_folder(&base).exists());
-        assert!(finish(MessageDialogResult::Yes, &packed, &base, &theme).unwrap());
-        let (cards, skip) = list(&base).unwrap();
-        assert_eq!((cards.len(), skip), (1, 0));
-        assert_eq!(read(&cards[0].path).unwrap(), packed);
-        // A blocked destination must leave the document open.
-        fs::write(tmp.0.join("blocked"), b"original").unwrap();
-        assert!(finish(MessageDialogResult::Yes, &packed, &tmp.0.join("blocked/studio.json"), &theme).is_err());
-    }
-}

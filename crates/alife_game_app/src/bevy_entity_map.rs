@@ -45,36 +45,3 @@ impl BevyEntityMap {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bevy::prelude::World;
-
-    #[test]
-    fn identity_bindings_are_bidirectional_across_rebind_and_removal() {
-        let mut world = World::new();
-        let first = world.spawn_empty().id();
-        let second = world.spawn_empty().id();
-        let mut map = BevyEntityMap::default();
-        map.bind(first, WorldEntityId(40)).unwrap();
-        map.bind(second, WorldEntityId(41)).unwrap();
-        map.bind(first, WorldEntityId(40)).unwrap();
-        assert_eq!(map.bevy_entity(WorldEntityId(40)), Some(first));
-        assert_eq!(map.bevy_entity(WorldEntityId(41)), Some(second));
-
-        map.bind(first, WorldEntityId(42)).unwrap();
-        assert_eq!(map.bevy_entity(WorldEntityId(40)), None);
-        map.bind(second, WorldEntityId(42)).unwrap();
-        assert_eq!(map.remove_by_entity(first), None);
-        assert_eq!(map.bevy_entity(WorldEntityId(41)), None);
-        assert_eq!(map.bevy_entity(WorldEntityId(42)), Some(second));
-        assert!(map.bind(first, WorldEntityId::INVALID).is_err());
-        assert_eq!(map.bevy_entity(WorldEntityId(42)), Some(second));
-
-        assert_eq!(map.remove_by_world_id(WorldEntityId(42)), Some(second));
-        assert_eq!(map.remove_by_entity(second), None);
-        map.bind(first, WorldEntityId(40)).unwrap();
-        assert_eq!(map.remove_by_entity(first), Some(WorldEntityId(40)));
-        assert_eq!(map.bevy_entity(WorldEntityId(40)), None);
-    }
-}

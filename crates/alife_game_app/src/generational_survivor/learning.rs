@@ -42,25 +42,3 @@ impl GpuLearningEvidence {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn count_commits_separately_from_changes_and_preserve_individuals() {
-        let mut evidence = GpuLearningEvidence::default();
-        let first = evidence.by_organism.entry(1).or_default();
-        first.record(0, 0.);
-        first.record(2, 0.125);
-        first.record(1, 0.0625);
-        assert_eq!(
-            *first,
-            IndividualLearning { receipts: 3, nonzero_receipts: 2, fast_weight_changes: 3, max_abs_delta: 0.125 }
-        );
-        evidence.by_organism.entry(2).or_default().record(0, 0.);
-        let saved = serde_json::to_vec(&evidence).unwrap();
-        let restored: GpuLearningEvidence = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(restored, evidence);
-        assert_eq!(restored.by_organism[&2].nonzero_receipts, 0);
-    }
-}

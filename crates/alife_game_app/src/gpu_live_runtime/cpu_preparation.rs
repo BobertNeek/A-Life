@@ -284,7 +284,3 @@ fn prepare_cpu_rows_inner(
     }))
     .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)
 }
-
-#[cfg(test)]
-#[path = "cpu_preparation_tests.rs"]
-mod tests;

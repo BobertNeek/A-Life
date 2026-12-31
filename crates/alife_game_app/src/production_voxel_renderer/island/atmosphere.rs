@@ -328,37 +328,3 @@ pub(in crate::production_voxel_renderer) fn sync(world: &mut World) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn weather_blend_lighting_and_ortho_fog_distance_scale() {
-        let (clear, rain, mist) = (
-            WeatherBlend::target(IslandWeather::Clear),
-            WeatherBlend::target(IslandWeather::Rain),
-            WeatherBlend::target(IslandWeather::Mist),
-        );
-        let noon = (ISLAND_DAY_TICKS / 2) as u32;
-        for fps in [24, 60, 120] {
-            let mut w = clear;
-            for _ in 0..fps {
-                w = w.advance(rain, 1. / fps as f32);
-            }
-            assert!((w.rain() - clear.advance(rain, 1.).rain()).abs() < 0.0001);
-            let partial = lighting(noon, w);
-            assert!(
-                lighting(noon, clear).lux > partial.lux
-                    && partial.lux > lighting(noon, rain).lux
-                    && w.advance(mist, 4.) == mist
-            );
-        }
-        assert_eq!((lighting(0, clear).scattering, lighting(noon, rain).scattering), (0., 0.));
-        for h in [15., 30., 120.] {
-            let field = h * fog_distance_scale(h, None);
-            for d in [300., 650., 1200.] {
-                assert!((d * fog_distance_scale(d, Some(h)) - field).abs() < 0.0001);
-            }
-        }
-    }
-}

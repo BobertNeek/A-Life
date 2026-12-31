@@ -28,9 +28,9 @@ use bevy::{
     mesh::Indices,
     prelude::{
         default, AlphaMode, App, Assets, BackgroundColor, ButtonInput, Camera, ChildOf, Children, Color, Commands,
-        Component, Cuboid, DetectChanges, DetectChangesMut, DirectionalLight, Entity, EulerRot, GlobalTransform,
+        Component, DetectChanges, DetectChangesMut, DirectionalLight, Entity, EulerRot, GlobalTransform,
         Handle, Image, KeyCode, Local, Mesh, Mesh3d, MeshMaterial3d, MessageReader, MessageWriter, MouseButton, Name,
-        Node, ParamSet, PositionType, Projection, Quat, Res, ResMut, Resource, StandardMaterial, Text, TextColor,
+        Node, PositionType, Projection, Quat, Res, ResMut, Resource, StandardMaterial, Text, TextColor,
         TextFont, Time, Torus, Transform, Update, Val, Vec2, Vec3, Vec3Swizzles, Visibility, Window, With, Without,
         World,
     },

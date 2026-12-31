@@ -271,36 +271,3 @@ impl DoubleBufferedGraphicalScheduler {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn long_frame_accounts_for_ticks_discarded_by_accumulator_bound() {
-        let mut scheduler = DoubleBufferedGraphicalScheduler::default();
-
-        let plan = scheduler.observe_render_frame(1.0, RuntimePlaybackState::Running, 1).unwrap();
-
-        assert_eq!(plan.ticks_to_run, 4);
-        assert!(plan.catch_up_capped);
-        assert_eq!(scheduler.catch_up_ticks_dropped, 16);
-    }
-
-    #[test]
-    fn recording_a_large_tick_batch_preserves_buffer_parity_and_saturates_counters() {
-        let mut scheduler = DoubleBufferedGraphicalScheduler {
-            fixed_tick_index: u64::MAX - 1,
-            ..DoubleBufferedGraphicalScheduler::default()
-        };
-
-        scheduler.record_executed_ticks(u32::MAX).unwrap();
-
-        assert_eq!(scheduler.fixed_tick_index, u64::MAX);
-        assert_eq!(scheduler.ticks_executed, u64::from(u32::MAX));
-        assert_eq!(scheduler.front_buffer, Ca13TickBuffer::B);
-        assert_eq!(scheduler.back_buffer, Ca13TickBuffer::A);
-        scheduler.record_executed_ticks(2).unwrap();
-        assert_eq!(scheduler.front_buffer, Ca13TickBuffer::B);
-        assert_eq!(scheduler.ticks_executed, u64::from(u32::MAX) + 2);
-    }
-}

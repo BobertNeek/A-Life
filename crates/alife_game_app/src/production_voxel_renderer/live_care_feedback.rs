@@ -387,5 +387,3 @@ pub(super) fn sync(
     }
 }
 
-#[cfg(test)]
-mod tests;

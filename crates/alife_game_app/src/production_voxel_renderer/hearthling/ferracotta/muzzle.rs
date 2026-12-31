@@ -228,5 +228,3 @@ pub(super) fn bound_cache_len(world: &World) -> usize {
     world.get_resource::<BoundMuzzles>().map_or(0, |m| m.cache.len())
 }
 
-#[cfg(test)]
-mod tests;

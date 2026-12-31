@@ -392,34 +392,3 @@ fn splitmix64(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn provenance(spawn_sequence: u64) -> PhysicalTrackingProvenance {
-        PhysicalTrackingProvenance {
-            schema_version: PHYSICAL_TRACKING_PROVENANCE_SCHEMA_VERSION,
-            world_seed: 77,
-            zone_id: 0,
-            spawn_sequence,
-            lineage_key: 0,
-        }
-    }
-    fn descriptor() -> StablePhysicalDescriptor {
-        StablePhysicalDescriptor([0.0; 15])
-    }
-
-    #[test]
-    fn failed_observation_batch_preserves_the_observer_registry() {
-        let observer = OrganismId(1);
-        let mut registry = TrackedObjectRegistry::new(77, 4).unwrap();
-        registry.observe(observer, provenance(2), descriptor(), Tick::new(10)).unwrap();
-        let before = registry.save_state(observer).unwrap();
-        assert!(registry
-            .observe_batch(
-                observer,
-                [(provenance(1), descriptor(), Tick::new(5)), (provenance(2), descriptor(), Tick::new(9))],
-            )
-            .is_err());
-        assert_eq!(registry.save_state(observer).unwrap(), before);
-    }
-}

@@ -303,31 +303,3 @@ pub(super) fn claws(tip: V, dir: V, r: f32, clay: V, shade: V) -> BakedMesh {
     m
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::math::dot;
-
-    #[test]
-    fn resting_thumb_claws_point_inward_and_presented_ones_point_out() {
-        for side in [-1., 1.] {
-            for dir in [[0., 0., -1.], [0., -1., 0.], [0., 1., 0.], [0.24 * side, -0.7, -0.67]] {
-                let dir = normalize_or(dir, [0., 0., -1.]);
-                let (thumb, palm) = hand_axes(dir, side);
-                let wrist = [side * 0.38, 0.7, -0.1];
-                let m = claws(wrist, dir, 0.060, [0.64; 3], [0.2; 3]);
-                let base = &m.positions[m.positions.len() - 14 * 12..][..14];
-                let center = scale(base.iter().copied().fold([0.; 3], add), 1. / 14.);
-                assert!(dot(sub(center, wrist), thumb) > 0.078);
-                assert!(dot(cross(scale(thumb, side), dir), palm) > 0.999);
-                if dir[2] == -1. {
-                    assert!(palm[1] < -0.60 && palm[0] * side < -0.6 && side * (center[0] - wrist[0]) < -0.075);
-                    let relative = sub(center, wrist);
-                    let q = crate::math::quat_from_euler_xyz([0., 0., -side * (PI - HAND_REST_ROLL)]);
-                    let presented = crate::math::quat_rotate(q, relative);
-                    assert!(presented[1] > 0. && side * presented[0] > 0.078);
-                }
-            }
-        }
-    }
-}

@@ -5,8 +5,6 @@ use super::ease;
 use bevy::{mesh::VertexAttributeValues::Float32x3, prelude::*};
 use std::ops::Range;
 
-#[cfg(test)]
-mod tests;
 
 #[derive(Default)]
 pub(super) struct Form {

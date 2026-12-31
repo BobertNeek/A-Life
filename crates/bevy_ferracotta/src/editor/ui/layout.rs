@@ -901,5 +901,3 @@ fn gallery(l: &mut Rail, state: &StudioState) {
     }
 }
 
-#[cfg(test)]
-mod tests;

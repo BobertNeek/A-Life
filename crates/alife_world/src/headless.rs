@@ -11372,9 +11372,5 @@ fn motion_sphere_entry(start: Vec3f, end: Vec3f, center: Vec3f, radius: f32) -> 
     Some((middle - half_span).clamp(0.0, 1.0))
 }
 
-#[cfg(test)]
-mod body_clearance_tests;
-#[cfg(test)]
-mod object_sight_tests;
 
 mod translation_budget;

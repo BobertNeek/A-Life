@@ -24,7 +24,7 @@ mod view;
 use art::{a11y, button, image, signs, Signs};
 use pedigree::{Album, ColonyChronicle, Member, Relative, TraitBand, PAGE};
 use view::draw;
-type ArchivedSelection = (OrganismId, Blake3Digest);
+type ArchivedSelection = (OrganismId, alife_core::Blake3Digest);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AlbumTab {

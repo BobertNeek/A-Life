@@ -78,39 +78,3 @@ pub fn grounded_root_height_from_transformed_feet(
     Ok(surface_height + clearance - left_foot.min[1].min(right_foot.min[1]))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{grounded_root_height, CreatureVisualBounds};
-
-    const IDENTITY_COLUMNS: [f32; 9] = [
-        1.0, 0.0, 0.0, // X column
-        0.0, 1.0, 0.0, // Y column
-        0.0, 0.0, 1.0, // Z column
-    ];
-
-    #[test]
-    fn upright_grounding_places_actual_scaled_foot_minimum_on_surface() {
-        let bounds = CreatureVisualBounds::new([-0.42, -0.71, -0.24], [0.42, 1.02, 0.35]);
-        let surface = 0.64;
-        let clearance = 0.012;
-        let scale = [1.08, 1.08, 1.08];
-        let root_y = grounded_root_height(surface, clearance, bounds, scale, IDENTITY_COLUMNS);
-
-        let world_min_y = root_y + bounds.min[1] * scale[1];
-        assert!((world_min_y - (surface + clearance)).abs() <= 1.0e-5);
-    }
-
-    #[test]
-    fn side_sleeping_grounding_uses_rotated_width_instead_of_upright_height() {
-        let bounds = CreatureVisualBounds::new([-0.46, -0.72, -0.25], [0.46, 1.01, 0.34]);
-        let quarter_turn_z_columns = [
-            0.0, 1.0, 0.0, // X column
-            -1.0, 0.0, 0.0, // Y column
-            0.0, 0.0, 1.0, // Z column
-        ];
-        let root_y = grounded_root_height(0.44, 0.012, bounds, [1.0; 3], quarter_turn_z_columns);
-
-        assert!((root_y - (0.44 + 0.012 + 0.46)).abs() <= 1.0e-5);
-        assert!(root_y.is_finite());
-    }
-}

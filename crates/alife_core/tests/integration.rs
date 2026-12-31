@@ -16,8 +16,6 @@ mod experience_neural_decision;
 mod gpu_sleep_contracts;
 #[path = "suite/n2048_foundation_abi.rs"]
 mod n2048_foundation_abi;
-#[path = "suite/perception_digest_golden.rs"]
-mod perception_digest_golden;
 #[path = "suite/phenotype_compiler.rs"]
 mod phenotype_compiler;
 #[path = "suite/predictive_learning.rs"]

@@ -5,18 +5,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
-    ensure_current_version, validate_finite, validate_optional_target, ActionArbitrationTrace,
-    ActionArbitrationTraceRef, ActionCandidate, ActionCommand, ActionDecision, ActionDecisionStatus, ActionKind,
-    ActionProposal, ActionWtaResult, BiochemistryState, BodySnapshot, BrainClassId, BrainClassSpec, BrainGenome,
-    BrainScaleTier, CandidateActionFamily, CandidateFeatureDigest, CandidateFeatureVector, CandidateObservationRef,
-    CanonicalDigestBuilder, CognitiveContextFrame, CognitiveWorkReceipt, ConceptCellId, Confidence, DevelopmentState,
-    DriveDelta, EndocrineDelta, EpisodicDecisionKeyV2, ExperienceSequenceId, FinalizedMemoryRecall, GenomeId,
-    HomeostaticDelta, HomeostaticSnapshot, JointMotorCondition, LobeLayout, MeasuredChannelObservation, MemoryId,
-    MotorChannel, MotorCommandBundle, NeuralActionSelection, NormalizedScalar, OrganismId, PerceptionBaseDigest,
-    PerceptionFrame, PerceptionFrameDigest, PhenotypeHash, PolicyBackend, Pose, PredictionTargetReceipt,
-    RankedActionProposal, RoutingMatrix, ScaffoldContractError, SchemaKind, SchemaVersions, SensorProfile,
-    SensorProfileProvenance, SensoryAbiVersion, SensorySnapshot, SignedValence, TeacherPerceptionChannel, Tick,
-    Validate, Vec3f, Velocity, WeightSplitContract, WorldEntityId, MAX_ACTION_CANDIDATES,
+    ensure_current_version, validate_optional_target, ActionCommand, BiochemistryState, BrainClassId,
+    CandidateActionFamily, CandidateFeatureDigest, CanonicalDigestBuilder, CognitiveContextFrame,
+    CognitiveWorkReceipt, ConceptCellId, Confidence, DevelopmentState, DriveDelta, EndocrineDelta,
+    EpisodicDecisionKeyV2, ExperienceSequenceId, FinalizedMemoryRecall, GenomeId, HomeostaticDelta,
+    JointMotorCondition, MeasuredChannelObservation, MemoryId, MotorChannel, MotorCommandBundle,
+    NeuralActionSelection, NormalizedScalar, OrganismId, PerceptionBaseDigest, PerceptionFrame, PerceptionFrameDigest,
+    PhenotypeHash, PolicyBackend, PredictionTargetReceipt, ScaffoldContractError, SchemaKind, SchemaVersions,
+    SensorProfile, SensorProfileProvenance, SignedValence, TeacherPerceptionChannel, Tick, Validate, Vec3f,
+    WorldEntityId,
 };
 
 /// Cognitive-context experience extends the base header ABI; joint motor
@@ -134,89 +131,10 @@ fn is_v11_or_v12_abi(actual: u16) -> bool {
     is_v11_abi(actual) || is_v12_abi(actual)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct MemoryExpectancySnapshot {
-    pub expected_valence: SignedValence,
-    pub predicted_drive_delta: DriveDelta,
-    pub affordance_bias: NormalizedScalar,
-    pub danger_bias: NormalizedScalar,
-    pub safety_bias: NormalizedScalar,
-    pub salience_hint: NormalizedScalar,
-}
-
-impl MemoryExpectancySnapshot {
-    pub const fn neutral() -> Self {
-        Self {
-            expected_valence: SignedValence(0.0),
-            predicted_drive_delta: DriveDelta::zero(),
-            affordance_bias: NormalizedScalar(0.0),
-            danger_bias: NormalizedScalar(0.0),
-            safety_bias: NormalizedScalar(0.0),
-            salience_hint: NormalizedScalar(0.0),
-        }
-    }
-}
-
-impl Validate for MemoryExpectancySnapshot {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        SignedValence::new(self.expected_valence.raw())?;
-        self.predicted_drive_delta.validate_contract()?;
-        NormalizedScalar::new(self.affordance_bias.raw())?;
-        NormalizedScalar::new(self.danger_bias.raw())?;
-        NormalizedScalar::new(self.safety_bias.raw())?;
-        NormalizedScalar::new(self.salience_hint.raw())?;
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EvidenceKind {
     NeuralClosedLoopGpu,
-    HeuristicBaseline,
     NeuralClosedLoopCpu,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HeuristicPreActionEvidence {
-    pub baseline_schema_version: u16,
-    pub brain_class_id: BrainClassId,
-    pub brain_scale_tier: BrainScaleTier,
-    pub brain_neuron_count: u32,
-    pub max_active_synapses: u32,
-    pub max_active_microtiles: u32,
-    pub routing_schema_version: u16,
-    pub lobe_layout: LobeLayout,
-    pub routing_matrix: RoutingMatrix,
-    pub weight_split: WeightSplitContract,
-    pub memory_expectancy: MemoryExpectancySnapshot,
-}
-
-impl HeuristicPreActionEvidence {
-    pub const SCHEMA_VERSION: u16 = 1;
-}
-
-impl Validate for HeuristicPreActionEvidence {
-    fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        if self.baseline_schema_version != Self::SCHEMA_VERSION {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        self.brain_class_id.validate()?;
-        ensure_current_version(SchemaKind::NeuralProjection, self.routing_schema_version)?;
-        self.lobe_layout.validate_for_neuron_count(self.brain_neuron_count)?;
-        self.routing_matrix.validate_for_layout(&self.lobe_layout)?;
-        self.weight_split.validate_contract()?;
-        self.memory_expectancy.validate_contract()?;
-        if self.max_active_synapses == 0
-            || self.max_active_microtiles == 0
-            || self.weight_split.genetic_fixed.descriptor.brain_class_id != self.brain_class_id
-            || self.weight_split.lifetime_consolidated.descriptor.brain_class_id != self.brain_class_id
-            || self.weight_split.h_operational.descriptor.brain_class_id != self.brain_class_id
-            || self.weight_split.h_shadow.descriptor.brain_class_id != self.brain_class_id
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -227,9 +145,6 @@ pub enum PreActionBrainEvidence {
         sensor_profile: SensorProfile,
         base_digest: PerceptionBaseDigest,
         frame_digest: PerceptionFrameDigest,
-    },
-    HeuristicBaseline {
-        baseline_schema_version: u16,
     },
     NeuralClosedLoopCpu {
         capacity_class_id: BrainClassId,
@@ -251,8 +166,6 @@ pub struct PreActionSnapshot {
     pub development_state: DevelopmentState,
     pub brain_evidence: PreActionBrainEvidence,
     perception: PerceptionFrame,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    heuristic_evidence: Option<HeuristicPreActionEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cognitive_context: Option<CognitiveContextFrame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,67 +234,6 @@ impl PreActionSnapshot {
                 frame_digest: perception.frame_digest(),
             },
             perception,
-            heuristic_evidence: None,
-            cognitive_context: None,
-            prediction_target: None,
-        };
-        snapshot.validate_contract()?;
-        Ok(snapshot)
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_heuristic_frame(
-        sequence_id: ExperienceSequenceId,
-        perception: PerceptionFrame,
-        brain_class: BrainClassSpec,
-        genome: BrainGenome,
-        development_state: DevelopmentState,
-        weight_split: WeightSplitContract,
-        memory_expectancy: MemoryExpectancySnapshot,
-    ) -> Result<Self, ScaffoldContractError> {
-        let heuristic_evidence = HeuristicPreActionEvidence {
-            baseline_schema_version: HeuristicPreActionEvidence::SCHEMA_VERSION,
-            brain_class_id: brain_class.id,
-            brain_scale_tier: brain_class.tier,
-            brain_neuron_count: brain_class.neuron_count,
-            max_active_synapses: brain_class.max_active_synapses,
-            max_active_microtiles: brain_class.max_active_microtiles,
-            routing_schema_version: brain_class.routing_schema_version,
-            lobe_layout: brain_class.lobe_layout,
-            routing_matrix: brain_class.routing_matrix,
-            weight_split,
-            memory_expectancy,
-        };
-        Self::from_heuristic_components(
-            sequence_id,
-            perception,
-            genome.id,
-            genome.schema_version,
-            development_state,
-            heuristic_evidence,
-        )
-    }
-    fn from_heuristic_components(
-        sequence_id: ExperienceSequenceId,
-        perception: PerceptionFrame,
-        genome_id: GenomeId,
-        genome_schema_version: u16,
-        development_state: DevelopmentState,
-        heuristic_evidence: HeuristicPreActionEvidence,
-    ) -> Result<Self, ScaffoldContractError> {
-        perception.validate_contract()?;
-        heuristic_evidence.validate_contract()?;
-        let baseline_schema_version = heuristic_evidence.baseline_schema_version;
-        let snapshot = Self {
-            abi_version: Self::ABI_VERSION,
-            organism_id: perception.organism_id(),
-            sequence_id,
-            tick: perception.tick(),
-            genome_id,
-            genome_schema_version,
-            development_state,
-            brain_evidence: PreActionBrainEvidence::HeuristicBaseline { baseline_schema_version },
-            perception,
-            heuristic_evidence: Some(heuristic_evidence),
             cognitive_context: None,
             prediction_target: None,
         };
@@ -457,27 +309,18 @@ impl PreActionSnapshot {
         match self.brain_evidence {
             PreActionBrainEvidence::NeuralClosedLoopGpu { .. } => EvidenceKind::NeuralClosedLoopGpu,
             PreActionBrainEvidence::NeuralClosedLoopCpu { .. } => EvidenceKind::NeuralClosedLoopCpu,
-            PreActionBrainEvidence::HeuristicBaseline { .. } => EvidenceKind::HeuristicBaseline,
         }
     }
     pub const fn policy_backend(&self) -> PolicyBackend {
         match self.evidence_kind() {
             EvidenceKind::NeuralClosedLoopGpu => PolicyBackend::NeuralClosedLoopGpu,
             EvidenceKind::NeuralClosedLoopCpu => PolicyBackend::NeuralClosedLoopCpu,
-            EvidenceKind::HeuristicBaseline => PolicyBackend::HeuristicBaseline,
         }
-    }
-    pub fn heuristic_evidence(&self) -> Result<&HeuristicPreActionEvidence, ScaffoldContractError> {
-        if !matches!(self.brain_evidence, PreActionBrainEvidence::HeuristicBaseline { .. }) {
-            return Err(ScaffoldContractError::EvidenceKindMismatch);
-        }
-        self.heuristic_evidence.as_ref().ok_or(ScaffoldContractError::InvalidDecisionEvidence)
     }
     pub fn brain_class_id(&self) -> Result<BrainClassId, ScaffoldContractError> {
         match self.brain_evidence {
             PreActionBrainEvidence::NeuralClosedLoopGpu { capacity_class_id, .. }
             | PreActionBrainEvidence::NeuralClosedLoopCpu { capacity_class_id, .. } => Ok(capacity_class_id),
-            PreActionBrainEvidence::HeuristicBaseline { .. } => Ok(self.heuristic_evidence()?.brain_class_id),
         }
     }
 }
@@ -533,18 +376,10 @@ impl PreActionSnapshot {
                 ..
             } => {
                 capacity_class_id.validate()?;
-                if self.heuristic_evidence.is_some()
-                    || sensor_profile != self.perception.sensor_profile()
+                if sensor_profile != self.perception.sensor_profile()
                     || base_digest != self.perception.base_digest()
                     || frame_digest != self.perception.frame_digest()
                 {
-                    return Err(ScaffoldContractError::InvalidDecisionEvidence);
-                }
-            }
-            PreActionBrainEvidence::HeuristicBaseline { baseline_schema_version } => {
-                let evidence = self.heuristic_evidence()?;
-                evidence.validate_contract()?;
-                if baseline_schema_version != evidence.baseline_schema_version {
                     return Err(ScaffoldContractError::InvalidDecisionEvidence);
                 }
             }
@@ -557,20 +392,6 @@ impl Validate for PreActionSnapshot {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         self.validate_contract_inner(true)
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HeuristicDecisionEvidence {
-    pub baseline_schema_version: u16,
-    pub proposals: Vec<ActionProposal>,
-    pub rejected_top_proposal: Option<RankedActionProposal>,
-    pub ranked_top_proposals: Vec<RankedActionProposal>,
-    pub arbitration_trace: ActionArbitrationTrace,
-    pub status: ActionDecisionStatus,
-}
-
-impl HeuristicDecisionEvidence {
-    pub const SCHEMA_VERSION: u16 = 1;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -588,11 +409,9 @@ pub struct NeuralDecisionEvidence {
     pub confidence: Confidence,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)] // Preserve the public unboxed representation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum DecisionEvidence {
     NeuralClosedLoopGpu(NeuralDecisionEvidence),
-    HeuristicBaseline(HeuristicDecisionEvidence),
     NeuralClosedLoopCpu(NeuralDecisionEvidence),
 }
 
@@ -713,37 +532,6 @@ impl DecisionSnapshot {
     pub const ABI_VERSION: u16 = ExperiencePatchHeader::ABI_VERSION;
     pub const V11_ABI_VERSION: u16 = V11_EXPERIENCE_ABI_VERSION;
     pub const V12_ABI_VERSION: u16 = V12_EXPERIENCE_ABI_VERSION;
-    pub fn from_action_decision(
-        sequence_id: ExperienceSequenceId,
-        decision_tick: Tick,
-        proposals: Vec<ActionProposal>,
-        decision: ActionDecision,
-    ) -> Result<Self, ScaffoldContractError> {
-        let snapshot = Self {
-            abi_version: Self::ABI_VERSION,
-            organism_id: decision.selected.organism_id,
-            sequence_id,
-            decision_tick,
-            action_abi_version: ActionCommand::ABI_VERSION,
-            confidence: decision.selected.confidence,
-            selected_action: decision.selected,
-            evidence: DecisionEvidence::HeuristicBaseline(HeuristicDecisionEvidence {
-                baseline_schema_version: HeuristicDecisionEvidence::SCHEMA_VERSION,
-                proposals,
-                rejected_top_proposal: decision.rejected_top_proposal,
-                ranked_top_proposals: decision.ranked_top_proposals,
-                arbitration_trace: decision.trace,
-                status: decision.status,
-            }),
-            episodic_key: None,
-            selected_bundle: None,
-            prediction_target: None,
-            cognitive_work: None,
-            workbench_row_seal: None,
-        };
-        snapshot.validate_contract()?;
-        Ok(snapshot)
-    }
     #[allow(clippy::too_many_arguments)]
     pub fn from_neural_selection(
         sequence_id: ExperienceSequenceId,
@@ -811,92 +599,22 @@ impl DecisionSnapshot {
         snapshot.validate_contract()?;
         Ok(snapshot)
     }
-    pub fn from_v11_bundle(
-        sequence_id: ExperienceSequenceId,
-        bundle: MotorCommandBundle,
-        prediction_target: PredictionTargetReceipt,
-        cognitive_work: CognitiveWorkReceipt,
-    ) -> Result<Self, ScaffoldContractError> {
-        bundle.validate_contract()?;
-        prediction_target.validate_contract()?;
-        cognitive_work.validate_contract()?;
-        if bundle.sequence_id != sequence_id
-            || prediction_target.organism_id != bundle.organism_id
-            || prediction_target.experience_sequence != sequence_id
-            || prediction_target.world_tick != bundle.tick
-            || prediction_target.decision.raw() == 0
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        let selected_action = legacy_action_for_bundle(&bundle, prediction_target.decision)?;
-        let snapshot = Self {
-            abi_version: V11_EXPERIENCE_ABI_VERSION,
-            organism_id: bundle.organism_id,
-            sequence_id,
-            decision_tick: bundle.tick,
-            action_abi_version: ActionCommand::ABI_VERSION,
-            confidence: bundle
-                .channels
-                .iter()
-                .map(|command| command.confidence.raw())
-                .reduce(f32::min)
-                .map_or_else(|| Confidence::new(0.0), Confidence::new)?,
-            selected_action,
-            evidence: DecisionEvidence::HeuristicBaseline(HeuristicDecisionEvidence {
-                baseline_schema_version: HeuristicDecisionEvidence::SCHEMA_VERSION,
-                proposals: Vec::new(),
-                rejected_top_proposal: None,
-                ranked_top_proposals: Vec::new(),
-                arbitration_trace: v11_compatibility_trace(),
-                status: ActionDecisionStatus::FallbackSelected,
-            }),
-            episodic_key: None,
-            selected_bundle: Some(bundle),
-            prediction_target: Some(prediction_target),
-            cognitive_work: Some(cognitive_work),
-            workbench_row_seal: None,
-        };
-        snapshot.validate_contract()?;
-        Ok(snapshot)
-    }
-    pub fn from_v12_bundle(
-        sequence_id: ExperienceSequenceId,
-        bundle: MotorCommandBundle,
-        prediction_target: PredictionTargetReceipt,
-        cognitive_work: CognitiveWorkReceipt,
-    ) -> Result<Self, ScaffoldContractError> {
-        let mut snapshot = Self::from_v11_bundle(sequence_id, bundle, prediction_target, cognitive_work)?;
-        snapshot.abi_version = Self::V12_ABI_VERSION;
-        snapshot.validate_contract()?;
-        Ok(snapshot)
-    }
     pub const fn evidence_kind(&self) -> EvidenceKind {
         match self.evidence {
             DecisionEvidence::NeuralClosedLoopGpu(_) => EvidenceKind::NeuralClosedLoopGpu,
             DecisionEvidence::NeuralClosedLoopCpu(_) => EvidenceKind::NeuralClosedLoopCpu,
-            DecisionEvidence::HeuristicBaseline(_) => EvidenceKind::HeuristicBaseline,
         }
     }
     pub const fn policy_backend(&self) -> PolicyBackend {
         match self.evidence_kind() {
             EvidenceKind::NeuralClosedLoopGpu => PolicyBackend::NeuralClosedLoopGpu,
             EvidenceKind::NeuralClosedLoopCpu => PolicyBackend::NeuralClosedLoopCpu,
-            EvidenceKind::HeuristicBaseline => PolicyBackend::HeuristicBaseline,
         }
     }
     pub fn neural_evidence(&self) -> Result<&NeuralDecisionEvidence, ScaffoldContractError> {
         match &self.evidence {
             DecisionEvidence::NeuralClosedLoopGpu(evidence) | DecisionEvidence::NeuralClosedLoopCpu(evidence) => {
                 Ok(evidence)
-            }
-            DecisionEvidence::HeuristicBaseline(_) => Err(ScaffoldContractError::EvidenceKindMismatch),
-        }
-    }
-    pub fn heuristic_evidence(&self) -> Result<&HeuristicDecisionEvidence, ScaffoldContractError> {
-        match &self.evidence {
-            DecisionEvidence::HeuristicBaseline(evidence) => Ok(evidence),
-            DecisionEvidence::NeuralClosedLoopGpu(_) | DecisionEvidence::NeuralClosedLoopCpu(_) => {
-                Err(ScaffoldContractError::EvidenceKindMismatch)
             }
         }
     }
@@ -947,68 +665,6 @@ impl DecisionSnapshot {
     }
 }
 
-fn v11_compatibility_trace() -> ActionArbitrationTrace {
-    ActionArbitrationTrace {
-        trace_ref: ActionArbitrationTraceRef(1),
-        inhibition_inputs: Vec::new(),
-        inhibition_outputs: Vec::new(),
-        wta_result: ActionWtaResult { selected_proposal_index: None, selected_action_id: None, selected_score: 0.0 },
-        score_threshold: 0.0,
-        confidence_threshold: 0.0,
-        tied_proposal_indices: Vec::new(),
-        suppressed_proposals: Vec::new(),
-        tie_breaker_seed: 0,
-        tie_breaker_index: None,
-    }
-}
-
-fn legacy_action_for_bundle(
-    bundle: &MotorCommandBundle,
-    action_id: crate::ActionId,
-) -> Result<ActionCommand, ScaffoldContractError> {
-    let command =
-        bundle.channels.iter().find(|command| command.primitive == action_id).or_else(|| bundle.channels.first());
-    let (kind, target, intensity, duration_ticks, confidence) = match command {
-        Some(command) => {
-            let kind = match command.channel {
-                MotorChannel::Locomotion => crate::ActionKind::Move,
-                MotorChannel::Orientation => crate::ActionKind::Inspect,
-                MotorChannel::Manipulation => crate::ActionKind::Interact,
-                MotorChannel::Vocal => crate::ActionKind::Vocalize,
-                MotorChannel::Posture => crate::ActionKind::Gesture,
-                MotorChannel::SpeciesSpecific(_) => crate::ActionKind::Gesture,
-            };
-            (
-                kind,
-                command.target.unwrap_or_else(|| crate::ActionTarget::new(None, None)),
-                command.intensity,
-                command.duration_ticks,
-                command.confidence,
-            )
-        }
-        None => (
-            crate::ActionKind::Idle,
-            crate::ActionTarget::new(None, None),
-            crate::Intensity::new(0.0)?,
-            crate::DurationTicks::new(1),
-            crate::Confidence::new(0.0)?,
-        ),
-    };
-    ActionCommand::structured(
-        bundle.organism_id,
-        action_id,
-        kind,
-        target,
-        intensity,
-        duration_ticks,
-        confidence,
-        0,
-        None,
-        None,
-        Some(ActionArbitrationTraceRef(1)),
-    )
-}
-
 impl Validate for DecisionSnapshot {
     fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
         validate_experience_abi(self.abi_version)?;
@@ -1047,23 +703,6 @@ impl Validate for DecisionSnapshot {
             _ => return Err(ScaffoldContractError::InvalidDecisionEvidence),
         }
         match &self.evidence {
-            DecisionEvidence::HeuristicBaseline(evidence) => {
-                if self.episodic_key.is_some() {
-                    return Err(ScaffoldContractError::InvalidDecisionEvidence);
-                }
-                if evidence.baseline_schema_version != HeuristicDecisionEvidence::SCHEMA_VERSION {
-                    return Err(ScaffoldContractError::InvalidDecisionEvidence);
-                }
-                validate_action_trace(&evidence.arbitration_trace)?;
-                validate_action_decision_consistency(self, evidence)?;
-                validate_action_proposals(&evidence.proposals)?;
-                if let Some(proposal) = evidence.rejected_top_proposal {
-                    validate_ranked_proposal(proposal)?;
-                }
-                for proposal in &evidence.ranked_top_proposals {
-                    validate_ranked_proposal(*proposal)?;
-                }
-            }
             DecisionEvidence::NeuralClosedLoopGpu(evidence) | DecisionEvidence::NeuralClosedLoopCpu(evidence) => {
                 evidence.action_id.validate()?;
                 Confidence::new(evidence.confidence.raw())?;
@@ -1848,40 +1487,6 @@ impl ExperiencePatch {
     pub const ABI_VERSION: u16 = ExperiencePatchHeader::ABI_VERSION;
     pub const V11_ABI_VERSION: u16 = V11_EXPERIENCE_ABI_VERSION;
     pub const V12_ABI_VERSION: u16 = V12_EXPERIENCE_ABI_VERSION;
-    pub fn new_v11(
-        pre_action: PreActionSnapshot,
-        bundle: MotorCommandBundle,
-        outcome: PostActionOutcome,
-        prediction_target: PredictionTargetReceipt,
-        cognitive_work: CognitiveWorkReceipt,
-        cognitive_context: CognitiveContextFrame,
-    ) -> Result<Self, ScaffoldContractError> {
-        let pre_action = pre_action.with_v11_context(cognitive_context, prediction_target.clone())?;
-        let decision = DecisionSnapshot::from_v11_bundle(
-            pre_action.sequence_id,
-            bundle,
-            prediction_target.clone(),
-            cognitive_work,
-        )?;
-        Self::new_v11_from_parts(pre_action, decision, outcome, prediction_target, cognitive_work)
-    }
-    pub fn new_v12(
-        pre_action: PreActionSnapshot,
-        bundle: MotorCommandBundle,
-        outcome: PostActionOutcome,
-        prediction_target: PredictionTargetReceipt,
-        cognitive_work: CognitiveWorkReceipt,
-        cognitive_context: CognitiveContextFrame,
-    ) -> Result<Self, ScaffoldContractError> {
-        let pre_action = pre_action.with_v12_context(cognitive_context, prediction_target.clone())?;
-        let decision = DecisionSnapshot::from_v12_bundle(
-            pre_action.sequence_id,
-            bundle,
-            prediction_target.clone(),
-            cognitive_work,
-        )?;
-        Self::new_v12_from_parts(pre_action, decision, outcome, prediction_target, cognitive_work)
-    }
     pub fn new_v11_with_decision(
         pre_action: PreActionSnapshot,
         mut decision: DecisionSnapshot,
@@ -1981,25 +1586,6 @@ impl ExperiencePatch {
             prediction_target,
             cognitive_work,
             Self::V11_ABI_VERSION,
-            false,
-            false,
-            None,
-        )
-    }
-    fn new_v12_from_parts(
-        pre_action: PreActionSnapshot,
-        decision: DecisionSnapshot,
-        outcome: PostActionOutcome,
-        prediction_target: PredictionTargetReceipt,
-        cognitive_work: CognitiveWorkReceipt,
-    ) -> Result<Self, ScaffoldContractError> {
-        Self::new_versioned_from_parts_inner(
-            pre_action,
-            decision,
-            outcome,
-            prediction_target,
-            cognitive_work,
-            Self::V12_ABI_VERSION,
             false,
             false,
             None,
@@ -2273,360 +1859,22 @@ struct CurrentExperiencePatchWire {
     cognitive_work: Option<CognitiveWorkReceipt>,
 }
 
-#[derive(Deserialize)]
-struct LegacyExperiencePatchHeader {
-    abi_version: u16,
-    organism_id: OrganismId,
-    sequence_id: ExperienceSequenceId,
-    world_tick: Tick,
-    phase: ExperiencePatchPhase,
-}
-
-#[derive(Deserialize)]
-struct LegacyDecisionSnapshotV2 {
-    abi_version: u16,
-    organism_id: OrganismId,
-    sequence_id: ExperienceSequenceId,
-    decision_tick: Tick,
-    action_abi_version: u16,
-    selected_action: ActionCommand,
-    confidence: Confidence,
-    evidence: DecisionEvidence,
-    #[serde(default)]
-    episodic_key: Option<EpisodicDecisionKeyV2>,
-    #[serde(default)]
-    workbench_row_seal: Option<serde::de::IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-struct LegacyExperiencePatchV2 {
-    header: LegacyExperiencePatchHeader,
-    pre_action: PreActionSnapshot,
-    decision: LegacyDecisionSnapshotV2,
-    outcome: PostActionOutcome,
-}
-
-#[derive(Deserialize)]
-struct LegacyPreActionSnapshotV1 {
-    abi_version: u16,
-    organism_id: OrganismId,
-    sequence_id: ExperienceSequenceId,
-    tick: Tick,
-    brain_class_id: BrainClassId,
-    brain_scale_tier: BrainScaleTier,
-    brain_neuron_count: u32,
-    max_active_synapses: u32,
-    max_active_microtiles: u32,
-    routing_schema_version: u16,
-    lobe_layout: LobeLayout,
-    routing_matrix: RoutingMatrix,
-    genome_id: GenomeId,
-    genome_schema_version: u16,
-    development_state: DevelopmentState,
-    weight_split: WeightSplitContract,
-    sensory_abi_version: SensoryAbiVersion,
-    chemistry_schema_version: u16,
-    body_pose: Pose,
-    body_velocity: Velocity,
-    homeostasis: HomeostaticSnapshot,
-    sensory: SensorySnapshot,
-    memory_expectancy: MemoryExpectancySnapshot,
-}
-
-#[derive(Deserialize)]
-struct LegacyDecisionSnapshotV1 {
-    abi_version: u16,
-    organism_id: OrganismId,
-    sequence_id: ExperienceSequenceId,
-    decision_tick: Tick,
-    action_abi_version: u16,
-    proposals: Vec<ActionProposal>,
-    selected_action: ActionCommand,
-    rejected_top_proposal: Option<RankedActionProposal>,
-    ranked_top_proposals: Vec<RankedActionProposal>,
-    arbitration_trace: ActionArbitrationTrace,
-    confidence: Confidence,
-    status: ActionDecisionStatus,
-    #[serde(default)]
-    workbench_row_seal: Option<serde::de::IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-struct LegacyExperiencePatchV1 {
-    header: LegacyExperiencePatchHeader,
-    pre_action: LegacyPreActionSnapshotV1,
-    decision: LegacyDecisionSnapshotV1,
-    outcome: PostActionOutcome,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ExperiencePatchWire {
-    Current(Box<CurrentExperiencePatchWire>),
-    LegacyV2(Box<LegacyExperiencePatchV2>),
-    LegacyV1(Box<LegacyExperiencePatchV1>),
-}
-
 impl<'de> Deserialize<'de> for ExperiencePatch {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        match ExperiencePatchWire::deserialize(deserializer)? {
-            ExperiencePatchWire::Current(wire) => Ok(Self(std::sync::Arc::new(ExperiencePatchInner {
-                header: wire.header,
-                pre_action: wire.pre_action,
-                decision: wire.decision,
-                outcome: wire.outcome,
-                prediction_target: wire.prediction_target,
-                cognitive_work: wire.cognitive_work,
-                cached_pre_action_context_digest: None,
-            }))),
-            ExperiencePatchWire::LegacyV2(wire) => Self::migrate_unprofiled_v2(*wire).map_err(serde::de::Error::custom),
-            ExperiencePatchWire::LegacyV1(wire) => {
-                Self::migrate_legacy_baseline_v1(*wire).map_err(serde::de::Error::custom)
-            }
-        }
-    }
-}
-
-impl ExperiencePatch {
-    fn migrate_unprofiled_v2(legacy: LegacyExperiencePatchV2) -> Result<Self, ScaffoldContractError> {
-        if legacy.decision.workbench_row_seal.is_some()
-            || legacy.header.abi_version != 2
-            || legacy.pre_action.abi_version != 2
-            || legacy.decision.abi_version != 2
-            || legacy.outcome.abi_version != 2
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        let sensor_profile = legacy.pre_action.perception().profile_provenance();
-        let header = ExperiencePatchHeader::for_phase(
-            legacy.header.organism_id,
-            legacy.header.sequence_id,
-            legacy.header.world_tick,
-            sensor_profile,
-            legacy.header.phase,
-        )?;
-        let mut pre_action = legacy.pre_action;
-        pre_action.abi_version = ExperiencePatchHeader::ABI_VERSION;
-        let decision = DecisionSnapshot {
-            abi_version: ExperiencePatchHeader::ABI_VERSION,
-            organism_id: legacy.decision.organism_id,
-            sequence_id: legacy.decision.sequence_id,
-            decision_tick: legacy.decision.decision_tick,
-            action_abi_version: legacy.decision.action_abi_version,
-            selected_action: legacy.decision.selected_action,
-            confidence: legacy.decision.confidence,
-            evidence: legacy.decision.evidence,
-            episodic_key: legacy.decision.episodic_key,
-            selected_bundle: None,
-            prediction_target: None,
-            cognitive_work: None,
-            workbench_row_seal: None,
-        };
-        let mut outcome = legacy.outcome;
-        outcome.abi_version = ExperiencePatchHeader::ABI_VERSION;
-        let patch = Self(std::sync::Arc::new(ExperiencePatchInner {
-            header,
-            pre_action,
-            decision,
-            outcome,
-            prediction_target: None,
-            cognitive_work: None,
+        let wire = CurrentExperiencePatchWire::deserialize(deserializer)?;
+        Ok(Self(std::sync::Arc::new(ExperiencePatchInner {
+            header: wire.header,
+            pre_action: wire.pre_action,
+            decision: wire.decision,
+            outcome: wire.outcome,
+            prediction_target: wire.prediction_target,
+            cognitive_work: wire.cognitive_work,
             cached_pre_action_context_digest: None,
-        }));
-        patch.validate_contract()?;
-        Ok(patch)
+        })))
     }
-    fn migrate_legacy_baseline_v1(legacy: LegacyExperiencePatchV1) -> Result<Self, ScaffoldContractError> {
-        if legacy.decision.workbench_row_seal.is_some()
-            || legacy.header.abi_version != 1
-            || legacy.pre_action.abi_version != 1
-            || legacy.decision.abi_version != 1
-            || legacy.outcome.abi_version != 1
-        {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-        }
-        ensure_current_version(SchemaKind::SensoryAbi, legacy.pre_action.sensory_abi_version.raw())?;
-        ensure_current_version(SchemaKind::Chemistry, legacy.pre_action.chemistry_schema_version)?;
-        ensure_current_version(SchemaKind::ActionAbi, legacy.decision.action_abi_version)?;
-        let candidates = legacy_candidates(&legacy.decision)?;
-        let perception = PerceptionFrame::new(
-            legacy.pre_action.organism_id,
-            legacy.pre_action.tick,
-            SensorProfile::PrivilegedAffordanceV1,
-            legacy.pre_action.sensory,
-            BodySnapshot { pose: legacy.pre_action.body_pose, velocity: legacy.pre_action.body_velocity },
-            legacy.pre_action.homeostasis,
-            candidates,
-            crate::SensorProfileProvenance::new(
-                SensorProfile::PrivilegedAffordanceV1,
-                crate::SensoryAbiVersion::CURRENT,
-                legacy.pre_action.tick,
-            )?,
-            Vec::new(),
-        )?;
-        let heuristic_pre_action = HeuristicPreActionEvidence {
-            baseline_schema_version: HeuristicPreActionEvidence::SCHEMA_VERSION,
-            brain_class_id: legacy.pre_action.brain_class_id,
-            brain_scale_tier: legacy.pre_action.brain_scale_tier,
-            brain_neuron_count: legacy.pre_action.brain_neuron_count,
-            max_active_synapses: legacy.pre_action.max_active_synapses,
-            max_active_microtiles: legacy.pre_action.max_active_microtiles,
-            routing_schema_version: legacy.pre_action.routing_schema_version,
-            lobe_layout: legacy.pre_action.lobe_layout,
-            routing_matrix: legacy.pre_action.routing_matrix,
-            weight_split: legacy.pre_action.weight_split,
-            memory_expectancy: legacy.pre_action.memory_expectancy,
-        };
-        let pre_action = PreActionSnapshot::from_heuristic_components(
-            legacy.pre_action.sequence_id,
-            perception,
-            legacy.pre_action.genome_id,
-            legacy.pre_action.genome_schema_version,
-            legacy.pre_action.development_state,
-            heuristic_pre_action,
-        )?;
-        let decision = DecisionSnapshot {
-            abi_version: DecisionSnapshot::ABI_VERSION,
-            organism_id: legacy.decision.organism_id,
-            sequence_id: legacy.decision.sequence_id,
-            decision_tick: legacy.decision.decision_tick,
-            action_abi_version: legacy.decision.action_abi_version,
-            selected_action: legacy.decision.selected_action,
-            confidence: legacy.decision.confidence,
-            evidence: DecisionEvidence::HeuristicBaseline(HeuristicDecisionEvidence {
-                baseline_schema_version: HeuristicDecisionEvidence::SCHEMA_VERSION,
-                proposals: legacy.decision.proposals,
-                rejected_top_proposal: legacy.decision.rejected_top_proposal,
-                ranked_top_proposals: legacy.decision.ranked_top_proposals,
-                arbitration_trace: legacy.decision.arbitration_trace,
-                status: legacy.decision.status,
-            }),
-            episodic_key: None,
-            selected_bundle: None,
-            prediction_target: None,
-            cognitive_work: None,
-            workbench_row_seal: None,
-        };
-        let header = ExperiencePatchHeader::for_phase(
-            legacy.header.organism_id,
-            legacy.header.sequence_id,
-            legacy.header.world_tick,
-            pre_action.perception().profile_provenance(),
-            legacy.header.phase,
-        )?;
-        let mut outcome = legacy.outcome;
-        outcome.abi_version = PostActionOutcome::ABI_VERSION;
-        let patch = Self(std::sync::Arc::new(ExperiencePatchInner {
-            header,
-            pre_action,
-            decision,
-            outcome,
-            prediction_target: None,
-            cognitive_work: None,
-            cached_pre_action_context_digest: None,
-        }));
-        patch.validate_contract()?;
-        Ok(patch)
-    }
-}
-
-fn legacy_candidates(legacy: &LegacyDecisionSnapshotV1) -> Result<Vec<ActionCandidate>, ScaffoldContractError> {
-    let selected_proposal_index = legacy_selected_proposal_index(legacy);
-    let proposal_limit = if selected_proposal_index.is_some_and(|index| index < MAX_ACTION_CANDIDATES) {
-        MAX_ACTION_CANDIDATES
-    } else {
-        MAX_ACTION_CANDIDATES.saturating_sub(1)
-    };
-    let retained_count = legacy.proposals.len().min(proposal_limit);
-    let mut retained_indices = (0..retained_count).collect::<Vec<_>>();
-    match selected_proposal_index {
-        Some(index) if index >= MAX_ACTION_CANDIDATES => retained_indices.push(index),
-        Some(_) => {}
-        None => retained_indices.push(usize::MAX),
-    }
-    retained_indices
-        .into_iter()
-        .enumerate()
-        .map(|(candidate_index, proposal_index)| {
-            let candidate_index =
-                u16::try_from(candidate_index).map_err(|_| ScaffoldContractError::InvalidActionCandidate)?;
-            match legacy.proposals.get(proposal_index) {
-                Some(proposal) => legacy_candidate_from_proposal(
-                    candidate_index,
-                    *proposal,
-                    (Some(proposal_index) == selected_proposal_index).then_some(legacy.selected_action.duration_ticks),
-                ),
-                None => legacy_candidate_from_command(candidate_index, legacy.selected_action),
-            }
-        })
-        .collect()
-}
-
-fn legacy_selected_proposal_index(legacy: &LegacyDecisionSnapshotV1) -> Option<usize> {
-    if legacy.status != ActionDecisionStatus::Selected {
-        return None;
-    }
-    let index = legacy.arbitration_trace.wta_result.selected_proposal_index?;
-    legacy
-        .proposals
-        .get(index)
-        .filter(|proposal| legacy_proposal_matches_command(proposal, &legacy.selected_action))
-        .map(|_| index)
-}
-
-fn legacy_proposal_matches_command(proposal: &ActionProposal, command: &ActionCommand) -> bool {
-    proposal.action_id == command.action_id
-        && proposal.kind == command.kind
-        && proposal.target.entity == command.target_entity
-        && same_optional_vec3_bits(proposal.target.position, command.target_position)
-        && same_f32_bits(proposal.intensity.raw(), command.intensity.raw())
-        && same_f32_bits(proposal.confidence.raw(), command.confidence.raw())
-        && proposal.source_mask == command.source_mask
-        && proposal.teacher_lesson == command.teacher_lesson
-        && proposal.motor_payload == command.motor_payload
-}
-
-fn legacy_candidate_from_proposal(
-    candidate_index: u16,
-    proposal: ActionProposal,
-    selected_duration: Option<crate::DurationTicks>,
-) -> Result<ActionCandidate, ScaffoldContractError> {
-    let duration = selected_duration.unwrap_or_else(|| crate::DurationTicks::new(1));
-    ActionCandidate::new(
-        candidate_index,
-        proposal.action_id,
-        proposal.kind,
-        CandidateActionFamily::baseline_for_kind(proposal.kind),
-        CandidateObservationRef::None,
-        proposal.target,
-        CandidateFeatureVector::zero(),
-        proposal.confidence,
-        NormalizedScalar::new(0.0)?,
-        duration,
-        duration,
-    )
-}
-
-fn legacy_candidate_from_command(
-    candidate_index: u16,
-    command: ActionCommand,
-) -> Result<ActionCandidate, ScaffoldContractError> {
-    ActionCandidate::new(
-        candidate_index,
-        command.action_id,
-        command.kind,
-        CandidateActionFamily::baseline_for_kind(command.kind),
-        CandidateObservationRef::None,
-        crate::ActionTarget::new(command.target_entity, command.target_position),
-        CandidateFeatureVector::zero(),
-        command.confidence,
-        NormalizedScalar::new(0.0)?,
-        command.duration_ticks,
-        command.duration_ticks,
-    )
 }
 
 fn validate_same_sequence(
@@ -2712,34 +1960,7 @@ fn validate_decision_binding(
                 }
             }
         }
-        (PreActionBrainEvidence::HeuristicBaseline { .. }, DecisionEvidence::HeuristicBaseline(_)) => {
-            pre_action.heuristic_evidence()?.validate_contract()?;
-            decision.heuristic_evidence()?;
-        }
         _ => return Err(ScaffoldContractError::EvidenceKindMismatch),
-    }
-    Ok(())
-}
-
-fn validate_action_decision_consistency(
-    snapshot: &DecisionSnapshot,
-    evidence: &HeuristicDecisionEvidence,
-) -> Result<(), ScaffoldContractError> {
-    let trace_ref = snapshot.selected_action.arbitration_trace.ok_or(ScaffoldContractError::InvalidActionDecision)?;
-    if trace_ref != evidence.arbitration_trace.trace_ref {
-        return Err(ScaffoldContractError::InvalidActionDecision);
-    }
-    match evidence.status {
-        ActionDecisionStatus::Selected => {
-            if evidence.arbitration_trace.wta_result.selected_action_id != Some(snapshot.selected_action.action_id) {
-                return Err(ScaffoldContractError::InvalidActionDecision);
-            }
-        }
-        ActionDecisionStatus::FallbackSelected => {
-            if evidence.arbitration_trace.wta_result.selected_action_id.is_some() {
-                return Err(ScaffoldContractError::InvalidActionDecision);
-            }
-        }
     }
     Ok(())
 }
@@ -2824,55 +2045,6 @@ fn write_joint_channel_observations(
                 }
             }
         }
-    }
-    Ok(())
-}
-
-fn validate_action_trace(trace: &ActionArbitrationTrace) -> Result<(), ScaffoldContractError> {
-    trace.trace_ref.validate()?;
-    validate_finite(trace.wta_result.selected_score)?;
-    validate_finite(trace.score_threshold)?;
-    Confidence::new(trace.confidence_threshold)?;
-    for sample in trace.inhibition_inputs.iter().chain(trace.inhibition_outputs.iter()) {
-        validate_finite(sample.raw_score)?;
-        validate_finite(sample.bias_delta)?;
-        validate_finite(sample.output_score)?;
-        Confidence::new(sample.confidence.raw())?;
-    }
-    if let Some(action_id) = trace.wta_result.selected_action_id {
-        action_id.validate()?;
-    }
-    Ok(())
-}
-
-fn validate_action_proposals(proposals: &[ActionProposal]) -> Result<(), ScaffoldContractError> {
-    for proposal in proposals {
-        validate_action_proposal(*proposal)?;
-    }
-    Ok(())
-}
-
-fn validate_ranked_proposal(proposal: RankedActionProposal) -> Result<(), ScaffoldContractError> {
-    validate_action_proposal(proposal.proposal)?;
-    validate_finite(proposal.final_score)?;
-    Ok(())
-}
-
-fn validate_action_proposal(proposal: ActionProposal) -> Result<(), ScaffoldContractError> {
-    proposal.action_id.validate()?;
-    validate_finite(proposal.score)?;
-    Confidence::new(proposal.confidence.raw())?;
-    proposal.target.validate()?;
-    NormalizedScalar::new(proposal.salience.raw())?;
-    crate::Intensity::new(proposal.intensity.raw())?;
-    if let Some(score_bias) = proposal.score_bias {
-        score_bias.validate()?;
-    }
-    if let Some(teacher_lesson) = proposal.teacher_lesson {
-        teacher_lesson.validate()?;
-    }
-    if let Some(motor_payload) = proposal.motor_payload {
-        motor_payload.validate()?;
     }
     Ok(())
 }

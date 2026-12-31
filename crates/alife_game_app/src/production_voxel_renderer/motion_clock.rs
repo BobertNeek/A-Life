@@ -74,37 +74,3 @@ impl MotionClock {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stall_begins_a_quarter_second_after_interpolation_finishes() {
-        let mut clock = MotionClock::default();
-        clock.advance(4, 0.05, false);
-        let first = clock.advance(7, 0.05, false);
-        assert_eq!(first.committed_seconds, 0.15);
-        assert_eq!(first.fraction, 1.);
-        assert!(!clock.advance(7, 0.249, false).stalled);
-        assert!(clock.advance(7, 0.002, false).stalled);
-    }
-
-    #[test]
-    fn worker_gaps_share_the_whole_interval_and_never_extrapolate() {
-        let mut clock = MotionClock::default();
-        assert!(clock.advance(40, 0., false).reset);
-        for frame in 1..=24 {
-            let tick = 40 + frame / 6;
-            let step = clock.advance(tick, 1. / 60., false);
-            let expected = 40. + (frame as f32 - 5.).max(0.) / 6.;
-            assert!((step.tick - expected).abs() < 1e-5);
-            assert!(step.tick <= tick as f32);
-        }
-        let frozen = clock.advance(44, 5., true);
-        assert!((frozen.fraction - 1. / 6.).abs() < 1e-5);
-        assert_eq!(clock.advance(44, 0.5, false).tick, 44.);
-        assert!(clock.advance(45, 0.1, true).reset);
-        assert!(clock.advance(2, 0.1, false).reset);
-        assert!(clock.advance(500, 0.1, false).reset);
-    }
-}

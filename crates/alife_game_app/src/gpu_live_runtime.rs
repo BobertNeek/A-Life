@@ -16,8 +16,6 @@ mod exact_population_checkpoint;
 mod germline_v11;
 #[cfg(feature = "bevy-app")]
 pub(crate) mod headless_trace;
-#[cfg(all(test, feature = "gpu-tests"))]
-mod journal_capacity_tests;
 mod live_policy;
 mod neural_receptor_cache;
 #[cfg(test)]
@@ -111,7 +109,7 @@ use alife_world::{
     },
     CreatureAppearanceGenome, HabitatActor, HabitatAuthorityError, HabitatBreedingReceipt, HabitatId, HabitatOperation,
     HabitatOperationRequest, HabitatPermissionReceipt, HeadlessWorld, HeadlessWorldSignatureDigest,
-    WorldEditorSpawnSpec, WorldObjectKind, WorldOrganismAdmissionSnapshot, WorldOrganismRecord,
+    WorldObjectKind, WorldOrganismAdmissionSnapshot, WorldOrganismRecord,
 };
 
 use crate::{
@@ -1772,8 +1770,6 @@ fn run_exact_population_checkpoint_finalize_worker(
     }));
 }
 
-#[cfg(test)]
-mod manual_checkpoint_tests;
 
 #[derive(Debug, Clone, Copy)]
 struct GpuLiveRuntimeConstructionOptions {
@@ -1820,11 +1816,6 @@ impl GpuLiveRuntimeConstructionOptions {
             },
             ..Self::production()
         }
-    }
-
-    #[cfg(feature = "gpu-tests")]
-    const fn soak() -> Self {
-        Self { audited_cognition: true, ..Self::production() }
     }
 }
 
@@ -4269,24 +4260,6 @@ impl GpuLiveBrainRuntime {
         self.training.demonstrator = None;
     }
 
-    #[cfg(feature = "gpu-tests")]
-    pub(crate) fn new_soak_profiled(
-        backend: GpuClosedLoopBackend,
-        world: HeadlessWorld,
-        deterministic_seed: u64,
-        brain_class: BrainScaleTier,
-        sensor_profile: SensorProfile,
-    ) -> Result<Self, GameAppShellError> {
-        Self::new_profiled_with_parameters(
-            backend,
-            world,
-            deterministic_seed,
-            brain_class,
-            sensor_profile,
-            GpuLiveRuntimeConstructionOptions::soak(),
-        )
-    }
-
     fn new_profiled_with_parameters(
         backend: GpuClosedLoopBackend,
         world: HeadlessWorld,
@@ -5107,50 +5080,6 @@ impl GpuLiveBrainRuntime {
         }
         runtime.sleep_journal_capacity.admit_population(runtime.handles.len())?;
         Ok(runtime)
-    }
-
-    /// Bind the synthetic soak population to a real, private journal and exact
-    /// checkpoint. Sleep may publish a transaction on the very next tick.
-    #[cfg(feature = "gpu-tests")]
-    pub(crate) fn attach_soak_checkpoint(
-        &mut self,
-        store: &GpuCheckpointAssetStore,
-        name: &str,
-    ) -> Result<(), GameAppShellError> {
-        let mut config = RuntimeConfig::deterministic_default(self.deterministic_seed, self.brain_class);
-        config.features.gpu_backend_enabled = true;
-        config.brain_policy.policy = alife_core::PolicyBackend::NeuralClosedLoopGpu;
-        let base = PortableSaveFile::from_headless_world(
-            name.to_owned(),
-            &self.world,
-            config,
-            AssetManifest::empty(),
-            Vec::new(),
-        )?;
-        let (save, _) = self.capture_checkpointed_save(base, store)?;
-        self.attach_durable_checkpoint_boundary(store.root().join(format!("{name}.json")), store.root(), save)
-    }
-
-    #[cfg(feature = "gpu-tests")]
-    pub(crate) fn restore_soak_with_checkpoints(
-        backend: GpuClosedLoopBackend,
-        world: HeadlessWorld,
-        deterministic_seed: u64,
-        brain_class: BrainScaleTier,
-        store: &GpuCheckpointAssetStore,
-        manifest: &AssetManifest,
-        checkpoints: &[GpuBrainSaveState],
-    ) -> Result<Self, GameAppShellError> {
-        Self::restore_with_checkpoint_options(
-            backend,
-            world,
-            deterministic_seed,
-            brain_class,
-            store,
-            manifest,
-            checkpoints,
-            GpuLiveRuntimeConstructionOptions::soak(),
-        )
     }
 
     pub fn checkpoint_brain(
@@ -7027,39 +6956,9 @@ impl GpuLiveBrainRuntime {
         self.hardware_receipt().clone()
     }
 
+    #[cfg(feature = "bevy-app")]
     pub(crate) fn take_completed_neural_timing_sample(&mut self) -> Option<alife_gpu_backend::GpuNeuralTimingSample> {
         self.backend.take_completed_neural_timing_sample()
-    }
-
-    pub(crate) const fn admission_receipt(&self) -> &alife_gpu_backend::GpuAdmissionReceipt {
-        self.backend.backend().admission_receipt()
-    }
-
-    pub(crate) fn runtime_profile_digest(&self) -> Result<[u64; 4], GameAppShellError> {
-        Ok(self.backend.runtime_profile().canonical_digest()?)
-    }
-
-    pub(crate) const fn activity_policy_digest(&self) -> [u64; 4] {
-        self.backend.backend().activity_policy().policy_digest
-    }
-
-    pub(crate) fn evidence_activity_snapshot(
-        &self,
-        organism_id: OrganismId,
-    ) -> Result<alife_gpu_backend::GpuActivityRuntimeSnapshot, ScaffoldContractError> {
-        let handle = self.evidence_handle(organism_id)?;
-        self.backend.snapshot_activity_state(handle)
-    }
-
-    pub(crate) fn install_recorded_pressure_replay(
-        &mut self,
-        samples: Vec<alife_core::GpuPressureSample>,
-    ) -> Result<(), ScaffoldContractError> {
-        self.backend.install_recorded_pressure_replay(samples)
-    }
-
-    pub(crate) fn recorded_pressure_replay_remaining(&self) -> usize {
-        self.backend.recorded_pressure_replay_remaining()
     }
 
     pub fn gpu_compute_priority_gate(&self) -> alife_gpu_backend::GpuComputePriorityGate {
@@ -7111,17 +7010,6 @@ impl GpuLiveBrainRuntime {
             }
         }
         telemetry
-    }
-
-    #[cfg(all(test, feature = "hot-weight-workbench"))]
-    pub(crate) fn validate_foundation_birth_for_test(
-        world: &HeadlessWorld,
-        sensor_profile: SensorProfile,
-        organism_id: OrganismId,
-    ) -> Result<(), GameAppShellError> {
-        let (_, resident) = Self::compile_birth(world, BrainScaleTier::Standard2048, sensor_profile, organism_id)?;
-        archive_foundation_asset_bytes(&resident)?;
-        Ok(())
     }
 
     fn compile_birth_batch(

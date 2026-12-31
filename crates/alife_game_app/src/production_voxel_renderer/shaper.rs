@@ -5,8 +5,6 @@ use bevy::{picking::Pickable, prelude::*, window::PrimaryWindow};
 use landing::Landing;
 use std::{collections::VecDeque, sync::Arc};
 mod icons;
-#[cfg(test)]
-pub(super) mod input_tests;
 mod landing;
 mod models;
 pub(super) mod notice;

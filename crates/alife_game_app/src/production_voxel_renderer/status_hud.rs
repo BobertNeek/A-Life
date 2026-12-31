@@ -7,7 +7,7 @@ use super::{
 use crate::player_settings::BindableKey;
 use crate::production_voxel_renderer::ui_kit::UiPointer;
 use accesskit::{Action as AccessibleAction, Role};
-use alife_world::{HeadlessWorld, PlayerCareKind, PlayerCareReceipt, PlayerFamiliarity, PresentationEvidence};
+use alife_world::HeadlessWorld;
 use bevy::{
     a11y::{AccessibilityNode, ActionRequest},
     ecs::message::MessageCursor,

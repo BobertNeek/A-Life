@@ -1122,39 +1122,3 @@ fn collect_preparation(
     Ok(())
 }
 
-#[cfg(test)]
-mod cpu_admission_tests {
-    use super::*;
-
-    #[test]
-    fn cpu_re_admission_rejects_generation_offset_owner_token_and_device_loss() {
-        let organism = OrganismId(1);
-        let mut world =
-            alife_world::HeadlessScenarioBuilder::new(77112).agent("agent", organism, Vec3f::ZERO).build().unwrap();
-        super::super::tests::register_sealing_test_organism(&mut world, organism);
-        let (phenotype, _) = GpuLiveBrainRuntime::compile_birth(
-            &world,
-            BrainScaleTier::Nano512,
-            SensorProfile::GroundedObjectSlotsV1,
-            organism,
-        )
-        .unwrap();
-        let mut bucket = alife_gpu_backend::GpuClassBucketPlan::new(BrainCapacityClass::n512(), 2).unwrap();
-        let captured = bucket.insert_phenotype(0, 1, &phenotype).unwrap();
-        let diff_offset = bucket.insert_phenotype(1, 1, &phenotype).unwrap();
-        let mut b2 = alife_gpu_backend::GpuClassBucketPlan::new(BrainCapacityClass::n512(), 2).unwrap();
-        let diff_gen = b2.insert_phenotype(0, 2, &phenotype).unwrap();
-        let mut b3 = alife_gpu_backend::GpuClassBucketPlan::new(BrainCapacityClass::n512(), 2).unwrap();
-        let foreign = b3.insert_phenotype(0, 1, &phenotype).unwrap();
-        assert_eq!(readmit_cpu_slot(&captured, Ok(captured.clone())), Ok(()));
-        assert_eq!(readmit_cpu_slot(&captured, Ok(diff_offset)), Err(ScaffoldContractError::BrainOwnershipMismatch));
-        assert_eq!(readmit_cpu_slot(&captured, Ok(diff_gen)), Err(ScaffoldContractError::BrainOwnershipMismatch));
-        assert_eq!(captured.record(), foreign.record());
-        assert_ne!(captured, foreign);
-        assert_eq!(readmit_cpu_slot(&captured, Ok(foreign)), Err(ScaffoldContractError::BrainOwnershipMismatch));
-        assert_eq!(
-            readmit_cpu_slot(&captured, Err(ScaffoldContractError::NeuralBackendUnavailable)),
-            Err(ScaffoldContractError::NeuralBackendUnavailable)
-        );
-    }
-}

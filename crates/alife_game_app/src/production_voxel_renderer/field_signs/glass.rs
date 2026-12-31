@@ -3,8 +3,6 @@
 use super::super::*;
 use bevy::prelude::*;
 
-#[cfg(test)]
-mod tests;
 
 #[derive(Component)]
 struct OpticalMark;

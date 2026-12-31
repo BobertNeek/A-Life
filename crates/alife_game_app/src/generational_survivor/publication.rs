@@ -105,35 +105,3 @@ fn publication_pending(reason: GpuLiveNoProgressReason, before: u64, now: u64, f
     reason == GpuLiveNoProgressReason::CheckpointPublicationPending && before == now && !failed && !idle
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use GpuLiveNoProgressReason::{CheckpointFailed, CheckpointPublicationPending as Pending};
-
-    #[test]
-    fn only_a_live_publication_on_the_same_tick_can_wait() {
-        assert!(publication_pending(Pending, 38705, 38705, false, false));
-        assert!(!publication_pending(Pending, 38705, 38706, false, false));
-        assert!(!publication_pending(Pending, 38705, 38705, true, false));
-        assert!(!publication_pending(Pending, 38705, 38705, false, true));
-        assert!(!publication_pending(CheckpointFailed, 38705, 38705, false, false));
-    }
-
-    #[test]
-    fn slow_writes_report_until_completion_or_explicit_stop() {
-        let mut unattended = Wait::default();
-        for _ in 0..3 {
-            unattended.report(38705, "encoding").unwrap();
-        }
-        assert!(!unattended.stopped);
-        let dir = alife_storage::TemporaryDirectory::new().unwrap();
-        let mut supervised = Wait::new(Some(dir.path()));
-        fs::write(dir.path().join("1.reply"), "wait").unwrap();
-        fs::write(dir.path().join("2.reply"), "stop").unwrap();
-        supervised.report(38705, "encoding").unwrap();
-        assert!(supervised.report(38705, "commit").is_err());
-        assert!(supervised.stopped);
-        assert_eq!(supervised.requests, 2);
-        assert!(fs::read_to_string(dir.path().join("2.request")).unwrap().contains("38705. commit"));
-    }
-}

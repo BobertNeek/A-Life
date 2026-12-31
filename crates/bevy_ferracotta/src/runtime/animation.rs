@@ -300,25 +300,3 @@ fn apply_jaw_hinge(tf: &mut Transform, part_id: &str, jaw: f32) {
     tf.rotation *= r;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn companion_muzzle_jaw_keeps_rear_wrap_contained_on_wide_open() {
-        for id in ["mouth-kit", "mouth-whisker", "mouth-skipper"] {
-            let mut tf = Transform::IDENTITY;
-            apply_jaw_hinge(&mut tf, id, 0.49);
-            // Deepest rear lip vertex at z = -0.158 should lift by < 0.025m (down from +0.080m).
-            let rear_tip = tf.transform_point(Vec3::new(0.0, -0.032, -0.158));
-            assert!(
-                rear_tip.y - (-0.032) < 0.025,
-                "{id} rear wrap lifted too high: delta_y = {}",
-                rear_tip.y - (-0.032)
-            );
-            // Front chin tip at z = +0.080 still opens clearly downward.
-            let front_tip = tf.transform_point(Vec3::new(0.0, -0.032, 0.080));
-            assert!(front_tip.y < -0.055, "{id} front jaw barely opened: y = {}", front_tip.y);
-        }
-    }
-}

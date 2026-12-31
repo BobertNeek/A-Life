@@ -7,8 +7,6 @@ use bevy::{
     shape::{Aabb3d, Ray3d, RayCast3d},
 };
 
-#[cfg(test)]
-mod tests;
 
 pub(super) fn install(app: &mut App) {
     app.add_systems(

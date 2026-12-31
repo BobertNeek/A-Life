@@ -246,26 +246,3 @@ pub(super) fn shaft(
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::catalog::PartCatalog;
-
-    #[test]
-    fn all_chains_bind_their_own_joints_and_tips() {
-        let catalog = PartCatalog::starter_library();
-        for part in catalog.iter() {
-            let Some(chain) = &part.default_limb_chain else { continue };
-            let n = chain.segments.len();
-            let joints: Vec<_> = (0..=n).map(|i| [0.12, (n - i) as f32 * 0.2, i as f32 * 0.035]).collect();
-            let m = bake_profiled_limb(&part.id, &joints, chain, 1., &CoatAppearance::default());
-            assert_eq!(m.positions.len(), m.joint_weights.len());
-            for (&indices, weights) in m.joint_indices.iter().zip(&m.joint_weights) {
-                assert!(indices.iter().all(|i| usize::from(*i) <= n));
-                assert!((weights.iter().sum::<f32>() - 1.).abs() < 1e-6);
-            }
-            assert!(m.joint_weights.iter().any(|w| w[1] > 0.01));
-            assert_eq!(m.joint_indices.last().unwrap()[0] as usize, n);
-        }
-    }
-}

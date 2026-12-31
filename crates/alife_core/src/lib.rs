@@ -115,11 +115,8 @@ pub mod version;
 pub mod visible_object_neural;
 
 pub use action::{
-    ActionArbitrationConfig, ActionArbitrationTrace, ActionArbitrationTraceRef,
-    ActionBiasSource, ActionCommand, ActionDecision, ActionDecisionStatus, ActionFallbackReason,
-    ActionInhibitionSample, ActionKind, ActionProposal, ActionRegistryEntry, ActionScoreBias, ActionTarget,
-    ActionWtaResult, InhibitionNeighborhood, MotorPayloadKind, MotorPayloadRef, RankedActionProposal,
-    SuppressedProposal, SuppressionReason, TeacherLessonMetadata, TeacherLessonResponseChannel,
+    ActionArbitrationTraceRef, ActionCommand, ActionKind, ActionTarget, MotorPayloadKind, MotorPayloadRef,
+    TeacherLessonMetadata, TeacherLessonResponseChannel,
 };
 pub use activity::{
     BrainActivityPolicyV1, BrainAtpCostModel, BrainDispatchIdentity, BrainWorkCounters, BrainWorkReceipt,
@@ -203,10 +200,9 @@ pub use evolutionary_genetics::{
 };
 pub use experience::{
     ConceptHint, DecisionEvidence, DecisionSnapshot, EvidenceKind, ExecutedChannelEvidenceV1, ExperiencePatch,
-    ExperiencePatchBuilder, ExperiencePatchHeader, ExperiencePatchPhase, HeuristicDecisionEvidence,
-    HeuristicPreActionEvidence, JointPhysicalOutcome, MeasuredPhysiologyTransition, MemoryExpectancySnapshot,
-    MemoryHint, NeuralDecisionEvidence, PhysicalActionOutcome, PhysicalContactKind, PostActionOutcome,
-    PreActionBrainEvidence, PreActionSnapshot, TeacherFeedbackObservation, WorkbenchDecisionRowSeal,
+    ExperiencePatchBuilder, ExperiencePatchHeader, ExperiencePatchPhase, JointPhysicalOutcome,
+    MeasuredPhysiologyTransition, MemoryHint, NeuralDecisionEvidence, PhysicalActionOutcome, PhysicalContactKind,
+    PostActionOutcome, PreActionBrainEvidence, PreActionSnapshot, TeacherFeedbackObservation, WorkbenchDecisionRowSeal,
     V11_EXPERIENCE_ABI_VERSION,
 };
 pub use foundation::{
@@ -358,10 +354,7 @@ pub use topology::{
     TopologyIdCounters, TopologyObservationReceipt, TopologySidecar, TopologySidecarDiagnostics, TopologyUpdate,
     UnresolvedGap, UnresolvedGapId,
 };
-pub use traits::{
-    SemanticPriorPacket, SemanticPriorRequest, SEMANTIC_PRIOR_MAX_GAIN, SEMANTIC_PRIOR_MAX_LEXICON_BIAS_SLOTS,
-    SEMANTIC_PRIOR_MAX_PACKET_TICKS,
-};
+pub use traits::SEMANTIC_PRIOR_MAX_GAIN;
 
 pub use language::{basic_vocabulary_bindings, BASIC_VOCABULARY_V1, FOUNDATION_LESSON_VOCABULARY};
 pub use units::{

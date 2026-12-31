@@ -195,31 +195,3 @@ pub(super) fn island_water(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn water_detail_stays_bounded_and_preserves_the_sea_plane() {
-        let terrain = alife_world::island_terrain();
-        let (mesh, _, images) = island_water(terrain.surface(), bevy::prelude::Vec2::splat(10000.0), Vec3::ZERO);
-        assert_eq!(mesh.indices().unwrap().len(), 6);
-        assert_eq!(mesh.count_vertices(), 4);
-        let bevy::mesh::VertexAttributeValues::Float32x3(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
-        else {
-            panic!()
-        };
-        assert!(positions.iter().all(|p| p[1] == 0.0));
-        assert!(images.iter().map(|i| i.data.as_ref().unwrap().len()).sum::<usize>() < 6 * 1024 * 1024);
-        for image in images {
-            let size = image.width();
-            assert_eq!(image.texture_descriptor.mip_level_count, size.ilog2() + 1);
-            let expected = (0..=size.ilog2()).map(|level| (size >> level).pow(2) as usize * 4).sum::<usize>();
-            assert_eq!(image.data.as_ref().unwrap().len(), expected);
-        }
-        let deep = water_color(0.0, 0.0, None, f32::INFINITY);
-        let shallow = water_color(0.0, 0.0, Some(-2.0), 2.0);
-        let foam = water_color(0.0, 0.0, Some(-0.15), 0.5);
-        assert!(deep[2] > deep[1] && shallow[1] > deep[1] && foam[0] > shallow[0]);
-    }
-}

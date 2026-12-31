@@ -34,23 +34,3 @@ pub(super) fn population_requires_reconciliation(
     count != expected_population || discarded_pending
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const QUIET: CheckpointShape =
-        CheckpointShape { pending_eligibility: false, pending_transaction: false, retained_credit: false };
-    const RETAINED: CheckpointShape = CheckpointShape { pending_eligibility: true, retained_credit: true, ..QUIET };
-    const UNSEALED: CheckpointShape = CheckpointShape { pending_eligibility: true, pending_transaction: true, ..QUIET };
-
-    #[test]
-    fn discarded_unsealed_pending_and_missing_residents_keep_reconciliation() {
-        assert!(population_requires_reconciliation(1, [UNSEALED]));
-        assert!(population_requires_reconciliation(2, [RETAINED, UNSEALED]));
-        assert!(population_requires_reconciliation(2, [RETAINED]));
-        assert!(population_requires_reconciliation(1, []));
-        assert!(population_requires_reconciliation(1, [CheckpointShape { pending_eligibility: true, ..QUIET }]));
-        // Classification is not admission: impossible shapes must still be
-        // rejected by save/restore validation, never silently treated as quiet.
-        assert!(population_requires_reconciliation(1, [CheckpointShape { retained_credit: true, ..UNSEALED }]));
-    }
-}

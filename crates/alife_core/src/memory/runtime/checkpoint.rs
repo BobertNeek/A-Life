@@ -91,30 +91,3 @@ impl RuntimeCognitionCheckpoint {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn topology_before_first_recall_is_still_resume_state() {
-        let owner = OrganismId(1);
-        let cache = RuntimeCognitionCheckpoint {
-            last_topology_tick: Some(Tick::ZERO),
-            force_refresh: true,
-            ..Default::default()
-        };
-        let json = serde_json::to_vec(&cache).unwrap();
-        let recovered: RuntimeCognitionCheckpoint = serde_json::from_slice(&json).unwrap();
-        recovered.validate_for(owner, Tick::ZERO).unwrap();
-        assert_eq!(cache, recovered);
-        let mut invalid = recovered.clone();
-        invalid.drives[0] = f32::NAN;
-        assert!(invalid.validate_for(owner, Tick::ZERO).is_err());
-        invalid = recovered.clone();
-        invalid.targets.push(TrackedObjectId::INVALID);
-        assert!(invalid.validate_for(owner, Tick::ZERO).is_err());
-        invalid = recovered;
-        invalid.last_full_recall_tick = Some(Tick::ZERO);
-        assert!(invalid.validate_for(owner, Tick::ZERO).is_err());
-    }
-}

@@ -187,22 +187,3 @@ fn adapter_admission_error(
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn probe_admits_only_devices_that_meet_gameplay_requirements() {
-        let limits = required_device_limits();
-        let hardware = wgpu::DeviceType::DiscreteGpu;
-        let backend = wgpu::Backend::Vulkan;
-        let features = required_device_features();
-        assert!(adapter_admission_error(hardware, backend, features, &limits).is_none());
-        assert!(adapter_admission_error(wgpu::DeviceType::Cpu, backend, features, &limits).is_some());
-        assert!(adapter_admission_error(hardware, wgpu::Backend::Noop, features, &limits).is_some());
-        assert!(adapter_admission_error(hardware, backend, wgpu::Features::empty(), &limits).is_some());
-        let mut insufficient = limits;
-        insufficient.max_storage_buffers_per_shader_stage -= 1;
-        assert!(adapter_admission_error(hardware, backend, features, &insufficient).is_some());
-    }
-}

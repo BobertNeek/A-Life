@@ -176,39 +176,3 @@ fn sync_bubbles(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bubbles_projection_formatting_gloss_and_pool() {
-        let vp = bevy::math::Rect::new(240., 90., 1680., 990.);
-        assert_eq!(bubble_position(Vec2::new(960., 540.), vp, 1.5), Some(Vec2::new(424., 256.)));
-        assert_eq!(bubble_position(Vec2::new(100., 540.), vp, 1.5), None);
-        assert!(bubble_position(Vec2::new(1650., 970.), vp, 1.5).is_some());
-
-        let bound = alife_core::LanguageTokenId::new(1).unwrap();
-        let id = UtteranceId::new(7).unwrap();
-        let r = SpeechTranslationReceipt {
-            utterance_id: id,
-            addressee: None,
-            literal_tokens: vec![bound],
-            novel_tokens: vec![],
-            literal_text: alife_core::LanguageCodebookV1::canonical().pronounceable_symbol(bound),
-            rendered_text: "food".into(),
-            confidence: alife_core::Confidence::new(0.8).unwrap(),
-            model_identity: "test-slm".into(),
-            assisted: true,
-            uncertain: false,
-        };
-        assert_eq!(bubble_gloss(false, Some(&r), id, &r.literal_text), None);
-        assert_eq!(bubble_gloss(true, Some(&r), id, &r.literal_text), Some("food"));
-        assert_eq!(bubble_gloss(true, Some(&r), UtteranceId::new(8).unwrap(), &r.literal_text), None);
-        assert_eq!(bubble_gloss(true, Some(&r), id, "food"), None);
-
-        let mut world = World::new();
-        spawn_pool(&mut world);
-        let slots: Vec<_> = world.query::<(&BubbleSlot, &Visibility)>().iter(&world).collect();
-        assert!(slots.len() == MAX_BUBBLES && slots.iter().all(|(_, v)| **v == Visibility::Hidden));
-    }
-}

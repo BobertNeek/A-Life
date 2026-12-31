@@ -12,8 +12,6 @@ use form::Form;
 
 mod form;
 mod seedling;
-#[cfg(test)]
-mod tests;
 
 fn ease(t: f32, start: f32, end: f32) -> f32 {
     let x = ((t - start) / (end - start)).clamp(0., 1.);

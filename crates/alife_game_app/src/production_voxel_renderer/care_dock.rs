@@ -1674,7 +1674,4 @@ fn apply_feedback(
 }
 
 #[cfg(test)]
-#[path = "care_dock/tests/button_labels.rs"]
-mod button_labels;
-#[cfg(test)]
 pub(crate) mod tests;

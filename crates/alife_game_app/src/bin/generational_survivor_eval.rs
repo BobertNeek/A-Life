@@ -73,7 +73,7 @@ fn parse_args() -> Result<Option<CliArgs>, Error> {
     let mut ticks: Option<u64> = None;
     let mut seed: Option<u64> = None;
     let mut habitat = GenerationalHabitat::Island;
-    let mut backend = ExecutionBackendMode::GpuAuthoritative;
+    let backend = ExecutionBackendMode::GpuAuthoritative;
     let mut thresholds = alife_game_app::generational_survivor::GraduationThresholds::default();
 
     while let Some(arg) = iter.next() {
