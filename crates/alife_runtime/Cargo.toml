@@ -14,14 +14,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
-    "Win32_Storage_FileSystem",
-] }
-
 [features]
 terrain-blockage-recall = ["alife_core/terrain-blockage-recall"]
-epoch-reader-leases = []
 hot-weight-workbench = ["alife_gpu_backend/hot-weight-workbench"]
 default = []
 training-rollout = ["alife_gpu_backend/training-rollout"]

@@ -2534,24 +2534,19 @@ mod tests {
         GpuDurableSaveManifest::publish_snapshot(&save_path, &asset_root, &save).unwrap();
         assert_eq!(read_verified_save(&save_path, &asset_root).unwrap(), save);
 
-        let header: serde_json::Value = serde_json::from_slice(&fs::read(&save_path).unwrap()).unwrap();
-        let save_artifact =
-            scratch.path().join(header["gpu_checkpoint_authority"]["save"]["file_name"].as_str().unwrap());
-        let journal_artifact =
-            scratch.path().join(header["gpu_checkpoint_authority"]["journal"]["file_name"].as_str().unwrap());
+        let save_artifact = save_path.clone();
+        let journal_artifact = save_path.with_file_name(".sanctuary.json.sleep-journal-v2.json");
 
-        // Bit-flip the backing save artifact while keeping the public
-        // JSON readable: read_verified_save must reject instead of falling back.
+        // Bit-flip the save file: read_verified_save must reject.
         let orig_save_bytes = fs::read(&save_artifact).unwrap();
         let mut bad_save_bytes = orig_save_bytes.clone();
         bad_save_bytes[0] ^= 1;
         fs::write(&save_artifact, &bad_save_bytes).unwrap();
-        assert_eq!(PortableSaveFile::from_json_file(&save_path).unwrap(), save);
         assert!(read_verified_save(&save_path, &asset_root).is_err());
         fs::write(&save_artifact, &orig_save_bytes).unwrap();
         assert_eq!(read_verified_save(&save_path, &asset_root).unwrap(), save);
 
-        // Bit-flip the authority sleep journal artifact: must also be rejected.
+        // Bit-flip the sibling sleep journal: must also be rejected.
         let orig_journal_bytes = fs::read(&journal_artifact).unwrap();
         let mut bad_journal_bytes = orig_journal_bytes.clone();
         bad_journal_bytes[0] ^= 1;

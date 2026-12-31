@@ -1959,21 +1959,19 @@ mod production_schedule_regression_tests {
         .unwrap();
         assert_eq!(reused.unwrap().1.digest, loaded.digest);
 
-        let header: serde_json::Value = serde_json::from_slice(&std::fs::read(&runtime_path).unwrap()).unwrap();
-        let dir = runtime_path.parent().unwrap();
-        let save_artifact = dir.join(header["gpu_checkpoint_authority"]["save"]["file_name"].as_str().unwrap());
-        let journal_artifact = dir.join(header["gpu_checkpoint_authority"]["journal"]["file_name"].as_str().unwrap());
+        let save_artifact = runtime_path.clone();
+        let journal_artifact = runtime_path
+            .with_file_name(format!(".{}.sleep-journal-v2.json", runtime_path.file_name().unwrap().to_str().unwrap()));
 
         let mut newer_source = source.clone();
         newer_source.world.tick = alife_core::Tick::new(20);
 
-        // Damaged authority save artifact must fail for both Current and Older sources
+        // Damaged save file must fail for both Current and Older sources
         // without overwriting the damaged checkpoint.
         let orig_save = std::fs::read(&save_artifact).unwrap();
         let mut bad_save = orig_save.clone();
         bad_save[0] ^= 1;
         std::fs::write(&save_artifact, &bad_save).unwrap();
-        assert_eq!(alife_world::PortableSaveFile::from_json_file(&runtime_path).unwrap(), source);
         assert!(super::prepare_production_gpu_runtime_launch_at(
             &launch,
             runtime_path.clone(),

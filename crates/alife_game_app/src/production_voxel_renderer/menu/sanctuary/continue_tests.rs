@@ -453,8 +453,7 @@ fn corrupt_legacy_journal_removes_the_card_without_retargeting_continue() {
 
     let journal = legacy.with_file_name(".sanctuary.json.sleep-journal-v2.json");
     fs::write(&journal, b"invalid journal").unwrap();
-    let (manifest, loaded) = GpuDurableSaveManifest::open_loaded(&legacy, root).unwrap();
-    assert!(manifest.published_journal_len(&loaded).is_err());
+    assert!(GpuDurableSaveManifest::open_loaded(&legacy, root).is_err());
     click(&mut app, Action::Continue);
     assert_recovery_menu(&mut app, "World 2");
     let cards = &app.world().resource::<Shelf>().catalog.slots;
@@ -1357,9 +1356,8 @@ fn first_main_scan_cold_opens_a_replaced_or_damaged_launcher_after_admission() {
     drop(app);
 
     let mut app = admitted_menu(root, &current, &save);
-    // Keep the pointer unchanged and preserve both journal length and mtime.
-    let header: serde_json::Value = serde_json::from_slice(&fs::read(&current).unwrap()).unwrap();
-    let journal = root.join(header["gpu_checkpoint_authority"]["journal"]["file_name"].as_str().unwrap());
+    // Keep the save unchanged and preserve both journal length and mtime.
+    let journal = current.with_file_name(".phase3-new-game-21.json.sleep-journal-v2.json");
     let stamp = fs::metadata(&journal).unwrap().modified().unwrap();
     let mut bytes = fs::read(&journal).unwrap();
     bytes[0] ^= 1;

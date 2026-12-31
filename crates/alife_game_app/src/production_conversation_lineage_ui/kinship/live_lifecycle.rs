@@ -710,13 +710,11 @@ fn reopen(root: &Path) {
     fs::write(&broken, b"truncated").unwrap();
     reject_without_mutation(&mut app, &broken);
 
-    // Keep the public JSON readable. Corrupt
-    // only an immutable sibling of a disposable copy of the authority pointer.
+    // Keep the public JSON readable; corrupt its sibling sleep journal.
     let damaged = root.join("damaged");
     let copy = damaged.join("copy.json");
     crate::GpuDurableSaveManifest::publish_snapshot(&copy, &summary.asset_root, &saved).unwrap();
-    let header: serde_json::Value = serde_json::from_slice(&fs::read(&copy).unwrap()).unwrap();
-    let artifact = damaged.join(header["gpu_checkpoint_authority"]["save"]["file_name"].as_str().unwrap());
+    let artifact = copy.with_file_name(".copy.json.sleep-journal-v2.json");
     assert_eq!(artifact.parent(), Some(damaged.as_path()));
     let mut bytes = fs::read(&artifact).unwrap();
     bytes[0] ^= 1;

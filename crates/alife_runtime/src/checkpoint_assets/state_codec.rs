@@ -93,13 +93,6 @@ struct PortableRuntimeReplayStateV1 {
     replay_patches: Vec<ExperiencePatch>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PortableRuntimeReplayStateWire {
-    Runtime(PortableRuntimeReplayStateV1),
-    Legacy(PortableReplayJournalV1),
-}
-
 pub fn current_backend_provenance(
     backend: &GpuClosedLoopBackend,
     capacity: &BrainCapacityClass,
@@ -545,14 +538,9 @@ impl GpuCheckpointAssetStore {
         asset: &GpuBrainAssetRef,
         organism_id: OrganismId,
     ) -> Result<(PortableReplayJournalV1, Vec<ExperiencePatch>), GameAppShellError> {
-        match self.read_val::<PortableRuntimeReplayStateWire>(manifest, asset)? {
-            PortableRuntimeReplayStateWire::Runtime(s) => {
-                validate_runtime_replay_state(organism_id, &s)?;
-                Ok((s.journal, s.replay_patches))
-            }
-            PortableRuntimeReplayStateWire::Legacy(r) if r.event_count == 0 => Ok((r, Vec::new())),
-            PortableRuntimeReplayStateWire::Legacy(_) => Err(ScaffoldContractError::MissingPhaseData.into()),
-        }
+        let s: PortableRuntimeReplayStateV1 = self.read_val(manifest, asset)?;
+        validate_runtime_replay_state(organism_id, &s)?;
+        Ok((s.journal, s.replay_patches))
     }
 
     pub fn validate_compact_neural_reuse(

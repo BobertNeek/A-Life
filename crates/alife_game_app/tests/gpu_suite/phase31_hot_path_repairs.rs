@@ -64,9 +64,8 @@ fn canonical_runtime(seed: u64, population: u16) -> CanonicalRuntimeFixture {
 }
 
 fn authority_journal_artifact_path(save_path: &Path) -> std::path::PathBuf {
-    let pointer: serde_json::Value = serde_json::from_slice(&fs::read(save_path).unwrap()).unwrap();
-    let file_name = pointer["gpu_checkpoint_authority"]["journal"]["file_name"].as_str().unwrap();
-    save_path.parent().unwrap().join(file_name)
+    let name = save_path.file_name().unwrap().to_str().unwrap();
+    save_path.with_file_name(format!(".{name}.sleep-journal-v2.json"))
 }
 
 fn wait_for_manual_save_while_paused(
