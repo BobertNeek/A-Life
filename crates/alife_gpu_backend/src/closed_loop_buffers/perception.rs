@@ -115,16 +115,9 @@ impl GpuPerceptionUpload {
         );
         frame_payload_words.extend(frame.homeostasis().drives.to_array().map(f32::to_bits));
         frame_payload_words.extend(frame.homeostasis().hormones.to_array().map(f32::to_bits));
-        let drive_deltas = frame.context().research_drive_deltas();
-        for (index, candidate) in frame.candidates().iter().enumerate() {
+        for candidate in frame.candidates() {
             frame_payload_words.extend(candidate.features.0.map(f32::to_bits));
             frame_payload_words.resize(frame_payload_words.len() + decoder_input_stride - CANDIDATE_FEATURE_COUNT, 0);
-            if let Some(deltas) = drive_deltas {
-                // The memory shader orients and confidence-weights the raw
-                // evidence in place before the eligibility pass reads it.
-                let start = frame_payload_words.len() - alife_core::N4096ResearchLayoutV1::DRIVE_COUNT;
-                frame_payload_words[start..].copy_from_slice(&deltas[index].map(f32::to_bits));
-            }
         }
         // Context banks follow candidate lanes, preserving the existing 77-lane
         // sensory/body ABI and decoder feature offsets.

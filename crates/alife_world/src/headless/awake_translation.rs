@@ -96,7 +96,6 @@ pub(super) struct AwakeTranslationState {
     capacity: Option<f32>,
     gain: f32,
     time_metric: TranslationTimeMetric,
-    pub(super) thermal_peak: f32,
     voluntary_time: f32,
     planned_time: Option<PlannedTranslationTime>,
     planned_step: f32,
@@ -327,7 +326,6 @@ impl AwakeTranslationState {
         self.voluntary_time_provenance = VoluntaryTimeProvenance::SweptContact;
         self.voluntary_path += distance(Vec3f::ZERO, displacement);
         self.voluntary_translation_energy += result.body_event.energy;
-        self.thermal_peak = world.thermal_contact_severity_at(own, plan.position);
         let remaining = 1.0 - budget.spent_time;
         self.reflex_time = remaining;
         self.withdrawal = world.apply_contact_withdrawal_for_interval(
@@ -509,7 +507,7 @@ impl HeadlessWorld {
     ) -> Result<AwakeTranslationIntervalReceipt, HeadlessMotorTransactionError> {
         let before = self.clone();
         let mut state = AwakeTranslationState::default();
-        let result = self.apply_registered_motor_bundle_inner(bundle, entity, neural, novelty, Some(&mut state), None);
+        let result = self.apply_registered_motor_bundle_inner(bundle, entity, neural, novelty, Some(&mut state));
         match result {
             Err(error) => {
                 *self = before;

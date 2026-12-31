@@ -100,46 +100,6 @@ fn renderer_benchmark_has_fifty_separately_registered_nursery_residents() {
     assert!(CanonicalNewGameConfig::phase3(9399, 50).is_err());
 }
 
-/// Fresh opt-in physiology fixture. This does not admit a new neural action or
-/// alter any existing founder, saved phenotype, acquired state or default recipe.
-pub fn create_canonical_new_game_with_awake_rest_research_v1(
-    config: &CanonicalNewGameConfig,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
-    validate_phase3_inputs(config, &foundation)?;
-    create_new_game_with_identity_and_research(
-        config,
-        &foundation,
-        None,
-        false,
-        1,
-        FreshRecoveryResearch::AwakeRestV1,
-        None,
-        false,
-        FoundingBreedPlan::None,
-    )
-}
-
-/// Fresh opt-in body-rate study with the existing awake-rest mechanism. Ordinary
-/// births and loaded creatures retain their exact inherited chemistry and clocks.
-pub fn create_canonical_new_game_with_recovery_timescale_research_v1(
-    config: &CanonicalNewGameConfig,
-) -> Result<CanonicalNewGame, ScaffoldContractError> {
-    let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile)?;
-    validate_phase3_inputs(config, &foundation)?;
-    create_new_game_with_identity_and_research(
-        config,
-        &foundation,
-        None,
-        false,
-        1,
-        FreshRecoveryResearch::TimescaleV1,
-        None,
-        false,
-        FoundingBreedPlan::None,
-    )
-}
-
 /// First-class fresh `Standard2048` sanctuary using the promoted built-in
 /// `N2048` foundation asset without attaching an external candidate blob to
 /// genomes. Founders and offspring compile natively from `builtin_n2048_v1`.
@@ -154,18 +114,10 @@ pub fn create_canonical_new_game_builtin_n2048(
         None,
         false,
         1,
-        FreshRecoveryResearch::None,
         None,
         false,
         FoundingBreedPlan::None,
     )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FreshRecoveryResearch {
-    None,
-    AwakeRestV1,
-    TimescaleV1,
 }
 
 /// Distinct pre-release founding breeds that share the exact same trained
@@ -426,7 +378,6 @@ pub fn create_canonical_new_game_with_n2048_germline_and_breeds(
         None,
         false,
         1,
-        FreshRecoveryResearch::None,
         Some(CheckpointBrain { source, donor, wiring: wiring.as_ref() }),
         true,
         breeds,
@@ -515,7 +466,6 @@ pub fn create_canonical_rendered_performance_cohort(
         candidate,
         false,
         1,
-        FreshRecoveryResearch::None,
         None,
         attach_n2048_candidate,
         FoundingBreedPlan::None,
@@ -596,7 +546,6 @@ fn create_new_game_with_identity(
         candidate,
         training_group,
         first_organism_id,
-        FreshRecoveryResearch::None,
         None,
         config.brain_class == BrainScaleTier::Standard2048,
         FoundingBreedPlan::None,
@@ -610,7 +559,6 @@ fn create_new_game_with_identity_and_research(
     candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
     training_group: bool,
     first_organism_id: u64,
-    recovery_research: FreshRecoveryResearch,
     checkpoint: Option<CheckpointBrain<'_>>,
     attach_n2048_candidate: bool,
     breeds: FoundingBreedPlan,
@@ -657,7 +605,6 @@ fn create_new_game_with_identity_and_research(
         foundation_identity,
         foundation,
         candidate,
-        recovery_research,
         checkpoint,
         attach_n2048_candidate,
         breeds,
@@ -999,7 +946,6 @@ fn build_single_founder_slot(
     foundation_identity: FoundationGeneticIdentity,
     foundation: &FoundationWeightAsset,
     candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
-    recovery_research: FreshRecoveryResearch,
     checkpoint: Option<CheckpointBrain<'_>>,
     attach_n2048_candidate: bool,
     breeds: FoundingBreedPlan,
@@ -1007,20 +953,6 @@ fn build_single_founder_slot(
     let mut genome = fresh_founder_genome(meta.founder_seed, foundation_identity)?;
     if let Some(breed) = breeds.breed_for_slot(meta.slot) {
         apply_founding_chemistry_breed(&mut genome, breed, config.world_seed)?;
-    }
-    if recovery_research != FreshRecoveryResearch::None {
-        genome.chemistry.graph = genome
-            .chemistry
-            .graph
-            .with_awake_rest_recovery_v1(alife_core::AlleleSide::Maternal)?
-            .with_awake_rest_recovery_v1(alife_core::AlleleSide::Paternal)?;
-    }
-    if recovery_research == FreshRecoveryResearch::TimescaleV1 {
-        genome.chemistry.graph = genome
-            .chemistry
-            .graph
-            .with_recovery_timescale_v1(alife_core::AlleleSide::Maternal)?
-            .with_recovery_timescale_v1(alife_core::AlleleSide::Paternal)?;
     }
     if let Some(candidate) = candidate {
         genome = genome.with_nano512_action_credit_candidate(candidate.clone())?;
@@ -1045,7 +977,6 @@ fn build_founder_slots(
     foundation_identity: FoundationGeneticIdentity,
     foundation: &FoundationWeightAsset,
     candidate: Option<&alife_core::Nano512ActionCreditCandidateV2>,
-    recovery_research: FreshRecoveryResearch,
     checkpoint: Option<CheckpointBrain<'_>>,
     attach_n2048_candidate: bool,
     breeds: FoundingBreedPlan,
@@ -1062,7 +993,6 @@ fn build_founder_slots(
                     foundation_identity,
                     foundation,
                     candidate,
-                    recovery_research,
                     checkpoint,
                     attach_n2048_candidate,
                     breeds,
@@ -1088,7 +1018,6 @@ fn build_founder_slots(
                 foundation_identity,
                 foundation,
                 candidate,
-                recovery_research,
                 checkpoint,
                 attach_n2048_candidate,
                 breeds,
@@ -1178,7 +1107,6 @@ mod parallel_founder_staging_tests {
                     donor.foundation,
                     foundation,
                     None,
-                    FreshRecoveryResearch::None,
                     Some(origin),
                     true,
                     breeds,
@@ -1287,7 +1215,6 @@ mod parallel_founder_staging_tests {
             foundation_identity,
             &foundation,
             None,
-            FreshRecoveryResearch::None,
             None,
             false,
             FoundingBreedPlan::None,

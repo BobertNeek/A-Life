@@ -145,9 +145,6 @@ impl CandidateMemoryRecordV2 {
                 return Err(ScaffoldContractError::InvalidMemoryQuery);
             }
         }
-        if let Some(event) = &self.joint_event {
-            event.validate_owner(self)?;
-        }
         self.memory_id.validate()?;
         self.source_sequence_id.validate()?;
         ActionId(self.action_id_raw).validate()?;

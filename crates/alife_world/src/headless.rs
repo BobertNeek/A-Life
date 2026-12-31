@@ -2,8 +2,6 @@
 //!
 //! Owns physical state, perception, action legality, and organism biology.
 
-mod partial_observability_v1;
-pub use partial_observability_v1::{GroundedAvailabilityFrameV1, GroundedSourceAvailabilityV1};
 mod autonomous_critters;
 mod awake_translation;
 mod contact_withdrawal;
@@ -779,7 +777,6 @@ pub struct HeadlessWorld {
     seed: u64,
     disable_age_death: bool,
     guided_evolution_v1: Option<GuidedEvolutionStats>,
-    thermal_contact_candidate: Option<ThermalContactCandidate>,
     terrain: Option<crate::WorldTerrain>,
     island_climate: Option<crate::IslandClimate>,
     island_life: Option<IslandLife>,
@@ -961,8 +958,6 @@ fn restore_opt<V>(map: &mut BTreeMap<u64, V>, key: u64, value: Option<V>) {
     }
 }
 
-mod awake_rest_research;
-pub use awake_rest_research::{AwakeRestReceiptV1, AwakeRestRequestV1};
 mod island_dressing;
 mod island_life;
 pub use island_dressing::{
@@ -974,8 +969,6 @@ pub use island_dressing::{
     ISLAND_NEST_SHAPE, ISLAND_NEST_TEMPERATURE, MAX_ISLAND_HATCH_LIMIT, STRUCTURES,
 };
 pub use island_life::{island_shelter_at, FoodStage, IslandFood, IslandLife, IslandShelter, IslandVitals};
-mod thermal_contact_candidate;
-pub use thermal_contact_candidate::ThermalContactCandidate;
 
 mod eat_diagnostics;
 pub use eat_diagnostics::EatFailureReason;
@@ -1769,7 +1762,6 @@ impl HeadlessWorld {
             seed,
             disable_age_death: false,
             guided_evolution_v1: None,
-            thermal_contact_candidate: None,
             terrain: None,
             island_climate: None,
             island_life: None,
@@ -2425,21 +2417,14 @@ impl HeadlessWorld {
                             });
                         }
                     }
-                    let thermal = candidate
-                        .thermal_contact_severity_at(entity, position)
-                        .max(candidate.thermal_contact_severity_at(entity, final_position));
-                    let (body_event, mut relief) = candidate.thermal_interval_event(island_event, thermal);
-                    if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
-                        relief.passive_relief = (relief.passive_relief + island.thermal_passive_relief).min(1.0);
-                    }
-                    if !relief.suppress_sleep_thermal_relief && island.passive_organ_repair > 0.0 {
-                        relief.passive_organ_repair =
-                            (relief.passive_organ_repair + island.passive_organ_repair).min(1.0);
-                    }
+                    let body_event = island_event;
+                    let relief = alife_core::ThermalBalanceCandidate {
+                        passive_relief: island.thermal_passive_relief.clamp(0.0, 1.0),
+                        suppress_sleep_thermal_relief: false,
+                        passive_organ_repair: island.passive_organ_repair.clamp(0.0, 1.0),
+                    };
                     if let (Some(responses), Some(mut response)) = (contact_responses.as_deref_mut(), contact_response)
                     {
-                        // Preserve the receipt's actual final biology input,
-                        // including the independently configured thermal dose.
                         response.applied_body_event = body_event;
                         responses.push(response);
                     }
@@ -2448,7 +2433,7 @@ impl HeadlessWorld {
                         .get(organism_id)
                         .ok_or(ScaffoldContractError::InvalidId)?
                         .biochemistry();
-                    candidate.advance_biology_with_thermal_candidate(
+                    candidate.advance_biology_inner(
                         organism_id,
                         next_tick,
                         body_event,
@@ -4200,7 +4185,6 @@ impl HeadlessWorld {
                 })
         })?;
         let mut world = Self {
-            thermal_contact_candidate: None,
             seed: state.seed,
             disable_age_death: state.disable_age_death,
             guided_evolution_v1: state.guided_evolution_v1,
@@ -4350,17 +4334,9 @@ impl HeadlessWorld {
         index: &HeadlessPerceptionBatchIndex,
         timing: &mut HeadlessPerceptionTiming,
     ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        self.perception_frame_draft_with_availability_and_coverage(
-            organism_id,
-            tick,
-            profile,
-            homeostasis,
-            Some(index),
-            None,
-            None,
-            false,
-            Some(timing),
-        )
+        let staged =
+            self.perception_frame_draft_readonly_inner(organism_id, tick, profile, homeostasis, Some(index), Some(timing))?;
+        Ok(self.commit_staged_perception_draft(staged))
     }
 
     /// Build one organism's grounded perception draft without mutating the world,
@@ -4375,17 +4351,7 @@ impl HeadlessWorld {
         index: &HeadlessPerceptionBatchIndex,
         timing: Option<&mut HeadlessPerceptionTiming>,
     ) -> Result<StagedPerceptionDraft, ScaffoldContractError> {
-        self.perception_frame_draft_readonly_inner(
-            organism_id,
-            tick,
-            profile,
-            homeostasis,
-            Some(index),
-            None,
-            None,
-            false,
-            timing,
-        )
+        self.perception_frame_draft_readonly_inner(organism_id, tick, profile, homeostasis, Some(index), timing)
     }
 
     /// Commit per-organism tracked-object and utterance delivery updates produced
@@ -4410,104 +4376,10 @@ impl HeadlessWorld {
         homeostasis: HomeostaticSnapshot,
         index: Option<&HeadlessPerceptionBatchIndex>,
     ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        self.perception_frame_draft_with_availability_sink(organism_id, tick, profile, homeostasis, index, None)
-    }
-    pub fn perception_frame_draft_with_candidate_coverage2313(
-        &mut self,
-        organism_id: OrganismId,
-        tick: Tick,
-        profile: SensorProfile,
-        homeostasis: HomeostaticSnapshot,
-        phase: u64,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        if profile != SensorProfile::GroundedObjectSlotsV1 {
-            return Err(ScaffoldContractError::SensorProfileMismatch);
-        }
-        self.perception_frame_draft_with_availability_and_coverage(
-            organism_id,
-            tick,
-            profile,
-            homeostasis,
-            None,
-            None,
-            Some(crate::CandidateOpportunityCoveragePlan::new(phase)),
-            false,
-            None,
-        )
-    }
-    pub fn perception_frame_draft_with_maze_heading2346(
-        &mut self,
-        organism_id: OrganismId,
-        tick: Tick,
-        profile: SensorProfile,
-        homeostasis: HomeostaticSnapshot,
-        phase: u64,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        if profile != SensorProfile::GroundedObjectSlotsV1 {
-            return Err(ScaffoldContractError::SensorProfileMismatch);
-        }
-        self.perception_frame_draft_with_availability_and_coverage(
-            organism_id,
-            tick,
-            profile,
-            homeostasis,
-            None,
-            None,
-            Some(crate::CandidateOpportunityCoveragePlan::new(phase)),
-            true,
-            None,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn perception_frame_draft_with_availability_sink(
-        &mut self,
-        organism_id: OrganismId,
-        tick: Tick,
-        profile: SensorProfile,
-        homeostasis: HomeostaticSnapshot,
-        index: Option<&HeadlessPerceptionBatchIndex>,
-        availability: Option<&mut Vec<GroundedSourceAvailabilityV1>>,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        self.perception_frame_draft_with_availability_and_coverage(
-            organism_id,
-            tick,
-            profile,
-            homeostasis,
-            index,
-            availability,
-            None,
-            false,
-            None,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn perception_frame_draft_with_availability_and_coverage(
-        &mut self,
-        organism_id: OrganismId,
-        tick: Tick,
-        profile: SensorProfile,
-        homeostasis: HomeostaticSnapshot,
-        index: Option<&HeadlessPerceptionBatchIndex>,
-        availability: Option<&mut Vec<GroundedSourceAvailabilityV1>>,
-        coverage: Option<crate::CandidateOpportunityCoveragePlan>,
-        maze_heading2346: bool,
-        timing: Option<&mut HeadlessPerceptionTiming>,
-    ) -> Result<(PerceptionFrameDraft, Option<GroundedCandidateBinding>), ScaffoldContractError> {
-        let staged = self.perception_frame_draft_readonly_inner(
-            organism_id,
-            tick,
-            profile,
-            homeostasis,
-            index,
-            availability,
-            coverage,
-            maze_heading2346,
-            timing,
-        )?;
+        let staged = self.perception_frame_draft_readonly_inner(organism_id, tick, profile, homeostasis, index, None)?;
         Ok(self.commit_staged_perception_draft(staged))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn perception_frame_draft_readonly_inner(
         &self,
         organism_id: OrganismId,
@@ -4515,9 +4387,6 @@ impl HeadlessWorld {
         profile: SensorProfile,
         homeostasis: HomeostaticSnapshot,
         index: Option<&HeadlessPerceptionBatchIndex>,
-        availability: Option<&mut Vec<GroundedSourceAvailabilityV1>>,
-        coverage: Option<crate::CandidateOpportunityCoveragePlan>,
-        maze_heading2346: bool,
         mut timing: Option<&mut HeadlessPerceptionTiming>,
     ) -> Result<StagedPerceptionDraft, ScaffoldContractError> {
         homeostasis.validate_contract().map_err(|_| ScaffoldContractError::InvalidPerceptionFrame)?;
@@ -4601,9 +4470,6 @@ impl HeadlessWorld {
                 if terrain_vision {
                     grounded.calibrate(embodiment)?;
                 }
-                if let Some(sink) = availability {
-                    partial_observability_v1::capture_calibrated_sources(sink, &snapshot, &grounded, embodiment)?;
-                }
                 if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
                     HeadlessPerceptionTiming::add(&mut timing.visibility_ns, started);
                 }
@@ -4632,40 +4498,10 @@ impl HeadlessWorld {
                 let orientation_architecture = architecture
                     .filter(|a| profile == SensorProfile::GroundedObjectSlotsV1 && a.grounded_orientation_repertoire());
                 let started = timing.as_ref().map(|_| std::time::Instant::now());
-                let (candidates, opportunity_receipt) = if maze_heading2346 {
-                    crate::enumerate_maze_heading2346(
-                        &grounded,
-                        profile,
-                        active_contact,
-                        None,
-                        coverage.ok_or(ScaffoldContractError::InvalidPerceptionFrame)?,
-                        0,
-                    )?
-                } else if let Some(plan) = coverage {
-                    crate::enumerate_grounded_candidates_with_coverage(
-                        &grounded,
-                        profile,
-                        active_contact,
-                        None,
-                        orientation_architecture.is_some(),
-                        plan,
-                        0,
-                    )?
+                let candidates = if let Some(a) = &orientation_architecture {
+                    enumerate_grounded_candidates_with_orientation_v3(&grounded, profile, active_contact, None, a)?
                 } else {
-                    (
-                        if let Some(a) = &orientation_architecture {
-                            enumerate_grounded_candidates_with_orientation_v3(
-                                &grounded,
-                                profile,
-                                active_contact,
-                                None,
-                                a,
-                            )?
-                        } else {
-                            enumerate_grounded_candidates(&grounded, profile, active_contact)?
-                        },
-                        None,
-                    )
+                    enumerate_grounded_candidates(&grounded, profile, active_contact)?
                 };
                 if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
                     HeadlessPerceptionTiming::add(&mut timing.candidates_ns, started);
@@ -4676,11 +4512,6 @@ impl HeadlessWorld {
                     active_contact,
                     orientation_architecture.is_some(),
                 );
-                let binding = if maze_heading2346 { binding.with_maze_heading2346() } else { binding };
-                let binding = match coverage {
-                    Some(plan) => binding.with_coverage(plan),
-                    None => binding,
-                };
                 let (mut sensory, body, slots, transports) = grounded.into_parts();
                 // Bind only already observed bodies to personal recognition.
                 // Physical identity is not a friendly label or learned affinity.
@@ -4840,19 +4671,7 @@ impl HeadlessWorld {
                 alife_core::ScopedDialogueAcousticV1::apply(&language_context, &mut sensory.channels);
                 sensory.language_context = language_context;
                 sensory.validate_contract()?;
-                let draft = if maze_heading2346 {
-                    PerceptionFrameDraft::new_with_maze_heading2346(
-                        organism_id,
-                        tick,
-                        profile,
-                        sensory,
-                        body,
-                        homeostasis,
-                        candidates,
-                        provenance,
-                        slots,
-                    )
-                } else if let Some(a) = &orientation_architecture {
+                let draft = if let Some(a) = &orientation_architecture {
                     PerceptionFrameDraft::new_with_grounded_orientation_v3(
                         organism_id,
                         tick,
@@ -4881,10 +4700,6 @@ impl HeadlessWorld {
                 let draft = draft?;
                 let draft = match grip_proprioception {
                     Some(receipt) => draft.with_grip_proprioception(receipt)?,
-                    None => draft,
-                };
-                let draft = match opportunity_receipt {
-                    Some(receipt) => draft.with_opportunity_coverage(receipt)?,
                     None => draft,
                 };
                 Ok(StagedPerceptionDraft {
@@ -6265,7 +6080,7 @@ impl HeadlessWorld {
         }
         let rollback =
             SingleOrganismRollback::capture(self, bundle.organism_id, world_entity_id, &extra_targets, touches_vocal);
-        let result = self.apply_registered_motor_bundle_inner(bundle, world_entity_id, neural, None, None, None);
+        let result = self.apply_registered_motor_bundle_inner(bundle, world_entity_id, neural, None, None);
         if result.is_err() {
             rollback.restore(self);
         }
@@ -6373,7 +6188,6 @@ impl HeadlessWorld {
             Some(neural),
             Some((novelty, object_novelty)),
             None,
-            None,
             cohort_validated,
             defer_biochemistry_digest,
             motor_cache,
@@ -6399,6 +6213,51 @@ impl HeadlessWorld {
             None,
         )
     }
+    fn advance_biology_inner(
+        &mut self,
+        organism: OrganismId,
+        tick: Tick,
+        event: BodyEventDelta,
+        neural: Option<&NeuralEmissionFrame>,
+        relief: alife_core::ThermalBalanceCandidate,
+        defer_biochemistry_digest: bool,
+    ) -> Result<(), ScaffoldContractError> {
+        if defer_biochemistry_digest {
+            return self
+                .organism_registry
+                .advance_biology_body_research_v1_deferred_digest(
+                    organism,
+                    tick,
+                    event,
+                    neural,
+                    relief,
+                    alife_core::AwakeRestEventV1::NONE,
+                    !self.disable_age_death,
+                )
+                .map_err(map_organism_registry_error);
+        }
+        if self.disable_age_death {
+            self.organism_registry.advance_biology_body_research_v1(
+                organism,
+                tick,
+                event,
+                neural,
+                relief,
+                alife_core::AwakeRestEventV1::NONE,
+                !self.disable_age_death,
+            )
+        } else if relief.passive_relief > 0.0
+            || relief.passive_organ_repair > 0.0
+            || relief.suppress_sleep_thermal_relief
+        {
+            self.organism_registry.advance_biology_thermal_candidate(organism, tick, event, neural, relief)
+        } else if let Some(neural) = neural {
+            self.organism_registry.advance_biology_with_neural_emission(organism, tick, event, neural)
+        } else {
+            self.organism_registry.advance_biology(organism, tick, event)
+        }
+        .map_err(map_organism_registry_error)
+    }
     fn apply_registered_motor_bundle_inner(
         &mut self,
         bundle: &MotorCommandBundle,
@@ -6406,7 +6265,6 @@ impl HeadlessWorld {
         neural: Option<&NeuralEmissionFrame>,
         novelty: Option<(f32, &[(WorldEntityId, f32)])>,
         translation: Option<&mut awake_translation::AwakeTranslationState>,
-        awake_rest: Option<&mut alife_core::AwakeRestEventV1>,
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
         self.execute_registered_motor_bundle(
             bundle,
@@ -6414,7 +6272,6 @@ impl HeadlessWorld {
             neural,
             novelty,
             translation,
-            awake_rest,
             false,
             false,
             None,
@@ -6428,15 +6285,10 @@ impl HeadlessWorld {
         neural: Option<&NeuralEmissionFrame>,
         novelty: Option<(f32, &[(WorldEntityId, f32)])>,
         mut translation: Option<&mut awake_translation::AwakeTranslationState>,
-        awake_rest: Option<&mut alife_core::AwakeRestEventV1>,
         cohort_validated: bool,
         defer_biochemistry_digest: bool,
         mut motor_cache: Option<&mut HeadlessMotorCache>,
     ) -> Result<HeadlessMotorTransactionReceipt, HeadlessMotorTransactionError> {
-        // No unqualified composition with the separate reflex experiment.
-        if awake_rest.is_some() && translation.is_some() {
-            return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
-        }
         let outcome_tick = self.validate_motor_subject(bundle, world_entity_id, cohort_validated)?;
         let record = self.organism_registry.get(bundle.organism_id).ok_or(ScaffoldContractError::InvalidId)?;
         let embodiment = record.embodiment().clone();
@@ -6461,8 +6313,6 @@ impl HeadlessWorld {
         );
         let (initial_hazard_contact, initial_peer_touch) =
             self.body_contacts_at_cached(world_entity_id, initial_position, motor_cache.as_deref());
-        let initial_thermal =
-            self.thermal_contact_severity_at_cached(world_entity_id, initial_position, motor_cache.as_deref());
         let drives = biology_before.homeostasis.drives;
         let carrying = carried_positions.iter().any(|entry| entry.2);
         let mut channels = bundle
@@ -6700,9 +6550,6 @@ impl HeadlessWorld {
         if let Some(state) = translation.as_deref_mut() {
             state.bind_ordinary_body_equivalence(ordinary_body_event, body_event);
         }
-        let final_thermal = self
-            .thermal_contact_severity_at_cached(world_entity_id, final_position, motor_cache.as_deref())
-            .max(translation.as_ref().map_or(0.0, |state| state.thermal_peak));
         let stationary_and_quiet = !pre_island_rest_incompatible
             && executed
                 .iter()
@@ -6725,58 +6572,22 @@ impl HeadlessWorld {
                 }
             }
         }
-        let (body_event, mut relief) = self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
-        if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
-            relief.passive_relief = (relief.passive_relief + island.thermal_passive_relief).min(1.0);
-        }
-        if !relief.suppress_sleep_thermal_relief && island.passive_organ_repair > 0.0 {
-            relief.passive_organ_repair = (relief.passive_organ_repair + island.passive_organ_repair).min(1.0);
-        }
+        let relief = alife_core::ThermalBalanceCandidate {
+            passive_relief: island.thermal_passive_relief.clamp(0.0, 1.0),
+            suppress_sleep_thermal_relief: false,
+            passive_organ_repair: island.passive_organ_repair.clamp(0.0, 1.0),
+        };
         body_event.validate_contract()?;
         let care_biology_before =
             *self.organism_registry.get(bundle.organism_id).ok_or(ScaffoldContractError::InvalidId)?.biochemistry();
-        if let Some(recovery) = awake_rest {
-            // The typed entry validated the inherited recipe and neutral posture.
-            // Every realized segment counts, including cancelled net paths. Fresh
-            // damage/failed work cancels recovery but retains its complete costs.
-            let stationary =
-                executed.iter().all(|(_, result, _)| result.execution.physical.displacement == Vec3f::ZERO);
-            let quiet = executed
-                .iter()
-                .filter(|(_, _, ancillary_unavailable_vocal)| !*ancillary_unavailable_vocal)
-                .all(|(_, result, _)| result.execution.succeeded)
-                && body_event.damage == 0.0
-                && body_event.sleep_recovery == 0.0;
-            let dose = if stationary && quiet {
-                channels
-                    .iter()
-                    .find(|(channel, _)| channel.channel == MotorChannel::Posture)
-                    .map_or(0.0, |(channel, _)| channel.intensity.raw())
-            } else {
-                0.0
-            };
-            *recovery = alife_core::AwakeRestEventV1::new(dose)?;
-            self.organism_registry
-                .advance_biology_body_research_v1(
-                    bundle.organism_id,
-                    outcome_tick,
-                    body_event,
-                    neural,
-                    relief,
-                    *recovery,
-                    !self.disable_age_death,
-                )
-                .map_err(map_organism_registry_error)?;
-        } else {
-            self.advance_biology_with_thermal_candidate(
-                bundle.organism_id,
-                outcome_tick,
-                body_event,
-                neural,
-                relief,
-                defer_biochemistry_digest,
-            )?;
-        }
+        self.advance_biology_inner(
+            bundle.organism_id,
+            outcome_tick,
+            body_event,
+            neural,
+            relief,
+            defer_biochemistry_digest,
+        )?;
         if cohort_validated {
             if !defer_biochemistry_digest {
                 self.validate_single_organism_binding(bundle.organism_id, world_entity_id)?;
@@ -6979,7 +6790,6 @@ impl HeadlessWorld {
         let initial_position = self.objects[&world_entity_id.raw()].position;
         let initial_yaw = self.objects[&world_entity_id.raw()].body_yaw;
         let (initial_hazard_contact, initial_peer_touch) = self.body_contacts_at(world_entity_id, initial_position);
-        let initial_thermal = self.thermal_contact_severity_at(world_entity_id, initial_position);
         let mut action_result = match mode {
             RegisteredCommandMode::Legacy => self.apply_command(command)?,
             RegisteredCommandMode::Neural { speech_payload, prompted } => {
@@ -7024,26 +6834,16 @@ impl HeadlessWorld {
             body_event.sleep_recovery = 0.0;
             suppress_rest_result(&mut action_result)?;
         }
-        let final_thermal = self.thermal_contact_severity_at(world_entity_id, final_position);
-        let (body_event, mut relief) = self.thermal_interval_event(body_event, initial_thermal.max(final_thermal));
-        if !relief.suppress_sleep_thermal_relief && island.thermal_passive_relief > 0.0 {
-            relief.passive_relief = (relief.passive_relief + island.thermal_passive_relief).min(1.0);
-        }
-        if !relief.suppress_sleep_thermal_relief && island.passive_organ_repair > 0.0 {
-            relief.passive_organ_repair = (relief.passive_organ_repair + island.passive_organ_repair).min(1.0);
-        }
+        let relief = alife_core::ThermalBalanceCandidate {
+            passive_relief: island.thermal_passive_relief.clamp(0.0, 1.0),
+            suppress_sleep_thermal_relief: false,
+            passive_organ_repair: island.passive_organ_repair.clamp(0.0, 1.0),
+        };
         action_result.body_event = body_event;
         self.last_action_result = Some(action_result.clone());
         let care_biology_before =
             *self.organism_registry.get(command.organism_id).ok_or(ScaffoldContractError::InvalidId)?.biochemistry();
-        self.advance_biology_with_thermal_candidate(
-            command.organism_id,
-            outcome_tick,
-            body_event,
-            None,
-            relief,
-            false,
-        )?;
+        self.advance_biology_inner(command.organism_id, outcome_tick, body_event, None, relief, false)?;
         self.validate_organism_bindings()?;
         let biology_after =
             *self.organism_registry.get(command.organism_id).ok_or(ScaffoldContractError::InvalidId)?.biochemistry();

@@ -64,13 +64,6 @@ pub fn apply_predecision_attention_evidence(
     Ok(())
 }
 
-fn focal_tracked_id(attention: &AttentionFrame) -> Option<TrackedObjectId> {
-    match attention.focal_targets.first().copied() {
-        Some(StableFocusIdentity::TrackedObject(id)) => Some(id),
-        _ => None,
-    }
-}
-
 fn route_focal_owned(
     draft: PerceptionFrameDraft,
     attention: &AttentionFrame,
@@ -115,16 +108,6 @@ fn route_observed_focal_inner(
     if attention.organism_id != draft.organism_id() || attention.world_tick != draft.tick() {
         return Err(ScaffoldContractError::InvalidDecisionEvidence);
     }
-    let focal = focal_tracked_id(attention);
-    if let Some(binding) = binding.filter(|b| b.coverage_plan().is_some()) {
-        let initial_work = draft.candidate_opportunity_coverage().map_or(0, |r| r.work_units());
-        let (candidates, receipt) = binding.candidates_for_focus_with_coverage(draft, focal, initial_work)?;
-        let observed = match receipt {
-            Some(r) => draft.clone().with_candidates_and_opportunity_coverage(candidates, r)?,
-            None => draft.clone().with_candidates(candidates)?,
-        };
-        return route_focal_owned(observed, attention, novelty);
-    }
     let foci = attention
         .focal_targets
         .iter()
@@ -143,28 +126,6 @@ fn route_observed_focal_inner(
         None => draft.clone(),
     };
     route_focal_owned(observed, attention, novelty)
-}
-
-fn route_observed_focal_candidates_with_active(
-    draft: &PerceptionFrameDraft,
-    attention: &AttentionFrame,
-    binding: Option<&GroundedCandidateBinding>,
-) -> Result<(PerceptionFrameDraft, Option<alife_world::ActiveApproachOpportunityReceipt>), ScaffoldContractError> {
-    if let Some(binding) = binding.filter(|b| b.active_approach_enabled()) {
-        attention.validate_contract()?;
-        if attention.organism_id != draft.organism_id() || attention.world_tick != draft.tick() {
-            return Err(ScaffoldContractError::InvalidPerceptionFrame);
-        }
-        let charged = draft.candidate_opportunity_coverage().map_or(0, |r| r.work_units());
-        let (candidates, coverage, proof) =
-            binding.candidates_for_focus_with_active_opportunity(draft, focal_tracked_id(attention), charged)?;
-        let observed = match coverage {
-            Some(r) => draft.clone().with_candidates_and_opportunity_coverage(candidates, r)?,
-            None => draft.clone().with_candidates(candidates)?,
-        };
-        return Ok((route_focal_owned(observed, attention, None)?, Some(proof)));
-    }
-    Ok((route_observed_focal_inner(draft, attention, binding, None)?, None))
 }
 
 pub fn route_observed_focal_candidates_with_novelty(
@@ -616,7 +577,6 @@ pub struct CanonicalPreparationInput {
 
 #[derive(Debug, PartialEq)]
 pub struct CanonicalPreparedFrame {
-    pub active_approach_opportunity: Option<alife_world::ActiveApproachOpportunityReceipt>,
     pub frame: PerceptionFrame,
     pub memory_recall: FinalizedMemoryRecall,
 }
@@ -790,9 +750,8 @@ fn prepare_canonical_frame_impl(
             select_focal_targets(draft.organism_id(), seq, tick_before, &summaries, input.hysteresis, input.policy)?;
         hysteresis = Some(attention.hysteresis);
         stage = "focal routing";
-        let (routed_draft, active_approach_opportunity) =
-            route_observed_focal_candidates_with_active(draft, &attention, input.candidate_binding.as_ref())?;
-        let routed_draft = routed_draft.with_remembered_novelty(selected_focal_novelty(&attention))?;
+        let routed_draft =
+            route_observed_focal_candidates_with_novelty(draft, &attention, input.candidate_binding.as_ref(), selected_focal_novelty(&attention))?;
         timing.attention_context_task_ns =
             timing.attention_context_task_ns.saturating_add(t_attn.map_or(0, elapsed_ns));
 
@@ -835,7 +794,7 @@ fn prepare_canonical_frame_impl(
             timing.topology_concept_task_ns = timing.topology_concept_task_ns.saturating_add(span_ns(t_topo, t_r5));
         }
 
-        Ok(CanonicalPreparedFrame { active_approach_opportunity, frame, memory_recall })
+        Ok(CanonicalPreparedFrame { frame, memory_recall })
     })();
     CanonicalPreparationOutcome { result, stage, hysteresis, timing }
 }
