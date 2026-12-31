@@ -42,7 +42,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
-zstd = { workspace = true, optional = true }
 
 # The Windows overlay samples the process directly via windows-sys.
 [target.'cfg(not(windows))'.dependencies]
@@ -115,9 +114,8 @@ bevy-app = [
     "bevy/png",
     "bevy/tonemapping_luts",
     "bevy/ui_picking",
-    # Keep zstd-compressed KTX2/tonemapping support on the existing C backend.
-    "bevy/zstd_c",
-    "dep:zstd", # Builds compressed fixtures for the KTX2 decoder test.
+    # Use Bevy's pure-Rust zstd decoder (shared with bevy_ferracotta, no C zstd-sys build).
+    "bevy/zstd_rust",
 ]
 gpu-runtime = ["dep:rayon", "dep:windows-sys", "dep:alife_archive", "dep:alife_gpu_backend", "dep:alife_runtime", "dep:alife_semantic"]
 gpu-tests = [

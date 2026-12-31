@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     fs::{self, OpenOptions},
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -31,7 +31,6 @@ pub const MAX_CHECKPOINT_COMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_CHECKPOINT_PAGE_COMPRESSED_BYTES: u64 = 256 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
-const CHECKPOINT_ZSTD_WINDOW_LOG_MAX: u32 = 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
@@ -548,7 +547,9 @@ impl LineageLibrary {
         let mut compressed_pages = Vec::new();
         let mut total_compressed = 0_u64;
         for chunk in bytes.chunks(ARCHIVE_PAGE_BYTES) {
-            let compressed = zstd::stream::encode_all(chunk, 3)?;
+            let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(chunk)?;
+            let compressed = enc.finish()?;
             if compressed.len() as u64 > MAX_CHECKPOINT_PAGE_COMPRESSED_BYTES {
                 return Err(integrity("compressed checkpoint page exceeds limit"));
             }
@@ -669,8 +670,7 @@ impl LineageLibrary {
             if compressed.len() != page.compressed_bytes as usize || digest_bytes(&compressed) != page.digest {
                 return Err(integrity("learned checkpoint page digest mismatch"));
             }
-            let mut decoder = zstd::stream::read::Decoder::new(compressed.as_slice())?;
-            decoder.window_log_max(CHECKPOINT_ZSTD_WINDOW_LOG_MAX)?;
+            let mut decoder = flate2::read::DeflateDecoder::new(compressed.as_slice());
             let mut decoded = Vec::with_capacity(page.uncompressed_bytes as usize);
             decoder.take(u64::from(page.uncompressed_bytes).saturating_add(1)).read_to_end(&mut decoded)?;
             if decoded.len() != page.uncompressed_bytes as usize {

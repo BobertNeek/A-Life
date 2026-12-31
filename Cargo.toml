@@ -17,6 +17,7 @@ rfd = "0.18"
 bincode = { version = "2.0.1", default-features = false, features = ["std", "serde"] }
 blake3 = "1.8.2"
 bytemuck = { version = "1.25.0", features = ["derive"] }
+flate2 = "1.1"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 pollster = "1.0.3"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -28,7 +29,6 @@ thiserror = "2.0.18"
 # renderer and neural checkpoints do not use OpenGL ES.
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl", "webgpu"] }
 naga = { version = "30", features = ["wgsl-in"] }
-zstd = "0.13.5"
 
 # Tests inherit dev so builds and tests can reuse the same compiled dependencies.
 # Keep assertions and overflow checks on. Optimize the simulation and codecs
@@ -61,15 +61,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.bincode]
-opt-level = 2
-
-[profile.dev.package.zstd]
-opt-level = 2
-
-[profile.dev.package.zstd-safe]
-opt-level = 2
-
-[profile.dev.package.zstd-sys]
 opt-level = 2
 
 [profile.dev.package.image]
