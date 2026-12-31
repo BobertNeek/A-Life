@@ -733,13 +733,6 @@ pub(super) fn corroborated_retrieval(
         return Ok(false);
     };
     let family = (lanes[15] > 0.0 && lanes[13] > 0.0).then_some(&lanes[8..12]);
-    #[cfg(all(
-        feature = "terrain-blockage-recall",
-        feature = "lab-gpu-tests",
-        feature = "lab-world-epoch",
-        not(feature = "game-frontend")
-    ))]
-    let family = terrain_blockage::retention_family(key, frame, lanes, family)?;
     Ok(family.is_some_and(|values| {
         values.iter().zip(observation.family_value).all(|(expected, measured)| (*expected - measured).abs() <= 0.2)
     }))

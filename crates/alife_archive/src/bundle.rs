@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
 use alife_core::{
-    ArchiveCheckpointDisposition, Blake3Digest, BrainCapacityClass, BrainGenome, CreatureArchiveManifest,
+    ArchiveCheckpointDisposition, BrainCapacityClass, BrainGenome, CreatureArchiveManifest,
     FoundationWeightAsset, FounderCohortManifest, FounderIdentityRemap, FounderMode, FounderProvenance,
     FounderSelection, GenomeId, LineageId, OrganismId, Validate, FOUNDER_COHORT_SCHEMA_VERSION,
 };
@@ -79,10 +79,14 @@ fn deterministic_remap(
     let b = h.finalize();
     let u = |off: usize| u64::from_le_bytes(b.as_bytes()[off..off + 8].try_into().expect("8 bytes")).max(1);
     let remap = FounderIdentityRemap {
-        new_organism_id: OrganismId(u(0)),
-        new_genome_id: GenomeId(u(8)),
-        new_lineage_id: LineageId(u(16)),
-        new_entity_id: alife_core::WorldEntityId(u(24)),
+        source_organism_id: manifest.genetic.organism_id,
+        source_genome_id: manifest.genetic.genome_id,
+        source_lineage_id: manifest.genetic.lineage_id,
+        target_organism_id: OrganismId(u(0)),
+        target_genome_id: GenomeId(u(8)),
+        target_lineage_id: LineageId(u(16)),
+        target_name_id: u(24),
+        target_social_id: u(24).wrapping_add(1).max(1),
     };
     remap.validate_contract()?;
     Ok(remap)
@@ -143,7 +147,9 @@ impl LineageLibrary {
                 Some(bytes) => {
                     let env: ArchivedGpuCheckpointEnvelope = serde_json::from_slice(bytes)
                         .map_err(|_| integrity("mind-state clone requires a GPU checkpoint envelope"))?;
-                    env.save_state.validate_contract()?;
+                    env.save_state
+                        .validate()
+                        .map_err(|e| integrity(format!("invalid GPU checkpoint save state: {e}")))?;
                     if env.save_state.organism_id != manifest.genetic.organism_id {
                         return Err(integrity("GPU checkpoint identity does not match archive manifest"));
                     }

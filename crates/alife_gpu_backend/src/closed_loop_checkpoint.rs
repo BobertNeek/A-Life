@@ -2891,12 +2891,6 @@ impl GpuClosedLoopBackend {
         parts.validate()?;
         let next_sleep_job_id = self.next_sleep_job_id_after_restore(handle, request, staged.job_id)?;
         let snapshot = self.sleep_slot_snapshot(handle)?;
-        // A restored staging receipt predates this residence's transient
-        // framework binding. Only locally staged selective work can commit.
-        #[cfg(feature = "n4096-selective-plasticity")]
-        if snapshot.developmental_plasticity.is_selective() {
-            return Err(ScaffoldContractError::ConsolidationGenerationMismatch);
-        }
         staged.validate_against(
             request,
             snapshot.sleep_plan.eligibility_reset_policy_raw(),
@@ -3206,13 +3200,6 @@ fn build_direct_restore_slot(
         }
         DirectRestoreTopology::ResearchV11(None) => (GpuV11CausalState::for_phenotype(&phenotype)?, None, false),
     };
-    #[cfg(feature = "n4096-selective-plasticity")]
-    if restore_kv
-        && crate::GpuDevelopmentalPlasticity::for_phenotype(&phenotype).is_selective()
-        && (v11.pending_lifetime_synapse().is_some() || v11.sparse_spans().iter().any(|s| !s.edges.is_empty()))
-    {
-        return Err(ScaffoldContractError::InvalidSparseProjectionSchema);
-    }
     let upload =
         plan.prepare_slot_upload(placement.slot, placement.generation, &phenotype).map_err(map_gpu_contract_error)?;
     let mut upload = apply_v11_state(upload, &v11).map_err(map_gpu_contract_error)?;

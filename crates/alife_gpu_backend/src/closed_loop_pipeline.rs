@@ -1643,8 +1643,7 @@ impl GpuClosedLoopKernelSet {
                 source: wgpu::ShaderSource::Wgsl(sources[i].into()),
             })
         });
-        let learning_constants: &[(&str, f64)] =
-            if cfg!(feature = "n4096-selective-plasticity") { &[("selective_plasticity_enabled", 1.0)] } else { &[] };
+        let learning_constants: &[(&str, f64)] = &[];
         let pipelines = compile_indexed_parallel(KERNEL_PIPELINE_SPECS.len(), parallel, &|i| {
             let (shader_index, entry, kind) = KERNEL_PIPELINE_SPECS[i];
             let microstep;

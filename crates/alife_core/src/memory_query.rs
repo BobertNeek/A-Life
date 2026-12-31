@@ -194,46 +194,12 @@ impl Serialize for CandidateMemoryQueryV2 {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[cfg_attr(
-    not(all(
-        feature = "terrain-blockage-recall",
-        feature = "lab-gpu-tests",
-        feature = "lab-world-epoch",
-        not(feature = "game-frontend")
-    )),
-    derive(PartialEq)
-)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EpisodicDecisionKeyV2 {
     query: CandidateMemoryQueryV2,
     retrieval_context_digest: PerceptionContextDigest,
     final_frame_digest: PerceptionFrameDigest,
     canonical_digest: [u64; 4],
-    #[cfg(all(
-        feature = "terrain-blockage-recall",
-        feature = "lab-gpu-tests",
-        feature = "lab-world-epoch",
-        not(feature = "game-frontend")
-    ))]
-    #[serde(skip)]
-    pub(crate) terrain_retention: crate::memory::terrain_blockage::RetentionBasis,
-}
-
-// The key authenticates the actual neural input. A transaction-local
-// retention witness is outside the decision and replay identities.
-#[cfg(all(
-    feature = "terrain-blockage-recall",
-    feature = "lab-gpu-tests",
-    feature = "lab-world-epoch",
-    not(feature = "game-frontend")
-))]
-impl PartialEq for EpisodicDecisionKeyV2 {
-    fn eq(&self, other: &Self) -> bool {
-        self.query == other.query
-            && self.retrieval_context_digest == other.retrieval_context_digest
-            && self.final_frame_digest == other.final_frame_digest
-            && self.canonical_digest == other.canonical_digest
-    }
 }
 
 struct EncodedCandidateMemoryQueryV2 {
@@ -409,13 +375,6 @@ impl EpisodicDecisionKeyV2 {
             retrieval_context_digest,
             final_frame_digest,
             canonical_digest,
-            #[cfg(all(
-                feature = "terrain-blockage-recall",
-                feature = "lab-gpu-tests",
-                feature = "lab-world-epoch",
-                not(feature = "game-frontend")
-            ))]
-            terrain_retention: crate::memory::terrain_blockage::RetentionBasis::Unbound,
         })
     }
     pub fn validate_contract(&self) -> Result<(), ScaffoldContractError> {

@@ -10,7 +10,6 @@ use alife_core::ScaffoldContractError;
 use serde::Deserialize;
 use serde_json::Value;
 
-pub const CA26_DEFAULT_LLAMA_CPP_HOST: &str = "127.0.0.1";
 pub const CA27_DEFAULT_LLAMA_CPP_SLM_ALIAS: &str = "alife-qwen3-4b-prior";
 pub const CA27_DEFAULT_LLAMA_CPP_SLM_PORT: u16 = 18_081;
 const MAX_LLAMA_CPP_HTTP_RESPONSE_BYTES: u64 = 1_048_576;

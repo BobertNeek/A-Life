@@ -501,6 +501,7 @@ impl Fvr05ProductionUxSettings {
         Ok(())
     }
 
+    #[cfg(any(feature = "bevy-app", test))]
     fn read_prior_speech_bindings(
         path: &Path,
     ) -> Result<std::collections::BTreeMap<String, Vec<alife_core::SurfaceTokenBinding>>, GameAppShellError> {
@@ -2290,7 +2291,7 @@ mod tests {
         save.world.voxel_backend = None;
         assert!(matches!(
             saved_terrain_view(&save),
-            Err(GameAppShellError::Persistence(PersistenceError::MigrationUnsupported { .. }))
+            Err(GameAppShellError::Persistence(PersistenceError::InvalidConfig { .. }))
         ));
     }
 

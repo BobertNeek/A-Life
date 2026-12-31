@@ -10,10 +10,10 @@ use std::{
 };
 
 use alife_core::{
-    require_version, BodyEventDelta, BrainCapacityClass, BrainScaleTier, CreatureGenome, FoundationWeightAsset,
+    BodyEventDelta, BrainCapacityClass, BrainScaleTier, CreatureGenome, FoundationWeightAsset,
     GenomeId, HomeostaticSnapshot, MemoryId, OrganismId, PhenotypeCompiler, PhenotypeHash, PolicyBackend,
     ScaffoldContractError, SchemaKind, SchemaVersions, SensorProfile, TeacherPerceptionChannel, Tick, UtteranceId,
-    Validate, Vec3f, WorldEntityId, PACKED_EXPERIENCE_SCHEMA_VERSION,
+    Validate, Vec3f, WorldEntityId,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -781,7 +781,6 @@ impl GpuRuntimeActiveProfileCaps {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoggingConfig {
     pub enabled: bool,
-    pub packed_log_schema_version: u16,
     pub max_side_buffer_bytes: u64,
     pub relative_log_path: Option<String>,
 }
@@ -831,7 +830,6 @@ impl RuntimeConfig {
             },
             logging: LoggingConfig {
                 enabled: true,
-                packed_log_schema_version: PACKED_EXPERIENCE_SCHEMA_VERSION,
                 max_side_buffer_bytes: 4 * 1024 * 1024,
                 relative_log_path: None,
             },
@@ -916,11 +914,6 @@ impl RuntimeConfig {
                 message: "portable configs must preserve no-readback policy",
             });
         }
-        require_version(
-            SchemaKind::PackedLog,
-            PACKED_EXPERIENCE_SCHEMA_VERSION,
-            self.logging.packed_log_schema_version,
-        )?;
         if self.logging.max_side_buffer_bytes == 0 {
             return Err(PersistenceError::InvalidConfig {
                 field: "logging.max_side_buffer_bytes",
@@ -1144,7 +1137,6 @@ pub struct PortableSaveFile {
     pub assets: AssetManifest,
     pub world: WorldSaveState,
     pub creatures: Vec<CreatureSaveState>,
-    pub packed_log_schema_version: u16,
 }
 
 impl PortableSaveFile {
@@ -1171,7 +1163,6 @@ impl PortableSaveFile {
             assets,
             world: world_state,
             creatures,
-            packed_log_schema_version: PACKED_EXPERIENCE_SCHEMA_VERSION,
         })
     }
     pub fn from_json_str(text: &str) -> Result<Self, PersistenceError> {
@@ -1238,7 +1229,6 @@ impl PortableSaveFile {
             self.assets.validate_in_memory()?;
         }
         self.world.validate()?;
-        require_version(SchemaKind::PackedLog, PACKED_EXPERIENCE_SCHEMA_VERSION, self.packed_log_schema_version)?;
         for creature in &self.creatures {
             creature.validate(&self.assets, self.world.seed)?;
             if let Some(root) = root {

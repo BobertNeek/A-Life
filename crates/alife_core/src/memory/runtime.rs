@@ -251,13 +251,6 @@ impl MemoryBank {
         Ok((
             PreparedMemoryRecall {
                 blockage_support: None,
-                #[cfg(all(
-                    feature = "terrain-blockage-recall",
-                    feature = "lab-gpu-tests",
-                    feature = "lab-world-epoch",
-                    not(feature = "game-frontend")
-                ))]
-                terrain: terrain_blockage::stage(self, draft, &queries),
                 executed_actions,
                 family_sources: None,
                 context,

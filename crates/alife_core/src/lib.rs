@@ -64,7 +64,6 @@ pub mod diagnostics;
 pub mod embodiment;
 pub mod error;
 pub mod evaluation;
-pub mod evidence_digest;
 pub mod evolutionary_genetics;
 pub mod experience;
 mod factorized_selection;
@@ -101,11 +100,9 @@ pub mod lobe;
 pub mod math;
 pub mod memory;
 pub mod memory_query;
-pub mod migration_v2;
 pub mod motor;
 pub mod neural;
 pub mod neural_receptors;
-pub mod packed_log;
 pub mod perception;
 pub mod phenotype;
 pub mod predictive;
@@ -122,7 +119,7 @@ pub mod version;
 pub mod visible_object_neural;
 
 pub use action::{
-    heuristic_baseline_arbitrate, ActionArbitrationConfig, ActionArbitrationTrace, ActionArbitrationTraceRef,
+    ActionArbitrationConfig, ActionArbitrationTrace, ActionArbitrationTraceRef,
     ActionBiasSource, ActionCommand, ActionDecision, ActionDecisionStatus, ActionFallbackReason,
     ActionInhibitionSample, ActionKind, ActionProposal, ActionRegistryEntry, ActionScoreBias, ActionTarget,
     ActionWtaResult, InhibitionNeighborhood, MotorPayloadKind, MotorPayloadRef, RankedActionProposal,
@@ -198,13 +195,6 @@ pub use evaluation::{
     EnvironmentalRegime, MetricReading, PassiveLifeEvent, PassiveLifeStatistics, PassiveMetricKind,
     PASSIVE_LIFE_STATISTICS_SCHEMA_VERSION,
 };
-pub use evidence_digest::{
-    lobe_layout_evidence_digest, projection_plan_evidence_digest, synapse_payload_evidence_digest,
-    GpuClosedLoopBenchmarkProtocolV1, PhenotypeEvidenceManifest, GPU_CLOSED_LOOP_BENCHMARK_BASE_SEED,
-    GPU_CLOSED_LOOP_BENCHMARK_MEASURED_TICKS, GPU_CLOSED_LOOP_BENCHMARK_PROTOCOL_VERSION,
-    GPU_CLOSED_LOOP_BENCHMARK_SCHEMA, GPU_CLOSED_LOOP_BENCHMARK_TIMESTAMP_SCOPE_SPLIT,
-    GPU_CLOSED_LOOP_BENCHMARK_WARMUP_TICKS, GPU_PHENOTYPE_EVIDENCE_MANIFEST_SCHEMA,
-};
 pub use evolutionary_genetics::{
     AlleleDominance, AlleleSide, BiochemicalGraphChromosome, BodyChromosome, BodyFrame, BodyPhenotype, BrainChromosome,
     BrainConstructionChromosome, ChemistryChromosome, ChemistryPhenotype, ChromosomeKind,
@@ -268,12 +258,12 @@ pub use legacy_nano512_compatibility::{
     ProductionRuntimeAbiId, ProductionRuntimePath, LEGACY_NANO512_V1_COORDINATE_SEED,
 };
 pub use lobe::{
-    ActivationPolicy, LegacyLobeKindV1, LobeEssentiality, LobeKind, LobeLayout, LobeRegion, LobeThrottlePriority,
+    ActivationPolicy, LobeEssentiality, LobeKind, LobeLayout, LobeRegion, LobeThrottlePriority,
     PlasticityPolicy, UpdateCadence,
 };
 pub use math::{validate_finite, validate_finite_slice, Aabb, Pose, Quatf, Vec2f, Vec3f, Velocity};
 pub use memory::{
-    CandidateMemoryRecallReceipt, ChannelTerminalObservationV1, FinalizedMemoryRecall, IngestOutcomeWork2286,
+    CandidateMemoryRecallReceipt, FinalizedMemoryRecall, IngestOutcomeWork2286,
     MemoryBank, MemoryBankConfig, MemoryBucketReceiptKey, MemoryCompactionCheckpoint, MemoryCompactionIdentity,
     MemoryCompactionPhase, MemoryCompactionReceipt, MemoryConsolidationBatch, MemoryConsolidator, MemoryExpectancy,
     MemoryFamilySourceV1, MemoryFamilySourcesV1, MemoryMatch, MemoryOutcomeSummary, MemoryQuery, MemoryRecallChannel,
@@ -293,7 +283,6 @@ pub use memory_query::{
     MEMORY_LATENT_V1_COUNT, MEMORY_PROFILE_RANGE, MEMORY_QUERY_V2_FEATURE_COUNT, MEMORY_RESERVED_RANGE,
     MEMORY_STATE_SENSORY_RANGE, MEMORY_TARGET_RANGE, MEMORY_VALUE_V1_COUNT,
 };
-pub use migration_v2::{require_complete_v3_organism_state, ArchitectureMigrationError, ArchitectureMigrationKind};
 pub use motor::{
     BoundedCoordinationSummary, BoundedMotorPayload, ChannelCommand, CoordinationGroup, EgocentricDirection,
     MeasuredChannelObservation, MotorChannel, MotorCommandBundle, TargetBinding, MAX_COORDINATION_GROUPS,
@@ -304,16 +293,6 @@ pub use neural::{
     NeuralUpdateReport, ProjectionRoutingRef,
 };
 pub use neural_receptors::{NeuralReceptorEffects, NeuralReceptorPhenotype};
-pub use packed_log::{
-    ExperiencePacker, InMemoryPackedExperienceLog, PackedExperienceFrame, PackedExperienceRecord, PackedExperienceSink,
-    PackedExperienceSummary, PackedLogEntryRef, PackedSideBufferKind, PackedSideBufferRecord, PackedSideBufferSpans,
-    PackedSideBuffers, SideBufferSpan, PACKED_DRIVE_SUMMARY_CHANNELS, PACKED_EXPERIENCE_FRAME_RESERVED_U32S,
-    PACKED_EXPERIENCE_SCHEMA_VERSION, PACKED_FLAG_CONTRADICTION_OBSERVED, PACKED_FLAG_HAS_GAUSSIAN_CONTEXT,
-    PACKED_FLAG_HAS_MOTOR_PAYLOAD, PACKED_FLAG_HAS_SEMANTIC_CONTEXT, PACKED_FLAG_HAS_TARGET_ENTITY,
-    PACKED_FLAG_HAS_TARGET_POSITION, PACKED_FLAG_HAS_TEACHER_FEEDBACK, PACKED_FLAG_HAS_TEACHER_LESSON,
-    PACKED_FLAG_SUCCESS, PACKED_HORMONE_SUMMARY_CHANNELS, PACKED_LOG_DEFAULT_SIDE_BUFFER_CAPACITY_RECORDS,
-    PACKED_SIDE_BUFFER_GROUP_COUNT,
-};
 pub use perception::{
     ActionCandidate, BodySnapshot, CandidateActionFamily, CandidateFeatureDigest, CandidateFeatureVector,
     CandidateObservationRef, NeuralActionSelection, PerceptionBaseDigest, PerceptionContextBlock,

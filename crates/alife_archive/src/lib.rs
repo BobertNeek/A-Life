@@ -535,12 +535,14 @@ impl LineageLibrary {
             .filter(|r| r.source_run_id == source_run_id && r.checkpoint.is_some_and(|(_, ret, _)| ret == retention))
             .count() as u32;
         let limit = match retention {
-            ArchiveCheckpointRetention::Temporary => self.config.max_temporary_per_run,
-            ArchiveCheckpointRetention::Automatic => self.config.max_automatic_per_run,
+            ArchiveCheckpointRetention::TemporaryPeak => self.config.max_temporary_per_run,
+            ArchiveCheckpointRetention::AutomaticPermanent => self.config.max_automatic_per_run,
             ArchiveCheckpointRetention::Pinned => u32::MAX,
         };
         if run_count >= limit {
-            return Ok(ArchiveCheckpointDisposition::OmittedByQuota);
+            return Ok(ArchiveCheckpointDisposition::DowngradedToGeneticOnly {
+                reason: "run retention quota reached".to_string(),
+            });
         }
         let digest = digest_bytes(bytes);
         let mut pages = Vec::new();
@@ -570,7 +572,9 @@ impl LineageLibrary {
             .into_values()
             .sum();
         if used.saturating_add(total_compressed) > self.config.full_state_quota_bytes {
-            return Ok(ArchiveCheckpointDisposition::OmittedByQuota);
+            return Ok(ArchiveCheckpointDisposition::DowngradedToGeneticOnly {
+                reason: "full state quota reached".to_string(),
+            });
         }
         let dir = self.config.root.join("checkpoints").join(digest.to_string());
         for (i, (page_digest, compressed)) in compressed_pages.iter().enumerate() {
@@ -579,7 +583,6 @@ impl LineageLibrary {
         let cp = ArchiveCheckpointRef {
             digest,
             retention,
-            page_size_bytes: ARCHIVE_PAGE_BYTES as u32,
             total_uncompressed_bytes: bytes.len() as u64,
             total_compressed_bytes: total_compressed,
             pages,
@@ -670,7 +673,7 @@ impl LineageLibrary {
             if compressed.len() != page.compressed_bytes as usize || digest_bytes(&compressed) != page.digest {
                 return Err(integrity("learned checkpoint page digest mismatch"));
             }
-            let mut decoder = flate2::read::DeflateDecoder::new(compressed.as_slice());
+            let decoder = flate2::read::DeflateDecoder::new(compressed.as_slice());
             let mut decoded = Vec::with_capacity(page.uncompressed_bytes as usize);
             decoder.take(u64::from(page.uncompressed_bytes).saturating_add(1)).read_to_end(&mut decoded)?;
             if decoded.len() != page.uncompressed_bytes as usize {

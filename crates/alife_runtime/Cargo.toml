@@ -15,7 +15,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [features]
-terrain-blockage-recall = ["alife_core/terrain-blockage-recall"]
 hot-weight-workbench = ["alife_gpu_backend/hot-weight-workbench"]
 default = []
 training-rollout = ["alife_gpu_backend/training-rollout"]

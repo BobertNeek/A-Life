@@ -10,8 +10,6 @@ mod plasticity_memory;
 mod research_drive_memory;
 #[path = "gpu_contracts/runtime_admission.rs"]
 mod runtime_admission;
-#[path = "gpu_contracts/selective_plasticity.rs"]
-mod selective_plasticity;
 #[path = "gpu_contracts/sleep.rs"]
 mod sleep;
 #[path = "gpu_contracts/v11_training.rs"]

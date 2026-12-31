@@ -586,58 +586,6 @@ impl BrainPhenotype {
         Ok(self)
     }
 
-    /// Bind learning to explicitly recruited dormant peers only. Their addresses,
-    /// initial weights, receptor table and inherited replay coordinates stay put.
-    #[cfg(feature = "n4096-selective-plasticity")]
-    pub(super) fn recruit_research_peers(mut self, peers: &[(usize, usize)]) -> Result<Self, ScaffoldContractError> {
-        for &(inherited, reserve) in peers {
-            let template = &self.synapses[inherited];
-            let old = &self.synapses[reserve];
-            let mut row = CompiledSynapse::new(
-                old.source(),
-                old.target(),
-                old.genetic_weight(),
-                template.alpha(),
-                old.route_index(),
-                old.kind(),
-            );
-            row.set_receptor_index(template.receptor_index());
-            self.synapses[reserve] = row;
-        }
-        let capacity = BrainCapacityClass::n4096_research();
-        (self.route_abi_digest, self.plasticity_abi_digest) =
-            compute_abi_digests(&capacity, &self.foundation_abi_selection, &self.projections, &self.synapses);
-        self.phenotype_hash = self.recompute_phenotype_hash()?;
-        self.validate_against(&capacity)?;
-        Ok(self)
-    }
-
-    #[cfg(feature = "n4096-selective-plasticity")]
-    pub(super) fn with_research_reserve_inputs(
-        mut self,
-        encoder: SensorEncoderPlan,
-        gains: impl IntoIterator<Item = (u32, f32)>,
-    ) -> Result<Self, ScaffoldContractError> {
-        for (id, gain) in gains {
-            let cell = self.neuron_dynamics.get_mut(id as usize).ok_or(ScaffoldContractError::PhenotypeCompile)?;
-            if cell.leak() != 0.0 || cell.bias() != 0.0 || !(gain > 0.0 && gain <= 1.0) {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-            *cell = NeuronDynamics::new(
-                cell.bias(),
-                gain,
-                cell.activation(),
-                cell.activity_ema_decay(),
-                cell.metabolic_decay(),
-                cell.homeostatic_gain(),
-            );
-        }
-        self.sensor_encoder = encoder;
-        self.phenotype_hash = self.recompute_phenotype_hash()?;
-        self.validate_against(&BrainCapacityClass::n4096_research())?;
-        Ok(self)
-    }
-
     pub fn recompute_phenotype_hash(&self) -> Result<PhenotypeHash, ScaffoldContractError> {
         let mut d = CanonicalDigestBuilder::new(PHENOTYPE_DOMAIN);
         d.write_u16(self.schema_version);
