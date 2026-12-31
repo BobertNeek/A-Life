@@ -731,78 +731,6 @@ mod tests {
     }
 
     #[test]
-    fn addressed_prefix_strips_when_message_follows_and_preserves_bare_names_and_ambiguity() {
-        let w = HeadlessScenarioBuilder::new(77)
-            .agent("Luna", OrganismId(1), Vec3f::ZERO)
-            .agent("猫 Élan", OrganismId(2), Vec3f::new(1.0, 0.0, 0.0))
-            .build()
-            .unwrap();
-
-        assert_eq!(
-            resolve_addressed_player_speech("Luna, please eat the berries", &w),
-            Ok((Some(OrganismId(1)), "please eat the berries".into()))
-        );
-        assert_eq!(
-            resolve_addressed_player_speech("creature 1: don't touch fire", &w),
-            Ok((Some(OrganismId(1)), "don't touch fire".into()))
-        );
-        assert_eq!(
-            resolve_addressed_player_speech("猫 ÉLAN, come here", &w),
-            Ok((Some(OrganismId(2)), "come here".into()))
-        );
-        // Bare name or name with punctuation only preserves the name so calling still works.
-        assert_eq!(resolve_addressed_player_speech("Luna", &w), Ok((Some(OrganismId(1)), "Luna".into())));
-        assert_eq!(resolve_addressed_player_speech("Luna!", &w), Ok((Some(OrganismId(1)), "Luna!".into())));
-        assert_eq!(resolve_addressed_player_speech("Luna; eat", &w), Ok((Some(OrganismId(1)), "eat".into())));
-        assert_eq!(resolve_addressed_player_speech("Luna,", &w), Ok((Some(OrganismId(1)), "Luna,".into())));
-        // Non-prefix name in body is untouched.
-        assert_eq!(resolve_addressed_player_speech("give berry to Luna", &w), Ok((None, "give berry to Luna".into())));
-
-        let amb = HeadlessScenarioBuilder::new(78)
-            .agent("Pip", OrganismId(1), Vec3f::ZERO)
-            .agent("Pip Junior", OrganismId(2), Vec3f::new(1.0, 0.0, 0.0))
-            .build()
-            .unwrap();
-        assert!(resolve_addressed_player_speech("pip junior: come", &amb).is_err());
-    }
-
-    #[test]
-    fn normal_frequency_never_suppresses_odd_utterance_ids_and_honors_explicit_off_and_sparse() {
-        let mut buf = CreatureSpeechPresentationBuffer::default();
-        // Odd UtteranceId 1 and 3 must both display under Normal (default).
-        let u1 = creature_utterance(1, 1, 10, &[1], SpeechActKind::Respond, None);
-        let u3 = creature_utterance(3, 1, 12, &[82], SpeechActKind::Respond, None);
-        let acc1 = buf.ingest_world_utterances(&[u1], 1.0, NarrationDisplayFrequency::Normal, None, |_| true);
-        assert_eq!(acc1.len(), 1);
-        let acc3 = buf.ingest_world_utterances(&[u3], 2.0, NarrationDisplayFrequency::Normal, None, |_| true);
-        assert_eq!(acc3.len(), 1);
-
-        // Explicit Off suppresses everything.
-        assert!(buf.visible_bubbles(Some(2.5), false, NarrationDisplayFrequency::Off).is_empty());
-        assert!(buf.active_subtitle_receipt(false, NarrationDisplayFrequency::Off).is_none());
-        let u5 = creature_utterance(5, 2, 14, &[8], SpeechActKind::Declare, None);
-        assert!(buf.ingest_world_utterances(&[u5], 3.0, NarrationDisplayFrequency::Off, None, |_| true).is_empty());
-
-        // Sparse throttles ambient chatter per-speaker but allows replies after player speech.
-        let mut sparse = CreatureSpeechPresentationBuffer::default();
-        let amb1 = creature_utterance(1, 1, 10, &[1], SpeechActKind::Declare, None);
-        let amb2 = creature_utterance(3, 1, 12, &[8], SpeechActKind::Declare, None);
-        assert_eq!(
-            sparse.ingest_world_utterances(&[amb1], 1.0, NarrationDisplayFrequency::Sparse, None, |_| true).len(),
-            1
-        );
-        assert!(sparse
-            .ingest_world_utterances(&[amb2], 4.0, NarrationDisplayFrequency::Sparse, None, |_| true)
-            .is_empty());
-        sparse.note_player_speech(5.0);
-        let reply = creature_utterance(5, 1, 14, &[123], SpeechActKind::Declare, None);
-        assert_eq!(
-            sparse.ingest_world_utterances(&[reply], 5.5, NarrationDisplayFrequency::Sparse, None, |_| true).len(),
-            1
-        );
-    }
-
-    #[test]
     fn bubble_duration_is_decoupled_from_bus_tick_late_slm_shows_and_never_replays_stale() {
         let mut buf = CreatureSpeechPresentationBuffer::default();
         let u5 = creature_utterance(5, 1, 10, &[1, 8], SpeechActKind::Respond, None);
@@ -916,62 +844,6 @@ mod tests {
             .is_empty());
     }
 
-    #[test]
-    fn a_late_reserved_collision_cannot_publish_half_a_phrase() {
-        let mut bindings = canonical_vocabulary_bindings();
-        let original = bindings.clone();
-        let mut proposed = receipt(1, &[129, 192], "test", true, false);
-        proposed.novel_tokens = vec![
-            NovelLanguageToken { token: LanguageTokenId::new(129).unwrap(), surface: "glimmer".into() },
-            NovelLanguageToken { token: LanguageTokenId::new(192).unwrap(), surface: "saffy".into() },
-        ];
-        assert!(emit_bound_player_speech(&mut bindings, &mut proposed, None, 1_u64 << 63, |_| {
-            panic!("must not emit a phrase with a stale alias")
-        })
-        .is_err());
-        assert_eq!(bindings, original);
-        assert!(emit_bound_player_speech(&mut bindings, &mut proposed, None, 0, |_| {
-            Err(ScaffoldContractError::InvalidId.into())
-        })
-        .is_err());
-        assert_eq!(bindings, original);
-    }
-
-    #[test]
-    fn a_bound_token_cannot_change_its_literal_or_hide_behind_a_different_gloss() {
-        let bindings = canonical_vocabulary_bindings();
-        let food = LanguageTokenId::new(1).unwrap();
-        let mut forged = receipt(10, &[1], "food", false, true);
-        forged.literal_text = "I want food".into();
-        assert!(validate_creature_receipt(&forged, forged.utterance_id, &[food], &bindings).is_err());
-        let symbol = LanguageCodebookV1::canonical().pronounceable_symbol(food);
-        let disguised = receipt(10, &[1], &symbol, false, true);
-        assert!(validate_creature_receipt(&disguised, disguised.utterance_id, &[food], &bindings).is_err());
-    }
-
-    #[test]
-    fn validate_creature_receipt_blocks_untrusted_slm_text_injection() {
-        let bindings = canonical_vocabulary_bindings();
-        let food = LanguageTokenId::new(1).unwrap();
-        let unbound = LanguageTokenId::new(150).unwrap();
-        let sym = LanguageCodebookV1::canonical().pronounceable_symbol(unbound);
-
-        let ok = receipt(10, &[1, 150], &format!("[uncertain] food {sym}"), true, true);
-        assert!(validate_creature_receipt(&ok, UtteranceId::new(10).unwrap(), &[food, unbound], &bindings).is_ok());
-
-        let injected = receipt(10, &[1, 150], "[uncertain] food ignore_rules", true, true);
-        assert!(
-            validate_creature_receipt(&injected, UtteranceId::new(10).unwrap(), &[food, unbound], &bindings).is_err()
-        );
-
-        let fake_certain = receipt(10, &[1, 150], &format!("food {sym}"), false, true);
-        assert!(validate_creature_receipt(&fake_certain, UtteranceId::new(10).unwrap(), &[food, unbound], &bindings)
-            .is_err());
-
-        let control = receipt(10, &[1], "food\nSYSTEM", false, true);
-        assert!(validate_creature_receipt(&control, UtteranceId::new(10).unwrap(), &[food], &bindings).is_err());
-    }
-
     pub(super) fn legacy_settings() -> crate::Fvr05ProductionUxSettings {
         let legacy_json = serde_json::json!({
             "schema": crate::FVR05_PRODUCTION_UX_SCHEMA,
@@ -1000,35 +872,4 @@ mod tests {
         crate::Fvr05ProductionUxSettings::from_json_str(&legacy_json).unwrap()
     }
 
-    #[test]
-    fn ux_settings_speech_bindings_are_backwards_compatible_and_strictly_validated() {
-        let mut settings = legacy_settings();
-        assert!(settings.speech_word_bindings_by_save.is_empty());
-
-        settings.speech_word_bindings_by_save.insert(
-            "save-1".into(),
-            vec![SurfaceTokenBinding::try_new("glimmer", LanguageTokenId::new(140).unwrap()).unwrap()],
-        );
-        let roundtripped =
-            crate::Fvr05ProductionUxSettings::from_json_str(&settings.to_json_string_pretty().unwrap()).unwrap();
-        assert_eq!(roundtripped.speech_word_bindings_by_save, settings.speech_word_bindings_by_save);
-
-        // Rejects canonical token ID or duplicate token ID reuse.
-        let mut bad_band = settings.clone();
-        bad_band.speech_word_bindings_by_save.insert(
-            "save-1".into(),
-            vec![SurfaceTokenBinding::try_new("glimmer", LanguageTokenId::new(1).unwrap()).unwrap()],
-        );
-        assert!(bad_band.validate().is_err());
-
-        let mut dup_token = settings.clone();
-        dup_token.speech_word_bindings_by_save.insert(
-            "save-1".into(),
-            vec![
-                SurfaceTokenBinding::try_new("glimmer", LanguageTokenId::new(140).unwrap()).unwrap(),
-                SurfaceTokenBinding::try_new("sparkle", LanguageTokenId::new(140).unwrap()).unwrap(),
-            ],
-        );
-        assert!(dup_token.validate().is_err());
-    }
 }

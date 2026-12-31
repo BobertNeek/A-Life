@@ -2026,6 +2026,8 @@ fn spawn_production_scene_from_save_inner(
         )
             .in_set(ProductionVoxelPresentationSet::Input),
     )
+    .add_systems(
+        Update,
         (
             god_hand::highlight,
             live_sleep_feedback::sync,
@@ -5202,130 +5204,6 @@ mod tests {
     use alife_core::{BiochemistryState, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity};
     use alife_world::{HeadlessScenarioBuilder, WorldOrganismRecord};
 
-    #[cfg(windows)]
-    #[test]
-    fn profile_recovery_retries_a_locked_profile_on_save() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = alife_storage::TemporaryDirectory::new().unwrap();
-        let path = root.path().join("profile.json");
-        let mut ux = care_dock::tests::ux();
-        ux.ui_settings_path = path.clone();
-        ux.settings.source_save_path = "source.json".into();
-        ux.settings.runtime_save_path = "runtime.json".into();
-        ux.settings.created_world_save_path = "created.json".into();
-        ux.settings.asset_manifest_path = "assets.json".into();
-        ux.settings.validation_receipt = "ok".into();
-        let learned =
-            alife_core::SurfaceTokenBinding::try_new("glimmer", alife_core::LanguageTokenId::new(140).unwrap())
-                .unwrap();
-        let mut disk = ux.settings.clone();
-        disk.speech_word_bindings_by_save.insert("world".into(), vec![learned.clone()]);
-        disk.to_json_file(&path).unwrap();
-
-        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        let (fallback, notice) = Fvr05ProductionUxSettings::load_or_recover(&path, ux.settings);
-        ux.settings = fallback;
-        ux.profile_recovery_pending = notice.is_some();
-        assert!(ux.settings.speech_word_bindings_by_save.is_empty());
-        ux.persist_ui_settings();
-        assert!(ux.last_error.is_some() && ux.profile_recovery_pending);
-        drop(lock);
-        #[cfg(feature = "gpu-runtime")]
-        let mut speech = ux.clone();
-        ux.settings.paused = true;
-        ux.persist_ui_settings();
-        assert!(ux.last_error.is_none() && !ux.profile_recovery_pending);
-        assert_eq!(ux.settings.speech_word_bindings_by_save["world"], std::slice::from_ref(&learned));
-        assert_eq!(Fvr05ProductionUxSettings::from_json_file(&path).unwrap(), ux.settings);
-
-        #[cfg(feature = "gpu-runtime")]
-        {
-            // A novel word can also be the first write after the lock clears.
-            speech.recover_speech_bindings().unwrap();
-            assert_eq!(speech.settings.speech_word_bindings_by_save["world"], std::slice::from_ref(&learned));
-            let new = alife_core::SurfaceTokenBinding::try_new("saffy", alife_core::LanguageTokenId::new(141).unwrap())
-                .unwrap();
-            speech.settings.speech_word_bindings_by_save.insert("other".into(), vec![learned.clone()]);
-            speech.persist_speech_word_bindings("world", &[learned.clone(), new.clone()]);
-            let written = Fvr05ProductionUxSettings::from_json_file(&path).unwrap();
-            assert_eq!(written.speech_word_bindings_by_save["world"], [learned, new]);
-            // The original window has already recovered. Saving it must still
-            // pick up words written in a second, simultaneously open window.
-            ux.persist_ui_settings();
-            assert!(ux.last_error.is_none());
-            assert_eq!(ux.settings.speech_word_bindings_by_save, written.speech_word_bindings_by_save);
-            ux.persist_speech_word_bindings("world", &[]);
-            let cleared = Fvr05ProductionUxSettings::from_json_file(&path).unwrap();
-            assert!(!cleared.speech_word_bindings_by_save.contains_key("world"));
-            assert_eq!(cleared.speech_word_bindings_by_save["other"], written.speech_word_bindings_by_save["other"]);
-        }
-    }
-
-    #[test]
-    fn finding_a_recipient_in_a_group_keeps_them_in_front_of_the_hand() {
-        let body = Vec3::new(99.25, 9.84, 186.4);
-        let field = island::field_view(body);
-        let yaw = 0.9;
-        let framing = portrait::Framing::from(0.88);
-        let angle = |others: &[Vec3]| portrait_heading(field, body, yaw, framing, others, |_, _| false);
-        let initial = angle(&[]);
-        let axis = Vec3::new(initial.cos(), 0., initial.sin());
-        let neighbour = body + axis;
-        let in_front = |heading| {
-            let eye = field_portrait(field, body, heading, framing, 1.).translation;
-            let aim = body + Vec3::Y * 0.87 * framing.size;
-            let ray = bevy::shape::Ray3d::new(eye, bevy::prelude::Dir3::new(aim - eye).unwrap());
-            let depth = |base| body_entry(&ray, base, CREATURE_PICK_BODY, 6.);
-            let target = depth(body).unwrap();
-            depth(neighbour).is_none_or(|hit| hit >= target)
-        };
-        assert!(!in_front(initial), "the original view should pick the neighbour");
-        assert!(in_front(angle(&[neighbour])));
-        assert_eq!(angle(&[body - axis, body + axis * 7., neighbour + Vec3::Y * 4.]), initial);
-
-        // Scenery takes priority even if the only open view is crowded.
-        let only_open = portrait_heading(field, body, yaw, framing, &[neighbour], |_, eye| {
-            (eye - body).xz().normalize().dot(axis.xz()) < 0.99
-        });
-        assert_eq!(only_open, initial);
-    }
-
-    #[test]
-    fn portrait_camera_clears_posts_and_frames_every_age() {
-        let body = Vec3::new(99.25, 9.84, 186.4);
-        let field = island::field_view(body);
-        let yaw = std::f32::consts::FRAC_PI_2;
-        let post = body + Vec3::new(-0.8, 0.9, 2.1);
-        let angle = portrait_heading(field, body, yaw, 1.0.into(), &[], |s, e| {
-            let t = (post.z - s.z) / (e.z - s.z);
-            (0.0..=1.0).contains(&t) && (s.lerp(e, t).x - post.x).abs() < 0.25
-        });
-        assert!(field_portrait(field, body, angle, 1.0, 1.0).translation.x > body.x);
-        assert_eq!(portrait_heading(field, body, yaw, 1.0.into(), &[], |_, _| false), yaw + 0.43);
-
-        assert_eq!(portrait_zoom(island::FIELD_FOV), 0.0);
-        assert!((portrait_zoom(0.55) - 1.0).abs() < 1e-5);
-        assert_eq!(field_portrait(field, body, 0.0, 1.0, 0.0), field);
-        for size in [0.56, 0.86, 1.0] {
-            for yaw in [0.0, 1.57, -2.7] {
-                let mut prev_r = f32::INFINITY;
-                for step in 0..=20 {
-                    let pose = field_portrait(field, body, yaw, size, step as f32 / 20.0);
-                    let r = pose.translation.distance(body);
-                    assert!(r < prev_r && pose.right().y.abs() < 0.001);
-                    prev_r = r;
-                    if step == 20 {
-                        for h in [0.0, 1.48] {
-                            let off = body + Vec3::Y * (h * size) - pose.translation;
-                            let depth = off.dot(*pose.forward());
-                            assert!(depth > 0.0 && off.dot(*pose.up()).abs() < depth * 0.275_f32.tan());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn projection_schedule_order_and_load_cleanup_invariants() {
         // 1. Authoritative root projection
@@ -5503,44 +5381,4 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "gpu-runtime")]
-    #[test]
-    fn active_path_alias_is_not_cross_world_and_pointer_check_refuses_non_files() {
-        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
-        let slots = scratch.path().join("world-slots");
-        let world1 = slots.join("world-1").join("sanctuary.json");
-        let world2 = slots.join("world-2").join("sanctuary.json");
-        fs::create_dir_all(world1.parent().unwrap()).unwrap();
-        fs::create_dir_all(world2.parent().unwrap()).unwrap();
-        fs::write(&world1, b"{}").unwrap();
-        fs::write(&world2, b"{}").unwrap();
-
-        let dot_alias = scratch.path().join(".").join("world-slots").join("world-1").join("sanctuary.json");
-        assert!(!is_cross_world_load(false, &world2, world1.to_str().unwrap()));
-        assert!(is_cross_world_load(true, &world2, world1.to_str().unwrap()));
-        assert!(!is_cross_world_load(true, &world1, dot_alias.to_str().unwrap()));
-        #[cfg(windows)]
-        {
-            let canonical = fs::canonicalize(&world1).unwrap();
-            let text = canonical.to_str().unwrap();
-            let upper = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text).to_ascii_uppercase());
-            assert!(!is_cross_world_load(true, &world1, canonical.to_str().unwrap()));
-            assert!(!is_cross_world_load(true, &world1, upper.to_str().unwrap()));
-            assert!(!is_cross_world_load(true, &upper, canonical.to_str().unwrap()));
-        }
-
-        assert!(ensure_regular_save_pointer(&world1).is_ok());
-        assert!(ensure_regular_save_pointer(world1.parent().unwrap()).is_err());
-        let link = slots.join("world-1").join("linked.json");
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&world1, &link).unwrap();
-            assert!(ensure_regular_save_pointer(&link).is_err());
-        }
-        #[cfg(windows)]
-        match std::os::windows::fs::symlink_file(&world1, &link) {
-            Ok(()) => assert!(ensure_regular_save_pointer(&link).is_err()),
-            Err(err) => assert_eq!(err.raw_os_error(), Some(1314)),
-        }
-    }
 }

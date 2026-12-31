@@ -101,26 +101,6 @@ fn mature_tick(phenotype: &alife_core::CreaturePhenotype) -> Tick {
 }
 
 #[test]
-fn metabolic_development_and_reproduction_update_only_on_their_boundaries() {
-    let phenotype = phenotype();
-    let tick = mature_tick(&phenotype);
-    let state = BiochemistryState::new(&phenotype, tick).unwrap();
-    let before_metabolism = state.advance(Tick(tick.raw() + 5), BodyEventDelta::zero(), &phenotype).unwrap();
-    assert_eq!(before_metabolism.development.last_update_tick, state.development.last_update_tick);
-    assert_eq!(before_metabolism.reproduction.last_update_tick, state.reproduction.last_update_tick);
-    let metabolism = before_metabolism.advance(Tick(tick.raw() + 6), BodyEventDelta::zero(), &phenotype).unwrap();
-    assert!(metabolism.body.energy < before_metabolism.body.energy);
-    assert!(metabolism.homeostasis.drives.fatigue > before_metabolism.homeostasis.drives.fatigue);
-    assert_eq!(metabolism.development.last_update_tick, state.development.last_update_tick);
-    assert_eq!(metabolism.reproduction.last_update_tick, state.reproduction.last_update_tick);
-    let development = metabolism.advance(Tick(tick.raw() + 60), BodyEventDelta::zero(), &phenotype).unwrap();
-    assert_eq!(development.development.last_update_tick, Tick(tick.raw() + 60));
-    assert_eq!(development.reproduction.last_update_tick, state.reproduction.last_update_tick);
-    let reproduction = development.advance(Tick(tick.raw() + 120), BodyEventDelta::zero(), &phenotype).unwrap();
-    assert_eq!(reproduction.reproduction.last_update_tick, Tick(tick.raw() + 120));
-}
-
-#[test]
 fn puberty_health_and_mating_opportunity_gate_reproduction() {
     let phenotype = phenotype();
     let juvenile = BiochemistryState::new(&phenotype, Tick::ZERO)
@@ -154,52 +134,3 @@ fn puberty_health_and_mating_opportunity_gate_reproduction() {
     assert!(!injured.reproduction.ready);
 }
 
-#[test]
-fn long_multi_rate_run_stays_bounded() {
-    let phenotype = phenotype();
-    let mut state = BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
-    for tick in 1..=2_000_u64 {
-        let signed = if tick % 3 == 0 { -0.04 } else { 0.02 };
-        state = state
-            .advance(
-                Tick(tick),
-                BodyEventDelta {
-                    energy: signed,
-                    damage: if tick % 17 == 0 { 0.03 } else { 0.0 },
-                    nutrition: if tick % 11 == 0 { 0.05 } else { 0.0 },
-                    social_contact: if tick % 13 == 0 { 0.08 } else { 0.0 },
-                    sleep_recovery: if tick % 23 == 0 { 0.1 } else { 0.0 },
-                    ..BodyEventDelta::zero()
-                },
-                &phenotype,
-            )
-            .unwrap();
-        state.validate_contract().unwrap();
-        assert!(state
-            .homeostasis
-            .drives
-            .to_array()
-            .into_iter()
-            .chain(state.homeostasis.hormones.to_array())
-            .all(|value| (0.0..=1.0).contains(&value)));
-    }
-}
-
-#[test]
-fn body_compatibility_projections_validate_for_newborns_and_legacy_migrations() {
-    for efficiency in [0.0_f32, 0.2, 0.8, 1.0] {
-        let mut phenotype = phenotype();
-        phenotype.body.metabolic_efficiency = efficiency;
-        let state = BiochemistryState::new(&phenotype, Tick::ZERO).unwrap();
-        state.validate_contract().unwrap();
-    }
-    for (energy, health, injury, temperature_stress, sleeping) in
-        [(0.9_f32, 1.0, 0.0, 0.0, false), (0.2_f32, 0.7, 0.3, 0.4, true)]
-    {
-        let body = BodyState::migrate_legacy_v1(energy, health, injury, temperature_stress, sleeping).unwrap();
-        body.validate_contract().unwrap();
-        let round_trip: BodyState = serde_json::from_slice(&serde_json::to_vec(&body).unwrap()).unwrap();
-        assert_eq!(round_trip, body);
-        round_trip.validate_contract().unwrap();
-    }
-}

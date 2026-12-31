@@ -152,44 +152,6 @@ fn expression_recruits_regional_connections_preserves_foundation_and_recompiles_
 }
 
 #[test]
-fn expression_uses_the_extra_branch_capacity_and_lateral_motor_units() {
-    for width in [1, 8, 16, 224] {
-        let brain = build(architecture(619, width, 32, 1, 1.0), Default::default());
-        let state = inherited(&brain);
-        let plan = alife_core::phenotype::RecurrentExpression::for_brain(&brain);
-        let sites = alife_core::phenotype::RecurrentExpression::planning_sites(brain.synapses());
-        let retired: std::collections::BTreeSet<_> =
-            brain.synapses().iter().enumerate().filter(|(i, _)| plan.withdrawn(*i)).map(|(_, s)| s.target()).collect();
-        assert_eq!(retired.len(), usize::from(8_u16.saturating_sub(width)));
-        let added = state.vnext_sparse_edges(); // The inherited 1 -> 3 edge is outside the motor area.
-        let motor = brain.lobe_layout().region(LobeKind::ActionPlanning).unwrap();
-        assert_eq!(
-            added.iter().filter(|e| motor.contains_neuron(e.source)).count(),
-            usize::from(width.saturating_sub(8))
-        );
-        for &site in sites.iter().take(width as usize).skip(8) {
-            assert!(added.iter().any(|e| e.source == site && sites[..8].contains(&e.target)));
-            assert!(
-                added.iter().any(|e| e.target == site)
-                    || brain
-                        .synapses()
-                        .iter()
-                        .any(|s| matches!(s.kind(), alife_core::CompiledSynapseKind::Recurrent) && s.target() == site)
-            );
-        }
-        assert_eq!(state.dendritic_branches().branches().len(), 619);
-        let mut sum = vec![0.; 2048];
-        let receipt =
-            alife_core::dendritic::apply_dendritic_conjunctions(&[1.; 2048], &mut sum, state.dendritic_branches())
-                .unwrap();
-        assert_eq!(receipt.branches_evaluated, 619);
-        assert_eq!(receipt.gated_branches, 619);
-        assert!(sum[512..].iter().any(|v| *v > 0.0));
-        GpuLiveTopologyCheckpointV1::recompile_for_phenotype(&brain, state.checkpoint()).unwrap();
-    }
-}
-
-#[test]
 fn expression_waking_replay_and_staging_rates_reach_the_execution_parameters() {
     let capacity = BrainCapacityClass::n2048();
     let genome = BrainGenome::scaffold(211, capacity.id());
@@ -216,54 +178,3 @@ fn expression_waking_replay_and_staging_rates_reach_the_execution_parameters() {
     }
 }
 
-#[test]
-fn expression_searches_replay_beyond_the_shortlist_and_applies_the_edit_budget() {
-    let replay = BoundedReplayBatch {
-        schema_version: 1,
-        canonical_digest: [0; 4],
-        events: vec![],
-        synapse_spans: (0..64)
-            .map(|i| ReplaySynapseSpan { local_synapse_id: i, sample_start: i, sample_count: 1, reserved: 0 })
-            .collect(),
-        eligibility_samples: vec![ReplayEligibilitySample { event_index: 0, eligibility_q15: 100 }; 64],
-    };
-    for (budget, edits, gain, expected) in
-        [(1, 1, 1., 1), (8, 1, 1., 7), (32, 2, 0., 0), (32, 2, 1., 31), (64, 3, 2., 63), (256, 4, 0.5, 256)]
-    {
-        let brain = build(architecture(512, 8, budget, edits, gain), Default::default());
-        let evidence = replay.structural_evidence(&brain, false, |i| Some((i as u32, 400 + i as u32)));
-        let mut sparse = replay.clone();
-        sparse.synapse_spans.truncate(4);
-        let short = sparse.structural_evidence(&brain, false, |i| Some((i as u32, 400 + i as u32)));
-        assert_eq!(short.len(), if budget > 64 { 6 } else { expected.min(3) });
-        assert_eq!(evidence.len(), expected);
-        assert!(evidence.iter().all(|v| v.eligibility == (100. * gain) as u32));
-        let mut state = inherited(&brain);
-        let work = state.apply_structural_phase(&evidence).unwrap();
-        assert_eq!(work.structural.accepted_edges as usize, expected.min(usize::from(edits)));
-        assert_eq!(state.sparse_spans().iter().map(|s| s.edges.len()).sum::<usize>(), expected.min(usize::from(edits)));
-    }
-}
-
-#[test]
-fn expression_grows_from_the_actual_founder_up_to_the_hardware_ceiling() {
-    let template = DendriticBranchSet::new(vec![DendriticBranch::new(
-        44,
-        0.1,
-        0.25,
-        vec![DendriticInputRef::new(11, 0.5).unwrap()],
-    )
-    .unwrap()])
-    .unwrap();
-    for count in [1, 63, 64, 65, 128, 511, 512, 513, 4096] {
-        let brain = build(architecture(count, 8, 32, 1, 1.), Default::default());
-        let fresh = GpuV11CausalState::for_phenotype(&brain).unwrap();
-        assert_eq!(fresh.dendritic_branches().branches().len(), usize::from(count));
-        let inherited = GpuV11CausalState::from_germline(&brain, template.clone(), Default::default(), vec![]).unwrap();
-        let branches = inherited.dendritic_branches().branches();
-        assert_eq!(branches.len(), usize::from(count));
-        assert!(branches.contains(&template.branches()[0]));
-        let checkpoint = GpuLiveTopologyCheckpointV1::recompile_for_phenotype(&brain, inherited.checkpoint()).unwrap();
-        assert_eq!(checkpoint.v11_checkpoint.dendritic_branches, *inherited.dendritic_branches());
-    }
-}

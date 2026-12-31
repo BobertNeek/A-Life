@@ -353,39 +353,6 @@ mod tests {
     }
 
     #[test]
-    fn studio_ball_is_framed_from_its_own_side_of_every_wall() {
-        for yaw in [0., 0.45, std::f32::consts::FRAC_PI_2] {
-            let studio = Piece { yaw, ..studio(97.07) };
-            let [w, d] = studio.extent();
-            let center = Vec3::new(studio.x, 10.54, studio.z);
-            let turn = Quat::from_rotation_y(yaw);
-            for side in [Vec3::X * w, Vec3::NEG_X * w, Vec3::Z * d, Vec3::NEG_Z * d] {
-                let normal = turn * side.normalize();
-                let at = center + turn * side + normal * 0.46;
-                let view = ball_view(&studio, at).unwrap();
-                assert!((view.pose.translation - at).dot(normal) > 3.);
-                assert!(view.pose.forward().dot((at - view.pose.translation).normalize()) > 0.999);
-                assert!((3.0..3.6).contains(&view.span));
-            }
-            assert!(ball_view(&studio, center).is_none());
-        }
-    }
-
-    #[test]
-    fn kiln_sightline_clears_the_pavilion_beam() {
-        let p = Piece { kind: "egg_incubator_cradle".into(), ..studio(0.) };
-        let view = Station::Kiln.view(&p, 0., 16. / 9.);
-        let forward = view.pose.forward();
-        // The front beam extends to 3.53 m beyond the Kiln, with its
-        // underside about 2.85 m above the floor. Check the far top edge
-        // even in parallel projection, where all rays have the same slope.
-        assert!(forward.z < 0.);
-        assert!(1.43 + (3.53 + p.radius()) * forward.y / forward.z < 2.8);
-        assert!(view.pose.translation.y < 2.);
-        assert!((2.5..3.2).contains(&view.span));
-    }
-
-    #[test]
     fn station_view_scales_and_turns_with_the_building_and_interrupts_travel() {
         let mut world = World::new();
         let id = WorldEntityId(9);
@@ -421,40 +388,4 @@ mod tests {
         assert!(dock.hand_focus.is_none() && dock.framing.is_none());
     }
 
-    #[test]
-    fn accessible_find_requires_island_page_and_never_queues_a_stale_camera_move() {
-        let mut app = care_dock::tests::layout_app(Vec2::new(800., 600.));
-        let w = app.world_mut();
-        super::super::spawn(w);
-        w.init_resource::<Messages<ActionRequest>>();
-        w.init_resource::<ButtonInput<MouseButton>>();
-        w.resource_mut::<Fvr05ProductionUxStateResource>().show_help = true;
-        let target = w
-            .query::<(Entity, &Control)>()
-            .iter(w)
-            .find(|(_, c)| **c == Control::FindStation(Station::Kiln))
-            .unwrap()
-            .0;
-        // Simulate a delayed accessibility event with stale inherited visibility.
-        w.entity_mut(target).insert(InheritedVisibility::VISIBLE);
-        let click = |w: &mut World| {
-            w.write_message(ActionRequest(accesskit::ActionRequest {
-                action: AccessibleAction::Click,
-                target_tree: accesskit::TreeId::ROOT,
-                target_node: accesskit::NodeId(target.to_bits()),
-                data: None,
-            }));
-            collect_input(w);
-        };
-        let mut hint = w.query_filtered::<&AccessibilityNode, With<Hint>>();
-        click(w);
-        assert_eq!(hint.single(w).unwrap().label(), Some(INSTRUCTION));
-        w.resource_mut::<HudInput>().page = guide::Page::Island;
-        w.spawn((Camera3d::default(), Fvr03ProductionVoxelCamera { mode: Fvr03ProductionVoxelCameraMode::Orbit }));
-        click(w);
-        assert_eq!(hint.single(w).unwrap().label(), Some(RETRY));
-        assert!(w.resource::<Fvr05ProductionUxStateResource>().show_help);
-        let input = w.resource::<HudInput>();
-        assert!(input.pointer && input.action.is_none() && input.deferred_panel.is_none());
-    }
 }

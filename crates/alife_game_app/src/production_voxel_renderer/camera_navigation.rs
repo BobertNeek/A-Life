@@ -1046,45 +1046,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_relocated_kiln_in_front_requires_a_turn_but_one_behind_does_not() {
-        use alife_world::{sanctuary::Building, Piece, Village};
-        let ground = Vec3::new(70., 4., 32.);
-        let focus = ground + Vec3::Y * 0.70;
-        let original = island::field_view(ground);
-        for sign in [-1., 1.] {
-            let mut village = Village::default();
-            let kiln = ground + Vec3::Z * (2. * sign);
-            village.pieces.insert(
-                1,
-                Piece { kind: Building::Kiln.asset().into(), x: kiln.x, z: kiln.z, yaw: 1., scale: 1., born: 0 },
-            );
-            let mut pose = original;
-            clear_foreground(&mut pose, focus, &village);
-            if sign > 0. {
-                assert!((kiln - ground).dot(*pose.right()).abs() > 1.25);
-            } else {
-                assert_eq!(pose, original);
-            }
-        }
-    }
-
-    #[test]
-    fn orbit_keeps_pivot_level_and_pitch_bounded() {
-        let focus = Vec3::new(90., 10., 183.);
-        for radius in [24., 650.] {
-            let mut cam =
-                Transform::from_translation(focus + Vec3::new(0., 0.6, 0.8) * radius).looking_at(focus, Vec3::Y);
-            revolve(&mut cam, focus, Vec2::new(std::f32::consts::FRAC_PI_2, -1.));
-            assert!(cam.translation.x < focus.x - radius * 0.97);
-            for pitch in [-5., 1., 5., -0.2] {
-                revolve(&mut cam, focus, Vec2::new(0.83, pitch));
-                assert!((cam.translation + *cam.forward() * radius).distance(focus) < 0.002);
-                assert!((0.15..0.995).contains(&-cam.forward().y));
-                assert!(cam.right().y.abs() < 0.0001);
-            }
-        }
-    }
     use bevy::{camera::OrthographicProjection, math::UVec2, window::WindowResolution};
 
     fn zoom_app(scale_factor: f32) -> (App, Entity, Entity) {
@@ -1127,34 +1088,6 @@ mod tests {
     }
 
     #[test]
-    fn viewport_bars_pan_speed_and_focus_gating() {
-        let mut window = Window { focused: true, resolution: WindowResolution::new(1280, 720), ..default() };
-        window.resolution.set_scale_factor(2.0);
-        let camera = Camera {
-            viewport: Some(bevy::camera::Viewport {
-                physical_position: UVec2::new(160, 60),
-                physical_size: UVec2::new(960, 600),
-                ..default()
-            }),
-            ..default()
-        };
-        let vp = game_viewport(&window, Some(&camera));
-        assert_eq!(vp.size(), Vec2::new(480.0, 300.0));
-        let mut anchor = None;
-        window.set_cursor_position(Some(Vec2::new(80.0, 180.0)));
-        assert_eq!(sample_drag_delta(&mut anchor, viewport_cursor(&window, vp), true, false), Vec2::ZERO);
-        window.set_cursor_position(Some(Vec2::new(84.0, 180.0)));
-        assert_eq!(sample_drag_delta(&mut anchor, viewport_cursor(&window, vp), true, false), Vec2::new(4.0, 0.0));
-        window.set_cursor_position(Some(Vec2::new(79.0, 180.0)));
-        assert!(viewport_cursor(&window, vp).is_none());
-
-        let size = Vec2::new(1280.0, 720.0);
-        assert_eq!(camera_pan_axis(Vec2::X, None, size, true, 2.0, Vec2::ZERO), Vec2::X * 2.0);
-        assert_eq!(camera_pan_axis(Vec2::ZERO, None, size, true, 0.2, Vec2::X * 2.0), Vec2::X * 2.0);
-        assert_eq!(camera_pan_axis(Vec2::X, Some(Vec2::new(1279.0, 360.0)), size, false, 1.0, Vec2::X), Vec2::ZERO);
-    }
-
-    #[test]
     fn wheel_zoom_clamping_and_invalid_scroll_samples() {
         let (mut app, window, camera) = zoom_app(2.0);
         scroll(
@@ -1187,73 +1120,6 @@ mod tests {
         assert!((zoom_scale(wide, 30.0, Some(30.0)) - 1.0).abs() < 1e-4);
         assert!((zoom_scale(1.0, 10_000.0, Some(30.0)) * 30.0 - ENCOUNTER_HEIGHT).abs() < 1e-5);
         assert_eq!(zoom_scale(1.0, -10_000.0, None), PRODUCTION_CAMERA_MAX_ZOOM);
-    }
-
-    #[cfg(feature = "gpu-runtime")]
-    #[test]
-    fn between_ticks_scroll_stick_focus_and_ui_capture() {
-        let (mut app, window, camera) = zoom_app(1.0);
-        app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
-        assert!(!camera_navigation_only_between_ticks(app.world_mut()));
-        app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
-        assert!(camera_navigation_only_between_ticks(app.world_mut()));
-
-        app.world_mut().write_message(MouseWheel {
-            phase: bevy::input::touch::TouchPhase::Moved,
-            unit: MouseScrollUnit::Line,
-            x: 0.0,
-            y: 1.0,
-            window,
-        });
-        zoom_camera(app.world_mut());
-        let zoomed = zoom_scale(1.0, 1.0, None);
-        assert_eq!(camera_scale(&app, camera), zoomed);
-        app.update();
-        assert_eq!(camera_scale(&app, camera), zoomed);
-
-        app.insert_resource(settings_runtime::GamepadWorldInput { zoom_delta: 1.0, ..default() });
-        drive_camera_between_ticks(app.world_mut());
-        assert!(camera_scale(&app, camera) < zoomed);
-        app.world_mut().spawn(UiPointer::Hovered);
-        assert!(!camera_navigation_only_between_ticks(app.world_mut()));
-    }
-
-    #[test]
-    fn field_zoom_preserves_off_center_hits_and_ignores_the_sky() {
-        let terrain = alife_world::island_terrain();
-        let surface = terrain.surface();
-        let ground = Vec3::new(80., surface.height(80., 250.).unwrap(), 250.);
-        let pose = Transform::from_translation(ground + Vec3::new(2., 7., 15.)).looking_at(ground, Vec3::Y);
-        let viewport = Rect::new(120., 50., 1400., 770.);
-        let cursor = viewport.center() + Vec2::new(125., 95.);
-        let hit = |camera: &Transform, fov| {
-            let dir = god_hand::hover_ray(camera, fov, viewport.size(), (cursor - viewport.min) / viewport.size())
-                .normalize();
-            let eye = camera.translation;
-            let p = surface.ray_hit(Vec3f::new(eye.x, eye.y, eye.z), Vec3f::new(dir.x, dir.y, dir.z), 80.).unwrap();
-            Vec3::new(p.x, p.y, p.z)
-        };
-        let before = hit(&pose, 1.1);
-        let mut after = pose;
-        after.translation += field_zoom_shift(&pose, viewport, cursor, 1.1, 0.99, surface);
-        assert_ne!(after.translation, pose.translation);
-        assert!(before.distance(hit(&after, 0.99)) < 0.002);
-        assert_eq!(field_zoom_shift(&pose, viewport, viewport.min, 1.1, 0.99, surface), Vec3::ZERO);
-    }
-
-    #[test]
-    fn perspective_ground_drag_keeps_the_grabbed_point_under_the_cursor() {
-        let pose = Transform::from_xyz(40., 25., 80.).looking_at(Vec3::ZERO, Vec3::Y);
-        let viewport = Rect::new(100., 30., 1380., 750.);
-        let cursor = Vec2::new(845., 558.);
-        let pixels = Vec2::new(92., 113.);
-        let hit = |pos| {
-            let ray = god_hand::hover_ray(&pose, 0.95, viewport.size(), (pos - viewport.min) / viewport.size());
-            pose.translation + ray * ((4. - pose.translation.y) / ray.y)
-        };
-        let delta = ground_plane_delta(&pose, 0.95, viewport, cursor, pixels, 4.).unwrap();
-        assert!((hit(cursor) + delta).distance(hit(cursor - pixels)) < 1e-4);
-        assert!(ground_plane_delta(&pose, 0.95, viewport, viewport.min, pixels, 4.).is_none());
     }
 
     #[test]

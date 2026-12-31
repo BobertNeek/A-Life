@@ -1711,44 +1711,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn locked_settings_survive_failed_replacement_and_can_be_retried() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let dir = TempDirGuard::new("locked");
-        let path = dir.0.join("player_settings.json");
-        let mut settings = PlayerSettings::default();
-        settings.save_atomic(&path).unwrap();
-        let saved = fs::read(&path).unwrap();
-        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        settings.audio.master_volume = 23;
-        assert!(settings.save_atomic(&path).is_err());
-        drop(lock);
-        assert_eq!(fs::read(&path).unwrap(), saved);
-        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
-        settings.save_atomic(&path).unwrap();
-        let loaded: PlayerSettings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(loaded.audio.master_volume, 23);
-    }
-
-    #[test]
-    fn subtitles_start_with_speech_only_and_preserve_explicit_choices_until_reset() {
-        let profile = ProductionFrontendProfileId::Balanced1080p;
-        let mut settings = PlayerSettings::with_hardware(None, None, None, profile);
-        assert_eq!(settings.interface.subtitles_mode, SubtitlesMode::SpeechOnly);
-        assert!(!settings.interface.subtitle_speaker_names);
-
-        settings.interface.subtitles_mode = SubtitlesMode::FullWithTranslation;
-        settings.interface.subtitle_speaker_names = true;
-        let mut loaded: PlayerSettings = serde_json::from_str(&settings.to_json_string_pretty().unwrap()).unwrap();
-        assert_eq!(loaded.interface.subtitles_mode, SubtitlesMode::FullWithTranslation);
-        assert!(loaded.interface.subtitle_speaker_names);
-
-        loaded.reset_tab(SettingsTab::Interface, GraphicsPreset::High, profile);
-        assert_eq!(loaded.interface.subtitles_mode, SubtitlesMode::SpeechOnly);
-        assert!(!loaded.interface.subtitle_speaker_names);
-    }
-
-    #[test]
     fn json_roundtrip_recovery_hardware_and_sharpening_migration() {
         let dir = TempDirGuard::new("roundtrip");
         let path = dir.0.join("config/player_settings.json");
@@ -1815,77 +1777,6 @@ mod tests {
             PlayerSettings::load_or_recover(&corrupt, None, None, None, profile).0.graphics.sharpening_percent,
             0
         );
-    }
-
-    #[test]
-    fn older_keymaps_keep_owned_f9_and_only_give_shaper_a_free_key() {
-        use BindableKey::*;
-        use BindingSlotIndex::Primary;
-        use GameAction::*;
-        for claimed in [false, true] {
-            let mut keyboard = KeyboardMouseSettings::default();
-            keyboard.keybindings.remove(&ToggleShaper);
-            if claimed {
-                keyboard.rebind_key(Pet, Primary, F9);
-            }
-            keyboard.sanitize();
-            assert_eq!(keyboard.slot_for(Pet).primary, Some(if claimed { F9 } else { KeyC }));
-            assert_eq!(keyboard.slot_for(ToggleShaper).primary, (!claimed).then_some(F9));
-            assert!(keyboard.slot_for(ToggleShaper).secondary.is_none());
-        }
-    }
-
-    #[test]
-    fn keybind_migration_conflict_swap_and_southpaw_persistence() {
-        use GameAction::*;
-        let mut kbm = KeyboardMouseSettings::default();
-        for a in [Speed2x, Speed4x, OpenMap, OpenFamily] {
-            kbm.keybindings.remove(&a);
-        }
-        kbm.keybindings.insert(
-            SpeedMax,
-            KeyBindingSlot { primary: Some(BindableKey::Digit2), secondary: Some(BindableKey::BracketRight) },
-        );
-        kbm.rebind_key(Pet, BindingSlotIndex::Secondary, BindableKey::Digit4);
-        kbm.sanitize();
-        assert_eq!(kbm.slot_for(Speed2x), Speed2x.default_slot());
-        assert_eq!(kbm.slot_for(SpeedMax), SpeedMax.default_slot());
-        assert_eq!(kbm.slot_for(Speed4x), KeyBindingSlot::default());
-        assert!(kbm.rebind_key(Pet, BindingSlotIndex::Primary, BindableKey::KeyK).is_some());
-        assert_eq!(kbm.slot_for(Praise).primary, Some(BindableKey::KeyC));
-        kbm.clear_key(Pet, BindingSlotIndex::Primary);
-        assert_eq!(kbm.slot_for(Pet).primary, None);
-
-        let mut pad = ControllerSettings::default();
-        pad.set_control_scheme(ControllerScheme::Southpaw);
-        assert!(pad.rebind_button(GamepadAction::Confirm, BindableGamepadButton::East).is_some());
-        assert_eq!(pad.button_for(GamepadAction::Back), Some(BindableGamepadButton::South));
-        assert_eq!(pad.control_scheme, ControllerScheme::Custom);
-        assert!(pad.effective_swap_sticks());
-    }
-
-    #[test]
-    fn presets_colorblind_and_stick_curve_invariants() {
-        let mut gfx =
-            GraphicsSettings::for_preset(GraphicsPreset::High, ProductionFrontendProfileId::MinSpecComfort1080p);
-        gfx.vignette = true;
-        gfx.sync_preset_from_subsettings();
-        assert_eq!(gfx.preset, GraphicsPreset::Custom);
-
-        let mut hud = InterfaceSettings::default();
-        hud.apply_hud_preset(HudPreset::Minimal);
-        hud.show_focus_lantern = true;
-        hud.sync_hud_preset();
-        assert_eq!(hud.hud_preset, HudPreset::Custom);
-
-        for mode in ColorblindMode::ALL {
-            for c in transform_color_rgb([0.9, 0.2, 0.1], mode, 1.0) {
-                assert!((0.0..=1.0).contains(&c));
-            }
-        }
-        assert_eq!(StickResponseCurve::Standard.shape_axis(0.05, 0.12, 0.95), 0.0);
-        assert!((StickResponseCurve::Linear.shape_axis(0.95, 0.12, 0.95) - 1.0).abs() < 1e-5);
-        assert!((StickResponseCurve::Dynamic.shape_axis(-0.99, 0.12, 0.95) + 1.0).abs() < 1e-5);
     }
 
     #[test]

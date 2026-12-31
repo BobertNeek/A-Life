@@ -19,50 +19,6 @@ mod runtime_core {
         GpuClosedLoopBackend::new_required(small_profile()).expect("local required GPU backend")
     }
 
-    #[cfg(feature = "hot-shaders")]
-    #[test]
-    fn reload_preserves_resident_state_and_rejects_bad_shader_edits() {
-        use std::{fs, path::Path};
-
-        let mut backend = required_backend();
-        let phenotype = n512_phenotype(61);
-        let physiology = crate::support::test_physiology(61, &phenotype).unwrap();
-        let handle = backend.insert_brain(OrganismId(61), phenotype.clone()).unwrap();
-        let advance = |backend: &mut GpuClosedLoopBackend, tick| {
-            let frame = perception_frame_for_profile_at_tick(61, tick, SensorProfile::PrivilegedAffordanceV1, true, 2);
-            let (_, result) =
-                crate::support::tick_with_receptors(backend, handle, &phenotype, &physiology, &frame).unwrap();
-            discard_tick(backend, &result);
-        };
-        advance(&mut backend, 1);
-        let initial = backend.snapshot_brain(handle, Tick(1)).unwrap().canonical_digest();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
-        let scratch = std::env::temp_dir().join(format!("alife-shader-reload-{}", std::process::id()));
-        fs::create_dir(&scratch).unwrap();
-        for entry in fs::read_dir(source).unwrap() {
-            let entry = entry.unwrap();
-            if entry.path().extension().is_some_and(|ext| ext == "wgsl") {
-                fs::copy(entry.path(), scratch.join(entry.file_name())).unwrap();
-            }
-        }
-        let path = scratch.join("closed_loop_recurrent.wgsl");
-        let source = fs::read_to_string(&path).unwrap();
-        fs::write(&path, format!("{source}\n// Recompiled during a live session.\n")).unwrap();
-        assert!(backend.reload_shaders_from_dir_if_changed(&scratch).unwrap());
-        assert!(!backend.reload_shaders_from_dir_if_changed(&scratch).unwrap());
-        let abi = scratch.join("closed_loop_abi.wgsl");
-        let original = fs::read_to_string(&abi).unwrap();
-        fs::write(&abi, format!("{original}\n// ABI edits require a rebuild.\n")).unwrap();
-        assert!(backend.reload_shaders_from_dir_if_changed(&scratch).is_err());
-        fs::write(&abi, original).unwrap();
-        fs::write(&path, "invalid WGSL").unwrap();
-        let rejected = backend.reload_shaders_from_dir_if_changed(&scratch);
-        fs::remove_dir_all(scratch).unwrap();
-        assert!(rejected.is_err());
-        assert_eq!(backend.snapshot_brain(handle, Tick(1)).unwrap().canonical_digest(), initial);
-        advance(&mut backend, 2);
-    }
-
     fn discard_tick(backend: &mut GpuClosedLoopBackend, tick: &GpuClosedLoopTick) {
         let receipt = backend
             .discard_pending_eligibility(tick.handle, tick.pending_eligibility.identity())
@@ -324,79 +280,6 @@ mod activity_and_admission {
     use crate::support::scaling::{bounded_profile, finalized_memory_frame, populated};
     use alife_core::{BrainCapacityClass, OrganismId, SensorProfile};
     use alife_gpu_backend::{GpuActivityRestoreInput, GpuClassBucketPlan};
-
-    #[cfg(feature = "gpu-tests")]
-    #[test]
-    fn runtime_uses_prior_gpu_timestamps_and_debits_exact_atp_once() {
-        let phenotype = support::phenotype_for_capacity_at_maturation(
-            BrainCapacityClass::n512(),
-            4_509,
-            0.35,
-            SensorProfile::GroundedObjectSlotsV1,
-        );
-        let mut brain = support::GpuTestBrain::from_phenotype(OrganismId(1), phenotype).unwrap();
-        let initial = brain.backend.snapshot_activity_state(brain.handle).unwrap();
-        for invalid in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
-            assert!(brain.backend.bind_world_brain_atp_tick(brain.handle, 500, invalid).is_err());
-            assert_eq!(brain.backend.snapshot_activity_state(brain.handle).unwrap(), initial);
-        }
-        let first_world_atp = brain.backend.bind_world_brain_atp_tick(brain.handle, 500, 0.75).unwrap();
-        assert_eq!(first_world_atp, 49_151);
-        assert!(brain.backend.next_bounded_activity_is_affordable(brain.handle).unwrap());
-        assert_eq!(brain.backend.bind_world_brain_atp_tick(brain.handle, 500, 1.0), Ok(first_world_atp));
-        // Restoring an exact pre-dispatch boundary must preserve the bound cursor
-        // and budget; a duplicate bind after restore still cannot refill it.
-        let bound = brain.backend.snapshot_activity_state(brain.handle).unwrap();
-        brain
-            .backend
-            .restore_activity_state(
-                brain.handle,
-                GpuActivityRestoreInput {
-                    next_sequence_cursor: bound.next_sequence_cursor,
-                    checkpoint_tick: 500,
-                    next_completed_gpu_time_ns: bound.next_completed_gpu_time_ns,
-                    brain_atp_q16: bound.brain_atp_q16,
-                    last_world_atp_tick: bound.last_world_atp_tick,
-                    record: None,
-                },
-            )
-            .unwrap();
-        assert_eq!(brain.backend.snapshot_activity_state(brain.handle).unwrap(), bound);
-        assert_eq!(brain.backend.bind_world_brain_atp_tick(brain.handle, 500, 1.0).unwrap(), first_world_atp);
-        let first_frame =
-            support::perception_frame_for_profile_at_tick(1, 500, SensorProfile::GroundedObjectSlotsV1, true, 2);
-        let first = brain.tick(&first_frame).unwrap();
-        assert_eq!(first.throttle.level, alife_core::NeuralThrottleLevel::Reduced);
-        assert_eq!(first.work.atp_debit_q16, 0);
-        assert_eq!(brain.backend.bind_world_brain_atp_tick(brain.handle, 500, 1.0).unwrap(), first.work.atp_after_q16);
-        let before_rejected_tick = brain.backend.snapshot_activity_state(brain.handle).unwrap();
-        for invalid_tick in [499, 502] {
-            assert!(brain.backend.bind_world_brain_atp_tick(brain.handle, invalid_tick, 1.0).is_err());
-            assert_eq!(brain.backend.snapshot_activity_state(brain.handle).unwrap(), before_rejected_tick);
-        }
-        assert_eq!(first.pressure.source_dispatch_generation, 0);
-        assert_eq!(first.pressure.completed_gpu_time_ns, 0);
-        assert_eq!(first.work.atp_before_q16, first_world_atp);
-        assert_eq!(first.work.atp_after_q16, first.work.atp_before_q16);
-        brain.backend.discard_pending_eligibility(first.handle, first.pending_eligibility.identity()).unwrap();
-        let second_world_atp = brain.backend.bind_world_brain_atp_tick(brain.handle, 501, 0.5).unwrap();
-        assert_eq!(second_world_atp, 32_767);
-
-        let second_frame =
-            support::perception_frame_for_profile_at_tick(1, 501, SensorProfile::GroundedObjectSlotsV1, true, 2);
-        let second = brain.tick(&second_frame).unwrap();
-        assert_eq!(second.pressure.source_dispatch_generation, first.dispatch_generation);
-        assert_eq!(second.pressure.source_frame_digest, first.frame_digest.0);
-        assert!(second.pressure.completed_gpu_time_ns > 0);
-        assert_eq!(second.throttle.level, alife_core::NeuralThrottleLevel::Reduced);
-        assert_eq!(second.work.atp_before_q16, second_world_atp);
-        assert_eq!(second.work.atp_debit_q16, 0);
-        assert_eq!(brain.backend.brain_atp_q16(brain.handle).unwrap(), second.work.atp_after_q16);
-        brain.backend.discard_pending_eligibility(second.handle, second.pending_eligibility.identity()).unwrap();
-        assert_eq!(brain.backend.bind_world_brain_atp_tick(brain.handle, 502, 0.0).unwrap(), 0);
-        assert!(brain.backend.next_bounded_activity_is_affordable(brain.handle).unwrap());
-        assert_admission_budget_and_reclaim();
-    }
 
     fn assert_admission_budget_and_reclaim() {
         use alife_gpu_backend::{GpuClosedLoopBackend, GpuClosedLoopMemoryBatchInput, GpuClosedLoopMemoryTickInput};

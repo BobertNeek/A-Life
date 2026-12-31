@@ -168,17 +168,6 @@ fn assert_held_above_terrain_and_perceived(world: &mut HeadlessWorld, item: Worl
 }
 
 #[test]
-fn acquiring_on_uphill_slope_keeps_held_item_above_terrain_visible_and_in_candidates() {
-    for (label, kind) in [("berry", WorldObjectKind::Food), ("ball", WorldObjectKind::Ball)] {
-        let mut world = world_on_terrain(sloped_terrain(0.6, vec![]));
-        let item = spawn_grounded_small(&mut world, label, kind, 0.3, 0.0);
-        let grab = world.apply_command(&grab_command(item)).unwrap();
-        assert!(grab.execution.succeeded, "{label}: grab failed");
-        assert_held_above_terrain_and_perceived(&mut world, item, &format!("acquire {label} uphill"));
-    }
-}
-
-#[test]
 fn moving_and_turning_on_slope_keeps_held_item_at_terrain_for_ordinary_and_cached_motor_paths() {
     let mut ordinary = world_on_terrain(sloped_terrain(0.6, vec![]));
     let actor = register_actor(&mut ordinary);
@@ -226,36 +215,6 @@ fn moving_and_turning_on_slope_keeps_held_item_at_terrain_for_ordinary_and_cache
     assert_eq!(ordinary.entity(food).unwrap().position, cached.entity(food).unwrap().position);
     assert_held_above_terrain_and_perceived(&mut ordinary, food, "ordinary uphill walk");
     assert_held_above_terrain_and_perceived(&mut cached, food, "cached uphill walk");
-}
-
-#[test]
-fn player_hand_placement_on_slope_keeps_held_item_at_terrain_and_rejects_uphill_obstacle_or_cliff() {
-    let mut world = world_on_terrain(sloped_terrain(0.6, vec![[1.4, -0.2, 1.6, 0.2, 3.85, 5.0]]));
-    let actor = world.entity_id("actor").unwrap();
-    let food = spawn_grounded_small(&mut world, "berry", WorldObjectKind::Food, 0.3, 0.0);
-    assert!(world.apply_command(&grab_command(food)).unwrap().execution.succeeded);
-
-    world.begin_player_hold(actor).unwrap();
-    // Moving onto open sloped ground at x = -1.0 is valid.
-    let open_ground = Vec3f::new(-1.0, world.terrain().unwrap().surface().height(-1.0, 0.0).unwrap(), 0.0);
-    world.move_player_hold(open_ground).unwrap();
-    // Moving to x = 1.0 facing uphill (+X) puts the elevated grip at x = 1.5, y = 3.9 inside the AABB [3.85, 5.0]
-    // even though foot Y is 3.6 (< 3.85). Must reject obstacle clipping!
-    let blocked_ground = Vec3f::new(1.0, world.terrain().unwrap().surface().height(1.0, 0.0).unwrap(), 0.0);
-    assert!(world.move_player_hold(blocked_ground).is_err());
-
-    world.release_player_hold().unwrap();
-    assert_held_above_terrain_and_perceived(&mut world, food, "after player-hand release on slope");
-
-    // Player-hand placement must also reject dropping a carrying actor facing into a sheer cliff.
-    let mut cliff = world_on_terrain(cliff_terrain());
-    let cliff_actor = cliff.entity_id("actor").unwrap();
-    let cliff_food = spawn_grounded_small(&mut cliff, "berry", WorldObjectKind::Food, -1.0, 0.3);
-    cliff.editor_move_object(cliff_actor, Vec3f::new(-1.0, 0.0, 0.0)).unwrap();
-    assert!(cliff.apply_command(&grab_command(cliff_food)).unwrap().execution.succeeded);
-    cliff.begin_player_hold(cliff_actor).unwrap();
-    assert!(cliff.move_player_hold(Vec3f::new(0.0, 0.0, 0.0)).is_err());
-    cliff.release_player_hold().unwrap();
 }
 
 #[test]

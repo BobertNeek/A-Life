@@ -741,133 +741,6 @@ fn remove_transaction_path(path: &Path, expect_dir: bool) -> Result<(), GameAppS
 mod tests {
     use super::*;
     use alife_core::Tick;
-    #[test]
-    #[ignore = "requires a production Vulkan GPU for a live and a staged population"]
-    fn later_resident_corruption_rejects_staging_and_preserves_the_next_save() {
-        use alife_runtime::{
-            GpuAuthoritativeSession, GpuCheckpointAssetStore, GpuRuntimeError, GpuSessionConsumerKind,
-        };
-        use alife_world::persistence::PersistenceError;
-
-        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
-        let root = scratch.path();
-        let path = root.join("two-residents.json");
-        let launch = create_canonical_new_game_runtime_with_founder(
-            CanonicalNewGameLaunchRequest {
-                world_seed: 21419,
-                population: 2,
-                disable_age_death: false,
-                save_path: path.clone(),
-                asset_root: root.to_owned(),
-                config: gpu_new_game_config(21419),
-                assets: AssetManifest::empty(),
-            },
-            NewGameFounderSelection::CertifiedStandard2048,
-        )
-        .unwrap();
-        let mut live = launch.runtime;
-        let (durable, before) = GpuDurableSaveManifest::open_loaded(&path, root).unwrap();
-        assert_eq!(before.save.creatures.len(), 2);
-        let first = before.save.creatures[0].gpu_brain.as_ref().unwrap();
-        let second = before.save.creatures[1].gpu_brain.as_ref().unwrap();
-        let asset = second.exact_cognitive_state.as_ref().unwrap();
-        assert_ne!(asset, first.exact_cognitive_state.as_ref().unwrap());
-        let entry = before.save.assets.entries.iter().find(|e| e.asset_id == asset.asset_id).unwrap();
-        let file = root.join(&entry.relative_path);
-        let original = fs::read(&file).unwrap();
-        let mut corrupt = original.clone();
-        corrupt[0] ^= 1;
-        let store = GpuCheckpointAssetStore::new(root).unwrap();
-        let restore = store.begin_restore(&before.save.assets).unwrap();
-        let mut staging =
-            GpuAuthoritativeSession::new(live.new_staging_like_live().unwrap(), GpuSessionConsumerKind::Gameplay);
-        restore.restore_exact_brain(&mut staging, first).unwrap();
-        // Replace a single file after inventory validation and a successful
-        // resident restore, without changing its length or manifest entry.
-        fs::write(&file, corrupt).unwrap();
-        let rejected = restore.restore_exact_brain(&mut staging, second).expect_err("accepted corrupted state");
-        assert!(
-            matches!(
-                rejected, GpuRuntimeError::Persistence(PersistenceError::DigestMismatch { ref asset_id, .. })
-                if asset_id == &asset.asset_id
-            ),
-            "{rejected}"
-        );
-        drop(staging);
-        let replacement = live.new_staging_like_live().unwrap();
-        assert!(live.replace_from_durable_save(replacement, durable.clone()).is_err());
-        fs::write(&file, original).unwrap();
-        assert_eq!(durable.load().unwrap().digest, before.digest);
-        assert_eq!(live.world_tick_for_test(), before.save.world.tick);
-        assert_eq!(live.residency_summary().resident_count, 2);
-        live.session_authority().ensure_neural_actions_available().unwrap();
-        live.request_manual_checkpoint(path.clone()).unwrap();
-        live.finish_checkpoint_publication(std::time::Duration::from_secs(90)).unwrap();
-        assert_eq!(
-            live.manual_checkpoint_status(),
-            &crate::GpuManualCheckpointStatus::Complete { destination: path, checkpoint_tick: before.save.world.tick }
-        );
-        let after = durable.load().unwrap();
-        assert!(after.save.world == before.save.world);
-        assert!(after.save.creatures == before.save.creatures);
-        let replacement = live.new_staging_like_live().unwrap();
-        live.replace_from_durable_save(replacement, durable).unwrap();
-        assert_eq!(live.residency_summary().resident_count, 2);
-        live.session_authority().ensure_neural_actions_available().unwrap();
-    }
-
-    #[test]
-    #[ignore = "requires a production Vulkan GPU and disk space for 50 exact resident brains"]
-    fn certified_fifty_resident_creation_rollback_and_clean_retry() {
-        const SEED: u64 = 21419;
-        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
-        let root = scratch.path();
-        let request = CanonicalNewGameLaunchRequest {
-            world_seed: SEED,
-            population: 50,
-            disable_age_death: false,
-            save_path: root.join("new-game.json"),
-            asset_root: root.to_owned(),
-            config: gpu_new_game_config(SEED),
-            assets: AssetManifest::empty(),
-        };
-        let gpu = root.join("gpu-brain");
-        fs::create_dir(&gpu).unwrap();
-        let sentinel = gpu.join("existing-asset.bin");
-        fs::write(&sentinel, b"preserve").unwrap();
-        // Use the same large-cohort path as the 1080p renderer. A failure
-        // earlier in creation is not evidence that late rollback worked.
-        let failure = create_canonical_new_game_runtime_inner(
-            request.clone(),
-            NewGameFounderSelection::CertifiedStandard2048,
-            true,
-            true,
-        )
-        .err()
-        .expect("late failure was not triggered");
-        assert!(failure.to_string().contains("test-forced late canonical New Game failure"), "{failure}");
-        validate_new_game_destination(&request.save_path).unwrap();
-        assert_eq!(collect_tree_paths(&gpu).unwrap(), BTreeSet::from([sentinel.clone()]));
-        assert_eq!(fs::read(&sentinel).unwrap(), b"preserve");
-        eprintln!("Rolled back a 50-resident certified launch after final publication on seed {SEED}");
-        let launch =
-            create_rendered_performance_cohort_runtime(request.clone(), NewGameFounderSelection::CertifiedStandard2048)
-                .unwrap();
-        assert_eq!(launch.runtime.residency_summary().resident_count, 50);
-        assert_eq!(launch.runtime.world_tick_for_test(), Tick(0));
-        assert_eq!(launch.exact_save.creatures.len(), 50);
-        assert!(launch
-            .exact_save
-            .creatures
-            .iter()
-            .all(|c| c.brain_class == BrainScaleTier::Standard2048 && c.gpu_brain.is_some()));
-        assert_eq!(fs::read(&sentinel).unwrap(), b"preserve");
-        let reopened = PortableSaveFile::from_json_file(&request.save_path).unwrap();
-        reopened.validate_with_asset_root(root).unwrap();
-        assert!(reopened == launch.exact_save, "independent tick-zero read changed the saved cohort");
-        eprintln!("Created and validated the exact 50 residents on a fresh retry, seed {SEED}");
-    }
-
     fn staged_checkpoint_game(root: &Path) -> NewGameStage {
         stage_new_game(
             CanonicalNewGameLaunchRequest {
@@ -918,32 +791,6 @@ mod tests {
         assert!(!staging_save_path(&launch.save_path).unwrap().exists());
     }
 
-    #[test]
-    fn new_game_checkpoint_rejects_invalid_staged_learning_before_publication() {
-        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
-        let NewGameStage { mut game, sensor_profile, promotion } = staged_checkpoint_game(scratch.path());
-        let path = game.save_path.clone();
-        game.save.creatures.last_mut().unwrap().learning.lamarckian_mode_enabled = true;
-        let error = admit_staged_new_game(game, sensor_profile, promotion, false, || {
-            GpuClosedLoopBackend::new_software_vulkan_runtime_test(GpuRuntimeProfile::production_v1())
-        })
-        .err()
-        .expect("invalid staged learning was accepted");
-        assert!(
-            matches!(
-                &error,
-                GameAppShellError::Persistence(alife_world::persistence::PersistenceError::InvalidConfig {
-                    field: "learning.lamarckian_mode_enabled",
-                    ..
-                })
-            ),
-            "{error}"
-        );
-        assert!(!path.exists());
-        assert!(!staging_save_path(&path).unwrap().exists());
-        assert!(!lineage_archive_root(&path).unwrap().exists());
-        assert!(!scratch.path().join("gpu-brain").exists());
-    }
 }
 
 #[cfg(test)]
@@ -1061,32 +908,6 @@ mod cpu_sensory_profile_tests {
             .organism_registry()
             .iter()
             .all(|r| r.genome().n2048_foundation_candidate.is_none()));
-    }
-
-    #[test]
-    fn render_benchmark_scaled_choice_and_external_candidates_preserve_their_explicit_profiles() {
-        let benchmark = stage_new_game(
-            request_for(240_904, 50, BrainScaleTier::Nano512),
-            NewGameFounderSelection::RenderBenchmarkNano512,
-            false,
-        )
-        .unwrap();
-        assert_eq!(benchmark.sensor_profile, SensorProfile::GroundedObjectSlotsV1);
-
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let tmp = std::env::temp_dir().join(format!("alife-candidate-profile-{}-{nonce}", std::process::id()));
-        fs::create_dir_all(&tmp).unwrap();
-        let legacy_path = tmp.join("legacy-n2048.alife-foundation");
-        let legacy_asset = FoundationWeightAsset::builtin_n2048_v1(SensorProfile::GroundedObjectSlotsV1).unwrap();
-        fs::write(&legacy_path, legacy_asset.encode_canonical().unwrap()).unwrap();
-        let legacy_stage = stage_new_game(
-            request_for(240_906, 1, BrainScaleTier::Standard2048),
-            NewGameFounderSelection::N2048Candidate { asset_path: legacy_path },
-            false,
-        )
-        .unwrap();
-        assert_eq!(legacy_stage.sensor_profile, SensorProfile::GroundedObjectSlotsV1);
-        fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

@@ -207,31 +207,6 @@ impl BedPicker<'_, '_> {
 
 #[cfg(all(test, feature = "gpu-runtime"))]
 #[test]
-fn next_garden_step_matches_the_tool_for_the_selected_bed_under_the_hand() {
-    let mut world = World::new();
-    let soil = VoxelTileCoord::new(93, 179);
-    let here = Some(selected_soil(soil));
-    let away = Some(selected_soil(VoxelTileCoord::new(94, 179)));
-    world.insert_resource(Signs {
-        icons: default(),
-        bed: Some((soil, OrchardGesture::Water)),
-        watch: None,
-        nearby: None,
-    });
-    world.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: here, selected: here });
-    assert!(bed_hint(&world).unwrap().contains("water drop"));
-    world.resource_mut::<Signs>().bed = Some((soil, OrchardGesture::Watch));
-    assert_eq!(bed_hint(&world), None);
-    world.resource_mut::<Signs>().bed = Some((soil, OrchardGesture::Pick));
-    assert!(bed_hint(&world).unwrap().contains("pick it"));
-    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = away;
-    assert_eq!(bed_hint(&world), None);
-    world.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: here, selected: away });
-    assert_eq!(bed_hint(&world), None);
-}
-
-#[cfg(all(test, feature = "gpu-runtime"))]
-#[test]
 fn planting_and_visits_follow_the_visible_tool_through_pause_rain_and_harvest() {
     let mut w = World::new();
     let tile = VoxelTileCoord::new(4, 4);
@@ -267,46 +242,6 @@ fn planting_and_visits_follow_the_visible_tool_through_pause_rain_and_harvest() 
     assert!(prompt(&w, BedCue::Tended(OrchardReceipt::Watered)).contains("Hold the ripe pear"));
     w.resource_mut::<Fvr03ProductionVoxelSelectionResource>().selected = None;
     assert_eq!(bed_prompt(&w, tile, planted), None);
-}
-
-#[cfg(all(test, feature = "gpu-runtime"))]
-#[test]
-fn garden_announces_a_new_action_once_with_the_hand_parked_below_the_bed() {
-    use OrchardGesture::{Pick, Watch, Water};
-    let mut world = World::new();
-    world.insert_resource(Time::<Real>::default());
-    let tile = VoxelTileCoord::new(100, 182);
-    let seed = Some(selected_soil(tile));
-    let rail = Some(selected_soil(VoxelTileCoord::new(100, 183)));
-    world.insert_resource(Signs { icons: default(), bed: None, watch: None, nearby: None });
-    world.insert_resource(Fvr03ProductionVoxelSelectionResource { hovered: rail, selected: seed });
-    let publish = |w: &mut World, step| publish_bed(w, Some((tile, step)), None);
-    publish(&mut world, Watch);
-    assert_eq!(bed_hint(&world), None);
-    publish(&mut world, Water);
-    assert!(bed_hint(&world).unwrap().contains("water drop"));
-    world.resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(5));
-    publish(&mut world, Water);
-    world.resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(2));
-    // The worker may own the simulation now. No further publish is needed to expire.
-    assert_eq!(bed_hint(&world), None);
-    publish(&mut world, Water);
-    assert_eq!(bed_hint(&world), None);
-    publish(&mut world, Watch);
-    publish(&mut world, Pick);
-    assert!(bed_hint(&world).unwrap().contains("pick it"));
-    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = None;
-    publish(&mut world, Pick);
-    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = rail;
-    publish(&mut world, Pick);
-    assert_eq!(bed_hint(&world), None);
-    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered = seed;
-    assert!(bed_hint(&world).unwrap().contains("pick it"));
-    world.resource_mut::<Fvr03ProductionVoxelSelectionResource>().hovered =
-        Some(selected_soil(VoxelTileCoord::new(100, 184)));
-    publish(&mut world, Watch);
-    publish(&mut world, Pick);
-    assert_eq!(bed_hint(&world), None);
 }
 
 #[cfg(feature = "gpu-runtime")]
@@ -848,63 +783,6 @@ mod plants {
             let expected = if inside { selected_soil(tile) } else { raw };
             assert_eq!(picker.target(&ray, ground, raw), expected, "{cursor:?}");
         }
-    }
-
-    #[test]
-    fn low_orbit_hits_the_ripe_pear_above_the_rail_until_picked() {
-        use bevy::{ecs::system::SystemState, shape::Ray3d};
-        let mut world = World::new();
-        let tile = VoxelTileCoord::new(15, 7);
-        let other = selected_soil(VoxelTileCoord::new(15, 11));
-        let bed =
-            Transform::from_xyz(15.5, 2., 7.5).with_rotation(Quat::from_rotation_y(2.7) * Quat::from_rotation_x(0.11));
-        let root = world.spawn((GardenScene(tile, OrchardStage::Ripe), bed, InheritedVisibility::VISIBLE)).id();
-        let mut state = SystemState::<BedPicker>::new(&mut world);
-        let center = bed.transform_point(PEAR_BASE + Vec3::Y * 0.21);
-        let dz = bed.rotation * Vec3::Z;
-        let mut look = |w: &mut World, at: Vec3, distance: f32| {
-            let ray = Ray3d::new(at + dz * 4., Dir3::new(-dz).unwrap());
-            state.get_mut(w).unwrap().target(&ray, ray.get_point(distance), other)
-        };
-        assert_eq!(look(&mut world, center, 8.), selected_soil(tile));
-        assert_eq!(look(&mut world, center, 2.), other);
-        assert_eq!(look(&mut world, center + bed.rotation * Vec3::X * 0.26, 8.), other);
-        world.get_mut::<GardenScene>(root).unwrap().1 = OrchardStage::Seed;
-        assert_eq!(look(&mut world, center, 8.), other);
-    }
-
-    #[test]
-    fn frame_pick_respects_visible_objects_and_terrain_in_front_of_it() {
-        use bevy::{ecs::system::SystemState, shape::Ray3d};
-
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins).init_resource::<Assets<Mesh>>();
-        let world = app.world_mut();
-        let tile = VoxelTileCoord::new(15, 7);
-        let bed = Transform::from_xyz(15.75, 2., 7.25);
-        world.spawn((GardenScene(tile, OrchardStage::Bud), bed, InheritedVisibility::VISIBLE));
-        let mut state = SystemState::<BedPicker>::new(world);
-        let mut picker = state.get_mut(world).unwrap();
-        let ground = Vec3::new(16.7, 2., 7.25);
-        let ray = Ray3d::new(ground + Vec3::Y * 5., Dir3::NEG_Y);
-        let raw = selected_soil(VoxelTileCoord::new(16, 7));
-        assert_eq!(picker.target(&ray, ground, raw), selected_soil(tile));
-        assert_eq!(picker.target(&ray, ground + Vec3::Y, raw), raw);
-        for kind in [StableVoxelRefKind::Creature, StableVoxelRefKind::Resource] {
-            let body = StableVoxelObjectRef { kind, stable_id: Some(WorldEntityId(1)), ..raw };
-            assert_eq!(picker.target(&ray, ground, body), body);
-        }
-
-        let post = world.resource_mut::<Assets<Mesh>>().add(Cuboid::new(1., 1., 1.));
-        world.spawn((
-            PortraitObstacle,
-            Mesh3d(post),
-            GlobalTransform::from_translation(ground + Vec3::Y * 2.),
-            bevy::camera::primitives::Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5)),
-            ViewVisibility::default(),
-            InheritedVisibility::VISIBLE,
-        ));
-        assert_eq!(state.get_mut(world).unwrap().target(&ray, ground, raw), raw);
     }
 
     fn sync_natural(

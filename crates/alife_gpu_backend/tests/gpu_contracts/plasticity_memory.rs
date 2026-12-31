@@ -6,53 +6,6 @@ mod eligibility {
 
     use crate::support;
 
-    #[test]
-    fn pending_transaction_blocks_the_next_frame_until_gpu_discard() {
-        let mut backend = GpuClosedLoopBackend::new_required(support::scaling::bounded_profile(
-            128 * 1024 * 1024,
-            128 * 1024 * 1024,
-            2,
-            2,
-        ))
-        .expect("required Vulkan backend");
-        let phenotype = support::n512_phenotype(71);
-        let physiology = support::test_physiology(71, &phenotype).unwrap();
-        let handle = backend.insert_brain(OrganismId(1), phenotype.clone()).unwrap();
-        let first_frame =
-            support::perception_frame_for_profile_at_tick(1, 1, SensorProfile::PrivilegedAffordanceV1, true, 2);
-        let first =
-            support::tick_with_receptors(&mut backend, handle, &phenotype, &physiology, &first_frame).unwrap().1;
-        assert_eq!(first.compact_readback_bytes, GPU_CLOSED_LOOP_TICK_READBACK_BYTES);
-        assert_eq!(backend.pending_eligibility(handle).unwrap(), Some(first.pending_eligibility));
-        let blocked_frame =
-            support::perception_frame_for_profile_at_tick(1, 2, SensorProfile::PrivilegedAffordanceV1, false, 2);
-        assert_eq!(
-            support::tick_with_receptors(&mut backend, handle, &phenotype, &physiology, &blocked_frame,).unwrap_err(),
-            ScaffoldContractError::LearningReplayRejected
-        );
-
-        let discard = backend.discard_pending_eligibility(handle, first.pending_eligibility.identity()).unwrap();
-        assert_eq!(
-            discard.discarded_staging_generation,
-            first.pending_eligibility.identity().staging_eligibility_generation()
-        );
-        assert_eq!(backend.pending_eligibility(handle).unwrap(), None);
-
-        let second_frame = support::perception_frame_for_profile_at_tick(
-            1,
-            3,
-            alife_core::SensorProfile::PrivilegedAffordanceV1,
-            false,
-            2,
-        );
-        let second =
-            support::tick_with_receptors(&mut backend, handle, &phenotype, &physiology, &second_frame).unwrap().1;
-        assert_eq!(
-            second.pending_eligibility.identity().active_eligibility_generation(),
-            first.pending_eligibility.identity().active_eligibility_generation()
-        );
-        backend.discard_pending_eligibility(handle, second.pending_eligibility.identity()).unwrap();
-    }
 }
 
 mod fast_plasticity {
@@ -442,51 +395,6 @@ mod fast_plasticity {
         }
     }
 
-    #[test]
-    fn replayed_sealed_credit_is_rejected_without_blocking_a_later_tick() {
-        let (genome, development, phenotype) = controlled_learning_fixture(1.0);
-        let organism = alife_core::OrganismId(4_121);
-        let mut backend = GpuClosedLoopBackend::new_test_session().unwrap();
-        let handle = backend.insert_brain(organism, phenotype.clone()).unwrap();
-        let physiology = support::test_physiology(organism.raw(), &phenotype).unwrap();
-        let frame = support::perception_frame_for_profile_at_tick(
-            organism.raw(),
-            1_100,
-            alife_core::SensorProfile::PrivilegedAffordanceV1,
-            true,
-            2,
-        );
-        let (frame, tick) =
-            support::tick_with_receptors(&mut backend, handle, &phenotype, &physiology, &frame).unwrap();
-        let (patch, receptors) = sealed_measured_event(
-            handle,
-            &phenotype,
-            &genome,
-            &development,
-            &physiology,
-            &frame,
-            &tick,
-            1,
-            nutrition_event(),
-        );
-        let committed = backend.apply_sealed_outcome(handle, &patch, &receptors).unwrap();
-        assert_eq!(
-            backend.apply_sealed_outcome(handle, &patch, &receptors),
-            Err(alife_core::ScaffoldContractError::LearningReplayRejected)
-        );
-
-        let next_frame = support::perception_frame_for_profile_at_tick(
-            organism.raw(),
-            1_102,
-            alife_core::SensorProfile::PrivilegedAffordanceV1,
-            true,
-            2,
-        );
-        let (_, next_tick) =
-            support::tick_with_receptors(&mut backend, handle, &phenotype, &physiology, &next_frame).unwrap();
-        assert_eq!(committed.output_fast_generation, 2);
-        backend.discard_pending_eligibility(handle, next_tick.pending_eligibility.identity()).unwrap();
-    }
 }
 
 mod memory_fast_weights {

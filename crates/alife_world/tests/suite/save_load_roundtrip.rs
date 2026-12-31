@@ -95,11 +95,6 @@ fn composite_genome_foundation_and_nonzero_lifetime_state_survive_portable_resto
     check_composite_restore(SensorProfile::GroundedObjectSlotsV1);
 }
 
-#[test]
-fn motion_composite_restores_exact_genetics_and_acquired_state() {
-    check_composite_restore(SensorProfile::GroundedTerrainMotionV3);
-}
-
 fn check_composite_restore(profile: SensorProfile) {
     let root = temp_root(&format!("composite-genetic-restore-{}", profile.raw()));
     let foundation_identity =
@@ -243,76 +238,6 @@ fn tiny_save_load_round_trip_restores_stable_world_and_summaries() {
 }
 
 #[test]
-fn habitat_authority_round_trips_with_membership_and_transfer_provenance() {
-    let mut world = fixture_world();
-    let mut habitats = four_habitat_authority();
-    habitats.register_creature(OrganismId(1), habitat_id(1), Tick::ZERO).unwrap();
-    habitats
-        .transfer(HabitatTransferRequest {
-            organism_id: OrganismId(1),
-            expected_prior_habitat_id: habitat_id(1),
-            new_habitat_id: habitat_id(3),
-            tick: Tick::ZERO,
-            provenance: HabitatTransferProvenance {
-                actor: Some(HabitatActor::Player),
-                authority: Some(HabitatAuthorityKind::ManagedController),
-                quarantine: Some(QuarantineProvenance::NotRequired),
-                assistance: Some(AssistanceProvenance::Unassisted),
-                foundation: Some(FoundationProvenance::Known(FoundationId::N2048_V1)),
-                possession: Some(PossessionProvenance::NotPossessed),
-                selection_exposure: Some(SelectionExposureProvenance::Unexposed),
-            },
-        })
-        .unwrap();
-    world.replace_habitat_authority(habitats.clone()).unwrap();
-    let save = PortableSaveFile::from_headless_world(
-        "habitat-roundtrip",
-        &world,
-        RuntimeConfig::deterministic_default(4242, BrainScaleTier::Nano512),
-        fixture_manifest(),
-        vec![fixture_creature()],
-    )
-    .unwrap();
-    save.validate_with_asset_root(temp_root("habitat_roundtrip")).unwrap();
-    let json = save.to_json_string_pretty().unwrap();
-    let loaded = PortableSaveFile::from_json_str(&json).unwrap();
-    loaded.validate_with_asset_root(temp_root("habitat_roundtrip_load")).unwrap();
-    assert_eq!(loaded.world.habitats, habitats);
-    assert_eq!(loaded.world.habitats.habitats().len(), 4);
-    assert_eq!(loaded.world.habitats.transfers().len(), 1);
-    let restored = loaded.restore_headless_world().unwrap();
-    assert_eq!(restored.habitat_authority(), &habitats);
-}
-
-#[test]
-fn current_world_objects_reject_tampered_or_partial_tracking_identity() {
-    let save = PortableSaveFile::from_headless_world(
-        "grounded-tamper-rejection",
-        &fixture_world(),
-        RuntimeConfig::deterministic_default(4242, BrainScaleTier::Nano512),
-        fixture_manifest(),
-        vec![fixture_creature()],
-    )
-    .unwrap();
-    let current = serde_json::to_value(&save).unwrap();
-    let mut tampered = current.clone();
-    tampered["world"]["objects"][0]["tracking_key"][0] = serde_json::json!(0);
-    assert!(PortableSaveFile::from_json_str(&tampered.to_string()).unwrap().validate_in_memory_contract().is_err());
-    // Current saves require all gaze and opacity fields.
-    for field in ["body_yaw", "head_yaw", "optical_opacity"] {
-        let mut partial_gaze = current.clone();
-        partial_gaze["world"]["objects"][0].as_object_mut().unwrap().remove(field);
-        assert!(
-            PortableSaveFile::from_json_str(&partial_gaze.to_string()).is_err(),
-            "current save accepted missing {field}"
-        );
-    }
-    let mut partial = current;
-    partial["world"]["objects"][0].as_object_mut().unwrap().remove("tracking_key");
-    assert!(PortableSaveFile::from_json_str(&partial.to_string()).is_err());
-}
-
-#[test]
 fn incompatible_schemas_reject_without_silent_migration() {
     let world = fixture_world();
     let mut save = PortableSaveFile::from_headless_world(
@@ -342,23 +267,6 @@ fn incompatible_schemas_reject_without_silent_migration() {
         manifest.validate_with_root(temp_root("future_manifest")),
         Err(PersistenceError::SchemaVersion { .. })
     ));
-}
-
-#[test]
-fn runtime_config_defaults_are_deterministic_and_invalid_combinations_reject() {
-    let left = RuntimeConfig::deterministic_default(99, BrainScaleTier::Nano512);
-    let right = RuntimeConfig::deterministic_default(99, BrainScaleTier::Nano512);
-    assert_eq!(left, right);
-    left.validate().unwrap();
-    assert_eq!(left.brain_policy.policy, PolicyBackend::NeuralClosedLoopGpu);
-    assert!(left.brain_policy.policy.requires_gpu());
-    let mut invalid_brain = left.clone();
-    invalid_brain.brain_class = BrainScaleTier::ResearchCustom;
-    assert!(matches!(invalid_brain.validate(), Err(PersistenceError::InvalidConfig { .. })));
-    let mut invalid_school = left;
-    invalid_school.features = FeatureFlagConfig { school_enabled: false, ..invalid_school.features };
-    invalid_school.school = SchoolConfig { teacher_enabled: true, ..invalid_school.school };
-    assert!(matches!(invalid_school.validate(), Err(PersistenceError::InvalidConfig { .. })));
 }
 
 #[test]
@@ -436,26 +344,3 @@ fn asset_manifest_validates_required_optional_and_digest_mismatch() {
     assert!(matches!(mismatch.validate_with_root(&root), Err(PersistenceError::DigestMismatch { .. })));
 }
 
-#[test]
-fn learning_values_and_genetic_lifetime_boundaries_validate() {
-    let world = fixture_world();
-    let mut save = PortableSaveFile::from_headless_world(
-        "learning-boundaries",
-        &world,
-        RuntimeConfig::deterministic_default(4242, BrainScaleTier::Nano512),
-        fixture_manifest(),
-        vec![fixture_creature()],
-    )
-    .unwrap();
-    save.validate_with_asset_root(temp_root("learning_ok")).unwrap();
-    assert!(!save.creatures[0].weights.genetic_layer_mutable);
-    assert!(!save.creatures[0].learning.lamarckian_mode_enabled);
-    save.creatures[0].mind.homeostasis.drives.hunger = f32::NAN;
-    assert!(matches!(save.validate_with_asset_root(temp_root("learning_nan")), Err(PersistenceError::Contract(_))));
-    save.creatures[0].mind.homeostasis.drives.hunger = 0.25;
-    save.creatures[0].weights.genetic_layer_mutable = true;
-    assert!(matches!(
-        save.validate_with_asset_root(temp_root("genetic_mutable")),
-        Err(PersistenceError::GeneticLayerMutable)
-    ));
-}

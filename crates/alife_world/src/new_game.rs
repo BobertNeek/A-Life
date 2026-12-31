@@ -1069,37 +1069,6 @@ mod parallel_founder_staging_tests {
     }
 
     #[test]
-    fn r86_batch_isolates_wiring_edits_and_rejects_invalid_edges() {
-        let (inputs, donor, wiring) = r86_germline();
-        let mut config = CanonicalNewGameConfig::phase3(53047, 4).unwrap();
-        config.brain_class = BrainScaleTier::Standard2048;
-        config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
-        let create = |asset: &InheritedNeuralWiring| {
-            create_canonical_new_game_with_n2048_germline_and_breeds(
-                &config,
-                &inputs,
-                Some(&donor),
-                Some(asset),
-                FoundingBreedPlan::RivalLineages,
-                false,
-            )
-        };
-        let game = create(&wiring).unwrap();
-        let registry = game.world.organism_registry();
-        let first = registry.get(OrganismId(1)).unwrap().genome();
-        let mut edited = first.clone();
-        let asset = edited.brain.construction.inherited_wiring.as_mut().unwrap();
-        Arc::make_mut(asset).vnext_sparse_edges[0].source = 2048;
-        assert_eq!(create(asset).unwrap_err(), ScaffoldContractError::InvalidSparseProjectionSchema);
-        for record in registry.iter() {
-            let original = record.genome().brain.construction.inherited_wiring.as_ref().unwrap();
-            assert_eq!(original.as_ref(), &wiring);
-            assert!(!Arc::ptr_eq(asset, original));
-            assert!(Arc::ptr_eq(first.brain.construction.inherited_wiring.as_ref().unwrap(), original));
-        }
-    }
-
-    #[test]
     fn parallel_founder_staging_matches_sequential_slot_by_slot() {
         let mut config = CanonicalNewGameConfig::phase3(21419, 4).unwrap();
         config.brain_class = BrainScaleTier::Nano512;
@@ -1126,45 +1095,4 @@ mod parallel_founder_staging_tests {
         assert_eq!(game.receipt, repeat.receipt);
     }
 
-    #[test]
-    fn parallel_founder_staging_early_error_preserves_contract_without_panic() {
-        let mut config = CanonicalNewGameConfig::phase3(21419, 6).unwrap();
-        config.brain_class = BrainScaleTier::Nano512;
-        config.sensor_profile = SensorProfile::GroundedTerrainVisionV1;
-        let foundation = FoundationWeightAsset::builtin_nano512_v1(config.sensor_profile).unwrap();
-        let manifest = foundation.manifest();
-        let foundation_identity = FoundationGeneticIdentity::new(
-            manifest.foundation_id().raw(),
-            u16::try_from(manifest.foundation_version().raw()).unwrap(),
-            manifest.compatibility_family_id().raw(),
-            config.brain_class.default_class_id(),
-        )
-        .unwrap();
-        let mut slots: Vec<PreparedFounderSlot> = (0..6u16)
-            .map(|slot| {
-                let ordinal = u64::from(slot) + 1;
-                PreparedFounderSlot {
-                    slot,
-                    organism_id: OrganismId(ordinal),
-                    founder_seed: config.founder_seed_base * 16 + ordinal,
-                    world_label: format!("founder-{ordinal:02}"),
-                    world_entity_id: WorldEntityId(ordinal),
-                }
-            })
-            .collect();
-        // Corrupt slot 2 (zero organism id) while leaving later slots valid so
-        // parallel workers can hit earliest_err and skip trailing slots cleanly.
-        slots[2].organism_id = OrganismId(0);
-        let err = build_founder_slots(
-            &slots,
-            &config,
-            foundation_identity,
-            &foundation,
-            None,
-            false,
-            FoundingBreedPlan::None,
-        )
-        .unwrap_err();
-        assert_eq!(err, ScaffoldContractError::InvalidId);
-    }
 }

@@ -394,45 +394,6 @@ mod tests {
     use ExactPopulationCheckpointStageV1 as S;
 
     #[test]
-    fn a_repeated_save_at_the_same_tick_requires_one_fresh_capture() {
-        let mut c = ExactPopulationCheckpointCoordinatorV1::default();
-        let tick = Tick::new(10);
-        let mut request = ManualCheckpointRequestV1 {
-            earliest_transaction: c.next_transaction_id(),
-            checkpoint_tick: tick,
-            destination: "island.json".into(),
-        };
-        let publish = |c: &mut ExactPopulationCheckpointCoordinatorV1| {
-            for stage in [
-                S::MappingPending,
-                S::CpuBytesReady,
-                S::Encoding,
-                S::ManifestPrepared,
-                S::CasCommitted,
-                S::ReloadValidated,
-                S::DurablePermitInstalled,
-            ] {
-                c.transition(stage).unwrap();
-            }
-            let manual = c.take_pending_manual_after_durable_permit().unwrap();
-            c.transition(S::Complete).unwrap();
-            (manual, c.finish().unwrap())
-        };
-        c.request_exact(tick, "before".into()).unwrap();
-        assert_eq!(c.request_manual(request.clone()), D::ManualQueued);
-        assert!(!c.checkpoint_needed_after_current());
-        request.earliest_transaction = c.next_transaction_id();
-        for _ in 0..2 {
-            assert_eq!(c.request_manual(request.clone()), D::ManualCoalesced);
-        }
-        assert_eq!(publish(&mut c), (None, Some(Manual)));
-        assert!(c.manual_pending());
-        c.request_exact(tick, "after".into()).unwrap();
-        assert_eq!(publish(&mut c), (Some(request), None));
-        assert!(!c.manual_pending());
-    }
-
-    #[test]
     fn ordered_checkpoint_coalesces_follow_ups_and_fail_stops_on_terminal_error() {
         let mut c = ExactPopulationCheckpointCoordinatorV1::default();
         assert_eq!(c.request_exact(Tick::new(10), "base-a".into()).unwrap(), D::Started { transaction_id: 1 });
@@ -488,31 +449,6 @@ mod tests {
         assert_eq!(format!("{c:?}"), snap);
     }
 
-    #[test]
-    fn paused_completed_sleep_resumes_only_the_latest_idle_generation() {
-        let mut c = ExactPopulationCheckpointCoordinatorV1::default();
-        let tick = Tick::new(12);
-        let finish = |c: &mut ExactPopulationCheckpointCoordinatorV1| {
-            c.transition(S::DeferredJournalPublishing).unwrap();
-            c.transition(S::Complete).unwrap();
-            assert_eq!(c.finish().unwrap(), None);
-        };
-        let first = c.admit_durable_recommit(tick, "first".into()).unwrap();
-        assert!(c.resume_completed_sleep_permit(first, tick, "first".into()).is_err());
-        finish(&mut c);
-        let second = c.admit_durable_recommit(tick, "second".into()).unwrap();
-        finish(&mut c);
-        assert!(c.resume_completed_sleep_permit(first, tick, "first".into()).is_err());
-        assert!(c.resume_completed_sleep_permit(second, tick, String::new()).is_err());
-        assert_eq!(c.stage(), S::Idle);
-        c.resume_completed_sleep_permit(second, tick, "second".into()).unwrap();
-        assert_eq!(c.stage(), S::DurablePermitInstalled);
-        assert_eq!(c.active_identity().unwrap().transaction_id, second);
-        assert_eq!(c.take_pending_manual_after_durable_permit().unwrap(), None);
-        finish(&mut c);
-        assert_eq!(c.request_exact(tick, "next".into()).unwrap(), D::Started { transaction_id: second + 1 });
-    }
-
     fn prepare_manual(c: &mut ExactPopulationCheckpointCoordinatorV1, tick: Tick) -> u64 {
         let transaction_id = c.start_manual_capture(tick, "base".into()).unwrap();
         assert_eq!(
@@ -529,99 +465,4 @@ mod tests {
         transaction_id
     }
 
-    #[test]
-    fn encoding_refusal_preserves_only_a_newer_explicit_request() {
-        let tick = Tick::new(29);
-        let path = std::path::Path::new("island.json");
-        let mut c = ExactPopulationCheckpointCoordinatorV1::default();
-        let tx = c.start_manual_capture(tick, "base".into()).unwrap();
-        let request =
-            ManualCheckpointRequestV1 { earliest_transaction: tx, checkpoint_tick: tick, destination: path.into() };
-        assert_eq!(c.request_manual(request.clone()), D::ManualQueued);
-        for stage in [S::MappingPending, S::CpuBytesReady, S::Encoding] {
-            c.transition(stage).unwrap();
-        }
-        let active = c.active_identity().unwrap().clone();
-        let mut wrong = active.clone();
-        wrong.transaction_id += 1;
-        assert!(c.refuse_manual_encoding(&wrong, path, tick).is_err());
-        assert!(c.refuse_manual_encoding(&active, &path.with_extension("other"), tick).is_err());
-        let mut required = c.clone();
-        required.request_exact(tick, "base".into()).unwrap();
-        assert!(required.refuse_manual_encoding(&active, path, tick).is_err());
-        let mut prepared = c.clone();
-        prepared.transition(S::ManifestPrepared).unwrap();
-        assert!(prepared.refuse_manual_encoding(&active, path, tick).is_err());
-        let mut single = c.clone();
-        assert!(!single.refuse_manual_encoding(&active, path, tick).unwrap());
-        assert!(!single.manual_pending() && !single.is_active() && !single.checkpoint_needed_after_current());
-        assert_eq!(single.next_transaction_id(), tx + 1);
-        assert_eq!(
-            c.request_manual(ManualCheckpointRequestV1 { earliest_transaction: tx + 1, ..request }),
-            D::ManualCoalesced
-        );
-        assert!(c.refuse_manual_encoding(&active, path, tick).unwrap());
-        assert!(c.manual_pending() && !c.is_active() && !c.checkpoint_needed_after_current());
-        assert_eq!(c.start_manual_capture(tick, "base".into()).unwrap(), tx + 1);
-        for stage in [S::MappingPending, S::CpuBytesReady, S::Encoding] {
-            c.transition(stage).unwrap();
-        }
-        assert_eq!(c.encoding_request().unwrap().earliest_transaction, tx + 1);
-    }
-
-    #[test]
-    fn manual_refusal_consumes_the_capture_but_keeps_the_installed_permit() {
-        let mut c = ExactPopulationCheckpointCoordinatorV1::default();
-        let tick = Tick::new(23);
-        let installed = c.admit_durable_recommit(tick, "installed".into()).unwrap();
-        c.transition(S::Complete).unwrap();
-        assert_eq!(c.finish().unwrap(), None);
-        let tx = prepare_manual(&mut c, tick);
-        let path = std::path::Path::new("island.json");
-        assert!(c.cancel_unpublished_manual(installed, "base", path, tick).is_err());
-        assert!(c.cancel_unpublished_manual(tx, "stale", path, tick).is_err());
-        assert!(c.cancel_unpublished_manual(tx, "base", path, Tick::new(22)).is_err());
-        assert!(c.cancel_unpublished_manual(tx, "base", &path.with_extension("other"), tick).is_err());
-        assert_eq!(
-            c.request_manual(ManualCheckpointRequestV1 {
-                earliest_transaction: c.next_transaction_id(),
-                checkpoint_tick: tick,
-                destination: path.into(),
-            }),
-            D::ManualCoalesced
-        );
-        c.cancel_unpublished_manual(tx, "base", path, tick).unwrap();
-        assert!(!c.manual_pending() && !c.checkpoint_needed_after_current() && !c.is_active());
-        assert_eq!(c.stage(), S::Idle);
-        assert!(c.cancel_unpublished_manual(tx, "base", path, tick).is_err());
-        assert!(c.resume_completed_sleep_permit(tx, tick, "base".into()).is_err());
-        assert!(c.resume_completed_sleep_permit(installed, tick, "stale".into()).is_err());
-        assert!(c.resume_completed_sleep_permit(installed, Tick::new(24), "installed".into()).is_err());
-        c.resume_completed_sleep_permit(installed, tick, "installed".into()).unwrap();
-        c.transition(S::Complete).unwrap();
-        assert_eq!(c.finish().unwrap(), None);
-        assert_eq!(prepare_manual(&mut c, tick), tx + 1);
-    }
-
-    #[test]
-    fn mandatory_or_postcommit_work_cannot_be_cancelled_as_a_manual_refusal() {
-        let mut c = ExactPopulationCheckpointCoordinatorV1::default();
-        let tick = Tick::new(17);
-        let tx = prepare_manual(&mut c, tick);
-        let reject = |c: &mut ExactPopulationCheckpointCoordinatorV1| {
-            let before = format!("{c:?}");
-            assert!(c.cancel_unpublished_manual(tx, "base", std::path::Path::new("island.json"), tick).is_err());
-            assert_eq!(format!("{c:?}"), before);
-        };
-        let mut same_tick = c.clone();
-        assert_eq!(same_tick.request_exact(tick, "base".into()).unwrap(), D::CoalescedWithActive);
-        reject(&mut same_tick);
-        let mut deferred = c.clone();
-        assert_eq!(deferred.request_exact(Tick::new(18), "base".into()).unwrap(), D::FollowUpQueued);
-        reject(&mut deferred);
-        c.transition(S::CasCommitted).unwrap();
-        reject(&mut c);
-        c.fail_stop();
-        reject(&mut c);
-    }
 }

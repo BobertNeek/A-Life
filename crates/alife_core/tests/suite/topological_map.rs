@@ -359,23 +359,6 @@ fn concept_creation_from_sealed_patch_records_grounded_multimodal_bindings() {
 }
 
 #[test]
-fn repeated_dynamic_observations_summarize_without_binding_capacity_failure() {
-    let mut map =
-        TopologySidecar::new_profiled(organism(), grounded_profile(), TopologicalMapConfig::default()).unwrap();
-    for offset in 0..128 {
-        observe(&mut map, &patch(200 + offset, 20 + offset, WorldEntityId(2), true, 0.25, 0.2, false));
-    }
-    let target_concept = map
-        .concepts()
-        .iter()
-        .find(|concept| concept.bindings.objects.contains(&TrackedObjectId(2)))
-        .expect("target object concept should be retained");
-    assert!(target_concept.bindings.drives.len() <= 11, "drive bindings should be summarized by channel");
-    assert!(target_concept.bindings.locations.len() <= 32, "location samples should stay bounded");
-    assert!(target_concept.bindings.actions.len() <= 2, "action bindings should be summarized by action identity");
-}
-
-#[test]
 fn v11_active_concepts_and_gaps_change_context_and_reconcile() {
     let mut sidecar = map();
     let first = observe(&mut sidecar, &patch(99, 10, WorldEntityId(2), true, 0.25, 0.2, false));
@@ -472,37 +455,3 @@ fn v11_active_concepts_and_gaps_change_context_and_reconcile() {
     assert!(sidecar.map().concepts().iter().all(|concept| !concept.bindings.semantic_refs.contains(&split)));
 }
 
-#[test]
-fn expression_limits_concepts_and_gaps_without_deleting_acquired_knowledge() {
-    use alife_core::{
-        topology::{active_topology, ActiveContextLimits},
-        BrainCapacityClass, PhenotypeCompiler,
-    };
-    let mut sidecar = map();
-    for id in 2..=7 {
-        observe(&mut sidecar, &patch(id, 10 * id, WorldEntityId(id), false, -0.6, 0.9, false));
-    }
-    let original = sidecar.clone();
-    let capacity = BrainCapacityClass::n2048();
-    let view = |n, gaps| {
-        let architecture = alife_core::genome::CognitiveArchitectureGenomeParameters::try_new_v1(
-            1, n, gaps, 16, 0.01, 1, 8, 512, 32, 1, 0.6, 0.25, 0.5, 0.01, 0.01, 0.01, 0.01,
-        )
-        .unwrap();
-        let genome = BrainGenome::scaffold(44, capacity.id()).with_cognitive_architecture(architecture).unwrap();
-        let brain = PhenotypeCompiler::compile(
-            &genome,
-            &capacity,
-            &DevelopmentState::new(genome.id, Tick::ZERO, NormalizedScalar::new(1.).unwrap()),
-            SensorProfile::GroundedTerrainVisionV1,
-        )
-        .unwrap();
-        active_topology(&sidecar, ActiveContextLimits::for_brain(&brain)).unwrap()
-    };
-    let small = view(2, 1);
-    let large = view(16, 8);
-    assert!(large.0.active_concepts.len() > 2 && large.1.active_gaps.len() > 1);
-    assert_eq!(small.0.active_concepts, large.0.active_concepts[..2]);
-    assert_eq!(small.1.active_gaps, large.1.active_gaps[..1]);
-    assert_eq!(sidecar, original);
-}

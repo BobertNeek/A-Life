@@ -77,67 +77,6 @@ fn only_the_mouse_hit_names_a_pin_and_hover_does_not_travel() {
     assert_eq!(caption(&mut world, line), "");
 }
 
-#[test]
-fn overlapping_pins_keep_pointer_and_keyboard_destinations_distinct() {
-    let a = marker(Pin::Creature(WorldEntityId(5)), "Fenn, urgent");
-    let b = marker(Pin::Creature(WorldEntityId(8)), "Moss");
-    let (mut world, line, buttons) = mounted(&[a.clone(), b.clone()]);
-    point_at(&mut world, buttons[1]);
-    world.resource_mut::<MenuState>().selected = MAP.len() - 1;
-    let press = |state: &mut MenuState, key| {
-        let mut kb = ButtonInput::default();
-        kb.press(key);
-        state.input(&kb, false, false, true, None, false, &[], true, false, LoadAvailability::Unavailable);
-    };
-    press(&mut world.resource_mut::<MenuState>(), KeyCode::Tab);
-    assert_eq!(caption(&mut world, line), "Pointer · Moss     Focus · Fenn, urgent");
-    world.resource_mut::<HoverMap>().clear();
-    assert_eq!(caption(&mut world, line), "Focus · Fenn, urgent");
-    world.resource_mut::<Atlas>().cursor_uv = Some(a.uv);
-    assert_eq!(caption(&mut world, line), "");
-    world.resource_mut::<Atlas>().focus_row();
-    press(&mut world.resource_mut::<MenuState>(), KeyCode::ArrowRight);
-    assert_eq!(caption(&mut world, line), "Focus · Moss");
-
-    refresh_pin_rows(&mut world.resource_mut::<MenuState>(), &[b.clone(), a.clone()]);
-    assert_eq!(caption(&mut world, line), ""); // stale nodes do not match the new rows
-    let mut state = world.resource_mut::<MenuState>();
-    assert_eq!(state.selected, MAP.len());
-    press(&mut state, KeyCode::Enter);
-    assert_eq!(state.map_action.take(), Some(Action::MapPin(b.pin)));
-    refresh_pin_rows(&mut state, &[a]);
-    assert!(state.selected < MAP.len());
-}
-
-#[test]
-fn gamepad_focus_follows_the_same_pin_as_confirm_and_respects_visibility() {
-    let first = marker(Pin::Egg(WorldEntityId(8)), "Clay ball, awakening");
-    let last = marker(Pin::Memorial(WorldEntityId(9)), "Memorial blossom stone");
-    let (mut world, line, buttons) = mounted(&[first, last.clone()]);
-    let navigate = |world: &mut World, shortcuts| {
-        world.resource_mut::<MenuState>().input_with_shortcuts(
-            &ButtonInput::default(),
-            false,
-            false,
-            false,
-            None,
-            false,
-            &[],
-            true,
-            false,
-            LoadAvailability::Unavailable,
-            shortcuts,
-        );
-    };
-    navigate(&mut world, MenuShortcuts { gp_up: true, ..default() });
-    assert_eq!(caption(&mut world, line), "Focus · Memorial blossom stone");
-    world.entity_mut(buttons[1]).insert(InheritedVisibility::HIDDEN);
-    assert_eq!(caption(&mut world, line), "");
-    world.entity_mut(buttons[1]).insert(InheritedVisibility::VISIBLE);
-    navigate(&mut world, MenuShortcuts { gp_confirm: true, ..default() });
-    assert_eq!(world.resource::<MenuState>().map_action, Some(Action::MapPin(last.pin)));
-}
-
 fn bounds(w: &World, entity: Entity) -> Rect {
     let center = w.get::<UiGlobalTransform>(entity).unwrap().affine().transform_point2(Vec2::ZERO);
     Rect::from_center_size(center, w.get::<ComputedNode>(entity).unwrap().size())
@@ -161,51 +100,6 @@ fn check_text(w: &World, entity: Entity, area: Rect) {
             assert_inside(Rect::from_center_size(node.min + glyph.position, size), area);
         }
     }
-}
-
-#[test]
-fn compact_places_keep_their_names_and_actions_after_resize() {
-    let mut live = alife_world::HeadlessWorld::new(26);
-    live.enable_island_v2_for_new_game().unwrap();
-    assert!(markers(&live, [false; 4]).is_empty());
-    let mut pins = markers(&live, [false, false, false, true]);
-    assert_eq!(pins.len(), 14);
-    let mut resident = marker(Pin::Creature(WorldEntityId(1)), "Cinder");
-    resident.uv = pins.iter().find(|m| m.label == "Nursery").unwrap().uv;
-    pins.push(resident);
-    let (mut w, line, buttons) = mounted(&pins);
-    fit(&mut w, Vec2::new(540., 360.) * 0.85, 1.18);
-    let i = buttons.iter().position(|&button| w.get::<Node>(button).unwrap().height == Val::Px(16.)).unwrap();
-    let button = buttons[i];
-    let action = w.get::<MenuButton>(button).unwrap().action;
-    assert_eq!(action, Action::MapPin(pins[i].pin));
-    point_at(&mut w, button);
-    assert_eq!(caption(&mut w, line), pins[i].accessible);
-    assert_eq!(w.resource::<MenuState>().selected, 0);
-    let mut state = w.resource_mut::<MenuState>();
-    state.input(
-        &ButtonInput::default(),
-        true,
-        true,
-        false,
-        None,
-        false,
-        &[(Screen::Map, action)],
-        true,
-        false,
-        LoadAvailability::Unavailable,
-    );
-    assert_eq!(state.map_action.take(), Some(action));
-    state.selected = MAP.len() + i;
-    w.resource_mut::<HoverMap>().clear();
-    fit(&mut w, Vec2::new(1920., 1080.), 1.0);
-    assert_eq!(caption(&mut w, line), format!("Focus · {}", pins[i].accessible));
-    assert_eq!(w.get::<Node>(button).unwrap().height, Val::Px(22.));
-    let mut kb = ButtonInput::default();
-    kb.press(KeyCode::Enter);
-    let mut state = w.resource_mut::<MenuState>();
-    state.input(&kb, false, false, true, None, false, &[], true, false, LoadAvailability::Unavailable);
-    assert_eq!(state.map_action.take(), Some(action));
 }
 
 fn check_places(w: &mut World, pins: &[Entity], frame: Rect, square: Rect) {

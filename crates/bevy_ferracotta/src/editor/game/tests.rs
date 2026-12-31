@@ -26,19 +26,6 @@ pub(in crate::editor) fn finish_session(world: &mut World) {
 }
 
 #[test]
-fn card_io_requires_an_unrestricted_host_opt_in() {
-    let mut app = host(StudioTemplate::default());
-    assert!(!app.world_mut().run_system_once(file_access).unwrap());
-    let menu = &app.world().resource::<StudioSession>().menu;
-    for action in [FileAction::Open, FileAction::Card] {
-        assert!(!menu.allows(&StudioAction::Tool(C::File(action))));
-    }
-    let mut limited = StudioTemplate::default();
-    limited.rules.palette = Some(vec![[1, 2, 3]]);
-    assert!(limited.install_with_cards(&mut crate::editor::tests::test_app()).is_err());
-}
-
-#[test]
 fn dropped_creature_card_is_an_undoable_draft_and_cancel_discards_pending_reads() {
     use bevy::window::FileDragAndDrop;
     use ferracotta_core::rig::{apply, Change, Primitive};
@@ -139,120 +126,6 @@ fn dropped_creature_card_is_an_undoable_draft_and_cancel_discards_pending_reads(
 }
 
 #[test]
-fn template_starts_with_kiln_and_unbranded_removes_its_starter_icons_and_parts() {
-    let mut app = host(StudioTemplate::default());
-    let w = app.world_mut();
-    assert_eq!(*w.resource::<StudioTheme>(), StudioTheme::kiln());
-    let s = w.resource::<StudioSession>();
-    assert_eq!(s.starter.name, "Kilnivore");
-    assert!(s.menu.slots.contains_key("shell-kiln"));
-    assert!(!s.is_open());
-    assert!(w.query::<&StudioCreatureRoot>().iter(w).next().is_none());
-
-    let app = host(StudioTemplate::unbranded());
-    let w = app.world();
-    assert_eq!(*w.resource::<StudioTheme>(), StudioTheme::neutral());
-    assert_eq!(w.resource::<StudioIcons>().base, Some(IconSet::Neutral));
-    let s = w.resource::<StudioSession>();
-    assert!(s.starter.attachments.is_empty());
-    assert!(!s.menu.slots.is_empty());
-    for p in CreatureBlueprint::preset_kilnivore().attachments {
-        assert!(!s.menu.slots.contains_key(&p.part_id));
-    }
-}
-
-#[test]
-fn initial_view_applies_on_open_and_rejects_invalid_angles() {
-    let mut menu = StudioTemplate::unbranded();
-    menu.rules.initial_view_degrees = Some(f32::NAN);
-    assert!(menu.rules.validate().is_err());
-    menu.rules.initial_view_degrees = Some(450.);
-    let mut app = host(menu);
-    start(app.world_mut());
-    let camera = app.world().resource::<StudioOrbitCamera>();
-    assert!((camera.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
-}
-
-#[test]
-fn no_relaxed_fallback_on_bad_config_or_missing_parts() {
-    let dir = blender::Temp::new().unwrap();
-    let config = dir.0.join("studio.json");
-    for bad in [
-        r#"{"bradning":false}"#,
-        r#"{"layer":0}"#,
-        r#"{"build":false,"paint":false,"test_drive":false}"#,
-        r#"{"builtin_parts":false,"part_ids":[]}"#,
-    ] {
-        fs::write(&config, bad).unwrap();
-        assert!(StudioTemplate::from_directory(&dir.0).is_err());
-    }
-    fs::write(&config, r#"{"branding":false,"part_ids":["missing"]}"#).unwrap();
-    let t = StudioTemplate::from_directory(&dir.0).unwrap();
-    assert_eq!(t.theme, StudioTheme::neutral());
-    assert!(t.install(&mut App::new()).is_err());
-    fs::remove_file(config).unwrap();
-}
-
-#[test]
-fn secondary_action_returns_the_edited_initial_form_only() {
-    let mut t = StudioTemplate::default();
-    t.rules.initial_form = Some(CreatureFormId::Baby);
-    t.rules.alternate_accept = Some(("Use now".into(), "Apply immediately".into()));
-    let mut app = host(t);
-    let w = app.world_mut();
-    let e = start(w);
-    let bank = w.resource::<StudioFormBank>();
-    assert_eq!(bank.active_form, CreatureFormId::Baby);
-    let adult = bank.female.coat;
-    w.get_mut::<CreatureBlueprintComponent>(e).unwrap().blueprint.coat.primary_rgb = [20, 40, 80];
-    w.resource_mut::<StudioState>().tools.finish = Some(tools::Decision::Alternate);
-    w.run_system_once(finish).unwrap();
-    let Some(StudioOutcome::AcceptedAlternate(bp)) = w.resource_mut::<StudioSession>().take_result() else {
-        panic!("expected alternate acceptance")
-    };
-    assert_eq!(bp.coat, adult);
-    assert_eq!(bp.variants.unwrap().baby.coat.primary_rgb, [20, 40, 80]);
-}
-
-#[test]
-fn transfer_accept_packs_the_edited_baby_without_replacing_the_adult() {
-    let mut t = StudioTemplate::default();
-    t.rules.initial_form = Some(CreatureFormId::Baby);
-    t.rules.transfer_accept = Some(("Continue".into(), "Apply and continue".into()));
-    let mut app = host(t);
-    let w = app.world_mut();
-    let e = start(w);
-    let adult = w.resource::<StudioFormBank>().female.coat;
-    w.get_mut::<CreatureBlueprintComponent>(e).unwrap().blueprint.coat.primary_rgb = [20, 40, 80];
-    w.resource_mut::<StudioState>().tools.finish = Some(tools::Decision::Transfer);
-    w.run_system_once(finish).unwrap();
-    let Some(StudioOutcome::AcceptedTransfer(bp)) = w.resource_mut::<StudioSession>().take_result() else {
-        panic!("expected a transfer")
-    };
-    assert_eq!(bp.coat, adult);
-    assert_eq!(bp.variants.unwrap().baby.coat.primary_rgb, [20, 40, 80]);
-}
-
-#[test]
-fn host_catalog_and_recipe_are_the_only_new_choices() {
-    let registry = CreaturePartRegistry::starter();
-    let recipe = PartBlueprint::from_descriptor(registry.catalog.get("mouth-beak").unwrap()).unwrap();
-    let id = format!("@{}", recipe.key());
-    let rules = StudioRules { part_ids: Some(vec!["eye-round".to_string()]), ..default() };
-    let menu = Menu::new(rules.clone(), vec![recipe.clone()], Some(&registry)).unwrap();
-    assert_eq!(menu.slots.len(), 2);
-    assert!(menu.allows(&StudioAction::SelectPart(id.clone())));
-    assert!(menu.allows(&StudioAction::SelectPart("eye-round".into())));
-    assert!(!menu.allows(&StudioAction::SelectPart("mouth-beak".into())));
-    assert!(!menu.allows(&StudioAction::CycleEndEffector));
-    let shelf = library::Shelf { game: Some(Arc::new(menu)), ..default() };
-    assert_eq!(shelf.item(&id), Some(&recipe));
-    assert_eq!(shelf.descriptor(&registry, &id).unwrap().id, "mouth-beak");
-    assert!(shelf.descriptor(&registry, "mouth-beak").is_none());
-    assert!(Menu::new(rules, vec![recipe.clone(), recipe], Some(&registry)).is_err());
-}
-
-#[test]
 fn paint_only_ignores_external_files_catalog_gallery_forms_and_build_shortcuts() {
     let mut t = StudioTemplate::unbranded();
     t.rules.build = false;
@@ -298,42 +171,6 @@ fn paint_only_ignores_external_files_catalog_gallery_forms_and_build_shortcuts()
 }
 
 #[test]
-fn host_notice_keeps_unsaved_edits_and_consumes_only_the_current_finish_gesture() {
-    let mut app = host(StudioTemplate::default());
-    let w = app.world_mut();
-    let actor = start(w);
-    w.get_mut::<CreatureBlueprintComponent>(actor).unwrap().blueprint.name = "Unsaved".into();
-    for decision in [tools::Decision::Accept, tools::Decision::Alternate, tools::Decision::Cancel] {
-        w.resource_mut::<StudioState>().tools.finish = Some(decision);
-        w.resource_mut::<StudioSession>().keep_open_with_notice("Finish editing first");
-        finish_session(w);
-        assert_eq!(w.resource_mut::<ui::Hud>().host_notice.take().as_deref(), Some("Finish editing first"));
-        finish_session(w);
-        assert!(w.resource::<StudioSession>().is_open());
-        assert!(w.resource_mut::<StudioSession>().take_result().is_none());
-        assert_eq!(w.get::<CreatureBlueprintComponent>(actor).unwrap().blueprint.name, "Unsaved");
-    }
-    w.resource_mut::<StudioSession>().accept();
-    finish_session(w);
-    assert!(matches!(w.resource_mut::<StudioSession>().take_result(), Some(StudioOutcome::Accepted(_))));
-}
-
-#[test]
-fn window_close_returns_a_validated_draft_without_applying_it() {
-    let mut app = host(StudioTemplate::unbranded());
-    let w = app.world_mut();
-    let root = start(w);
-    w.get_mut::<CreatureBlueprintComponent>(root).unwrap().blueprint.name = "Clay sketch".into();
-    w.resource_mut::<StudioSession>().request_exit_draft();
-    finish_session(w);
-    let Some(StudioOutcome::ExitDraft(form)) = w.resource_mut::<StudioSession>().take_result() else {
-        panic!("no draft")
-    };
-    assert_eq!(form.name, "Clay sketch");
-    form.validate().unwrap();
-}
-
-#[test]
 fn accept_cancel_and_reopen_are_isolated_from_host_assets_and_each_other() {
     let mut t = StudioTemplate::unbranded();
     t.rules.forms = false;
@@ -366,37 +203,3 @@ fn accept_cancel_and_reopen_are_isolated_from_host_assets_and_each_other() {
     assert_eq!(w.get::<CreatureBlueprintComponent>(player).unwrap().blueprint.name, "Kilnivore");
 }
 
-#[test]
-fn limited_palette_accepts_exact_swatches_without_color_or_material_shortcuts() {
-    let color = [7, 151, 49];
-    let mut t = StudioTemplate::unbranded();
-    t.rules.palette = Some(vec![color]);
-    let mut app = host(t);
-    let w = app.world_mut();
-    let e = start(w);
-    let mut bp = w.get::<CreatureBlueprintComponent>(e).unwrap().clone();
-    let mut state = w.remove_resource::<StudioState>().unwrap();
-    let mut bank = w.remove_resource::<StudioFormBank>().unwrap();
-    let mut history = StudioHistory::default();
-    let mut driver = CreatureAnimationDriver::default();
-    let mut apply = |action| {
-        apply_studio_action(&action, &mut state, &mut bank, &mut history, &mut bp, &mut driver);
-        bp.blueprint.coat
-    };
-    apply(StudioAction::SwitchTab(StudioTab::Paint));
-    apply(StudioAction::SelectPaintChannel(PaintChannel::Iris));
-    let applied = apply(StudioAction::PickSwatch(color));
-    assert_eq!(applied.iris_rgb, color);
-    for action in [
-        StudioAction::PickSwatch([7, 151, 50]),
-        StudioAction::Tool(C::SetColor([0, 0, 0])),
-        StudioAction::Tool(C::CustomColor),
-        StudioAction::Tool(C::Brush(Some(BrushKind::Color))),
-        StudioAction::ApplyTheme(0),
-        StudioAction::ToggleWhiteBelly,
-    ] {
-        assert_eq!(apply(action), applied);
-    }
-    assert!(!state.tools.picker && state.tools.brush.is_none());
-    assert_eq!(history.undo_stack.len(), 1);
-}

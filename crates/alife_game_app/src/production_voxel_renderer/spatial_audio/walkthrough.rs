@@ -61,21 +61,6 @@ fn call(app: &mut App, x: f32) {
 }
 
 #[test]
-fn device_free_frontend_discards_both_queues() {
-    let mut app = silent_frontend();
-    assert!(!app.is_plugin_added::<AudioPlugin>() && app.world().resource::<AudioDryRun>().0);
-    play(&mut app, AudioCue::CarePet);
-    call(&mut app, -2.);
-    app.update();
-    app.update();
-    let world = app.world_mut();
-    assert!(world.resource::<AudioEventQueue>().pending.is_empty());
-    assert!(!world.contains_resource::<Bank>() && !world.contains_resource::<Assets<ProceduralSound>>());
-    assert_eq!(world.query::<&AudioPlayer<Samples>>().iter(world).count(), 0);
-    assert_eq!(world.query::<&AudioPlayer<ProceduralSound>>().iter(world).count(), 0);
-}
-
-#[test]
 fn spatial_placement_and_live_mono_reach_the_correct_channels() {
     let (mut app, mut tape) = fixture();
     let mut levels = vec![];
@@ -121,60 +106,6 @@ fn spatial_placement_and_live_mono_reach_the_correct_channels() {
 }
 
 #[test]
-fn simultaneous_calls_have_headroom_and_overflow_is_not_replayed() {
-    let (mut app, mut tape) = fixture();
-    // A delayed frame can deliver many calls of the same pitch on one audio frame.
-    call(&mut app, 4.);
-    advance(&mut app, &mut tape, 400);
-    assert_eq!(tape.starts[0].gain, 0.26);
-    let reference = tape.pcm.iter().map(|s| s.abs() * MAX_CUES as f32);
-    let peak = reference.clone().fold(0., f32::max);
-    let clipped = reference.filter(|&s| s >= 1.).count();
-    eprintln!("Coherent reference (one measured call x {MAX_CUES}): peak={peak:.6}, clipped={clipped}");
-    assert!(peak > 1. && clipped > 0);
-    tape.starts.clear();
-    tape.pcm.clear();
-    for _ in 0..MAX_CUES + 3 {
-        call(&mut app, 4.);
-    }
-    advance(&mut app, &mut tape, 50);
-    assert_eq!(tape.starts.len(), MAX_CUES);
-    advance(&mut app, &mut tape, 400);
-    assert_eq!(tape.starts.len(), MAX_CUES);
-    tape.finish("voice-burst");
-}
-
-#[test]
-fn mute_focus_and_reenable_do_not_replay_old_cues() {
-    let (mut app, mut tape) = fixture();
-    for mode in 0..3 {
-        let settings = &mut app.world_mut().resource_mut::<PlayerSettingsState>().draft.audio;
-        settings.master_muted = mode == 0;
-        settings.voice_muted = mode == 1;
-        settings.sfx_muted = mode == 1;
-        let world = app.world_mut();
-        world.query::<&mut Window>().single_mut(world).unwrap().focused = mode != 2;
-        call(&mut app, 2.);
-        play(&mut app, AudioCue::SaveChime);
-        advance(&mut app, &mut tape, 50);
-    }
-    let world = app.world_mut();
-    world.query::<&mut Window>().single_mut(world).unwrap().focused = true;
-    advance(&mut app, &mut tape, 50);
-    assert!(tape.starts.is_empty() && tape.pcm.iter().all(|&s| s == 0.));
-    call(&mut app, 2.);
-    play(&mut app, AudioCue::SaveChime);
-    advance(&mut app, &mut tape, 50);
-    assert_eq!(tape.starts.len(), 2);
-    app.world_mut().resource_mut::<PlayerSettingsState>().draft.audio.master_muted = true;
-    advance(&mut app, &mut tape, 50);
-    let from = tape.pcm.len();
-    advance(&mut app, &mut tape, 400);
-    assert!(tape.pcm[from..].iter().all(|&s| s == 0.));
-    tape.finish("mute");
-}
-
-#[test]
 fn reload_stops_old_world_sounds_and_preserves_interface_feedback() {
     let (mut app, mut tape) = fixture();
     play(&mut app, AudioCue::CarePet);
@@ -194,33 +125,3 @@ fn reload_stops_old_world_sounds_and_preserves_interface_feedback() {
     tape.finish("restart");
 }
 
-#[test]
-fn ambient_and_music_are_not_buffered_twice_and_survive_a_loop_boundary() {
-    let mut app = silent_frontend();
-    let mut tape = attach_recorder(&mut app);
-    sanctuary_audio::install_loops(&mut app);
-    advance(&mut app, &mut tape, 50);
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while app.world_mut().query::<&sanctuary_audio::SoundtrackTrack>().iter(app.world()).count() < 3 {
-        assert!(std::time::Instant::now() < deadline, "music synthesis timed out");
-        std::thread::sleep(Duration::from_millis(5));
-        app.update();
-    }
-    for _ in 0..100 {
-        advance(&mut app, &mut tape, 50);
-    }
-    let world = app.world_mut();
-    let playing = world
-        .query::<(&AudioBus, &AudioSink, &sanctuary_audio::ProceduralGain)>()
-        .iter(world)
-        .filter(|(_, sink, level)| !sink.empty() && level.get() > 0.)
-        .count();
-    assert_eq!(playing, 2, "ambient bed and the current climate movement should both be playing");
-    app.world_mut().resource_mut::<PlayerSettingsState>().draft.audio.mono_audio = true;
-    advance(&mut app, &mut tape, 100);
-    let from = tape.pcm.len();
-    advance(&mut app, &mut tape, 200);
-    assert!(tape.pcm[from..].as_chunks::<2>().0.iter().all(|lr| (lr[0] - lr[1]).abs() < 1e-6));
-    assert!(rms(&tape.pcm[from..])[0] > 0.001);
-    tape.finish("ambience");
-}

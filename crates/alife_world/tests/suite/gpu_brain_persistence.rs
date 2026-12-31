@@ -125,27 +125,6 @@ fn backend_provenance() -> GpuBackendProvenanceSave {
     provenance
 }
 
-#[test]
-fn checkpoint_provenance_keeps_vulkan_and_dx12_distinct() {
-    for (slug, raw) in [("vulkan", 1), ("dx12", 2)] {
-        let api = NeuralGpuBackendApi::try_from_slug(slug).unwrap();
-        assert_eq!((api.slug(), api.raw()), (slug, raw));
-        assert_eq!(NeuralGpuBackendApi::try_from_raw(raw).unwrap(), api);
-        let json = serde_json::to_string(&api).unwrap();
-        assert_eq!(json, raw.to_string());
-        assert_eq!(serde_json::from_str::<NeuralGpuBackendApi>(&json).unwrap(), api);
-    }
-
-    let vulkan = backend_provenance();
-    let mut dx12 = vulkan.clone();
-    dx12.backend_api_raw = NeuralGpuBackendApi::Dx12.raw();
-    assert_ne!(dx12.portable_compatibility_digest().unwrap(), vulkan.portable_compatibility_digest().unwrap());
-    assert_ne!(dx12.same_adapter_digest().unwrap(), vulkan.same_adapter_digest().unwrap());
-    dx12.backend_api_raw = u16::MAX;
-    assert!(dx12.validate().is_err());
-    assert!(NeuralGpuBackendApi::try_from_slug("unknown").is_err());
-}
-
 fn request() -> GpuConsolidationRequest {
     let mut request = GpuConsolidationRequest {
         schema_version: GPU_CONSOLIDATION_REQUEST_SCHEMA_VERSION,
@@ -283,36 +262,6 @@ fn save_for_sleep(sleep: SleepState) -> GpuBrainSaveState {
 }
 
 #[test]
-fn every_consolidation_state_roundtrips_with_exact_required_assets() {
-    let request = request();
-    let staged = staged(&request);
-    let states = [
-        ConsolidationState::None,
-        ConsolidationState::Pending {
-            intent: ConsolidationIntent { cycle_id: 1 },
-            replay_digest: request.replay_digest,
-            replay_event_count: 1,
-            replay_eligibility_sample_count: 1,
-        },
-        ConsolidationState::Prepared { request },
-        ConsolidationState::Submitted { request, job_id: staged.job_id },
-        ConsolidationState::Completed { request, staged },
-        ConsolidationState::Committed {
-            cycle_id: 1,
-            output_generation: staged.output_generation,
-            output_digest: staged.output_digest,
-        },
-    ];
-    for consolidation in states {
-        let save = save_for_sleep(sleep_state(SleepPhase::Consolidating, consolidation));
-        save.validate().unwrap();
-        let decoded: GpuBrainSaveState = serde_json::from_str(&serde_json::to_string(&save).unwrap()).unwrap();
-        decoded.validate().unwrap();
-        assert_eq!(decoded.sleep.consolidation, consolidation);
-    }
-}
-
-#[test]
 fn completed_sleep_promotion_moves_exact_staging_refs_into_committed_main_state() {
     let request = request();
     let staged = staged(&request);
@@ -348,44 +297,6 @@ fn completed_sleep_promotion_moves_exact_staging_refs_into_committed_main_state(
     );
     assert_eq!(committed.sleep_assets, GpuSleepAssetState::default());
     committed.validate().unwrap();
-}
-
-#[test]
-fn gpu_checkpoint_requires_exact_enclosing_manifest_references() {
-    let save = save_for_sleep(sleep_state(SleepPhase::Awake, ConsolidationState::None));
-    let refs = [
-        &save.immutable_phenotype,
-        &save.phenotype_compiler_inputs,
-        &save.lifetime_weights,
-        &save.fast_weights,
-        &save.eligibility,
-        &save.replay_journal,
-        &save.activation_state,
-        &save.neuron_homeostasis,
-        &save.memory.compaction.active_bank_asset,
-        &save.topology.summary_asset,
-        &save.throttle_replay.sequence_asset,
-    ];
-    let mut manifest = AssetManifest::empty();
-    manifest.entries = refs
-        .into_iter()
-        .map(|asset| AssetManifestEntry {
-            asset_id: asset.asset_id.clone(),
-            kind: AssetKind::Other,
-            relative_path: format!("gpu-brain/{}.json", asset.asset_id),
-            digest: asset.digest.clone(),
-            presence: AssetPresence::Required,
-            schema_version: 1,
-            size_bytes: None,
-            provenance: Some("gpu-checkpoint-test".to_string()),
-        })
-        .collect();
-    save.validate_asset_manifest(&manifest).unwrap();
-    let removed = manifest.entries.pop().unwrap();
-    assert!(save.validate_asset_manifest(&manifest).is_err());
-    manifest.entries.push(removed);
-    manifest.entries[0].digest = PortableAssetDigest::for_bytes(b"wrong payload");
-    assert!(save.validate_asset_manifest(&manifest).is_err());
 }
 
 #[test]

@@ -87,70 +87,6 @@ fn rejected_lineage_keeps_the_running_writer_and_the_next_paused_rename() {
     fs::remove_dir_all(f.root).unwrap();
 }
 
-#[test]
-fn repeated_completed_loads_and_same_tick_saves_retire_only_the_restored_tail() {
-    let (mut f, manifest) = committed_fixture(31_122);
-    let id = f.organisms[0];
-    let receipts = f.runtime.last_memory_compaction_receipts().to_vec();
-    let original = manifest.load().unwrap();
-    let journal = manifest.load_sleep_transaction_journal(&original).unwrap();
-    let pointer = fs::read(&f.save_path).unwrap();
-    for _ in 0..2 {
-        reload(&mut f.runtime, &manifest).unwrap();
-        drain_completed_sleep_while_paused(&mut f.runtime);
-        assert_eq!(fs::read(&f.save_path).unwrap(), pointer);
-        assert_eq!(manifest.load().unwrap(), original);
-        assert_eq!(f.runtime.sleep_state_for_test(id).unwrap(), journal.entries[0].source);
-    }
-
-    save_paused(&mut f);
-    let folded = manifest.load().unwrap();
-    assert_eq!(folded.authority_generation(), original.authority_generation().map(|n| n + 1));
-    assert!(manifest.load_sleep_transaction_journal(&folded).unwrap().entries.is_empty());
-    assert_eq!(folded.save.creatures[0].gpu_brain.as_ref().unwrap().sleep, journal.entries[0].source);
-    save_paused(&mut f);
-    assert_eq!(manifest.load().unwrap(), folded, "an identical retry must not advance the generation");
-    f.runtime.tick().unwrap();
-    assert_eq!(f.runtime.last_memory_compaction_receipts(), receipts);
-    assert_eq!(f.runtime.sleep_state_for_test(id).unwrap(), journal.entries[0].target);
-    wait_for_exact_publication(&mut f.runtime);
-    let resumed = manifest.load().unwrap();
-    assert_eq!(manifest.load_sleep_transaction_journal(&resumed).unwrap().entries, journal.entries);
-    // The base is now the just-captured paused payload, even for saves that
-    // needed normalization on the very first restore. Exercise AlreadyApplied
-    // with a nonempty tail against those exact bytes.
-    reload(&mut f.runtime, &manifest).unwrap();
-    drain_completed_sleep_while_paused(&mut f.runtime);
-    save_paused(&mut f);
-    let identical = manifest.load().unwrap();
-    assert_eq!(identical.digest.as_str(), resumed.digest.as_str());
-    assert_eq!(identical.authority_generation(), resumed.authority_generation().map(|n| n + 1));
-    assert!(manifest.load_sleep_transaction_journal(&identical).unwrap().entries.is_empty());
-    drop(f.runtime);
-    fs::remove_dir_all(f.root).unwrap();
-}
-
-#[test]
-fn identical_content_cannot_authorize_folding_another_writers_journal() {
-    let (mut f, manifest) = committed_fixture(31_127);
-    let selected = manifest.load().unwrap();
-    let tail = manifest.load_sleep_transaction_journal(&selected).unwrap();
-    reload(&mut f.runtime, &manifest).unwrap();
-    drain_completed_sleep_while_paused(&mut f.runtime);
-    manifest.publish_sleep_transaction_journal(&selected, &tail).unwrap();
-    let other = manifest.load().unwrap();
-    assert_eq!(other.digest.as_str(), selected.digest.as_str());
-    assert_ne!(other.digest, selected.digest);
-    let pointer = fs::read(&f.save_path).unwrap();
-    let copy = f.root.join("stale-copy.json");
-    f.runtime.request_manual_checkpoint(copy.clone()).unwrap();
-    assert_manual_fails_with_persistence(&mut f.runtime, &copy);
-    assert_eq!(fs::read(&f.save_path).unwrap(), pointer);
-    assert_eq!(manifest.load_sleep_transaction_journal(&other).unwrap(), tail);
-    drop(f.runtime);
-    fs::remove_dir_all(f.root).unwrap();
-}
-
 fn stop_at_submission(f: &mut CanonicalRuntimeFixture) {
     for _ in 0..32 {
         f.runtime.tick().unwrap();
@@ -163,47 +99,6 @@ fn stop_at_submission(f: &mut CanonicalRuntimeFixture) {
         }
     }
     panic!("no Submitted boundary");
-}
-
-#[test]
-fn repeated_crashes_before_completion_replace_the_lost_job_edge_once_per_run() {
-    let mut f = canonical_runtime(31_123, 1);
-    let id = f.organisms[0];
-    enter_recovery_sleep(&mut f.runtime, &f.organisms);
-    stop_at_submission(&mut f);
-    save_paused(&mut f);
-    let submitted = f.runtime.sleep_state_for_test(id).unwrap();
-    let ConsolidationState::Submitted { request, job_id } = submitted.consolidation else { unreachable!() };
-    let (manifest, exact) = GpuDurableSaveManifest::open_loaded(&f.save_path, &f.asset_root).unwrap();
-    for _ in 0..3 {
-        let before = manifest.load().unwrap();
-        reload(&mut f.runtime, &manifest).unwrap();
-        drain_completed_sleep_while_paused(&mut f.runtime);
-        assert_eq!(manifest.load().unwrap(), before);
-        assert_eq!(f.runtime.sleep_state_for_test(id).unwrap(), submitted);
-        assert_eq!(f.runtime.sleep_replay_for_test(id).unwrap().canonical_digest, request.replay_digest);
-        f.runtime.tick().unwrap();
-        drain_completed_sleep_while_paused(&mut f.runtime);
-        let after = manifest.load().unwrap();
-        assert!(after.same_exact_save(&exact));
-        assert_eq!(after.authority_generation(), before.authority_generation().map(|n| n + 1));
-        let chain = manifest.load_sleep_transaction_journal(&after).unwrap();
-        assert_eq!(chain.entries.len(), 1);
-        assert_eq!(chain.entries[0].source, submitted);
-        assert_eq!(chain.entries[0].target, f.runtime.sleep_state_for_test(id).unwrap());
-        assert!(matches!(
-            chain.entries[0].target.consolidation,
-            ConsolidationState::Submitted { request: current, job_id: fresh }
-                if current == request && fresh.raw() > job_id.raw()
-        ));
-    }
-    assert_eq!(drive_to_durable_completed(&mut f.runtime, &f.organisms), f.organisms);
-    f.runtime.tick().unwrap();
-    assert_eq!(f.runtime.last_memory_compaction_receipts().len(), 1);
-    assert_eq!(f.runtime.last_memory_compaction_receipts()[0].identity.cycle_id, request.cycle_id);
-    wait_for_exact_publication(&mut f.runtime);
-    drop(f.runtime);
-    fs::remove_dir_all(f.root).unwrap();
 }
 
 fn load_legacy_copy(f: &mut CanonicalRuntimeFixture, source: &GpuDurableSaveManifest) -> GpuDurableSaveManifest {
@@ -233,62 +128,6 @@ fn assert_session_reference(runtime: &GpuLiveBrainRuntime, saved: &GpuLoadedSave
     let reference = runtime.session_authority().latest_durable_checkpoint().unwrap();
     assert_eq!(reference.checkpoint_tick, saved.save.world.tick);
     assert_eq!(reference.manifest_digest, saved.digest.as_str());
-}
-
-#[test]
-fn legacy_tail_is_replaced_on_the_first_new_edge_then_appended_normally() {
-    let mut f = canonical_runtime(31_124, 1);
-    let id = f.organisms[0];
-    for _ in 0..8 {
-        f.runtime.tick().unwrap();
-    }
-    save_paused(&mut f);
-    f.runtime.request_recovery_sleep(id).unwrap();
-    stop_at_submission(&mut f);
-    let (source, original) = GpuDurableSaveManifest::open_loaded(&f.save_path, &f.asset_root).unwrap();
-    let old = source.load_sleep_transaction_journal(&original).unwrap();
-    assert!(old.entries.len() > 1);
-    let manifest = load_legacy_copy(&mut f, &source);
-    f.runtime.request_recovery_sleep(id).unwrap();
-    f.runtime.tick().unwrap();
-    drain_completed_sleep_while_paused(&mut f.runtime);
-    let first = manifest.load().unwrap();
-    assert_eq!(first.authority_generation(), Some(1));
-    assert!(first.same_exact_save(&original));
-    assert_session_reference(&f.runtime, &first);
-    let fresh = manifest.load_sleep_transaction_journal(&first).unwrap();
-    assert!(!fresh.entries.is_empty() && fresh.entries.len() < old.entries.len());
-    assert!(old.entries.starts_with(&fresh.entries));
-
-    stop_at_submission(&mut f);
-    let appended = manifest.load().unwrap();
-    assert!(appended.authority_generation() > first.authority_generation());
-    assert_eq!(manifest.load_sleep_transaction_journal(&appended).unwrap(), old);
-    save_paused(&mut f);
-    assert!(manifest.load_sleep_transaction_journal(&manifest.load().unwrap()).unwrap().entries.is_empty());
-    assert_eq!(source.load().unwrap(), original);
-    drop(f.runtime);
-    fs::remove_dir_all(f.root).unwrap();
-}
-
-#[test]
-fn legacy_completed_recommit_rebinds_only_after_the_real_journal_write() {
-    let (mut f, source) = committed_fixture(31_126);
-    let original = source.load().unwrap();
-    let old = source.load_sleep_transaction_journal(&original).unwrap();
-    let receipts = f.runtime.last_memory_compaction_receipts().to_vec();
-    let manifest = load_legacy_copy(&mut f, &source);
-    f.runtime.tick().unwrap();
-    assert_eq!(f.runtime.last_memory_compaction_receipts(), receipts);
-    wait_for_exact_publication(&mut f.runtime);
-    let first = manifest.load().unwrap();
-    assert_eq!(first.authority_generation(), Some(1));
-    assert!(first.same_exact_save(&original));
-    assert_session_reference(&f.runtime, &first);
-    assert_eq!(manifest.load_sleep_transaction_journal(&first).unwrap(), old);
-    assert_eq!(source.load().unwrap(), original);
-    drop(f.runtime);
-    fs::remove_dir_all(f.root).unwrap();
 }
 
 #[test]

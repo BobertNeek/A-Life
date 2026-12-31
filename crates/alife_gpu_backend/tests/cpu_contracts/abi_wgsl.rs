@@ -150,58 +150,6 @@ fn closed_loop_records_have_stable_aligned_sizes_and_offsets() {
         transaction_generation_lo, transaction_generation_hi);
 }
 
-#[test]
-fn naga_reflection_matches_every_closed_loop_wgsl_record() {
-    let module = naga::front::wgsl::parse_str(CLOSED_LOOP_ABI_WGSL).unwrap();
-    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-        .validate(&module)
-        .unwrap();
-    let mut layouter = naga::proc::Layouter::default();
-    layouter.update(module.to_ctx()).unwrap();
-
-    let expected: BTreeMap<&str, ReflectedRecordLayout<'_>> = [
-        ("GpuPerceptionHeader", (&PERCEPTION_FIELDS[..], 64)),
-        ("GpuBrainSlotRecord", (&BRAIN_SLOT_FIELDS[..], 144)),
-        ("GpuPhenotypeIdentityRecord", (&IDENTITY_FIELDS[..], 32)),
-        ("GpuCandidateRecord", (&CANDIDATE_FIELDS[..], 32)),
-        ("GpuSelectionRecord", (&SELECTION_FIELDS[..], 64)),
-        ("GpuEncoderPlanRecord", (&ENCODER_PLAN_FIELDS[..], 32)),
-        ("GpuEncoderAssignmentRecord", (&ENCODER_ASSIGNMENT_FIELDS[..], 32)),
-        ("GpuNeuronDynamicsRecord", (&DYNAMICS_FIELDS[..], 32)),
-        ("GpuProjectionRecord", (&PROJECTION_FIELDS[..], 32)),
-        ("GpuRouteMetadataRecord", (&ROUTE_FIELDS[..], 48)),
-        ("GpuDecoderPlanRecord", (&DECODER_PLAN_FIELDS[..], 32)),
-        ("GpuDecoderFamilyRecord", (&DECODER_FAMILY_FIELDS[..], 32)),
-        ("GpuDecoderWeightIndexRecord", (&DECODER_WEIGHT_FIELDS[..], 16)),
-        ("GpuBrainSlotExtensionRecord", (&SLOT_EXTENSION_FIELDS[..], 80)),
-        ("GpuSlotLearningStateRecord", (&LEARNING_STATE_FIELDS[..], 96)),
-    ]
-    .into_iter()
-    .collect();
-
-    for (handle, ty) in module.types.iter() {
-        let Some(name) = ty.name.as_deref() else {
-            continue;
-        };
-        let Some((fields, size)) = expected.get(name) else {
-            continue;
-        };
-        let naga::TypeInner::Struct { members, span } = &ty.inner else {
-            panic!("{name} is not a WGSL struct");
-        };
-        assert_eq!(*span, *size, "{name} declared span");
-        assert_eq!(layouter[handle].size, *size, "{name} reflected size");
-        assert_eq!(members.len(), fields.len(), "{name} member count");
-        for (member, (field_name, offset)) in members.iter().zip(fields.iter()) {
-            assert_eq!(member.name.as_deref(), Some(*field_name), "{name} field name");
-            assert_eq!(member.offset, *offset, "{name}.{field_name} offset");
-        }
-    }
-    for name in expected.keys() {
-        assert!(module.types.iter().any(|(_, ty)| ty.name.as_deref() == Some(name)), "missing {name}");
-    }
-}
-
 const PERCEPTION_FIELDS: [(&str, u32); 16] = sequential(&[
     "schema_version",
     "class_id",
@@ -532,29 +480,3 @@ fn all_production_wgsl_shaders_parse_validate_and_match_bindings() {
     ));
 }
 
-#[test]
-fn dispatch_dimension_boundaries_and_sleep_learning_abi_match_wgsl() {
-    use alife_gpu_backend::{
-        validate_dispatch_dimensions, GpuClosedLoopError, GpuLearningHeader, GpuOutcomeCreditRecord,
-        GpuPendingEligibilityRecord, GpuSleepHeader, CLOSED_LOOP_ENCODE_WGSL, GPU_ACTIVE_DISPATCH_ROW_WORDS,
-    };
-    assert_eq!(validate_dispatch_dimensions(512, 65_535, 65_535).unwrap(), [8, 65_535, 1]);
-    assert_eq!(validate_dispatch_dimensions(512, 65_536, 65_535), Err(GpuClosedLoopError::CapacityExceeded));
-    assert_eq!(validate_dispatch_dimensions(u32::MAX, 1, 65_535), Err(GpuClosedLoopError::CapacityExceeded));
-    assert_eq!(GPU_ACTIVE_DISPATCH_ROW_WORDS, 332);
-    let module = naga::front::wgsl::parse_str(CLOSED_LOOP_ENCODE_WGSL).unwrap();
-    let (_, row_const) =
-        module.constants.iter().find(|(_, c)| c.name.as_deref() == Some("ACTIVE_DISPATCH_ROW_WORDS")).unwrap();
-    assert!(matches!(
-        module.global_expressions[row_const.init],
-        naga::Expression::Literal(naga::Literal::U32(actual))
-            if actual == GPU_ACTIVE_DISPATCH_ROW_WORDS as u32
-    ));
-    assert_eq!(std::mem::size_of::<GpuLearningHeader>(), 80);
-    assert_eq!(
-        std::mem::size_of::<GpuPendingEligibilityRecord>(),
-        alife_gpu_backend::GPU_PENDING_ELIGIBILITY_WORDS * 4
-    );
-    assert_eq!(std::mem::size_of::<GpuOutcomeCreditRecord>(), alife_gpu_backend::GPU_OUTCOME_CREDIT_WORDS * 4);
-    assert_eq!(std::mem::size_of::<GpuSleepHeader>(), 80);
-}

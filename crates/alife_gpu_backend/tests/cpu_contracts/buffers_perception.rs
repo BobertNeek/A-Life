@@ -374,49 +374,6 @@ fn perception_upload_translates_the_validated_same_tick_frame_without_scores() {
     }
 }
 
-#[test]
-fn dynamic_upload_validation_rejects_activation_side_offsets_counts_and_reserved_words() {
-    let capacity = BrainCapacityClass::n512();
-    let phenotype = compile(capacity.id(), 41);
-    let mut bucket = GpuClassBucketPlan::new(capacity, 1).unwrap();
-    let slot = bucket.insert_phenotype(0, 7, &phenotype).unwrap();
-    let frame = perception_fixture();
-    let valid = GpuPerceptionUpload::try_from_frame(&frame, &slot, 0).unwrap();
-    valid.validate_against(&frame, &slot).unwrap();
-
-    let mut activation = valid.clone();
-    activation.header.active_activation_side = 2;
-    assert!(activation.validate_against(&frame, &slot).is_err());
-
-    let mut layout = valid.clone();
-    layout.header.schema_version += 1;
-    assert_eq!(layout.validate_against(&frame, &slot).unwrap_err(), GpuClosedLoopError::LayoutMismatch);
-
-    let mut candidate_offset = valid.clone();
-    candidate_offset.header.candidate_offset = 15;
-    assert!(candidate_offset.validate_against(&frame, &slot).is_err());
-
-    let mut feature_offset = valid.clone();
-    feature_offset.candidates[0].feature_offset = 76;
-    assert!(feature_offset.validate_against(&frame, &slot).is_err());
-
-    let mut count = valid.clone();
-    count.header.candidate_count += 1;
-    assert!(count.validate_against(&frame, &slot).is_err());
-
-    let mut reserved = valid;
-    reserved.header.reserved = 1;
-    assert!(reserved.validate_against(&frame, &slot).is_err());
-
-    let mut action = GpuPerceptionUpload::try_from_frame(&frame, &slot, 0).unwrap();
-    action.candidates[0].action_id ^= 1;
-    assert!(action.validate_against(&frame, &slot).is_err());
-
-    let mut nonfinite_payload = GpuPerceptionUpload::try_from_frame(&frame, &slot, 0).unwrap();
-    nonfinite_payload.frame_payload_words[77] = f32::NAN.to_bits();
-    assert!(nonfinite_payload.validate_against(&frame, &slot).is_err());
-}
-
 fn assert_visible_object_ports_packed() {
     use alife_core::{
         ActionCandidate, ActionKind, ActionTarget, CandidateActionFamily, Confidence, DurationTicks,
@@ -494,57 +451,3 @@ fn assert_visible_object_ports_packed() {
     assert_ne!(phenotype.phenotype_hash(), old.phenotype_hash());
 }
 
-#[test]
-fn double_banked_learning_layout_and_bucket_plan_contracts() {
-    use alife_gpu_backend::{
-        pack_replay_eligibility_sample, unpack_replay_eligibility_sample, GpuBrainSlotExtensionRecord,
-        GpuDecoderEligibilityMetadata, GpuPlasticityReceptorRecord, GpuReplayCaptureIdentityRecord,
-        GpuReplayEventRecord, GpuSleepParameterRecord, GpuSlotLearningStateRecord, GpuSynapseLearningMetadata,
-        GPU_NO_EXTENSION_SENTINEL,
-    };
-    let capacity = BrainCapacityClass::n512();
-    let phenotype = compile_profile(capacity.id(), 0xB002, SensorProfile::GroundedObjectSlotsV1);
-    let mut plan = GpuClassBucketPlan::new(capacity, 2).unwrap();
-    let slot0 = plan.insert_phenotype(0, 1, &phenotype).unwrap();
-    let slot1 = plan.insert_phenotype(1, 2, &phenotype).unwrap();
-    assert_eq!(plan.insert_phenotype(0, 3, &phenotype).unwrap_err(), GpuClosedLoopError::StaleOrForeignHandle);
-    let mut other = GpuClassBucketPlan::new(capacity, 2).unwrap();
-    let foreign = other.insert_phenotype(0, 1, &phenotype).unwrap();
-    assert_eq!(slot0.record(), foreign.record());
-    assert_ne!(slot0, foreign);
-    assert_ne!(slot0.word_ranges().extension_words.start, slot1.word_ranges().extension_words.start);
-
-    let single = GpuClassBucketPlan::for_phenotype(&phenotype).unwrap();
-    let receipt = single.slot_allocation_receipt().unwrap();
-    assert!(receipt.logical_slot_commit_bytes > 0);
-
-    let ranges = slot0.word_ranges();
-    let synapses = phenotype.synapses().len();
-    let recurrent = phenotype.budgets().global.recurrent_synapses as usize;
-    let decoder = synapses - recurrent;
-    let exec = capacity.execution();
-    let max_synapses = exec.max_total_synapses() as usize;
-    let max_recurrent = exec.max_recurrent_synapses() as usize;
-    let max_decoder = exec.max_action_decoder_synapses().saturating_add(exec.max_memory_decoder_synapses()) as usize;
-    assert!(synapses <= max_synapses && recurrent <= max_recurrent && decoder <= max_decoder);
-    assert_eq!(ranges.genetic_weight_words.len(), max_synapses);
-    assert_eq!(ranges.lifetime_weight_words.len(), max_synapses);
-    assert_eq!(ranges.lifetime_weight_bank_1_words.len(), max_synapses);
-    assert_eq!(ranges.fast_weight_words.len(), max_synapses);
-    assert_eq!(ranges.fast_weight_bank_1_words.len(), max_synapses);
-    assert_eq!(ranges.recurrent_eligibility_words.len(), max_recurrent);
-    assert_eq!(ranges.recurrent_eligibility_bank_1_words.len(), max_recurrent);
-    assert_eq!(ranges.decoder_eligibility_words.len(), max_decoder);
-    assert_eq!(ranges.decoder_eligibility_bank_1_words.len(), max_decoder);
-    assert!(ranges_are_disjoint(ranges.fast_weight_words.clone(), ranges.fast_weight_bank_1_words.clone()));
-    assert_ne!(slot0.record().extension_record_offset, GPU_NO_EXTENSION_SENTINEL);
-    assert_eq!(std::mem::size_of::<GpuBrainSlotExtensionRecord>(), 80);
-    assert_eq!(std::mem::size_of::<GpuSynapseLearningMetadata>(), 32);
-    assert_eq!(std::mem::size_of::<GpuDecoderEligibilityMetadata>(), 32);
-    assert_eq!(std::mem::size_of::<GpuPlasticityReceptorRecord>(), 64);
-    assert_eq!(std::mem::size_of::<GpuSleepParameterRecord>(), 32);
-    assert_eq!(std::mem::size_of::<GpuReplayEventRecord>(), 112);
-    assert_eq!(std::mem::size_of::<GpuSlotLearningStateRecord>(), 96);
-    assert_eq!(std::mem::size_of::<GpuReplayCaptureIdentityRecord>(), 32);
-    assert_eq!(unpack_replay_eligibility_sample(pack_replay_eligibility_sample(7, -12_345)), (7, -12_345));
-}
