@@ -18,25 +18,25 @@ fn validate_bounded_lanes(values: &[f32; NEUROMODULATORY_LANE_COUNT], bound: f32
     crate::reject_if(values.iter().any(|v| !(-bound..=bound).contains(v)), ContractError::ScalarOutOfRange)
 }
 
-/// Bounded biological and predictive evidence. No lane is a finished reward.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct NeuromodulatoryFrame {
-    lanes: [f32; NEUROMODULATORY_LANE_COUNT],
+validated_record! {
+    /// The certified replay journal stores all eight authoritative lanes under `frame`.
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+    pub struct NeuromodulatoryFrame {
+        #[serde(rename = "frame")]
+        lanes: [f32; NEUROMODULATORY_LANE_COUNT],
+    } => validate
 }
 
 impl NeuromodulatoryFrame {
     pub fn try_new(lanes: [f32; NEUROMODULATORY_LANE_COUNT]) -> ContractResult<Self> {
-        validate_bounded_lanes(&lanes, 1.0)?;
-        Ok(Self { lanes })
+        let frame = Self { lanes };
+        frame.validate()?;
+        Ok(frame)
+    }
+    fn validate(&self) -> ContractResult<()> {
+        validate_bounded_lanes(&self.lanes, 1.0)
     }
     ref_getters! { lanes: &[f32; NEUROMODULATORY_LANE_COUNT] }
-}
-
-impl<'de> Deserialize<'de> for NeuromodulatoryFrame {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::try_new(<[f32; NEUROMODULATORY_LANE_COUNT]>::deserialize(deserializer)?).map_err(D::Error::custom)
-    }
 }
 
 /// Heritable local projection from the shared lane frame into one third factor.

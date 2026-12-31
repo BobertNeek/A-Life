@@ -6,6 +6,17 @@ use alife_core::*;
 const ORGANISM: OrganismId = OrganismId(7);
 const PHENOTYPE: PhenotypeHash = PhenotypeHash([11, 22, 33, 44]);
 
+#[test]
+fn replay_preserves_the_named_eight_lane_frame() {
+    let lanes = [0.25_f32, 0., -0.5, 0., 0., 0., 0., 0.125];
+    let sample = serde_json::json!({"prediction_residual": 0.25, "frame": lanes});
+    let frame: NeuromodulatoryFrame = serde_json::from_value(sample).unwrap();
+    assert_eq!(frame.lanes(), &lanes);
+    assert_eq!(serde_json::to_value(frame).unwrap(), serde_json::json!({"frame": lanes}));
+    let invalid = serde_json::json!({"frame": [0, 0, 0, 0, 0, 0, 0, 2]});
+    assert!(serde_json::from_value::<NeuromodulatoryFrame>(invalid).is_err());
+}
+
 fn sealed_neural_patch(
     seq: ExperienceSequenceId,
     reward: f32,
