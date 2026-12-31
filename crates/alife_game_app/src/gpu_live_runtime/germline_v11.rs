@@ -60,8 +60,4 @@ impl GpuLiveBrainRuntime {
     pub fn live_world(&self) -> &HeadlessWorld {
         &self.world
     }
-
-    pub fn disable_semantic_prior(&mut self) {
-        self.semantic_prior = None;
-    }
 }

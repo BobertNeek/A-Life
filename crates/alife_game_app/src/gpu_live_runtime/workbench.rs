@@ -89,10 +89,9 @@ impl GpuLiveBrainRuntime {
         let raw = actor.raw();
         let handle = *self.handles.get(&raw).ok_or("GPU handle missing")?;
         let gpu = self.backend.capture_portable_typed_cut_from_production(handle, self.world.tick())?;
-        let private_prior_resume = self.semantic_prior.as_ref().map(|p| p.snapshot(raw)).transpose()?.flatten();
         Ok((
             WorkbenchRoom {
-                private_prior_resume,
+                private_prior_resume: None,
                 biochemical_atp: false,
                 world: self.world.clone(),
                 actor,
@@ -914,13 +913,6 @@ pub(crate) fn preflight_workbench_restore(
     )?;
     ResidentNeuralReceptors::compile(&authority.phenotype)?;
     GpuSleepScheduler::restore(sleep_consolidation_config_for(&checked.phenotype)?, checked.exact.sleep_state)?;
-    if let Some(bytes) = &checked.exact.private_semantic_prior {
-        semantic_prior::RuntimeSemanticPrior::disabled_dormant().restore_life_preserving_disabled(
-            brain.organism_id.raw(),
-            world.tick().raw(),
-            bytes,
-        )?;
-    }
     world.restore_tracked_object_states(vec![brain.tracked_objects.clone()])?;
     Ok(())
 }

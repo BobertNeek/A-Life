@@ -1363,9 +1363,6 @@ fn run_gpu_cohort(
         format!("generational-cohort-{}", config.seed),
         alife_core::ArchiveLearnedCapturePolicy::GeneticOnly,
     )?;
-    if std::env::var_os("ALIFE_SLM_PRIOR_BACKEND").is_none() {
-        runtime.disable_semantic_prior();
-    }
     let hardware = serde_json::to_value(runtime.live_hardware_receipt())?;
 
     // Sleep transitions need a journal publisher even in a disposable evaluation.

@@ -28,7 +28,6 @@ mod performance_accounting;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod rest_onset_tests;
 mod restore_reconciliation;
-pub(crate) mod semantic_prior;
 #[cfg(all(test, feature = "gpu-tests"))]
 mod sleep_atomicity_tests;
 #[cfg(test)]
@@ -41,7 +40,6 @@ use cpu_preparation::{
     preparation_worker_count, prepare_cpu_rows, CapturedCpuPreparation, CapturedLivePreparation, CpuPreparationJob,
     CpuPreparationOutcome,
 };
-pub use semantic_prior::SemanticPriorMetrics;
 
 use appearance::CreatureAppearanceCache;
 use durability_hold::{
@@ -4110,7 +4108,6 @@ pub struct GpuLiveBrainRuntime {
     audited_cognition: bool,
     #[cfg(feature = "hot-reload")]
     next_shader_poll: Option<Instant>,
-    semantic_prior: Option<semantic_prior::RuntimeSemanticPrior>,
     #[cfg(feature = "hot-weight-workbench")]
     training: LiveTraining,
     // Retained in ordinary gameplay saves without enabling the training sampler.
@@ -6109,53 +6106,6 @@ impl GpuLiveBrainRuntime {
             .find(|evidence| evidence.matches_patch(patch))
     }
 
-    /// Explicit lessons attempt hints rather than the training dropout ablation.
-    #[cfg(feature = "hot-weight-workbench")]
-    pub(crate) fn require_foundation_rich_information(&mut self) -> Result<(), GameAppShellError> {
-        if !self.sensor_profile.uses_terrain_vision_v1_layout() {
-            return Err(GameAppShellError::InvalidProductionFrontend {
-                message: "rich-information lesson requires grounded natural senses".into(),
-            });
-        }
-        if let Some(prior) = self.semantic_prior.as_mut() {
-            prior.require_rich_information();
-        }
-        Ok(())
-    }
-
-    /// Read the bank identity without initializing a GPU or provider.
-    #[cfg(feature = "hot-weight-workbench")]
-    pub fn semantic_prior_context_contract() -> String {
-        semantic_prior::context_contract()
-    }
-
-    /// Setup-only priming for max-speed collection. No world tick, neural
-    /// dispatch or learned state advances while the provider prepares a hint.
-    #[cfg(feature = "hot-weight-workbench")]
-    pub(crate) fn prime_foundation_semantic_prior(&mut self) -> Result<(), GameAppShellError> {
-        let Some(prior) = self.semantic_prior.as_mut() else {
-            return Ok(());
-        };
-        let Some((&raw, resident)) = self.residents.iter().next() else {
-            return Ok(());
-        };
-        let index = self.world.build_perception_batch_index()?;
-        let draft = self.world.perception_frame_draft_indexed(
-            OrganismId(raw),
-            self.world.tick(),
-            self.sensor_profile,
-            resident.homeostasis,
-            &index,
-        )?;
-        let sequence = ExperienceSequenceId(resident.next_sequence);
-        prior.prime_with_receipt(draft, sequence)?;
-        Ok(())
-    }
-
-    pub fn semantic_prior_metrics(&self) -> Option<&SemanticPriorMetrics> {
-        self.semantic_prior.as_ref().map(|prior| &prior.metrics)
-    }
-
     #[cfg(feature = "hot-weight-workbench")]
     pub(crate) fn capture_foundation_recall_sources(&mut self, enabled: bool) {
         self.training.capture_recall_sources = enabled;
@@ -6349,30 +6299,10 @@ impl GpuLiveBrainRuntime {
         let consumer = GpuSessionConsumerKind::Gameplay;
         #[cfg(feature = "hot-weight-workbench")]
         let consumer = if options.training_sampling.is_some() { GpuSessionConsumerKind::Training } else { consumer };
-        #[cfg(feature = "hot-weight-workbench")]
-        let dormant = options.force_dormant_prior;
-        #[cfg(not(feature = "hot-weight-workbench"))]
-        let dormant = false;
-        let semantic_prior = if dormant {
-            #[cfg(feature = "hot-weight-workbench")]
-            {
-                Some(semantic_prior::RuntimeSemanticPrior::disabled_dormant())
-            }
-            #[cfg(not(feature = "hot-weight-workbench"))]
-            {
-                unreachable!()
-            }
-        } else {
-            semantic_prior::RuntimeSemanticPrior::from_environment(
-                deterministic_seed,
-                consumer == GpuSessionConsumerKind::Training,
-            )?
-        };
         let runtime = Self {
             audited_cognition: options.audited_cognition,
             #[cfg(feature = "hot-reload")]
             next_shader_poll: (consumer == GpuSessionConsumerKind::Gameplay).then(Instant::now),
-            semantic_prior,
             #[cfg(feature = "hot-weight-workbench")]
             training: LiveTraining { sampling: options.training_sampling, ..Default::default() },
             training_sampling_resume: BTreeMap::new(),
@@ -6730,15 +6660,6 @@ impl GpuLiveBrainRuntime {
                     sleep_consolidation_config_for(&restored.phenotype)?,
                     exact_cognitive_state.sleep_state,
                 )?;
-                if let (Some(prior), Some(bytes)) =
-                    (&mut runtime.semantic_prior, &exact_cognitive_state.private_semantic_prior)
-                {
-                    if options.preserve_disabled_prior_resume {
-                        prior.restore_life_preserving_disabled(organism_id.raw(), world_tick.raw(), bytes)?;
-                    } else {
-                        prior.restore_life(organism_id.raw(), world_tick.raw(), bytes)?;
-                    }
-                }
                 runtime
                     .restore_private_training_sampling(organism_id, &exact_cognitive_state.private_training_sampling)?;
                 let ExactCognitiveCheckpointState {
@@ -6915,8 +6836,6 @@ impl GpuLiveBrainRuntime {
                         prefix_states.push(state);
                         prefix_prepared.push(prepared);
                     }
-                    let semantic_prior = &mut runtime.semantic_prior;
-                    let preserve_disabled_prior_resume = options.preserve_disabled_prior_resume;
                     let installed = restore.install_prepared_exact_brains_batch_with_precommit(
                         &mut runtime.backend,
                         &prefix_states,
@@ -7047,17 +6966,6 @@ impl GpuLiveBrainRuntime {
                                 .collect()
                         },
                         |_index, pre| {
-                            if let (Some(prior), Some(bytes)) = (semantic_prior.as_mut(), &pre.private_semantic_prior) {
-                                if preserve_disabled_prior_resume {
-                                    prior.restore_life_preserving_disabled(
-                                        pre.organism_id.raw(),
-                                        world_tick.raw(),
-                                        bytes,
-                                    )?;
-                                } else {
-                                    prior.restore_life(pre.organism_id.raw(), world_tick.raw(), bytes)?;
-                                }
-                            }
                             pre.finalized = Some(pre.post_prior.take().expect("batch post-prior assets checked once")?);
                             Ok(())
                         },
@@ -7338,8 +7246,6 @@ impl GpuLiveBrainRuntime {
         checkpoint_tick: Tick,
     ) -> Result<ExactCognitiveHostSnapshotV1, GameAppShellError> {
         let mut host = Self::exact_cognitive_host_snapshot(organism_id, resident, checkpoint_tick)?;
-        host.private_semantic_prior =
-            self.semantic_prior.as_ref().map(|p| p.snapshot(organism_id.raw())).transpose()?.flatten();
         host.private_training_sampling = self.private_training_sampling_for_checkpoint(organism_id)?;
         Ok(host)
     }

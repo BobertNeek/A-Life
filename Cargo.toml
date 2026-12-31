@@ -28,7 +28,6 @@ thiserror = "2.0.18"
 # renderer and neural checkpoints do not use OpenGL ES.
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl", "webgpu"] }
 naga = { version = "30", features = ["wgsl-in"] }
-rusqlite = { version = "0.41.0", features = ["bundled", "fallible_uint"] }
 zstd = "0.13.5"
 
 # Tests inherit dev so builds and tests can reuse the same compiled dependencies.
@@ -71,12 +70,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.zstd-sys]
-opt-level = 2
-
-[profile.dev.package.rusqlite]
-opt-level = 2
-
-[profile.dev.package.libsqlite3-sys]
 opt-level = 2
 
 [profile.dev.package.image]

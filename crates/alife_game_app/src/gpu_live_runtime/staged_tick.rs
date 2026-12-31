@@ -53,9 +53,6 @@ impl GpuLiveBrainRuntime {
         #[cfg(feature = "hot-weight-workbench")]
         self.training.recent_activity.retain(|id, _| self.handles.contains_key(id));
         self.reconcile_population()?;
-        if let Some(prior) = self.semantic_prior.as_mut() {
-            prior.retain_lives(&self.handles);
-        }
         self.retain_live_last_sealed_patches();
         // Restored history can be shared with rollback and checkpoint workers until a retirement or sleep commit.
         let live = |p: &ExperiencePatch| self.handles.contains_key(&p.header().organism_id.raw());
@@ -486,11 +483,6 @@ impl GpuLiveBrainRuntime {
                         &perception_index,
                     )?
                 };
-                let draft = if let Some(prior) = self.semantic_prior.as_mut() {
-                    prior.prepare(draft, ExperienceSequenceId(resident.next_sequence))?
-                } else {
-                    draft
-                };
                 let alias_evidence =
                     alife_runtime::canonical_preparation::bound_alias_evidence(&draft, &resident.language_grounding);
                 Ok(CapturedLivePreparation {
@@ -597,16 +589,6 @@ impl GpuLiveBrainRuntime {
                     Ok((staged, neural_receptors, receptor_effects)) => {
                         let (draft, candidate_binding) = self.world.commit_staged_perception_draft(staged);
                         let resident = self.residents.get(&raw).ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-                        let draft = match self.semantic_prior.as_mut() {
-                            Some(prior) => match prior.prepare(draft, ExperienceSequenceId(resident.next_sequence)) {
-                                Ok(d) => d,
-                                Err(error) => {
-                                    collection.record_failure(self, raw, "grounded draft", error);
-                                    continue;
-                                }
-                            },
-                            None => draft,
-                        };
                         let alias_evidence = alife_runtime::canonical_preparation::bound_alias_evidence(
                             &draft,
                             &resident.language_grounding,
@@ -845,23 +827,6 @@ impl GpuLiveBrainRuntime {
                         gpu_tick.frame_digest,
                         upload.cognitive_records().to_vec(),
                     ));
-                }
-            }
-            if let Some(prior) = self.semantic_prior.as_mut() {
-                for ((p, _), gt) in batch.iter().zip(&gpu_ticks) {
-                    if gt.frame_digest != p.frame.frame_digest() || gt.base_digest != p.frame.base_digest() {
-                        return Err(ScaffoldContractError::InvalidDecisionEvidence.into());
-                    }
-                    let res = self
-                        .residents
-                        .get(&p.frame.organism_id().raw())
-                        .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-                    prior.record_encoded_decision_input(
-                        &p.frame,
-                        res.next_sequence,
-                        gt.dispatch_generation,
-                        &res.phenotype,
-                    );
                 }
             }
             let rows = batch.into_iter().zip(gpu_ticks);
