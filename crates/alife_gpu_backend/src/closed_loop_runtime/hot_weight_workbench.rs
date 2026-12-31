@@ -1199,7 +1199,7 @@ impl GpuClosedLoopBackend {
         }
         self.workbench_pressure = Some(pressure);
         let start = std::time::Instant::now();
-        let result = self.tick_inputs_with_selector_diagnostic_capture(&inputs, None, None, Some(&sampling));
+        let result = self.tick_inputs_batch(&inputs, Some(&sampling));
         self.workbench_pressure = None;
         let ticks = result.map_err(|e| self.workbench_error(e))?;
         let mut results = Vec::with_capacity(ticks.len());

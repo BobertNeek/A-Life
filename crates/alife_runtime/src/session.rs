@@ -1,7 +1,7 @@
 use std::ops::{Deref, DerefMut};
 
 use alife_core::{BrainPhenotype, OrganismId, ScaffoldContractError, Tick};
-use alife_gpu_backend::{GpuBrainHandle, GpuClosedLoopBackend, GpuCuratedResidencyCohort, GpuCuratedResidencyOutcome};
+use alife_gpu_backend::{GpuBrainHandle, GpuClosedLoopBackend};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GpuSessionConsumerKind {
@@ -212,18 +212,6 @@ impl GpuAuthoritativeSession {
     #[cfg(feature = "gpu-tests")]
     pub fn force_admission_failures_for_test(&mut self, failure_count: u8) {
         self.forced_admission_failures_remaining = failure_count;
-    }
-
-    pub fn replace_curated_cohort(&mut self, cohort: &GpuCuratedResidencyCohort) -> GpuCuratedResidencyOutcome {
-        if let Err(error) = self.ensure_neural_actions_available() {
-            self.fail_stop(GpuSessionFailStopCause::DeviceLost);
-            return GpuCuratedResidencyOutcome::Unknown { error, fail_stop: true };
-        }
-        let result = self.backend.replace_curated_cohort(cohort);
-        if matches!(result, GpuCuratedResidencyOutcome::Unknown { .. }) {
-            self.fail_stop(GpuSessionFailStopCause::DeviceLost);
-        }
-        result
     }
 }
 

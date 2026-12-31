@@ -3,31 +3,24 @@
 use super::*;
 
 impl GpuClosedLoopBackend {
-    pub(super) fn tick_inputs_with_selector_diagnostic_capture(
+    pub(super) fn tick_inputs_batch(
         &mut self,
         batch: &[GpuRuntimeTickInput<'_>],
-        selector_diagnostic_candidate_indices: Option<&[u16]>,
-        mut selector_diagnostic_error_capture: Option<&mut SelectorDiagnosticErrorCapture>,
         #[cfg(feature = "training-rollout")] sampling: Option<&[crate::GpuTrainingSamplingConfig]>,
     ) -> Result<Vec<GpuClosedLoopTick>, ScaffoldContractError> {
-        #[cfg(feature = "gpu-tests")]
-        let logits_only = selector_diagnostic_error_capture.as_ref().is_some_and(|capture| capture.logits_only);
-        #[cfg(not(feature = "gpu-tests"))]
-        let logits_only = false;
-        let capture_selector_diagnostics = selector_diagnostic_candidate_indices.is_some();
         #[cfg(feature = "training-rollout")]
         if let Some(configs) = sampling {
-            if selector_diagnostic_candidate_indices.is_some()
-                || configs.len() != batch.len()
+            if configs.len() != batch.len()
                 || configs.iter().any(|c| c.validate().is_err())
                 || batch.iter().any(|input| input.frame.candidates().len() > 32)
             {
                 return Err(ScaffoldContractError::InvalidDecisionEvidence);
             }
         }
-        let capture_logits = capture_selector_diagnostics;
         #[cfg(feature = "training-rollout")]
-        let capture_logits = capture_logits || sampling.is_some();
+        let capture_logits = sampling.is_some();
+        #[cfg(not(feature = "training-rollout"))]
+        let capture_logits = false;
         self.ensure_ready()?;
         if batch.is_empty() {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
@@ -82,8 +75,6 @@ impl GpuClosedLoopBackend {
             grouped.entry((handle.class_id.raw(), chunk_index)).or_default().push(index);
         }
 
-        // Preserve the existing whole-batch identity/error precedence, then reject
-        // missing organism chemistry before consuming pressure or dispatch state.
         if batch.iter().any(|input| input.memory_upload.is_none_or(|upload| upload.neural_receptor_effects.is_none())) {
             return Err(ScaffoldContractError::InvalidPerceptionFrame);
         }
@@ -227,65 +218,23 @@ impl GpuClosedLoopBackend {
 
         for index in 0..dispatches.len() {
             let class_id = dispatches[index].class_id;
+            let chunk_index = dispatches[index].chunk_index;
             let prepared = dispatches[index].prepared.take().expect("prepared exactly once");
             let result = self
                 .class_buckets
                 .get_mut(&class_id)
-                .and_then(|pool| pool.chunks.get_mut(dispatches[index].chunk_index))
+                .and_then(|pool| pool.chunks.get_mut(chunk_index))
                 .expect("preflight bucket exists")
                 .pipelines
                 .begin_prepared_batch(prepared);
             match result {
-                Ok(mut active) => {
-                    if capture_selector_diagnostics && !logits_only {
-                        let capacity = self
-                            .class_buckets
-                            .get(&class_id)
-                            .and_then(|pool| pool.chunks.get(dispatches[index].chunk_index))
-                            .expect("preflight bucket exists")
-                            .buffers
-                            .frame_payload_capacity_words();
-                        let enable_result = active.enable_selector_diagnostics(
-                            class_id,
-                            dispatches[index].chunk_index,
-                            selector_diagnostic_candidate_indices.expect("capture flag follows requested candidates"),
-                            capacity,
-                        );
-                        if let Err(error) = enable_result {
-                            let translated_error = translate_selector_diagnostic_enable_error(error);
-                            if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                                capture.enable_error = Some(translated_error);
-                            }
-                            if let Some(receipt) = error.receipt() {
-                                eprintln!("gpu_selector_diagnostic_error_receipt: {receipt}");
-                            }
-                            let _ = self
-                                .class_buckets
-                                .get_mut(&class_id)
-                                .and_then(|pool| pool.chunks.get_mut(dispatches[index].chunk_index))
-                                .expect("preflight bucket exists")
-                                .pipelines
-                                .abandon_unsubmitted_batch(active);
-                            for prior in &mut dispatches[..index] {
-                                if let Some(active) = prior.batch.take() {
-                                    let _ = self
-                                        .class_buckets
-                                        .get_mut(&prior.class_id)
-                                        .and_then(|pool| pool.chunks.get_mut(prior.chunk_index))
-                                        .expect("prior bucket exists")
-                                        .pipelines
-                                        .abandon_unsubmitted_batch(active);
-                                }
-                            }
-                            return Err(map_gpu_contract_error(error.gpu_error()));
-                        }
-                    }
+                Ok(#[allow(unused_mut)] mut active) => {
                     #[cfg(feature = "training-rollout")]
                     if let Some(configs) = sampling {
                         let capacity = self
                             .class_buckets
                             .get(&class_id)
-                            .and_then(|pool| pool.chunks.get(dispatches[index].chunk_index))
+                            .and_then(|pool| pool.chunks.get(chunk_index))
                             .expect("preflight bucket exists")
                             .buffers
                             .frame_payload_capacity_words();
@@ -295,7 +244,7 @@ impl GpuClosedLoopBackend {
                             let _ = self
                                 .class_buckets
                                 .get_mut(&class_id)
-                                .and_then(|pool| pool.chunks.get_mut(dispatches[index].chunk_index))
+                                .and_then(|pool| pool.chunks.get_mut(chunk_index))
                                 .expect("preflight bucket exists")
                                 .pipelines
                                 .abandon_unsubmitted_batch(active);
@@ -303,51 +252,26 @@ impl GpuClosedLoopBackend {
                             return Err(map_gpu_contract_error(error));
                         }
                     }
-                    dispatches[index].batch = Some(active)
+                    dispatches[index].batch = Some(active);
                 }
                 Err(error) => {
-                    for prior in &mut dispatches[..index] {
-                        if let Some(active) = prior.batch.take() {
-                            let _ = self
-                                .class_buckets
-                                .get_mut(&prior.class_id)
-                                .and_then(|pool| pool.chunks.get_mut(prior.chunk_index))
-                                .expect("prior bucket exists")
-                                .pipelines
-                                .abandon_unsubmitted_batch(active);
-                        }
-                    }
+                    self.cleanup_unsubmitted_dispatches(&mut dispatches);
                     return Err(map_gpu_contract_error(error));
                 }
             }
         }
 
-        if capture_selector_diagnostics {
-            if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                capture.enable_completed = true;
-            }
-        }
-
         if capture_logits {
-            for index in 0..dispatches.len() {
-                let dispatch = &mut dispatches[index];
-                let bytes = dispatch.batch.as_ref().expect("begun batch").selector_diagnostic_bytes();
-                let bytes = match bytes {
+            for dispatch in &mut dispatches {
+                let bytes = match dispatch.batch.as_ref().expect("begun batch").selector_diagnostic_bytes() {
                     Ok(bytes) => bytes,
                     Err(error) => {
-                        if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                            capture.later_stage_receipt = GpuRuntimeSelectorDiagnosticFailureReceipt::from_gpu_error(
-                                error,
-                                dispatch.class_id,
-                                dispatch.chunk_index,
-                            );
-                        }
                         self.cleanup_unsubmitted_dispatches(&mut dispatches);
                         return Err(map_gpu_contract_error(error));
                     }
                 };
                 dispatch.selector_readback = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("closed-loop-selector-diagnostic-readback"),
+                    label: Some("closed-loop-logit-readback"),
                     size: bytes,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
@@ -355,11 +279,7 @@ impl GpuClosedLoopBackend {
             }
         }
 
-        for index in 0..dispatches.len() {
-            if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::WriteStagedUploads);
-            }
-            let dispatch = &dispatches[index];
+        for dispatch in &dispatches {
             let bucket = self
                 .class_buckets
                 .get(&dispatch.class_id)
@@ -389,11 +309,7 @@ impl GpuClosedLoopBackend {
                 }),
             });
         }
-        for index in 0..dispatches.len() {
-            if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::RecordDispatch);
-            }
-            let dispatch = &mut dispatches[index];
+        for dispatch in &mut dispatches {
             let bucket = self
                 .class_buckets
                 .get_mut(&dispatch.class_id)
@@ -441,23 +357,9 @@ impl GpuClosedLoopBackend {
             0,
             GPU_TIMESTAMP_READBACK_BYTES,
         );
-        // Passive lab copies follow the last compute pass and its timestamps.
-        #[cfg(feature = "gpu-tests")]
-        let mut memory = selector_diagnostic_error_capture.as_deref_mut().and_then(|c| c.memory.as_mut());
-        #[cfg(feature = "gpu-tests")]
-        if let Some(probe) = memory.as_deref_mut() {
-            probe.record(self, &mut encoder, batch, &dispatches);
-        }
         let command_buffer = encoder.finish();
-        #[cfg(feature = "gpu-tests")]
-        if let Some(probe) = memory {
-            probe.register(&command_buffer);
-        }
-        for index in 0..dispatches.len() {
-            if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::RegisterCompactMapping);
-            }
-            let dispatch = &mut dispatches[index];
+
+        for dispatch in &mut dispatches {
             let bucket = self
                 .class_buckets
                 .get(&dispatch.class_id)
@@ -475,9 +377,6 @@ impl GpuClosedLoopBackend {
                 }
             }
             if let Some(readback) = dispatch.selector_readback.as_ref() {
-                if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                    capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::RegisterSelectorDiagnosticMapping);
-                }
                 match bucket.pipelines.register_selector_diagnostic_mapping(
                     &command_buffer,
                     readback,
@@ -504,9 +403,6 @@ impl GpuClosedLoopBackend {
         let _compute_gate = self.priority_gate.enter_for_inference_batch(batch.len());
         let submission = self.queue.submit(Some(command_buffer));
         let forced_loss = std::mem::take(&mut self.force_device_lost_after_submit);
-        if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-            capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::DevicePoll);
-        }
         let poll_failed =
             self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).is_err();
         drop(_compute_gate);
@@ -522,25 +418,13 @@ impl GpuClosedLoopBackend {
                 || dispatch.selector_map_ticket.take().is_some_and(GpuCompactMapTicket::mapping_succeeded)
         });
         let timestamp_mapping_succeeded = timestamp_mapping_completed(&timestamp_receiver);
-        let post_submit_failure_stage = if forced_loss {
-            Some(GpuRuntimeSelectorDiagnosticStage::DeviceLostAfterSubmit)
-        } else if poll_failed {
-            Some(GpuRuntimeSelectorDiagnosticStage::DevicePoll)
-        } else if !mappings_succeeded {
-            Some(GpuRuntimeSelectorDiagnosticStage::CompactMappingCompletion)
-        } else if !selector_mappings_succeeded {
-            Some(GpuRuntimeSelectorDiagnosticStage::SelectorMappingCompletion)
-        } else if !timestamp_mapping_succeeded {
-            Some(GpuRuntimeSelectorDiagnosticStage::TimestampMappingCompletion)
-        } else if self.device_lost.load(Ordering::Acquire) {
-            Some(GpuRuntimeSelectorDiagnosticStage::DeviceLostAfterSubmit)
-        } else {
-            None
-        };
-        if let Some(stage) = post_submit_failure_stage {
-            if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                capture.later_stage = Some(stage);
-            }
+        if forced_loss
+            || poll_failed
+            || !mappings_succeeded
+            || !selector_mappings_succeeded
+            || !timestamp_mapping_succeeded
+            || self.device_lost.load(Ordering::Acquire)
+        {
             for dispatch in &dispatches {
                 let bucket = self
                     .class_buckets
@@ -555,16 +439,13 @@ impl GpuClosedLoopBackend {
             }
             self.timestamp_resources.readback_buffer.unmap();
             self.mark_device_lost();
-            return Err(if stage == GpuRuntimeSelectorDiagnosticStage::TimestampMappingCompletion {
+            return Err(if !timestamp_mapping_succeeded && !forced_loss && !poll_failed && mappings_succeeded && selector_mappings_succeeded {
                 ScaffoldContractError::GpuTimestampQueryUnavailable
             } else {
                 ScaffoldContractError::NeuralBackendUnavailable
             });
         }
 
-        if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-            capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::TimestampReadback);
-        }
         let (inference_timestamp_ticks, completed_gpu_time_ns) =
             match self.timestamp_resources.read_delta_and_elapsed_ns() {
                 Ok(timing) => timing,
@@ -587,9 +468,6 @@ impl GpuClosedLoopBackend {
             };
 
         if capture_logits {
-            if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::DecodeSelectorDiagnostics);
-            }
             for index in 0..dispatches.len() {
                 let result = {
                     let dispatch = &dispatches[index];
@@ -599,7 +477,7 @@ impl GpuClosedLoopBackend {
                         .and_then(|pool| pool.chunks.get(dispatch.chunk_index))
                         .expect("mapped bucket exists");
                     bucket.pipelines.decode_mapped_selector_diagnostics(
-                        dispatch.selector_readback.as_ref().expect("diagnostic capture was requested"),
+                        dispatch.selector_readback.as_ref().expect("logit capture requested"),
                         dispatch.batch.as_ref().expect("mapped batch"),
                     )
                 };
@@ -607,7 +485,7 @@ impl GpuClosedLoopBackend {
                     Ok(captures) => dispatches[index].selector_captures = Some(captures),
                     Err(_) => {
                         for still_mapped in &dispatches[index + 1..] {
-                            still_mapped.selector_readback.as_ref().expect("diagnostic capture was requested").unmap();
+                            still_mapped.selector_readback.as_ref().expect("logit capture requested").unmap();
                         }
                         for submitted in &dispatches {
                             let bucket = self
@@ -627,9 +505,6 @@ impl GpuClosedLoopBackend {
             }
         }
 
-        if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-            capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::DecodeMappedRecords);
-        }
         for index in 0..dispatches.len() {
             let dispatch = &dispatches[index];
             let bucket = self
@@ -637,30 +512,12 @@ impl GpuClosedLoopBackend {
                 .get_mut(&dispatch.class_id)
                 .and_then(|pool| pool.chunks.get_mut(dispatch.chunk_index))
                 .expect("mapped bucket exists");
-            let mut decode_diagnostic = PipelineDecodeMappedRecordsDiagnostic::default();
-            let decoded = if selector_diagnostic_error_capture.is_some() {
-                bucket.pipelines.decode_validate_mapped_records_with_diagnostic(
-                    &bucket.buffers,
-                    dispatch.batch.as_ref().expect("mapped batch"),
-                    &mut decode_diagnostic,
-                )
-            } else {
-                bucket
-                    .pipelines
-                    .decode_validate_mapped_records(&bucket.buffers, dispatch.batch.as_ref().expect("mapped batch"))
-            };
-            match decoded {
+            match bucket
+                .pipelines
+                .decode_validate_mapped_records(&bucket.buffers, dispatch.batch.as_ref().expect("mapped batch"))
+            {
                 Ok(validated) => dispatches[index].validated = Some(validated),
-                Err(error) => {
-                    if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                        capture.decode_mapped_records_receipt =
-                            GpuRuntimeSelectorDiagnosticDecodeMappedRecordsFailureReceipt::from_gpu_error(
-                                error,
-                                dispatch.class_id,
-                                dispatch.chunk_index,
-                                decode_diagnostic,
-                            );
-                    }
+                Err(_) => {
                     for still_mapped in &dispatches[index + 1..] {
                         self.class_buckets
                             .get(&still_mapped.class_id)
@@ -670,25 +527,12 @@ impl GpuClosedLoopBackend {
                             .compact_readback()
                             .unmap();
                     }
-                    for submitted in &dispatches {
-                        let bucket = self
-                            .class_buckets
-                            .get_mut(&submitted.class_id)
-                            .and_then(|pool| pool.chunks.get_mut(submitted.chunk_index))
-                            .expect("submitted bucket exists");
-                        let _ = bucket
-                            .pipelines
-                            .mark_post_submit_poison(submitted.batch.as_ref().expect("submitted batch"));
-                    }
-                    self.mark_device_lost();
+                    self.poison_submitted_dispatches(&dispatches);
                     return Err(ScaffoldContractError::NeuralBackendUnavailable);
                 }
             }
         }
 
-        if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-            capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::PrevalidateCommit);
-        }
         if dispatches.iter().any(|dispatch| {
             let bucket = self
                 .class_buckets
@@ -700,15 +544,7 @@ impl GpuClosedLoopBackend {
                 .prevalidate_commit_validated_batch(dispatch.validated.as_ref().expect("validated batch"))
                 .is_err()
         }) {
-            for dispatch in &dispatches {
-                let bucket = self
-                    .class_buckets
-                    .get_mut(&dispatch.class_id)
-                    .and_then(|pool| pool.chunks.get_mut(dispatch.chunk_index))
-                    .expect("validated bucket exists");
-                let _ = bucket.pipelines.mark_post_submit_poison(dispatch.batch.as_ref().expect("submitted batch"));
-            }
-            self.mark_device_lost();
+            self.poison_submitted_dispatches(&dispatches);
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }
 
@@ -719,12 +555,8 @@ impl GpuClosedLoopBackend {
         let mut ordered_pending_records = vec![None; batch.len()];
         let mut ordered_next_transaction_generations = vec![None; batch.len()];
         let mut ordered_memory_receipts = vec![None; batch.len()];
-        let mut ordered_selector_diagnostics = vec![None; batch.len()];
         #[cfg(feature = "training-rollout")]
         let mut ordered_training_receipts = vec![None; batch.len()];
-        if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-            capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::ValidateReceiptIdentity);
-        }
         let receipt_validation = (|| -> Result<(), ScaffoldContractError> {
             for dispatch in &dispatches {
                 let validated = dispatch.validated.as_ref().expect("validated batch");
@@ -811,7 +643,6 @@ impl GpuClosedLoopBackend {
                             speech_payload.as_ref(),
                             speech_flags,
                         )?;
-                        // Reject any packed candidate that the shared builder did not execute.
                         if motor_candidates.iter().filter(|v| **v != 0).count() != bundle.channels.len() {
                             return Err(ScaffoldContractError::InvalidDecisionEvidence);
                         }
@@ -853,80 +684,6 @@ impl GpuClosedLoopBackend {
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }
 
-        if capture_selector_diagnostics {
-            if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::BuildSelectorDiagnostic);
-            }
-            let mut failure_field = GpuRuntimeSelectorDiagnosticBuildFailureField::MissingCapture;
-            let mut binding_identity_failure = None;
-            let selector_validation = (|| -> Result<(), ScaffoldContractError> {
-                for dispatch in &dispatches {
-                    failure_field = GpuRuntimeSelectorDiagnosticBuildFailureField::MissingCapture;
-                    let captures =
-                        dispatch.selector_captures.as_ref().ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-                    failure_field = GpuRuntimeSelectorDiagnosticBuildFailureField::CaptureCount;
-                    if captures.len() != dispatch.original_indices.len() {
-                        return Err(ScaffoldContractError::InvalidDecisionEvidence);
-                    }
-                    for (original_index, capture) in dispatch.original_indices.iter().zip(captures) {
-                        if logits_only != capture.requested_candidate_indices.is_empty()
-                            || Some(capture.requested_candidate_indices.as_slice())
-                                != selector_diagnostic_candidate_indices
-                        {
-                            return Err(ScaffoldContractError::InvalidDecisionEvidence);
-                        }
-                        let input = batch[*original_index];
-                        failure_field = GpuRuntimeSelectorDiagnosticBuildFailureField::MissingSelectionRecord;
-                        let record =
-                            ordered_records[*original_index].ok_or(ScaffoldContractError::InvalidDecisionEvidence)?;
-                        failure_field = GpuRuntimeSelectorDiagnosticBuildFailureField::ChosenCandidateIndex;
-                        let chosen = u16::try_from(record.candidate_index)
-                            .map_err(|_| ScaffoldContractError::InvalidDecisionEvidence)?;
-                        failure_field = GpuRuntimeSelectorDiagnosticBuildFailureField::ResidentBrainOwnership;
-                        let resident = self
-                            .class_buckets
-                            .get(&input.handle.class_id.raw())
-                            .and_then(|pool| pool.resident(input.handle).ok())
-                            .ok_or(ScaffoldContractError::BrainOwnershipMismatch)?;
-                        ordered_selector_diagnostics[*original_index] = Some(build_selector_diagnostic(
-                            input.frame,
-                            input.memory_upload,
-                            &resident.phenotype,
-                            &resident.brain_slot,
-                            resident.active_weight_bank,
-                            dispatch_generation.get(),
-                            chosen,
-                            capture,
-                            &mut failure_field,
-                            &mut binding_identity_failure,
-                        )?);
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = selector_validation {
-                let class = match error {
-                    ScaffoldContractError::InvalidDecisionEvidence => {
-                        Some(GpuRuntimeSelectorDiagnosticBuildFailureClass::InvalidDecisionEvidence)
-                    }
-                    ScaffoldContractError::BrainOwnershipMismatch => {
-                        Some(GpuRuntimeSelectorDiagnosticBuildFailureClass::BrainOwnershipMismatch)
-                    }
-                    _ => None,
-                };
-                if let (Some(capture), Some(class)) = (selector_diagnostic_error_capture.as_deref_mut(), class) {
-                    capture.build_selector_diagnostic_receipt = Some(GpuRuntimeSelectorDiagnosticBuildFailureReceipt {
-                        class,
-                        field: failure_field,
-                        expected_binding_identity: binding_identity_failure.map(|(expected, _)| expected),
-                        actual_binding_identity: binding_identity_failure.map(|(_, actual)| actual),
-                    });
-                }
-                self.poison_submitted_dispatches(&dispatches);
-                return Err(ScaffoldContractError::NeuralBackendUnavailable);
-            }
-        }
-
         #[cfg(feature = "training-rollout")]
         if let Some(configs) = sampling {
             let validation = (|| -> Result<(), ScaffoldContractError> {
@@ -966,9 +723,6 @@ impl GpuClosedLoopBackend {
             }
         }
 
-        if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-            capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::AccountActivityWork);
-        }
         let activity_work_receipts: Result<Vec<BrainWorkReceipt>, ScaffoldContractError> = batch
             .iter()
             .enumerate()
@@ -1007,9 +761,6 @@ impl GpuClosedLoopBackend {
             }
         };
 
-        if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-            capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::PrepareTicks);
-        }
         let prepared_ticks = (|| -> Result<Vec<GpuClosedLoopTick>, ScaffoldContractError> {
             let mut ticks = Vec::with_capacity(batch.len());
             for (index, input) in batch.iter().enumerate() {
@@ -1060,7 +811,6 @@ impl GpuClosedLoopBackend {
                     v11_work,
                     compact_readback_bytes: crate::GPU_CLOSED_LOOP_TICK_READBACK_BYTES,
                     hardware_receipt_generation: self.hardware.generation,
-                    selector_diagnostic: ordered_selector_diagnostics[index].clone(),
                     #[cfg(feature = "training-rollout")]
                     training_rollout: ordered_training_receipts[index].clone(),
                 });
@@ -1074,9 +824,6 @@ impl GpuClosedLoopBackend {
                 return Err(ScaffoldContractError::NeuralBackendUnavailable);
             }
         };
-        if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-            capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::ComputeReadbackBytes);
-        }
         let total_readback_bytes = match batch.len().checked_mul(crate::GPU_CLOSED_LOOP_TICK_READBACK_BYTES) {
             Some(bytes) => bytes,
             None => {
@@ -1086,25 +833,21 @@ impl GpuClosedLoopBackend {
         };
         let mut commit_mismatch = false;
         for dispatch in &mut dispatches {
-            if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::CommitValidatedBatch);
-            }
             let bucket = self
                 .class_buckets
                 .get_mut(&dispatch.class_id)
                 .and_then(|pool| pool.chunks.get_mut(dispatch.chunk_index))
                 .expect("validated bucket exists");
-            let commit = bucket.pipelines.commit_validated_batch(dispatch.validated.take().expect("validated batch"));
-            let committed = match commit {
+            let committed = match bucket
+                .pipelines
+                .commit_validated_batch(dispatch.validated.take().expect("validated batch"))
+            {
                 Ok(committed) => committed,
                 Err(_) => {
                     self.mark_device_lost();
                     return Err(ScaffoldContractError::NeuralBackendUnavailable);
                 }
             };
-            if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::ValidateCommitShape);
-            }
             if committed.readback_bytes as usize
                 != dispatch.original_indices.len() * crate::GPU_CLOSED_LOOP_TICK_READBACK_BYTES
                 || committed.records.len() != dispatch.original_indices.len()
@@ -1114,9 +857,6 @@ impl GpuClosedLoopBackend {
             {
                 self.mark_device_lost();
                 return Err(ScaffoldContractError::NeuralBackendUnavailable);
-            }
-            if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-                capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::ValidateCommitContents);
             }
             for ((((original_index, record), speech_payload), motor_candidates), pending_record) in dispatch
                 .original_indices
@@ -1137,9 +877,6 @@ impl GpuClosedLoopBackend {
             return Err(ScaffoldContractError::NeuralBackendUnavailable);
         }
 
-        if let Some(capture) = selector_diagnostic_error_capture.as_deref_mut() {
-            capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::ValidateHostPrecommit);
-        }
         let host_precommit_valid = batch.iter().enumerate().all(|(index, input)| {
             let handle = input.handle;
             let Some(expected_generation) = ordered_next_transaction_generations[index] else {
@@ -1196,9 +933,6 @@ impl GpuClosedLoopBackend {
         self.next_dispatch_generation = next_dispatch_generation;
         self.completed_selection_count = next_completed_selection_count;
         self.completed_neural_timing = None;
-        if let Some(capture) = selector_diagnostic_error_capture {
-            capture.later_stage = Some(GpuRuntimeSelectorDiagnosticStage::ConvertPopulation);
-        }
         self.pending_inference_timing = Some(PendingInferenceTiming {
             dispatch_generation: dispatch_generation.get(),
             class_id_raw: timing_class_id,

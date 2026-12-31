@@ -688,7 +688,7 @@ pub(crate) fn dump_workbench_profile() {
         load(&p.prep_mem_ns) as f64 / 1e6
     );
     eprintln!(
-        "  -- gpu_inner_wall : {:.1}ms (actual tick_inputs_with_selector_diagnostic_capture)",
+        "  -- gpu_inner_wall : {:.1}ms (actual tick_inputs_batch)",
         load(&p.gpu_inner_wall_ns) as f64 / 1e6
     );
     eprintln!(

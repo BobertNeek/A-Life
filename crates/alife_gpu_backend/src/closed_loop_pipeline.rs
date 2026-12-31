@@ -243,12 +243,6 @@ const GPU_CANDIDATE_RECORD_WORDS: usize = 8;
 const WORKGROUP_SIZE: u32 = 64;
 const GPU_REQUIRED_MAX_BUFFER_WORDS: usize = 268_435_456 / 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GpuSelectorDiagnosticFailureClass {
-    CapacityExceeded,
-    ArithmeticOverflow,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GpuDecodeMappedRecordsSubstage {
     AuthorityPoisoned,
@@ -295,110 +289,7 @@ pub(crate) struct GpuDecodeMappedRecordsDiagnostic {
     pub(crate) selection_failure: Option<GpuSelectionValidationFailure>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GpuSelectorDiagnosticErrorReceipt {
-    pub class: GpuSelectorDiagnosticFailureClass,
-    pub class_id: u16,
-    pub chunk_index: usize,
-    pub row: usize,
-    pub base_words: usize,
-    pub candidate_count: u32,
-    pub decoder_synapse_count: u32,
-    pub record_words: usize,
-    pub detail_words: u128,
-    pub frame_payload_capacity_words: usize,
-}
-
-impl std::fmt::Display for GpuSelectorDiagnosticErrorReceipt {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "selector diagnostic {:?}: class_id={} chunk_index={} row={} base_words={} candidate_count={} decoder_synapse_count={} record_words={} detail_words={} frame_payload_capacity_words={}",
-            self.class,
-            self.class_id,
-            self.chunk_index,
-            self.row,
-            self.base_words,
-            self.candidate_count,
-            self.decoder_synapse_count,
-            self.record_words,
-            self.detail_words,
-            self.frame_payload_capacity_words,
-        )
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GpuSelectorDiagnosticEnableError {
-    Contract(GpuClosedLoopError),
-    Receipt(GpuSelectorDiagnosticErrorReceipt),
-}
-
-impl GpuSelectorDiagnosticEnableError {
-    pub(crate) const fn receipt(self) -> Option<GpuSelectorDiagnosticErrorReceipt> {
-        match self {
-            Self::Contract(_) => None,
-            Self::Receipt(receipt) => Some(receipt),
-        }
-    }
-
-    pub(crate) const fn gpu_error(self) -> GpuClosedLoopError {
-        match self {
-            Self::Contract(error) => error,
-            Self::Receipt(receipt) => match receipt.class {
-                GpuSelectorDiagnosticFailureClass::CapacityExceeded => GpuClosedLoopError::CapacityExceeded,
-                GpuSelectorDiagnosticFailureClass::ArithmeticOverflow => GpuClosedLoopError::ArithmeticOverflow,
-            },
-        }
-    }
-}
-
-impl From<GpuClosedLoopError> for GpuSelectorDiagnosticEnableError {
-    fn from(error: GpuClosedLoopError) -> Self {
-        Self::Contract(error)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn selector_diagnostic_detail_plan(
-    class_id: u16,
-    chunk_index: usize,
-    row: usize,
-    base_words: usize,
-    candidate_count: u32,
-    decoder_synapse_count: u32,
-    detail_words: u128,
-    frame_payload_capacity_words: usize,
-) -> Result<(usize, u32, usize), GpuSelectorDiagnosticErrorReceipt> {
-    let receipt = |class| GpuSelectorDiagnosticErrorReceipt {
-        class,
-        class_id,
-        chunk_index,
-        row,
-        base_words,
-        candidate_count,
-        decoder_synapse_count,
-        record_words: GPU_SELECTOR_DIAGNOSTIC_RECORD_WORDS,
-        detail_words,
-        frame_payload_capacity_words,
-    };
-    let detail_words_usize =
-        usize::try_from(detail_words).map_err(|_| receipt(GpuSelectorDiagnosticFailureClass::ArithmeticOverflow))?;
-    if base_words == 0
-        || base_words.checked_add(detail_words_usize).is_none()
-        || base_words + detail_words_usize > frame_payload_capacity_words
-    {
-        return Err(receipt(GpuSelectorDiagnosticFailureClass::CapacityExceeded));
-    }
-    let base_words_u32 =
-        u32::try_from(base_words).map_err(|_| receipt(GpuSelectorDiagnosticFailureClass::ArithmeticOverflow))?;
-    let header_reserved_index = row
-        .checked_mul(GPU_ACTIVE_DISPATCH_ROW_WORDS)
-        .and_then(|index| index.checked_add(15))
-        .ok_or_else(|| receipt(GpuSelectorDiagnosticFailureClass::ArithmeticOverflow))?;
-    Ok((detail_words_usize, base_words_u32, header_reserved_index))
-}
-
+#[cfg(test)]
 fn selector_diagnostic_sparse_block(
     family_synapse_counts: &[u32],
     requested_candidate_indices: &[u16],
@@ -1138,49 +1029,6 @@ impl GpuActiveBatchUpload {
             .and_then(|words| words.checked_mul(4))
             .filter(|bytes| *bytes != 0)
             .ok_or(GpuClosedLoopError::ArithmeticOverflow)
-    }
-
-    pub(crate) fn enable_selector_diagnostics(
-        &mut self,
-        class_id: u16,
-        chunk_index: usize,
-        requested_candidate_indices: &[u16],
-        frame_payload_capacity_words: usize,
-    ) -> Result<(), GpuSelectorDiagnosticEnableError> {
-        if self.selector_diagnostic_offsets.iter().any(|offset| *offset != 0) {
-            return Err(GpuClosedLoopError::MalformedUpload.into());
-        }
-        for row in 0..self.headers.len() {
-            let header = &mut self.headers[row];
-            let family_synapse_counts = self
-                .selector_diagnostic_family_synapse_counts
-                .get(row)
-                .ok_or(GpuSelectorDiagnosticEnableError::Contract(GpuClosedLoopError::MalformedUpload))?;
-            let block = selector_diagnostic_sparse_block(family_synapse_counts, requested_candidate_indices)
-                .map_err(GpuSelectorDiagnosticEnableError::Contract)?;
-            let base = self.frame_payload_words.len();
-            let (detail_words, reserved_offset, header_reserved_index) = selector_diagnostic_detail_plan(
-                class_id,
-                chunk_index,
-                row,
-                base,
-                header.candidate_count,
-                self.learning_headers[row].decoder_synapse_count,
-                block.len() as u128,
-                frame_payload_capacity_words,
-            )
-            .map_err(GpuSelectorDiagnosticEnableError::Receipt)?;
-            debug_assert_eq!(detail_words, block.len());
-            self.frame_payload_words.extend_from_slice(&block);
-            header.reserved = reserved_offset;
-            self.dispatch_header_words[header_reserved_index] = header.reserved;
-            self.selector_diagnostic_offsets[row] = header.reserved;
-            self.selector_diagnostic_word_counts[row] = u32::try_from(detail_words)
-                .map_err(|_| GpuSelectorDiagnosticEnableError::Contract(GpuClosedLoopError::ArithmeticOverflow))?;
-            self.selector_diagnostic_requests[row] = requested_candidate_indices.to_vec();
-        }
-        self.validated_dispatch_max_neurons.invalidate();
-        Ok(())
     }
 }
 
