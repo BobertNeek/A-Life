@@ -51,7 +51,7 @@ fn dropped_creature_card_is_an_undoable_draft_and_cancel_discards_pending_reads(
     apply(&mut family, &Change::New { shape: Primitive::Ball }).unwrap();
     family.auto_generate_variants();
     family.variants.as_mut().unwrap().baby.coat.iris_rgb = [7, 22, 43];
-    let dir = blender::Temp::new().unwrap();
+    let dir = crate::editor::tests::Temp::new().unwrap();
     let path = dir.0.join("editable.png");
     files::write(&family, &path).unwrap();
     let update = w.register_system(files::update);

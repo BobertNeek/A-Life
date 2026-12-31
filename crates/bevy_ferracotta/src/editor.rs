@@ -3,6 +3,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+#[cfg(feature = "standalone")]
 pub mod blender;
 mod files;
 mod game;
@@ -23,7 +24,23 @@ mod palette;
 mod placement;
 mod pointer;
 mod randomize;
+#[cfg(feature = "standalone")]
 mod review;
+#[cfg(not(feature = "standalone"))]
+mod review {
+    use bevy::prelude::*;
+    #[derive(Resource, Default)]
+    pub struct ImportReview;
+    impl ImportReview {
+        pub fn active(&self) -> bool {
+            false
+        }
+    }
+    pub(super) fn closed() -> bool {
+        true
+    }
+    pub(super) fn update() {}
+}
 mod rigging;
 pub use review::ImportReview;
 pub use rigging::Mode as RigView;

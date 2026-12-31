@@ -21,7 +21,7 @@ pub use textures::{
     CreatureTextureLibrary, FUR_SHELL_LAYERS,
 };
 
-#[cfg(feature = "editor")]
+#[cfg(feature = "standalone")]
 pub use editor::blender::{ImportDraft, Imported};
 #[cfg(feature = "editor")]
 pub use editor::{

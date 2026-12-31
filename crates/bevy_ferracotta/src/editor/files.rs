@@ -70,6 +70,7 @@ pub fn read(path: &Path) -> Result<CreatureBlueprint, String> {
             CreatureBlueprint::from_json(text).map_err(err)
         }
         "png" => decode_card(&read_bytes(path)?),
+        #[cfg(feature = "standalone")]
         "blend" | "glb" | "gltf" | "obj" | "fbx" => super::blender::convert(path),
         _ => Err("Choose a Ferracotta JSON, PNG creature card or Blender model".into()),
     }
@@ -87,6 +88,7 @@ pub fn write_with_theme(bp: &CreatureBlueprint, path: &Path, style: &StudioTheme
     let bytes = match ext(path).as_str() {
         "json" => document(bp)?.into_bytes(),
         "png" => encode_card_with_theme(bp, style)?,
+        #[cfg(feature = "standalone")]
         "blend" => return blender::export_blend(bp, path),
         "glb" => ferracotta_core::export_glb(bp)?,
         _ => return Err("Choose a JSON, PNG, GLB or Blender destination".into()),
@@ -187,6 +189,7 @@ fn list(base: &Path) -> Result<(Vec<Preview>, usize), String> {
 
 enum Outcome {
     Prompt(PathBuf),
+    #[cfg(feature = "standalone")]
     Review(Box<blender::ImportDraft>, Option<usize>),
     Program([u8; 32], Box<ferracotta_core::edit::Edited>),
     Shelf(library::Page, Option<(String, bool)>),
@@ -319,12 +322,17 @@ fn open_input(
         if !matches!(action, FileAction::AsPart | FileAction::AsCreature) && parent.is_none() {
             return Ok(Outcome::Prompt(path.to_owned()));
         }
-        let mode = if action == FileAction::AsPart {
-            ferracotta_core::ImportMode::Part
-        } else {
-            ferracotta_core::ImportMode::Creature
-        };
-        return Ok(Outcome::Review(Box::new(blender::ImportDraft::read(path, mode)?), parent));
+        #[cfg(feature = "standalone")]
+        {
+            let mode = if action == FileAction::AsPart {
+                ferracotta_core::ImportMode::Part
+            } else {
+                ferracotta_core::ImportMode::Creature
+            };
+            return Ok(Outcome::Review(Box::new(blender::ImportDraft::read(path, mode)?), parent));
+        }
+        #[cfg(not(feature = "standalone"))]
+        return Err("3D model import requires standalone Ferracotta".into());
     }
     let bp = Box::new(read(path)?);
     // Opening a document must not re-import its embedded meshes into My Parts.
@@ -439,7 +447,10 @@ pub(super) fn update(
     mut commands: Commands,
     mut io: ResMut<Io>,
     samples: Option<Res<StudioSamples>>,
+    #[cfg(feature = "standalone")]
     mut review: ResMut<ImportReview>,
+    #[cfg(not(feature = "standalone"))]
+    _review: Res<ImportReview>,
     style: Res<StudioTheme>,
     mut state: ResMut<StudioState>,
     mut bank: ResMut<StudioFormBank>,
@@ -475,6 +486,7 @@ pub(super) fn update(
         return;
     }
     io.photo_deadline = None;
+    #[cfg(feature = "standalone")]
     if !embedded && review.active() && io.task.is_none() {
         if let Some((draft, plan)) = review.take_request() {
             let parent = io.review_parent.take();
@@ -495,6 +507,7 @@ pub(super) fn update(
         io.task = None;
         let before_open = io.before_open.take();
         state.tools.loading_gallery = false;
+        #[cfg(feature = "standalone")]
         if review.active() {
             if let Err(error) = result {
                 review.finish(Some(error));
@@ -504,6 +517,7 @@ pub(super) fn update(
             io.review_parent = None;
         }
         match result {
+            #[cfg(feature = "standalone")]
             Ok(Outcome::Review(draft, parent)) => {
                 state.cancel_gesture();
                 state.placing_part_id = None;

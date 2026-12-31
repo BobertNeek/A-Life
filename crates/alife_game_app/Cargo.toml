@@ -46,6 +46,9 @@ thiserror.workspace = true
 [target.'cfg(not(windows))'.dependencies]
 bevy = { workspace = true, optional = true, features = ["sysinfo_plugin"] }
 
+[target.'cfg(unix)'.dependencies]
+bevy = { workspace = true, optional = true, features = ["x11"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", optional = true, features = [
     "Win32_Foundation",
@@ -78,7 +81,6 @@ bevy-app = [
     "dep:bevy",
     "dep:image",
     "dep:windows-sys",
-    "bevy/bevy_world_serialization",
     "bevy/async_executor",
     "bevy/bevy_asset",
     "bevy/bevy_log",
@@ -87,10 +89,7 @@ bevy-app = [
     "bevy/bevy_gilrs",
     "bevy/bevy_winit",
     "bevy/default_font",
-    "bevy/system_font_discovery",
     "bevy/multi_threaded",
-    "bevy/x11",
-    "bevy/wayland",
     "bevy/bevy_audio",
     "bevy/bevy_core_pipeline",
     "bevy/bevy_anti_alias",
@@ -123,7 +122,6 @@ gpu-tests = [
 production-voxel-frontend = [
     "bevy_ferracotta/editor",
     "bevy-app",
-    "bevy/jpeg",
     "gpu-runtime",
 ]
 hot-reload = ["bevy/file_watcher", "bevy/embedded_watcher", "alife_gpu_backend/hot-shaders"]

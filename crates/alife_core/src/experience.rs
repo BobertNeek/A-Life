@@ -5,15 +5,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
-    ensure_current_version, validate_optional_target, ActionCommand, BiochemistryState, BrainClassId,
-    CandidateActionFamily, CandidateFeatureDigest, CanonicalDigestBuilder, CognitiveContextFrame,
+    ensure_current_version, validate_optional_target, ActionCommand, ActionKind, BiochemistryState, BodySnapshot,
+    BrainClassId, CandidateActionFamily, CandidateFeatureDigest, CanonicalDigestBuilder, CognitiveContextFrame,
     CognitiveWorkReceipt, ConceptCellId, Confidence, DevelopmentState, DriveDelta, EndocrineDelta,
     EpisodicDecisionKeyV2, ExperienceSequenceId, FinalizedMemoryRecall, GenomeId, HomeostaticDelta,
-    JointMotorCondition, MeasuredChannelObservation, MemoryId, MotorChannel, MotorCommandBundle,
+    HomeostaticSnapshot, JointMotorCondition, MeasuredChannelObservation, MemoryId, MotorChannel, MotorCommandBundle,
     NeuralActionSelection, NormalizedScalar, OrganismId, PerceptionBaseDigest, PerceptionFrame, PerceptionFrameDigest,
     PhenotypeHash, PolicyBackend, PredictionTargetReceipt, ScaffoldContractError, SchemaKind, SchemaVersions,
-    SensorProfile, SensorProfileProvenance, SignedValence, TeacherPerceptionChannel, Tick, Validate, Vec3f,
-    WorldEntityId,
+    SensorProfile, SensorProfileProvenance, SensorySnapshot, SignedValence, TeacherPerceptionChannel, Tick, Validate,
+    Vec3f, WorldEntityId,
 };
 
 /// Cognitive-context experience extends the base header ABI; joint motor
@@ -1960,7 +1960,6 @@ fn validate_decision_binding(
                 }
             }
         }
-        _ => return Err(ScaffoldContractError::EvidenceKindMismatch),
     }
     Ok(())
 }

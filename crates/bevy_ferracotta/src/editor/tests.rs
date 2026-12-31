@@ -5,8 +5,24 @@ pub(super) fn wheel(window: Entity, unit: MouseScrollUnit, y: f32) -> MouseWheel
     MouseWheel { window, unit, y, x: 0., phase: TouchPhase::Moved }
 }
 
+pub(super) struct Temp(pub PathBuf);
+impl Temp {
+    pub(super) fn new() -> Result<Self, String> {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("ferracotta-test-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+        Ok(Self(p))
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Resource)]
-struct TestLibrary(blender::Temp);
+struct TestLibrary(Temp);
 impl Drop for TestLibrary {
     fn drop(&mut self) {
         let dir = self.0 .0.join("Parts");
@@ -34,7 +50,7 @@ pub(super) fn pointer_fixture() -> (App, Entity, Entity, Vec2) {
     let mut app = test_app();
     app.add_plugins(FerracottaEditorPlugin::default());
     let world = app.world_mut();
-    let temp = blender::Temp::new().unwrap();
+    let temp = Temp::new().unwrap();
     world.resource_mut::<StudioState>().save_path = temp.0.join("test.json");
     world.insert_resource(TestLibrary(temp));
     world.init_resource::<Assets<Mesh>>();

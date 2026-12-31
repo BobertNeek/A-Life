@@ -208,6 +208,7 @@ impl PartLibrary {
     }
 
     /// Group the visible objects into one part, keeping each component as well.
+    #[cfg(feature = "standalone")]
     pub fn import_part(&self, path: &Path) -> Result<PartBlueprint, String> {
         if files::ext(path) == "fpart" {
             let item = read(path)?;
@@ -227,6 +228,7 @@ impl PartLibrary {
 
     /// Convert the visible scene to a fitted creature and keep its meshes
     /// and a native editable PNG. Never modify the file being converted.
+    #[cfg(feature = "standalone")]
     pub fn import_creature(&self, path: &Path) -> Result<CreatureBlueprint, String> {
         let draft = blender::ImportDraft::read(path, ferracotta_core::ImportMode::Creature)?;
         let blender::Imported::Creature(bp) = self.commit_import(&draft, draft.plan())? else { unreachable!() };
@@ -235,6 +237,7 @@ impl PartLibrary {
 
     /// Resolve and archive a reviewed model. Calling ImportDraft::resolve
     /// alone provides the identical geometry without writing a library.
+    #[cfg(feature = "standalone")]
     pub fn commit_import(
         &self,
         draft: &blender::ImportDraft,

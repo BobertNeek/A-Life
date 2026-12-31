@@ -90,3 +90,66 @@ opt-level = 2
 
 [profile.dev.package.ferracotta_core]
 opt-level = 2
+
+# Cold third-party UI, font-shaping, windowing, audio, dialog, and file-codec
+# crates never run in the 3D/sim hot loop. Compiling them at opt-level=1 cuts
+# clean release LLVM time dramatically with zero FPS impact, while every hot
+# workspace, ECS, render, PBR, wgpu, naga, and math crate stays at opt-level=3.
+[profile.release.package.parley]
+opt-level = 1
+[profile.release.package.cosmic-text]
+opt-level = 1
+[profile.release.package.taffy]
+opt-level = 1
+[profile.release.package.swash]
+opt-level = 1
+[profile.release.package.fontique]
+opt-level = 1
+[profile.release.package.harfruzz]
+opt-level = 1
+[profile.release.package.rfd]
+opt-level = 1
+[profile.release.package.rodio]
+opt-level = 1
+[profile.release.package.symphonia-core]
+opt-level = 1
+[profile.release.package.symphonia-format-ogg]
+opt-level = 1
+[profile.release.package.symphonia-codec-vorbis]
+opt-level = 1
+[profile.release.package.gilrs]
+opt-level = 1
+[profile.release.package.gilrs-core]
+opt-level = 1
+[profile.release.package.winit]
+opt-level = 1
+[profile.release.package.x11rb]
+opt-level = 1
+[profile.release.package.x11rb-protocol]
+opt-level = 1
+[profile.release.package.accesskit]
+opt-level = 1
+[profile.release.package.accesskit_winit]
+opt-level = 1
+[profile.release.package.serde_json]
+opt-level = 1
+[profile.release.package.regex-automata]
+opt-level = 1
+[profile.release.package.regex-syntax]
+opt-level = 1
+[profile.release.package.bevy_ui]
+opt-level = 1
+[profile.release.package.bevy_text]
+opt-level = 1
+[profile.release.package.bevy_winit]
+opt-level = 1
+[profile.release.package.bevy_gltf]
+opt-level = 1
+[profile.release.package.bevy_audio]
+opt-level = 1
+[profile.release.package.bevy_gizmos]
+opt-level = 1
+[profile.release.package.bevy_picking]
+opt-level = 1
+[profile.release.package.bevy_input_focus]
+opt-level = 1

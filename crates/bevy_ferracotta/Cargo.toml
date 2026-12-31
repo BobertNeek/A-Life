@@ -30,11 +30,10 @@ editor = [
     "bevy/bevy_picking",
     "bevy/ui_picking", "bevy/mesh_picking", "bevy/default_font",
 ]
+standalone = ["editor"]
 
 [dependencies]
-# Enable both window backends directly. Bevy's top-level Wayland feature
-# also resolves system clipboard packages that Studio doesn't use.
-bevy_winit = { version = "0.20.1", default-features = false, features = ["x11", "wayland"], optional = true }
+bevy_winit = { version = "0.20.1", default-features = false, optional = true }
 blake3 = "1.8"
 ferracotta_core = { version = "0.2.0", path = "../ferracotta_core" }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"], optional = true }
@@ -50,6 +49,9 @@ bevy = { workspace = true, features = [
     "bevy_gltf",
     "bevy_mikktspace",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+bevy_winit = { version = "0.20.1", default-features = false, features = ["x11"], optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
