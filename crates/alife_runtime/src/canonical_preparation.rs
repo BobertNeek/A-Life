@@ -619,9 +619,6 @@ pub struct CanonicalPreparedFrame {
     pub active_approach_opportunity: Option<alife_world::ActiveApproachOpportunityReceipt>,
     pub frame: PerceptionFrame,
     pub memory_recall: FinalizedMemoryRecall,
-    pub joint_comparison_sources: Option<Vec<alife_core::memory::JointMembershipSourceV1>>,
-    pub joint_ordinary_success2275: Option<(PerceptionFrame, FinalizedMemoryRecall)>,
-    pub joint_ingest_outcome_basis2286: Option<OrdinaryIngestOutcomeBasis2286>,
 }
 
 pub struct CanonicalPreparationOutcome {
@@ -703,63 +700,33 @@ pub fn focal_novelty(
     sum / count.max(1) as f32
 }
 
-macro_rules! def_prepare_frame {
-    ($($name:ident => ($family:expr, $joint:expr, $game:expr)),+ $(,)?) => {
-        $(
-            pub fn $name(
-                input: &CanonicalPreparationInput, memory: &MemorySidecarState,
-                topology: &TopologySidecar, predictor: &GroundedSuccessorPredictor, measure: bool,
-            ) -> CanonicalPreparationOutcome {
-                prepare_canonical_frame_impl(input, memory, topology, predictor, measure, $family, $joint, $game, None)
-            }
-        )+
-    };
-}
-
-def_prepare_frame! {
-    prepare_canonical_frame => (false, 0, false),
-    prepare_canonical_game_frame => (false, 0, true),
-    prepare_canonical_frame_with_family_sources => (true, 0, false),
-    prepare_canonical_frame_with_joint_membership => (false, 1, false),
-    prepare_canonical_frame_joint_applied => (false, 2, false),
-    prepare_canonical_frame_joint_withheld => (false, 3, false),
-    prepare_canonical_frame_joint_contact_applied2266 => (false, 4, false),
-    prepare_canonical_frame_joint_contact_withheld2266 => (false, 5, false),
-    prepare_canonical_frame_joint_contact_query_applied2273 => (false, 6, false),
-    prepare_canonical_frame_joint_contact_query_withheld2273 => (false, 7, false),
-    prepare_canonical_frame_joint_contact_success2275 => (false, 8, false),
-    prepare_canonical_frame_joint_non_ingest_applied2278 => (false, 10, false),
-    prepare_canonical_frame_joint_non_ingest_withheld2278 => (false, 11, false),
-    prepare_canonical_frame_joint_ingest_outcome2286 => (false, 12, false),
-    prepare_canonical_frame_joint_ingest_direct2295 => (false, 14, false),
-}
-
-/// Prepare an explicitly grown drive-memory brain for the research GPU route.
-/// Attention, candidate routing, cognitive projection and finalization stay
-/// canonical. Attention still reads only the ordinary evidence.
-pub fn prepare_canonical_frame_with_drive_memory(
+pub fn prepare_canonical_frame(
     input: &CanonicalPreparationInput,
     memory: &MemorySidecarState,
     topology: &TopologySidecar,
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
-    brain: &BrainPhenotype,
-    chemistry: &BiochemistryState,
 ) -> CanonicalPreparationOutcome {
-    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false, 0, false, Some((brain, chemistry)))
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, false)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub fn prepare_canonical_game_frame(
+    input: &CanonicalPreparationInput,
+    memory: &MemorySidecarState,
+    topology: &TopologySidecar,
+    predictor: &GroundedSuccessorPredictor,
+    measure: bool,
+) -> CanonicalPreparationOutcome {
+    prepare_canonical_frame_impl(input, memory, topology, predictor, measure, true)
+}
+
 fn prepare_canonical_frame_impl(
     input: &CanonicalPreparationInput,
     memory: &MemorySidecarState,
     topology: &TopologySidecar,
     predictor: &GroundedSuccessorPredictor,
     measure: bool,
-    family_sources: bool,
-    joint: u8,
     game_choice: bool,
-    drive_memory: Option<(&BrainPhenotype, &BiochemistryState)>,
 ) -> CanonicalPreparationOutcome {
     let draft = &input.draft;
     let tick_before = draft.tick();
@@ -778,19 +745,8 @@ fn prepare_canonical_frame_impl(
         let t_ep = now();
         let seq = input.sequence_id;
         seq.validate()?;
-        // Share the ordinary draft reuse rule. An unchanged routed draft
-        // needs only one retrieval, even when drive evidence is requested.
-        let recall = |draft: &PerceptionFrameDraft| match drive_memory {
-            Some((brain, chemistry)) => {
-                if chemistry.homeostasis != input.homeostasis {
-                    return Err(ScaffoldContractError::LearningEvidenceMismatch);
-                }
-                memory.recall_frame_with_drive_memory(draft, brain, chemistry)
-            }
-            None => memory.recall_frame(draft),
-        };
         let t_b0 = now();
-        let prepared_recall = recall(draft)?;
+        let prepared_recall = memory.recall_frame(draft)?;
         let t_b1 = now();
         let (concept, gap) = active_topology(topology, input.context_limits)?;
         let t_b2 = now();
@@ -842,53 +798,10 @@ fn prepare_canonical_frame_impl(
 
         let t_topo = now();
         stage = "routed recall";
-        let (mut joint_comparison_sources, mut joint_ordinary_success2275, mut joint_ingest_outcome_basis2286) =
-            (None, None, None);
-        let routed_recall = match joint {
-            14 => {
-                let (j, src, basis) = memory.recall_frame_joint_ingest_direct2295(&routed_draft)?;
-                joint_ingest_outcome_basis2286 = Some(basis);
-                joint_comparison_sources = Some(src);
-                j
-            }
-            12 => {
-                let (j, src, basis) = memory.recall_frame_joint_ingest_outcome_basis2286(&routed_draft)?;
-                joint_ingest_outcome_basis2286 = Some(basis);
-                joint_comparison_sources = Some(src);
-                j
-            }
-            10 | 11 => {
-                let (p, src) = memory.recall_frame_joint_non_ingest_comparison2278(&routed_draft, joint == 10)?;
-                joint_comparison_sources = Some(src);
-                p
-            }
-            8 => {
-                let (j, src, ord) = memory.recall_frame_joint_contact_success_basis2275(&routed_draft)?;
-                let (ord_frame, ord) = ord.finalize(routed_draft.clone())?;
-                ord.validate_for_frame(&ord_frame)?;
-                joint_ordinary_success2275 = Some((ord_frame, ord));
-                joint_comparison_sources = Some(src);
-                j
-            }
-            6 | 7 => {
-                let (p, src) = memory.recall_frame_joint_contact_query_comparison2273(&routed_draft, joint == 6)?;
-                joint_comparison_sources = Some(src);
-                p
-            }
-            4 | 5 => {
-                let (p, src) = memory.recall_frame_joint_contact_comparison2266(&routed_draft, joint == 4)?;
-                joint_comparison_sources = Some(src);
-                p
-            }
-            2.. => {
-                let (r, src) = memory.recall_frame_joint_comparison(&routed_draft, joint == 2)?;
-                joint_comparison_sources = Some(src);
-                r
-            }
-            1 => memory.recall_frame_with_joint_membership(&routed_draft)?,
-            0 if family_sources => memory.recall_frame_with_family_sources(&routed_draft)?,
-            0 if routed_draft.base_digest() == draft.base_digest() => prepared_recall,
-            0 => recall(&routed_draft)?,
+        let routed_recall = if routed_draft.base_digest() == draft.base_digest() {
+            prepared_recall
+        } else {
+            memory.recall_frame(&routed_draft)?
         };
         let t_r1 = now();
         let mut ctx = cognitive_memory_context_for_recall(draft.organism_id(), seq, &routed_recall)?;
@@ -922,14 +835,7 @@ fn prepare_canonical_frame_impl(
             timing.topology_concept_task_ns = timing.topology_concept_task_ns.saturating_add(span_ns(t_topo, t_r5));
         }
 
-        Ok(CanonicalPreparedFrame {
-            active_approach_opportunity,
-            frame,
-            memory_recall,
-            joint_comparison_sources,
-            joint_ordinary_success2275,
-            joint_ingest_outcome_basis2286,
-        })
+        Ok(CanonicalPreparedFrame { active_approach_opportunity, frame, memory_recall })
     })();
     CanonicalPreparationOutcome { result, stage, hysteresis, timing }
 }

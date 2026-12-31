@@ -222,7 +222,7 @@ pub(crate) fn promote(
         let checkpoint = runtime.checkpoint_brain(organism, &store)?;
         let record =
             runtime.world().organism_registry().get(organism).ok_or_else(|| invalid("Missing living adult"))?;
-        saved_adult::inspect_brain(record, &checkpoint.save_state, runtime.world().tick())?;
+        inspect_brain(record, &checkpoint.save_state, runtime.world().tick())?;
         (record.genome().clone(), checkpoint)
     };
     if source.save_state.organism_id != organism {
@@ -230,9 +230,45 @@ pub(crate) fn promote(
     }
     let mut assets = AssetManifest::empty();
     merge_gpu_checkpoint_manifest_entries(&mut assets, source.manifest_entries)?;
-    saved_adult::require_consolidation(&source.save_state, &store.active_lifetime_bits(&assets, &source.save_state)?)?;
+    require_consolidation(&source.save_state, &store.active_lifetime_bits(&assets, &source.save_state)?)?;
     let backend = runtime.new_staging_like_live()?;
     write_breed(name, directory, genome, &store, &assets, &source.save_state, backend)
+}
+
+fn inspect_brain(record: &WorldOrganismRecord, brain: &GpuBrainSaveState, tick: Tick) -> Result<(), GameAppShellError> {
+    if !record.lifecycle().is_alive() || !adult(record) {
+        return Err(invalid("A living adult or elder is required"));
+    }
+    if record.biochemistry().tick != tick
+        || brain.checkpoint_tick != tick
+        || brain.organism_id != record.organism_id()
+        || brain.exact_cognitive_state.is_none()
+        || brain.live_structural_topology.is_none()
+        || brain.capacity_class_id != record.genome().foundation.brain_class_id
+        || !supported_capacity_class_id(brain.capacity_class_id)
+    {
+        return Err(invalid("Missing or mismatched adult GPU checkpoint"));
+    }
+    if !matches!(brain.sleep.phase, alife_core::SleepPhase::Awake | alife_core::SleepPhase::Waking)
+        || brain.pending_eligibility.is_some()
+        || brain.pending_experience_transaction.is_some()
+        || brain.memory.retained_learning.is_some()
+    {
+        return Err(invalid("Wait for a sealed awake checkpoint after pending learning and sleep have finished"));
+    }
+    Ok(())
+}
+
+fn require_consolidation(brain: &GpuBrainSaveState, bits: &[u32]) -> Result<(), GameAppShellError> {
+    use alife_core::sleep::SleepTrigger;
+    let nonzero = bits.iter().filter(|b| f32::from_bits(**b) != 0.).count();
+    if brain.sleep.last_consolidated_cycle_id == 0 || brain.sleep.cycles_completed == 0 || nonzero == 0 {
+        return Err(invalid("This adult needs a completed sleep cycle that retains learning."));
+    }
+    if matches!(brain.sleep.last_trigger, Some(SleepTrigger::ForcedRequest | SleepTrigger::RecoveryProtocol)) {
+        return Err(invalid("A requested recovery cycle is diagnostic only"));
+    }
+    Ok(())
 }
 
 fn write_breed(
@@ -531,169 +567,3 @@ fn birth_checkpoint(
     Ok(cloned)
 }
 
-#[cfg(all(test, feature = "gpu-tests", feature = "bevy-app", debug_assertions))]
-mod tests {
-    use super::*;
-    use crate::{CanonicalNewGameLaunchRequest, NewGameFounderSelection};
-    use alife_core::{BodyEventDelta, PassiveBodyUpkeepPolicy};
-
-    // Give the elder terminal organ wear. The normal world tick must detect
-    // the death, archive the life and remove the resident from the habitat.
-    fn retire_elder(runtime: &mut GpuLiveBrainRuntime) {
-        let id = OrganismId(3);
-        let mut registry = runtime.world().organism_registry().clone();
-        let elder = registry.get(id).unwrap();
-        let age = Tick::new(PassiveBodyUpkeepPolicy::reference_lifespan_ticks(elder.phenotype()) * 2);
-        let terminal = elder
-            .biochemistry()
-            .advance_with_age(
-                Tick::new(elder.birth_tick().raw() + age.raw()),
-                age,
-                BodyEventDelta::zero(),
-                elder.phenotype(),
-            )
-            .unwrap()
-            .body;
-        assert_eq!(terminal.health, 0.);
-        registry
-            .with_biology_mut(id, |bio| {
-                bio.body = terminal;
-                Ok(())
-            })
-            .unwrap();
-        runtime.world_mut().replace_organism_record_exact(registry.get(id).unwrap().clone()).unwrap();
-        saved_adult::advance_sleep_tick(runtime).unwrap();
-        assert!(runtime.archive_retirement_receipt(id).is_some());
-        assert!(runtime.world().organism_registry().get(id).is_none());
-        assert!(runtime.world().habitat_authority().membership(id).is_none());
-    }
-
-    fn catalog_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, blake3::Hash> {
-        let mut files = std::collections::BTreeMap::new();
-        for entry in fs::read_dir(root).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                files.extend(catalog_snapshot(&path));
-            } else {
-                files.insert(path.clone(), blake3::hash(&fs::read(path).unwrap()));
-            }
-        }
-        files
-    }
-
-    fn assert_promoted_adult_founds_world(
-        label: &str,
-        tier: BrainScaleTier,
-        source_founder: NewGameFounderSelection,
-        seed: u64,
-        breed_name: &str,
-        expected_badge: &str,
-        tick_after_restore: bool,
-    ) {
-        let scratch = alife_storage::TemporaryDirectory::new().unwrap();
-        let root = scratch.path();
-        let request = |s, pop, file| CanonicalNewGameLaunchRequest {
-            world_seed: s,
-            population: pop,
-            disable_age_death: false,
-            save_path: root.join(file),
-            asset_root: root.to_path_buf(),
-            config: crate::new_game_lifecycle::gpu_new_game_config_for_tier(s, tier),
-            assets: AssetManifest::empty(),
-        };
-        let mut source =
-            crate::stage_phase3_new_game_with_founder(request(seed, 3, "source.json"), source_founder).unwrap();
-        assert_eq!(source.save.config.brain_class, tier);
-        source.world.prepare_island_family_capture().unwrap();
-        let source = fixture::admit_aged_game(source).unwrap();
-        let mut runtime = source.runtime;
-        assert_eq!(source.exact_save.creatures.len(), 3);
-        retire_elder(&mut runtime);
-        fixture::exercise_fatigue_sleep(&mut runtime, OrganismId(2)).unwrap();
-        let saved = saved_adult::publish_after_sleep(&mut runtime, &source.save_path, &source.asset_root).unwrap();
-        let reloaded = saved.restore_headless_world().unwrap();
-        assert_eq!(reloaded.organism_registry().len(), saved.creatures.len());
-        assert!(saved.creatures.iter().all(|c| reloaded.habitat_authority().membership(c.organism_id).is_some()));
-        assert!(!saved.creatures.iter().any(|c| c.organism_id == OrganismId(3)));
-        assert!(reloaded.habitat_authority().membership(OrganismId(3)).is_none());
-        let weights = runtime.active_lifetime_weights_for_test(OrganismId(2)).unwrap();
-        assert!(weights.iter().any(|w| *w != 0.));
-        let catalog = root.join("founder-breeds");
-        let directory = catalog.join(format!("breed-{label}"));
-        fs::create_dir_all(&directory).unwrap();
-        assert!(promote(&mut runtime, OrganismId(3), breed_name, &directory, None).is_err());
-        assert!(directory.read_dir().unwrap().next().is_none());
-        let manifest_path = directory.join("breed.json");
-        let mut app = bevy::prelude::App::new();
-        app.insert_non_send(crate::bevy_shell::ProductionGpuBrainRuntimeResource::new(runtime));
-        crate::bevy_shell::enable_authoritative_worker_for_test(&mut app);
-        let name_owned = breed_name.to_string();
-        crate::bevy_shell::run_authoritative_command(app.world_mut(), move |rt| {
-            assert_eq!(std::thread::current().name(), Some("alife-authoritative-tick"));
-            promote(rt, OrganismId(2), &name_owned, &directory, None)
-        })
-        .unwrap();
-        let breed = read(&manifest_path).unwrap();
-        assert_eq!(breed.name, breed_name);
-        assert_eq!(breed.brain_scale_tier().unwrap(), tier);
-        assert_eq!(breed.checkpoint.capacity_class_id, tier.default_class_id());
-        let catalog_choices = choices(&catalog);
-        assert_eq!(catalog_choices.len(), 1);
-        assert_eq!(catalog_choices[0].badge, expected_badge);
-        drop(app);
-
-        let original = catalog_snapshot(&catalog);
-        let mut target = crate::create_canonical_new_game_runtime_with_founder(
-            request(seed + 1, 1, "target.json"),
-            NewGameFounderSelection::DurableLearnedFounder { manifest_path },
-        )
-        .unwrap();
-        let restored = alife_world::PortableSaveFile::from_json_file(&target.save_path).unwrap();
-        assert_eq!(restored, target.exact_save);
-        assert_eq!(restored.world.tick, Tick::ZERO);
-        assert_eq!(restored.config.brain_class, tier);
-        assert_eq!(restored.creatures.len(), 1);
-        assert_eq!(restored.creatures[0].brain_class, tier);
-        assert_eq!(restored.creatures[0].genome_id, breed.genome.id);
-        let gpu_brain = restored.creatures[0].gpu_brain.as_ref().unwrap();
-        assert_ne!(gpu_brain.organism_id, OrganismId(2));
-        assert_eq!(
-            GpuCheckpointAssetStore::new(root).unwrap().active_lifetime_bits(&restored.assets, gpu_brain).unwrap(),
-            weights.into_iter().map(f32::to_bits).collect::<Vec<_>>()
-        );
-        assert_eq!(gpu_brain.capacity_class_id, tier.default_class_id());
-        assert!(gpu_brain.exact_cognitive_state.is_some());
-        if tick_after_restore {
-            target.runtime.tick().unwrap();
-            assert_eq!(target.runtime.world().tick(), Tick::new(1));
-        }
-        drop(target);
-        assert_eq!(catalog_snapshot(&catalog), original);
-    }
-
-    #[test]
-    fn promoted_adult_becomes_an_exact_healthy_founder_in_another_world() {
-        assert_promoted_adult_founds_world(
-            "nano",
-            BrainScaleTier::Nano512,
-            NewGameFounderSelection::BuiltinNano512,
-            60731,
-            "Meadow Line",
-            "N512",
-            false,
-        );
-    }
-
-    #[test]
-    fn promoted_standard2048_adult_founds_and_reloads_standard2048_world() {
-        assert_promoted_adult_founds_world(
-            "n2048",
-            BrainScaleTier::Standard2048,
-            NewGameFounderSelection::BuiltinStandard2048,
-            60831,
-            "Cinder Line",
-            "N2048",
-            true,
-        );
-    }
-}

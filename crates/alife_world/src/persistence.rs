@@ -12,7 +12,7 @@ use std::{
 use alife_core::{
     BodyEventDelta, BrainCapacityClass, BrainScaleTier, CreatureGenome, FoundationWeightAsset,
     GenomeId, HomeostaticSnapshot, MemoryId, OrganismId, PhenotypeCompiler, PhenotypeHash, PolicyBackend,
-    ScaffoldContractError, SchemaKind, SchemaVersions, SensorProfile, TeacherPerceptionChannel, Tick, UtteranceId,
+    ScaffoldContractError, SchemaVersions, SensorProfile, TeacherPerceptionChannel, Tick, UtteranceId,
     Validate, Vec3f, WorldEntityId,
 };
 use serde::{Deserialize, Serialize};

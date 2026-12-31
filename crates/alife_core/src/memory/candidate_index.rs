@@ -66,11 +66,7 @@ pub(super) struct CandidateMemoryRecordV2 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) outcome_contact: Option<PhysicalContactKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) joint_event: Option<joint_membership::CheckedJointEvent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) executed_actions_json: Option<executed_action::CheckedExecutionFacts>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) predicted_drive_delta_bits: Option<Box<drive_memory::DriveBits>>,
 }
 
 impl CandidateMemoryRecordV2 {
@@ -116,12 +112,7 @@ impl CandidateMemoryRecordV2 {
         )
     }
     pub(super) fn validate_contract(&self) -> Result<(), ScaffoldContractError> {
-        let expected_schema =
-            drive_memory::record_schema(self.joint_event.is_some(), self.predicted_drive_delta_bits.is_some())?;
-        if let Some(raw) = self.predicted_drive_delta_bits.as_deref() {
-            drive_memory::validate(raw)?;
-        }
-        if self.schema_version != expected_schema
+        if self.schema_version != MEMORY_RECALL_SCHEMA_VERSION
             || self.organism_id_raw == 0
             || self.query_version_raw != crate::MemoryQueryVersion::StateActionTargetV2.raw()
             || self.query_features.len() != crate::MEMORY_QUERY_V2_FEATURE_COUNT
@@ -285,16 +276,8 @@ pub(super) struct CandidateMemoryStoreV2 {
     pub(super) merge_count: u64,
     pub(super) eviction_count: u64,
     pub(super) records: BTreeMap<u64, CandidateMemoryRecordV2>,
-    // Derived alongside the existing indices. Admission of one experimental
-    // format must never strand a bank containing the other at save time.
-    #[serde(skip)]
-    pub(super) joint_records: usize,
-    #[serde(skip)]
-    pub(super) drive_records: usize,
     #[serde(skip, default)]
     pub(super) digest_cache: DigestCache,
-    #[serde(skip, default)]
-    pub(super) joint_membership_index: Vec<(executed_action::ExecutionKey, u64, MemoryId)>,
     #[serde(skip, default)]
     pub(super) execution_index: Vec<(executed_action::ExecutionKey, u64, MemoryId)>,
     pub(super) last_sequence_by_organism: BTreeMap<u64, u64>,
@@ -310,11 +293,8 @@ impl Default for CandidateMemoryStoreV2 {
             merge_count: 0,
             eviction_count: 0,
             records: BTreeMap::new(),
-            joint_records: 0,
-            drive_records: 0,
             digest_cache: DigestCache::default(),
             last_sequence_by_organism: BTreeMap::new(),
-            joint_membership_index: Vec::new(),
             execution_index: Vec::new(),
             buckets: BTreeMap::new(),
         }
@@ -362,16 +342,12 @@ impl<'de> Deserialize<'de> for CandidateMemoryStoreV2 {
             merge_count: wire.merge_count,
             eviction_count: wire.eviction_count,
             records: wire.records,
-            joint_records: 0,
-            drive_records: 0,
             digest_cache: DigestCache::default(),
             last_sequence_by_organism: wire.last_sequence_by_organism,
-            joint_membership_index: Vec::new(),
             execution_index: Vec::new(),
             buckets: BTreeMap::new(),
         };
         store.rebuild_indices();
-        drive_memory::record_schema(store.joint_records != 0, store.drive_records != 0).map_err(D::Error::custom)?;
         Ok(store)
     }
 }
@@ -390,14 +366,8 @@ impl CandidateMemoryStoreV2 {
         {
             return Err(ScaffoldContractError::InvalidMemoryQuery);
         }
-        let mut joint_events = std::collections::BTreeSet::new();
         for record in self.records.values() {
             record.validate_contract()?;
-            if let Some(event) = &record.joint_event {
-                if !joint_events.insert((record.organism_id_raw, event.sequence())) {
-                    return Err(ScaffoldContractError::InvalidMemoryQuery);
-                }
-            }
             let last_sequence = self
                 .last_sequence_by_organism
                 .get(&record.organism_id_raw)
@@ -473,8 +443,6 @@ impl CandidateMemoryStoreV2 {
             digest.write_u32(record.observation_count);
             write_outcome_provenance(&mut digest, record.outcome_contact);
             executed_action::write_cached_digest(&mut digest, &record.executed_actions_json);
-            joint_membership::digest(&mut digest, &record.joint_event);
-            drive_memory::write_digest(&mut digest, record.predicted_drive_delta_bits.as_deref())?;
         }
         digest.write_sequence_len(self.last_sequence_by_organism.len());
         for (organism, sequence) in &self.last_sequence_by_organism {
@@ -483,12 +451,9 @@ impl CandidateMemoryStoreV2 {
         }
         Ok(digest.finish256())
     }
-    pub(super) fn insert_record_into_indices(&mut self, memory_id: MemoryId) -> u64 {
+    pub(super) fn insert_record_into_indices(&mut self, memory_id: MemoryId) {
         let record = self.records.get(&memory_id.raw()).expect("validated candidate memory record exists");
-        self.joint_records += usize::from(record.joint_event.is_some());
-        self.drive_records += usize::from(record.predicted_drive_delta_bits.is_some());
         executed_action::index_insert(&mut self.execution_index, record);
-        let joint_work = joint_membership::index_insert(&mut self.joint_membership_index, record);
         for key in RecallBucket::for_record(record) {
             let prefer = key.prefers_consumption();
             let rank =
@@ -498,14 +463,10 @@ impl CandidateMemoryStoreV2 {
                 ids.insert(i, memory_id);
             }
         }
-        joint_work
     }
 
-    pub(super) fn remove_record_from_indices(&mut self, record: &CandidateMemoryRecordV2) -> u64 {
-        self.joint_records -= usize::from(record.joint_event.is_some());
-        self.drive_records -= usize::from(record.predicted_drive_delta_bits.is_some());
+    pub(super) fn remove_record_from_indices(&mut self, record: &CandidateMemoryRecordV2) {
         executed_action::index_remove(&mut self.execution_index, record);
-        let joint_work = joint_membership::index_remove(&mut self.joint_membership_index, record);
         for key in RecallBucket::for_record(record) {
             if let std::collections::btree_map::Entry::Occupied(mut bucket) = self.buckets.entry(key) {
                 bucket.get_mut().retain(|id| *id != record.memory_id);
@@ -514,20 +475,13 @@ impl CandidateMemoryStoreV2 {
                 }
             }
         }
-        joint_work
     }
 
     pub(super) fn rebuild_indices(&mut self) {
         self.execution_index.clear();
-        self.joint_membership_index.clear();
         self.buckets.clear();
-        self.joint_records = 0;
-        self.drive_records = 0;
         for record in self.records.values() {
-            self.joint_records += usize::from(record.joint_event.is_some());
-            self.drive_records += usize::from(record.predicted_drive_delta_bits.is_some());
             executed_action::index_insert(&mut self.execution_index, record);
-            joint_membership::index_insert(&mut self.joint_membership_index, record);
             for key in RecallBucket::for_record(record) {
                 self.buckets.entry(key).or_default().push(record.memory_id);
             }

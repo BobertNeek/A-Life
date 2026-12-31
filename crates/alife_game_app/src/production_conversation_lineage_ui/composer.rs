@@ -1061,7 +1061,7 @@ fn draft_address_avoids_guessing_without_a_current_world_and_survives_hidden_lab
 #[cfg(test)]
 #[test]
 fn draft_address_follows_sender_precedence_identity_and_live_roster() {
-    use alife_core::{BiochemistryState, CreatureGenome, FoundationGeneticIdentity};
+    use alife_core::{BiochemistryState, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity};
     use alife_world::{
         HeadlessScenarioBuilder, StableVoxelObjectRef, VoxelChunkCoord, VoxelTileCoord, WorldOrganismRecord,
     };

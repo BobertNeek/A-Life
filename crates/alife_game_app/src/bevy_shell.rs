@@ -59,7 +59,7 @@ use bevy::ecs::schedule::IntoScheduleConfigs;
 #[cfg(any(feature = "gpu-runtime", test))]
 use bevy::prelude::Update;
 #[cfg(feature = "gpu-runtime")]
-use bevy::prelude::{Commands, DetectChanges, Entity, Message, NonSendMut, Query, ResMut, Time};
+use bevy::prelude::{Commands, DetectChanges, Entity, NonSendMut, Query, ResMut, Time};
 use bevy::{
     app::AppExit,
     asset::{AssetPlugin, Assets},

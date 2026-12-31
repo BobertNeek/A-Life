@@ -22,7 +22,7 @@ use bevy::input::{keyboard::KeyboardInput, ButtonState};
 use bevy::prelude::*;
 use bevy::ui::{BorderColor, BorderRadius, FocusPolicy, UiRect};
 #[cfg(feature = "gpu-runtime")]
-pub(crate) use sanctuary::{breed_eligible, promote_breed, recovery_world_paths, VerifiedEntry};
+pub(crate) use sanctuary::{breed_eligible, promote_breed, VerifiedEntry};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Screen {

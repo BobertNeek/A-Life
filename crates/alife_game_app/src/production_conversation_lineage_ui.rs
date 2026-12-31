@@ -2,7 +2,6 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
 };
@@ -10,10 +9,9 @@ use std::{
 use alife_archive::{LineageGenomeDisplayAbi, LineageLibrary, LineageLibraryConfig};
 use alife_core::{
     ArchiveCheckpointDisposition, ArchiveCheckpointRetention, Blake3Digest, BrainClassId, FounderMode,
-    FounderSelection, GenomeId, LanguageCodebookV1, LanguageTokenId, LineageId, MetricReading, OrganismId,
-    PassiveLifeStatistics, PassiveMetricKind, PolicyBackend, ScaffoldContractError, SensorProfile,
-    SpeechTranslationInput, SpeechTranslationReceipt, SpeechTranslationRequest, SurfaceTokenBinding, Tick, UtteranceId,
-    UtteranceSourceKind, Vec3f, WorldEntityId,
+    FounderSelection, GenomeId, LanguageTokenId, LineageId, MetricReading, OrganismId, PassiveLifeStatistics,
+    PassiveMetricKind, PolicyBackend, ScaffoldContractError, SpeechTranslationInput, SpeechTranslationReceipt,
+    SpeechTranslationRequest, SurfaceTokenBinding, Tick, UtteranceId, UtteranceSourceKind, Vec3f, WorldEntityId,
 };
 use alife_semantic::{
     BoundedSpeechTranslator, LlamaCppSpeechTranslationConfig, LlamaCppSpeechTranslator, TranslationAssistance,
@@ -31,7 +29,7 @@ use bevy::{
     prelude::{
         default, App, BackgroundColor, ButtonInput, ChildOf, Color, Component, DetectChanges, DetectChangesMut, Entity,
         FlexDirection, FlexWrap, GlobalZIndex, KeyCode, MessageReader, Name, Node, NonSend, NonSendMut, ParamSet,
-        PositionType, Query, Res, ResMut, Resource, Text, TextColor, TextFont, Transform, UiRect, Update, Val,
+        PositionType, Query, Res, ResMut, Resource, Text, TextColor, UiRect, Update, Val,
         Vec2, Vec3, Visibility, With, Without, World,
     },
 };
@@ -45,7 +43,7 @@ use crate::{
         care_dock, menu,
         settings_runtime::{self, PlayerSettingsState},
         ui_kit::{self, set_text_if_changed},
-        ProductionCreatureAssemblyRoot, ProductionVoxelPresentationSet,
+        ProductionVoxelPresentationSet,
     },
     speech_presentation::{
         creature_speech_request, emit_bound_player_speech, extract_persisted_novel_bindings,
@@ -2363,14 +2361,14 @@ mod tests {
     use crate::gpu_live_runtime::compile_gpu_components_from_genome;
     use alife_archive::GeneticArchiveInput;
     use alife_core::{
-        BrainGenome, CreatureGenome, DevelopmentState, FoundationGeneticIdentity, NormalizedScalar, PhenotypeHash,
-        LEGACY_NANO512_V1_COORDINATE_SEED,
+        BrainCapacityClass, BrainGenome, CreatureGenome, DevelopmentState, FoundationGeneticIdentity,
+        FoundationWeightAsset, N512FounderFoundationProjection, NormalizedScalar, SensorProfile,
     };
     use alife_world::{
         HabitatBreedingKind, HeadlessScenarioBuilder, LocomotionLimits, StableVoxelObjectRef, TerrainData,
         VoxelChunkCoord, VoxelTileCoord, WorldTerrain,
     };
-    use std::{fs, time::SystemTime};
+    use std::time::SystemTime;
 
     #[test]
     fn profile_recovery_refreshes_only_the_active_conversation() {

@@ -11,8 +11,8 @@ use crate::gpu_live_runtime::{
 use crate::r86_checkpoint::R86Checkpoint;
 use alife_core::{
     weights_bits_equal, BrainCapacityClass, BrainPhenotype, CandidateActionFamilyDto, DecoderHeadDto,
-    DendriticBranchSet, LobeKindDto, N2048LivePolicyTransition, PhenotypeCompiler, PhenotypeCompilerInputs,
-    ProjectionTypeDto, SignPolicyDto, SynapseAddressInfo, SynapseKindDto, VNextNeuralConfig,
+    DendriticBranchSet, FoundationWeightAsset, LobeKindDto, N2048LivePolicyTransition, PhenotypeCompiler,
+    PhenotypeCompilerInputs, ProjectionTypeDto, SignPolicyDto, SynapseAddressInfo, SynapseKindDto, VNextNeuralConfig,
 };
 use alife_gpu_backend::{
     GpuBrainHandle, GpuClosedLoopBackend, GpuHardwareReceipt, GpuRuntimeProfile, GpuSameSlotHotSnapshot,
@@ -28,7 +28,7 @@ pub use scenario::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{atomic::Ordering, Arc};
 
 const MAX_ROOMS: usize = 64;
@@ -211,6 +211,7 @@ struct PinnedCut {
 }
 
 struct Session {
+    policy_version: u64,
     base_room: WorkbenchRoom,
     base_cut: Arc<GpuTypedCutSnapshot>,
     base: Arc<Policy>,
@@ -641,6 +642,7 @@ impl HotWeightWorkbench {
                 hardware: backend.hardware_receipt().into(),
             };
             let sess = Session {
+                policy_version: source.handoff.policy_version,
                 base_room,
                 base_cut: Arc::new(base_cut),
                 base: Arc::clone(&base),
@@ -961,9 +963,6 @@ impl HotWeightWorkbench {
                     branches,
                     vnext_config,
                     vnext_sparse_edges,
-                    edits: current.edits.clone(),
-                    scope: current.scope,
-                    guardrails: current.guardrails,
                 };
                 let mut runs = collect_runs(s.cuts.get(&args.cut_id).expect("cut validated"), &selected, false);
                 wave_count += s.run_unpinned_waves(&mut runs, &prior, &cand_policy, steps, cfg)?;
@@ -1042,7 +1041,7 @@ impl Session {
         let asset = req(FoundationWeightAsset::from_trained_weights(&self.base.phenotype, weights, stage))?;
         let tr = req(N2048LivePolicyTransition::calibrate_existing_policy(
             &self.base.inputs,
-            self.source.handoff.policy_version,
+            self.policy_version,
             asset,
         ))?;
         if let Some(exp) = expected {

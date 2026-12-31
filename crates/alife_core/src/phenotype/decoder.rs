@@ -268,15 +268,8 @@ impl CandidateDecoderPlan {
         let expected_stride = self
             .memory_channel
             .map_or(u32::from(execution.candidate_feature_count()), |plan| plan.decoder_input_stride());
-        let expected_lanes = if phenotype.research_drive_memory_enabled() {
-            if self.memory_channel.is_none() || phenotype.lobe_layout() != &super::N4096ResearchLayoutV1::lobe_layout()?
-            {
-                return Err(ScaffoldContractError::PhenotypeCompile);
-            }
-            super::N4096ResearchLayoutV1::DRIVE_LANE_END
-        } else {
-            phenotype.cognitive_channel_plan().map_or(self.flattened_input_lane_count, |plan| plan.input_lane_end())
-        };
+        let expected_lanes =
+            phenotype.cognitive_channel_plan().map_or(self.flattened_input_lane_count, |plan| plan.input_lane_end());
         if self.feature_count != execution.candidate_feature_count()
             || u32::from(self.flattened_input_lane_count) != expected_stride
             || expected_lanes != phenotype.budgets().global.decoder_input_lanes

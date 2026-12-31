@@ -260,7 +260,7 @@ fn cancel_or_escape_wins_send_and_edits_without_replay_into_a_reopened_draft() {
 #[test]
 fn named_listener_range_ignores_nearby_bystanders_and_tracks_movement() {
     use crate::bevy_shell::ProductionGpuBrainTickScheduleResource as Schedule;
-    use alife_core::{BiochemistryState, CreatureGenome, FoundationGeneticIdentity};
+    use alife_core::{BiochemistryState, BrainCapacityClass, CreatureGenome, FoundationGeneticIdentity};
     use alife_world::{
         HeadlessScenarioBuilder, SpatialSpeechBus, StableVoxelObjectRef, VoxelChunkCoord, VoxelTileCoord,
         WorldOrganismRecord, DEFAULT_SPEECH_HEARING_RADIUS,

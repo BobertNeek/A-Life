@@ -961,13 +961,6 @@ fn validate_learning_slot_layout(
         counts.memory_weight_indices,
     )?;
     let rows_per_family = counts.memory_weight_indices / 8;
-    let decoder: super::GpuDecoderPlanRecord =
-        read_pod_at(immutable_plan_words, immutable_plan_base, ranges.decoder_plan_words.start)?;
-    let upper_memory = crate::closed_loop_memory::drive_memory_sources(
-        record.class_id,
-        record.neuron_count,
-        decoder.flattened_input_lane_count,
-    )?;
     let mut seen_memory_rows = vec![false; decoder_count];
     for (map_index, global_synapse_id) in memory_map.iter().copied().enumerate() {
         let decoder_local = global_synapse_id
@@ -976,20 +969,11 @@ fn validate_learning_slot_layout(
             .ok_or(GpuClosedLoopError::MalformedUpload)?;
         let expected_family = map_index / rows_per_family;
         let metadata = decoder_metadata.get(decoder_local).ok_or(GpuClosedLoopError::MalformedUpload)?;
-        let drive_lane = if let Some(upper) = &upper_memory {
-            let source = synapse_metadata
-                .get(global_synapse_id as usize)
-                .ok_or(GpuClosedLoopError::MalformedUpload)?
-                .source_neuron;
-            crate::closed_loop_memory::drive_memory_lane(upper, source)
-        } else {
-            None
-        };
         if seen_memory_rows[decoder_local]
             || metadata.global_synapse_id != global_synapse_id
             || metadata.decoder_head != 2
             || metadata.family as usize != expected_family
-            || drive_lane.map_or_else(|| !(24..36).contains(&metadata.input_lane), |lane| metadata.input_lane != lane)
+            || !(24..36).contains(&metadata.input_lane)
         {
             return Err(GpuClosedLoopError::MalformedUpload);
         }

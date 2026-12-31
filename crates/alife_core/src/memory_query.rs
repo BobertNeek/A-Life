@@ -74,14 +74,6 @@ pub fn finalized_memory_attention_evidence(
     let mut evidence = Vec::with_capacity(keys.len());
     for (key, candidate) in keys.iter().zip(&context.candidates) {
         key.validate_contract()?;
-        // Attention was computed before the neural-only projection.
-        #[cfg(all(
-            feature = "terrain-blockage-recall",
-            feature = "lab-gpu-tests",
-            feature = "lab-world-epoch",
-            not(feature = "game-frontend")
-        ))]
-        let candidate = recall.ordinary_terrain_row(candidate.candidate_index).unwrap_or(candidate);
         evidence.push(memory_attention_evidence_for_candidate(key.query(), candidate)?);
     }
     Ok(evidence)

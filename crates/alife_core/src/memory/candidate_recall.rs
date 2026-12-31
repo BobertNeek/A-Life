@@ -46,10 +46,8 @@ pub(super) fn candidate_record_from_patch_runtime(
         .max(disappointment)
         .max(outcome.prediction_error.raw())
         .max(patch.pre_action().sensory().channels.novelty_signal.raw());
-    let predicted_drive_delta_bits = drive_memory::capture(patch)?;
     let record = CandidateMemoryRecordV2 {
-        schema_version: drive_memory::record_schema(false, predicted_drive_delta_bits.is_some())?,
-        predicted_drive_delta_bits,
+        schema_version: MEMORY_RECALL_SCHEMA_VERSION,
         memory_id,
         organism_id_raw: query.organism_id().raw(),
         source_sequence_id: patch.header().sequence_id,
@@ -71,7 +69,6 @@ pub(super) fn candidate_record_from_patch_runtime(
         observation_count: 1,
         outcome_contact: representative_outcome_contact(patch),
         executed_actions_json: executed_action::from_patch(patch)?,
-        joint_event: None,
     };
     record.validate_contract()?;
     Ok(record)
@@ -167,19 +164,7 @@ pub(super) fn merge_candidate_records(
     if observation_event > retained_event {
         merged.executed_actions_json = observation.executed_actions_json.clone();
     }
-    if observation.joint_event.as_ref().map_or(0, |e| e.sequence())
-        > retained.joint_event.as_ref().map_or(0, |e| e.sequence())
-    {
-        merged.joint_event = observation.joint_event.clone();
-    }
-    merged.predicted_drive_delta_bits = drive_memory::merge(
-        retained.predicted_drive_delta_bits.as_deref(),
-        observation.predicted_drive_delta_bits.as_deref(),
-        old_weight,
-        new_weight,
-    );
-    merged.schema_version =
-        drive_memory::record_schema(merged.joint_event.is_some(), merged.predicted_drive_delta_bits.is_some())?;
+    merged.schema_version = MEMORY_RECALL_SCHEMA_VERSION;
     merged.observation_count = new_count;
     merged.validate_contract()?;
     Ok(merged)
@@ -200,7 +185,6 @@ pub(super) struct TargetRecallResult {
 
 #[derive(Clone)]
 pub(super) struct FamilyRecallResult {
-    pub(super) provenance: Option<Box<MemoryFamilySourcesV1>>,
     pub(super) values: [f32; MEMORY_VALUE_V1_COUNT],
     pub(super) confidence: Confidence,
     pub(super) source_count: u16,
@@ -334,16 +318,6 @@ pub(super) fn recall_family_channel_with_budget(
     exact_key: &MemoryBucketKey,
     search_cap: usize,
 ) -> Result<FamilyRecallResult, ScaffoldContractError> {
-    recall_family_channel_with_provenance(store, query, exact_key, search_cap, false)
-}
-
-pub(super) fn recall_family_channel_with_provenance(
-    store: &CandidateMemoryStoreV2,
-    query: &CandidateMemoryQueryV2,
-    exact_key: &MemoryBucketKey,
-    search_cap: usize,
-    collect_provenance: bool,
-) -> Result<FamilyRecallResult, ScaffoldContractError> {
     let ids = collect_shortlist(
         &neighbor_family_keys(exact_key),
         |key| {
@@ -401,14 +375,9 @@ pub(super) fn recall_family_channel_with_provenance(
         }
     }
     sort_and_truncate_matches(&mut matches);
-    let (values, confidence, source_count, best_source, mut provenance) =
-        aggregate_family_matches_with_provenance(store, &matches, query.tick(), collect_provenance)?;
-    if let Some(provenance) = &mut provenance {
-        provenance.category_generalized = generalized;
-    }
+    let (values, confidence, source_count, best_source) = aggregate_family_matches(store, &matches, query.tick())?;
     let confidence = Confidence::new(confidence.raw() * if generalized { 0.75 } else { 1.0 })?;
     Ok(FamilyRecallResult {
-        provenance,
         values,
         confidence,
         source_count,
@@ -581,52 +550,15 @@ fn aggregate_family_matches(
     matches: &[(MemoryId, f32)],
     tick: Tick,
 ) -> Result<([f32; MEMORY_VALUE_V1_COUNT], Confidence, u16, Option<MemoryId>), ScaffoldContractError> {
-    let (values, confidence, count, best, _) = aggregate_family_matches_with_provenance(store, matches, tick, false)?;
-    Ok((values, confidence, count, best))
-}
-
-#[allow(clippy::type_complexity)]
-fn aggregate_family_matches_with_provenance(
-    store: &CandidateMemoryStoreV2,
-    matches: &[(MemoryId, f32)],
-    tick: Tick,
-    collect_provenance: bool,
-) -> Result<
-    ([f32; MEMORY_VALUE_V1_COUNT], Confidence, u16, Option<MemoryId>, Option<Box<MemoryFamilySourcesV1>>),
-    ScaffoldContractError,
-> {
-    let mut provenance = collect_provenance.then(|| Box::new(MemoryFamilySourcesV1::empty()));
     let mut output = [0.0; MEMORY_VALUE_V1_COUNT];
     let total = matches.iter().map(|(_, score)| *score).sum::<f32>();
     if total <= 0.0 {
-        return Ok((output, Confidence::new(0.0)?, 0, None, provenance));
+        return Ok((output, Confidence::new(0.0)?, 0, None));
     }
     let mut weighted_confidence = 0.0;
-    for (index, (memory_id, score)) in matches.iter().enumerate() {
+    for (memory_id, score) in matches {
         let record = &store.records[&memory_id.raw()];
         let weight = *score / total;
-        if let Some(provenance) = &mut provenance {
-            provenance.sources[index] = Some(MemoryFamilySourceV1 {
-                memory_id: *memory_id,
-                organism_id: OrganismId(record.organism_id_raw),
-                profile: crate::SensorProfileIdentity {
-                    profile_id: crate::SensorProfileId(record.profile_id_raw),
-                    profile_schema_version: record.profile_schema_version,
-                    sensory_abi_version: record.sensory_abi_version_raw,
-                },
-                family: CandidateActionFamily::try_from_raw(record.family_raw as u8)?,
-                prior_tracked_target: (record.tracked_object_id_raw != 0)
-                    .then_some(crate::TrackedObjectId(record.tracked_object_id_raw)),
-                sequence_id: record.source_sequence_id,
-                first_tick: record.first_tick,
-                last_tick: record.last_tick,
-                observation_count: record.observation_count,
-                episode_confidence: record.confidence,
-                similarity: *score,
-                aggregate_weight: weight,
-                outcome_contact: record.outcome_contact,
-            });
-        }
         for (value, source) in output.iter_mut().zip(record.family_value) {
             *value += source * weight;
         }
@@ -638,7 +570,6 @@ fn aggregate_family_matches_with_provenance(
         Confidence::new((weighted_confidence * average_similarity).clamp(0.0, 1.0))?,
         u16::try_from(matches.len()).map_err(|_| ScaffoldContractError::InvalidMemoryQuery)?,
         matches.first().map(|(id, _)| *id),
-        provenance,
     ))
 }
 

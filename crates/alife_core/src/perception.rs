@@ -504,8 +504,6 @@ impl Validate for ActionCandidate {
 pub enum PerceptionContextKind {
     None = 0,
     EpisodicCandidateV1 = 1,
-    /// V1 candidate rows followed by ten signed drive deltas per candidate.
-    ResearchDriveMemoryV1 = 0x4001,
 }
 
 impl PerceptionContextKind {
@@ -516,7 +514,6 @@ impl PerceptionContextKind {
         match raw {
             0 => Ok(Self::None),
             1 => Ok(Self::EpisodicCandidateV1),
-            0x4001 => Ok(Self::ResearchDriveMemoryV1),
             _ => Err(ScaffoldContractError::InvalidPerceptionFrame),
         }
     }
@@ -961,16 +958,6 @@ impl PerceptionContextBlock {
     pub fn values(&self) -> &[f32] {
         &self.values
     }
-    /// The context digest covers both the ordinary rows and this optional
-    /// candidate-ordered tail. Values are before confidence or sign orientation.
-    pub fn research_drive_deltas(&self) -> Option<&[[f32; crate::N4096ResearchLayoutV1::DRIVE_COUNT]]> {
-        if self.context_kind != PerceptionContextKind::ResearchDriveMemoryV1 {
-            return None;
-        }
-        let stride = crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE + crate::N4096ResearchLayoutV1::DRIVE_COUNT;
-        let start = self.values.len() / stride * crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE;
-        Some(self.values[start..].as_chunks().0)
-    }
     pub fn validate(&self) -> Result<(), ScaffoldContractError> {
         self.validate_contract()
     }
@@ -1338,18 +1325,6 @@ fn validate_context(
                 {
                     return Err(ScaffoldContractError::InvalidPerceptionFrame);
                 }
-            }
-        }
-        PerceptionContextKind::ResearchDriveMemoryV1 => {
-            let stride = crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE + crate::N4096ResearchLayoutV1::DRIVE_COUNT;
-            let count = values.len() / stride;
-            if !values.len().is_multiple_of(stride) || count == 0 || count > MAX_ACTION_CANDIDATES {
-                return Err(ScaffoldContractError::InvalidPerceptionFrame);
-            }
-            let (ordinary, drives) = values.split_at(count * crate::MEMORY_CONTEXT_V1_LANES_PER_CANDIDATE);
-            validate_context(schema_version, PerceptionContextKind::EpisodicCandidateV1, ordinary)?;
-            if drives.iter().any(|value| !(-1.0..=1.0).contains(value)) {
-                return Err(ScaffoldContractError::InvalidPerceptionFrame);
             }
         }
     }

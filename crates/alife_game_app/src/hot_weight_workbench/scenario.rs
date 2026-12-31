@@ -5,7 +5,7 @@ use super::food_outcome::{
 };
 use super::navigation;
 use crate::gpu_live_runtime::workbench::DecisionEvidenceRow;
-use alife_core::{LanguageTokenId, MotorChannel, Tick, UtteranceSourceKind, Vec3f, WorldEntityId};
+use alife_core::{LanguageTokenId, MotorChannel, OrganismId, Tick, UtteranceSourceKind, Vec3f, WorldEntityId};
 use alife_world::{HeadlessWorld, WorldEditorSpawnSpec, WorldObjectKind};
 pub use navigation::TaskSpec as NavigationTaskSpec;
 use serde_json::{json, Value};

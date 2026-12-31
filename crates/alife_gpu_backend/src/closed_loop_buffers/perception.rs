@@ -48,7 +48,6 @@ impl GpuPerceptionUpload {
         }
         let record = slot.record();
         record.validate_slice_a()?;
-        crate::closed_loop_memory::validate_drive_memory_frame(frame, slot)?;
         let decoder_input_stride =
             usize::try_from(slot.decoder_input_stride()).map_err(|_| GpuClosedLoopError::CapacityExceeded)?;
         if !(CANDIDATE_FEATURE_COUNT..=64).contains(&decoder_input_stride) {

@@ -36,7 +36,7 @@ fn birth_life_checkpoint_and_reopen_roundtrip() {
     assert_eq!(lib.manifest_count().unwrap(), 1);
     assert_eq!(lib.latest_manifest_for("run-1", org).unwrap(), Some(birth));
 
-    let mut stats = PassiveLifeStatistics::new(org, genome.id, genome.lineage_id, Tick::ZERO);
+    let mut stats = PassiveLifeStatistics::new(org, Tick::ZERO).unwrap();
     stats.record_death(Tick::new(50)).unwrap();
     let stats_bytes = serde_json::to_vec(&stats).unwrap();
     let receipt = lib
@@ -46,7 +46,7 @@ fn birth_life_checkpoint_and_reopen_roundtrip() {
             final_experience_sequence: None,
             statistics_bytes: &stats_bytes,
             learned_checkpoint_bytes: Some(b"learned-blob"),
-            checkpoint_retention: ArchiveCheckpointRetention::Automatic,
+            checkpoint_retention: ArchiveCheckpointRetention::AutomaticPermanent,
         })
         .unwrap();
     assert_eq!(lib.manifest_count().unwrap(), 2);
